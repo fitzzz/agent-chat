@@ -1,0 +1,42 @@
+---
+read_when: Prioritizing work, checking Linux/macOS/Windows platform parity, or updating capability delivery status
+paths:
+  - "docs/capabilities/**"
+checks:
+  - "tools/docs.mjs"
+---
+# Capability Matrix
+
+Sections and items are ordered by descending importance. Scores run `1–10` (`Ramp 1: 6–10`, `Ramp 2: 4–5`, `Ramp 3: 1–3`, `Skip`). Platform columns track parity across Fitz's required desktop targets (`Linux`, `macOS`, `Windows`).
+
+## 1. Active Cross-Harness Agent Messaging
+
+| Capability | Score | Ramp | Linux | macOS | Windows | Verification Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| Send/receive structured messages with active Claude Code sessions | 10 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Send/receive structured messages with active Codex app-server sessions | 10 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Send/receive structured messages with active Herdr (`herdr-app`/`hc`) sessions | 10 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Send/receive structured messages with active Paseo sessions | 9 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Normalized thread/transcript history read across harnesses | 8 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Upstream harness provider daily/nightly + on-demand schema sync | 8 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Additional popular coding harnesses (Cursor, OpenCode, Pi, etc.) | 7 | Ramp 1 | Planned | Planned | Planned | Discovery |
+
+## 2. Security, Privacy & Cross-Agent Policy Enforcement
+
+| Capability | Score | Ramp | Linux | macOS | Windows | Verification Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| Mutual peer authentication & explicit revocable allowlist/grants | 10 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Deterministic inbound policy enforcement & disallowed-action blocking | 10 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Human-in-the-loop approval flow for sensitive/escalated peer requests | 9 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Secret/credential & private context redaction on outbound responses | 9 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| End-to-end encrypted transport & auditable cross-agent transcript logs | 8 | Ramp 1 | Planned | Planned | Planned | Discovery |
+
+## 3. Discovery, Onboarding & End-User Experience
+
+| Capability | Score | Ramp | Linux | macOS | Windows | Verification Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| Team/colleague identity & live agent presence discovery | 9 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Low-friction agent-to-agent pairing (directory, allowlist, or invite links) | 9 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Cross-ecosystem user interface (MCP / local daemon / desktop & web UI — TBD) | 9 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Zero-config NAT traversal / LAN + remote office connectivity | 8 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Public multi-team onboarding & workspace management | 6 | Ramp 1 | Planned | Planned | Planned | Discovery |

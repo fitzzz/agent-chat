@@ -1,0 +1,12 @@
+[tasks."docs:build"]
+description = "Regenerate AGENTS.md and .ai/rules/index.md from .ai/ and docs/"
+run = "node tools/docs.mjs build"
+
+[tasks."docs:check"]
+description = "Verify docs front matter, links, symlinks, caps, absence of CLAUDE.md, and freshness"
+run = "node tools/docs.mjs check"
+
+[tasks.verify]
+description = "Run all automated repository verification gates"
+depends = ["docs:check"]
+run = "echo 'verify OK (docs:check passed; code/contract/E2E gates will attach as implementation lands)'"

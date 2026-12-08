@@ -1,0 +1,25 @@
+# Dependencies and build outputs
+node_modules/
+dist/
+build/
+target/
+out/
+.venv/
+__pycache__/
+
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.log
+
+# Local scratch / evidence (durable evidence belongs in ~/.local/share/agent-work/)
+spikes/
+tmp/
