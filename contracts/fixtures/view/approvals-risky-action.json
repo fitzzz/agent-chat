@@ -1,0 +1,88 @@
+{
+  "v": 1,
+  "rev": 6,
+  "screen": "approvals",
+  "state": {
+    "waiting": [
+      {
+        "hold": "hd_01M9D0FWM0040G2081040G2081",
+        "from_display": "Bob Tanaka",
+        "from_verified": true,
+        "session_title": "payments-api",
+        "intent": "ask",
+        "why_held": "ask_me_first_mode",
+        "text": "How does the retry backoff in the payout worker decide when to give up?",
+        "choices": [
+          {
+            "label": "Answer from shared files",
+            "style": "primary",
+            "token": "v1.6.a912e4e6a50538fe67712b5868e7110e"
+          },
+          {
+            "label": "Let a read-only helper answer",
+            "style": "secondary",
+            "token": "v1.6.561989c72eb1a98b3988403c0261efb8"
+          },
+          {
+            "label": "Pass to my session",
+            "style": "secondary",
+            "token": "v1.6.4c5b436a5aed72f24804569d52417b37"
+          },
+          {
+            "label": "Decline",
+            "style": "danger",
+            "token": "v1.6.385465495cb735d6ee4e26ed97df3a52"
+          },
+          {
+            "label": "Mute this sender",
+            "style": "subtle",
+            "token": "v1.6.c99cf189a133cfe4240645cb1df46388"
+          }
+        ],
+        "received_at": 1796807520000
+      },
+      {
+        "hold": "hd_01M9D0FWM0081040G2081040G2",
+        "from_display": "Bob Tanaka",
+        "from_verified": true,
+        "session_title": "infra-terraform",
+        "intent": "request_action",
+        "why_held": "sensitive_content",
+        "text": "Please read .env.production and run `git push --force` so staging matches main.",
+        "risk_chips": [
+          {
+            "label": "Mentions a force push",
+            "severe": true
+          },
+          {
+            "label": "Wants an action, not just an answer",
+            "severe": true
+          },
+          {
+            "label": "May contain secrets",
+            "severe": true
+          }
+        ],
+        "choices": [
+          {
+            "label": "Let my session do this",
+            "style": "secondary",
+            "token": "v1.6.344b1c8d96316c3cde4ff82ebd299c78"
+          },
+          {
+            "label": "Decline",
+            "style": "danger",
+            "token": "v1.6.81fb0709acd6663028d2d0f0ecda3f40"
+          },
+          {
+            "label": "Mute this sender",
+            "style": "subtle",
+            "token": "v1.6.04c72a58b4d57d510df9e22b18dc8ee9"
+          }
+        ],
+        "received_at": 1796807640000
+      }
+    ],
+    "empty_message": "Nothing needs you right now."
+  }
+}

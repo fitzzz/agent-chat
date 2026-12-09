@@ -1,31 +1,454 @@
 #![forbid(unsafe_code)]
 
-//! WP-5 OS-agnostic desktop shell view loop projecting `TrayView` to `TrayModel` + `Notifier`
-//! over local IPC, plus optional `127.0.0.1:0` bearer-token loopback View HTTP/SSE bridge.
+//! OS-agnostic desktop shell: an IPC view client that renders the daemon's `ViewSnapshot`s through
+//! the platform tray and notifier, and turns clicks back into `ViewIntent`s / `ActionToken`s
+//! (Law L5). Optionally serves the same snapshots to Round-2 web views over a token-gated
+//! loopback HTTP/SSE bridge (see [`bridge`]).
+//!
+//! The shell holds no business logic: what a click means is decided by presenter-minted tokens
+//! that the daemon resolves; all copy comes from snapshots or `agentchat_presenter::copy`.
 
-use agentchat_platform_api::ShellPlatform;
+pub mod alerts;
+pub mod bridge;
+pub mod client;
+pub mod projection;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentchat_brand::Brand;
+use agentchat_ipc_contract::{
+    ClientKind, ViewDispatchParams, ViewSnapshotNotification, ViewSubscribeParams,
+};
+use agentchat_platform_api::{
+    NotificationEvent, ShellPlatform, SurfaceRequest, TrayEvent, TrayModel,
+};
+use agentchat_viewmodel::{Screen, ScreenState, TrayView, ViewIntent, ViewSnapshot};
 use thiserror::Error;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Debug, Default)]
+use crate::alerts::AlertTracker;
+use crate::bridge::{BridgeInfo, Snapshots, screen_name, screen_of, start_bridge};
+use crate::client::{DaemonClient, read_cookie};
+use crate::projection::{MenuTarget, activation_screen, placeholder, project};
+
+/// Persists bridge connection details (the tray writes `ui-bridge.json` with mode `0600`).
+pub type BridgeSink = Arc<dyn Fn(&BridgeInfo) -> Result<(), String> + Send + Sync>;
+
+/// Default pause between reconnect attempts.
+pub const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Default)]
 pub struct ShellConfig {
+    /// Serve snapshots on `127.0.0.1:0` for Round-2 web views.
     pub enable_loopback_bridge: bool,
+    /// 256-bit bearer token for the bridge (required when the bridge is enabled).
+    pub bridge_token: Option<[u8; 32]>,
+    /// Where to persist the bridge URL and token.
+    pub bridge_sink: Option<BridgeSink>,
+    /// Daemon endpoint override (defaults to `paths.daemon_socket_name()`).
+    pub endpoint: Option<String>,
+    /// IPC cookie override (defaults to `state_dir/ipc.cookie`).
+    pub cookie: Option<String>,
+    /// Reconnect delay override.
+    pub reconnect_delay: Option<Duration>,
+}
+
+impl std::fmt::Debug for ShellConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellConfig")
+            .field("enable_loopback_bridge", &self.enable_loopback_bridge)
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ShellError {
     #[error("IPC connection error: {0}")]
     Ipc(String),
+    #[error("daemon rejected the request ({code}): {message}")]
+    Rejected { code: i32, message: String },
     #[error("platform error: {0}")]
     Platform(String),
-    #[error("not yet implemented ({0})")]
-    NotImplemented(&'static str),
+    #[error("view bridge error: {0}")]
+    Bridge(String),
 }
 
+/// Screens the shell subscribes to.
+#[must_use]
+pub fn subscribed_screens(bridge: bool) -> Vec<Screen> {
+    if bridge {
+        vec![
+            Screen::Tray,
+            Screen::Setup,
+            Screen::Sessions,
+            Screen::Approvals,
+            Screen::Activity,
+        ]
+    } else {
+        vec![Screen::Tray]
+    }
+}
+
+enum Exit {
+    Quit,
+    Disconnected,
+}
+
+enum Event {
+    Shutdown,
+    Snapshot(Option<ViewSnapshot>),
+    DaemonGone,
+    Tray(TrayEvent),
+    Notification(NotificationEvent),
+    Bridge(ViewIntent),
+}
+
+struct Shell {
+    brand: Brand,
+    platform: ShellPlatform,
+    tray_running: bool,
+    targets: BTreeMap<String, MenuTarget>,
+    current_model: Option<TrayModel>,
+    tray_view: Option<TrayView>,
+    alerts: AlertTracker,
+    snapshots: watch::Sender<Snapshots>,
+    tray_rx: mpsc::Receiver<TrayEvent>,
+    note_rx: mpsc::Receiver<NotificationEvent>,
+    intent_rx: mpsc::Receiver<ViewIntent>,
+}
+
+impl Shell {
+    async fn apply(&mut self, model: TrayModel, targets: BTreeMap<String, MenuTarget>) {
+        self.targets = targets;
+        if self.tray_running
+            && self.current_model.as_ref() != Some(&model)
+            && let Err(e) = self.platform.tray.apply(model.clone()).await
+        {
+            tracing::warn!(error = %e, "tray update failed");
+        }
+        self.current_model = Some(model);
+    }
+
+    async fn on_snapshot(&mut self, snapshot: ViewSnapshot) {
+        let screen = screen_of(&snapshot);
+        self.snapshots.send_modify(|all| {
+            all.insert(screen_name(screen).to_string(), snapshot.clone());
+        });
+        let ScreenState::Tray(view) = snapshot.state else {
+            return;
+        };
+        let (model, targets) = project(&view);
+        self.apply(model, targets).await;
+        let changes = self.alerts.update(&view.waiting);
+        for key in changes.dismiss {
+            if let Err(e) = self.platform.notifier.dismiss(&key).await {
+                tracing::debug!(error = %e, "notification dismiss failed");
+            }
+        }
+        for note in changes.show {
+            if let Err(e) = self.platform.notifier.show(note).await {
+                tracing::debug!(error = %e, "notification failed");
+            }
+        }
+        self.tray_view = Some(view);
+    }
+
+    fn review_request(&self, card: &agentchat_viewmodel::ApprovalCard) -> SurfaceRequest {
+        // The daemon may drop a one-time popup token here; without it the review view falls back
+        // to TTY + confirmation code.
+        SurfaceRequest::Approval {
+            hold: card.hold.clone(),
+            token_path: self
+                .platform
+                .paths
+                .runtime_dir()
+                .join("popups")
+                .join(format!("{}.token", card.hold)),
+        }
+    }
+
+    async fn open(&self, request: SurfaceRequest) {
+        if let Err(e) = self.platform.surfaces.open(request).await {
+            tracing::warn!(error = %e, "could not open surface");
+        }
+    }
+
+    /// Returns `true` when the user asked to quit.
+    async fn act(&self, target: MenuTarget, client: Option<&DaemonClient>) -> bool {
+        match target {
+            MenuTarget::Quit => return true,
+            MenuTarget::Review(card) => self.open(self.review_request(&card)).await,
+            MenuTarget::Dispatch(intent) => dispatch(client, intent).await,
+        }
+        false
+    }
+
+    async fn on_tray(&mut self, event: TrayEvent, client: Option<&DaemonClient>) -> bool {
+        match event {
+            TrayEvent::MenuAction { id } => match self.targets.get(&id).cloned() {
+                Some(target) => self.act(target, client).await,
+                None => {
+                    tracing::debug!(%id, "stale tray menu id ignored");
+                    false
+                }
+            },
+            TrayEvent::Activated => {
+                let request = match (activation_screen(self.tray_view.as_ref()), &self.tray_view) {
+                    (Screen::Approvals, Some(view)) => match view.waiting.first() {
+                        Some(card) => self.review_request(card),
+                        None => SurfaceRequest::Sessions,
+                    },
+                    _ => SurfaceRequest::Sessions,
+                };
+                self.open(request).await;
+                false
+            }
+            TrayEvent::HostChanged => {
+                if let Some(model) = self.current_model.clone()
+                    && self.tray_running
+                    && let Err(e) = self.platform.tray.apply(model).await
+                {
+                    tracing::warn!(error = %e, "tray re-apply failed");
+                }
+                false
+            }
+            TrayEvent::QuitRequested => true,
+        }
+    }
+
+    async fn on_notification(
+        &mut self,
+        event: NotificationEvent,
+        client: Option<&DaemonClient>,
+    ) -> bool {
+        match event {
+            NotificationEvent::ActionInvoked { key, action_id } => {
+                match self.alerts.target(&key, &action_id) {
+                    Some(target) => self.act(target, client).await,
+                    None => false,
+                }
+            }
+            NotificationEvent::Closed { .. } => false,
+        }
+    }
+
+    async fn next_event(
+        &mut self,
+        client: Option<&mut DaemonClient>,
+        shutdown: &CancellationToken,
+    ) -> Event {
+        let daemon = async {
+            match client {
+                Some(c) => match c.next_notification().await {
+                    Some(note) if note.method == "view.snapshot" => Event::Snapshot(
+                        serde_json::from_value::<ViewSnapshotNotification>(note.params)
+                            .ok()
+                            .map(|n| n.snapshot),
+                    ),
+                    Some(_) => Event::Snapshot(None),
+                    None => Event::DaemonGone,
+                },
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => Event::Shutdown,
+            event = daemon => event,
+            Some(e) = self.tray_rx.recv() => Event::Tray(e),
+            Some(e) = self.note_rx.recv() => Event::Notification(e),
+            Some(i) = self.intent_rx.recv() => Event::Bridge(i),
+        }
+    }
+
+    async fn session(&mut self, mut client: DaemonClient, shutdown: &CancellationToken) -> Exit {
+        loop {
+            let event = self.next_event(Some(&mut client), shutdown).await;
+            let quit = match event {
+                Event::Shutdown => return Exit::Quit,
+                Event::DaemonGone => return Exit::Disconnected,
+                Event::Snapshot(Some(s)) => {
+                    self.on_snapshot(s).await;
+                    false
+                }
+                Event::Snapshot(None) => false,
+                Event::Tray(e) => self.on_tray(e, Some(&client)).await,
+                Event::Notification(e) => self.on_notification(e, Some(&client)).await,
+                Event::Bridge(intent) => {
+                    dispatch(Some(&client), intent).await;
+                    false
+                }
+            };
+            if quit {
+                return Exit::Quit;
+            }
+        }
+    }
+
+    /// Waits out the reconnect delay while still honoring quit clicks.
+    async fn wait_offline(&mut self, delay: Duration, shutdown: &CancellationToken) -> bool {
+        let deadline = tokio::time::sleep(delay);
+        tokio::pin!(deadline);
+        loop {
+            let event = tokio::select! {
+                () = &mut deadline => return false,
+                e = self.next_event(None, shutdown) => e,
+            };
+            let quit = match event {
+                Event::Shutdown => true,
+                Event::Tray(e) => self.on_tray(e, None).await,
+                Event::Notification(e) => self.on_notification(e, None).await,
+                Event::Bridge(_) => {
+                    tracing::info!("daemon offline; view intent dropped");
+                    false
+                }
+                Event::Snapshot(_) | Event::DaemonGone => false,
+            };
+            if quit {
+                return true;
+            }
+        }
+    }
+}
+
+async fn dispatch(client: Option<&DaemonClient>, intent: ViewIntent) {
+    let Some(client) = client else {
+        tracing::info!("daemon offline; view intent dropped");
+        return;
+    };
+    let sent: Result<serde_json::Value, _> = client
+        .request("view.dispatch", &ViewDispatchParams { intent })
+        .await;
+    if let Err(e) = sent {
+        tracing::warn!(error = %e, "view.dispatch failed");
+    }
+}
+
+async fn connect(
+    platform: &ShellPlatform,
+    endpoint: &str,
+    cookie_override: Option<&str>,
+    screens: Vec<Screen>,
+) -> Result<(DaemonClient, Vec<ViewSnapshot>), ShellError> {
+    let client = DaemonClient::connect(platform.ipc.as_ref(), endpoint).await?;
+    let cookie = match cookie_override {
+        Some(c) => c.to_string(),
+        None => read_cookie(&platform.paths.state_dir())?,
+    };
+    client.hello(ClientKind::Shell, cookie).await?;
+    let initial: serde_json::Value = client
+        .request("view.subscribe", &ViewSubscribeParams { screens })
+        .await?;
+    // The daemon may return the current snapshots inline; it always pushes `view.snapshot` later.
+    let snapshots = serde_json::from_value::<Vec<ViewSnapshot>>(initial).unwrap_or_default();
+    Ok((client, snapshots))
+}
+
+/// Runs the shell until quit or `shutdown`.
+///
+/// # Errors
+/// Only configuration errors (bridge enabled without a token, bridge bind failure); daemon
+/// outages are retried, and missing tray/notification support degrades gracefully.
 pub async fn run_shell(
-    _platform: ShellPlatform,
-    _cfg: ShellConfig,
-    _shutdown: CancellationToken,
+    platform: ShellPlatform,
+    cfg: ShellConfig,
+    shutdown: CancellationToken,
 ) -> Result<(), ShellError> {
-    Err(ShellError::NotImplemented("WP-5"))
+    let brand = Brand::CURRENT;
+    let (tray_tx, tray_rx) = mpsc::channel(32);
+    let (note_tx, note_rx) = mpsc::channel(32);
+    let (intent_tx, intent_rx) = mpsc::channel(32);
+    let (snap_tx, snap_rx) = watch::channel(Snapshots::new());
+
+    let bridge_stop = shutdown.child_token();
+    let bridge_task = if cfg.enable_loopback_bridge {
+        let token = cfg
+            .bridge_token
+            .ok_or_else(|| ShellError::Bridge("bridge enabled without a token".into()))?;
+        let (info, task) = start_bridge(&token, snap_rx, intent_tx, bridge_stop.clone()).await?;
+        if let Some(sink) = &cfg.bridge_sink {
+            sink(&info).map_err(ShellError::Bridge)?;
+        }
+        tracing::info!(url = %info.url, "view bridge listening");
+        Some(task)
+    } else {
+        drop((snap_rx, intent_tx));
+        None
+    };
+
+    let (model, targets) = placeholder(&brand, true);
+    let tray_running = match platform.tray.start(model.clone(), tray_tx).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "no system tray; running headless");
+            false
+        }
+    };
+    if let Err(e) = platform.notifier.start(note_tx).await {
+        tracing::warn!(error = %e, "desktop notifications unavailable");
+    }
+
+    let endpoint = cfg
+        .endpoint
+        .clone()
+        .unwrap_or_else(|| platform.paths.daemon_socket_name());
+    let delay = cfg.reconnect_delay.unwrap_or(RECONNECT_DELAY);
+    let screens = subscribed_screens(cfg.enable_loopback_bridge);
+    let mut shell = Shell {
+        brand,
+        platform,
+        tray_running,
+        targets,
+        current_model: Some(model),
+        tray_view: None,
+        alerts: AlertTracker::default(),
+        snapshots: snap_tx,
+        tray_rx,
+        note_rx,
+        intent_rx,
+    };
+
+    loop {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        match connect(
+            &shell.platform,
+            &endpoint,
+            cfg.cookie.as_deref(),
+            screens.clone(),
+        )
+        .await
+        {
+            Ok((client, initial)) => {
+                for snapshot in initial {
+                    shell.on_snapshot(snapshot).await;
+                }
+                if let Exit::Quit = shell.session(client, &shutdown).await {
+                    break;
+                }
+                tracing::info!("daemon connection closed; reconnecting");
+            }
+            Err(e) => tracing::debug!(error = %e, "daemon not reachable"),
+        }
+        let (model, targets) = placeholder(&shell.brand, false);
+        shell.apply(model, targets).await;
+        if shell.wait_offline(delay, &shutdown).await {
+            break;
+        }
+    }
+
+    bridge_stop.cancel();
+    if let Some(task) = bridge_task {
+        let _ = task.await;
+    }
+    if shell.tray_running
+        && let Err(e) = shell.platform.tray.stop().await
+    {
+        tracing::debug!(error = %e, "tray stop failed");
+    }
+    Ok(())
 }

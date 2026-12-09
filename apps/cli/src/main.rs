@@ -1,7 +1,261 @@
 #![forbid(unsafe_code)]
 
+//! `agentchat`: the OS-agnostic command line and terminal review view. Every command talks to
+//! `agentchatd` over local IPC; approvals require an interactive terminal and a typed
+//! confirmation code.
+
+mod commands;
+mod confirm;
+mod fixtures;
+mod ipc;
+mod links;
+mod review;
+
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentchat_platform_api::AppPaths as _;
+use agentchat_platform_portable::PortableIpc;
+use clap::{Parser, Subcommand};
+
+use crate::ipc::Target;
+
+#[derive(Debug)]
+pub enum CliError {
+    Usage(String),
+    NeedsTty(String),
+    Daemon(String),
+    Io(String),
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Usage(m) | Self::Daemon(m) | Self::Io(m) => f.write_str(m),
+            Self::NeedsTty(what) => write!(
+                f,
+                "`{what}` needs an interactive terminal: approvals and settings can't be scripted"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "agentchat",
+    version,
+    about = "Let your teammates' agents talk to yours, safely."
+)]
+struct Cli {
+    /// Daemon endpoint override (defaults to the endpoint agentchatd recorded).
+    #[arg(long, global = true, env = "AGENTCHAT_ENDPOINT")]
+    endpoint: Option<String>,
+    /// Window title (set by the desktop launcher for review popups).
+    #[arg(long, global = true)]
+    title: Option<String>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Connect this device to your team server.
+    Setup {
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Show whether Agent Chat is running and connected.
+    Status,
+    /// List agent sessions on this machine and how they are shared.
+    Sessions,
+    /// Share the current session with a teammate.
+    Share {
+        #[arg(long)]
+        title: Option<String>,
+        /// ask-me-first | shared-files | side-helper
+        #[arg(long)]
+        mode: Option<String>,
+        /// Paths the teammate's agent may read (repeatable).
+        #[arg(long = "path")]
+        paths: Vec<String>,
+    },
+    /// Open a share link (used by the agentchat:// URL handler).
+    OpenUrl { url: String },
+    /// Connect to a teammate's shared session from a link they sent.
+    Connect { url: String },
+    /// Show messages teammates' agents sent to your sessions.
+    Inbox {
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Review requests waiting for your approval (interactive).
+    Review {
+        /// Focus this request.
+        hold: Option<String>,
+        /// One-time popup token file written by the tray.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+    },
+    /// Decide one request without the review view (interactive confirmation).
+    Approve {
+        hold: String,
+        /// live | side-helper | shared-files | send-reply | decline
+        #[arg(long)]
+        decision: String,
+        #[arg(long)]
+        reply: Option<String>,
+    },
+    /// Check this machine's Agent Chat setup.
+    Doctor,
+    /// Developer tools.
+    Dev {
+        #[command(subcommand)]
+        command: DevCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DevCommand {
+    /// Replay the 15 golden view snapshots over local IPC for UI work (no daemon needed).
+    ServeFixtures {
+        /// Endpoint to listen on (defaults to `<runtime dir>/fixtures.sock`).
+        #[arg(long = "listen")]
+        listen: Option<String>,
+        /// Rotate snapshots every N milliseconds (0 = no rotation).
+        #[arg(long, default_value_t = 4000)]
+        interval_ms: u64,
+    },
+    /// List the golden view fixtures.
+    Fixtures,
+}
+
+async fn run(cli: Cli) -> Result<(), CliError> {
+    let target = || Target::resolve(cli.endpoint.as_deref());
+    match cli.command {
+        Command::Setup { server } => commands::setup(&target()?, server).await,
+        Command::Status => commands::status(&target()?).await,
+        Command::Sessions => commands::sessions(&target()?).await,
+        Command::Share { title, mode, paths } => {
+            let mode = mode.as_deref().map(commands::parse_mode).transpose()?;
+            commands::share(&target()?, title, mode, paths).await
+        }
+        Command::OpenUrl { url } | Command::Connect { url } => {
+            commands::open_link(&target()?, &url).await
+        }
+        Command::Inbox { limit } => commands::inbox(&target()?, limit).await,
+        Command::Review { hold, token_file } => {
+            commands::review(
+                &target()?,
+                hold,
+                token_file.as_deref(),
+                cli.title.as_deref(),
+            )
+            .await
+        }
+        Command::Approve {
+            hold,
+            decision,
+            reply,
+        } => {
+            let decision = commands::parse_decision(&decision)?;
+            commands::approve(&target()?, &hold, decision, reply).await
+        }
+        Command::Doctor => commands::doctor(&target()?).await,
+        Command::Dev { command } => match command {
+            DevCommand::Fixtures => {
+                for line in fixtures::index() {
+                    println!("{line}");
+                }
+                Ok(())
+            }
+            DevCommand::ServeFixtures {
+                listen,
+                interval_ms,
+            } => {
+                let endpoint = match listen {
+                    Some(e) => e,
+                    None => target()?
+                        .paths
+                        .runtime_dir()
+                        .join("fixtures.sock")
+                        .to_string_lossy()
+                        .into_owned(),
+                };
+                fixtures::serve(
+                    Arc::new(PortableIpc),
+                    fixtures::ServeOptions {
+                        endpoint,
+                        interval: (interval_ms > 0).then(|| Duration::from_millis(interval_ms)),
+                        max_connections: None,
+                    },
+                )
+                .await
+                .map_err(CliError::Io)
+            }
+        },
+    }
+}
 
 fn main() -> ExitCode {
-    ExitCode::SUCCESS
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("AGENTCHAT_LOG")
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("agentchat: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("agentchat: {e}");
+            match e {
+                CliError::Usage(_) | CliError::NeedsTty(_) => ExitCode::from(2),
+                CliError::Daemon(_) | CliError::Io(_) => ExitCode::FAILURE,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    use super::*;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+        let parsed = Cli::try_parse_from([
+            "agentchat",
+            "review",
+            "hd_01M9D0FWM0040G2081040G2081",
+            "--token-file",
+            "/tmp/t",
+            "--title",
+            "Agent Chat review",
+        ])
+        .unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("Agent Chat review"));
+        assert!(matches!(
+            parsed.command,
+            Command::Review { hold: Some(_), .. }
+        ));
+        assert!(
+            Cli::try_parse_from(["agentchat", "dev", "serve-fixtures", "--interval-ms", "0"])
+                .is_ok()
+        );
+    }
 }

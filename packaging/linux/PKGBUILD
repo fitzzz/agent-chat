@@ -1,0 +1,35 @@
+# Maintainer: agent-chat contributors
+pkgname=agent-chat
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Cross-harness agent-to-agent chat for teammates' coding agents"
+arch=('x86_64' 'aarch64')
+url="https://github.com/agent-chat/agent-chat"
+license=('Apache-2.0')
+depends=('gcc-libs' 'glibc')
+optdepends=('bubblewrap: sandboxed side-helper workers'
+            'polkit: OS confirmation for approvals'
+            'gnome-keyring: Secret Service keychain'
+            'xdg-terminal-exec: review popups outside Omarchy')
+makedepends=('cargo')
+source=()
+
+build() {
+  cd "$startdir/../.."
+  cargo build --release --locked -p agentchat-daemon -p agentchat-tray -p agentchat-cli -p agentchat-mcp
+}
+
+package() {
+  cd "$startdir/../.."
+  for bin in agentchatd agentchat-tray agentchat agentchat-mcp; do
+    install -Dm0755 "target/release/$bin" "$pkgdir/usr/bin/$bin"
+  done
+  install -Dm0644 packaging/linux/agentchatd.service "$pkgdir/usr/lib/systemd/user/agentchatd.service"
+  install -Dm0644 packaging/linux/agentchat-tray.service "$pkgdir/usr/lib/systemd/user/agentchat-tray.service"
+  install -Dm0644 packaging/linux/agentchat-url-handler.desktop "$pkgdir/usr/share/applications/agentchat-url-handler.desktop"
+  install -Dm0644 packaging/linux/dev.agentchat.policy "$pkgdir/usr/share/polkit-1/actions/dev.agentchat.policy"
+  for icon in assets/icons/*.svg; do
+    install -Dm0644 "$icon" "$pkgdir/usr/share/icons/hicolor/scalable/status/$(basename "$icon")"
+  done
+  install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

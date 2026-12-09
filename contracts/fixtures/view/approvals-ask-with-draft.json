@@ -1,0 +1,53 @@
+{
+  "v": 1,
+  "rev": 5,
+  "screen": "approvals",
+  "state": {
+    "waiting": [
+      {
+        "hold": "hd_01M9D0FWM00C1G60R30C1G60R3",
+        "from_display": "Chen Wei",
+        "from_verified": true,
+        "session_title": "payments-api",
+        "intent": "ask",
+        "why_held": "draft_needs_review",
+        "text": "Which currencies does the refund endpoint support today?",
+        "draft": "USD, EUR, and GBP. JPY is behind a feature flag until the rounding fix ships.",
+        "choices": [
+          {
+            "label": "Send this draft",
+            "style": "primary",
+            "token": "v1.5.80a19b4afe4f78687e6f320f58942479"
+          },
+          {
+            "label": "Answer from shared files",
+            "style": "secondary",
+            "token": "v1.5.8b002779f70619e59405174fb06bb1cc"
+          },
+          {
+            "label": "Let a read-only helper answer",
+            "style": "secondary",
+            "token": "v1.5.63af037f45f3e267be0bf84e1070741b"
+          },
+          {
+            "label": "Pass to my session",
+            "style": "secondary",
+            "token": "v1.5.128acdc1abd52e668b5533381de91b21"
+          },
+          {
+            "label": "Decline",
+            "style": "danger",
+            "token": "v1.5.0b6aab2fe360486a01ed0932019ff39b"
+          },
+          {
+            "label": "Mute this sender",
+            "style": "subtle",
+            "token": "v1.5.7838395f0ac060f6016c83abe161c288"
+          }
+        ],
+        "received_at": 1796808000000
+      }
+    ],
+    "empty_message": "Nothing needs you right now."
+  }
+}

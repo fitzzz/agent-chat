@@ -1,16 +1,345 @@
 #![forbid(unsafe_code)]
 
-//! WP-5 Omarchy Linux v1 platform implementation (`ksni 0.3.8` SNI tray, custom `zbus 5`
-//! `org.freedesktop.Notifications` proxy, `keyring-core` + `zbus-secret-service-keyring-store`,
-//! `SO_PEERCRED` UDS, `/proc` inspector, `bwrap` sandbox, `systemd --user`, `pkcheck`).
+//! Omarchy Linux v1 platform.
+//!
+//! Always compiled (no optional dependencies): `0700`/`0600` Unix-socket IPC with `SO_PEERCRED`,
+//! the `/proc` inspector, `bwrap` sandbox, `systemd --user` lifecycle with linger, `pkcheck`
+//! presence, the floating-terminal launcher, private-file helpers, and tray icon assets.
+//!
+//! Feature `daemon`: Secret Service keychain (`keyring-core` + `zbus-secret-service-keyring-store`).
+//! Feature `desktop`: `ksni` StatusNotifierItem tray and the `zbus 5` notification client.
+//! `agentchatd` enables only `daemon` (zero tray crates); `agentchat-tray` enables `desktop`.
+
+pub mod command;
+pub mod files;
+pub mod icons;
+pub mod launcher;
+pub mod lifecycle;
+pub mod markup;
+#[cfg(feature = "desktop")]
+pub mod notifier;
+pub mod paths;
+pub mod presence;
+pub mod procfs;
+pub mod sandbox;
+#[cfg(feature = "daemon")]
+pub mod secrets;
+#[cfg(feature = "desktop")]
+pub mod tray;
+pub mod uds;
+
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use agentchat_brand::Brand;
-use agentchat_platform_api::{DaemonPlatform, PlatformError, ShellPlatform};
+use agentchat_platform_api::{
+    AppPaths as _, DaemonPlatform, Os, PlatformCapabilities, PlatformError, SecretStore,
+    ShellPlatform,
+};
+use agentchat_platform_portable::{FileSecretStore, PortablePaths, headless_capabilities};
 
-pub fn daemon_platform(_brand: &Brand) -> Result<DaemonPlatform, PlatformError> {
-    Err(PlatformError::NotImplemented("WP-5"))
+use crate::command::{CommandRunner, SystemRunner};
+use crate::launcher::{TerminalLauncher, default_terminals};
+use crate::lifecycle::SystemdLifecycle;
+use crate::presence::PkcheckPresence;
+use crate::procfs::ProcInspector;
+use crate::sandbox::BwrapSandbox;
+use crate::uds::UdsIpc;
+
+pub use crate::files::{fill_random, write_private_file};
+
+/// Where daemon secrets live.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecretBackend {
+    /// Secret Service keychain (requires the `daemon` feature).
+    Keyring,
+    /// Explicit opt-in plain files (headless SSH boxes); always reported as a warning.
+    File(PathBuf),
 }
 
-pub fn shell_platform(_brand: &Brand) -> Result<ShellPlatform, PlatformError> {
-    Err(PlatformError::NotImplemented("WP-5"))
+/// The desktop environment as seen through the session's environment variables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionEnv {
+    pub current_desktop: Option<String>,
+    pub wayland_display: Option<String>,
+    pub x11_display: Option<String>,
+    pub session_bus: bool,
+}
+
+impl SessionEnv {
+    #[must_use]
+    pub fn from_process() -> Self {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let runtime_bus =
+            var("XDG_RUNTIME_DIR").is_some_and(|d| std::path::Path::new(&d).join("bus").exists());
+        Self {
+            current_desktop: var("XDG_CURRENT_DESKTOP"),
+            wayland_display: var("WAYLAND_DISPLAY"),
+            x11_display: var("DISPLAY"),
+            session_bus: var("DBUS_SESSION_BUS_ADDRESS").is_some() || runtime_bus,
+        }
+    }
+}
+
+/// Linux capability flags for a session environment.
+#[must_use]
+pub fn capabilities(env: &SessionEnv) -> PlatformCapabilities {
+    let graphical = env.wayland_display.is_some() || env.x11_display.is_some();
+    let desktop_features = cfg!(feature = "desktop") && env.session_bus;
+    PlatformCapabilities {
+        desktop: env.current_desktop.clone(),
+        headless: !graphical,
+        has_native_tray: desktop_features,
+        has_notification_actions: desktop_features,
+        ..headless_capabilities(Os::Linux)
+    }
+}
+
+/// Builder for the Linux platform bundles.
+#[derive(Clone)]
+pub struct LinuxPlatform {
+    brand: Brand,
+    caps: PlatformCapabilities,
+    paths: PortablePaths,
+    secrets: SecretBackend,
+    runner: Arc<dyn CommandRunner>,
+    proc_root: PathBuf,
+}
+
+impl std::fmt::Debug for LinuxPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinuxPlatform")
+            .field("caps", &self.caps)
+            .field("paths", &self.paths)
+            .field("secrets", &self.secrets)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LinuxPlatform {
+    /// Real XDG directories and the current session environment. Secrets use the keychain when
+    /// the `daemon` feature is built, unless `<PREFIX>SECRET_STORE=file` opts into plain files.
+    ///
+    /// # Errors
+    /// Fails when the home directory cannot be determined.
+    pub fn new(brand: &Brand) -> Result<Self, PlatformError> {
+        let paths = paths::linux_paths(brand)?;
+        let file_opt_in = std::env::var(brand.env_var("SECRET_STORE")).is_ok_and(|v| v == "file");
+        let secrets = if cfg!(feature = "daemon") && !file_opt_in {
+            SecretBackend::Keyring
+        } else {
+            SecretBackend::File(paths.state_dir().join("secrets"))
+        };
+        Ok(Self {
+            brand: *brand,
+            caps: capabilities(&SessionEnv::from_process()),
+            paths,
+            secrets,
+            runner: Arc::new(SystemRunner),
+            proc_root: PathBuf::from("/proc"),
+        })
+    }
+
+    #[must_use]
+    pub fn with_paths(mut self, paths: PortablePaths) -> Self {
+        self.paths = paths;
+        self
+    }
+
+    #[must_use]
+    pub fn with_secrets(mut self, secrets: SecretBackend) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
+    #[must_use]
+    pub fn with_capabilities(mut self, caps: PlatformCapabilities) -> Self {
+        self.caps = caps;
+        self
+    }
+
+    #[must_use]
+    pub fn caps(&self) -> &PlatformCapabilities {
+        &self.caps
+    }
+
+    #[must_use]
+    pub fn paths(&self) -> &PortablePaths {
+        &self.paths
+    }
+
+    fn home(&self) -> PathBuf {
+        std::env::var_os("HOME").map_or_else(|| self.paths.data_dir(), PathBuf::from)
+    }
+
+    fn bin_dir() -> PathBuf {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("/usr/bin"))
+    }
+
+    fn lifecycle(&self) -> SystemdLifecycle {
+        let home = self.home();
+        let config_home =
+            std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .map_or_else(|| home.join(".local/share"), PathBuf::from);
+        let user = std::env::var("USER").unwrap_or_else(|_| {
+            files::current_euid().map_or_else(|| "0".to_string(), |u| u.to_string())
+        });
+        SystemdLifecycle::new(
+            self.brand,
+            Arc::clone(&self.runner),
+            config_home,
+            data_home,
+            user,
+            Self::bin_dir(),
+        )
+    }
+
+    fn secret_store(&self) -> Arc<dyn SecretStore> {
+        match &self.secrets {
+            #[cfg(feature = "daemon")]
+            SecretBackend::Keyring => Arc::new(secrets::KeyringSecretStore::new(
+                self.brand.reverse_dns.to_string(),
+            )),
+            #[cfg(not(feature = "daemon"))]
+            SecretBackend::Keyring => {
+                Arc::new(FileSecretStore::new(self.paths.state_dir().join("secrets")))
+            }
+            SecretBackend::File(dir) => {
+                if let Err(e) = files::ensure_private_dir(dir) {
+                    tracing::warn!(error = %e, "could not prepare private secret directory");
+                }
+                Arc::new(FileSecretStore::new(dir.clone()))
+            }
+        }
+    }
+
+    /// The daemon bundle (no desktop or tray services).
+    ///
+    /// # Errors
+    /// Fails when the current UID cannot be determined.
+    pub fn daemon(&self) -> Result<DaemonPlatform, PlatformError> {
+        let bwrap = self.runner.find("bwrap");
+        Ok(DaemonPlatform {
+            caps: self.caps.clone(),
+            paths: Arc::new(self.paths.clone()),
+            ipc: Arc::new(UdsIpc::new()?),
+            secrets: self.secret_store(),
+            processes: Arc::new(ProcInspector::with_root(
+                self.proc_root.clone(),
+                files::current_euid(),
+            )),
+            sandbox: Arc::new(BwrapSandbox::new(bwrap, self.home())),
+            lifecycle: Arc::new(self.lifecycle()),
+            presence: Arc::new(PkcheckPresence::new(
+                &self.brand,
+                PathBuf::from("/usr/share/polkit-1/actions"),
+                Arc::clone(&self.runner),
+            )),
+        })
+    }
+
+    /// The desktop shell bundle (tray + notifications with the `desktop` feature).
+    ///
+    /// # Errors
+    /// Fails when the current UID cannot be determined.
+    pub fn shell(&self) -> Result<ShellPlatform, PlatformError> {
+        let terminal = std::env::var("TERMINAL").ok();
+        let cli = Self::bin_dir()
+            .join(self.brand.bin_cli)
+            .to_string_lossy()
+            .into_owned();
+        Ok(ShellPlatform {
+            caps: self.caps.clone(),
+            paths: Arc::new(self.paths.clone()),
+            ipc: Arc::new(UdsIpc::new()?),
+            tray: self.tray_host(),
+            notifier: self.notifier(),
+            surfaces: Arc::new(TerminalLauncher::new(
+                self.brand,
+                cli,
+                default_terminals(terminal.as_deref()),
+                Arc::clone(&self.runner),
+            )),
+            lifecycle: Arc::new(self.lifecycle()),
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    fn tray_host(&self) -> Arc<dyn agentchat_platform_api::TrayHost> {
+        let theme = self.paths.data_dir().join("icons");
+        let theme_path = match icons::install_icon_theme(&self.brand, &theme) {
+            Ok(()) => theme.to_string_lossy().into_owned(),
+            Err(e) => {
+                tracing::warn!(error = %e, "tray icons not installed; using pixmaps only");
+                String::new()
+            }
+        };
+        Arc::new(tray::KsniTrayHost::new(self.brand, theme_path))
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    fn tray_host(&self) -> Arc<dyn agentchat_platform_api::TrayHost> {
+        Arc::new(agentchat_platform_portable::UnsupportedTray)
+    }
+
+    #[cfg(feature = "desktop")]
+    fn notifier(&self) -> Arc<dyn agentchat_platform_api::Notifier> {
+        Arc::new(notifier::FreedesktopNotifier::new(self.brand))
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    fn notifier(&self) -> Arc<dyn agentchat_platform_api::Notifier> {
+        Arc::new(agentchat_platform_portable::UnsupportedNotifier)
+    }
+}
+
+/// Frozen WP-0 factory: the Linux daemon bundle.
+///
+/// # Errors
+/// Fails when the home directory or current UID cannot be determined.
+pub fn daemon_platform(brand: &Brand) -> Result<DaemonPlatform, PlatformError> {
+    LinuxPlatform::new(brand)?.daemon()
+}
+
+/// Frozen WP-0 factory: the Linux desktop shell bundle.
+///
+/// # Errors
+/// Fails when the home directory or current UID cannot be determined.
+pub fn shell_platform(brand: &Brand) -> Result<ShellPlatform, PlatformError> {
+    LinuxPlatform::new(brand)?.shell()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_follow_session() {
+        let headless = capabilities(&SessionEnv::default());
+        assert_eq!(headless.os, Os::Linux);
+        assert!(headless.headless);
+        assert!(!headless.has_native_tray);
+        assert!(!headless.requires_daemon_claude_hold);
+        assert!(headless.supports_codex_control_socket);
+        assert_eq!(headless.max_local_socket_path_bytes, 108);
+        let desktop = capabilities(&SessionEnv {
+            current_desktop: Some("Hyprland".into()),
+            wayland_display: Some("wayland-1".into()),
+            x11_display: None,
+            session_bus: true,
+        });
+        assert!(!desktop.headless);
+        assert_eq!(desktop.desktop.as_deref(), Some("Hyprland"));
+        assert_eq!(desktop.has_native_tray, cfg!(feature = "desktop"));
+    }
+
+    #[test]
+    fn factories_build() {
+        assert!(daemon_platform(&Brand::CURRENT).is_ok());
+        assert!(shell_platform(&Brand::CURRENT).is_ok());
+    }
 }

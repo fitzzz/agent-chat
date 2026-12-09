@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "rev": 3,
+  "screen": "setup",
+  "state": {
+    "step": "ready",
+    "account": "Alice Moreau",
+    "server": "https://chat.example.com",
+    "device_fp": "4821 0937 5512 8846"
+  }
+}

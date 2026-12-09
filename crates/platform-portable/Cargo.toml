@@ -17,6 +17,7 @@ agentchat-brand.workspace = true
 agentchat-platform-api.workspace = true
 async-trait.workspace = true
 etcetera.workspace = true
+getrandom.workspace = true
 interprocess.workspace = true
 keyring-core.workspace = true
 open.workspace = true

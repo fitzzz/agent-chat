@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "rev": 4,
+  "screen": "approvals",
+  "state": {
+    "waiting": [],
+    "empty_message": "Nothing needs you right now."
+  }
+}

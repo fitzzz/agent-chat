@@ -16,15 +16,17 @@ workspace = true
 agentchat-brand.workspace = true
 agentchat-ipc-contract.workspace = true
 agentchat-platform-api.workspace = true
+agentchat-presenter.workspace = true
 agentchat-viewmodel.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 agentchat-testkit.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+async-trait.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

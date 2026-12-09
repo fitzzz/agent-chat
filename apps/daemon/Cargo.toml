@@ -30,14 +30,16 @@ agentchat-connector-opencode.workspace = true
 agentchat-connector-paseo.workspace = true
 agentchat-connector-t3code.workspace = true
 agentchat-engine.workspace = true
-agentchat-platform-api.workspace = true
+agentchat-platform-api = { workspace = true, features = ["conformance"] }
 agentchat-ports.workspace = true
+agentchat-protocol.workspace = true
 agentchat-server-client.workspace = true
 agentchat-store.workspace = true
 agentchat-transport.workspace = true
 agentchat-transport-iroh.workspace = true
+async-trait.workspace = true
 clap.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
