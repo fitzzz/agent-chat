@@ -28,6 +28,7 @@ pub enum CliError {
     NeedsTty(String),
     Daemon(String),
     Io(String),
+    HookBlocked { code: u8, reason: String },
 }
 
 impl std::fmt::Display for CliError {
@@ -38,6 +39,7 @@ impl std::fmt::Display for CliError {
                 f,
                 "`{what}` needs an interactive terminal: approvals and settings can't be scripted"
             ),
+            Self::HookBlocked { reason, .. } => f.write_str(reason),
         }
     }
 }
@@ -109,6 +111,13 @@ enum Command {
     },
     /// Check this machine's Agent Chat setup.
     Doctor,
+    /// Forward an agent harness lifecycle hook event to agentchatd (reads JSON from stdin).
+    Hook {
+        /// Harness identifier (for example `claude` or `claude-code`).
+        harness: String,
+        /// Hook event name (for example `PreToolUse`, `SessionStart`, `UserPromptSubmit`, `Stop`).
+        event: String,
+    },
     /// Developer tools.
     Dev {
         #[command(subcommand)]
@@ -163,6 +172,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             commands::approve(&target()?, &hold, decision, reply).await
         }
         Command::Doctor => commands::doctor(&target()?).await,
+        Command::Hook { harness, event } => commands::hook(&target()?, harness, event).await,
         Command::Dev { command } => match command {
             DevCommand::Fixtures => {
                 for line in fixtures::index() {
@@ -219,11 +229,17 @@ fn main() -> ExitCode {
     };
     match runtime.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(CliError::HookBlocked { code, reason }) => {
+            eprintln!("{reason}");
+            ExitCode::from(code)
+        }
         Err(e) => {
             eprintln!("agentchat: {e}");
             match e {
                 CliError::Usage(_) | CliError::NeedsTty(_) => ExitCode::from(2),
-                CliError::Daemon(_) | CliError::Io(_) => ExitCode::FAILURE,
+                CliError::Daemon(_) | CliError::Io(_) | CliError::HookBlocked { .. } => {
+                    ExitCode::FAILURE
+                }
             }
         }
     }
@@ -257,5 +273,11 @@ mod tests {
             Cli::try_parse_from(["agentchat", "dev", "serve-fixtures", "--interval-ms", "0"])
                 .is_ok()
         );
+        let hook = Cli::try_parse_from(["agentchat", "hook", "claude", "PreToolUse"]).unwrap();
+        assert!(matches!(
+            hook.command,
+            Command::Hook { ref harness, ref event }
+                if harness == "claude" && event == "PreToolUse"
+        ));
     }
 }

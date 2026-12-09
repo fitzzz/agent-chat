@@ -1,15 +1,48 @@
-//! Connecting to `agentchatd` as an interactive CLI (or as a one-time review popup).
+//! Connecting to `agentchatd` as an interactive CLI, a one-time review popup, or a harness hook.
 
+use std::collections::BTreeMap;
 use std::io::IsTerminal as _;
 
 use agentchat_brand::Brand;
-use agentchat_ipc_contract::{ClientKind, HelloParams, IPC_VERSION};
+use agentchat_ipc_contract::{ClientKind, HelloParams, IPC_VERSION, ShimContext};
 use agentchat_platform_api::AppPaths as _;
 use agentchat_platform_portable::{PortableIpc, PortablePaths, discover_endpoint};
 use agentchat_shell::client::{DaemonClient, read_cookie};
 use agentchat_viewmodel::VIEW_CONTRACT_VERSION;
 
 use crate::CliError;
+
+/// Allowlisted environment markers forwarded to the daemon's `SessionGraph` for session binding.
+pub const MARKER_ALLOWLIST: &[&str] = &[
+    "HC_TERMINAL_ID",
+    "HERDR_PANE_ID",
+    "HERDR_ENV",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_SANDBOX",
+    "OPENCODE",
+    "PASEO_AGENT_ID",
+    "T3CODE_THREAD_ID",
+    "TERM_PROGRAM",
+];
+
+/// Captures working directory and allowlisted environment markers for `SessionGraph` binding.
+#[must_use]
+pub fn shim_context(lookup: impl Fn(&str) -> Option<String>, cwd: Option<String>) -> ShimContext {
+    let markers: BTreeMap<String, String> = MARKER_ALLOWLIST
+        .iter()
+        .filter_map(|name| lookup(name).map(|v| ((*name).to_string(), v)))
+        .filter(|(_, v)| !v.is_empty() && v.len() <= 256)
+        .collect();
+    ShimContext { cwd, markers }
+}
+
+fn process_shim_context() -> ShimContext {
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    shim_context(|k| std::env::var(k).ok(), cwd)
+}
 
 /// Where and how to reach the daemon.
 #[derive(Clone, Debug)]
@@ -53,14 +86,7 @@ pub fn require_tty(what: &str) -> Result<(), CliError> {
     }
 }
 
-/// Connects and handshakes. A popup token switches the client kind to `Popup`.
-///
-/// # Errors
-/// Daemon unreachable or handshake refused.
-pub async fn connect(
-    target: &Target,
-    popup_token: Option<String>,
-) -> Result<DaemonClient, CliError> {
+async fn connect_and_cookie(target: &Target) -> Result<(DaemonClient, String), CliError> {
     let client = DaemonClient::connect(&PortableIpc, &target.endpoint)
         .await
         .map_err(|e| CliError::Daemon(format!("{e} (is agentchatd running?)")))?;
@@ -70,6 +96,18 @@ pub async fn connect(
             read_cookie(&target.paths.state_dir()).map_err(|e| CliError::Daemon(e.to_string()))?
         }
     };
+    Ok((client, cookie))
+}
+
+/// Connects and handshakes. A popup token switches the client kind to `Popup`.
+///
+/// # Errors
+/// Daemon unreachable or handshake refused.
+pub async fn connect(
+    target: &Target,
+    popup_token: Option<String>,
+) -> Result<DaemonClient, CliError> {
+    let (client, cookie) = connect_and_cookie(target).await?;
     let client_kind = if popup_token.is_some() {
         ClientKind::Popup
     } else {
@@ -83,7 +121,28 @@ pub async fn connect(
             cookie,
             popup_token,
             tty: is_tty(),
-            shim: None,
+            shim: (client_kind == ClientKind::Cli).then(process_shim_context),
+        })
+        .await
+        .map_err(|e| CliError::Daemon(e.to_string()))?;
+    Ok(client)
+}
+
+/// Connects and handshakes as `ClientKind::Hook` for harness lifecycle callbacks.
+///
+/// # Errors
+/// Daemon unreachable or handshake refused.
+pub async fn connect_hook(target: &Target) -> Result<DaemonClient, CliError> {
+    let (client, cookie) = connect_and_cookie(target).await?;
+    client
+        .hello_with(&HelloParams {
+            client: ClientKind::Hook,
+            ipc_version: IPC_VERSION,
+            view_contract: None,
+            cookie,
+            popup_token: None,
+            tty: false,
+            shim: Some(process_shim_context()),
         })
         .await
         .map_err(|e| CliError::Daemon(e.to_string()))?;

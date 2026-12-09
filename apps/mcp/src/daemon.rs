@@ -34,9 +34,18 @@ pub const MARKER_ALLOWLIST: &[&str] = &[
     "TERM_PROGRAM",
 ];
 
+/// Returns `true` only for read-only, idempotent IPC methods safe to auto-retry once after an
+/// ambiguous connection drop. Mutating methods (`mcp.ask`, `mcp.reply`, `mcp.share_session`,
+/// `mcp.inbox`) must never be blindly re-sent because the daemon may have already applied them.
+#[must_use]
+pub fn is_idempotent_method(method: &str) -> bool {
+    matches!(method, "mcp.find_peer" | "mcp.status" | "daemon.status")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DaemonError {
     Unavailable(String),
+    DisconnectedUncertain { method: String, detail: String },
     Rejected { code: i32, message: String },
     Protocol(String),
 }
@@ -45,6 +54,10 @@ impl std::fmt::Display for DaemonError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unavailable(m) => write!(f, "agentchatd is not reachable: {m}"),
+            Self::DisconnectedUncertain { method, detail } => write!(
+                f,
+                "agentchatd disconnected during `{method}` ({detail}); the request may already have been applied — check `status` or `inbox` before retrying"
+            ),
             Self::Rejected { code, message } => write!(f, "agentchatd refused ({code}): {message}"),
             Self::Protocol(m) => write!(f, "unexpected reply from agentchatd: {m}"),
         }
@@ -227,23 +240,39 @@ impl DaemonClient {
         Ok(conn)
     }
 
-    /// Calls `method`, connecting (and handshaking) on first use and once more after a drop.
+    /// Calls `method`, connecting (and handshaking) on first use.
+    ///
+    /// Only idempotent read-only methods (`mcp.find_peer`, `mcp.status`, `daemon.status`) are
+    /// auto-retried once after a connection drop; mutating methods surface
+    /// [`DaemonError::DisconnectedUncertain`] instead of risking duplicate side effects.
     ///
     /// # Errors
-    /// The daemon is unreachable, refuses the call, or replies with garbage.
+    /// The daemon is unreachable, disconnects mid-call on a mutating method, refuses the call, or
+    /// replies with garbage.
     pub async fn call<P: Serialize>(&self, method: &str, params: &P) -> Result<Value, DaemonError> {
         let params =
             serde_json::to_value(params).map_err(|e| DaemonError::Protocol(e.to_string()))?;
         let mut guard = self.conn.lock().await;
-        for attempt in 0..2 {
+        let max_attempts = if is_idempotent_method(method) { 2 } else { 1 };
+        for attempt in 0..max_attempts {
             if guard.is_none() {
                 *guard = Some(self.open().await?);
             }
             let Some(conn) = guard.as_mut() else { continue };
             match self.round_trip(conn, method, params.clone()).await {
-                Err(DaemonError::Unavailable(m)) if attempt == 0 => {
-                    tracing::debug!(%m, "daemon connection dropped; reconnecting");
+                Err(DaemonError::Unavailable(m)) => {
                     *guard = None;
+                    if attempt + 1 < max_attempts {
+                        tracing::debug!(%method, %m, "daemon connection dropped; retrying idempotent call");
+                        continue;
+                    }
+                    if !is_idempotent_method(method) {
+                        return Err(DaemonError::DisconnectedUncertain {
+                            method: method.to_string(),
+                            detail: m,
+                        });
+                    }
+                    return Err(DaemonError::Unavailable(m));
                 }
                 Err(DaemonError::Protocol(m)) => {
                     *guard = None;
@@ -258,7 +287,49 @@ impl DaemonClient {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use agentchat_platform_portable::PortableIpc;
+    use serde_json::json;
+
     use super::*;
+
+    fn temp_target(label: &str) -> (std::path::PathBuf, DaemonTarget) {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "agentchat-mcp-daemon-{label}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let endpoint = dir.join("d.sock").to_string_lossy().into_owned();
+        let cookie_path = dir.join("ipc.cookie");
+        std::fs::write(&cookie_path, [0x2a_u8; 32]).unwrap();
+        let target = DaemonTarget {
+            ipc: Arc::new(PortableIpc),
+            endpoint,
+            cookie_path,
+            shim: ShimContext::default(),
+        };
+        (dir, target)
+    }
+
+    async fn read_json_line(
+        lines: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<Box<dyn IpcStream>>>>,
+    ) -> Option<Value> {
+        lines
+            .next_line()
+            .await
+            .ok()
+            .flatten()
+            .map(|l| serde_json::from_str(&l).unwrap())
+    }
+
+    async fn reply_ok(w: &mut tokio::io::WriteHalf<Box<dyn IpcStream>>, id: &Value, result: Value) {
+        let resp = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+        w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+    }
 
     #[test]
     fn shim_context_only_forwards_allowlisted_markers() {
@@ -281,5 +352,136 @@ mod tests {
     fn cookie_encoding() {
         assert_eq!(cookie_string(&[1, 2]), "0102");
         assert_eq!(cookie_string("AB".repeat(32).as_bytes()), "ab".repeat(32));
+    }
+
+    #[test]
+    fn idempotent_method_allowlist() {
+        for m in ["mcp.find_peer", "mcp.status", "daemon.status"] {
+            assert!(is_idempotent_method(m), "{m} should be idempotent");
+        }
+        for m in [
+            "mcp.ask",
+            "mcp.reply",
+            "mcp.share_session",
+            "mcp.inbox",
+            "share.set_mode",
+            "unknown.method",
+        ] {
+            assert!(!is_idempotent_method(m), "{m} must not auto-retry");
+        }
+    }
+
+    #[tokio::test]
+    async fn idempotent_methods_auto_retry_once_on_disconnect() {
+        for method in ["mcp.find_peer", "mcp.status", "daemon.status"] {
+            let (dir, target) = temp_target("retry-ok");
+            let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+            let method_owned = method.to_string();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_srv = Arc::clone(&attempts);
+            let server = tokio::spawn(async move {
+                // Connection 1: accept hello, read method call, drop connection without replying.
+                let conn1 = listener.accept().await.unwrap();
+                let (r1, mut w1) = tokio::io::split(conn1.stream);
+                let mut l1 = BufReader::new(r1).lines();
+                let hello1 = read_json_line(&mut l1).await.unwrap();
+                assert_eq!(hello1["method"], "daemon.hello");
+                reply_ok(
+                    &mut w1,
+                    &hello1["id"],
+                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": null }),
+                )
+                .await;
+                let call1 = read_json_line(&mut l1).await.unwrap();
+                assert_eq!(call1["method"], method_owned);
+                attempts_srv.fetch_add(1, Ordering::SeqCst);
+                drop((l1, w1));
+
+                // Connection 2: retry succeeds.
+                let conn2 = listener.accept().await.unwrap();
+                let (r2, mut w2) = tokio::io::split(conn2.stream);
+                let mut l2 = BufReader::new(r2).lines();
+                let hello2 = read_json_line(&mut l2).await.unwrap();
+                reply_ok(
+                    &mut w2,
+                    &hello2["id"],
+                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": null }),
+                )
+                .await;
+                let call2 = read_json_line(&mut l2).await.unwrap();
+                assert_eq!(call2["method"], method_owned);
+                attempts_srv.fetch_add(1, Ordering::SeqCst);
+                reply_ok(&mut w2, &call2["id"], json!({ "ok": true })).await;
+            });
+
+            let client = DaemonClient::new(target);
+            let res = client.call(method, &json!({})).await.unwrap();
+            assert_eq!(res["ok"], true);
+            server.await.unwrap();
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn mutating_methods_never_auto_retry_on_ambiguous_disconnect() {
+        for method in ["mcp.ask", "mcp.reply", "mcp.share_session", "mcp.inbox"] {
+            let (dir, target) = temp_target("no-retry");
+            let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+            let method_owned = method.to_string();
+            let mutating_calls = Arc::new(AtomicUsize::new(0));
+            let mutating_calls_srv = Arc::clone(&mutating_calls);
+            let server = tokio::spawn(async move {
+                // Connection 1: accept hello, read mutating call, drop connection mid-call.
+                let conn1 = listener.accept().await.unwrap();
+                let (r1, mut w1) = tokio::io::split(conn1.stream);
+                let mut l1 = BufReader::new(r1).lines();
+                let hello1 = read_json_line(&mut l1).await.unwrap();
+                reply_ok(
+                    &mut w1,
+                    &hello1["id"],
+                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": null }),
+                )
+                .await;
+                let call1 = read_json_line(&mut l1).await.unwrap();
+                assert_eq!(call1["method"], method_owned);
+                mutating_calls_srv.fetch_add(1, Ordering::SeqCst);
+                drop((l1, w1));
+
+                // Connection 2: must ONLY be opened by the subsequent `daemon.status` check, never
+                // by an automatic retry of the mutating method.
+                let conn2 = listener.accept().await.unwrap();
+                let (r2, mut w2) = tokio::io::split(conn2.stream);
+                let mut l2 = BufReader::new(r2).lines();
+                let hello2 = read_json_line(&mut l2).await.unwrap();
+                reply_ok(
+                    &mut w2,
+                    &hello2["id"],
+                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": null }),
+                )
+                .await;
+                let call2 = read_json_line(&mut l2).await.unwrap();
+                assert_eq!(
+                    call2["method"], "daemon.status",
+                    "mutating method {method_owned} must not be retried"
+                );
+                reply_ok(&mut w2, &call2["id"], json!({ "running": true })).await;
+            });
+
+            let client = DaemonClient::new(target);
+            let err = client.call(method, &json!({})).await.unwrap_err();
+            assert!(
+                matches!(&err, DaemonError::DisconnectedUncertain { method: m, .. } if m == method),
+                "unexpected error for {method}: {err:?}"
+            );
+            assert!(err.to_string().contains("may already have been applied"));
+            assert_eq!(mutating_calls.load(Ordering::SeqCst), 1);
+
+            // Subsequent read-only call cleanly reconnects on a fresh connection.
+            let status = client.call("daemon.status", &json!({})).await.unwrap();
+            assert_eq!(status["running"], true);
+            server.await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

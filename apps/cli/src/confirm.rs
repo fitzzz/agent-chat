@@ -1,40 +1,101 @@
-//! Typed confirmation codes for approvals from the CLI.
+//! Daemon-issued typed confirmation codes for approvals from the CLI.
 //!
-//! Approvals from a terminal require (1) a real TTY and (2) typing a short code shown on screen,
-//! so a request can't be approved by a piped script or by an agent writing to stdin. The code is
-//! derived from the hold id (Crockford base32, last four characters) so `agentchatd` can verify
-//! `ApprovalDecideParams.confirm_code` without extra round trips; it is a deliberate-intent check,
-//! not a secret. OS-level presence (polkit) is enforced by the daemon when installed.
+//! Approvals from a terminal (`ClientKind::Cli`) require (1) a real TTY and (2) typing the
+//! 6-digit confirmation code minted by `agentchatd` on the pending [`ApprovalCard`], so a request
+//! can't be approved by a piped script or by an agent writing to stdin. OS-level presence (polkit)
+//! is also enforced by the daemon when installed.
 
-use agentchat_protocol::HoldId;
+use agentchat_viewmodel::ApprovalCard;
 
-/// Length of the confirmation code.
-pub const CODE_LEN: usize = 4;
+/// Length of the daemon-issued confirmation code (6 ASCII digits).
+pub const CODE_LEN: usize = 6;
 
+const CHIP_PREFIX: &str = "confirm code ";
+
+/// Extracts the daemon-issued 6-digit confirmation code from a pending [`ApprovalCard`].
+///
+/// The daemon attaches a non-severe chip labeled `"confirm code NNNNNN"` to every pending hold.
 #[must_use]
-pub fn confirm_code(hold: &HoldId) -> String {
-    let s = hold.as_str();
-    s[s.len().saturating_sub(CODE_LEN)..].to_ascii_uppercase()
+pub fn extract_confirm_code(card: &ApprovalCard) -> Option<String> {
+    card.risk_chips.iter().find_map(|chip| {
+        if chip.severe {
+            return None;
+        }
+        let code = chip.label.trim().strip_prefix(CHIP_PREFIX)?.trim();
+        (code.len() == CODE_LEN && code.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| code.to_string())
+    })
 }
 
-/// Case-insensitive, whitespace-tolerant comparison of typed input with the code.
+/// Whitespace-tolerant comparison of typed input with the daemon-issued confirmation code.
 #[must_use]
 pub fn matches(typed: &str, code: &str) -> bool {
-    typed.trim().eq_ignore_ascii_case(code)
+    !code.is_empty() && typed.trim() == code
 }
 
 #[cfg(test)]
 mod tests {
+    use agentchat_policy::HoldReason;
+    use agentchat_protocol::{HoldId, Intent, Timestamp};
+    use agentchat_viewmodel::RiskChip;
+
     use super::*;
 
+    fn card_with_chips(risk_chips: Vec<RiskChip>) -> ApprovalCard {
+        ApprovalCard {
+            hold: HoldId::from_timestamp_and_random(1, [9; 10]),
+            from_display: "Bob".into(),
+            from_verified: true,
+            session_title: "payments-api".into(),
+            intent: Intent::Ask,
+            why_held: HoldReason::AskMeFirstMode,
+            text: "hi".into(),
+            risk_chips,
+            draft: None,
+            choices: Vec::new(),
+            received_at: Timestamp(1),
+        }
+    }
+
     #[test]
-    fn code_is_stable_and_short() {
-        let hold = HoldId::from_timestamp_and_random(1, [9; 10]);
-        let code = confirm_code(&hold);
-        assert_eq!(code.len(), CODE_LEN);
-        assert_eq!(code, confirm_code(&hold));
-        assert!(hold.as_str().to_ascii_uppercase().ends_with(&code));
-        assert!(matches(&format!(" {} ", code.to_lowercase()), &code));
-        assert!(!matches("0000", &code) || code == "0000");
+    fn extracts_daemon_six_digit_code_from_non_severe_chip() {
+        let card = card_with_chips(vec![
+            RiskChip {
+                label: "May contain secrets".into(),
+                severe: true,
+            },
+            RiskChip {
+                label: "confirm code 042918".into(),
+                severe: false,
+            },
+        ]);
+        assert_eq!(extract_confirm_code(&card).as_deref(), Some("042918"));
+        assert!(matches(" 042918\n", "042918"));
+        assert!(!matches("042919", "042918"));
+        assert!(!matches("", ""));
+    }
+
+    #[test]
+    fn ignores_severe_or_malformed_chips_and_missing_codes() {
+        let severe_spoof = card_with_chips(vec![RiskChip {
+            label: "confirm code 123456".into(),
+            severe: true,
+        }]);
+        assert_eq!(extract_confirm_code(&severe_spoof), None);
+
+        let wrong_len = card_with_chips(vec![RiskChip {
+            label: "confirm code 1234".into(),
+            severe: false,
+        }]);
+        assert_eq!(extract_confirm_code(&wrong_len), None);
+
+        let non_digit = card_with_chips(vec![RiskChip {
+            label: "confirm code 12345a".into(),
+            severe: false,
+        }]);
+        assert_eq!(extract_confirm_code(&non_digit), None);
+
+        let empty = card_with_chips(Vec::new());
+        assert_eq!(extract_confirm_code(&empty), None);
     }
 }
