@@ -206,13 +206,23 @@ impl LinuxPlatform {
             )),
             #[cfg(not(feature = "daemon"))]
             SecretBackend::Keyring => {
-                Arc::new(FileSecretStore::new(self.paths.state_dir().join("secrets")))
+                let dir = self.paths.state_dir().join("secrets");
+                if let Err(e) = files::ensure_private_dir(&dir) {
+                    tracing::warn!(error = %e, "could not prepare private secret directory");
+                }
+                Arc::new(FileSecretStore::with_private_writer(
+                    dir,
+                    Arc::new(files::write_private_file),
+                ))
             }
             SecretBackend::File(dir) => {
                 if let Err(e) = files::ensure_private_dir(dir) {
                     tracing::warn!(error = %e, "could not prepare private secret directory");
                 }
-                Arc::new(FileSecretStore::new(dir.clone()))
+                Arc::new(FileSecretStore::with_private_writer(
+                    dir.clone(),
+                    Arc::new(files::write_private_file),
+                ))
             }
         }
     }
@@ -341,5 +351,37 @@ mod tests {
     fn factories_build() {
         assert!(daemon_platform(&Brand::CURRENT).is_ok());
         assert!(shell_platform(&Brand::CURRENT).is_ok());
+    }
+
+    #[tokio::test]
+    async fn file_secret_store_enforces_0700_dir_and_0600_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let secret_dir = root.path().join("secrets");
+        let daemon = LinuxPlatform::new(&Brand::CURRENT)
+            .unwrap()
+            .with_paths(PortablePaths::rooted(root.path()))
+            .with_secrets(SecretBackend::File(secret_dir.clone()))
+            .daemon()
+            .unwrap();
+        daemon
+            .secrets
+            .put("device_secret", b"top-secret")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&secret_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let entry = std::fs::read_dir(&secret_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            entry.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

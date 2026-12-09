@@ -11,19 +11,86 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
-      - run: mise run verify
-      - run: cargo check --locked -p agentchat-server --no-default-features --features postgres,redis
+      - name: Install apps/server web dependencies
+        working-directory: apps/server
+        run: npm ci
+      - name: Run repository verification gate (with web checks required)
+        env:
+          AGENTCHAT_REQUIRE_WEB: "1"
+        run: mise run verify
+
+  server-postgres-valkey:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agentchat
+          POSTGRES_PASSWORD: agentchat
+          POSTGRES_DB: agentchat
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      valkey:
+        image: valkey/valkey:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - name: Test and build server with production postgres+redis features
+        run: |
+          cargo test --locked -p agentchat-server --no-default-features --features postgres,redis --lib
+          cargo build --locked -p agentchat-server --no-default-features --features postgres,redis
+      - name: Run migrations and live smoke test against PostgreSQL and Valkey
+        env:
+          APP_ENV: testing
+          APP_DEBUG: "false"
+          APP_URL: http://127.0.0.1:18080
+          APP_KEY: base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+          SERVER_HOST: 127.0.0.1
+          SERVER_PORT: "18080"
+          DB_CONNECTION: postgres
+          DATABASE_URL: postgres://agentchat:agentchat@127.0.0.1:5432/agentchat
+          REDIS_URL: redis://127.0.0.1:6379
+          AGENTCHAT_HUB: redis
+          CACHE_STORE: redis
+          SESSION_DRIVER: redis
+          AGENTCHAT_ALLOW_INSECURE_HTTP: "true"
+        run: |
+          set -euo pipefail
+          ./target/debug/agentchat-server migrate --force
+          ./target/debug/agentchat-server &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18080/up | grep -q "ok"; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18080/up | grep -q "ok"
+          curl -fsS http://127.0.0.1:18080/.well-known/agent-chat | grep -q '"supports_ws_relay":true'
 
   macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
-      - run: cargo nextest run --locked -p agentchat-platform-portable -p agentchat-platform-macos -p agentchat-cli -p agentchat-mcp
+      - run: cargo nextest run --locked -p agentchat-platform-portable -p agentchat-platform-macos -p agentchat-daemon -p agentchat-tray -p agentchat-cli -p agentchat-mcp
 
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
-      - run: cargo nextest run --locked -p agentchat-platform-portable -p agentchat-platform-windows -p agentchat-cli -p agentchat-mcp
+      - run: cargo nextest run --locked -p agentchat-platform-portable -p agentchat-platform-windows -p agentchat-daemon -p agentchat-tray -p agentchat-cli -p agentchat-mcp

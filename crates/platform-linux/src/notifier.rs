@@ -80,8 +80,44 @@ impl Ids {
 
     fn remove_id(&mut self, id: u32) -> Option<String> {
         let key = self.by_id.remove(&id)?;
-        self.by_key.remove(&key);
+        if self.by_key.get(&key) == Some(&id) {
+            self.by_key.remove(&key);
+        }
         Some(key)
+    }
+}
+
+fn is_unknown_notification_method_error(name: &str, msg: Option<&str>) -> bool {
+    if name == "org.freedesktop.DBus.Error.InvalidArgs" {
+        return true;
+    }
+    let name_lc = name.to_ascii_lowercase();
+    if name_lc.contains("unknownnotification")
+        || name_lc.contains("invalidnotification")
+        || name_lc.contains("notfound")
+    {
+        return true;
+    }
+    if let Some(m) = msg {
+        let m_lc = m.to_ascii_lowercase();
+        if m_lc.contains("unknown notification")
+            || m_lc.contains("invalid notification")
+            || m_lc.contains("notification not found")
+            || m_lc.contains("no such notification")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_unknown_notification_error(e: &zbus::Error) -> bool {
+    match e {
+        zbus::Error::MethodError(name, msg, _) => {
+            is_unknown_notification_method_error(name.as_str(), msg.as_deref())
+        }
+        zbus::Error::FDO(fdo) => matches!(**fdo, zbus::fdo::Error::InvalidArgs(_)),
+        _ => false,
     }
 }
 
@@ -283,12 +319,18 @@ impl Notifier for FreedesktopNotifier {
     async fn dismiss(&self, key: &str) -> Result<(), PlatformError> {
         let id = self.ids().by_key.get(key).copied();
         let Some(id) = id else { return Ok(()) };
-        self.ids().remove_id(id);
-        self.proxy()
-            .await?
-            .close_notification(id)
-            .await
-            .map_err(|e| dbus_err("CloseNotification", &e))
+        let proxy = self.proxy().await?;
+        match proxy.close_notification(id).await {
+            Ok(()) => {
+                self.ids().remove_id(id);
+                Ok(())
+            }
+            Err(e) if is_unknown_notification_error(&e) => {
+                self.ids().remove_id(id);
+                Ok(())
+            }
+            Err(e) => Err(dbus_err("CloseNotification", &e)),
+        }
     }
 }
 
@@ -318,5 +360,36 @@ mod tests {
         assert_eq!(ids.remove_id(9).as_deref(), Some("hold-a"));
         assert!(ids.by_key.is_empty());
         assert_eq!(ids.remove_id(77), None);
+    }
+
+    #[test]
+    fn unknown_notification_error_classification() {
+        assert!(is_unknown_notification_method_error(
+            "org.freedesktop.DBus.Error.InvalidArgs",
+            Some("id not found"),
+        ));
+        assert!(is_unknown_notification_method_error(
+            "org.freedesktop.Notifications.Error.UnknownNotification",
+            None,
+        ));
+        assert!(is_unknown_notification_method_error(
+            "org.freedesktop.DBus.Error.Failed",
+            Some("Unknown notification 42"),
+        ));
+        // Transient D-Bus errors must keep the stored ID for retry.
+        assert!(!is_unknown_notification_method_error(
+            "org.freedesktop.DBus.Error.NoReply",
+            Some("Did not receive a reply"),
+        ));
+        assert!(!is_unknown_notification_method_error(
+            "org.freedesktop.DBus.Error.Failed",
+            Some("temporary daemon busy"),
+        ));
+        assert!(is_unknown_notification_error(&zbus::Error::FDO(Box::new(
+            zbus::fdo::Error::InvalidArgs("unknown id".into()),
+        ))));
+        assert!(!is_unknown_notification_error(&zbus::Error::FDO(Box::new(
+            zbus::fdo::Error::Failed("transient".into()),
+        ))));
     }
 }

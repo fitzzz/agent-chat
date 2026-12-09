@@ -1,9 +1,13 @@
 //! Explicit opt-in plain-file secret store for headless boxes without an OS keychain.
 //!
 //! It always reports [`SecretStoreStatus::PlainFileWarning`] so `doctor`, the tray, and the web
-//! dashboard can keep the weaker storage visible.
+//! dashboard can keep the weaker storage visible. OS platform crates inject a [`PrivateFileWriter`]
+//! so secret directories (`0700`) and secret files (`0600`) are created with owner-only
+//! permissions while keeping `platform-portable` free of OS conditionals (Rule A6).
 
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentchat_platform_api::{PlatformError, SecretStore, SecretStoreStatus};
@@ -14,15 +18,39 @@ use crate::entropy::to_hex;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug)]
+/// Callback injected by an OS crate to write a secret file atomically with owner-only permissions
+/// (`0700` parent directory and `0600` file on Unix/macOS).
+pub type PrivateFileWriter = Arc<dyn Fn(&Path, &[u8]) -> Result<(), PlatformError> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct FileSecretStore {
     dir: PathBuf,
+    writer: Option<PrivateFileWriter>,
+}
+
+impl fmt::Debug for FileSecretStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileSecretStore")
+            .field("dir", &self.dir)
+            .field("has_private_writer", &self.writer.is_some())
+            .finish()
+    }
 }
 
 impl FileSecretStore {
     #[must_use]
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self { dir, writer: None }
+    }
+
+    /// Creates a file secret store that delegates every write to an OS-specific owner-only file
+    /// writer (`0700` directory + `0600` atomic file on Unix/macOS).
+    #[must_use]
+    pub fn with_private_writer(dir: PathBuf, writer: PrivateFileWriter) -> Self {
+        Self {
+            dir,
+            writer: Some(writer),
+        }
     }
 
     #[must_use]
@@ -64,6 +92,9 @@ impl SecretStore for FileSecretStore {
 
     async fn put(&self, key: &str, value: &[u8]) -> Result<(), PlatformError> {
         let path = self.path_for(key)?;
+        if let Some(writer) = &self.writer {
+            return writer(&path, value);
+        }
         tokio::fs::create_dir_all(&self.dir)
             .await
             .map_err(|e| io("create secret directory", &e))?;
@@ -94,6 +125,8 @@ impl SecretStore for FileSecretStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     #[tokio::test]
@@ -130,5 +163,33 @@ mod tests {
         store.delete("../../escape").await.unwrap();
         assert_eq!(store.get("../../escape").await.unwrap(), None);
         assert!(store.put("", b"x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn private_writer_is_used_for_every_put() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let store = FileSecretStore::with_private_writer(
+            dir.path().join("priv"),
+            Arc::new(move |path, bytes| {
+                calls_cb.fetch_add(1, Ordering::SeqCst);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| io("mkdir", &e))?;
+                }
+                std::fs::write(path, bytes).map_err(|e| io("write", &e))
+            }),
+        );
+        store.put("token", b"secret-bytes").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store
+                .get("token")
+                .await
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"secret-bytes".as_slice())
+        );
     }
 }
