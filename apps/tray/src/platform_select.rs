@@ -21,3 +21,20 @@ pub fn fill_random(buf: &mut [u8]) -> Result<(), PlatformError> {
 pub fn write_private_file(path: &std::path::Path, contents: &[u8]) -> Result<(), PlatformError> {
     os::write_private_file(path, contents)
 }
+
+/// Resolves when the service manager asks the tray to stop (SIGTERM on Unix, Ctrl-C everywhere).
+pub async fn terminate_requested() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut term) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}

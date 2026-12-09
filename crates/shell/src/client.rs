@@ -126,10 +126,6 @@ impl DaemonClient {
         params: &P,
     ) -> Result<R, ShellError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        if let Ok(mut map) = self.pending.lock() {
-            map.insert(id, tx);
-        }
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id,
@@ -139,14 +135,22 @@ impl DaemonClient {
         let mut line =
             serde_json::to_string(&request).map_err(|e| ShellError::Ipc(e.to_string()))?;
         line.push('\n');
-        {
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(id, tx);
+        }
+        let write_result = {
             let mut w = self.writer.lock().await;
-            w.write_all(line.as_bytes())
-                .await
-                .map_err(|e| ShellError::Ipc(format!("send {method}: {e}")))?;
-            w.flush()
-                .await
-                .map_err(|e| ShellError::Ipc(e.to_string()))?;
+            match w.write_all(line.as_bytes()).await {
+                Ok(()) => w.flush().await.map_err(|e| ShellError::Ipc(e.to_string())),
+                Err(e) => Err(ShellError::Ipc(format!("send {method}: {e}"))),
+            }
+        };
+        if let Err(err) = write_result {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
+            }
+            return Err(err);
         }
         let response = rx.await.map_err(|_| {
             ShellError::Ipc(format!("daemon closed the connection during {method}"))

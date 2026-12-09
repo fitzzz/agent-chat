@@ -11,7 +11,7 @@ use agentchat_platform_api::{AutostartStatus, Lifecycle, PlatformError};
 use async_trait::async_trait;
 
 use crate::command::CommandRunner;
-use crate::files::write_private_file;
+use crate::files::write_user_file;
 
 /// `systemd --user` unit for the headless daemon (`default.target`, survives logout with linger).
 #[must_use]
@@ -29,9 +29,6 @@ pub fn daemon_unit(brand: &Brand, exec: &str) -> String {
          Restart=on-failure\n\
          RestartSec=2\n\
          NoNewPrivileges=yes\n\
-         PrivateTmp=yes\n\
-         ProtectSystem=strict\n\
-         ReadWritePaths=%h %t\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
@@ -194,11 +191,11 @@ impl Lifecycle for SystemdLifecycle {
         let [daemon, tray] = self.units();
         if enabled {
             let dir = self.unit_dir();
-            write_private_file(
+            write_user_file(
                 &dir.join(&daemon),
                 daemon_unit(&self.brand, &self.exec(self.brand.bin_daemon)).as_bytes(),
             )?;
-            write_private_file(
+            write_user_file(
                 &dir.join(&tray),
                 tray_unit(&self.brand, &self.exec(self.brand.bin_tray)).as_bytes(),
             )?;
@@ -219,7 +216,7 @@ impl Lifecycle for SystemdLifecycle {
         }
         let file = self.desktop_file();
         let entry = url_handler_entry(&self.brand, scheme, &self.exec(self.brand.bin_cli));
-        write_private_file(&file, entry.as_bytes())?;
+        write_user_file(&file, entry.as_bytes())?;
         if self.runner.find("xdg-mime").is_some() {
             let name = file
                 .file_name()

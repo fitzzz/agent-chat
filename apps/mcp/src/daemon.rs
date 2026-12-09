@@ -245,6 +245,10 @@ impl DaemonClient {
                     tracing::debug!(%m, "daemon connection dropped; reconnecting");
                     *guard = None;
                 }
+                Err(DaemonError::Protocol(m)) => {
+                    *guard = None;
+                    return Err(DaemonError::Protocol(m));
+                }
                 other => return other,
             }
         }

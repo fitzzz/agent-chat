@@ -4,12 +4,15 @@
 //! dashboard can keep the weaker storage visible.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentchat_platform_api::{PlatformError, SecretStore, SecretStoreStatus};
 use async_trait::async_trait;
 use zeroize::Zeroizing;
 
 use crate::entropy::to_hex;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
 pub struct FileSecretStore {
@@ -64,13 +67,19 @@ impl SecretStore for FileSecretStore {
         tokio::fs::create_dir_all(&self.dir)
             .await
             .map_err(|e| io("create secret directory", &e))?;
-        let tmp = path.with_extension("tmp");
-        tokio::fs::write(&tmp, value)
-            .await
-            .map_err(|e| io("write secret", &e))?;
-        tokio::fs::rename(&tmp, &path)
-            .await
-            .map_err(|e| io("commit secret", &e))
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .dir
+            .join(format!(".secret.tmp.{}.{seq}", std::process::id()));
+        if let Err(e) = tokio::fs::write(&tmp, value).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(io("write secret", &e));
+        }
+        if let Err(e) = tokio::fs::rename(&tmp, &path).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(io("commit secret", &e));
+        }
+        Ok(())
     }
 
     async fn delete(&self, key: &str) -> Result<(), PlatformError> {

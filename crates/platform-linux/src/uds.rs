@@ -8,8 +8,8 @@
     reason = "platform-linux is the sole home of tokio::net::UnixListener/UnixStream (boundaries.md)"
 )]
 
-use std::fs::Permissions;
-use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+use std::fs::{File, OpenOptions, Permissions, TryLockError};
+use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use agentchat_platform_api::{
@@ -58,11 +58,36 @@ impl UdsIpc {
 #[async_trait]
 impl LocalIpc for UdsIpc {
     async fn bind(&self, endpoint: &str) -> Result<Box<dyn IpcListener>, PlatformError> {
+        if endpoint.is_empty() || endpoint.contains('\0') {
+            return Err(PlatformError::PermissionDenied(
+                "abstract namespace or empty socket paths are forbidden".to_string(),
+            ));
+        }
         let path = PathBuf::from(endpoint);
         let parent = path
             .parent()
             .ok_or_else(|| PlatformError::Io(format!("{endpoint} has no parent directory")))?;
         ensure_private_dir(parent)?;
+        let mut lock_name = path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| io("open socket lockfile", &e))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(PlatformError::Io(format!(
+                    "another process is already listening on {endpoint}"
+                )));
+            }
+            Err(TryLockError::Error(e)) => return Err(io("lock socket lockfile", &e)),
+        }
         if let Ok(meta) = std::fs::symlink_metadata(&path) {
             if !meta.file_type().is_socket() {
                 return Err(PlatformError::PermissionDenied(format!(
@@ -84,6 +109,7 @@ impl LocalIpc for UdsIpc {
             path,
             listener,
             expected_uid: self.expected_uid,
+            _lock: lock,
         }))
     }
 
@@ -100,6 +126,7 @@ struct UdsListener {
     path: PathBuf,
     listener: UnixListener,
     expected_uid: u32,
+    _lock: File,
 }
 
 impl Drop for UdsListener {
@@ -193,6 +220,10 @@ mod tests {
         std::fs::write(&file, b"keep").unwrap();
         assert!(ipc.bind(&file.to_string_lossy()).await.is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(matches!(
+            ipc.bind("\0abstract-socket").await,
+            Err(PlatformError::PermissionDenied(_))
+        ));
     }
 
     #[tokio::test]

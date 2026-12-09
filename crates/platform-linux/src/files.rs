@@ -5,9 +5,24 @@ use std::io::Write as _;
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentchat_platform_api::PlatformError;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .map_or_else(|| "file".to_string(), |n| n.to_string_lossy().into_owned());
+    let name = format!(".{stem}.tmp.{}.{seq}", std::process::id());
+    match path.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
+}
 
 fn io(context: &str, path: &Path, e: &std::io::Error) -> PlatformError {
     PlatformError::Io(format!("{context} {}: {e}", path.display()))
@@ -55,18 +70,49 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), PlatformEr
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
+    let tmp = unique_tmp_path(path);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)
         .map_err(|e| io("create", &tmp, &e))?;
-    file.write_all(contents)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| io("write", &tmp, &e))?;
-    std::fs::rename(&tmp, path).map_err(|e| io("rename", path, &e))
+    if let Err(e) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io("write", &tmp, &e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io("rename", path, &e));
+    }
+    Ok(())
+}
+
+/// Atomically writes a non-secret user config/desktop file (mode `0644`) without altering
+/// permissions on shared XDG directories such as `~/.local/share/applications`.
+///
+/// # Errors
+/// I/O failures.
+pub fn write_user_file(path: &Path, contents: &[u8]) -> Result<(), PlatformError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io("create directory", parent, &e))?;
+    }
+    let tmp = unique_tmp_path(path);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&tmp)
+        .map_err(|e| io("create", &tmp, &e))?;
+    if let Err(e) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io("write", &tmp, &e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io("rename", path, &e));
+    }
+    Ok(())
 }
 
 /// Fills `buf` from the kernel CSPRNG.

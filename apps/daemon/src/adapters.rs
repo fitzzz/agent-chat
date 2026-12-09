@@ -117,20 +117,25 @@ impl SpawnPort for ScrubbedSpawner {
         let mut child = cmd
             .spawn()
             .map_err(|e| ConnectorError::Io(format!("spawn {}: {e}", request.program.display())))?;
-        if let (Some(input), Some(mut stdin)) = (request.stdin, child.stdin.take()) {
-            stdin
-                .write_all(&input)
-                .await
-                .map_err(|e| ConnectorError::Io(e.to_string()))?;
-        }
+        let stdin_pipe = child.stdin.take();
+        let stdin_input = request.stdin;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let max = request.max_stdout_bytes;
         let collect = async {
-            // Drain both pipes concurrently to EOF so the child never blocks on a full pipe, but
-            // keep only the capped prefix.
-            let (out, err) =
-                tokio::join!(read_capped(stdout, max), read_capped(stderr, STDERR_CAP));
+            let write_stdin = async move {
+                if let (Some(input), Some(mut stdin)) = (stdin_input, stdin_pipe) {
+                    let _ = stdin.write_all(&input).await;
+                    let _ = stdin.shutdown().await;
+                }
+            };
+            // Write stdin and drain both output pipes concurrently inside the timeout so large
+            // inputs or stalled children can never deadlock or bypass `timeout_ms`.
+            let ((), out, err) = tokio::join!(
+                write_stdin,
+                read_capped(stdout, max),
+                read_capped(stderr, STDERR_CAP)
+            );
             let status = child.wait().await;
             (out, err, status)
         };
@@ -222,6 +227,7 @@ mod tests {
         );
         let mut slow = request("sh", &["-c", "sleep 5"]);
         slow.timeout_ms = 50;
+        slow.stdin = Some(vec![b'a'; 256 * 1024]);
         assert!(ScrubbedSpawner.run(slow).await.unwrap().timed_out);
         let mut input = request("cat", &[]);
         input.stdin = Some(b"hello".to_vec());

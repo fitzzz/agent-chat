@@ -583,10 +583,26 @@ async fn loopback_bridge_requires_token_and_host_and_forwards_intents() {
         ViewIntent::SetPaused { paused: true }
     );
 
+    // Keep a second SSE connection open during shutdown to prove cancellation does not deadlock.
+    let mut open_sse = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    open_sse
+        .write_all(format!("GET /v1/events HTTP/1.1\r\n{host}{auth}\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut sse_buf = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(2), open_sse.read(&mut sse_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n > 0);
+
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(2), shell)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    drop(open_sse);
 }

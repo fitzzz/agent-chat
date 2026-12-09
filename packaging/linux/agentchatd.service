@@ -10,9 +10,6 @@ ExecStart=/usr/bin/agentchatd
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ReadWritePaths=%h %t
 
 [Install]
 WantedBy=default.target

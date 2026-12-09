@@ -366,6 +366,13 @@ async fn mock_bus_session() {
         [22, 44],
         "ARGB32 fallback pixmaps for HiDPI"
     );
+    let attn_pixmaps: Vec<(i32, i32, Vec<u8>)> =
+        sni.get_property("AttentionIconPixmap").await.unwrap();
+    assert_eq!(
+        attn_pixmaps.iter().map(|p| p.0).collect::<Vec<_>>(),
+        [22, 44],
+        "ARGB32 attention fallback pixmaps for NeedsAttention state"
+    );
     let menu = zbus::Proxy::new(&probe, item.clone(), "/MenuBar", "com.canonical.dbusmenu")
         .await
         .unwrap();

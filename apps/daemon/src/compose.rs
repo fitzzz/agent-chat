@@ -23,7 +23,7 @@ use crate::platform_select;
 pub const STORE_KEY: &str = "store-key";
 /// Keychain entry holding the LAN transport identity key.
 pub const TRANSPORT_KEY: &str = "transport-key";
-/// Local database file in `state_dir`.
+/// Local database file in `data_dir` (PLAN.md §6.2).
 pub const DB_FILE: &str = "agentchat.db";
 /// Mirrors `agentchat_platform_portable::ENDPOINT_FILE`: where OS-agnostic clients look up the
 /// endpoint this daemon listens on.
@@ -105,10 +105,13 @@ pub async fn compose(
     let state_dir = platform.paths.state_dir();
     std::fs::create_dir_all(&state_dir)
         .map_err(|e| format!("create {}: {e}", state_dir.display()))?;
+    let data_dir = platform.paths.data_dir();
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|e| format!("create {}: {e}", data_dir.display()))?;
 
     let store_key =
         load_or_create_key(platform.secrets.as_ref(), STORE_KEY, entropy.as_ref()).await?;
-    let store = SqliteStore::open(&state_dir.join(DB_FILE), store_key)
+    let store = SqliteStore::open(&data_dir.join(DB_FILE), store_key)
         .map_err(|e| format!("open store: {e}"))?;
 
     let server = ServerClient::new(ServerClientConfig {

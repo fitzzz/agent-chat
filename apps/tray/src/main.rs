@@ -88,6 +88,9 @@ async fn run(args: Args) -> Result<(), String> {
         println!("desktop conformance OK ({:?})", platform.caps.desktop);
         return Ok(());
     }
+    let bridge_file = args
+        .ui_bridge
+        .then(|| platform.paths.runtime_dir().join(BRIDGE_FILE));
     let mut cfg = if args.ui_bridge {
         bridge_config(&platform)?
     } else {
@@ -100,13 +103,16 @@ async fn run(args: Args) -> Result<(), String> {
     let shutdown = CancellationToken::new();
     let on_signal = shutdown.clone();
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            on_signal.cancel();
-        }
+        platform_select::terminate_requested().await;
+        on_signal.cancel();
     });
-    run_shell(platform, cfg, shutdown)
+    let result = run_shell(platform, cfg, shutdown)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    if let Some(path) = bridge_file {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 fn main() -> ExitCode {

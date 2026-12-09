@@ -70,6 +70,7 @@ struct BridgeState {
     hosts: Arc<[String; 2]>,
     snapshots: watch::Receiver<Snapshots>,
     intents: mpsc::Sender<ViewIntent>,
+    shutdown: CancellationToken,
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -134,6 +135,7 @@ async fn events(State(state): State<BridgeState>, headers: HeaderMap) -> Respons
     }
     let (mut tx, rx) = tokio::io::duplex(64 * 1024);
     let mut updates = state.snapshots.clone();
+    let shutdown = state.shutdown.clone();
     tokio::spawn(async move {
         let mut sent: BTreeMap<String, u64> = BTreeMap::new();
         let mut keepalive = tokio::time::interval(KEEPALIVE);
@@ -154,6 +156,7 @@ async fn events(State(state): State<BridgeState>, headers: HeaderMap) -> Respons
                 sent.insert(screen.clone(), snap.rev);
             }
             tokio::select! {
+                () = shutdown.cancelled() => return,
                 changed = updates.changed() => if changed.is_err() { return },
                 _ = keepalive.tick() => {
                     if tx.write_all(b": keep-alive\n\n").await.is_err() {
@@ -193,6 +196,7 @@ pub async fn start_bridge(
         hosts: Arc::new([format!("127.0.0.1:{port}"), format!("localhost:{port}")]),
         snapshots,
         intents,
+        shutdown: shutdown.clone(),
     };
     let app = Router::new()
         .route("/v1/snapshot/{screen}", get(snapshot))

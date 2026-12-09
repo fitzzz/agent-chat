@@ -127,6 +127,17 @@ impl ksni::Tray for SniTray {
         icon_name(&self.brand, TrayIcon::NeedsYou)
     }
 
+    fn attention_icon_pixmap(&self) -> Vec<Icon> {
+        PIXMAP_SIZES
+            .iter()
+            .map(|&size| Icon {
+                width: size,
+                height: size,
+                data: pixmap(TrayIcon::NeedsYou, size),
+            })
+            .collect()
+    }
+
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
             title: self.brand.display_name.to_string(),
