@@ -29,5 +29,5 @@ Track every manual bottleneck so agents systematically automate operational work
 | Loop ID | Decision | Human Authority | Agent Preparation / Relay | Turnaround Cost |
 | --- | --- | --- | --- | --- |
 | H-001 | Core Architecture, Upstream Foundation & UX Selection | Fitz | 6-model Fleet research run + Gemini 4 Neon XHigh synthesis presenting executive summary, recommended path, and strong alternatives per pipeline stage. | 1 review cycle |
-| H-002 | Licensing & Business Model (Open Source vs. Paid / Hybrid) | Fitz | Surface license compatibility constraints of candidate upstream dependencies during architecture and dependency audits. | Per milestone |
+| H-002 | Future Paid Enterprise Cloud Tier Timing (Core Locked: Apache 2.0) | Fitz | Keep all dependencies strictly OSI-permissive (`MIT` / `Apache-2.0` / `BSD`) via automated license audit; defer org policy rules, enterprise audit logs, and billing until post-pilot demand. | Per milestone |
 | H-003 | Public Release, Production Infrastructure & Spend Approval | Fitz | Run deterministic `mise run verify`, security audit, and staging verification before asking for release approval. | Per release |
