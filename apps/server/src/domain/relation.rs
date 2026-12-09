@@ -56,10 +56,6 @@ pub fn check_relation(
     if sender.device_revoked || recipient.device_revoked || sender.device == recipient.device {
         return Err(ReasonCode::NotAuthorized);
     }
-    if grant.revoked {
-        return Err(ReasonCode::NotAuthorized);
-    }
-
     let grantee_to_owner = sender.user == grant.grantee_user
         && sender.user != grant.owner_user
         && recipient.device == grant.owner_device
@@ -70,6 +66,9 @@ pub fn check_relation(
         && recipient.user != grant.owner_user;
 
     if grantee_to_owner {
+        if grant.revoked {
+            return Err(ReasonCode::NotAuthorized);
+        }
         if grant.expired {
             return Err(ReasonCode::Expired);
         }
@@ -82,8 +81,8 @@ pub fn check_relation(
         return Ok(Direction::GranteeToOwner);
     }
     if owner_to_grantee {
-        // Owners may still deliver replies and `GrantRevoked`/receipt notices to a muted or
-        // stopped grantee; an expired grant closes both directions.
+        // Owners may still deliver replies and `GrantRevoked`/receipt notices to a muted,
+        // stopped, or revoked grantee; an expired grant closes both directions.
         if grant.expired {
             return Err(ReasonCode::Expired);
         }
@@ -245,11 +244,22 @@ mod tests {
                 Err(ReasonCode::NotAuthorized),
             ),
             (
-                "revoked grant, owner side",
+                "revoked grant, owner side still delivers GrantRevoked notice",
                 owner,
                 grantee,
                 Some(GrantFacts { revoked: true, ..g }),
-                Err(ReasonCode::NotAuthorized),
+                Ok(Direction::OwnerToGrantee),
+            ),
+            (
+                "revoked and expired grant, owner side",
+                owner,
+                grantee,
+                Some(GrantFacts {
+                    revoked: true,
+                    expired: true,
+                    ..g
+                }),
+                Err(ReasonCode::Expired),
             ),
             (
                 "expired grant",

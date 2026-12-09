@@ -255,3 +255,62 @@ async fn stopped_session_or_revoked_owner_closes_share_links(app: Application) {
         .await
         .assert_status(410);
 }
+
+#[laravel::test]
+async fn redeem_rolls_back_consumed_redemption_when_grant_insert_fails(app: Application) {
+    let alice_user = user("alice").await;
+    let bob_user = user("bob").await;
+    let alice = enroll(&app, &alice_user, "laptop", 41).await;
+    let bob = enroll(&app, &bob_user, "laptop", 42).await;
+    let share = create_share(
+        &app,
+        &alice,
+        ShareOptions {
+            max_redemptions: 1,
+            ..ShareOptions::default()
+        },
+        43,
+    )
+    .await;
+
+    // Simulate a database error during `insert_grant` after `consume_redemption` runs.
+    laravel::db::default_connection()
+        .unwrap()
+        .query(
+            "CREATE TEMP TRIGGER fail_grant_insert \
+             BEFORE INSERT ON grants \
+             BEGIN SELECT RAISE(ABORT, 'simulated grant insert failure'); END",
+        )
+        .statement()
+        .await
+        .unwrap();
+
+    app.post(format!("/api/v1/shares/{}/redeem", share.id))
+        .token(&bob.token)
+        .json(json!({ "redeem_token": B64(share.derived.redeem_token.to_vec()) }))
+        .await
+        .assert_server_error();
+
+    laravel::db::default_connection()
+        .unwrap()
+        .query("DROP TRIGGER fail_grant_insert")
+        .statement()
+        .await
+        .unwrap();
+
+    // The redemption counter must NOT have been burned.
+    app.assert_database_has(
+        "shares",
+        json!({ "public_id": share.id.as_str(), "redeemed_count": 0 }),
+    )
+    .await;
+    app.assert_database_empty("grants").await;
+
+    // Bob can now redeem the single-use share cleanly.
+    let _grant = redeem(&app, &bob, &share).await;
+    app.assert_database_has(
+        "shares",
+        json!({ "public_id": share.id.as_str(), "redeemed_count": 1 }),
+    )
+    .await;
+}

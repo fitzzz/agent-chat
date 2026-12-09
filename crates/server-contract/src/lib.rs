@@ -33,7 +33,7 @@ pub struct DeviceLoginStartRequest {
     pub device_keys: DevicePublicKeys,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct DeviceLoginStartResponse {
     pub device_code: String,
     pub user_code: String,
@@ -42,12 +42,32 @@ pub struct DeviceLoginStartResponse {
     pub interval_s: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+impl core::fmt::Debug for DeviceLoginStartResponse {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DeviceLoginStartResponse")
+            .field("device_code", &"[REDACTED]")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_in_s", &self.expires_in_s)
+            .field("interval_s", &self.interval_s)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct DeviceLoginPollRequest {
     pub device_code: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+impl core::fmt::Debug for DeviceLoginPollRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DeviceLoginPollRequest")
+            .field("device_code", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DeviceLoginPollResponse {
     Pending,
@@ -60,6 +80,30 @@ pub enum DeviceLoginPollResponse {
         display_name: String,
         bearer_token: String,
     },
+}
+
+impl core::fmt::Debug for DeviceLoginPollResponse {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Pending => f.write_str("Pending"),
+            Self::Expired => f.write_str("Expired"),
+            Self::Denied => f.write_str("Denied"),
+            Self::Approved {
+                participant,
+                device,
+                handle,
+                display_name,
+                bearer_token: _,
+            } => f
+                .debug_struct("Approved")
+                .field("participant", participant)
+                .field("device", device)
+                .field("handle", handle)
+                .field("display_name", display_name)
+                .field("bearer_token", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -394,6 +438,8 @@ pub mod web {
         pub prefilled_code: Option<String>,
         pub device_name: Option<String>,
         pub os: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub safety_number: Option<String>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -424,5 +470,68 @@ pub mod web {
         pub server_url: String,
         pub default_answering_mode: AnsweringMode,
         pub insecure_http_warning: bool,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_device_login_credentials() {
+        let start = DeviceLoginStartResponse {
+            device_code: "acdc_super_secret_device_code".into(),
+            user_code: "BCDF-GHJK".into(),
+            verification_uri: "https://chat.test/link".into(),
+            expires_in_s: 600,
+            interval_s: 5,
+        };
+        let start_dbg = format!("{start:?}");
+        assert!(!start_dbg.contains("acdc_super_secret_device_code"));
+        assert!(start_dbg.contains("[REDACTED]"));
+        assert!(start_dbg.contains("BCDF-GHJK"));
+
+        let poll_req = DeviceLoginPollRequest {
+            device_code: "acdc_super_secret_device_code".into(),
+        };
+        let req_dbg = format!("{poll_req:?}");
+        assert!(!req_dbg.contains("acdc_super_secret_device_code"));
+        assert!(req_dbg.contains("[REDACTED]"));
+
+        let poll_resp = DeviceLoginPollResponse::Approved {
+            participant: ParticipantId::from_timestamp_and_random(1, [2; 10]),
+            device: DeviceId::from_timestamp_and_random(1, [3; 10]),
+            handle: "alice".into(),
+            display_name: "Alice".into(),
+            bearer_token: "acdt_super_secret_bearer_token".into(),
+        };
+        let resp_dbg = format!("{poll_resp:?}");
+        assert!(!resp_dbg.contains("acdt_super_secret_bearer_token"));
+        assert!(resp_dbg.contains("[REDACTED]"));
+        assert!(resp_dbg.contains("alice"));
+        assert_eq!(format!("{:?}", DeviceLoginPollResponse::Pending), "Pending");
+        assert_eq!(format!("{:?}", DeviceLoginPollResponse::Expired), "Expired");
+        assert_eq!(format!("{:?}", DeviceLoginPollResponse::Denied), "Denied");
+    }
+
+    #[test]
+    fn link_device_page_safety_number_is_optional() {
+        let without = web::LinkDevicePage {
+            prefilled_code: None,
+            device_name: None,
+            os: None,
+            safety_number: None,
+        };
+        let json = serde_json::to_value(&without).unwrap();
+        assert!(json.get("safety_number").is_none());
+
+        let with = web::LinkDevicePage {
+            prefilled_code: Some("BCDF-GHJK".into()),
+            device_name: Some("Laptop".into()),
+            os: Some("linux".into()),
+            safety_number: Some("123 456 789 012 345 678".into()),
+        };
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["safety_number"], "123 456 789 012 345 678");
     }
 }

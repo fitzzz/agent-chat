@@ -87,6 +87,53 @@ async fn acks_never_delete_rows_the_device_was_not_sent(app: Application) {
 }
 
 #[laravel::test]
+async fn ack_deletes_only_the_acknowledged_cursor_leaving_earlier_delivered_rows_pending(
+    app: Application,
+) {
+    let p = pair(&app).await;
+    let (first_id, first) = seal(&p.bob, &p.alice, &p.grant, b"first", 3_600, 97);
+    let (second_id, second) = seal(&p.bob, &p.alice, &p.grant, b"second", 3_600, 98);
+    post_envelope(&app, &p.bob, &first).await;
+    post_envelope(&app, &p.bob, &second).await;
+
+    // Both rows are delivered to Alice.
+    let page = app
+        .get("/api/v1/mailbox?after=0")
+        .token(&p.alice.token)
+        .await;
+    page.assert_ok().assert_json_count_at("items", 2);
+    let page = page.json();
+    let cursor1 = page["items"][0]["cursor"].as_u64().unwrap();
+    let cursor2 = page["items"][1]["cursor"].as_u64().unwrap();
+    assert!(cursor2 > cursor1);
+
+    // ACKing cursor 2 deletes ONLY cursor 2; cursor 1 must remain pending.
+    app.post("/api/v1/mailbox/ack")
+        .token(&p.alice.token)
+        .json(json!({ "cursor": cursor2 }))
+        .await
+        .assert_no_content();
+    app.assert_database_missing("mailbox", json!({ "envelope_id": second_id.as_str() }))
+        .await;
+    app.assert_database_has("mailbox", json!({ "envelope_id": first_id.as_str() }))
+        .await;
+    app.get("/api/v1/mailbox?after=0")
+        .token(&p.alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count_at("items", 1)
+        .assert_json_path("items.0.cursor", cursor1);
+
+    // ACKing cursor 1 now empties the mailbox.
+    app.post("/api/v1/mailbox/ack")
+        .token(&p.alice.token)
+        .json(json!({ "cursor": cursor1 }))
+        .await
+        .assert_no_content();
+    app.assert_database_empty("mailbox").await;
+}
+
+#[laravel::test]
 async fn long_poll_waits_for_new_mail(app: Application) {
     let p = pair(&app).await;
     let empty = app

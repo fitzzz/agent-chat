@@ -55,13 +55,7 @@ impl UserProvider for Users {
     }
 
     async fn find_for_login(&self, login: &str) -> laravel::Result<Option<UserRow>> {
-        let login = login.trim().to_lowercase();
-        db::query!(
-            "SELECT id, public_id, handle, name, email, password, created_at FROM users \
-             WHERE email = {login} OR handle = {login}"
-        )
-        .select_one_as()
-        .await
+        find_for_login(login).await
     }
 
     async fn update_password(
@@ -85,6 +79,17 @@ impl UserProvider for Users {
 pub async fn find(id: i64) -> laravel::Result<Option<UserRow>> {
     db::query!(
         "SELECT id, public_id, handle, name, email, password, created_at FROM users WHERE id = {id}"
+    )
+    .select_one_as()
+    .await
+}
+
+/// Finds a participant by normalized email or handle (trim + lowercase).
+pub async fn find_for_login(login: &str) -> laravel::Result<Option<UserRow>> {
+    let login = login.trim().to_lowercase();
+    db::query!(
+        "SELECT id, public_id, handle, name, email, password, created_at FROM users \
+         WHERE email = {login} OR handle = {login}"
     )
     .select_one_as()
     .await

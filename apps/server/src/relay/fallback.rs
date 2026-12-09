@@ -32,7 +32,7 @@ pub async fn post(
     Ok(Json(submit(&me, &body.envelope, &hub).await?))
 }
 
-/// `POST /api/v1/mailbox/ack`: durable recipient ACK deletes delivered rows up to `cursor`.
+/// `POST /api/v1/mailbox/ack`: durable recipient ACK deletes the single delivered row at `cursor`.
 pub async fn ack(
     Authenticated(me): Authenticated<DeviceUser>,
     ApiJson(body): ApiJson<MailboxAckRequest>,

@@ -144,5 +144,6 @@ pub async fn submit(
             live: false,
         }),
         Inserted::Conflict => Ok(rejected(&id, ReasonCode::PolicyDenied)),
+        Inserted::QuotaExceeded => Ok(rejected(&id, ReasonCode::RateLimited)),
     }
 }

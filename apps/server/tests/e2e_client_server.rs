@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentchat_crypto::{
-    DeviceKeys, derive_share_link_keys, open_envelope, seal_envelope, seal_share_descriptor,
-    verify_envelope,
+    DeviceKeys, derive_share_link_keys, open_envelope, open_share_descriptor, seal_envelope,
+    seal_share_descriptor, verify_envelope,
 };
 use agentchat_policy::{
     GrantSnapshot, InboundContext, InboundVerdict, Limits, OutboundContext, OutboundVerdict,
@@ -658,5 +658,361 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
 
     alice_sse.stop_relay();
     bob.client.stop_relay();
+    server_task.abort();
+}
+
+/// Minimal HTTP/1.1 request helper over loopback TCP so the E2E test exercises live routes
+/// without adding any crate dependencies.
+async fn http_request(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String, String) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let payload = body.unwrap_or("");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(token) = bearer {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
+    req.push_str(payload);
+    stream.write_all(req.as_bytes()).await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    let (head, rest) = raw.split_once("\r\n\r\n").unwrap();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        let mut decoded = String::new();
+        let mut cursor = rest;
+        loop {
+            let (len_hex, after_len) = cursor.split_once("\r\n").unwrap();
+            let len = usize::from_str_radix(len_hex.trim(), 16).unwrap();
+            if len == 0 {
+                break;
+            }
+            decoded.push_str(&after_len[..len]);
+            cursor = &after_len[len + 2..];
+        }
+        decoded
+    } else {
+        rest.to_owned()
+    };
+    (status, head.to_owned(), body)
+}
+
+/// Runs the real served `resources/js/share/landing.js` module under Node's WebCrypto to prove
+/// HKDF salt (`share_id`), info (`agentchat/v1/share/descriptor`), and AES-256-GCM AAD
+/// (`agentchat/v1/share-descriptor/<share_id>`) decrypt the live server descriptor identically.
+fn open_via_landing_js(
+    fragment: &str,
+    share_id: &str,
+    sealed_b64: &str,
+    server_url: &str,
+) -> serde_json::Value {
+    let landing_js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("resources/js/share/landing.js")
+        .canonicalize()
+        .unwrap();
+    let script = r#"
+        import { pathToFileURL } from 'node:url';
+        const mod = await import(pathToFileURL(process.env.LANDING_JS).href);
+        const secret = mod.parseFragment(process.env.SHARE_FRAGMENT);
+        if (!secret) throw new Error('parseFragment returned null');
+        const sealed = mod.b64urlDecode(process.env.SEALED_B64);
+        const desc = await mod.openDescriptor(globalThis.crypto.subtle, secret, process.env.SHARE_ID, sealed);
+        const handoff = mod.handoffUrl('agentchat', process.env.SERVER_URL, process.env.SHARE_ID, secret);
+        console.log(JSON.stringify({ desc, handoff }));
+    "#;
+    let output = std::process::Command::new("node")
+        .args(["--input-type=module", "-e", script])
+        .env("LANDING_JS", landing_js)
+        .env("SHARE_FRAGMENT", fragment)
+        .env("SHARE_ID", share_id)
+        .env("SEALED_B64", sealed_b64)
+        .env("SERVER_URL", server_url)
+        .output()
+        .expect("node must be available to verify landing.js WebCrypto interoperability");
+    assert!(
+        output.status.success(),
+        "landing.js WebCrypto decryption failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[laravel::test]
+async fn client_minted_share_link_roundtrips_through_landing_descriptor_and_first_redeem(
+    app: Application,
+) {
+    let alice_user = support::user("alice").await;
+    let bob_user = support::user("bob").await;
+    let carol_user = support::user("carol").await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let server_router = app.into_router();
+    let server_task = laravel::task::spawn(async move {
+        let _ = laravel::axum::serve(listener, server_router.into_make_service()).await;
+    });
+
+    let alice = enroll_via_server_client(&base_url, &alice_user, "Alice Laptop", 31).await;
+    let bob = enroll_via_server_client(&base_url, &bob_user, "Bob Desktop", 32).await;
+    let carol = enroll_via_server_client(&base_url, &carol_user, "Carol Laptop", 33).await;
+
+    // 1. Alice mints a ShareId client-side, seals descriptor bound to that exact ShareId as HKDF
+    //    salt and AES-256-GCM AAD, and publishes it via POST /api/v1/shares.
+    let mut r = rng(34);
+    let now = Timestamp(now_ms());
+    let client_share_id = ShareId::from_timestamp_and_random(now.0, random10(&mut r));
+    let session_id = SharedSessionId::from_timestamp_and_random(now.0, random10(&mut r));
+    let k_share = random32(&mut r);
+    let derived = derive_share_link_keys(&k_share, &client_share_id);
+    let descriptor = ShareDescriptor {
+        session_label: "checkout-incident-triage".into(),
+        owner_display: "Alice".into(),
+        harness: "Claude Code".into(),
+        answering_hint: AnsweringMode::SharedContextOnly,
+        created_at: now,
+    };
+    let sealed_desc = seal_share_descriptor(
+        &derived.descriptor_aes_key,
+        &client_share_id,
+        &serde_json::to_vec(&descriptor).unwrap(),
+        &mut r,
+    )
+    .unwrap();
+    let create_payload = serde_json::json!({
+        "id": client_share_id,
+        "shared_session": session_id,
+        "title": "Checkout incident",
+        "runs_in": "Claude Code",
+        "answering_mode": AnsweringMode::SharedContextOnly,
+        "sealed_descriptor": B64(sealed_desc.clone()),
+        "redeem_verifier": B64(derived.redeem_verifier.to_vec()),
+        "max_redemptions": 1,
+        "expires_at": now.saturating_add_secs(3_600),
+        "public_meta": { "harness": "Claude Code", "wakes_by_itself": false },
+    })
+    .to_string();
+
+    let (status, headers, body) = http_request(
+        addr,
+        "POST",
+        "/api/v1/shares",
+        Some(alice.bearer_token.as_str()),
+        Some(&create_payload),
+    )
+    .await;
+    assert_eq!(status, 201, "create share failed: {body}");
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
+    let created: agentchat_server_contract::ShareRecord = serde_json::from_str(&body).unwrap();
+    assert_eq!(created.id, client_share_id);
+
+    // Reusing the same client-minted ShareId must conflict (409).
+    let (dup_status, _, _) = http_request(
+        addr,
+        "POST",
+        "/api/v1/shares",
+        Some(alice.bearer_token.as_str()),
+        Some(&create_payload),
+    )
+    .await;
+    assert_eq!(dup_status, 409);
+
+    // 2. Unauthenticated browser visits GET /s/{id} and fetches GET /api/v1/s/{id}/descriptor.
+    let (landing_status, landing_headers, landing_html) =
+        http_request(addr, "GET", &format!("/s/{client_share_id}"), None, None).await;
+    assert_eq!(landing_status, 200);
+    let landing_headers_lc = landing_headers.to_ascii_lowercase();
+    assert!(landing_headers_lc.contains("referrer-policy: no-referrer"));
+    assert!(landing_headers_lc.contains("cache-control: no-store"));
+    assert!(!landing_headers_lc.contains("set-cookie:"));
+    assert!(landing_html.contains(client_share_id.as_str()));
+    assert!(!landing_html.contains("checkout-incident-triage"));
+
+    let (desc_status, desc_headers, desc_body) = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/s/{client_share_id}/descriptor"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(desc_status, 200, "descriptor fetch failed: {desc_body}");
+    let desc_headers_lc = desc_headers.to_ascii_lowercase();
+    assert!(desc_headers_lc.contains("cache-control: no-store"));
+    assert!(desc_headers_lc.contains("referrer-policy: no-referrer"));
+    let desc_resp: agentchat_server_contract::ShareDescriptorResponse =
+        serde_json::from_str(&desc_body).unwrap();
+    assert_eq!(desc_resp.share, client_share_id);
+    assert_eq!(desc_resp.owner_display, "Alice");
+
+    // 3. Open the fetched descriptor with BOTH Rust `agentchat_crypto` AND browser `landing.js`.
+    let opened_rust = open_share_descriptor(
+        &derived.descriptor_aes_key,
+        &desc_resp.share,
+        desc_resp.sealed_descriptor.as_bytes(),
+    )
+    .unwrap();
+    let parsed_rust: ShareDescriptor = serde_json::from_slice(&opened_rust).unwrap();
+    assert_eq!(parsed_rust, descriptor);
+
+    let fragment = format!("#v=1&k={}", B64(k_share.to_vec()).encode());
+    let opened_js = open_via_landing_js(
+        &fragment,
+        desc_resp.share.as_str(),
+        &desc_resp.sealed_descriptor.encode(),
+        &base_url,
+    );
+    assert_eq!(
+        opened_js["desc"]["session_label"],
+        "checkout-incident-triage"
+    );
+    assert_eq!(opened_js["desc"]["harness"], "Claude Code");
+    assert_eq!(opened_js["desc"]["answering_hint"], "shared_context_only");
+    assert!(opened_js["handoff"].as_str().unwrap().ends_with(&fragment));
+
+    // 4. Also verify the pinned `landing.js` JSON fixture vector round-trips through the live server.
+    let vectors_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/share_descriptor_vectors.json");
+    let vectors: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vectors_path).unwrap()).unwrap();
+    let vec_json = vectors
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "share-descriptor-json")
+        .unwrap();
+    let vec_share_id = ShareId::parse(vec_json["share_id"].as_str().unwrap()).unwrap();
+    let vec_session_id = SharedSessionId::from_timestamp_and_random(now.0, random10(&mut r));
+    let vec_verifier = hex::decode(vec_json["redeem_verifier_hex"].as_str().unwrap()).unwrap();
+    let vec_payload = serde_json::json!({
+        "id": vec_share_id,
+        "shared_session": vec_session_id,
+        "title": "Pinned vector session",
+        "runs_in": "claude-code",
+        "answering_mode": AnsweringMode::SharedContextOnly,
+        "sealed_descriptor": vec_json["sealed_b64url"].as_str().unwrap(),
+        "redeem_verifier": B64(vec_verifier),
+        "max_redemptions": 1,
+        "expires_at": now.saturating_add_secs(3_600),
+        "public_meta": { "harness": "claude-code", "wakes_by_itself": false },
+    })
+    .to_string();
+    let (v_create, _, v_create_body) = http_request(
+        addr,
+        "POST",
+        "/api/v1/shares",
+        Some(alice.bearer_token.as_str()),
+        Some(&vec_payload),
+    )
+    .await;
+    assert_eq!(v_create, 201, "vector share create failed: {v_create_body}");
+    let (v_desc_status, _, v_desc_body) = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/s/{vec_share_id}/descriptor"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(v_desc_status, 200);
+    let v_desc: agentchat_server_contract::ShareDescriptorResponse =
+        serde_json::from_str(&v_desc_body).unwrap();
+    let v_opened_js = open_via_landing_js(
+        vec_json["fragment"].as_str().unwrap(),
+        v_desc.share.as_str(),
+        &v_desc.sealed_descriptor.encode(),
+        &base_url,
+    );
+    assert_eq!(v_opened_js["desc"]["session_label"], "billing-api refactor");
+    assert_eq!(v_opened_js["desc"]["harness"], "claude-code");
+
+    // 5. First-time redeem flow via real `ServerClient`:
+    //    - Before redeem, Bob cannot fetch `/api/v1/shares/{id}` (404).
+    assert!(bob.client.get_share(&client_share_id).await.is_err());
+    //    - Wrong redeem token is rejected (403).
+    assert!(
+        bob.client
+            .redeem_share(
+                &client_share_id,
+                &RedeemShareRequest {
+                    redeem_token: B64(vec![0xff; 32]),
+                },
+            )
+            .await
+            .is_err()
+    );
+    //    - First-time redeem with derived `redeem_token` succeeds and grants access.
+    let redeemed = bob
+        .client
+        .redeem_share(
+            &client_share_id,
+            &RedeemShareRequest {
+                redeem_token: B64(derived.redeem_token.to_vec()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(redeemed.share.id, client_share_id);
+    assert_eq!(redeemed.share.owner, alice.participant);
+    assert_eq!(redeemed.share.owner_keys, alice.keys.public_keys());
+    let fetched = bob.client.get_share(&client_share_id).await.unwrap();
+    assert_eq!(fetched.id, client_share_id);
+
+    //    - Repeat redeem by Bob is idempotent (same grant_id).
+    let redeemed_again = bob
+        .client
+        .redeem_share(
+            &client_share_id,
+            &RedeemShareRequest {
+                redeem_token: B64(derived.redeem_token.to_vec()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(redeemed_again.grant_id, redeemed.grant_id);
+
+    //    - Carol cannot redeem the exhausted single-use link (410).
+    assert!(
+        carol
+            .client
+            .redeem_share(
+                &client_share_id,
+                &RedeemShareRequest {
+                    redeem_token: B64(derived.redeem_token.to_vec()),
+                },
+            )
+            .await
+            .is_err()
+    );
+
     server_task.abort();
 }

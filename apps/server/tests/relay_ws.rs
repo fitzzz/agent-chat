@@ -175,8 +175,12 @@ async fn challenge_prove_deliver_resume_and_ack(app: Application) {
     };
     assert_eq!(cursor, second);
 
-    // ACK hard-deletes everything delivered up to the cursor.
+    // ACK hard-deletes ONLY the acknowledged cursor; `first` remains until explicitly ACKed.
     alice.send(&ClientFrame::Ack { cursor: second }).await;
+    alice.send(&ClientFrame::Ping).await;
+    assert_eq!(alice.next().await, ServerFrame::Pong);
+    app.assert_database_count("mailbox", 1).await;
+    alice.send(&ClientFrame::Ack { cursor: first }).await;
     alice.send(&ClientFrame::Ping).await;
     assert_eq!(alice.next().await, ServerFrame::Pong);
     app.assert_database_empty("mailbox").await;
@@ -344,5 +348,91 @@ async fn the_relay_works_over_a_real_websocket(app: Application) {
     assert_eq!(
         app::store::mailbox::head(p.alice.device_pk).await.unwrap(),
         0
+    );
+}
+
+#[laravel::test]
+async fn ws_upgrade_is_rate_limited_per_ip_and_caps_concurrent_preauth_sessions(app: Application) {
+    use app::domain::limits::{WS_MAX_PREAUTH_SESSIONS, WS_UPGRADES_PER_MINUTE_PER_IP};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // 1. Per-IP upgrade rate limit (60/min/IP).
+    for _ in 0..WS_UPGRADES_PER_MINUTE_PER_IP {
+        app.get("/relay/v1/ws")
+            .with_ip([203, 0, 113, 40])
+            .await
+            .assert_status(426);
+    }
+    app.get("/relay/v1/ws")
+        .with_ip([203, 0, 113, 40])
+        .await
+        .assert_too_many_requests();
+    // Another IP is unaffected.
+    app.get("/relay/v1/ws")
+        .with_ip([203, 0, 113, 41])
+        .await
+        .assert_status(426);
+
+    // 2. Concurrent pre-auth session cap: fill all permits on the Hub and verify upgrade returns 503.
+    let hub: Arc<Hub> = laravel::resolve::<Hub>().await.unwrap().into();
+    let mut permits = Vec::with_capacity(WS_MAX_PREAUTH_SESSIONS);
+    for _ in 0..WS_MAX_PREAUTH_SESSIONS {
+        permits.push(hub.try_acquire_preauth().expect("preauth permit available"));
+    }
+    assert!(hub.try_acquire_preauth().is_none());
+
+    let p = pair(&app).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.into_router();
+    laravel::task::spawn(async move {
+        let _ = laravel::axum::serve(listener, router.into_make_service()).await;
+    });
+
+    // While all pre-auth slots are held, a new WebSocket upgrade is rejected with 503.
+    let mut rejected = tokio::net::TcpStream::connect(addr).await.unwrap();
+    rejected
+        .write_all(
+            b"GET /relay/v1/ws HTTP/1.1\r\nHost: chat.test\r\nUpgrade: websocket\r\n\
+              Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut buf = [0u8; 256];
+    let n = rejected.read(&mut buf).await.unwrap();
+    let head = String::from_utf8_lossy(&buf[..n]);
+    assert!(
+        head.starts_with("HTTP/1.1 503"),
+        "expected 503 when pre-auth cap is full, got: {head}"
+    );
+
+    // Releasing one permit lets a real WS handshake succeed and release its permit after auth.
+    permits.pop();
+    let mut socket = ws_client::WsClient::connect(addr, "/relay/v1/ws").await;
+    let challenge = socket.recv_json().await;
+    let nonce = B64::decode(challenge["nonce"].as_str().unwrap()).unwrap();
+    socket
+        .send_text(&serde_json::to_string(&hello(&p.alice, 0)).unwrap())
+        .await;
+    socket
+        .send_text(
+            &serde_json::to_string(&prove(&p.alice, nonce.as_bytes(), "http://chat.test")).unwrap(),
+        )
+        .await;
+    assert_eq!(socket.recv_json().await["type"], "ready");
+
+    // Once authenticated, the pre-auth permit has been released back to the Hub.
+    let mut freed = None;
+    for _ in 0..50 {
+        if let Some(permit) = hub.try_acquire_preauth() {
+            freed = Some(permit);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        freed.is_some(),
+        "authenticated WS session must release its pre-auth permit"
     );
 }

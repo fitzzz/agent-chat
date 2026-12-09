@@ -1,5 +1,7 @@
 //! Devices: public key bundles, SHA-256 bearer-token hashes, and LAN presence hints.
 
+use std::collections::HashMap;
+
 use agentchat_crypto::verify_kem_cert;
 use agentchat_protocol::{B64, CipherSuite, DeviceId, DevicePublicKeys, KemKeyId, ParticipantId};
 use agentchat_server_contract::{DeviceRecord, PeerPresence};
@@ -69,14 +71,18 @@ impl DeviceRow {
         self.revoked_at.is_none() && now.saturating_sub(self.last_seen_at) <= ONLINE_WINDOW_MS
     }
 
+    /// Public directory/account view of a device.
+    ///
+    /// Deliberately omits LAN routing hints (`transport_key`, `direct_candidates`) so only the
+    /// grant-checked presence endpoint exposes local network metadata.
     pub fn record(&self) -> laravel::Result<DeviceRecord> {
         Ok(DeviceRecord {
             id: self.device_id()?,
             name: self.name.clone(),
             os: self.os.clone(),
             keys: self.keys()?,
-            transport_key: self.transport_key_b64(),
-            direct_candidates: self.direct_candidates(),
+            transport_key: None,
+            direct_candidates: Vec::new(),
             last_seen_at: to_ts(self.last_seen_at),
             revoked: self.revoked_at.is_some(),
         })
@@ -187,6 +193,22 @@ pub async fn find(id: i64) -> laravel::Result<Option<DeviceRow>> {
     )
     .select_one_as()
     .await
+}
+
+/// Finds a batch of devices by primary key in one query.
+pub async fn find_many(ids: &[i64]) -> laravel::Result<HashMap<i64, DeviceRow>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = db::query!(
+        "SELECT d.id, d.public_id, d.user_id, d.name, d.os, d.sign_key, d.kem_key_id, d.agree_key, \
+         d.kem_suite, d.kem_cert_sig, d.kem_not_after, d.transport_key, d.direct_candidates_json, \
+         d.presence_at, d.last_seen_at, d.created_at, d.revoked_at FROM devices d \
+         WHERE d.id IN ({...ids})"
+    )
+    .select_as::<DeviceRow>()
+    .await?;
+    Ok(rows.into_iter().map(|row| (row.id, row)).collect())
 }
 
 /// A participant's devices, optionally including revoked ones.

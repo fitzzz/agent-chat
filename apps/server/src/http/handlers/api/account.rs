@@ -117,36 +117,35 @@ async fn parse_body<T: serde::de::DeserializeOwned>(request: Request) -> laravel
 }
 
 async fn mint_device(login: &logins::LoginRow) -> laravel::Result<DeviceLoginPollResponse> {
-    if !logins::claim_approved(login.id).await? {
-        return Ok(DeviceLoginPollResponse::Expired);
-    }
+    let login_id = login.id;
     let user_id = login
         .user_id
         .ok_or_else(|| laravel::abort_with(500, "approved login without a user"))?;
-    let user = users::find(user_id)
-        .await?
-        .ok_or_else(|| laravel::abort_with(410, "the approving participant no longer exists"))?;
     let keys = login.keys()?;
-    let device_id = new_device_id()?;
-    let token = secrets::new_bearer_token()?;
-    let token_hash = secrets::sha256_hex(&token);
-    let device_pk = devices::insert(
-        user.id,
-        &device_id,
-        &login.device_name,
-        &login.os,
-        &keys,
-        &token_hash,
-    )
-    .await?;
-    logins::attach_device(login.id, device_pk).await?;
-    Ok(DeviceLoginPollResponse::Approved {
-        participant: user.participant()?,
-        device: device_id,
-        handle: user.handle.clone(),
-        display_name: user.name.clone(),
-        bearer_token: token,
+    let device_name = login.device_name.clone();
+    let os = login.os.clone();
+    laravel::db::transaction(async |_tx| {
+        if !logins::claim_approved(login_id).await? {
+            return Ok(DeviceLoginPollResponse::Expired);
+        }
+        let user = users::find(user_id).await?.ok_or_else(|| {
+            laravel::abort_with(410, "the approving participant no longer exists")
+        })?;
+        let device_id = new_device_id()?;
+        let token = secrets::new_bearer_token()?;
+        let token_hash = secrets::sha256_hex(&token);
+        let device_pk =
+            devices::insert(user.id, &device_id, &device_name, &os, &keys, &token_hash).await?;
+        logins::attach_device(login_id, device_pk).await?;
+        Ok(DeviceLoginPollResponse::Approved {
+            participant: user.participant()?,
+            device: device_id,
+            handle: user.handle.clone(),
+            display_name: user.name.clone(),
+            bearer_token: token,
+        })
     })
+    .await
 }
 
 /// `GET /api/v1/me`

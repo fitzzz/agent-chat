@@ -138,3 +138,72 @@ async fn presence_is_shared_only_along_grants(app: Application) {
         .await
         .assert_unprocessable();
 }
+
+#[laravel::test]
+async fn ungranted_directory_responses_strip_lan_candidates_and_transport_key(app: Application) {
+    let alice_user = user("alice").await;
+    let bob_user = user("bob").await;
+    let alice = enroll(&app, &alice_user, "alice-laptop", 11).await;
+    let bob = enroll(&app, &bob_user, "bob-laptop", 12).await;
+
+    let transport_key = agentchat_protocol::B64(vec![0x5a; 32]);
+    let candidate = "10.42.0.19:7777";
+    app.put("/api/v1/presence")
+        .token(&alice.token)
+        .json(json!({
+            "transport_key": transport_key,
+            "direct_candidates": [candidate],
+        }))
+        .await
+        .assert_no_content();
+
+    // Without a grant, Bob cannot observe Alice's LAN routing hints on any directory or presence endpoint.
+    let dir = app.get("/api/v1/directory?q=alice").token(&bob.token).await;
+    dir.assert_ok();
+    assert!(
+        !dir.text().contains(candidate) && !dir.text().contains("transport_key"),
+        "directory leaked LAN presence metadata: {}",
+        dir.text()
+    );
+
+    let devices = app
+        .get(format!("/api/v1/users/{}/devices", alice_user.public_id))
+        .token(&bob.token)
+        .await;
+    devices.assert_ok();
+    assert!(
+        !devices.text().contains(candidate) && !devices.text().contains("transport_key"),
+        "user devices endpoint leaked LAN presence metadata: {}",
+        devices.text()
+    );
+
+    let people = app.get("/people").acting_as(&bob_user).await;
+    people.assert_ok();
+    assert!(
+        !people.text().contains(candidate) && !people.text().contains("transport_key"),
+        "/people leaked LAN presence metadata"
+    );
+
+    app.get("/api/v1/presence")
+        .token(&bob.token)
+        .await
+        .assert_ok()
+        .assert_json_count(0);
+
+    // Once Bob holds an active grant with Alice, only the grant-checked presence endpoint exposes it.
+    let share = support::create_share(&app, &alice, support::ShareOptions::default(), 13).await;
+    let _grant = support::redeem(&app, &bob, &share).await;
+    app.get("/api/v1/presence")
+        .token(&bob.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1)
+        .assert_json_path("0.device", alice.id.as_str())
+        .assert_json_path("0.transport_key", transport_key.encode())
+        .assert_json_path("0.direct_candidates.0", candidate);
+
+    // Directory still omits LAN routing metadata even after a grant exists.
+    let dir_after = app.get("/api/v1/directory?q=alice").token(&bob.token).await;
+    dir_after.assert_ok();
+    assert!(!dir_after.text().contains(candidate) && !dir_after.text().contains("transport_key"));
+}

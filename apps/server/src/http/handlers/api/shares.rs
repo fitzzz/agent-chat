@@ -213,21 +213,27 @@ pub async fn redeem(
             "this share was revoked or has expired",
         ));
     }
-    if !shares::consume_redemption(share.id).await? {
-        return Err(laravel::abort_with(
-            410,
-            "this share has no redemptions left",
-        ));
-    }
-    let grant_id = new_grant_id()?;
-    shares::insert_grant(
-        &grant_id,
-        share.shared_session_id,
-        Some(share.id),
-        me.user_pk(),
-    )
+    let share_id = share.id;
+    let session_id = share.shared_session_id;
+    let grantee_pk = me.user_pk();
+    let (grant_id, created) = laravel::db::transaction(async |_tx| {
+        if let Some(existing) = shares::active_grant_for_share(share_id, grantee_pk).await? {
+            return Ok((existing.grant_id()?, false));
+        }
+        if !shares::consume_redemption(share_id).await? {
+            return Err(laravel::abort_with(
+                410,
+                "this share has no redemptions left",
+            ));
+        }
+        let grant_id = new_grant_id()?;
+        shares::insert_grant(&grant_id, session_id, Some(share_id), grantee_pk).await?;
+        Ok((grant_id, true))
+    })
     .await?;
-    notify_device(&hub, share.owner_device_id, "grants").await;
+    if created {
+        notify_device(&hub, share.owner_device_id, "grants").await;
+    }
     let share = shares::find_share_by_public_id(&id)
         .await?
         .ok_or_else(|| laravel::abort(404))?;

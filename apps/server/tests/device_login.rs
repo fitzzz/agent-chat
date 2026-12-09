@@ -57,7 +57,8 @@ async fn device_login_lifecycle_pending_slow_down_approve_once_then_consumed(app
         .assert_status(429)
         .assert_json_path("error", "slow_down");
 
-    // The human approves the code in the dashboard.
+    // The human approves the code in the dashboard, seeing the pending device's safety number.
+    let expected_safety_number = agentchat_crypto::safety_number(&keys.public_keys());
     app.get(format!(
         "/link?code={}",
         user_code.to_lowercase().replace('-', "")
@@ -69,7 +70,15 @@ async fn device_login_lifecycle_pending_slow_down_approve_once_then_consumed(app
     .component("LinkDevice")
     .equals("prefilled_code", user_code.as_str())
     .equals("device_name", "alice-laptop")
-    .equals("os", "linux");
+    .equals("os", "linux")
+    .equals("safety_number", expected_safety_number.as_str());
+    app.get("/link")
+        .acting_as(&alice)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("LinkDevice")
+        .missing("safety_number");
     app.post("/link")
         .acting_as(&alice)
         .form([("code", user_code.as_str()), ("decision", "approve")])
@@ -211,4 +220,63 @@ async fn device_login_starts_are_throttled_per_ip(app: Application) {
         .json(login_request("box", &keys))
         .await
         .assert_ok();
+}
+
+#[laravel::test]
+async fn mint_device_rolls_back_claim_and_device_insert_on_failure(app: Application) {
+    let alice = user("alice").await;
+    let keys = device_keys(&mut rng(77));
+    let start = app
+        .post("/api/v1/device-login")
+        .json(login_request("rollback-box", &keys.public_keys()))
+        .await
+        .json();
+    let device_code = start["device_code"].as_str().unwrap().to_owned();
+    let user_code = start["user_code"].as_str().unwrap().to_owned();
+
+    app.post("/link")
+        .acting_as(&alice)
+        .form([("code", user_code.as_str()), ("decision", "approve")])
+        .await
+        .assert_redirect_to("/devices");
+
+    // Simulate a failure at the final step (`attach_device`) after `claim_approved` and `devices::insert`.
+    laravel::db::default_connection()
+        .unwrap()
+        .query(
+            "CREATE TEMP TRIGGER fail_attach_device \
+             BEFORE UPDATE OF device_id ON device_logins \
+             BEGIN SELECT RAISE(ABORT, 'simulated attach failure'); END",
+        )
+        .statement()
+        .await
+        .unwrap();
+
+    app.post("/api/v1/device-login/token")
+        .json(json!({ "device_code": device_code }))
+        .await
+        .assert_server_error();
+
+    laravel::db::default_connection()
+        .unwrap()
+        .query("DROP TRIGGER fail_attach_device")
+        .statement()
+        .await
+        .unwrap();
+
+    // Both `claim_approved` and `devices::insert` must have rolled back cleanly.
+    app.assert_database_has(
+        "device_logins",
+        json!({ "device_code_hash": sha256_hex(&device_code), "status": "approved" }),
+    )
+    .await;
+    app.assert_database_empty("devices").await;
+
+    // Retrying the poll now succeeds cleanly.
+    app.post("/api/v1/device-login/token")
+        .json(json!({ "device_code": device_code }))
+        .await
+        .assert_ok()
+        .assert_json_path("status", "approved");
+    app.assert_database_count("devices", 1).await;
 }

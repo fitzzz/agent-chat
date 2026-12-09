@@ -56,3 +56,24 @@ pub const MAX_SEALED_DESCRIPTOR_BYTES: usize = 8_192;
 
 /// Upper bound on direct (LAN) candidates a device may advertise.
 pub const MAX_DIRECT_CANDIDATES: usize = 16;
+
+/// Per-recipient active mailbox byte quota (64 MiB).
+pub const MAILBOX_MAX_BYTES_PER_RECIPIENT: i64 = 64 * 1024 * 1024;
+
+/// Per-recipient active mailbox row quota.
+pub const MAILBOX_MAX_ROWS_PER_RECIPIENT: i64 = 1_000;
+
+/// Per-grant active mailbox byte quota (16 MiB).
+pub const MAILBOX_MAX_BYTES_PER_GRANT: i64 = 16 * 1024 * 1024;
+
+/// Failed dashboard login attempts per minute per canonical account identity.
+pub const LOGIN_ATTEMPTS_PER_MINUTE_PER_ACCOUNT: u32 = 5;
+
+/// Failed dashboard login attempts per minute per source IP (independent of account).
+pub const LOGIN_ATTEMPTS_PER_MINUTE_PER_IP: u32 = 20;
+
+/// WebSocket upgrade attempts on `/relay/v1/ws` per client IP per minute.
+pub const WS_UPGRADES_PER_MINUTE_PER_IP: u32 = 60;
+
+/// Maximum concurrent unauthenticated (pre-auth handshake) WebSocket sessions per server instance.
+pub const WS_MAX_PREAUTH_SESSIONS: usize = 128;

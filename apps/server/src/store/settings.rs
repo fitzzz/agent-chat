@@ -1,5 +1,7 @@
 //! `setting_requests`: widening web changes waiting for one local confirmation (Law L8).
 
+use std::collections::HashMap;
+
 use agentchat_protocol::DeviceId;
 use agentchat_server_contract::{SettingRequestDto, SettingRequestKind, SettingRequestStatus};
 use laravel::db;
@@ -130,6 +132,31 @@ pub async fn pending_for_session(
     )
     .select_one_as()
     .await
+}
+
+/// The latest pending widening request for each session in `shared_session_ids` in one query.
+pub async fn pending_for_sessions(
+    shared_session_ids: &[i64],
+) -> laravel::Result<HashMap<i64, SettingRequestRow>> {
+    if shared_session_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let pending = enum_str(SettingRequestStatus::Pending);
+    let rows = db::query!(
+        "SELECT id, public_id, user_id, device_id, shared_session_id, kind, payload_json, status, \
+         created_at, decided_at FROM setting_requests \
+         WHERE shared_session_id IN ({...shared_session_ids}) AND status = {pending} \
+         ORDER BY id ASC"
+    )
+    .select_as::<SettingRequestRow>()
+    .await?;
+    let mut map = HashMap::new();
+    for row in rows {
+        if let Some(session_id) = row.shared_session_id {
+            map.insert(session_id, row);
+        }
+    }
+    Ok(map)
 }
 
 pub async fn count_pending_for_user(user_id: i64) -> laravel::Result<i64> {

@@ -89,7 +89,7 @@ async fn relation_truth_table_over_http(app: Application) {
         "accepted"
     );
 
-    // Revoked share => revoked grant => both directions closed.
+    // Revoked share => revoked grant => grantee closed, owner can still send GrantRevoked notice.
     app.delete(format!("/api/v1/shares/{}", p.share.id))
         .token(&p.alice.token)
         .await
@@ -98,11 +98,11 @@ async fn relation_truth_table_over_http(app: Application) {
         &send(&app, &p.bob, &p.alice, &p.grant, 29).await,
         "not_authorized",
     );
-    assert_rejected(
-        &send(&app, &p.alice, &p.bob, &p.grant, 30).await,
-        "not_authorized",
+    assert_eq!(
+        send(&app, &p.alice, &p.bob, &p.grant, 30).await["outcome"],
+        "accepted"
     );
-    app.assert_database_count("mailbox", 3).await;
+    app.assert_database_count("mailbox", 4).await;
 }
 
 #[laravel::test]
@@ -187,6 +187,153 @@ async fn sends_are_rate_limited_per_device(app: Application) {
     // Other devices are unaffected.
     assert_eq!(
         send(&app, &p.alice, &p.bob, &p.grant, 61).await["outcome"],
+        "accepted"
+    );
+}
+
+#[laravel::test]
+async fn mailbox_enforces_per_grant_and_per_recipient_quotas_without_penalizing_retries(
+    app: Application,
+) {
+    use app::domain::limits::{
+        MAILBOX_MAX_BYTES_PER_GRANT, MAILBOX_MAX_BYTES_PER_RECIPIENT,
+        MAILBOX_MAX_ROWS_PER_RECIPIENT,
+    };
+
+    let p = pair(&app).await;
+    let carol_user = user("carol").await;
+    let carol = enroll(&app, &carol_user, "carol-laptop", 62).await;
+    let carol_share = support::create_share(
+        &app,
+        &p.alice,
+        support::ShareOptions {
+            session: Some(p.share.session.clone()),
+            ..support::ShareOptions::default()
+        },
+        63,
+    )
+    .await;
+    let carol_grant = support::redeem(&app, &carol, &carol_share).await;
+
+    let bob_grant_row = app::store::shares::find_grant_by_public_id(p.grant.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    let carol_grant_row = app::store::shares::find_grant_by_public_id(carol_grant.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 1. Store one real envelope from Bob, then top up Bob's grant to the exact 16 MiB cap.
+    let (retry_id, retry_env) = seal(&p.bob, &p.alice, &p.grant, b"retry-me", 3_600, 64);
+    assert_eq!(
+        post_envelope(&app, &p.bob, &retry_env).await["outcome"],
+        "accepted"
+    );
+    let bob_grant_pk = bob_grant_row.id;
+    let carol_grant_pk = carol_grant_row.id;
+    let alice_pk = p.alice.device_pk;
+    let carol_pk = carol.device_pk;
+    let used: i64 = laravel::db::query!(
+        "SELECT COALESCE(SUM(size_bytes), 0) FROM mailbox WHERE grant_id = {bob_grant_pk}"
+    )
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap();
+    let filler_bytes = MAILBOX_MAX_BYTES_PER_GRANT - used;
+    let expires_at = i64::try_from(support::now_ms()).unwrap() + 3_600_000;
+    assert_eq!(
+        app::store::mailbox::insert(app::store::mailbox::NewItem {
+            envelope_id: "ev_01J0000000000000000GRANT1",
+            to_device_id: alice_pk,
+            from_device_id: p.bob.device_pk,
+            grant_id: bob_grant_pk,
+            sealed: &retry_env,
+            size_bytes: filler_bytes,
+            expires_at,
+        })
+        .await
+        .unwrap(),
+        app::store::mailbox::Inserted::New(2)
+    );
+
+    // A new envelope on Bob's full grant is rejected as `rate_limited`.
+    assert_rejected(
+        &send(&app, &p.bob, &p.alice, &p.grant, 65).await,
+        "rate_limited",
+    );
+    // An idempotent retry of the already-stored envelope succeeds and consumes zero extra quota.
+    let retry_out = post_envelope(&app, &p.bob, &retry_env).await;
+    assert_eq!(retry_out["outcome"], "accepted");
+    assert_eq!(retry_out["id"], retry_id.as_str());
+
+    // Carol's separate grant to Alice still works while Bob's grant is full.
+    let (_, carol_env) = seal(&carol, &p.alice, &carol_grant, b"carol-ok", 3_600, 66);
+    assert_eq!(
+        post_envelope(&app, &carol, &carol_env).await["outcome"],
+        "accepted"
+    );
+
+    // 2. Per-recipient 64 MiB byte quota: push Alice's total active mailbox bytes to 64 MiB.
+    let total_used: i64 = laravel::db::query!(
+        "SELECT COALESCE(SUM(size_bytes), 0) FROM mailbox WHERE to_device_id = {alice_pk}"
+    )
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap();
+    let remaining = MAILBOX_MAX_BYTES_PER_RECIPIENT - total_used;
+    let now = i64::try_from(support::now_ms()).unwrap();
+    let sealed_json = serde_json::to_string(&carol_env).unwrap();
+    laravel::db::query!(
+        "INSERT INTO mailbox (envelope_id, to_device_id, from_device_id, grant_id, sealed_json, \
+         size_bytes, expires_at, created_at) VALUES ('ev_01J0000000000000000RECIP1', {alice_pk}, \
+         {carol_pk}, {bob_grant_pk}, {sealed_json}, {remaining}, {expires_at}, {now})"
+    )
+    .insert()
+    .await
+    .unwrap();
+    // Even though Carol's grant is well under 16 MiB, Alice's recipient byte quota is now full.
+    assert_rejected(
+        &send(&app, &carol, &p.alice, &carol_grant, 67).await,
+        "rate_limited",
+    );
+    // Retrying Carol's already-stored envelope still succeeds.
+    assert_eq!(
+        post_envelope(&app, &carol, &carol_env).await["outcome"],
+        "accepted"
+    );
+
+    // 3. Per-recipient row quota (1000 rows): clear mailbox, insert 1000 tiny rows, reject 1001st.
+    laravel::db::query!("DELETE FROM mailbox")
+        .delete()
+        .await
+        .unwrap();
+    let (_, seed_env) = seal(&carol, &p.alice, &carol_grant, b"row0", 3_600, 68);
+    assert_eq!(
+        post_envelope(&app, &carol, &seed_env).await["outcome"],
+        "accepted"
+    );
+    let seed_json = serde_json::to_string(&seed_env).unwrap();
+    for i in 1..MAILBOX_MAX_ROWS_PER_RECIPIENT {
+        let env_id = format!("ev_row_{i:020}");
+        laravel::db::query!(
+            "INSERT INTO mailbox (envelope_id, to_device_id, from_device_id, grant_id, sealed_json, \
+             size_bytes, expires_at, created_at) VALUES ({env_id}, {alice_pk}, {carol_pk}, \
+             {carol_grant_pk}, {seed_json}, 1, {expires_at}, {now})"
+        )
+        .insert()
+        .await
+        .unwrap();
+    }
+    assert_rejected(
+        &send(&app, &carol, &p.alice, &carol_grant, 69).await,
+        "rate_limited",
+    );
+    // Idempotent retry at the 1000-row ceiling still succeeds.
+    assert_eq!(
+        post_envelope(&app, &carol, &seed_env).await["outcome"],
         "accepted"
     );
 }

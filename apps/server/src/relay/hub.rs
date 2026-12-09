@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+
+use crate::domain::limits::WS_MAX_PREAUTH_SESSIONS;
 
 /// A notification for one device (by primary key).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +43,7 @@ const CAPACITY: usize = 1_024;
 pub struct Hub {
     local: broadcast::Sender<HubEvent>,
     connections: Arc<Mutex<HashMap<i64, usize>>>,
+    preauth_permits: Arc<Semaphore>,
     remote: bool,
 }
 
@@ -81,8 +84,15 @@ impl Hub {
         Self {
             local,
             connections: Arc::new(Mutex::new(HashMap::new())),
+            preauth_permits: Arc::new(Semaphore::new(WS_MAX_PREAUTH_SESSIONS)),
             remote: false,
         }
+    }
+
+    /// Acquires one pre-auth WebSocket handshake slot, or `None` when the concurrency cap is full.
+    #[must_use]
+    pub fn try_acquire_preauth(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.preauth_permits).try_acquire_owned().ok()
     }
 
     /// A hub that publishes through Valkey; [`Hub::deliver_local`] receives the fan-in.
@@ -159,23 +169,70 @@ impl Hub {
     }
 }
 
+#[cfg(any(feature = "redis", test))]
+const FAN_IN_INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(any(feature = "redis", test))]
+const FAN_IN_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(any(feature = "redis", test))]
+fn next_fan_in_backoff(current: std::time::Duration) -> std::time::Duration {
+    current
+        .saturating_mul(2)
+        .clamp(FAN_IN_INITIAL_BACKOFF, FAN_IN_MAX_BACKOFF)
+}
+
 /// Runs the Valkey fan-in loop: every instance republishes hub events to its local subscribers.
+///
+/// Transient Valkey connection or subscription errors are retried with bounded exponential backoff
+/// so a momentary outage never permanently terminates cross-instance fan-in.
 #[cfg(feature = "redis")]
 pub async fn run_redis_fan_in(hub: Hub) -> laravel::Result<()> {
     use laravel::stream::StreamExt as _;
 
+    let mut backoff = FAN_IN_INITIAL_BACKOFF;
     loop {
-        let mut messages = laravel::redis::default_connection()?
-            .subscribe(REDIS_CHANNEL)
-            .await?;
+        let connection = match laravel::redis::default_connection() {
+            Ok(connection) => connection,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    retry_s = backoff.as_secs(),
+                    "hub could not get redis connection; retrying"
+                );
+                laravel::task::sleep(backoff).await;
+                backoff = next_fan_in_backoff(backoff);
+                continue;
+            }
+        };
+        let mut messages = match connection.subscribe(REDIS_CHANNEL).await {
+            Ok(messages) => {
+                backoff = FAN_IN_INITIAL_BACKOFF;
+                messages
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    retry_s = backoff.as_secs(),
+                    "hub subscribe failed; retrying"
+                );
+                laravel::task::sleep(backoff).await;
+                backoff = next_fan_in_backoff(backoff);
+                continue;
+            }
+        };
         while let Some(message) = messages.next().await {
             match message.json::<HubEvent>() {
                 Ok(event) => hub.deliver_local(event),
                 Err(error) => tracing::warn!(%error, "ignoring malformed hub event"),
             }
         }
-        tracing::warn!("hub subscription ended; resubscribing");
-        laravel::task::sleep(std::time::Duration::from_secs(1)).await;
+        tracing::warn!(
+            retry_s = backoff.as_secs(),
+            "hub subscription ended; resubscribing"
+        );
+        laravel::task::sleep(backoff).await;
+        backoff = next_fan_in_backoff(backoff);
     }
 }
 
@@ -214,5 +271,15 @@ mod tests {
         };
         let json = serde_json::to_string(&event).unwrap();
         assert_eq!(serde_json::from_str::<HubEvent>(&json).unwrap(), event);
+    }
+
+    #[test]
+    fn fan_in_backoff_grows_and_caps() {
+        let mut backoff = FAN_IN_INITIAL_BACKOFF;
+        let expected = [2, 4, 8, 16, 30, 30];
+        for secs in expected {
+            backoff = next_fan_in_backoff(backoff);
+            assert_eq!(backoff, std::time::Duration::from_secs(secs));
+        }
     }
 }
