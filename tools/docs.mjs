@@ -223,6 +223,15 @@ for (const [linkPath, target] of [
     fail(MAIN, `${linkPath} must be a symlink to ${target}`);
   }
 }
+for (const appComposer of files.filter((f) => /^apps\/[^/]+\/composer\.json$/.test(f))) {
+  const parsed = JSON.parse(readFileSync(join(ROOT, appComposer), 'utf8'));
+  const repos = Array.isArray(parsed.repositories) ? parsed.repositories : Object.values(parsed.repositories || {});
+  for (const repo of repos) {
+    if (repo?.type === 'path' && repo.options?.symlink !== false) {
+      fail(appComposer, `path repository ${repo.url} must set "options": {"symlink": false} for monorepo root-directory deploys`);
+    }
+  }
+}
 if (!existsSync(join(ROOT, AGENTS)) || readFileSync(join(ROOT, AGENTS), 'utf8') !== expectedAgents) {
   fail(MAIN, `${AGENTS} is stale; run \`mise run docs:build\``);
 }
