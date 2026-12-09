@@ -693,8 +693,10 @@ dependencies = [
  "agentchat-policy",
  "agentchat-ports",
  "agentchat-protocol",
+ "agentchat-scanner",
  "agentchat-testkit",
  "async-trait",
+ "getrandom 0.4.4",
  "rusqlite",
  "serde",
  "serde_json",
@@ -729,11 +731,14 @@ name = "agentchat-transport"
 version = "0.1.0"
 dependencies = [
  "agentchat-connector-api",
+ "agentchat-policy",
  "agentchat-ports",
  "agentchat-protocol",
+ "agentchat-scanner",
  "agentchat-testkit",
  "async-trait",
  "futures-util",
+ "serde_json",
  "tokio",
  "tracing",
 ]
