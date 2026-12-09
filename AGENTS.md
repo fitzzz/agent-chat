@@ -27,6 +27,7 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 
 | You are | Read |
 | --- | --- |
+| Planning, architecting, building, or reviewing the agent-chat Rust monorepo build-out | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
 | Prioritizing work, checking Linux/macOS/Windows platform parity, or updating capability delivery status | [docs/capabilities/matrix.md](docs/capabilities/matrix.md) |
 | Auditing operational bottlenecks, closing automatable loops, or checking reserved human-authority decisions | [docs/operations/human-in-the-loop.md](docs/operations/human-in-the-loop.md) |
 | Checking product goals, locked human requirements, scope boundaries, or distinguishing Fitz's decisions from agent proposals | [docs/product/vision-and-preferences.md](docs/product/vision-and-preferences.md) |
@@ -38,8 +39,12 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | Path | Read |
 | --- | --- |
 | `**/*` | [.ai/rules/security-and-secrets.md](.ai/rules/security-and-secrets.md) |
+| `apps/**` | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
+| `Cargo.toml` | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
+| `crates/**` | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
 | `crates/**` | [docs/rules/architecture.md](docs/rules/architecture.md) |
 | `crates/**` | [docs/rules/naming.md](docs/rules/naming.md) |
+| `docs/architecture/**` | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
 | `docs/architecture/**` | [docs/rules/architecture.md](docs/rules/architecture.md) |
 | `docs/capabilities/**` | [docs/capabilities/matrix.md](docs/capabilities/matrix.md) |
 | `docs/operations/**` | [docs/operations/human-in-the-loop.md](docs/operations/human-in-the-loop.md) |
@@ -56,6 +61,7 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 
 | Check | Read |
 | --- | --- |
+| `tools/docs.mjs` | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
 | `tools/docs.mjs` | [docs/capabilities/matrix.md](docs/capabilities/matrix.md) |
 | `tools/docs.mjs` | [docs/operations/human-in-the-loop.md](docs/operations/human-in-the-loop.md) |
 | `tools/docs.mjs` | [docs/product/vision-and-preferences.md](docs/product/vision-and-preferences.md) |
