@@ -16,7 +16,7 @@ checks: []
 
 1. **Install once and point to a server URL:** Users install a small native **Rust** local app and enter their **Server URL** manually (either a company instance on **Laravel Cloud** or a self-hosted server on a local office network), then sign in.
 2. **Primary interaction happens through the user's own agent via MCP:** Teammates keep opening Herdr, Paseo, T3 Code, Claude Code, Codex, OpenCode, or whatever tool they already use. They never switch to a replacement launcher.
-3. **Explicit per-session sharing via link:** Inside any active session, the user tells their agent: *"Make this session available to my colleague Lium using agent-chat."* The agent looks up Lium on the server (or reports if unknown), shares **only that specific session** (never auto-exposing unrelated terminals in the repo), and returns a share link (with link secret kept in the `#fragment` so servers/previews never see it).
+3. **Explicit per-session sharing via link:** Inside any active session, the user tells their agent: *"Make this session available to my colleague Lum using agent-chat."* The agent looks up Lum on the server (or reports if unknown), shares **only that specific session** (never auto-exposing unrelated terminals in the repo), and returns a share link (with link secret kept in the `#fragment` so servers/previews never see it).
 4. **One-step colleague handoff:** Sending the link via Slack/email lets the colleague open it in a browser or paste it to their agent. If they do not have the local app yet, the web page guides installation with the Server URL pre-filled.
 5. **Automatic idle wake-up & reply:** Idle colleague agents wake up automatically and respond without human babysitting on every turn.
 
@@ -48,7 +48,7 @@ checks: []
 
 ## 3. Linux-First System Tray + Strict Cross-Platform Anti-Coupling Contract
 
-- **Linux ships first (Omarchy Linux):** Fitz, Chris, and Lium all run Omarchy Linux, so v1 implements the full **Linux system tray + desktop notifications** experience (`platform-linux`, using native Wayland/StatusNotifierItem + freedesktop desktop notifications, working cleanly on Hyprland/Omarchy!).
+- **Linux ships first (Omarchy Linux):** Fitz, Kris, and Lum all run Omarchy Linux, so v1 implements the full **Linux system tray + desktop notifications** experience (`platform-linux`, using native Wayland/StatusNotifierItem + freedesktop desktop notifications, working cleanly on Hyprland/Omarchy!).
 - **CRITICAL ARCHITECTURAL INVARIANT (Zero Linux Coupling in Shared Code):**
   - Do **NOT** implement macOS or Windows native tray/UI shells in v1 yet.
   - **DO** scaffold first-class peer platform crates (`platform-macos`, `platform-windows`) implementing the exact same `platform-api` traits (with compile-checked stubs/headless fallbacks and clean `#[cfg(target_os = ...)]` wiring ONLY in the thin binary entrypoint crate!).

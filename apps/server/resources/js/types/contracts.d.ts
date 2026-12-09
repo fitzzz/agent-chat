@@ -98,17 +98,23 @@ export type ActivityEventKind = "auto_answered" | "held_for_owner" | "owner_appr
 
 export type ActivityEventDto = { kind: ActivityEventKind, peer?: ParticipantId | null, shared_session?: SharedSessionId | null, answering_mode?: AnsweringMode | null, outcome: string, redactions: number, duration_ms: number, at: Timestamp, };
 
-export type DashboardPage = { user_handle: string, user_name: string, active_sessions: number, online_devices: number, pending_setting_requests: number, recent_activity: Array<ActivityEventDto>, };
+export type SessionPeerDto = { participant: ParticipantId, display_name: string, handle: string, online: boolean, };
 
-export type PeoplePage = { participants: Array<DirectoryParticipant>, };
+export type SessionWebMetaDto = { peers: Array<SessionPeerDto>, answered_count: number, needs_you_count: number, };
+
+export type ConnectorInfoDto = { id: string, name: string, enabled: boolean, };
+
+export type DashboardPage = { user_handle: string, user_name: string, active_sessions: number, online_devices: number, pending_setting_requests: number, recent_activity: Array<ActivityEventDto>, sessions: Array<ManagedSessionDto>, session_meta: { [key in string]: SessionWebMetaDto }, server_url: string, };
+
+export type PeoplePage = { participants: Array<DirectoryParticipant>, current_user_handle: string, shared_sessions_by_peer: { [key in string]: Array<string> }, own_shared_session_count: number, server_url: string, };
 
 export type ManagedSessionDto = { id: SharedSessionId, device_id: DeviceId, device_name: string, title: string, runs_in: string, answering_mode: AnsweringMode, wakes_by_itself: boolean, active_grants: number, pending_widening_request: SettingRequestDto | null, };
 
-export type SessionsPage = { sessions: Array<ManagedSessionDto>, };
+export type SessionsPage = { sessions: Array<ManagedSessionDto>, user_name: string, session_meta: { [key in string]: SessionWebMetaDto }, server_url: string, };
 
-export type ActivityPage = { events: Array<ActivityEventDto>, };
+export type ActivityPage = { events: Array<ActivityEventDto>, peer_names: { [key in string]: string }, session_titles: { [key in string]: string }, };
 
-export type DevicesPage = { devices: Array<DeviceRecord>, };
+export type DevicesPage = { devices: Array<DeviceRecord>, server_url: string, peers: Array<DirectoryParticipant>, connectors: Array<ConnectorInfoDto>, };
 
 export type LinkDevicePage = { prefilled_code?: string | null, device_name: string | null, os: string | null, safety_number?: string | null, };
 
@@ -118,5 +124,5 @@ export type ShareLandingPage = { share_id: ShareId, server_url: string, owner_di
 
 export type InstallPage = { server_url: string, install_commands: Array<InstallCommand>, };
 
-export type SettingsPage = { server_url: string, default_answering_mode: AnsweringMode, insecure_http_warning: boolean, };
+export type SettingsPage = { server_url: string, default_answering_mode: AnsweringMode, insecure_http_warning: boolean, sessions: Array<ManagedSessionDto>, };
 

@@ -4,6 +4,7 @@ use laravel::inertia::{self, Props, props};
 use laravel::prelude::*;
 
 use crate::config::ServerSettings;
+use crate::http::support::server_url;
 use crate::store::users::UserRow;
 
 #[derive(Debug)]
@@ -19,6 +20,7 @@ impl inertia::Middleware for HandleInertiaRequests {
             app_name => agentchat_brand::Brand::CURRENT.display_name,
             user => user.map(|user| serde_json::json!({ "handle": user.handle, "name": user.name })),
             insecure_http_warning => insecure,
+            server_url => server_url(),
         })
     }
 

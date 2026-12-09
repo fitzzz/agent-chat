@@ -173,6 +173,24 @@ export function orderInstallCommands(commands, userAgent) {
 }
 
 /**
+ * Direct button labels for the 3-OS download row in "Need the app".
+ * @param {string} os
+ * @returns {string}
+ */
+export function downloadButtonLabel(os) {
+  switch (os) {
+    case 'linux':
+      return 'Download for Linux / Omarchy';
+    case 'windows':
+      return 'Download for Windows';
+    case 'macos':
+      return 'Download for Mac';
+    default:
+      return `Download for ${os}`;
+  }
+}
+
+/**
  * Reads the fragment secret from the address bar (then strips it from history) or from
  * `sessionStorage` (kept across a sign-in or install detour, cleared on handoff).
  * @param {string} shareId
@@ -243,9 +261,30 @@ async function main() {
 
   byId('status').hidden = true;
   byId('session-label').textContent = descriptor.session_label;
+  byId('title').textContent = `${props.owner_display} shared this session with you.`;
   byId('harness').textContent = descriptor.harness;
   byId('answering').textContent = describeMode(descriptor.answering_hint);
   byId('details').hidden = false;
+  byId('invite-body').hidden = false;
+
+  const tabInstalled = byId('tab-installed');
+  const tabNeedApp = byId('tab-need-app');
+  const panelInstalled = byId('installed');
+  const panelNeedApp = byId('not-installed');
+
+  /** @param {'installed' | 'need'} mode */
+  const setTab = (mode) => {
+    const installed = mode === 'installed';
+    tabInstalled.classList.toggle('active', installed);
+    tabInstalled.setAttribute('aria-selected', String(installed));
+    tabNeedApp.classList.toggle('active', !installed);
+    tabNeedApp.setAttribute('aria-selected', String(!installed));
+    panelInstalled.hidden = !installed;
+    panelNeedApp.hidden = installed;
+  };
+  tabInstalled.addEventListener('click', () => setTab('installed'));
+  tabNeedApp.addEventListener('click', () => setTab('need'));
+  setTab('installed');
 
   const open = /** @type {HTMLAnchorElement} */ (byId('open'));
   open.href = handoffUrl(scheme, props.server_url, props.share_id, secret);
@@ -259,21 +298,57 @@ async function main() {
   byId('copy-prompt').addEventListener('click', async () => {
     const prompt = `Join the shared ${root.dataset.product ?? 'agent-chat'} session from ${props.owner_display} using the ${scheme} tools: ${shareLink(props.server_url, props.share_id, secret)}`;
     await navigator.clipboard.writeText(prompt);
-    byId('copy-prompt').textContent = 'Copied';
+    byId('copy-prompt').textContent = 'Copied for your agent';
   });
-  byId('installed').hidden = false;
 
-  const list = byId('install-commands');
-  for (const command of orderInstallCommands(props.install_commands, navigator.userAgent)) {
-    const item = document.createElement('li');
-    const label = document.createElement('strong');
-    label.textContent = command.label;
-    const code = document.createElement('code');
-    code.textContent = command.command;
-    item.append(label, code);
-    list.append(item);
+  // Step 1: Three direct OS download buttons (no OS dropdown).
+  const ordered = orderInstallCommands(props.install_commands, navigator.userAgent);
+  const buttonsWrap = byId('download-buttons');
+  const cmdWrap = byId('selected-command-wrap');
+  const cmdLabel = byId('selected-command-label');
+  const cmdText = byId('selected-command');
+  const copyCmdBtn = byId('copy-command');
+  let activeCommand = '';
+
+  /** @param {InstallCommand} command */
+  const selectCommand = (command) => {
+    activeCommand = command.command;
+    cmdLabel.textContent = `${command.label} installer command`;
+    cmdText.textContent = command.command;
+    cmdWrap.hidden = false;
+    copyCmdBtn.textContent = 'Copy command';
+  };
+
+  for (const [index, command] of ordered.entries()) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = index === 0 ? 'button' : 'button secondary';
+    btn.textContent = downloadButtonLabel(command.os);
+    btn.addEventListener('click', async () => {
+      selectCommand(command);
+      try {
+        await navigator.clipboard.writeText(command.command);
+        copyCmdBtn.textContent = 'Copied';
+      } catch {
+        // User can click Copy command manually.
+      }
+    });
+    buttonsWrap.append(btn);
   }
-  byId('not-installed').hidden = false;
+  copyCmdBtn.addEventListener('click', async () => {
+    if (!activeCommand) return;
+    await navigator.clipboard.writeText(activeCommand);
+    copyCmdBtn.textContent = 'Copied';
+  });
+
+  // Step 2: Read-only copyable company server URL.
+  byId('server-url-value').textContent = props.server_url;
+  const copyServerBtn = byId('copy-server');
+  copyServerBtn.addEventListener('click', async () => {
+    await navigator.clipboard.writeText(props.server_url);
+    copyServerBtn.textContent = 'Copied';
+  });
+
   root.dataset.state = 'ready';
 }
 

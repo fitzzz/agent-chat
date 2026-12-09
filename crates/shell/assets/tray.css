@@ -1,0 +1,253 @@
+/* Omarchy System Tray Popover: clean Approvals tray layout (T-13).
+ * Single font: Inter Variable everywhere (no request subtext, no portal URL,
+ * right-aligned outlined Decline button matching Reply).
+ */
+
+@font-face {
+  font-family: "Inter Variable";
+  src: url("/assets/InterVariable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light;
+  --bg: #ffffff;
+  --ink: #171717;
+  --muted: #666666;
+  --line: #eaeaea;
+  --line-strong: #d4d4d4;
+  --subtle: #fafafa;
+  --focus: #0070f3;
+  --sans: "Inter Variable", Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 14px/1.45 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+button:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.tray-popover {
+  width: 100%;
+  min-width: 320px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow: hidden;
+}
+
+.tray-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.tray-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 630;
+  letter-spacing: -0.02em;
+}
+
+.tray-count {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tray-section {
+  display: grid;
+}
+
+.tray-empty {
+  padding: 18px 16px;
+  color: var(--muted);
+  font-size: 13.5px;
+  border-bottom: 1px solid var(--line);
+}
+
+.req-card {
+  padding: 14px 16px 15px;
+  border-bottom: 1px solid var(--line);
+  display: grid;
+  gap: 10px;
+}
+
+.req-eyebrow {
+  font-size: 11px;
+  font-weight: 560;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.req-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+.req-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.tray-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 5px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 540;
+  white-space: nowrap;
+}
+
+.tray-btn:hover {
+  background: var(--subtle);
+  border-color: var(--ink);
+}
+
+.tray-btn.primary {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--bg);
+}
+
+.tray-btn.primary:hover {
+  background: #2b2b2b;
+  border-color: #2b2b2b;
+}
+
+/* Right-aligned outlined Decline button matching Reply (T-13) */
+.tray-btn.decline-right {
+  margin-left: auto;
+}
+
+.reply-box {
+  display: grid;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.reply-input {
+  width: 100%;
+  min-height: 64px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  resize: vertical;
+  font-size: 13.5px;
+}
+
+.reply-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.tray-footer {
+  display: grid;
+}
+
+.tray-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ink);
+  text-align: left;
+}
+
+.tray-row:first-child {
+  border-top: 0;
+}
+
+.tray-row-btn:hover {
+  background: var(--subtle);
+}
+
+.tray-row-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.switch {
+  width: 34px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--subtle);
+  padding: 2px;
+  display: inline-flex;
+  align-items: center;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.switch[aria-checked="true"] {
+  background: var(--ink);
+  border-color: var(--ink);
+  justify-content: flex-end;
+}
+
+.switch-knob {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  background: var(--ink);
+}
+
+.switch[aria-checked="true"] .switch-knob {
+  background: var(--bg);
+}
+
+[hidden] {
+  display: none !important;
+}

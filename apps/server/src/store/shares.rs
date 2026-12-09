@@ -446,6 +446,43 @@ pub async fn active_grant_counts(session_ids: &[i64]) -> laravel::Result<HashMap
         .collect())
 }
 
+#[derive(Clone, Debug, db::FromRow)]
+pub struct SessionGranteeRow {
+    pub shared_session_id: i64,
+    pub user_public_id: String,
+    pub handle: String,
+    pub display_name: String,
+    pub online: bool,
+}
+
+/// Active grantees for a batch of sessions in one query (zero N+1).
+pub async fn active_grantees_for_sessions(
+    session_ids: &[i64],
+) -> laravel::Result<HashMap<i64, Vec<SessionGranteeRow>>> {
+    if session_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let now = now_ms();
+    let cutoff = now - devices::ONLINE_WINDOW_MS;
+    let rows = db::query!(
+        "SELECT DISTINCT g.shared_session_id, u.public_id AS user_public_id, u.handle, \
+         u.name AS display_name, \
+         EXISTS(SELECT 1 FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL \
+                AND d.last_seen_at >= {cutoff}) AS online \
+         FROM grants g JOIN users u ON u.id = g.grantee_user_id \
+         WHERE g.shared_session_id IN ({...session_ids}) AND g.revoked_at IS NULL \
+           AND g.expires_at > {now} \
+         ORDER BY u.name, u.handle"
+    )
+    .select_as::<SessionGranteeRow>()
+    .await?;
+    let mut out: HashMap<i64, Vec<SessionGranteeRow>> = HashMap::new();
+    for row in rows {
+        out.entry(row.shared_session_id).or_default().push(row);
+    }
+    Ok(out)
+}
+
 /// Whether `user_id` holds (or held) a grant for `session_id`.
 pub async fn user_has_grant_for_session(session_id: i64, user_id: i64) -> laravel::Result<bool> {
     let count = db::query!(

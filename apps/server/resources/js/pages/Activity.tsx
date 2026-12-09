@@ -4,9 +4,15 @@ import type { ActivityPage } from '../types/contracts';
 
 export default function Activity(props: ActivityPage) {
   return (
-    <Layout title="Activity">
-      <p className="muted">Counts and outcomes only. Message content never reaches this server.</p>
-      <ActivityTable events={props.events} />
+    <Layout
+      title="Activity"
+      subtitle="Everything teammates asked your agents, newest first."
+    >
+      <ActivityTable
+        events={props.events}
+        peerNames={props.peer_names ?? {}}
+        sessionTitles={props.session_titles ?? {}}
+      />
     </Layout>
   );
 }

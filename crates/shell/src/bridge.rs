@@ -77,14 +77,28 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn authorize(state: &BridgeState, headers: &HeaderMap) -> Result<(), StatusCode> {
+const TRAY_UI_HTML: &str = include_str!("../assets/tray.html");
+const TRAY_UI_CSS: &str = include_str!("../assets/tray.css");
+const TRAY_UI_JS: &str = include_str!("../assets/tray.js");
+const INTER_FONT: &[u8] = include_bytes!("../assets/InterVariable.woff2");
+
+const TRAY_UI_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+    font-src 'self'; connect-src 'self'; frame-ancestors 'none'";
+
+fn check_host(state: &BridgeState, headers: &HeaderMap) -> Result<(), StatusCode> {
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or_default();
-    if !state.hosts.iter().any(|h| h == host) {
-        return Err(StatusCode::FORBIDDEN);
+    if state.hosts.iter().any(|h| h == host) {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
     }
+}
+
+fn authorize(state: &BridgeState, headers: &HeaderMap) -> Result<(), StatusCode> {
+    check_host(state, headers)?;
     let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
@@ -95,6 +109,56 @@ fn authorize(state: &BridgeState, headers: &HeaderMap) -> Result<(), StatusCode>
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+async fn tray_html(State(state): State<BridgeState>, headers: HeaderMap) -> Response {
+    if let Err(code) = check_host(&state, &headers) {
+        return code.into_response();
+    }
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("content-security-policy", TRAY_UI_CSP)
+        .header("x-content-type-options", "nosniff")
+        .header("x-frame-options", "DENY")
+        .body(Body::from(TRAY_UI_HTML))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn tray_css(State(state): State<BridgeState>, headers: HeaderMap) -> Response {
+    if let Err(code) = check_host(&state, &headers) {
+        return code.into_response();
+    }
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/css; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from(TRAY_UI_CSS))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn tray_js(State(state): State<BridgeState>, headers: HeaderMap) -> Response {
+    if let Err(code) = check_host(&state, &headers) {
+        return code.into_response();
+    }
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/javascript; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from(TRAY_UI_JS))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn tray_font(State(state): State<BridgeState>, headers: HeaderMap) -> Response {
+    if let Err(code) = check_host(&state, &headers) {
+        return code.into_response();
+    }
+    Response::builder()
+        .header(header::CONTENT_TYPE, "font/woff2")
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from(INTER_FONT))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn snapshot(
@@ -199,6 +263,11 @@ pub async fn start_bridge(
         shutdown: shutdown.clone(),
     };
     let app = Router::new()
+        .route("/", get(tray_html))
+        .route("/tray", get(tray_html))
+        .route("/assets/tray.css", get(tray_css))
+        .route("/assets/tray.js", get(tray_js))
+        .route("/assets/InterVariable.woff2", get(tray_font))
         .route("/v1/snapshot/{screen}", get(snapshot))
         .route("/v1/events", get(events))
         .route("/v1/dispatch", post(dispatch))
@@ -230,5 +299,17 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn tray_ui_assets_follow_locked_design_rules() {
+        assert!(!TRAY_UI_CSS.contains("Geist Mono"));
+        assert!(!TRAY_UI_CSS.contains("monospace"));
+        assert!(!TRAY_UI_HTML.contains('\u{2014}'));
+        assert!(!TRAY_UI_CSS.contains('\u{2014}'));
+        assert!(!TRAY_UI_JS.contains('\u{2014}'));
+        assert!(TRAY_UI_HTML.contains("Open Web Portal"));
+        assert!(!TRAY_UI_HTML.contains("chat.acme.laravel.cloud"));
+        assert!(TRAY_UI_CSS.contains(".decline-right"));
     }
 }

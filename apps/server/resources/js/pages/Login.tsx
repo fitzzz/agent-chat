@@ -1,5 +1,6 @@
 import { Head, useForm } from '@inertiajs/react';
 import type { FormEvent } from 'react';
+import { ArrowRightIcon, BrandMark } from '../components/Icons';
 
 export default function Login() {
   const form = useForm({ email: '', password: '' });
@@ -8,26 +9,42 @@ export default function Login() {
     form.post('/login');
   };
   return (
-    <div className="centered">
+    <div className="centered-screen">
       <Head title="Sign in" />
-      <form className="card" onSubmit={submit}>
-        <h1>Sign in</h1>
-        <label>
-          Email or handle
-          <input value={form.data.email} onChange={(e) => form.setData('email', e.target.value)} autoComplete="username" />
-        </label>
-        {form.errors.email && <p className="error">{form.errors.email}</p>}
-        <label>
-          Password
+      <form className="auth-card" onSubmit={submit}>
+        <div className="cell-person" style={{ gap: 10 }}>
+          <BrandMark size={24} />
+          <span style={{ fontSize: 17, fontWeight: 650, letterSpacing: '-0.04em' }}>Agent Chat</span>
+        </div>
+        <div>
+          <h1 style={{ fontSize: 22, fontWeight: 650, letterSpacing: '-0.03em' }}>Sign in</h1>
+          <p className="muted" style={{ marginTop: 4 }}>
+            Use your team handle or email to open the workspace.
+          </p>
+        </div>
+        <label className="field-label">
+          <span>Email or handle</span>
           <input
+            className="text-input"
+            value={form.data.email}
+            onChange={(e) => form.setData('email', e.target.value)}
+            autoComplete="username"
+          />
+        </label>
+        {form.errors.email && <p className="error-text">{form.errors.email}</p>}
+        <label className="field-label">
+          <span>Password</span>
+          <input
+            className="text-input"
             type="password"
             value={form.data.password}
             onChange={(e) => form.setData('password', e.target.value)}
             autoComplete="current-password"
           />
         </label>
-        <button type="submit" className="button" disabled={form.processing}>
-          Sign in
+        <button type="submit" className="btn" style={{ width: '100%' }} disabled={form.processing}>
+          <span>Sign in</span>
+          <ArrowRightIcon />
         </button>
       </form>
     </div>

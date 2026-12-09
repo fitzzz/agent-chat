@@ -15,9 +15,9 @@ use crate::domain::now_ms;
 use crate::http::support::{install_commands, server_url};
 use crate::store::{devices, shares, users};
 
-/// First-party scripts/styles only, same-origin fetches only, no framing, no forms, no base.
+/// First-party scripts/styles/fonts only, same-origin fetches only, no framing, no forms, no base.
 pub const LANDING_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-     connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; \
+     font-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; \
      frame-ancestors 'none'";
 
 /// Headers on every landing-page response.
@@ -38,6 +38,8 @@ pub const LANDING_HEADERS: [(&str, &str); 7] = [
 pub const LANDING_JS: &str = include_str!("../../../../resources/js/share/landing.js");
 /// The landing stylesheet, served first-party.
 pub const LANDING_CSS: &str = include_str!("../../../../resources/css/landing.css");
+/// Local Inter Variable font, served first-party (zero CDN, single font everywhere).
+pub const INTER_FONT: &[u8] = include_bytes!("../../../../resources/fonts/InterVariable.woff2");
 
 fn escape_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -117,22 +119,60 @@ pub async fn show(Params(share): Params<String>) -> laravel::Result<Response> {
             .with_headers(LANDING_HEADERS));
     };
     let body = format!(
-        "<main class=\"card\" id=\"landing\" data-state=\"loading\" data-scheme=\"{scheme}\" \
+        "<header class=\"topbar\">\n\
+         <div class=\"brand\"><span class=\"brandmark\" aria-hidden=\"true\"></span><span>{product}</span></div>\n\
+         <span class=\"context\">Session invitation</span>\n\
+         </header>\n\
+         <main class=\"invite-page\" id=\"landing\" data-state=\"loading\" data-scheme=\"{scheme}\" \
          data-product=\"{product}\">\n\
+         <div class=\"invite-hero\">\n\
+         <div class=\"invite-icon\" aria-hidden=\"true\">&#x2328;</div>\n\
+         <div>\n\
          <p class=\"eyebrow\">{product}</p>\n\
-         <h1 id=\"title\">{owner} shared an agent session with you</h1>\n\
+         <h1 id=\"session-label\">{owner} shared an agent session with you</h1>\n\
+         <p id=\"title\" class=\"sub\">{owner} shared an agent session with you.</p>\n\
+         </div>\n\
+         </div>\n\
          <p id=\"status\" class=\"muted\">Unlocking the session details on this device…</p>\n\
-         <section id=\"details\" hidden>\n<dl>\n\
-         <dt>Session</dt><dd id=\"session-label\"></dd>\n\
-         <dt>Runs in</dt><dd id=\"harness\"></dd>\n\
-         <dt>Answers</dt><dd id=\"answering\"></dd>\n</dl>\n</section>\n\
-         <section id=\"installed\" hidden>\n<h2>Already have {product}?</h2>\n\
-         <a id=\"open\" class=\"button\" href=\"#\">Open in {product}</a>\n\
-         <button id=\"copy-prompt\" class=\"button secondary\" type=\"button\">Copy prompt for your agent</button>\n\
+         <div id=\"invite-body\" hidden>\n\
+         <section id=\"details\" class=\"meta-strip\" hidden>\n\
+         <span><span class=\"meta-label\">Runs in</span> <strong id=\"harness\"></strong></span>\n\
+         <span><span class=\"meta-label\">Answers</span> <strong id=\"answering\"></strong></span>\n\
          </section>\n\
-         <section id=\"not-installed\" hidden>\n<h2>New to {product}?</h2>\n\
-         <p>Install it, then open this link again. The server address is already filled in.</p>\n\
-         <ul id=\"install-commands\"></ul>\n</section>\n\
+         <div class=\"seg\" role=\"tablist\" aria-label=\"Setup status\">\n\
+         <button id=\"tab-installed\" class=\"seg-btn active\" type=\"button\" role=\"tab\" aria-selected=\"true\">App installed</button>\n\
+         <button id=\"tab-need-app\" class=\"seg-btn\" type=\"button\" role=\"tab\" aria-selected=\"false\">Need the app</button>\n\
+         </div>\n\
+         <section id=\"installed\" class=\"panel\">\n\
+         <p class=\"panel-copy\">Open this session directly in {product} to pick your local agent, or copy a one-line prompt for any agent you already have open.</p>\n\
+         <div class=\"actions\">\n\
+         <a id=\"open\" class=\"button\" href=\"#\">Connect a session &rarr;</a>\n\
+         <button id=\"copy-prompt\" class=\"button secondary\" type=\"button\">Copy message for your agent</button>\n\
+         </div>\n\
+         </section>\n\
+         <section id=\"not-installed\" class=\"panel\" hidden>\n\
+         <div class=\"step-block\">\n\
+         <p class=\"step-label\">Step 1 · Download for your computer</p>\n\
+         <div id=\"download-buttons\" class=\"download-grid\"></div>\n\
+         <div id=\"selected-command-wrap\" class=\"command-box\" hidden>\n\
+         <div class=\"command-head\">\n\
+         <span id=\"selected-command-label\" class=\"meta-label\"></span>\n\
+         <button id=\"copy-command\" class=\"button small secondary\" type=\"button\">Copy command</button>\n\
+         </div>\n\
+         <pre id=\"selected-command\" class=\"command-text\"></pre>\n\
+         </div>\n\
+         <ul id=\"install-commands\" hidden></ul>\n\
+         </div>\n\
+         <div class=\"step-block\">\n\
+         <p class=\"step-label\">Step 2 · Enter this company server after installing</p>\n\
+         <div class=\"server-copy-row\">\n\
+         <span id=\"server-url-value\" class=\"server-url-field\"></span>\n\
+         <button id=\"copy-server\" class=\"button secondary\" type=\"button\">Copy server</button>\n\
+         </div>\n\
+         <p class=\"hint\">Once signed in, open this invitation link again to join the session.</p>\n\
+         </div>\n\
+         </section>\n\
+         </div>\n\
          <p id=\"error\" class=\"error\" hidden></p>\n\
          <noscript><p class=\"error\">This page decrypts the invite on your device and needs JavaScript.</p></noscript>\n\
          </main>\n\
@@ -160,6 +200,15 @@ pub async fn stylesheet() -> Response {
     LANDING_CSS.with_headers([
         ("content-type", "text/css; charset=utf-8"),
         ("cache-control", "no-cache"),
+        ("x-content-type-options", "nosniff"),
+    ])
+}
+
+/// `GET /s-assets/InterVariable.woff2`
+pub async fn inter_font() -> Response {
+    INTER_FONT.with_headers([
+        ("content-type", "font/woff2"),
+        ("cache-control", "public, max-age=31536000, immutable"),
         ("x-content-type-options", "nosniff"),
     ])
 }

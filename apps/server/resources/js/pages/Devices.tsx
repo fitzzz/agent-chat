@@ -1,42 +1,189 @@
 import { Link, router } from '@inertiajs/react';
+import { useState } from 'react';
 import { Layout } from '../components/Layout';
-import { formatTime } from '../shared';
+import { ArrowRightIcon, CheckIcon, TerminalComputerIcon } from '../components/Icons';
+import { formatOsLabel, formatRelativeTime, isOnlineTimestamp } from '../shared';
 import type { DevicesPage } from '../types/contracts';
 
 export default function Devices(props: DevicesPage) {
+  const activeDevices = props.devices.filter((d) => !d.revoked);
+  const firstOnline = activeDevices.find((d) => isOnlineTimestamp(d.last_seen_at));
+  const initialId = firstOnline?.id ?? activeDevices[0]?.id ?? props.devices[0]?.id ?? null;
+  const [selectedId, setSelectedId] = useState<string | null>(initialId);
+
+  const selectedDevice =
+    props.devices.find((d) => d.id === selectedId) ?? firstOnline ?? activeDevices[0] ?? props.devices[0] ?? null;
+
+  const connectors = props.connectors ?? [];
+  const enabledCount = connectors.filter((c) => c.enabled).length;
+  const midpoint = Math.ceil(connectors.length / 2);
+  const leftConnectors = connectors.slice(0, midpoint);
+  const rightConnectors = connectors.slice(midpoint);
+  const peers = props.peers ?? [];
+
+  const isSelectedOnline = selectedDevice
+    ? !selectedDevice.revoked && isOnlineTimestamp(selectedDevice.last_seen_at)
+    : false;
+
   return (
-    <Layout title="Devices">
-      <p>
-        <Link href="/link" className="button">
-          Link a device
+    <Layout
+      title="Devices"
+      subtitle="Computers linked to your account and the tools connected on them."
+      contextLabel="Local client"
+      action={
+        <Link href="/link" className="btn">
+          <span>Link a device</span>
+          <ArrowRightIcon />
         </Link>
-      </p>
-      <table>
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>System</th>
-            <th>Last seen</th>
-            <th />
-          </tr>
-        </thead>
-        <tbody>
-          {props.devices.map((device) => (
-            <tr key={device.id} className={device.revoked ? 'muted' : undefined}>
-              <td>{device.name}</td>
-              <td>{device.os}</td>
-              <td>{device.revoked ? 'Removed' : formatTime(device.last_seen_at)}</td>
-              <td>
-                {!device.revoked && (
-                  <button type="button" className="link" onClick={() => router.post(`/devices/${device.id}/revoke`)}>
-                    Remove
-                  </button>
-                )}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      }
+    >
+      {props.devices.length > 1 && (
+        <div className="device-switcher" role="tablist" aria-label="Your linked computers">
+          {props.devices.map((device) => {
+            const online = !device.revoked && isOnlineTimestamp(device.last_seen_at);
+            return (
+              <button
+                key={device.id}
+                type="button"
+                role="tab"
+                aria-selected={selectedDevice?.id === device.id}
+                className={`device-tab${selectedDevice?.id === device.id ? ' active' : ''}`}
+                onClick={() => setSelectedId(device.id)}
+              >
+                <span className={`status-dot${online ? ' online' : ''}`} />
+                <span>{device.name}</span>
+                {device.revoked && <span className="muted">(Removed)</span>}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {selectedDevice ? (
+        <section className="device-hero-card" aria-label="Selected device">
+          <div className="device-hero-top">
+            <div className="device-hero-identity">
+              <TerminalComputerIcon size={36} />
+              <div>
+                <p className="device-hero-name">{selectedDevice.name}</p>
+                <p className="device-hero-os">
+                  {formatOsLabel(selectedDevice.os)}
+                  {!selectedDevice.revoked && (
+                    <>
+                      {' · '}
+                      <span className="tabular">
+                        Last seen {formatRelativeTime(selectedDevice.last_seen_at)}
+                      </span>
+                    </>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="device-hero-status">
+              <span className="online-indicator">
+                <span className={`status-dot${isSelectedOnline ? ' online' : ''}`} />
+                <span>
+                  {selectedDevice.revoked
+                    ? 'Removed'
+                    : isSelectedOnline
+                      ? 'Connected'
+                      : 'Offline'}
+                </span>
+              </span>
+              {!selectedDevice.revoked && (
+                <button
+                  type="button"
+                  className="btn small secondary"
+                  onClick={() => router.post(`/devices/${selectedDevice.id}/revoke`)}
+                >
+                  Remove
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="device-hero-server">
+            <span className="muted">Company server</span>
+            <span>{props.server_url || 'Team server'}</span>
+          </div>
+        </section>
+      ) : (
+        <div className="empty-state" style={{ marginBottom: 28 }}>
+          <p className="empty-state-title">No computers linked yet</p>
+          <p className="muted">
+            Install the local app on your computer and link it here to start sharing agent sessions.
+          </p>
+          <div className="btn-row">
+            <Link href="/install" className="btn">
+              Install local app
+            </Link>
+            <Link href="/link" className="btn secondary">
+              Enter device code
+            </Link>
+          </div>
+        </div>
+      )}
+
+      <div className="devices-two-col">
+        <section aria-label="Connectors">
+          <div className="section-bar">
+            <h2 className="section-heading">Connectors</h2>
+            <span className="muted tabular">
+              {enabledCount} of {connectors.length} enabled
+            </span>
+          </div>
+          <div className="connectors-grid">
+            <div>
+              {leftConnectors.map((connector) => (
+                <div
+                  key={connector.id}
+                  className={`connector-row${connector.enabled ? ' enabled' : ''}`}
+                >
+                  <span className="connector-check" aria-hidden="true">
+                    {connector.enabled ? <CheckIcon size={14} /> : null}
+                  </span>
+                  <span>{connector.name}</span>
+                </div>
+              ))}
+            </div>
+            <div>
+              {rightConnectors.map((connector) => (
+                <div
+                  key={connector.id}
+                  className={`connector-row${connector.enabled ? ' enabled' : ''}`}
+                >
+                  <span className="connector-check" aria-hidden="true">
+                    {connector.enabled ? <CheckIcon size={14} /> : null}
+                  </span>
+                  <span>{connector.name}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        <aside className="devices-rail" aria-label="Peer connections">
+          <span className="micro">Peer connections</span>
+          {peers.length === 0 ? (
+            <p className="muted">Teammates signed in to your server will appear here.</p>
+          ) : (
+            <div className="peer-conn-list">
+              {peers.map((peer) => (
+                <div key={peer.id} className="peer-conn-row">
+                  <span>{peer.display_name}</span>
+                  <span className="online-indicator">
+                    <span className={`status-dot${peer.online ? ' online' : ''}`} />
+                    <span className={peer.online ? undefined : 'muted'}>
+                      {peer.online ? 'Online' : 'Offline'}
+                    </span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </aside>
+      </div>
     </Layout>
   );
 }

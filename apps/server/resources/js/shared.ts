@@ -1,21 +1,113 @@
-// Props shared with every dashboard page by `HandleInertiaRequests` (src/http/middleware.rs).
-import type { AnsweringMode } from './types/contracts';
+// Shared helpers and Inertia page props for the Agent Chat web portal.
+import type { ActivityEventKind, AnsweringMode } from './types/contracts';
 
 export type SharedProps = {
   app_name: string;
   user: { handle: string; name: string } | null;
   insecure_http_warning: boolean;
+  server_url?: string;
   flash?: { status?: string };
 };
 
 export const MODE_LABELS: Record<AnsweringMode, string> = {
   ask_me_first: 'Ask me first',
-  shared_context_only: 'Shared context only',
-  read_only_side_helper: 'Read-only side helper',
+  shared_context_only: 'Shared files only',
+  read_only_side_helper: 'Silent side-helper',
 };
 
-export const MODE_ORDER: AnsweringMode[] = ['ask_me_first', 'shared_context_only', 'read_only_side_helper'];
+export const MODE_DESCRIPTIONS: Record<AnsweringMode, string> = {
+  ask_me_first: 'Pauses every teammate question in your system tray until you click Allow.',
+  shared_context_only: 'Answers from files and notes you share. Asks before reading your private chat.',
+  read_only_side_helper: 'A read-only copy of your live chat answers without interrupting your terminal.',
+};
 
-export function formatTime(ms: number): string {
-  return new Date(ms).toLocaleString();
+export const MODE_ORDER: AnsweringMode[] = [
+  'ask_me_first',
+  'shared_context_only',
+  'read_only_side_helper',
+];
+
+export type ActivityStatusKind = 'needs_you' | 'blocked' | 'answered';
+
+export function activityStatus(kind: ActivityEventKind): {
+  tone: ActivityStatusKind;
+  label: string;
+} {
+  switch (kind) {
+    case 'held_for_owner':
+      return { tone: 'needs_you', label: 'Needs you' };
+    case 'blocked_by_policy':
+    case 'owner_declined':
+      return { tone: 'blocked', label: 'Blocked' };
+    case 'auto_answered':
+    case 'owner_approved':
+    case 'redacted_outbound':
+      return { tone: 'answered', label: 'Answered' };
+  }
+}
+
+export function activitySummary(kind: ActivityEventKind, outcome: string): string {
+  switch (kind) {
+    case 'held_for_owner':
+      return 'Waiting for your approval in the system tray';
+    case 'blocked_by_policy':
+      return 'Blocked request by safety policy';
+    case 'owner_declined':
+      return 'You declined this request';
+    case 'owner_approved':
+      return 'Answered after your approval';
+    case 'redacted_outbound':
+      return 'Answered after redacting private values';
+    case 'auto_answered':
+      return outcome === 'answered'
+        ? 'Answered automatically from shared session'
+        : `Answered automatically (${outcome.replaceAll('_', ' ')})`;
+  }
+}
+
+export function initials(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return '?';
+  return trimmed.slice(0, 1).toUpperCase();
+}
+
+export function formatRelativeTime(ms: number, nowMs: number = Date.now()): string {
+  const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
+  if (diffSec < 60) return 'Just now';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins} min ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return hrs === 1 ? '1 hr ago' : `${hrs} hr ago`;
+  const days = Math.floor(hrs / 24);
+  return days === 1 ? '1 day ago' : `${days} days ago`;
+}
+
+export function isOnlineTimestamp(lastSeenMs: number, nowMs: number = Date.now()): boolean {
+  return nowMs - lastSeenMs <= 90_000;
+}
+
+export function formatOsLabel(os: string): string {
+  switch (os.toLowerCase()) {
+    case 'linux':
+      return 'Linux';
+    case 'macos':
+      return 'macOS';
+    case 'windows':
+      return 'Windows';
+    default:
+      return os;
+  }
+}
+
+export function downloadOsLabel(os: string): string {
+  switch (os.toLowerCase()) {
+    case 'linux':
+      return 'Download for Linux / Omarchy';
+    case 'windows':
+      return 'Download for Windows';
+    case 'macos':
+      return 'Download for Mac';
+    default:
+      return `Download for ${os}`;
+  }
 }

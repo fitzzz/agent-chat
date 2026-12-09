@@ -1,5 +1,7 @@
 //! Content-free activity metadata (enum + counters only).
 
+use std::collections::HashMap;
+
 use agentchat_protocol::{ParticipantId, SharedSessionId};
 use agentchat_server_contract::{ActivityEventDto, ActivityEventKind};
 use laravel::db;
@@ -103,6 +105,50 @@ pub async fn recent(user_id: i64, limit: i64) -> laravel::Result<Vec<ActivityEve
         });
     }
     Ok(events)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SessionActivityCounts {
+    pub answered: u32,
+    pub needs_you: u32,
+}
+
+#[derive(Debug, db::FromRow)]
+struct SessionActivityCountRow {
+    shared_session_id: i64,
+    kind: String,
+    cnt: i64,
+}
+
+/// Batched answered and held counts per session in one query (zero N+1).
+pub async fn counts_for_sessions(
+    session_ids: &[i64],
+) -> laravel::Result<HashMap<i64, SessionActivityCounts>> {
+    if session_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = db::query!(
+        "SELECT shared_session_id, kind, COUNT(*) AS cnt FROM activity \
+         WHERE shared_session_id IN ({...session_ids}) \
+         GROUP BY shared_session_id, kind"
+    )
+    .select_as::<SessionActivityCountRow>()
+    .await?;
+    let mut out: HashMap<i64, SessionActivityCounts> = HashMap::new();
+    for row in rows {
+        let entry = out.entry(row.shared_session_id).or_default();
+        let count = u32::try_from(row.cnt).unwrap_or(u32::MAX);
+        match row.kind.as_str() {
+            "auto_answered" | "owner_approved" => {
+                entry.answered = entry.answered.saturating_add(count);
+            }
+            "held_for_owner" => {
+                entry.needs_you = entry.needs_you.saturating_add(count);
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

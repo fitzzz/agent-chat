@@ -387,7 +387,34 @@ pub mod sse {
 
 /// Inertia React/TS page props exported into `apps/server/resources/js/types/contracts.d.ts`.
 pub mod web {
+    use std::collections::BTreeMap;
+
     use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct SessionPeerDto {
+        pub participant: ParticipantId,
+        pub display_name: String,
+        pub handle: String,
+        pub online: bool,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct SessionWebMetaDto {
+        #[serde(default)]
+        pub peers: Vec<SessionPeerDto>,
+        #[serde(default)]
+        pub answered_count: u32,
+        #[serde(default)]
+        pub needs_you_count: u32,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct ConnectorInfoDto {
+        pub id: String,
+        pub name: String,
+        pub enabled: bool,
+    }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
     pub struct DashboardPage {
@@ -397,11 +424,25 @@ pub mod web {
         pub online_devices: u32,
         pub pending_setting_requests: u32,
         pub recent_activity: Vec<ActivityEventDto>,
+        #[serde(default)]
+        pub sessions: Vec<ManagedSessionDto>,
+        #[serde(default)]
+        pub session_meta: BTreeMap<String, SessionWebMetaDto>,
+        #[serde(default)]
+        pub server_url: String,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
     pub struct PeoplePage {
         pub participants: Vec<DirectoryParticipant>,
+        #[serde(default)]
+        pub current_user_handle: String,
+        #[serde(default)]
+        pub shared_sessions_by_peer: BTreeMap<String, Vec<String>>,
+        #[serde(default)]
+        pub own_shared_session_count: u32,
+        #[serde(default)]
+        pub server_url: String,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -420,16 +461,32 @@ pub mod web {
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
     pub struct SessionsPage {
         pub sessions: Vec<ManagedSessionDto>,
+        #[serde(default)]
+        pub user_name: String,
+        #[serde(default)]
+        pub session_meta: BTreeMap<String, SessionWebMetaDto>,
+        #[serde(default)]
+        pub server_url: String,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
     pub struct ActivityPage {
         pub events: Vec<ActivityEventDto>,
+        #[serde(default)]
+        pub peer_names: BTreeMap<String, String>,
+        #[serde(default)]
+        pub session_titles: BTreeMap<String, String>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
     pub struct DevicesPage {
         pub devices: Vec<DeviceRecord>,
+        #[serde(default)]
+        pub server_url: String,
+        #[serde(default)]
+        pub peers: Vec<DirectoryParticipant>,
+        #[serde(default)]
+        pub connectors: Vec<ConnectorInfoDto>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -470,6 +527,8 @@ pub mod web {
         pub server_url: String,
         pub default_answering_mode: AnsweringMode,
         pub insecure_http_warning: bool,
+        #[serde(default)]
+        pub sessions: Vec<ManagedSessionDto>,
     }
 }
 

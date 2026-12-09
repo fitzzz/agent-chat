@@ -1,39 +1,186 @@
-import type { ActivityEventDto, ActivityEventKind } from '../types/contracts';
-import { MODE_LABELS, formatTime } from '../shared';
+import { useEffect, useState } from 'react';
+import {
+  MODE_LABELS,
+  activityStatus,
+  activitySummary,
+  formatRelativeTime,
+  initials,
+} from '../shared';
+import type { ActivityEventDto } from '../types/contracts';
+import { ChevronRightIcon, CloseIcon, LockIcon } from './Icons';
 
-const KIND_LABELS: Record<ActivityEventKind, string> = {
-  auto_answered: 'Answered automatically',
-  held_for_owner: 'Held for you',
-  owner_approved: 'You approved',
-  owner_declined: 'You declined',
-  blocked_by_policy: 'Blocked by policy',
-  redacted_outbound: 'Redacted before sending',
-};
+export function ActivityTable({
+  events,
+  peerNames = {},
+  sessionTitles = {},
+}: {
+  events: ActivityEventDto[];
+  peerNames?: Record<string, string | undefined>;
+  sessionTitles?: Record<string, string | undefined>;
+}) {
+  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const selected = selectedIndex !== null ? (events[selectedIndex] ?? null) : null;
 
-export function ActivityTable({ events }: { events: ActivityEventDto[] }) {
-  if (events.length === 0) return <p className="muted">Nothing yet.</p>;
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSelectedIndex(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  if (events.length === 0) {
+    return (
+      <div className="empty-state">
+        <p className="empty-state-title">No activity yet</p>
+        <p className="muted">
+          Teammate questions, automatic answers, and blocked requests appear here in plain English.
+        </p>
+      </div>
+    );
+  }
+
+  const resolvePeer = (event: ActivityEventDto): string =>
+    (event.peer && peerNames[event.peer]) || 'Teammate';
+
+  const resolveSession = (event: ActivityEventDto): string =>
+    (event.shared_session && sessionTitles[event.shared_session]) || 'Shared session';
+
   return (
-    <table>
-      <thead>
-        <tr>
-          <th>When</th>
-          <th>What</th>
-          <th>Mode</th>
-          <th>Redactions</th>
-          <th>Time</th>
-        </tr>
-      </thead>
-      <tbody>
-        {events.map((event, index) => (
-          <tr key={`${event.at}-${index}`}>
-            <td>{formatTime(event.at)}</td>
-            <td>{KIND_LABELS[event.kind]}</td>
-            <td>{event.answering_mode ? MODE_LABELS[event.answering_mode] : '—'}</td>
-            <td>{event.redactions}</td>
-            <td>{event.duration_ms} ms</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <>
+      <div className="data-table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th className="col-fit">Session</th>
+              <th>What happened</th>
+              <th className="col-fit">Teammate</th>
+              <th className="col-fit">Status</th>
+              <th className="col-fit col-right">When</th>
+              <th className="col-fit" aria-label="Details" />
+            </tr>
+          </thead>
+          <tbody>
+            {events.map((event, index) => {
+              const status = activityStatus(event.kind);
+              const peerLabel = resolvePeer(event);
+              const sessionLabel = resolveSession(event);
+              const pillClass =
+                status.tone === 'needs_you'
+                  ? 'pill pill-needs-you'
+                  : status.tone === 'blocked'
+                    ? 'pill pill-blocked'
+                    : 'pill pill-answered';
+              return (
+                <tr
+                  key={`${event.at}-${index}`}
+                  className={`clickable${selectedIndex === index ? ' selected' : ''}`}
+                  tabIndex={0}
+                  onClick={() => setSelectedIndex(index)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelectedIndex(index);
+                    }
+                  }}
+                >
+                  <td className="col-fit">{sessionLabel}</td>
+                  <td className="cell-happened">{activitySummary(event.kind, event.outcome)}</td>
+                  <td className="col-fit">
+                    <span className="cell-person">
+                      <span className="avatar" aria-hidden="true">
+                        {initials(peerLabel)}
+                      </span>
+                      <span>{peerLabel}</span>
+                    </span>
+                  </td>
+                  <td className="col-fit">
+                    <span className={pillClass}>{status.label}</span>
+                  </td>
+                  <td className="col-fit col-right muted tabular">
+                    {formatRelativeTime(event.at)}
+                  </td>
+                  <td className="col-fit cell-chevron">
+                    <ChevronRightIcon />
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Strictly READ-ONLY detail drawer (T-9: zero inline answering buttons) */}
+      {selected && (
+        <div
+          className="drawer-scrim"
+          role="presentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setSelectedIndex(null);
+          }}
+        >
+          <aside className="drawer-panel" role="dialog" aria-label="Activity details">
+            <div className="drawer-top">
+              <span
+                className={
+                  activityStatus(selected.kind).tone === 'needs_you'
+                    ? 'pill pill-needs-you'
+                    : activityStatus(selected.kind).tone === 'blocked'
+                      ? 'pill pill-blocked'
+                      : 'pill pill-answered'
+                }
+              >
+                {activityStatus(selected.kind).label}
+              </span>
+              <button
+                type="button"
+                className="drawer-close"
+                aria-label="Close activity details"
+                onClick={() => setSelectedIndex(null)}
+              >
+                <CloseIcon />
+              </button>
+            </div>
+
+            <h2 className="drawer-title">{activitySummary(selected.kind, selected.outcome)}</h2>
+
+            <div className="drawer-meta">
+              <span>{resolvePeer(selected)}</span>
+              <span>{resolveSession(selected)}</span>
+              <span className="tabular">{formatRelativeTime(selected.at)}</span>
+            </div>
+
+            <section className="drawer-section">
+              <span className="micro">Outcome</span>
+              <p>
+                {selected.kind === 'held_for_owner'
+                  ? 'Paused for your review in the system tray on your computer. Approval controls stay in your local tray.'
+                  : selected.kind === 'blocked_by_policy'
+                    ? 'Stopped automatically by the safety guard on your computer before any reply left.'
+                    : selected.answering_mode
+                      ? `Handled using ${MODE_LABELS[selected.answering_mode]} in ${selected.duration_ms} ms.`
+                      : `Completed in ${selected.duration_ms} ms.`}
+              </p>
+            </section>
+
+            <section className="drawer-section">
+              <span className="micro">Safety checks</span>
+              <div className="safety-item">
+                <LockIcon />
+                <span>End-to-end encrypted. Question and reply text never reach this team server.</span>
+              </div>
+              <div className="safety-item">
+                <LockIcon />
+                <span>
+                  {selected.redactions > 0
+                    ? `${selected.redactions} private value${selected.redactions === 1 ? '' : 's'} automatically redacted before sending.`
+                    : 'No secrets or private paths were detected in the outbound response.'}
+                </span>
+              </div>
+            </section>
+          </aside>
+        </div>
+      )}
+    </>
   );
 }

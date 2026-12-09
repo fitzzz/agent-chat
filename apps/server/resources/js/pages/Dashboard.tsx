@@ -1,26 +1,18 @@
 import { Layout } from '../components/Layout';
-import { ActivityTable } from '../components/ActivityTable';
+import { SharedSessionsMap } from '../components/SharedSessionsMap';
 import type { DashboardPage } from '../types/contracts';
 
 export default function Dashboard(props: DashboardPage) {
   return (
-    <Layout title={`Hi, ${props.user_name}`}>
-      <section className="stats">
-        <div>
-          <span className="value">{props.active_sessions}</span>
-          <span className="label">Shared sessions</span>
-        </div>
-        <div>
-          <span className="value">{props.online_devices}</span>
-          <span className="label">Devices online</span>
-        </div>
-        <div>
-          <span className="value">{props.pending_setting_requests}</span>
-          <span className="label">Waiting for your device</span>
-        </div>
-      </section>
-      <h2>Recent activity</h2>
-      <ActivityTable events={props.recent_activity} />
+    <Layout
+      title="Shared sessions"
+      subtitle="See which sessions you share and who can reach them."
+    >
+      <SharedSessionsMap
+        ownerName={props.user_name}
+        sessions={props.sessions ?? []}
+        sessionMeta={props.session_meta ?? {}}
+      />
     </Layout>
   );
 }

@@ -2,11 +2,22 @@ import { Head, Link } from '@inertiajs/react';
 
 export default function Error({ status }: { status?: number }) {
   return (
-    <div className="centered">
+    <div className="centered-screen">
       <Head title="Something went wrong" />
-      <div className="card">
-        <h1>{status === 404 ? 'Page not found' : 'Something went wrong'}</h1>
-        <Link href="/">Back to overview</Link>
+      <div className="auth-card">
+        <h1 style={{ fontSize: 22, fontWeight: 650, letterSpacing: '-0.03em' }}>
+          {status === 404 ? 'Page not found' : 'Something went wrong'}
+        </h1>
+        <p className="muted">
+          {status === 404
+            ? 'The page you requested does not exist on this server.'
+            : 'An unexpected error occurred while loading this page.'}
+        </p>
+        <div>
+          <Link href="/" className="btn">
+            Back to shared sessions
+          </Link>
+        </div>
       </div>
     </div>
   );

@@ -76,6 +76,8 @@ written to `<runtime>/ui-bridge.json` (`0600`) as `{"v":1,"url":…,"token":…}
 
 | Route | Response |
 | --- | --- |
+| `GET /`, `GET /tray` | First-party Approvals tray popover (`assets/tray.html`), strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'`), Inter Variable only, no request subtext, no portal URL, right-aligned outlined Decline button |
+| `GET /assets/{tray.css,tray.js,InterVariable.woff2}` | First-party tray popover assets (Host-checked, zero CORS) |
 | `GET /v1/snapshot/{screen}` | latest `ViewSnapshot` (404 until one arrives) |
 | `GET /v1/events` | `text/event-stream`: `event: snapshot` frames, current state first, keep-alive every 15 s |
 | `POST /v1/dispatch` | body `{"intent": ViewIntent}` → `202 Accepted`, forwarded to the daemon |

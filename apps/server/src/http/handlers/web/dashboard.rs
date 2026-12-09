@@ -2,11 +2,13 @@
 //! so the React views (typed by the generated `contracts.d.ts`) hold zero business logic and can
 //! be swapped for Round-2 UI winners without touching this module.
 
-use agentchat_protocol::AnsweringMode;
+use std::collections::{BTreeMap, HashSet};
+
+use agentchat_protocol::{AnsweringMode, ParticipantId};
 use agentchat_server_contract::SettingRequestKind;
 use agentchat_server_contract::web::{
-    ActivityPage, DashboardPage, DevicesPage, InstallPage, LinkDevicePage, PeoplePage,
-    SessionsPage, SettingsPage,
+    ActivityPage, ConnectorInfoDto, DashboardPage, DevicesPage, InstallPage, LinkDevicePage,
+    ManagedSessionDto, PeoplePage, SessionPeerDto, SessionWebMetaDto, SessionsPage, SettingsPage,
 };
 use laravel::auth::{Auth, Authenticated};
 use laravel::container::Inject;
@@ -26,8 +28,105 @@ use crate::domain::settings::{ModeChange, classify_mode_change, parse_mode};
 use crate::http::handlers::api::sync::{WidenModePayload, managed_sessions};
 use crate::http::support::{directory_entry, install_commands, notify_device, server_url};
 use crate::relay::hub::{Hub, HubEvent, Signal};
+use crate::store::shares::SessionRow;
 use crate::store::users::UserRow;
 use crate::store::{activity, devices, logins, settings, shares, users};
+
+const CONNECTOR_CATALOG: [(&str, &str); 17] = [
+    ("amp", "Amp"),
+    ("antigravity", "Antigravity"),
+    ("claude-code", "Claude Code"),
+    ("codex", "Codex"),
+    ("copilot", "Copilot"),
+    ("crush", "Crush"),
+    ("cursor", "Cursor / Grok Build"),
+    ("gemini-cli", "Gemini CLI"),
+    ("goose", "Goose"),
+    ("grok", "Grok"),
+    ("herdr", "Herdr"),
+    ("opencode", "OpenCode"),
+    ("paseo", "Paseo"),
+    ("pi", "Pi"),
+    ("t3code", "T3 Code"),
+    ("windsurf", "Windsurf"),
+    ("zed", "Zed"),
+];
+
+fn normalize_tool_key(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace([' ', '_'], "-")
+}
+
+fn connector_catalog(active_sessions: &[SessionRow]) -> Vec<ConnectorInfoDto> {
+    let active: HashSet<String> = active_sessions
+        .iter()
+        .map(|s| normalize_tool_key(&s.runs_in))
+        .collect();
+    CONNECTOR_CATALOG
+        .iter()
+        .map(|(id, name)| {
+            let norm_name = normalize_tool_key(name);
+            let enabled = active.contains(*id)
+                || active.contains(&norm_name)
+                || (*id == "t3code" && active.contains("t3-code"));
+            ConnectorInfoDto {
+                id: (*id).to_owned(),
+                name: (*name).to_owned(),
+                enabled,
+            }
+        })
+        .collect()
+}
+
+/// Batched web map metadata (peers + answered/needs-you counts) for a slice of sessions in
+/// constant query count (2 queries total, zero N+1).
+async fn session_web_meta(
+    active: &[SessionRow],
+    managed: &[ManagedSessionDto],
+) -> laravel::Result<BTreeMap<String, SessionWebMetaDto>> {
+    if active.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let session_ids: Vec<i64> = active.iter().map(|s| s.id).collect();
+    let grantees_by_session = shares::active_grantees_for_sessions(&session_ids).await?;
+    let counts_by_session = activity::counts_for_sessions(&session_ids).await?;
+
+    let pending_widening_ids: HashSet<&str> = managed
+        .iter()
+        .filter(|s| s.pending_widening_request.is_some())
+        .map(|s| s.id.as_str())
+        .collect();
+
+    let mut out = BTreeMap::new();
+    for session in active {
+        let mut peers = Vec::new();
+        if let Some(rows) = grantees_by_session.get(&session.id) {
+            for row in rows {
+                if let Ok(participant) = ParticipantId::parse(&row.user_public_id) {
+                    peers.push(SessionPeerDto {
+                        participant,
+                        display_name: row.display_name.clone(),
+                        handle: row.handle.clone(),
+                        online: row.online,
+                    });
+                }
+            }
+        }
+        let counts = counts_by_session
+            .get(&session.id)
+            .copied()
+            .unwrap_or_default();
+        let extra_pending = u32::from(pending_widening_ids.contains(session.public_id.as_str()));
+        out.insert(
+            session.public_id.clone(),
+            SessionWebMetaDto {
+                peers,
+                answered_count: counts.answered,
+                needs_you_count: counts.needs_you.saturating_add(extra_pending),
+            },
+        );
+    }
+    Ok(out)
+}
 
 /// `GET /login`
 #[laravel::auth::page(login)]
@@ -84,8 +183,14 @@ pub async fn logout(auth: Auth<UserRow>) -> laravel::Result<Redirect> {
 #[laravel::auth::page(home)]
 pub async fn dashboard(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
     let now = now_ms();
-    let sessions = shares::sessions_for_user(user.id).await?;
-    let active_sessions = sessions.iter().filter(|s| s.stopped_at.is_none()).count();
+    let active: Vec<_> = shares::sessions_for_user(user.id)
+        .await?
+        .into_iter()
+        .filter(|s| s.stopped_at.is_none())
+        .collect();
+    let active_sessions = active.len();
+    let managed = managed_sessions(&active).await?;
+    let session_meta = session_web_meta(&active, &managed).await?;
     let online_devices = devices::for_user(user.id, false)
         .await?
         .iter()
@@ -103,17 +208,49 @@ pub async fn dashboard(Authenticated(user): Authenticated<UserRow>) -> laravel::
             )
             .unwrap_or(u32::MAX),
             recent_activity: activity::recent(user.id, 10).await?,
+            sessions: managed,
+            session_meta,
+            server_url: server_url(),
         },
     ))
 }
 
 /// `GET /people`
-pub async fn people(Authenticated(_user): Authenticated<UserRow>) -> laravel::Result<Page> {
+pub async fn people(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
     let mut participants = Vec::new();
-    for user in users::search("", crate::domain::limits::DIRECTORY_LIMIT).await? {
-        participants.push(directory_entry(&user).await?);
+    for entry_user in users::search("", crate::domain::limits::DIRECTORY_LIMIT).await? {
+        participants.push(directory_entry(&entry_user).await?);
     }
-    Ok(inertia::render("People", PeoplePage { participants }))
+    let active: Vec<_> = shares::sessions_for_user(user.id)
+        .await?
+        .into_iter()
+        .filter(|s| s.stopped_at.is_none())
+        .collect();
+    let session_ids: Vec<i64> = active.iter().map(|s| s.id).collect();
+    let grantees = shares::active_grantees_for_sessions(&session_ids).await?;
+    let mut shared_sessions_by_peer: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for session in &active {
+        if let Some(rows) = grantees.get(&session.id) {
+            for row in rows {
+                let list = shared_sessions_by_peer
+                    .entry(row.user_public_id.clone())
+                    .or_default();
+                if !list.contains(&session.title) {
+                    list.push(session.title.clone());
+                }
+            }
+        }
+    }
+    Ok(inertia::render(
+        "People",
+        PeoplePage {
+            participants,
+            current_user_handle: user.handle,
+            shared_sessions_by_peer,
+            own_shared_session_count: u32::try_from(active.len()).unwrap_or(u32::MAX),
+            server_url: server_url(),
+        },
+    ))
 }
 
 /// `GET /sessions`
@@ -124,7 +261,16 @@ pub async fn sessions(Authenticated(user): Authenticated<UserRow>) -> laravel::R
         .filter(|session| session.stopped_at.is_none())
         .collect();
     let out = managed_sessions(&active).await?;
-    Ok(inertia::render("Sessions", SessionsPage { sessions: out }))
+    let session_meta = session_web_meta(&active, &out).await?;
+    Ok(inertia::render(
+        "Sessions",
+        SessionsPage {
+            sessions: out,
+            user_name: user.name,
+            session_meta,
+            server_url: server_url(),
+        },
+    ))
 }
 
 #[laravel::input]
@@ -233,10 +379,21 @@ pub async fn stop_session(
 
 /// `GET /activity`
 pub async fn activity_page(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
+    let events = activity::recent(user.id, 100).await?;
+    let mut peer_names = BTreeMap::new();
+    for participant in users::search("", crate::domain::limits::DIRECTORY_LIMIT).await? {
+        peer_names.insert(participant.public_id, participant.name);
+    }
+    let mut session_titles = BTreeMap::new();
+    for session in shares::sessions_for_user(user.id).await? {
+        session_titles.insert(session.public_id, session.title);
+    }
     Ok(inertia::render(
         "Activity",
         ActivityPage {
-            events: activity::recent(user.id, 100).await?,
+            events,
+            peer_names,
+            session_titles,
         },
     ))
 }
@@ -247,7 +404,27 @@ pub async fn devices_page(Authenticated(user): Authenticated<UserRow>) -> larave
     for device in devices::for_user(user.id, true).await? {
         out.push(device.record()?);
     }
-    Ok(inertia::render("Devices", DevicesPage { devices: out }))
+    let mut peers = Vec::new();
+    for entry_user in users::search("", crate::domain::limits::DIRECTORY_LIMIT).await? {
+        if entry_user.id != user.id {
+            peers.push(directory_entry(&entry_user).await?);
+        }
+    }
+    let active_sessions: Vec<_> = shares::sessions_for_user(user.id)
+        .await?
+        .into_iter()
+        .filter(|s| s.stopped_at.is_none())
+        .collect();
+    let connectors = connector_catalog(&active_sessions);
+    Ok(inertia::render(
+        "Devices",
+        DevicesPage {
+            devices: out,
+            server_url: server_url(),
+            peers,
+            connectors,
+        },
+    ))
 }
 
 /// `POST /devices/{id}/revoke`: kills the device's token and live relay connections.
@@ -354,15 +531,25 @@ pub async fn install_page(Authenticated(_user): Authenticated<UserRow>) -> Page 
 }
 
 /// `GET /settings`
-pub async fn settings_page(Authenticated(_user): Authenticated<UserRow>, request: Request) -> Page {
+pub async fn settings_page(
+    Authenticated(user): Authenticated<UserRow>,
+    request: Request,
+) -> laravel::Result<Page> {
     let config = laravel::config();
     let insecure = config.section::<ServerSettings>().allow_insecure_http && !request.is_secure();
-    inertia::render(
+    let active: Vec<_> = shares::sessions_for_user(user.id)
+        .await?
+        .into_iter()
+        .filter(|session| session.stopped_at.is_none())
+        .collect();
+    let sessions = managed_sessions(&active).await?;
+    Ok(inertia::render(
         "Settings",
         SettingsPage {
             server_url: server_url(),
             default_answering_mode: AnsweringMode::AskMeFirst,
             insecure_http_warning: insecure,
+            sessions,
         },
-    )
+    ))
 }
