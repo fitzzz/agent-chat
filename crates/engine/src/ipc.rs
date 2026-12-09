@@ -1,0 +1,475 @@
+//! NDJSON JSON-RPC 2.0 local IPC authority server (Law L9).
+//!
+//! Defense in depth on every connection: (1) OS peer credentials (`same_user`) from the platform
+//! `LocalIpc`; (2) a constant-time `ipc.cookie` check in the mandatory first `daemon.hello`;
+//! (3) the `ClientKind` capability matrix (`ipc_contract::method_allowed`) on every call, plus
+//! engine-side ownership rules (MCP shims act only for the kernel-PID-bound session, can never
+//! decide holds, trust plugins, or widen modes). Frames are bounded by `Limits::ipc_max_frame_bytes`.
+
+use std::sync::Arc;
+
+use agentchat_ipc_contract::{
+    ApprovalDecideParams, AskParams, ClientKind, FindPeerParams, HelloParams, HelloResult,
+    HookEventParams, IPC_VERSION, InboxParams, IpcMethod, JsonRpcError, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, PluginTrustParams, ReplyParams, ShareOpenParams,
+    ShareRevokeParams, ShareSessionParams, ShareSetModeParams, TicketStatusParams,
+    ViewDispatchParams, ViewSnapshotNotification, ViewSubscribeParams, method_allowed,
+};
+use agentchat_platform_api::{IpcConnection, IpcListener};
+use agentchat_viewmodel::{Screen, VIEW_CONTRACT_VERSION};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio_util::sync::CancellationToken;
+
+use crate::cookie::IpcCookie;
+use crate::engine::{Caller, ChangeOrigin, Engine, EngineError};
+
+/// JSON-RPC error codes used by the IPC server (engine errors map via `EngineError::code`).
+pub mod codes {
+    pub const PARSE_ERROR: i32 = -32700;
+    pub const INVALID_REQUEST: i32 = -32600;
+    pub const METHOD_NOT_FOUND: i32 = -32601;
+    pub const INVALID_PARAMS: i32 = -32602;
+    pub const UNAUTHENTICATED: i32 = -32000;
+    pub const FORBIDDEN: i32 = -32001;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FrameError {
+    TooLarge,
+    Io,
+}
+
+/// Reads one `\n`-terminated frame of at most `max` bytes (None on clean EOF).
+async fn read_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> Result<Option<Vec<u8>>, FrameError> {
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await.map_err(|_| FrameError::Io)?;
+        if buf.is_empty() {
+            return Ok((!out.is_empty()).then_some(out));
+        }
+        if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            if out.len() + pos > max {
+                return Err(FrameError::TooLarge);
+            }
+            out.extend_from_slice(&buf[..pos]);
+            reader.consume(pos + 1);
+            if out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            return Ok(Some(out));
+        }
+        let n = buf.len();
+        if out.len() + n > max {
+            return Err(FrameError::TooLarge);
+        }
+        out.extend_from_slice(buf);
+        reader.consume(n);
+    }
+}
+
+async fn write_json<W: AsyncWrite + Unpin, T: Serialize>(writer: &mut W, value: &T) -> bool {
+    let Ok(mut line) = serde_json::to_vec(value) else {
+        return false;
+    };
+    line.push(b'\n');
+    writer.write_all(&line).await.is_ok() && writer.flush().await.is_ok()
+}
+
+fn ok_response(id: u64, result: Value) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: Some(result),
+        error: None,
+    }
+}
+
+fn err_response(id: u64, code: i32, message: impl Into<String>) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: None,
+        error: Some(JsonRpcError {
+            code,
+            message: message.into(),
+            data: None,
+        }),
+    }
+}
+
+fn params<T: DeserializeOwned>(value: Value) -> Result<T, EngineError> {
+    serde_json::from_value(value).map_err(|e| EngineError::Invalid(format!("params: {e}")))
+}
+
+fn to_value<T: Serialize>(value: &T) -> Result<Value, EngineError> {
+    serde_json::to_value(value).map_err(|e| EngineError::Internal(e.to_string()))
+}
+
+/// Per-connection authenticated session.
+#[derive(Debug)]
+struct Session {
+    caller: Caller,
+    screens: Vec<Screen>,
+}
+
+/// Local IPC authority server.
+#[derive(Clone, Debug)]
+pub struct IpcServer {
+    engine: Engine,
+    cookie: IpcCookie,
+}
+
+impl IpcServer {
+    #[must_use]
+    pub fn new(engine: Engine, cookie: IpcCookie) -> Self {
+        Self { engine, cookie }
+    }
+
+    /// Accept loop over a platform `IpcListener` until `shutdown`.
+    pub async fn serve(self, listener: Box<dyn IpcListener>, shutdown: CancellationToken) {
+        let this = Arc::new(self);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                conn = listener.accept() => match conn {
+                    Ok(conn) => {
+                        let server = Arc::clone(&this);
+                        let conn_shutdown = shutdown.clone();
+                        tokio::spawn(async move {
+                            server.serve_connection_until(conn, conn_shutdown).await;
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(target: "agentchat::ipc", %err, "accept failed");
+                        break;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Serves one authenticated connection (handshake, dispatch loop, view pushes).
+    pub async fn serve_connection(&self, conn: IpcConnection) {
+        self.serve_connection_until(conn, CancellationToken::new())
+            .await;
+    }
+
+    /// Serves one authenticated connection until EOF, error, or `shutdown`.
+    pub async fn serve_connection_until(&self, conn: IpcConnection, shutdown: CancellationToken) {
+        let max = self.engine.limits().ipc_max_frame_bytes;
+        let peer = conn.peer;
+        let (read_half, mut writer) = tokio::io::split(conn.stream);
+        let mut reader = BufReader::new(read_half);
+        if !peer.same_user {
+            let _ = write_json(
+                &mut writer,
+                &err_response(0, codes::UNAUTHENTICATED, "peer credentials rejected"),
+            )
+            .await;
+            return;
+        }
+        let first = tokio::select! {
+            () = shutdown.cancelled() => return,
+            f = read_frame(&mut reader, max) => match f {
+                Ok(Some(frame)) => frame,
+                Ok(None) | Err(FrameError::Io) => return,
+                Err(FrameError::TooLarge) => {
+                    let _ = write_json(
+                        &mut writer,
+                        &err_response(0, codes::INVALID_REQUEST, "frame too large"),
+                    )
+                    .await;
+                    return;
+                }
+            },
+        };
+        let mut session = match self.handshake(&first, peer.pid).await {
+            Ok((session, resp)) => {
+                if !write_json(&mut writer, &resp).await {
+                    return;
+                }
+                session
+            }
+            Err(resp) => {
+                let _ = write_json(&mut writer, &resp).await;
+                return;
+            }
+        };
+        let mut revs = self.engine.views().subscribe();
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                frame = read_frame(&mut reader, max) => {
+                    let frame = match frame {
+                        Ok(Some(f)) => f,
+                        Ok(None) | Err(FrameError::Io) => return,
+                        Err(FrameError::TooLarge) => {
+                            let _ = write_json(&mut writer, &err_response(0, codes::INVALID_REQUEST, "frame too large")).await;
+                            return;
+                        }
+                    };
+                    let resp = self.handle_frame(&mut session, &frame).await;
+                    if !write_json(&mut writer, &resp).await {
+                        return;
+                    }
+                }
+                rev = revs.recv() => {
+                    if rev.is_err() && matches!(rev, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        return;
+                    }
+                    for screen in session.screens.clone() {
+                        let note = JsonRpcNotification {
+                            jsonrpc: "2.0".to_string(),
+                            method: "view.snapshot".to_string(),
+                            params: json!(ViewSnapshotNotification { snapshot: self.engine.views().snapshot(screen) }),
+                        };
+                        if !write_json(&mut writer, &note).await {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handshake(
+        &self,
+        frame: &[u8],
+        pid: Option<agentchat_platform_api::Pid>,
+    ) -> Result<(Session, JsonRpcResponse), Box<JsonRpcResponse>> {
+        let req: JsonRpcRequest = serde_json::from_slice(frame).map_err(|_| {
+            Box::new(err_response(
+                0,
+                codes::PARSE_ERROR,
+                "invalid JSON-RPC request",
+            ))
+        })?;
+        if req.jsonrpc != "2.0" {
+            return Err(Box::new(err_response(
+                req.id,
+                codes::INVALID_REQUEST,
+                "jsonrpc must be 2.0",
+            )));
+        }
+        if req.method != "daemon.hello" {
+            return Err(Box::new(err_response(
+                req.id,
+                codes::UNAUTHENTICATED,
+                "first message must be daemon.hello",
+            )));
+        }
+        let hello: HelloParams = serde_json::from_value(req.params).map_err(|_| {
+            Box::new(err_response(
+                req.id,
+                codes::INVALID_PARAMS,
+                "invalid hello params",
+            ))
+        })?;
+        if hello.ipc_version != IPC_VERSION {
+            return Err(Box::new(err_response(
+                req.id,
+                codes::INVALID_REQUEST,
+                "unsupported ipc_version",
+            )));
+        }
+        if !self.cookie.verify(&hello.cookie) {
+            return Err(Box::new(err_response(
+                req.id,
+                codes::UNAUTHENTICATED,
+                "invalid ipc cookie",
+            )));
+        }
+        if hello.client == ClientKind::Popup
+            && !hello
+                .popup_token
+                .as_deref()
+                .is_some_and(|t| self.engine.consume_popup_token(t))
+        {
+            return Err(Box::new(err_response(
+                req.id,
+                codes::UNAUTHENTICATED,
+                "invalid popup token",
+            )));
+        }
+        // Session binding comes ONLY from the kernel-attested peer PID (never a caller argument).
+        let endpoint = match hello.client {
+            ClientKind::McpShim | ClientKind::Hook | ClientKind::Cli => match pid {
+                Some(_) => {
+                    let shim = hello.shim.clone().unwrap_or_default();
+                    self.engine.inner.endpoints.bind_client(pid, &shim).await
+                }
+                None => None,
+            },
+            ClientKind::Shell | ClientKind::View | ClientKind::Popup => None,
+        };
+        let caller = Caller {
+            kind: hello.client,
+            tty: hello.client == ClientKind::Cli && hello.tty,
+            endpoint: endpoint.clone(),
+        };
+        let result = HelloResult {
+            ipc_version: IPC_VERSION,
+            view_contract: VIEW_CONTRACT_VERSION,
+            bound_endpoint: endpoint.map(|e| e.0),
+        };
+        let resp = ok_response(req.id, json!(result));
+        Ok((
+            Session {
+                caller,
+                screens: Vec::new(),
+            },
+            resp,
+        ))
+    }
+
+    async fn handle_frame(&self, session: &mut Session, frame: &[u8]) -> JsonRpcResponse {
+        let Ok(req) = serde_json::from_slice::<JsonRpcRequest>(frame) else {
+            return err_response(0, codes::PARSE_ERROR, "invalid JSON-RPC request");
+        };
+        let id = req.id;
+        if req.jsonrpc != "2.0" {
+            return err_response(id, codes::INVALID_REQUEST, "jsonrpc must be 2.0");
+        }
+        let Ok(method) = serde_json::from_value::<IpcMethod>(Value::String(req.method.clone()))
+        else {
+            return err_response(
+                id,
+                codes::METHOD_NOT_FOUND,
+                format!("unknown method {}", req.method),
+            );
+        };
+        if !method_allowed(session.caller.kind, method, session.caller.tty) {
+            return err_response(
+                id,
+                codes::FORBIDDEN,
+                format!(
+                    "{} is not permitted for {:?} clients",
+                    req.method, session.caller.kind
+                ),
+            );
+        }
+        match self.dispatch(session, method, req.params).await {
+            Ok(value) => ok_response(id, value),
+            Err(e) => err_response(id, e.code(), e.to_string()),
+        }
+    }
+
+    async fn dispatch(
+        &self,
+        session: &mut Session,
+        method: IpcMethod,
+        raw: Value,
+    ) -> Result<Value, EngineError> {
+        let engine = &self.engine;
+        let caller = session.caller.clone();
+        match method {
+            IpcMethod::DaemonHello => {
+                Err(EngineError::Invalid("already authenticated".to_string()))
+            }
+            IpcMethod::DaemonStatus => to_value(&engine.status().await),
+            IpcMethod::ViewSubscribe => {
+                let p: ViewSubscribeParams = params(raw)?;
+                session.screens = p.screens.clone();
+                let snapshots: Vec<_> = p
+                    .screens
+                    .iter()
+                    .map(|s| engine.views().snapshot(*s))
+                    .collect();
+                Ok(json!({ "snapshots": snapshots }))
+            }
+            IpcMethod::ViewDispatch => {
+                let p: ViewDispatchParams = params(raw)?;
+                engine.dispatch_view_intent(&caller, p.intent).await
+            }
+            IpcMethod::McpFindPeer => {
+                let p: FindPeerParams = params(raw)?;
+                to_value(&engine.find_peer(&p.query).await?)
+            }
+            IpcMethod::McpShareSession => {
+                let p: ShareSessionParams = params(raw)?;
+                to_value(&engine.share_session(&caller, p).await?)
+            }
+            IpcMethod::McpAsk => {
+                let p: AskParams = params(raw)?;
+                to_value(&engine.ask(&caller, p).await?)
+            }
+            IpcMethod::McpReply => {
+                let p: ReplyParams = params(raw)?;
+                to_value(&engine.reply(&caller, p).await?)
+            }
+            IpcMethod::McpInbox => {
+                let p: InboxParams = if raw.is_null() {
+                    InboxParams::default()
+                } else {
+                    params(raw)?
+                };
+                to_value(&engine.inbox(&caller, &p))
+            }
+            IpcMethod::McpStatus => {
+                let p: TicketStatusParams = params(raw)?;
+                to_value(&engine.ticket_status(&caller, &p)?)
+            }
+            IpcMethod::ShareOpen => {
+                let p: ShareOpenParams = params(raw)?;
+                to_value(&engine.open_share(&p.url).await?)
+            }
+            IpcMethod::ShareRevoke => {
+                let p: ShareRevokeParams = params(raw)?;
+                engine.revoke_share(&caller, &p.session).await?;
+                Ok(json!({ "revoked": true }))
+            }
+            IpcMethod::ShareSetMode => {
+                let p: ShareSetModeParams = params(raw)?;
+                to_value(
+                    &engine
+                        .set_mode(&caller, &p.session, p.mode, ChangeOrigin::Local)
+                        .await?,
+                )
+            }
+            IpcMethod::ApprovalDecide => {
+                let p: ApprovalDecideParams = params(raw)?;
+                to_value(
+                    &engine
+                        .decide(
+                            &caller,
+                            &p.hold,
+                            p.decision,
+                            p.edited_reply,
+                            p.confirm_code.as_deref(),
+                        )
+                        .await?,
+                )
+            }
+            IpcMethod::PluginTrust => {
+                let p: PluginTrustParams = params(raw)?;
+                engine
+                    .trust_plugin(&caller, &p.publisher, &p.sha256_hex)
+                    .await?;
+                Ok(json!({ "trusted": true }))
+            }
+            IpcMethod::SetupSetServer => {
+                let url = raw
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| EngineError::Invalid("missing url".to_string()))?;
+                engine.set_server(&caller, url).await?;
+                Ok(json!({ "ok": true }))
+            }
+            IpcMethod::SetupStartLogin => to_value(&engine.start_login(&caller).await?),
+            IpcMethod::SetupSignOut => {
+                engine.sign_out(&caller).await?;
+                Ok(json!({ "ok": true }))
+            }
+            IpcMethod::HookEvent => {
+                let p: HookEventParams = params(raw)?;
+                engine.hook_event(&caller, &p)
+            }
+        }
+    }
+}
