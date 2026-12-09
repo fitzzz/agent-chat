@@ -189,7 +189,7 @@ async fn the_landing_page_is_zero_knowledge_and_locked_down(app: Application) {
     assert_eq!(props["server_url"], "https://chat.test");
     assert_eq!(
         props["install_commands"][0]["command"],
-        "curl -fsSL https://chat.test/install.sh | sh -s -- --server https://chat.test"
+        "curl -fsSL https://chat.test/install/unix | sh -s -- --server https://chat.test"
     );
 
     app.get("/s-assets/landing.js")
@@ -221,13 +221,15 @@ async fn unknown_revoked_and_expired_links_are_404_with_the_same_headers(app: Ap
 
 #[laravel::test]
 async fn install_scripts_have_the_server_url_prefilled(app: Application) {
-    app.get("/install.sh")
-        .await
-        .assert_ok()
-        .assert_see("SERVER=\"https://chat.test\"")
-        .assert_see("CLI=\"agentchat\"")
-        .assert_see("setup --server \"$SERVER\"")
-        .assert_header("content-type", "text/x-shellscript; charset=utf-8");
+    for path in ["/install/unix", "/install.sh"] {
+        app.get(path)
+            .await
+            .assert_ok()
+            .assert_see("SERVER=\"https://chat.test\"")
+            .assert_see("CLI=\"agentchat\"")
+            .assert_see("setup --server \"$SERVER\"")
+            .assert_header("content-type", "text/x-shellscript; charset=utf-8");
+    }
     app.get("/install.ps1")
         .await
         .assert_ok()

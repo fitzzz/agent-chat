@@ -21,7 +21,7 @@ Baseline specification in [PLAN.md](PLAN.md) §10. This document describes what 
 | `http/guards.rs` | `DeviceTokens: RequestGuard` → `DeviceUser` (device + participant). |
 | `http/extract.rs` | `ApiJson<T>` (strict DTO parse → `422`, `413` over 1 MiB) and `QueryParams`. |
 | `http/handlers/api` | `/api/v1` device API. |
-| `http/handlers/web` | Inertia dashboard, `/s/{share}` landing, `/install.sh`, `/install.ps1`. |
+| `http/handlers/web` | Inertia dashboard, `/s/{share}` landing, `/install/unix`, `/install.sh`, `/install.ps1`. |
 | `relay/` | `hub` (fan-out), `submit` (single intake pipeline), `session` (WebSocket protocol state machine), `ws` (Axum socket pump), `fallback` (POST/long-poll/SSE/ACK). |
 | `identity.rs` | Server Ed25519 identity for `ServerInfo` (see ICR WP6-001). |
 | `console/` | `mailbox:prune` (hourly schedule), `user:create`. |
@@ -46,7 +46,7 @@ Framework tables: `cache`/`cache_locks` (rate limits, scheduler locks) and `sess
 
 ## Routes
 
-- **Bare (no session, no CSRF, no cookies):** `GET /up`, `GET /.well-known/agent-chat` (`ServerInfo`), `GET /relay/v1/ws`, `GET /s/{share}`, `GET /s-assets/{landing.js,landing.css,InterVariable.woff2}`, `GET /install.sh`, `GET /install.ps1`.
+- **Bare (no session, no CSRF, no cookies):** `GET /up`, `GET /.well-known/agent-chat` (`ServerInfo`), `GET /relay/v1/ws`, `GET /s/{share}`, `GET /s-assets/{landing.js,landing.css,InterVariable.woff2}`, `GET /install/unix`, `GET /install.sh`, `GET /install.ps1`.
 - **API (`/api/v1`, stateless).** Public: `POST /device-login` (20/min/IP), `POST /device-login/token` (144 polls/min/IP; RFC 8628 `slow_down` as `429`), `GET /s/{share}/descriptor` (30/min/IP, `no-store`, `no-referrer`). Device (`Authenticate::via::<DeviceTokens>()`): `GET /me`, `PUT /devices/keys` (KEM rotation; identity key immutable), `GET /directory?q=` (≤ 50, no emails, no revoked devices, `LIKE` wildcards escaped), `GET /users/{id}/devices`, `PUT|GET /presence` (only devices related through an active grant), `POST /shares`, `GET /shares/{id}` (owner or grantee, else `404`), `POST /shares/{id}/redeem`, `DELETE /shares/{id}`, `GET /sessions`, `DELETE /sessions/{id}`, `GET /setting-requests`, `POST /setting-requests/{id}/ack`, `POST /activity`, `GET /connectors/feed`, `POST /mailbox`, `GET /mailbox?after=&wait=`, `POST /mailbox/ack`, `GET /mailbox/stream?after=&max_s=`.
 - **Web (session + CSRF + Inertia):** `/login`, `/logout`, `/`, `/people`, `/sessions` (+ `POST /sessions/{id}/mode`, `POST /sessions/{id}/stop`), `/activity`, `/devices` (+ `POST /devices/{id}/revoke`), `/link` (`GET ?code=`, `POST` approve/deny), `/install`, `/settings`.
 

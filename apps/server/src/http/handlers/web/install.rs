@@ -1,4 +1,4 @@
-//! `GET /install.sh` and `GET /install.ps1` with this server's URL pre-filled.
+//! `GET /install/unix`, `GET /install.sh`, and `GET /install.ps1` with this server's URL pre-filled.
 
 use agentchat_brand::Brand;
 use laravel::prelude::*;

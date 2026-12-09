@@ -25,12 +25,12 @@ pub fn install_commands(origin: &str) -> Vec<InstallCommand> {
         InstallCommand {
             os: "linux".into(),
             label: "Linux".into(),
-            command: format!("curl -fsSL {origin}/install.sh | sh -s -- --server {origin}"),
+            command: format!("curl -fsSL {origin}/install/unix | sh -s -- --server {origin}"),
         },
         InstallCommand {
             os: "macos".into(),
             label: "macOS".into(),
-            command: format!("curl -fsSL {origin}/install.sh | sh -s -- --server {origin}"),
+            command: format!("curl -fsSL {origin}/install/unix | sh -s -- --server {origin}"),
         },
         InstallCommand {
             os: "windows".into(),

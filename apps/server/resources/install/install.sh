@@ -1,6 +1,6 @@
 #!/bin/sh
 # agent-chat installer for Linux and macOS, served by this server with its URL pre-filled.
-# Usage: curl -fsSL __SERVER_URL__/install.sh | sh -s -- --server __SERVER_URL__
+# Usage: curl -fsSL __SERVER_URL__/install/unix | sh -s -- --server __SERVER_URL__
 set -eu
 
 SERVER="__SERVER_URL__"
