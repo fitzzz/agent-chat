@@ -117,6 +117,27 @@ impl TerminalLauncher {
     }
 }
 
+fn shell_quote_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn shell_quote_command(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| shell_quote_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[async_trait]
 impl SurfaceLauncher for TerminalLauncher {
     async fn open(&self, request: SurfaceRequest) -> Result<(), PlatformError> {
@@ -140,7 +161,13 @@ impl SurfaceLauncher for TerminalLauncher {
             .find(|t| self.runner.find(&t.program).is_some())
             .ok_or_else(|| PlatformError::Unsupported("no terminal launcher found".into()))?;
         let mut args = spec.prefix.clone();
-        args.extend(command);
+        if spec.program == "omarchy-launch-floating-terminal-with-presentation" {
+            // Omarchy's presentation wrapper joins `$*` into `bash -c "$cmd"`, so each argument
+            // must be POSIX single-quoted to keep spaces (such as `--title "Agent Chat review"`) intact.
+            args.push(shell_quote_command(&command));
+        } else {
+            args.extend(command);
+        }
         self.runner.spawn(&spec.program, &args).await
     }
 }
@@ -182,11 +209,13 @@ mod tests {
             program,
             "omarchy-launch-floating-terminal-with-presentation"
         );
+        assert_eq!(args.len(), 1);
         assert_eq!(
-            args[0..3],
-            ["agentchat".to_string(), "review".into(), hold.into()]
+            args[0],
+            format!(
+                "'agentchat' 'review' '{hold}' '--token-file' '/run/user/1/agent-chat/popup-1.token' '--title' 'Agent Chat review'"
+            )
         );
-        assert!(args.contains(&"--token-file".to_string()));
     }
 
     #[tokio::test]

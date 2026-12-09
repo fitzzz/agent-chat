@@ -150,9 +150,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let mode = mode.as_deref().map(commands::parse_mode).transpose()?;
             commands::share(&target()?, title, mode, paths).await
         }
-        Command::OpenUrl { url } | Command::Connect { url } => {
-            commands::open_link(&target()?, &url).await
-        }
+        Command::OpenUrl { url } => commands::open_link(&target()?, &url, true).await,
+        Command::Connect { url } => commands::open_link(&target()?, &url, false).await,
         Command::Inbox { limit } => commands::inbox(&target()?, limit).await,
         Command::Review { hold, token_file } => {
             commands::review(

@@ -209,16 +209,51 @@ pub async fn share(
     Ok(())
 }
 
-pub async fn open_link(target: &Target, raw: &str) -> Result<(), CliError> {
-    let url =
-        share_url(raw, Brand::CURRENT.url_scheme).map_err(|e| CliError::Usage(e.to_string()))?;
-    let client = connect(target, None).await?;
-    let _: Value = client
-        .request("share.open", &ShareOpenParams { url })
-        .await
-        .map_err(daemon)?;
-    println!("Share link accepted. It now appears in your sessions and tray.");
-    Ok(())
+fn send_desktop_toast(summary: &str, body: &str, urgent: bool) {
+    let mut cmd = std::process::Command::new("notify-send");
+    cmd.args(["-a", Brand::CURRENT.display_name]);
+    if urgent {
+        cmd.args(["-u", "critical"]);
+    }
+    cmd.arg(summary).arg(body);
+    let _ = cmd.status();
+}
+
+pub async fn open_link(target: &Target, raw: &str, notify_desktop: bool) -> Result<(), CliError> {
+    let outcome: Result<Value, CliError> = async {
+        let url = share_url(raw, Brand::CURRENT.url_scheme)
+            .map_err(|e| CliError::Usage(e.to_string()))?;
+        let client = connect(target, None).await?;
+        client
+            .request("share.open", &ShareOpenParams { url })
+            .await
+            .map_err(daemon)
+    }
+    .await;
+    match outcome {
+        Ok(res) => {
+            let msg = match (
+                res.get("title").and_then(Value::as_str),
+                res.get("owner_display").and_then(Value::as_str),
+            ) {
+                (Some(title), Some(owner)) => format!(
+                    "Joined \"{title}\" from {owner}. Your local agents can message it now."
+                ),
+                _ => "Share link accepted. Your local agents can message it now.".to_string(),
+            };
+            println!("{msg}");
+            if notify_desktop {
+                send_desktop_toast("Session connected", &msg, false);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if notify_desktop {
+                send_desktop_toast("Could not open share link", &err.to_string(), true);
+            }
+            Err(err)
+        }
+    }
 }
 
 pub async fn inbox(target: &Target, limit: Option<u32>) -> Result<(), CliError> {
