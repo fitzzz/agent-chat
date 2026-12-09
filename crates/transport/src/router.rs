@@ -1,13 +1,30 @@
+//! `HybridRouter`: direct office-LAN fast path with instant relay failover, plus
+//! cross-link incoming deduplication.
+//!
+//! This file is the ONLY place in the workspace allowed to call `Link::send` (Law L10 /
+//! Rule A12, enforced by `cargo xtask arch-check`). Everything else — including the outbox
+//! pump — sends through [`HybridRouter::deliver`].
+
 use core::fmt;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agentchat_connector_api::BoxStream;
 use agentchat_ports::{
     AckToken, Clock, Disposition, Incoming, Link, LinkError, LinkKind, Reachability,
 };
-use agentchat_protocol::{DeviceAddr, SealedEnvelope};
+use agentchat_protocol::{DeviceAddr, EnvelopeId, SealedEnvelope, Timestamp};
 use async_trait::async_trait;
-use futures_util::stream;
+use futures_util::{StreamExt as _, stream};
+
+/// Envelope ids remembered for cross-link duplicate suppression.
+const DEDUP_CAPACITY: usize = 4_096;
+/// Maximum parked duplicate tokens remembered per pending `EnvelopeId`.
+const MAX_PARKED_PER_ENVELOPE: usize = 16;
+/// A first copy that is never acked (daemon failed before `inbox_accept`) stops suppressing
+/// later copies after this long, so a relay re-delivery can still reach the daemon.
+const PENDING_DEDUP_TTL_MS: u64 = 60_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouterConfig {
@@ -22,19 +39,133 @@ impl Default for RouterConfig {
     }
 }
 
-/// Sole module allowed to call `Link::send` across the workspace (Law L10 / Rule A12).
+/// Result of one routed delivery: the link's disposition and which link carried it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Delivery {
+    pub disposition: Disposition,
+    pub via: LinkKind,
+}
+
+/// The sole `Link::send` call site (Rule A12).
+async fn dispatch(
+    link: &dyn Link,
+    to: &DeviceAddr,
+    envelope: &SealedEnvelope,
+) -> Result<Disposition, LinkError> {
+    Link::send(link, to, envelope).await
+}
+
+#[derive(Debug)]
+enum Seen {
+    /// First copy surfaced, not yet acked; duplicate tokens are parked here.
+    Pending {
+        since: Timestamp,
+        parked: Vec<AckToken>,
+    },
+    /// First copy durably accepted and acked; later duplicates are acked on arrival.
+    Acked,
+}
+
+#[derive(Debug, Default)]
+struct DedupWindow {
+    entries: HashMap<EnvelopeId, Seen>,
+    order: VecDeque<EnvelopeId>,
+}
+
+enum Verdict {
+    Surface,
+    Park,
+    AckNow,
+}
+
+impl DedupWindow {
+    fn observe(&mut self, token: &AckToken, now: Timestamp) -> Verdict {
+        match self.entries.get_mut(&token.envelope_id) {
+            None => {
+                self.insert(
+                    token.envelope_id.clone(),
+                    Seen::Pending {
+                        since: now,
+                        parked: Vec::new(),
+                    },
+                );
+                Verdict::Surface
+            }
+            Some(Seen::Acked) => Verdict::AckNow,
+            Some(Seen::Pending { since, parked }) => {
+                if now.as_millis().saturating_sub(since.as_millis()) > PENDING_DEDUP_TTL_MS {
+                    *since = now;
+                    Verdict::Surface
+                } else {
+                    if !parked.contains(token) && parked.len() < MAX_PARKED_PER_ENVELOPE {
+                        parked.push(token.clone());
+                    }
+                    Verdict::Park
+                }
+            }
+        }
+    }
+
+    /// Marks `id` acked and returns any parked duplicate tokens that now need acking.
+    fn acked(&mut self, id: &EnvelopeId) -> Vec<AckToken> {
+        match self.entries.insert(id.clone(), Seen::Acked) {
+            Some(Seen::Pending { parked, .. }) => parked,
+            Some(Seen::Acked) => Vec::new(),
+            None => {
+                self.order.push_back(id.clone());
+                self.evict();
+                Vec::new()
+            }
+        }
+    }
+
+    fn insert(&mut self, id: EnvelopeId, seen: Seen) {
+        self.entries.insert(id.clone(), seen);
+        self.order.push_back(id);
+        self.evict();
+    }
+
+    fn evict(&mut self) {
+        while self.order.len() > DEDUP_CAPACITY {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Links {
+    direct: Option<Arc<dyn Link>>,
+    relay: Arc<dyn Link>,
+}
+
+impl Links {
+    async fn ack_on(&self, token: AckToken) -> Result<(), LinkError> {
+        match (token.link, &self.direct) {
+            (LinkKind::Direct, Some(direct)) => direct.ack(token).await,
+            (LinkKind::Direct, None) => Err(LinkError::Io("no direct link configured".into())),
+            (LinkKind::Relay, _) => self.relay.ack(token).await,
+        }
+    }
+}
+
+/// Hybrid LAN + relay [`Link`]: tries the direct link when it reports fresh candidates within
+/// `direct_connect_timeout_ms`, then immediately sends the identical `SealedEnvelope` via the
+/// relay. Receivers deduplicate on `EnvelopeId` (here in-memory, and durably in
+/// `Store::inbox_accept`).
 pub struct HybridRouter {
-    _direct: Option<Arc<dyn Link>>,
-    _relay: Arc<dyn Link>,
-    _cfg: RouterConfig,
-    _clock: Arc<dyn Clock>,
+    links: Links,
+    cfg: RouterConfig,
+    clock: Arc<dyn Clock>,
+    dedup: Arc<Mutex<DedupWindow>>,
 }
 
 impl fmt::Debug for HybridRouter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HybridRouter")
-            .field("has_direct", &self._direct.is_some())
-            .field("cfg", &self._cfg)
+            .field("has_direct", &self.links.direct.is_some())
+            .field("cfg", &self.cfg)
             .finish()
     }
 }
@@ -48,11 +179,52 @@ impl HybridRouter {
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
-            _direct: direct,
-            _relay: relay,
-            _cfg: cfg,
-            _clock: clock,
+            links: Links { direct, relay },
+            cfg,
+            clock,
+            dedup: Arc::new(Mutex::new(DedupWindow::default())),
         }
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &RouterConfig {
+        &self.cfg
+    }
+
+    /// Routes one sealed envelope: direct first (bounded by the budget), relay on any direct
+    /// failure, timeout, or when no fresh direct candidates exist.
+    pub async fn deliver(
+        &self,
+        to: &DeviceAddr,
+        envelope: &SealedEnvelope,
+    ) -> Result<Delivery, LinkError> {
+        if let Some(direct) = &self.links.direct
+            && direct.reachability(to).await != Reachability::Offline
+        {
+            let budget = Duration::from_millis(self.cfg.direct_connect_timeout_ms);
+            match tokio::time::timeout(budget, dispatch(direct.as_ref(), to, envelope)).await {
+                Ok(Ok(disposition)) => {
+                    return Ok(Delivery {
+                        disposition,
+                        via: LinkKind::Direct,
+                    });
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "direct link failed; failing over to relay");
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        budget_ms = self.cfg.direct_connect_timeout_ms,
+                        "direct link budget exhausted; failing over to relay"
+                    );
+                }
+            }
+        }
+        let disposition = dispatch(self.links.relay.as_ref(), to, envelope).await?;
+        Ok(Delivery {
+            disposition,
+            via: LinkKind::Relay,
+        })
     }
 }
 
@@ -62,32 +234,130 @@ impl Link for HybridRouter {
         LinkKind::Relay
     }
 
-    async fn reachability(&self, _peer: &DeviceAddr) -> Reachability {
-        Reachability::Offline
+    async fn reachability(&self, peer: &DeviceAddr) -> Reachability {
+        if let Some(direct) = &self.links.direct
+            && direct.reachability(peer).await == Reachability::Online
+        {
+            return Reachability::Online;
+        }
+        self.links.relay.reachability(peer).await
     }
 
     async fn send(
         &self,
-        _to: &DeviceAddr,
-        _envelope: &SealedEnvelope,
+        to: &DeviceAddr,
+        envelope: &SealedEnvelope,
     ) -> Result<Disposition, LinkError> {
-        Err(LinkError::NotImplemented("WP-2"))
+        self.deliver(to, envelope).await.map(|d| d.disposition)
     }
 
     fn incoming(&self) -> BoxStream<'static, Incoming> {
-        Box::pin(stream::empty())
+        let relay = self.links.relay.incoming();
+        let merged: BoxStream<'static, Incoming> = match &self.links.direct {
+            Some(direct) => Box::pin(stream::select(direct.incoming(), relay)),
+            None => relay,
+        };
+        let dedup = Arc::clone(&self.dedup);
+        let clock = Arc::clone(&self.clock);
+        let links = self.links.clone();
+        Box::pin(merged.filter_map(move |item| {
+            let dedup = Arc::clone(&dedup);
+            let clock = Arc::clone(&clock);
+            let links = links.clone();
+            async move {
+                let verdict = dedup
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe(&item.ack, clock.now());
+                match verdict {
+                    Verdict::Surface => Some(item),
+                    Verdict::Park => None,
+                    Verdict::AckNow => {
+                        if let Err(err) = links.ack_on(item.ack).await {
+                            tracing::debug!(error = %err, "failed to ack duplicate delivery");
+                        }
+                        None
+                    }
+                }
+            }
+        }))
     }
 
-    async fn ack(&self, _token: AckToken) -> Result<(), LinkError> {
-        Err(LinkError::NotImplemented("WP-2"))
+    async fn ack(&self, token: AckToken) -> Result<(), LinkError> {
+        let id = token.envelope_id.clone();
+        self.links.ack_on(token).await?;
+        let parked = self
+            .dedup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acked(&id);
+        for dup in parked {
+            if let Err(err) = self.links.ack_on(dup).await {
+                tracing::debug!(error = %err, "failed to ack parked duplicate");
+            }
+        }
+        Ok(())
     }
 
     async fn update_peer_candidates(
         &self,
-        _peer: &DeviceAddr,
-        _transport_key: Option<&[u8]>,
-        _candidates: &[String],
+        peer: &DeviceAddr,
+        transport_key: Option<&[u8]>,
+        candidates: &[String],
     ) -> Result<(), LinkError> {
-        Err(LinkError::NotImplemented("WP-2"))
+        let direct = match &self.links.direct {
+            Some(direct) => {
+                direct
+                    .update_peer_candidates(peer, transport_key, candidates)
+                    .await
+            }
+            None => Ok(()),
+        };
+        self.links
+            .relay
+            .update_peer_candidates(peer, transport_key, candidates)
+            .await?;
+        direct
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(seed: u8, link: LinkKind, cursor: u64) -> AckToken {
+        AckToken {
+            link,
+            cursor,
+            envelope_id: EnvelopeId::from_timestamp_and_random(1, [seed; 10]),
+        }
+    }
+
+    #[test]
+    fn dedup_window_parks_then_releases_and_acks_late_duplicates() {
+        let mut w = DedupWindow::default();
+        let first = token(1, LinkKind::Direct, 1);
+        let dup = token(1, LinkKind::Relay, 7);
+        assert!(matches!(w.observe(&first, Timestamp(0)), Verdict::Surface));
+        assert!(matches!(w.observe(&dup, Timestamp(10)), Verdict::Park));
+        assert_eq!(w.acked(&first.envelope_id), vec![dup.clone()]);
+        assert!(matches!(w.observe(&dup, Timestamp(20)), Verdict::AckNow));
+    }
+
+    #[test]
+    fn dedup_window_resurfaces_stale_unacked_copies_and_is_bounded() {
+        let mut w = DedupWindow::default();
+        let first = token(2, LinkKind::Relay, 1);
+        assert!(matches!(w.observe(&first, Timestamp(0)), Verdict::Surface));
+        assert!(matches!(
+            w.observe(&first, Timestamp(PENDING_DEDUP_TTL_MS + 1)),
+            Verdict::Surface
+        ));
+        for n in 0..(DEDUP_CAPACITY + 10) {
+            let id = EnvelopeId::from_timestamp_and_random(n as u64 + 10, [3; 10]);
+            w.acked(&id);
+        }
+        assert!(w.entries.len() <= DEDUP_CAPACITY);
+        assert_eq!(w.entries.len(), w.order.len());
     }
 }

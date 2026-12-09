@@ -18,12 +18,14 @@ agentchat-policy.workspace = true
 agentchat-ports.workspace = true
 agentchat-protocol.workspace = true
 async-trait.workspace = true
+getrandom = { workspace = true, features = ["sys_rng"] }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+agentchat-scanner.workspace = true
 agentchat-testkit.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
