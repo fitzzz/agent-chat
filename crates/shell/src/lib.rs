@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::alerts::AlertTracker;
 use crate::bridge::{BridgeInfo, Snapshots, screen_name, screen_of, start_bridge};
-use crate::client::{DaemonClient, read_cookie};
+use crate::client::{DaemonClient, decode_subscribe_snapshots, read_cookie};
 use crate::projection::{MenuTarget, activation_screen, placeholder, project};
 
 /// Persists bridge connection details (the tray writes `ui-bridge.json` with mode `0600`).
@@ -342,8 +342,9 @@ async fn connect(
     let initial: serde_json::Value = client
         .request("view.subscribe", &ViewSubscribeParams { screens })
         .await?;
-    // The daemon may return the current snapshots inline; it always pushes `view.snapshot` later.
-    let snapshots = serde_json::from_value::<Vec<ViewSnapshot>>(initial).unwrap_or_default();
+    // The daemon returns `{ "snapshots": [...] }` inline (bare array accepted as fallback);
+    // subsequent updates arrive as `view.snapshot` notifications.
+    let snapshots = decode_subscribe_snapshots(initial);
     Ok((client, snapshots))
 }
 

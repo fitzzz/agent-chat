@@ -176,7 +176,7 @@ async fn session(
                 if let Some(period) = interval {
                     rotation = Some(tokio::spawn(rotate(Arc::clone(&writer), selected, period)));
                 }
-                (serde_json::to_value(first_per_screen).ok(), None)
+                (Some(json!({ "snapshots": first_per_screen })), None)
             }
             "view.dispatch" => {
                 match serde_json::from_value::<ViewDispatchParams>(req.params.clone()) {
@@ -299,7 +299,7 @@ mod tests {
         }
         let mut client = client.expect("fixture server listening");
         client.hello(ClientKind::View, "any".into()).await.unwrap();
-        let initial: Vec<ViewSnapshot> = client
+        let raw_initial: serde_json::Value = client
             .request(
                 "view.subscribe",
                 &ViewSubscribeParams {
@@ -308,6 +308,13 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(
+            raw_initial
+                .get("snapshots")
+                .is_some_and(serde_json::Value::is_array),
+            "fixture server must match daemon view.subscribe envelope: {raw_initial}"
+        );
+        let initial = agentchat_shell::client::decode_subscribe_snapshots(raw_initial);
         assert_eq!(initial.len(), 2, "first fixture of each subscribed screen");
         let mut screens = std::collections::BTreeSet::new();
         for _ in 0..8 {

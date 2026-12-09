@@ -216,6 +216,10 @@ impl FakeDaemon {
     }
 
     async fn handshake(&mut self, expect_screens: usize) {
+        self.handshake_with(expect_screens, Value::Null).await;
+    }
+
+    async fn handshake_with(&mut self, expect_screens: usize, subscribe_result: Value) {
         let hello = self.next_request().await;
         assert_eq!(hello.method, "daemon.hello");
         assert_eq!(hello.params["client"], "shell");
@@ -237,7 +241,7 @@ impl FakeDaemon {
             sub.params["screens"].as_array().unwrap().len(),
             expect_screens
         );
-        self.reply(sub.id, Value::Null).await;
+        self.reply(sub.id, subscribe_result).await;
     }
 
     async fn expect_dispatch(&mut self) -> ViewIntent {
@@ -605,4 +609,42 @@ async fn loopback_bridge_requires_token_and_host_and_forwards_intents() {
         .unwrap()
         .unwrap();
     drop(open_sse);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn initial_subscribe_snapshots_envelope_renders_before_any_push() {
+    let h = harness();
+    let listener = h.ipc.bind(ENDPOINT).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let shell = tokio::spawn(run_shell(h.platform.clone(), config(), shutdown.clone()));
+
+    let mut daemon = FakeDaemon::new(listener.accept().await.unwrap());
+    let needs_you = fixture("tray-needs-you");
+    // Reply with canonical daemon `{ "snapshots": [...] }` and send NO push notifications.
+    daemon
+        .handshake_with(1, json!({ "snapshots": [&needs_you] }))
+        .await;
+
+    eventually("initial needs-you model from view.subscribe", || {
+        h.tray
+            .models
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|m| m.icon == TrayIcon::NeedsYou)
+    })
+    .await;
+    let model = h.tray.models.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(model.tooltip, "2 requests need you");
+    eventually("initial notifications from view.subscribe", || {
+        h.notifier.shown.lock().unwrap().len() == 2
+    })
+    .await;
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), shell)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
