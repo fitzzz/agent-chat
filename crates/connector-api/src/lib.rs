@@ -44,6 +44,7 @@ pub enum DoorKind {
     Cli,
     Hooks,
     AcpStdio,
+    McpLive,
     McpPull,
 }
 

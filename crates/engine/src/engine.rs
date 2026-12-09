@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use agentchat_connector_api::{DeliveryOutcome, RingMode};
 use agentchat_crypto::{CryptoError, DeviceKeys, Opened, open_at_rest, seal_at_rest};
-use agentchat_ipc_contract::{ClientKind, DaemonStatusResult, InboxItem};
+use agentchat_ipc_contract::{ClientKind, DaemonStatusResult, DeliveryId, InboxItem, WakePath};
 use agentchat_platform_api::DaemonPlatform;
 use agentchat_policy::{Cleared, Doorbell, HeldRequest, HoldReason, Limits};
 use agentchat_ports::{
@@ -53,6 +53,11 @@ const LEASES_SECRET_KEY: &str = "agentchat/tainted-leases";
 const RATE_STATE_SECRET_KEY: &str = "agentchat/rate-state";
 const OUTBOX_META_SECRET_KEY: &str = "agentchat/outbox-meta";
 const OUTBOUND_TICKETS_SECRET_KEY: &str = "agentchat/outbound-tickets";
+const PENDING_INBOX_ENTRIES_KEY: &str = "agentchat/pending-inbox-entries";
+
+/// Monotonic identifier for a single local IPC connection (used to scope inbox leases).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConnId(pub u64);
 
 /// Maps `ActivityEventKind` to the canonical snake_case token expected by `POST /api/v1/activity`.
 #[must_use]
@@ -288,11 +293,17 @@ pub struct HoldEntry {
     pub opened: Option<Opened>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxEntry {
     pub endpoint: Option<EndpointId>,
     pub item: InboxItem,
     pub is_note: bool,
+    #[serde(skip)]
+    pub lease: Option<(DeliveryId, ConnId)>,
+    #[serde(default)]
+    pub nudged: bool,
+    #[serde(default)]
+    pub last_ring_floor: bool,
 }
 
 /// Time- and turn-bounded lease after an owner approves a live turn on a tainted request.
@@ -916,10 +927,20 @@ impl Engine {
     }
 
     pub(crate) async fn mark_delivery_uncertain(&self, task: &TaskId) {
+        let existing_reply = self
+            .state()
+            .tickets
+            .get(task)
+            .and_then(|t| t.reply_text.clone());
         let _ = self
             .inner
             .store
-            .task_set(task, TaskState::DeliveryUncertain, None, None)
+            .task_set(
+                task,
+                TaskState::DeliveryUncertain,
+                None,
+                existing_reply.as_deref(),
+            )
             .await;
         if let Some(t) = self.state().tickets.get_mut(task) {
             t.state = TaskState::DeliveryUncertain;
@@ -933,6 +954,39 @@ impl Engine {
             None,
         );
         self.bump();
+    }
+
+    /// `true` iff `endpoint` has at least one unstopped owner share OR at least one open outbound
+    /// ticket waiting for a reply.
+    pub async fn has_active_interest(&self, endpoint: &EndpointId) -> bool {
+        let has_open_outbound = self.state().tickets.values().any(|t| {
+            t.direction == Direction::Outbound
+                && t.is_open()
+                && t.endpoint.as_ref() == Some(endpoint)
+        });
+        if has_open_outbound {
+            return true;
+        }
+        self.inner
+            .store
+            .list_shared_sessions()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|s| s.endpoint == *endpoint && !s.stopped)
+    }
+
+    /// Current daemon-truthful wake path for `endpoint`.
+    pub async fn endpoint_wake_path(&self, endpoint: Option<&EndpointId>) -> WakePath {
+        match endpoint {
+            Some(ep) => self.inner.endpoints.wake_path(ep).await,
+            None => WakePath::NextTurn,
+        }
+    }
+
+    pub(crate) fn next_delivery_id(&self) -> DeliveryId {
+        let bytes = self.inner.ids.bytes32();
+        DeliveryId(format!("dl_{}", crate::rng::to_hex(&bytes[..12])))
     }
 
     pub(crate) fn set_ticket_state(
@@ -1294,6 +1348,36 @@ impl Engine {
         let mut st = self.state();
         for (task, rec) in loaded {
             st.outbound_tickets.insert(task, rec);
+        }
+    }
+
+    pub(crate) async fn persist_inbox(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot: Vec<InboxEntry> = self.state().inbox.clone();
+        let _ = self
+            .put_encrypted_secret(
+                PENDING_INBOX_ENTRIES_KEY,
+                b"agentchat/v1/pending-inbox-entries",
+                &snapshot,
+            )
+            .await;
+    }
+
+    pub(crate) async fn load_inbox(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let Some(loaded) = self
+            .get_encrypted_secret::<Vec<InboxEntry>>(
+                PENDING_INBOX_ENTRIES_KEY,
+                b"agentchat/v1/pending-inbox-entries",
+            )
+            .await
+        else {
+            return;
+        };
+        let mut st = self.state();
+        for mut entry in loaded {
+            entry.lease = None;
+            st.inbox.push(entry);
         }
     }
 }

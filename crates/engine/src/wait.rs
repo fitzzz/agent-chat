@@ -1,0 +1,554 @@
+//! Live MCP wakeup (`mcp.wait`) and leased inbox confirmation (`mcp.ack`).
+//!
+//! Enforces:
+//! - Attach-before-check level-triggered ordering (zero lost wakeups).
+//! - Law L6 two-channel-class boundary: `ListenerKind::Channel` and `ListenerKind::HookRewake`
+//!   ALWAYS receive `items: Vec::new()` and ONLY daemon-authored `Doorbell::render()` notices.
+//! - Leased inbox delivery: items are leased to `(DeliveryId, ConnId)` until `mcp.ack`, and
+//!   released immediately on connection drop or cancellation.
+//! - Tainted-turn isolation: `mcp.wait` returns `WaitResult::Busy { ticket }` while an active
+//!   `TaintedTurnLease` holds the endpoint; lease-scoped collection exposes ONLY the leased ticket.
+//! - Zero zombie listeners: returns `WaitResult::Idle` when the endpoint has no active owner
+//!   share and no open outbound ticket, and wakes immediately when the last share is revoked.
+
+use std::time::Duration;
+
+use agentchat_ipc_contract::{
+    AckParams, DeliveryId, InboxItem, ListenerKind, TicketStatusResult, WaitParams, WaitResult,
+    WakeNotice,
+};
+use agentchat_platform_api::Pid;
+use agentchat_policy::{Doorbell, DoorbellKind, SafeLabel};
+use agentchat_ports::ListenerWake;
+use agentchat_protocol::Intent;
+use futures_util::StreamExt as _;
+
+use crate::ask::WaitGuard;
+use crate::engine::{Caller, ConnId, Direction, Engine, EngineError, InboxEntry};
+
+fn notice_for_entry(entry: &InboxEntry) -> WakeNotice {
+    let kind = if entry.is_note {
+        DoorbellKind::NoteAvailable
+    } else if entry.item.intent == Intent::Inform {
+        DoorbellKind::ReplyReady
+    } else {
+        DoorbellKind::ApprovedRequest
+    };
+    let bell = Doorbell {
+        kind,
+        from: SafeLabel::new(&entry.item.from_display),
+        thread_label: SafeLabel::new("inbox"),
+        ticket: entry.item.ticket.clone(),
+    };
+    WakeNotice {
+        kind,
+        ticket: entry.item.ticket.clone(),
+        text: bell.render(),
+    }
+}
+
+impl Engine {
+    /// `mcp.wait`: blocks until an inbox item, doorbell wake, settled ticket, share revocation,
+    /// superseding listener, or timeout occurs on the caller's kernel-PID-bound endpoint.
+    pub async fn wait(
+        &self,
+        caller: &Caller,
+        conn: ConnId,
+        peer: Option<Pid>,
+        params: WaitParams,
+    ) -> Result<(WaitResult, Option<DeliveryId>), EngineError> {
+        let ep = caller.endpoint.clone().ok_or_else(|| {
+            EngineError::Forbidden("no calling session is bound to this connection".to_string())
+        })?;
+        let max_wait_s = params.max_wait_s.clamp(1, self.limits().listen_max_s);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(max_wait_s));
+
+        // Branch A: ticket-scoped wait (SEP-2663 `ask` Task).
+        if let Some(tk) = params.ticket {
+            let owns = self.ticket(&tk).is_some_and(|t| {
+                t.direction == Direction::Outbound && t.endpoint.as_ref() == Some(&ep)
+            });
+            if !owns {
+                return Err(EngineError::NotFound(format!("ticket {tk}")));
+            }
+            let _wg = WaitGuard::enter(self, &tk);
+            loop {
+                let notified = self.inner.progress.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(t) = self.ticket(&tk)
+                    && !t.is_open()
+                {
+                    let delivery = self.next_delivery_id();
+                    if params.kind == ListenerKind::ToolResult {
+                        let mut st = self.state();
+                        for entry in &mut st.inbox {
+                            if entry.endpoint.as_ref() == Some(&ep)
+                                && entry.item.ticket == tk
+                                && entry.lease.is_none()
+                            {
+                                entry.lease = Some((delivery.clone(), conn));
+                            }
+                        }
+                    }
+                    let status = TicketStatusResult {
+                        ticket: t.task,
+                        thread: t.thread,
+                        state: t.state,
+                        reply_text: t.reply_text,
+                        provenance: t.provenance,
+                        reason: t.reason,
+                    };
+                    let has_active_interest = self.has_active_interest(&ep).await;
+                    return Ok((
+                        WaitResult::Ready {
+                            delivery: delivery.clone(),
+                            notices: Vec::new(),
+                            items: Vec::new(),
+                            ticket: Some(status),
+                            has_active_interest,
+                        },
+                        Some(delivery),
+                    ));
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    return Ok((WaitResult::Timeout, None));
+                }
+            }
+        }
+
+        // Branch B: endpoint-wide live listener.
+        if let Some(lease) = self.active_lease(&ep) {
+            return Ok((
+                WaitResult::Busy {
+                    ticket: lease.ticket,
+                },
+                None,
+            ));
+        }
+
+        let has_ready_now = self.has_eligible_inbox(&ep, params.kind, params.include_notes);
+        if !has_ready_now && !self.has_active_interest(&ep).await {
+            return Ok((WaitResult::Idle, None));
+        }
+
+        // Attach FIRST so any item arriving concurrently is either caught by the catchup scan
+        // below or delivered directly to `listener.wakes` (zero lost wakeups).
+        let mut listener = self
+            .inner
+            .endpoints
+            .attach_listener(&ep, peer, params.kind)
+            .await
+            .map_err(|e| EngineError::Unavailable(e.to_string()))?;
+
+        // Level-triggered catchup check immediately after attach.
+        if let Some((delivery, notices, items)) =
+            self.collect_ready_for_wait(&ep, conn, params.kind, params.include_notes, None)
+        {
+            let has_active_interest = self.has_active_interest(&ep).await;
+            return Ok((
+                WaitResult::Ready {
+                    delivery: delivery.clone(),
+                    notices,
+                    items,
+                    ticket: None,
+                    has_active_interest,
+                },
+                Some(delivery),
+            ));
+        }
+
+        loop {
+            let notified = self.inner.progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            tokio::select! {
+                wake = listener.wakes.next() => match wake {
+                    Some(ListenerWake::Doorbell { bell, accept }) => {
+                        let (delivery, notices, items) = match self.collect_ready_for_wait(
+                            &ep,
+                            conn,
+                            params.kind,
+                            params.include_notes,
+                            Some(bell.get()),
+                        ) {
+                            Some(found) => found,
+                            None => {
+                                let d = self.next_delivery_id();
+                                let notice = WakeNotice {
+                                    kind: bell.get().kind,
+                                    ticket: bell.get().ticket.clone(),
+                                    text: bell.get().render(),
+                                };
+                                (d, vec![notice], Vec::new())
+                            }
+                        };
+                        accept(true);
+                        let has_active_interest = self.has_active_interest(&ep).await;
+                        return Ok((
+                            WaitResult::Ready {
+                                delivery: delivery.clone(),
+                                notices,
+                                items,
+                                ticket: None,
+                                has_active_interest,
+                            },
+                            Some(delivery),
+                        ));
+                    }
+                    Some(ListenerWake::Superseded) | None => {
+                        return Ok((WaitResult::Superseded, None));
+                    }
+                },
+                () = notified => {
+                    if params.include_notes
+                        && let Some((delivery, notices, items)) = self.collect_ready_for_wait(
+                            &ep,
+                            conn,
+                            params.kind,
+                            true,
+                            None,
+                        )
+                    {
+                        let has_active_interest = self.has_active_interest(&ep).await;
+                        return Ok((
+                            WaitResult::Ready {
+                                delivery: delivery.clone(),
+                                notices,
+                                items,
+                                ticket: None,
+                                has_active_interest,
+                            },
+                            Some(delivery),
+                        ));
+                    }
+                    if !self.has_eligible_inbox(&ep, params.kind, params.include_notes)
+                        && !self.has_active_interest(&ep).await
+                    {
+                        return Ok((WaitResult::Idle, None));
+                    }
+                },
+                () = tokio::time::sleep_until(deadline) => {
+                    return Ok((WaitResult::Timeout, None));
+                }
+            }
+        }
+    }
+
+    fn has_eligible_inbox(
+        &self,
+        ep: &agentchat_ports::EndpointId,
+        kind: ListenerKind,
+        include_notes: bool,
+    ) -> bool {
+        let lease_ticket = self.active_lease(ep).map(|l| l.ticket);
+        let st = self.state();
+        st.inbox.iter().any(|entry| {
+            entry.endpoint.as_ref() == Some(ep)
+                && entry.lease.is_none()
+                && (include_notes || !entry.is_note)
+                && (kind == ListenerKind::ToolResult || !entry.nudged)
+                && lease_ticket
+                    .as_ref()
+                    .is_none_or(|tk| entry.item.ticket == *tk)
+        })
+    }
+
+    fn collect_ready_for_wait(
+        &self,
+        ep: &agentchat_ports::EndpointId,
+        conn: ConnId,
+        kind: ListenerKind,
+        include_notes: bool,
+        explicit_bell: Option<&Doorbell>,
+    ) -> Option<(DeliveryId, Vec<WakeNotice>, Vec<InboxItem>)> {
+        let lease_ticket = self.active_lease(ep).map(|l| l.ticket);
+        let delivery = self.next_delivery_id();
+        let mut notices = Vec::new();
+        let mut items = Vec::new();
+        let mut matched_any = false;
+
+        {
+            let mut st = self.state();
+            for entry in &mut st.inbox {
+                if entry.endpoint.as_ref() != Some(ep) || entry.lease.is_some() {
+                    continue;
+                }
+                if !include_notes && entry.is_note {
+                    continue;
+                }
+                if let Some(ref leased_tk) = lease_ticket
+                    && entry.item.ticket != *leased_tk
+                {
+                    continue;
+                }
+                match kind {
+                    ListenerKind::ToolResult => {
+                        matched_any = true;
+                        entry.lease = Some((delivery.clone(), conn));
+                        if explicit_bell.is_none() {
+                            notices.push(notice_for_entry(entry));
+                        }
+                        items.push(entry.item.clone());
+                    }
+                    ListenerKind::Channel | ListenerKind::HookRewake => {
+                        // Law L6: Prompt-authority doors receive ZERO peer items.
+                        if explicit_bell.is_some() || !entry.nudged {
+                            matched_any = true;
+                            entry.nudged = true;
+                            if explicit_bell.is_none() {
+                                notices.push(notice_for_entry(entry));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(bell) = explicit_bell {
+            notices.push(WakeNotice {
+                kind: bell.kind,
+                ticket: bell.ticket.clone(),
+                text: bell.render(),
+            });
+            return Some((delivery, notices, items));
+        }
+
+        if matched_any {
+            Some((delivery, notices, items))
+        } else {
+            None
+        }
+    }
+
+    /// `mcp.ack`: permanently deletes inbox entries leased to `(params.delivery, conn)` for the
+    /// caller's endpoint and persists the remaining inbox.
+    pub async fn ack(
+        &self,
+        caller: &Caller,
+        conn: ConnId,
+        params: &AckParams,
+    ) -> Result<(), EngineError> {
+        let ep = caller.endpoint.as_ref().ok_or_else(|| {
+            EngineError::Forbidden("no calling session is bound to this connection".to_string())
+        })?;
+        let removed = {
+            let mut st = self.state();
+            let before = st.inbox.len();
+            st.inbox.retain(|entry| {
+                !(entry.endpoint.as_ref() == Some(ep)
+                    && entry
+                        .lease
+                        .as_ref()
+                        .is_some_and(|(d, c)| *d == params.delivery && *c == conn))
+            });
+            before - st.inbox.len()
+        };
+        if removed > 0 {
+            self.persist_inbox().await;
+        }
+        Ok(())
+    }
+
+    /// Releases all in-flight inbox leases owned by `conn` (called on IPC disconnect / write error).
+    pub fn release_leases(&self, conn: ConnId) {
+        let mut st = self.state();
+        for entry in &mut st.inbox {
+            if entry.lease.as_ref().is_some_and(|(_, c)| *c == conn) {
+                entry.lease = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use agentchat_ipc_contract::{AckParams, InboxItem, ListenerKind, WaitParams, WaitResult};
+    use agentchat_platform_api::Pid;
+    use agentchat_ports::{EndpointId, EndpointSummary, LinkKind, SharedSessionRecord, Store as _};
+    use agentchat_protocol::{
+        AnsweringMode, DeviceAddr, DeviceId, GrantId, Intent, ParticipantId, SharedSessionId,
+        TaskId, TaskState, ThreadId, Timestamp,
+    };
+    use agentchat_testkit::{
+        FakeClock, FakeDirectory, FakeEndpoints, InMemoryStore, SeededEntropy, SimNet,
+        fake_daemon_platform,
+    };
+
+    use super::*;
+    use crate::engine::{Direction, Ticket};
+    use crate::identity::LocalIdentity;
+    use crate::rng::IdGen;
+    use crate::{DaemonConfig, DaemonParts};
+
+    async fn test_engine() -> (Engine, EndpointId) {
+        let ep = EndpointId("ep_mcp_test".into());
+        let endpoints = Arc::new(FakeEndpoints::new(vec![EndpointSummary {
+            id: ep.clone(),
+            title: "test".into(),
+            runs_in: "Antigravity".into(),
+            connector_id: "mcp".into(),
+            wakes_by_itself: false,
+            cwd: None,
+            repo_root: None,
+        }]));
+        let store = Arc::new(InMemoryStore::new());
+        let net = SimNet::new();
+        let clock: Arc<dyn agentchat_ports::Clock> = Arc::new(FakeClock::new(10_000));
+        let entropy: Arc<dyn agentchat_ports::Entropy> = Arc::new(SeededEntropy::new(42));
+        let ids = IdGen::new(Arc::clone(&clock), Arc::clone(&entropy));
+        let platform = fake_daemon_platform(std::env::temp_dir().join("agentchat-wait-unit"));
+        let identity = LocalIdentity::load_or_create(platform.secrets.as_ref(), &ids, "Alice")
+            .await
+            .unwrap();
+        let link = Arc::new(net.attach(identity.me(), LinkKind::Relay));
+        let engine = Engine::new(
+            DaemonParts {
+                store: Arc::clone(&store) as Arc<dyn agentchat_ports::Store>,
+                link,
+                directory: Arc::new(FakeDirectory::default()),
+                endpoints,
+                answerers: vec![],
+                platform,
+                clock,
+                entropy,
+            },
+            DaemonConfig::default(),
+            identity,
+        );
+        // Register an active shared session so `has_active_interest` is true.
+        store
+            .put_shared_session(&SharedSessionRecord {
+                id: SharedSessionId::from_timestamp_and_random(1, [3; 10]),
+                endpoint: ep.clone(),
+                title: "test".into(),
+                runs_in: "Antigravity".into(),
+                mode: AnsweringMode::AskMeFirst,
+                binding_generation: 0,
+                shared_paths: vec![],
+                repo_root: None,
+                stopped: false,
+            })
+            .await
+            .unwrap();
+        (engine, ep)
+    }
+
+    #[tokio::test]
+    async fn attach_before_check_zero_lost_wakeups_1000_iterations() {
+        let (engine, ep) = test_engine().await;
+        let caller = Caller::mcp(ep.clone());
+
+        for i in 0..1_000u32 {
+            let eng_w = engine.clone();
+            let eng_p = engine.clone();
+            let c_w = caller.clone();
+            let ep_p = ep.clone();
+            let tk = TaskId::from_timestamp_and_random(u64::from(i) + 10, [1; 10]);
+            let th = ThreadId::from_timestamp_and_random(1, [2; 10]);
+
+            let wait_task = tokio::spawn(async move {
+                eng_w
+                    .wait(
+                        &c_w,
+                        ConnId(u64::from(i) + 1),
+                        Some(Pid(500)),
+                        WaitParams {
+                            ticket: None,
+                            kind: ListenerKind::ToolResult,
+                            max_wait_s: 5,
+                            include_notes: true,
+                        },
+                    )
+                    .await
+                    .unwrap()
+            });
+            let push_task = tokio::spawn(async move {
+                eng_p.state().inbox.push(InboxEntry {
+                    endpoint: Some(ep_p),
+                    item: InboxItem {
+                        ticket: tk,
+                        thread: th,
+                        from_display: "Bob".into(),
+                        intent: Intent::Inform,
+                        framed_text: format!("msg-{i}"),
+                        received_at: Timestamp(10_000),
+                    },
+                    is_note: true,
+                    lease: None,
+                    nudged: false,
+                    last_ring_floor: false,
+                });
+                eng_p.bump();
+            });
+
+            let (res, _) = tokio::time::timeout(Duration::from_secs(2), wait_task)
+                .await
+                .expect("zero lost wakeups across 1000 iterations")
+                .unwrap();
+            push_task.await.unwrap();
+            match res {
+                WaitResult::Ready {
+                    delivery, items, ..
+                } => {
+                    assert_eq!(items.len(), 1);
+                    engine
+                        .ack(&caller, ConnId(u64::from(i) + 1), &AckParams { delivery })
+                        .await
+                        .unwrap();
+                }
+                other => panic!("iteration {i} unexpected wait result: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mark_delivery_uncertain_preserves_completed_reply_text() {
+        let (engine, ep) = test_engine().await;
+        let tk = TaskId::from_timestamp_and_random(50, [9; 10]);
+        let th = ThreadId::from_timestamp_and_random(50, [8; 10]);
+        let peer = DeviceAddr {
+            participant: ParticipantId::from_timestamp_and_random(2, [2; 10]),
+            device: DeviceId::from_timestamp_and_random(2, [3; 10]),
+        };
+        engine.state().tickets.insert(
+            tk.clone(),
+            Ticket {
+                task: tk.clone(),
+                thread: th,
+                direction: Direction::Outbound,
+                peer,
+                grant: GrantId::from_timestamp_and_random(2, [4; 10]),
+                session: None,
+                endpoint: Some(ep.clone()),
+                intent: Intent::Ask,
+                state: TaskState::Completed,
+                reason: None,
+                reply_text: Some("The answer is 42.".into()),
+                provenance: None,
+                seq: 1,
+                created_at: Timestamp(10_000),
+                waiting: 0,
+                live_approved: false,
+            },
+        );
+        engine
+            .inner
+            .store
+            .task_set(&tk, TaskState::Completed, None, Some("The answer is 42."))
+            .await
+            .unwrap();
+
+        engine.mark_delivery_uncertain(&tk).await;
+
+        let t = engine.ticket(&tk).unwrap();
+        assert_eq!(t.state, TaskState::DeliveryUncertain);
+        assert_eq!(t.reply_text.as_deref(), Some("The answer is 42."));
+        let (st, _, reply) = engine.inner.store.task_get(&tk).await.unwrap().unwrap();
+        assert_eq!(st, TaskState::DeliveryUncertain);
+        assert_eq!(reply.as_deref(), Some("The answer is 42."));
+    }
+}

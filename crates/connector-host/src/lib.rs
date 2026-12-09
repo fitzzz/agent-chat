@@ -8,8 +8,10 @@
 pub mod compat;
 pub mod doors;
 pub mod graph;
+mod listeners;
 pub mod manifest;
 pub mod markers;
+pub mod mcp;
 pub mod plugin;
 pub mod spawn;
 
@@ -20,16 +22,17 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use agentchat_connector_api::{
     BoxStream, Capability, Connector, ConnectorEnv, ConnectorError, ConnectorFactory,
-    ConnectorManifest, ConnectorRole, DeliveryOutcome, DoorKind, ProbeReport, RingMode,
+    ConnectorManifest, ConnectorRole, DeliveryOutcome, DoorKind, ProbeReport, ProcessRef, RingMode,
     RingOptions, Runtime, SessionContext, SessionState, VerifiedCompatFeed,
 };
-use agentchat_ipc_contract::ShimContext;
+use agentchat_ipc_contract::{ListenerKind, ShimContext, WakePath};
 use agentchat_platform_api::{Os, Pid};
-use agentchat_policy::{Cleared, Doorbell, QuietNote};
-use agentchat_ports::{Clock, EndpointId, EndpointSummary, Endpoints};
+use agentchat_policy::{Cleared, Doorbell, Limits, QuietNote};
+use agentchat_ports::{Clock, EndpointId, EndpointSummary, Endpoints, LiveListener};
 use agentchat_protocol::Timestamp;
 use async_trait::async_trait;
 use futures_util::stream;
@@ -40,11 +43,13 @@ pub use crate::graph::{Candidate, GraphEndpoint, Member, SessionGraph, endpoint_
 pub use crate::manifest::{
     ContractAttestation, ManifestBundle, ManifestOutcome, bundle_signing_payload,
 };
+pub use crate::mcp::MCP_CONNECTOR_ID;
 pub use crate::plugin::{PluginTrust, ProcessPluginConnector, exe_fingerprint};
 pub use crate::spawn::ScrubbedSpawner;
 
-/// Connector id of the honest pull-only floor endpoint bound to unknown MCP clients.
-pub const MCP_BASELINE_ID: &str = "mcp-baseline";
+use crate::listeners::{Listeners, Offer};
+use crate::mcp::{McpSessionConnector, RUNG_LIVE_CHANNEL, RUNG_LIVE_LISTEN};
+
 /// File under `state_dir` persisting the compat-feed high-water mark and active step-downs.
 pub const COMPAT_FEED_STATE_FILE: &str = "compat-feed.json";
 const COMPAT_FEED_STATE_SCHEMA: u16 = 1;
@@ -88,6 +93,7 @@ impl Clock for SystemClock {
 
 enum Origin {
     Factory(Arc<dyn ConnectorFactory>),
+    BuiltinMcp,
     Plugin {
         trust: PluginTrust,
         staged_program: PathBuf,
@@ -223,13 +229,16 @@ pub struct ConnectorHost {
     env: ConnectorEnv,
     feed_keys: Vec<[u8; 32]>,
     clock: Arc<dyn Clock>,
-    slots: RwLock<Vec<Slot>>,
-    graph: RwLock<SessionGraph>,
-    baseline: Mutex<BTreeMap<EndpointId, EndpointSummary>>,
+    self_process: Option<ProcessRef>,
+    mcp: Arc<McpSessionConnector>,
+    listeners: Arc<Listeners>,
+    listener_accept_timeout: Duration,
+    slots: Arc<RwLock<Vec<Slot>>>,
+    graph: Arc<RwLock<SessionGraph>>,
+    ring_locks: Arc<Mutex<BTreeMap<EndpointId, Arc<tokio::sync::Mutex<()>>>>>,
     feed: Mutex<FeedState>,
     feed_apply_lock: tokio::sync::Mutex<()>,
     changes: broadcast::Sender<EndpointId>,
-    anon_counter: Mutex<u64>,
 }
 
 impl fmt::Debug for ConnectorHost {
@@ -266,11 +275,60 @@ impl ConnectorHost {
         feed_keys: Vec<[u8; 32]>,
     ) -> Self {
         let os = env.platform.os;
+        let limits = Limits::default();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let listeners = Arc::new(Listeners::new(
+            Arc::clone(&clock),
+            Duration::from_secs(u64::from(limits.wake_grace_s)),
+        ));
         let persisted = load_persisted_compat_feed(&env.state_dir);
+        let self_process = env
+            .processes
+            .info(Pid(std::process::id()))
+            .map(|p| ProcessRef {
+                pid: p.pid,
+                started_at_ms: p.started_at_ms,
+            });
+
         let mut slots = Vec::new();
+
+        // Register built-in Live MCP session connector (`id = "mcp"`).
+        let mcp_base = mcp::mcp_manifest();
+        let mcp_hv = persisted.harness_versions.get(MCP_CONNECTOR_ID).cloned();
+        let mcp_step = persisted
+            .step_downs
+            .get(MCP_CONNECTOR_ID)
+            .cloned()
+            .unwrap_or_else(|| {
+                compat::step_down_for(&persisted.entries, MCP_CONNECTOR_ID, mcp_hv.as_deref(), os)
+            });
+        let mut mcp_effective = mcp_base.clone();
+        mcp_effective.rungs.retain(|r| {
+            !mcp_step.disabled_rungs.contains(&r.id)
+                && (r.supported_oses.is_empty() || r.supported_oses.contains(&os))
+        });
+        let mcp = Arc::new(McpSessionConnector::new(
+            mcp_effective,
+            Arc::clone(&env.processes),
+            Arc::clone(&listeners),
+        ));
+        slots.push(Slot {
+            id: MCP_CONNECTOR_ID.to_string(),
+            doors: manifest::door_ceiling(&mcp_base),
+            ceiling: mcp.capability_ceiling(),
+            origin: Origin::BuiltinMcp,
+            base: mcp_base,
+            instance: Arc::clone(&mcp) as Arc<dyn Connector>,
+            harness_version: mcp_hv,
+            step_down: mcp_step,
+        });
+
         for factory in factories {
             let factory: Arc<dyn ConnectorFactory> = Arc::from(factory);
             let base = factory.default_manifest();
+            if base.id == MCP_CONNECTOR_ID {
+                continue;
+            }
             let harness_version = persisted.harness_versions.get(&base.id).cloned();
             let step_down = persisted
                 .step_downs
@@ -312,10 +370,14 @@ impl ConnectorHost {
         Self {
             env,
             feed_keys,
-            clock: Arc::new(SystemClock),
-            slots: RwLock::new(slots),
-            graph: RwLock::new(SessionGraph::default()),
-            baseline: Mutex::new(BTreeMap::new()),
+            clock,
+            self_process,
+            mcp,
+            listeners,
+            listener_accept_timeout: Duration::from_millis(limits.listener_accept_timeout_ms),
+            slots: Arc::new(RwLock::new(slots)),
+            graph: Arc::new(RwLock::new(SessionGraph::default())),
+            ring_locks: Arc::new(Mutex::new(BTreeMap::new())),
             feed: Mutex::new(FeedState {
                 last_sequence: persisted.last_sequence,
                 entries: persisted.entries,
@@ -324,15 +386,59 @@ impl ConnectorHost {
             }),
             feed_apply_lock: tokio::sync::Mutex::new(()),
             changes,
-            anon_counter: Mutex::new(0),
         }
     }
 
     /// Replaces the wall clock (tests use `testkit::FakeClock`).
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.clock = clock;
+        let grace = Duration::from_secs(u64::from(Limits::default().wake_grace_s));
+        self.clock = Arc::clone(&clock);
+        self.listeners = Arc::new(Listeners::new(clock, grace));
+        self.rebind_mcp_listeners();
         self
+    }
+
+    /// Overrides the daemon's own `ProcessRef` (tests verifying daemon-descendant refusal).
+    #[must_use]
+    pub fn with_self_process(mut self, self_process: Option<ProcessRef>) -> Self {
+        self.self_process = self_process;
+        self
+    }
+
+    /// Overrides the `Waking` coalescing grace duration (tests).
+    #[must_use]
+    pub fn with_wake_grace(mut self, grace: Duration) -> Self {
+        self.listeners = Arc::new(Listeners::new(Arc::clone(&self.clock), grace));
+        self.rebind_mcp_listeners();
+        self
+    }
+
+    /// Overrides the live listener accept handshake timeout (tests).
+    #[must_use]
+    pub fn with_listener_accept_timeout(mut self, timeout: Duration) -> Self {
+        self.listener_accept_timeout = timeout;
+        self
+    }
+
+    fn rebind_mcp_listeners(&mut self) {
+        let os = self.env.platform.os;
+        let effective = read(&self.slots)
+            .iter()
+            .find(|s| s.id == MCP_CONNECTOR_ID)
+            .map(|s| s.effective_manifest(os))
+            .unwrap_or_else(mcp::mcp_manifest);
+        self.mcp = Arc::new(McpSessionConnector::new(
+            effective,
+            Arc::clone(&self.env.processes),
+            Arc::clone(&self.listeners),
+        ));
+        if let Some(slot) = write(&self.slots)
+            .iter_mut()
+            .find(|s| s.id == MCP_CONNECTOR_ID)
+        {
+            slot.instance = Arc::clone(&self.mcp) as Arc<dyn Connector>;
+        }
     }
 
     /// Ids of every registered connector.
@@ -373,6 +479,7 @@ impl ConnectorHost {
     ) -> Result<Arc<dyn Connector>, ConnectorError> {
         match &slot.origin {
             Origin::Factory(f) => f.create(manifest, self.env.clone()),
+            Origin::BuiltinMcp => Ok(Arc::clone(&self.mcp) as Arc<dyn Connector>),
             Origin::Plugin {
                 trust,
                 staged_program,
@@ -485,9 +592,53 @@ impl ConnectorHost {
     }
 
     fn summaries_of(&self, graph: &SessionGraph) -> Vec<EndpointSummary> {
-        let mut out: Vec<EndpointSummary> = graph.endpoints().map(GraphEndpoint::summary).collect();
-        out.extend(lock(&self.baseline).values().cloned());
-        out
+        graph
+            .endpoints()
+            .map(|ep| {
+                let mut summary = ep.summary();
+                summary.wakes_by_itself = ep.native_can_wake || self.listeners.is_active(&ep.id);
+                summary
+            })
+            .collect()
+    }
+
+    fn mcp_rung_enabled(&self, kind: ListenerKind) -> bool {
+        let slots = read(&self.slots);
+        let Some(slot) = slots.iter().find(|s| s.id == MCP_CONNECTOR_ID) else {
+            return false;
+        };
+        if slot.step_down.disable_connector {
+            return false;
+        }
+        match kind {
+            ListenerKind::ToolResult => !slot
+                .step_down
+                .disabled_rungs
+                .iter()
+                .any(|r| r == RUNG_LIVE_LISTEN),
+            ListenerKind::Channel => !slot
+                .step_down
+                .disabled_rungs
+                .iter()
+                .any(|r| r == RUNG_LIVE_CHANNEL),
+            ListenerKind::HookRewake => true,
+        }
+    }
+
+    fn ring_lock_for(&self, endpoint: &EndpointId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = lock(&self.ring_locks);
+        Arc::clone(
+            locks
+                .entry(endpoint.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn change_emitter(&self) -> Arc<dyn Fn(EndpointId) + Send + Sync> {
+        let tx = self.changes.clone();
+        Arc::new(move |id| {
+            let _ = tx.send(id);
+        })
     }
 
     /// Snapshot of one merged endpoint (ladder, guard, suppression notes).
@@ -844,119 +995,165 @@ impl ConnectorHost {
         Ok(())
     }
 
-    fn baseline_endpoint(&self, peer: Option<Pid>, shim: &ShimContext) -> EndpointId {
-        let peer_info = peer.and_then(|p| self.env.processes.info(p));
-        let ancestry = peer
-            .map(|p| self.env.processes.ancestry(p))
-            .unwrap_or_default();
-        let anchor = match &peer_info {
-            Some(info) => format!("{}-{}", info.pid.0, info.started_at_ms),
-            None => {
-                let mut n = lock(&self.anon_counter);
-                *n += 1;
-                format!("anon-{n}")
-            }
-        };
-        let id = endpoint_id(MCP_BASELINE_ID, &anchor);
-        let cwd = shim
-            .cwd
-            .as_ref()
-            .map(std::path::PathBuf::from)
-            .or_else(|| ancestry.iter().find_map(|p| p.cwd.clone()));
-        let runs_in = detect_mcp_client_name(&ancestry);
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(std::path::PathBuf::from);
-        let title = baseline_title(cwd.as_deref(), home.as_deref(), &runs_in);
-        let summary = EndpointSummary {
-            id: id.clone(),
-            title,
-            runs_in,
-            connector_id: MCP_BASELINE_ID.to_string(),
-            wakes_by_itself: false,
-            cwd,
-            repo_root: None,
-        };
-        let inserted = lock(&self.baseline).insert(id.clone(), summary).is_none();
-        if inserted {
-            let _ = self.changes.send(id.clone());
-        }
-        id
-    }
-
-    async fn ring_ladder(
+    async fn ring_unified(
         &self,
         ep: &GraphEndpoint,
         doorbell: &Cleared<Doorbell>,
         mode: RingMode,
     ) -> DeliveryOutcome {
-        // 1. Host guard first (Herdr `blocked` / 60 s human draft) — never ring past it.
-        // Fail closed when the enclosing host guard is unavailable, errors, or reports `Unknown`.
-        if let Some(guard) = &ep.guard {
-            let Some(inst) = self.instance(&guard.connector_id) else {
+        // Step 0 — Single-Writer Orchestrator (Paseo, T3 Code): owns ALL writes; live MCP
+        // listener is suppressed. Dispatch strictly to `[host]`.
+        if ep.single_writer {
+            return ring_from_step2(&self.slots, ep, doorbell, mode).await;
+        }
+
+        // Step 1 — Live MCP Listener (Rung 0: `mcp-live-listen` / `mcp-live-channel`).
+        let listener_allowed = match self.listeners.parked_kind(&ep.id) {
+            Some(kind) => self.mcp_rung_enabled(kind),
+            // If `Waking`, allow coalescing when built-in `mcp` connector is not disabled.
+            None => !self.is_disabled(MCP_CONNECTOR_ID) && self.listeners.is_active(&ep.id),
+        };
+        if listener_allowed {
+            // Check enclosing host guard ONLY for `SessionState::Blocked` (active permission
+            // prompt). Do NOT refuse on `HumanDrafting` because MCP delivery never writes PTY stdin.
+            if let Some(guard) = &ep.guard
+                && let Some(inst) = self.instance(&guard.connector_id)
+                && matches!(
+                    inst.state(&guard.native_id).await,
+                    Ok(SessionState::Blocked)
+                )
+            {
+                return DeliveryOutcome::Refused {
+                    state: SessionState::Blocked,
+                };
+            }
+            let slots_ref = Arc::clone(&self.slots);
+            let graph_ref = Arc::clone(&self.graph);
+            let ring_locks_ref = Arc::clone(&self.ring_locks);
+            let on_grace_expire = move |ep_id: EndpointId, retained_bell: Cleared<Doorbell>| {
+                tokio::spawn(async move {
+                    let ep_lock = {
+                        let mut locks = lock(&ring_locks_ref);
+                        Arc::clone(
+                            locks
+                                .entry(ep_id.clone())
+                                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                        )
+                    };
+                    let _guard = ep_lock.lock().await;
+                    let current = read(&graph_ref).get(&ep_id).cloned();
+                    if let Some(ep) = current {
+                        let _ =
+                            ring_from_step2(&slots_ref, &ep, &retained_bell, RingMode::IdleOrQueue)
+                                .await;
+                    }
+                });
+            };
+            match self
+                .listeners
+                .offer(
+                    &ep.id,
+                    doorbell.clone(),
+                    self.listener_accept_timeout,
+                    self.change_emitter(),
+                    on_grace_expire,
+                )
+                .await
+            {
+                Offer::Delivered => return DeliveryOutcome::Delivered { native_turn: None },
+                Offer::Coalesced => return DeliveryOutcome::Queued,
+                Offer::Uncertain => return DeliveryOutcome::Uncertain,
+                Offer::None | Offer::Gone => {}
+            }
+        }
+
+        // Steps 2–5 — Enclosing host guard -> Native agent door -> Host door -> Honest pull floor.
+        ring_from_step2(&self.slots, ep, doorbell, mode).await
+    }
+}
+
+fn slot_instance(slots: &RwLock<Vec<Slot>>, id: &str) -> Option<Arc<dyn Connector>> {
+    read(slots)
+        .iter()
+        .find(|s| s.id == id && !s.step_down.disable_connector)
+        .map(|s| s.instance.clone())
+}
+
+async fn ring_from_step2(
+    slots: &RwLock<Vec<Slot>>,
+    ep: &GraphEndpoint,
+    doorbell: &Cleared<Doorbell>,
+    mode: RingMode,
+) -> DeliveryOutcome {
+    // Step 2 — Enclosing host guard (Herdr `blocked` / 60 s human draft): fail-closed before
+    // touching any native or PTY door.
+    if let Some(guard) = &ep.guard {
+        let Some(inst) = slot_instance(slots, &guard.connector_id) else {
+            tracing::debug!(
+                connector = %guard.connector_id,
+                "enclosing host guard unavailable; refusing live ring"
+            );
+            return DeliveryOutcome::Refused {
+                state: SessionState::Unknown,
+            };
+        };
+        match inst.state(&guard.native_id).await {
+            Ok(SessionState::Idle | SessionState::Busy) => {}
+            Ok(
+                state @ (SessionState::Blocked
+                | SessionState::HumanDrafting
+                | SessionState::Unknown),
+            ) => return DeliveryOutcome::Refused { state },
+            Err(e) => {
                 tracing::debug!(
                     connector = %guard.connector_id,
-                    "enclosing host guard unavailable; refusing live ring"
+                    error = %e,
+                    "enclosing host guard state probe failed; refusing live ring"
                 );
                 return DeliveryOutcome::Refused {
                     state: SessionState::Unknown,
                 };
-            };
-            match inst.state(&guard.native_id).await {
-                Ok(SessionState::Idle | SessionState::Busy) => {}
-                Ok(
-                    state @ (SessionState::Blocked
-                    | SessionState::HumanDrafting
-                    | SessionState::Unknown),
-                ) => return DeliveryOutcome::Refused { state },
-                Err(e) => {
-                    tracing::debug!(
-                        connector = %guard.connector_id,
-                        error = %e,
-                        "enclosing host guard state probe failed; refusing live ring"
-                    );
-                    return DeliveryOutcome::Refused {
-                        state: SessionState::Unknown,
-                    };
-                }
             }
         }
-        // 2. Walk the merged ladder.
-        let mut last_refusal: Option<DeliveryOutcome> = None;
-        for member in &ep.ladder {
-            let Some(inst) = self.instance(&member.connector_id) else {
-                continue;
-            };
-            let options = RingOptions {
-                mode,
-                ..RingOptions::default()
-            };
-            match inst
-                .ring(&member.native_id, doorbell.clone(), options)
-                .await
-            {
-                Ok(outcome @ (DeliveryOutcome::Delivered { .. } | DeliveryOutcome::Queued)) => {
-                    return outcome;
-                }
-                // Never double-ring after an uncertain dispatch.
-                Ok(DeliveryOutcome::Uncertain) => return DeliveryOutcome::Uncertain,
-                Ok(DeliveryOutcome::Refused {
-                    state: state @ (SessionState::Blocked | SessionState::HumanDrafting),
-                }) => return DeliveryOutcome::Refused { state },
-                Ok(refused @ DeliveryOutcome::Refused { .. }) => last_refusal = Some(refused),
-                Err(ConnectorError::Drift(detail)) => {
-                    tracing::warn!(connector = %member.connector_id, %detail, "connector drift; stepping down");
-                }
-                Err(e) => {
-                    tracing::debug!(connector = %member.connector_id, error = %e, "rung unavailable; stepping down");
-                }
+    }
+    // Steps 3–4 — Native agent door, then multiplexer host door.
+    let mut last_refusal: Option<DeliveryOutcome> = None;
+    for member in &ep.ladder {
+        if member.connector_id == MCP_CONNECTOR_ID {
+            continue;
+        }
+        let Some(inst) = slot_instance(slots, &member.connector_id) else {
+            continue;
+        };
+        let options = RingOptions {
+            mode,
+            ..RingOptions::default()
+        };
+        match inst
+            .ring(&member.native_id, doorbell.clone(), options)
+            .await
+        {
+            Ok(outcome @ (DeliveryOutcome::Delivered { .. } | DeliveryOutcome::Queued)) => {
+                return outcome;
+            }
+            // Never double-ring after an uncertain dispatch.
+            Ok(DeliveryOutcome::Uncertain) => return DeliveryOutcome::Uncertain,
+            Ok(DeliveryOutcome::Refused {
+                state: state @ (SessionState::Blocked | SessionState::HumanDrafting),
+            }) => return DeliveryOutcome::Refused { state },
+            Ok(refused @ DeliveryOutcome::Refused { .. }) => last_refusal = Some(refused),
+            Err(ConnectorError::Drift(detail)) => {
+                tracing::warn!(connector = %member.connector_id, %detail, "connector drift; stepping down");
+            }
+            Err(e) => {
+                tracing::debug!(connector = %member.connector_id, error = %e, "rung unavailable; stepping down");
             }
         }
-        // 3. MCP pull floor: the agent reads `inbox` on its next turn (honest, no wake).
-        match (mode, last_refusal) {
-            (RingMode::IdleOnly, Some(refused)) => refused,
-            _ => DeliveryOutcome::Queued,
-        }
+    }
+    // Step 5 — Honest MCP pull floor: the agent reads `inbox` on its next turn.
+    match (mode, last_refusal) {
+        (RingMode::IdleOnly, Some(refused)) => refused,
+        _ => DeliveryOutcome::Queued,
     }
 }
 
@@ -966,24 +1163,28 @@ impl Endpoints for ConnectorHost {
         self.refresh().await
     }
 
-    /// Kernel-PID MCP binding (Law L9): only the attested peer pid is used; `shim` contributes
-    /// nothing but a display cwd for the honest pull-only fallback endpoint.
+    /// Kernel-PID MCP binding (Law L9): fails closed (`None`) when `peer` is absent or descends
+    /// from `agentchatd`. Registers/refreshes the session anchor in the built-in `mcp` connector
+    /// so `SessionGraph` merges same-process native+MCP sessions and separates standalone/IDE
+    /// windows cleanly.
     async fn bind_client(&self, peer: Option<Pid>, shim: &ShimContext) -> Option<EndpointId> {
-        if let Some(pid) = peer {
-            if read(&self.graph).is_empty() {
-                self.refresh().await;
-            }
-            let bound = read(&self.graph).bind_pid(self.env.processes.as_ref(), pid);
-            if bound.is_some() {
-                return bound;
-            }
+        let pid = peer?;
+        let anchor =
+            mcp::resolve_anchor(self.env.processes.as_ref(), pid, shim, self.self_process)?;
+        let anchor_changed = self.mcp.register_anchor(anchor.clone());
+        if anchor_changed || read(&self.graph).is_empty() {
             self.refresh().await;
-            let bound = read(&self.graph).bind_pid(self.env.processes.as_ref(), pid);
-            if bound.is_some() {
-                return bound;
-            }
         }
-        Some(self.baseline_endpoint(peer, shim))
+        let bound = read(&self.graph).bind_pid_with_cwd(
+            self.env.processes.as_ref(),
+            pid,
+            anchor.cwd.as_deref(),
+        );
+        if bound.is_some() {
+            return bound;
+        }
+        self.refresh().await;
+        read(&self.graph).bind_pid_with_cwd(self.env.processes.as_ref(), pid, anchor.cwd.as_deref())
     }
 
     async fn ring(
@@ -992,9 +1193,8 @@ impl Endpoints for ConnectorHost {
         doorbell: Cleared<Doorbell>,
         mode: RingMode,
     ) -> Result<DeliveryOutcome, ConnectorError> {
-        if lock(&self.baseline).contains_key(endpoint) {
-            return Ok(DeliveryOutcome::Queued);
-        }
+        let ep_lock = self.ring_lock_for(endpoint);
+        let _guard = ep_lock.lock().await;
         let cached = read(&self.graph).get(endpoint).cloned();
         let ep = match cached {
             Some(ep) => ep,
@@ -1006,7 +1206,7 @@ impl Endpoints for ConnectorHost {
                     .ok_or_else(|| ConnectorError::SessionNotFound(endpoint.0.clone()))?
             }
         };
-        Ok(self.ring_ladder(&ep, &doorbell, mode).await)
+        Ok(self.ring_unified(&ep, &doorbell, mode).await)
     }
 
     async fn note(
@@ -1014,9 +1214,6 @@ impl Endpoints for ConnectorHost {
         endpoint: &EndpointId,
         note: Cleared<QuietNote>,
     ) -> Result<DeliveryOutcome, ConnectorError> {
-        if lock(&self.baseline).contains_key(endpoint) {
-            return Ok(DeliveryOutcome::Queued);
-        }
         let ep = read(&self.graph)
             .get(endpoint)
             .cloned()
@@ -1083,137 +1280,55 @@ impl Endpoints for ConnectorHost {
             }
         }))
     }
-}
 
-fn known_agent_label(token: &str) -> Option<&'static str> {
-    let lower = token.trim().trim_end_matches(".exe").to_ascii_lowercase();
-    match lower.as_str() {
-        "agy" | "antigravity" | "antigravity-cli" | "language_server_linux_x64" => {
-            Some("Antigravity")
+    async fn attach_listener(
+        &self,
+        endpoint: &EndpointId,
+        peer: Option<Pid>,
+        kind: ListenerKind,
+    ) -> Result<LiveListener, ConnectorError> {
+        let cached = read(&self.graph).get(endpoint).cloned();
+        let ep = match cached {
+            Some(ep) => ep,
+            None => {
+                self.refresh().await;
+                read(&self.graph)
+                    .get(endpoint)
+                    .cloned()
+                    .ok_or_else(|| ConnectorError::SessionNotFound(endpoint.0.clone()))?
+            }
+        };
+        if ep.single_writer {
+            return Err(ConnectorError::Unavailable(
+                "host is single-writer".to_string(),
+            ));
         }
-        "claude" | "claude-code" => Some("Claude Code"),
-        "codex" => Some("Codex"),
-        "opencode" => Some("OpenCode"),
-        "cursor" | "cursor-agent" => Some("Cursor"),
-        "gemini" | "gemini-cli" => Some("Gemini CLI"),
-        "pi" => Some("Pi"),
-        "amp" => Some("Amp"),
-        "goose" => Some("Goose"),
-        "crush" => Some("Crush"),
-        "zed" => Some("Zed"),
-        "windsurf" => Some("Windsurf"),
-        _ => None,
-    }
-}
-
-fn detect_mcp_client_name(ancestry: &[agentchat_platform_api::ProcessInfo]) -> String {
-    for proc in ancestry {
-        if let Some(label) = known_agent_label(&proc.name) {
-            return label.to_string();
+        if !self.mcp_rung_enabled(kind) {
+            return Err(ConnectorError::Unavailable(
+                "live MCP rung disabled by compat feed".to_string(),
+            ));
         }
-        if let Some(exe_name) = proc
-            .exe
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            && let Some(label) = known_agent_label(exe_name)
-        {
-            return label.to_string();
-        }
-        for arg in proc.cmdline.iter().take(3) {
-            let base = std::path::Path::new(arg)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(arg);
-            if let Some(label) = known_agent_label(base) {
-                return label.to_string();
+        if kind == ListenerKind::Channel {
+            let verified = peer.is_some_and(|pid| {
+                mcp::verify_claude_channel_cmdline(self.env.processes.as_ref(), pid)
+            });
+            if !verified {
+                return Err(ConnectorError::Unavailable(
+                    "claude channel not enabled on launch".to_string(),
+                ));
             }
         }
+        Ok(self
+            .listeners
+            .attach(endpoint.clone(), kind, self.change_emitter()))
     }
-    "MCP client".to_string()
-}
 
-fn baseline_title(
-    cwd: Option<&std::path::Path>,
-    home: Option<&std::path::Path>,
-    runs_in: &str,
-) -> String {
-    if let Some(dir) = cwd {
-        let is_home = home.is_some_and(|h| h == dir);
-        if !is_home
-            && let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned())
-            && !name.is_empty()
-        {
-            return name;
+    async fn wake_path(&self, endpoint: &EndpointId) -> WakePath {
+        let ep = read(&self.graph).get(endpoint).cloned();
+        match ep {
+            Some(ep) if ep.single_writer || ep.native_can_wake => WakePath::Native,
+            Some(ep) if self.listeners.is_active(&ep.id) => WakePath::Listening,
+            _ => WakePath::NextTurn,
         }
-    }
-    if runs_in == "MCP client" {
-        "MCP session".to_string()
-    } else {
-        format!("{runs_in} session")
-    }
-}
-
-#[cfg(test)]
-mod baseline_naming_tests {
-    use std::path::{Path, PathBuf};
-
-    use agentchat_platform_api::{Pid, ProcessInfo};
-
-    use super::{baseline_title, detect_mcp_client_name};
-
-    #[test]
-    fn detects_antigravity_from_ancestry_and_avoids_home_username_title() {
-        let ancestry = vec![
-            ProcessInfo {
-                pid: Pid(10),
-                parent: Some(Pid(9)),
-                started_at_ms: 1,
-                name: "agentchat-mcp".into(),
-                exe: Some(PathBuf::from("/home/alice/.local/bin/agentchat-mcp")),
-                cwd: Some(PathBuf::from("/home/alice")),
-                cmdline: vec!["agentchat-mcp".into()],
-            },
-            ProcessInfo {
-                pid: Pid(9),
-                parent: Some(Pid(1)),
-                started_at_ms: 1,
-                name: "agy".into(),
-                exe: Some(PathBuf::from("/usr/local/bin/agy")),
-                cwd: Some(PathBuf::from("/home/alice")),
-                cmdline: vec!["agy".into()],
-            },
-        ];
-        let runs_in = detect_mcp_client_name(&ancestry);
-        assert_eq!(runs_in, "Antigravity");
-        assert_eq!(
-            baseline_title(
-                Some(Path::new("/home/alice")),
-                Some(Path::new("/home/alice")),
-                &runs_in,
-            ),
-            "Antigravity session"
-        );
-        assert_eq!(
-            baseline_title(
-                Some(Path::new("/home/alice/Work/Repos/nexus")),
-                Some(Path::new("/home/alice")),
-                &runs_in,
-            ),
-            "nexus"
-        );
-    }
-
-    #[test]
-    fn falls_back_to_mcp_client_when_unknown() {
-        assert_eq!(detect_mcp_client_name(&[]), "MCP client");
-        assert_eq!(
-            baseline_title(
-                Some(Path::new("/home/alice")),
-                Some(Path::new("/home/alice")),
-                "MCP client",
-            ),
-            "MCP session"
-        );
     }
 }

@@ -878,14 +878,14 @@ impl Engine {
         self.bump();
         let (from_display, _, trust_label) = self.peer_trust_label(&d.from).await;
         let label = self.received_title(thread_label.as_ref()).await;
-        self.record_local_activity(
-            format!("{from_display} replied on {label}"),
-            Some(from_display.clone()),
-            reply.provenance.mode,
-            reply.provenance.redactions,
-        );
         if waiting > 0 {
-            // An `ask(wait_s)` call returns the reply inline; no wake needed.
+            // An `ask(wait_s)` or ticket-scoped `mcp.wait` call returns the reply inline; no wake needed.
+            self.record_local_activity(
+                format!("{from_display} replied on {label} (delivered)"),
+                Some(from_display),
+                reply.provenance.mode,
+                reply.provenance.redactions,
+            );
             return;
         }
         self.state().inbox.push(InboxEntry {
@@ -899,12 +899,49 @@ impl Engine {
                 received_at: self.now(),
             },
             is_note: false,
+            lease: None,
+            nudged: false,
+            last_ring_floor: false,
         });
-        if let Some(endpoint) = endpoint
+        self.persist_inbox().await;
+        let mut delivered_live = false;
+        if let Some(ref ep) = endpoint
             && let Some(bell) = build_doorbell(delivery, &from_display, &label)
+            && let Ok(outcome) = self.ring_with_ledger(&task, ep, bell).await
         {
-            let _ = self.ring_with_ledger(&task, &endpoint, bell).await;
+            delivered_live = matches!(
+                outcome,
+                agentchat_connector_api::DeliveryOutcome::Delivered { .. }
+            );
+            let wake = self.endpoint_wake_path(Some(ep)).await;
+            if outcome == agentchat_connector_api::DeliveryOutcome::Queued
+                && wake == agentchat_ipc_contract::WakePath::NextTurn
+            {
+                {
+                    let mut st = self.state();
+                    if let Some(entry) = st
+                        .inbox
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.endpoint.as_ref() == Some(ep) && e.item.ticket == task)
+                    {
+                        entry.last_ring_floor = true;
+                    }
+                }
+                self.persist_inbox().await;
+            }
         }
+        let summary = if delivered_live {
+            format!("{from_display} replied on {label} (delivered)")
+        } else {
+            format!("{from_display} replied on {label}")
+        };
+        self.record_local_activity(
+            summary,
+            Some(from_display),
+            reply.provenance.mode,
+            reply.provenance.redactions,
+        );
     }
 
     async fn received_title(
@@ -981,7 +1018,11 @@ impl Engine {
                 received_at: self.now(),
             },
             is_note: true,
+            lease: None,
+            nudged: false,
+            last_ring_floor: false,
         });
+        self.persist_inbox().await;
         let note = build_quiet_note(
             delivery,
             QuietNoteKind::InformReceived,

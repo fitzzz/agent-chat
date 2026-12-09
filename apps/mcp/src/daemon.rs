@@ -20,18 +20,14 @@ use tokio::sync::Mutex;
 /// Largest IPC frame accepted (`policy::Limits::ipc_max_frame_bytes`).
 pub const IPC_MAX_FRAME_BYTES: u64 = 1 << 20;
 
-/// Environment markers forwarded to the daemon's `SessionGraph` (names only from this list).
+/// Host environment markers forwarded to the daemon's `SessionGraph` (names only from this list).
+/// Only markers actively consumed by `connector-host/src/markers.rs` belong here.
 pub const MARKER_ALLOWLIST: &[&str] = &[
     "HC_TERMINAL_ID",
     "HERDR_PANE_ID",
     "HERDR_ENV",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "CODEX_SANDBOX",
-    "OPENCODE",
     "PASEO_AGENT_ID",
     "T3CODE_THREAD_ID",
-    "TERM_PROGRAM",
 ];
 
 /// Returns `true` only for read-only, idempotent IPC methods safe to auto-retry once after an
@@ -47,6 +43,7 @@ pub enum DaemonError {
     Unavailable(String),
     DisconnectedUncertain { method: String, detail: String },
     Rejected { code: i32, message: String },
+    Unsupported(String),
     Protocol(String),
 }
 
@@ -59,6 +56,7 @@ impl std::fmt::Display for DaemonError {
                 "agentchatd disconnected during `{method}` ({detail}); the request may already have been applied — check `status` or `inbox` before retrying"
             ),
             Self::Rejected { code, message } => write!(f, "agentchatd refused ({code}): {message}"),
+            Self::Unsupported(m) => write!(f, "agentchatd does not support this method: {m}"),
             Self::Protocol(m) => write!(f, "unexpected reply from agentchatd: {m}"),
         }
     }
@@ -77,9 +75,105 @@ pub fn shim_context(lookup: impl Fn(&str) -> Option<String>, cwd: Option<String>
     ShimContext { cwd, markers }
 }
 
-struct Connection {
+pub(crate) struct DedicatedConnection {
     reader: BufReader<tokio::io::ReadHalf<Box<dyn IpcStream>>>,
     writer: tokio::io::WriteHalf<Box<dyn IpcStream>>,
+    next_id: u64,
+}
+
+impl DedicatedConnection {
+    pub(crate) async fn open(target: &DaemonTarget) -> Result<Self, DaemonError> {
+        let endpoint = target.resolve_endpoint().await;
+        let stream = target
+            .ipc
+            .connect(&endpoint)
+            .await
+            .map_err(|e| DaemonError::Unavailable(e.to_string()))?;
+        let cookie = tokio::fs::read(&target.cookie_path)
+            .await
+            .map_err(|e| DaemonError::Unavailable(format!("read ipc.cookie: {e}")))?;
+        let (r, w) = tokio::io::split(stream);
+        let mut conn = Self {
+            reader: BufReader::new(r),
+            writer: w,
+            next_id: 1,
+        };
+        let hello = HelloParams {
+            client: ClientKind::McpShim,
+            ipc_version: IPC_VERSION,
+            view_contract: None,
+            cookie: cookie_string(&cookie),
+            popup_token: None,
+            tty: false,
+            shim: Some(target.shim.clone()),
+        };
+        conn.call("daemon.hello", &hello).await?;
+        Ok(conn)
+    }
+
+    pub(crate) async fn call<P: Serialize>(
+        &mut self,
+        method: &str,
+        params: &P,
+    ) -> Result<Value, DaemonError> {
+        let params =
+            serde_json::to_value(params).map_err(|e| DaemonError::Protocol(e.to_string()))?;
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id,
+            method: method.into(),
+            params,
+        };
+        let mut line =
+            serde_json::to_string(&request).map_err(|e| DaemonError::Protocol(e.to_string()))?;
+        line.push('\n');
+        self.writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| DaemonError::Unavailable(e.to_string()))?;
+        self.writer
+            .flush()
+            .await
+            .map_err(|e| DaemonError::Unavailable(e.to_string()))?;
+        loop {
+            let mut buf = Vec::new();
+            let n = (&mut self.reader)
+                .take(IPC_MAX_FRAME_BYTES + 1)
+                .read_until(b'\n', &mut buf)
+                .await
+                .map_err(|e| DaemonError::Unavailable(e.to_string()))?;
+            if n == 0 {
+                return Err(DaemonError::Unavailable("connection closed".into()));
+            }
+            if u64::try_from(buf.len()).unwrap_or(u64::MAX) > IPC_MAX_FRAME_BYTES {
+                return Err(DaemonError::Protocol("frame too large".into()));
+            }
+            let value: Value =
+                serde_json::from_slice(&buf).map_err(|e| DaemonError::Protocol(e.to_string()))?;
+            // Server-initiated notifications (no id) are skipped on this request/response socket;
+            // live wakes arrive via dedicated IPC #2 (`wake.rs`) using `mcp.wait`.
+            if value.get("id").is_none_or(Value::is_null) {
+                continue;
+            }
+            let response: JsonRpcResponse =
+                serde_json::from_value(value).map_err(|e| DaemonError::Protocol(e.to_string()))?;
+            if response.id != id {
+                continue;
+            }
+            if let Some(err) = response.error {
+                if err.code == -32601 {
+                    return Err(DaemonError::Unsupported(err.message));
+                }
+                return Err(DaemonError::Rejected {
+                    code: err.code,
+                    message: err.message,
+                });
+            }
+            return Ok(response.result.unwrap_or(Value::Null));
+        }
+    }
 }
 
 /// How to reach and authenticate to the daemon.
@@ -87,6 +181,8 @@ struct Connection {
 pub struct DaemonTarget {
     pub ipc: Arc<dyn LocalIpc>,
     pub endpoint: String,
+    /// Optional `daemon.endpoint` file re-read on every reconnect when no explicit override is set.
+    pub endpoint_file: Option<std::path::PathBuf>,
     pub cookie_path: std::path::PathBuf,
     pub shim: ShimContext,
 }
@@ -108,19 +204,36 @@ impl DaemonTarget {
         endpoint: Option<&str>,
         shim: ShimContext,
     ) -> Self {
+        let explicit = endpoint.map(str::trim).filter(|e| !e.is_empty());
         Self {
             ipc,
             endpoint: discover_endpoint(paths, endpoint),
+            endpoint_file: explicit
+                .is_none()
+                .then(|| paths.state_dir().join("daemon.endpoint")),
             cookie_path: paths.state_dir().join("ipc.cookie"),
             shim,
         }
+    }
+
+    /// Re-reads `daemon.endpoint` when present so reconnects survive daemon restarts.
+    pub async fn resolve_endpoint(&self) -> String {
+        if let Some(path) = &self.endpoint_file
+            && let Ok(text) = tokio::fs::read_to_string(path).await
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && !trimmed.contains('\n') {
+                return trimmed.to_string();
+            }
+        }
+        self.endpoint.clone()
     }
 }
 
 /// Lazily connected, auto-reconnecting daemon client (one request in flight at a time).
 pub struct DaemonClient {
     target: DaemonTarget,
-    conn: Mutex<Option<Connection>>,
+    conn: Mutex<Option<DedicatedConnection>>,
     next_id: AtomicU64,
 }
 
@@ -152,91 +265,14 @@ impl DaemonClient {
         }
     }
 
-    async fn round_trip(
-        &self,
-        conn: &mut Connection,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, DaemonError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".into(),
-            id,
-            method: method.into(),
-            params,
-        };
-        let mut line =
-            serde_json::to_string(&request).map_err(|e| DaemonError::Protocol(e.to_string()))?;
-        line.push('\n');
-        conn.writer
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| DaemonError::Unavailable(e.to_string()))?;
-        conn.writer
-            .flush()
-            .await
-            .map_err(|e| DaemonError::Unavailable(e.to_string()))?;
-        loop {
-            let mut buf = Vec::new();
-            let n = (&mut conn.reader)
-                .take(IPC_MAX_FRAME_BYTES + 1)
-                .read_until(b'\n', &mut buf)
-                .await
-                .map_err(|e| DaemonError::Unavailable(e.to_string()))?;
-            if n == 0 {
-                return Err(DaemonError::Unavailable("connection closed".into()));
-            }
-            if u64::try_from(buf.len()).unwrap_or(u64::MAX) > IPC_MAX_FRAME_BYTES {
-                return Err(DaemonError::Protocol("frame too large".into()));
-            }
-            let value: Value =
-                serde_json::from_slice(&buf).map_err(|e| DaemonError::Protocol(e.to_string()))?;
-            // Server notifications (no id) are not used by the shim.
-            if value.get("id").is_none_or(Value::is_null) {
-                continue;
-            }
-            let response: JsonRpcResponse =
-                serde_json::from_value(value).map_err(|e| DaemonError::Protocol(e.to_string()))?;
-            if response.id != id {
-                continue;
-            }
-            if let Some(err) = response.error {
-                return Err(DaemonError::Rejected {
-                    code: err.code,
-                    message: err.message,
-                });
-            }
-            return Ok(response.result.unwrap_or(Value::Null));
-        }
+    #[must_use]
+    pub fn target(&self) -> &DaemonTarget {
+        &self.target
     }
 
-    async fn open(&self) -> Result<Connection, DaemonError> {
-        let stream = self
-            .target
-            .ipc
-            .connect(&self.target.endpoint)
-            .await
-            .map_err(|e| DaemonError::Unavailable(e.to_string()))?;
-        let cookie = tokio::fs::read(&self.target.cookie_path)
-            .await
-            .map_err(|e| DaemonError::Unavailable(format!("read ipc.cookie: {e}")))?;
-        let (r, w) = tokio::io::split(stream);
-        let mut conn = Connection {
-            reader: BufReader::new(r),
-            writer: w,
-        };
-        let hello = HelloParams {
-            client: ClientKind::McpShim,
-            ipc_version: IPC_VERSION,
-            view_contract: None,
-            cookie: cookie_string(&cookie),
-            popup_token: None,
-            tty: false,
-            shim: Some(self.target.shim.clone()),
-        };
-        let params =
-            serde_json::to_value(&hello).map_err(|e| DaemonError::Protocol(e.to_string()))?;
-        self.round_trip(&mut conn, "daemon.hello", params).await?;
+    async fn open(&self) -> Result<DedicatedConnection, DaemonError> {
+        let mut conn = DedicatedConnection::open(&self.target).await?;
+        conn.next_id = self.next_id.fetch_add(100, Ordering::Relaxed);
         Ok(conn)
     }
 
@@ -259,7 +295,7 @@ impl DaemonClient {
                 *guard = Some(self.open().await?);
             }
             let Some(conn) = guard.as_mut() else { continue };
-            match self.round_trip(conn, method, params.clone()).await {
+            match conn.call(method, &params).await {
                 Err(DaemonError::Unavailable(m)) => {
                     *guard = None;
                     if attempt + 1 < max_attempts {
@@ -308,6 +344,7 @@ mod tests {
         let target = DaemonTarget {
             ipc: Arc::new(PortableIpc),
             endpoint,
+            endpoint_file: None,
             cookie_path,
             shim: ShimContext::default(),
         };
@@ -336,6 +373,8 @@ mod tests {
         let env = |k: &str| match k {
             "HC_TERMINAL_ID" => Some("t-7".to_string()),
             "HERDR_ENV" => Some(String::new()),
+            "CLAUDECODE" => Some("1".to_string()),
+            "TERM_PROGRAM" => Some("ghostty".to_string()),
             "AWS_SECRET_ACCESS_KEY" => Some("nope".to_string()),
             _ => None,
         };

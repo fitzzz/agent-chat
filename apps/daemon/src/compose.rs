@@ -128,11 +128,10 @@ pub fn record_endpoint(state_dir: &Path, endpoint: &str) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// All eight pilot connectors (each crate stays isolated; only the composition root sees them all).
+/// All seven isolated external connectors (the Live MCP plane is built into `ConnectorHost`).
 #[must_use]
 pub fn connector_factories() -> Vec<Box<dyn ConnectorFactory>> {
     vec![
-        agentchat_connector_mcp_baseline::factory(),
         agentchat_connector_herdr::factory(),
         agentchat_connector_paseo::factory(),
         agentchat_connector_t3code::factory(),
@@ -590,15 +589,15 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_connectors_are_wired_once() {
+    fn all_seven_connectors_are_wired_once() {
         let mut ids: Vec<String> = connector_factories()
             .iter()
             .map(|f| f.default_manifest().id)
             .collect();
-        assert_eq!(ids.len(), 8);
+        assert_eq!(ids.len(), 7);
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), 8, "duplicate connector ids: {ids:?}");
+        assert_eq!(ids.len(), 7, "duplicate connector ids: {ids:?}");
     }
 
     #[test]

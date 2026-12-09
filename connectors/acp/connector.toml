@@ -18,7 +18,6 @@ env_passthrough = [
   "XDG_DATA_HOME",
   "XDG_STATE_HOME",
   "DBUS_SESSION_BUS_ADDRESS",
-  "AGENTCHAT_ENDPOINT",
 ]
 
 [[params.agents]]
@@ -26,9 +25,6 @@ name = "antigravity"
 display_name = "Antigravity"
 command = "agy"
 args = ["acp", "--stdio"]
-auth_method = "oauth-personal"
-process_names = ["agy"]
-discover_existing = true
 
 [[params.agents]]
 name = "gemini"
@@ -61,17 +57,7 @@ command = "crush"
 args = ["acp"]
 
 [used_surface]
-rpc_methods = [
-  "initialize",
-  "authenticate",
-  "session/new",
-  "session/list",
-  "session/fork",
-  "session/close",
-  "session/resume",
-  "session/load",
-  "session/prompt",
-]
+rpc_methods = ["initialize", "session/new", "session/prompt"]
 commands = ["agentchat acp-proxy -- <cmd>"]
 
 [[rungs]]

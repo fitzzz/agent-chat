@@ -7,16 +7,17 @@
 //! decide holds, trust plugins, or widen modes). Frames are bounded by `Limits::ipc_max_frame_bytes`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentchat_ipc_contract::{
-    ApprovalDecideParams, AskParams, ClientKind, FindPeerParams, HelloParams, HelloResult,
-    HookEventParams, IPC_VERSION, InboxParams, IpcMethod, JsonRpcError, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, PluginTrustParams, ReplyParams, ShareOpenParams,
-    ShareRevokeParams, ShareSessionParams, ShareSetModeParams, TicketStatusParams,
-    ViewDispatchParams, ViewSnapshotNotification, ViewSubscribeParams, method_allowed,
+    AckParams, ApprovalDecideParams, AskParams, ClientKind, FindPeerParams, HelloParams,
+    HelloResult, HookEventParams, IPC_VERSION, InboxParams, IpcMethod, JsonRpcError,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PluginTrustParams, ReplyParams,
+    ShareOpenParams, ShareRevokeParams, ShareSessionParams, ShareSetModeParams, TicketStatusParams,
+    ViewDispatchParams, ViewSnapshotNotification, ViewSubscribeParams, WaitParams, method_allowed,
 };
-use agentchat_platform_api::{IpcConnection, IpcListener, PlatformError};
+use agentchat_platform_api::{IpcConnection, IpcListener, Pid, PlatformError};
 use agentchat_viewmodel::{Screen, VIEW_CONTRACT_VERSION};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -26,14 +27,13 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::cookie::IpcCookie;
-use crate::engine::{Caller, ChangeOrigin, Engine, EngineError};
+use crate::engine::{Caller, ChangeOrigin, ConnId, Engine, EngineError};
 
-/// Maximum concurrent local IPC connections accepted by the daemon.
-pub const MAX_IPC_CONNECTIONS: usize = 64;
 /// Maximum time a newly accepted local IPC connection has to complete `daemon.hello`.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(2);
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// JSON-RPC error codes used by the IPC server (engine errors map via `EngineError::code`).
 pub mod codes {
@@ -127,8 +127,22 @@ fn to_value<T: Serialize>(value: &T) -> Result<Value, EngineError> {
 /// Per-connection authenticated session.
 #[derive(Debug)]
 struct Session {
+    conn_id: ConnId,
+    peer_pid: Option<Pid>,
     caller: Caller,
     screens: Vec<Screen>,
+}
+
+/// RAII guard ensuring any unacked inbox leases owned by a connection are released on exit.
+struct ConnLeaseGuard {
+    engine: Engine,
+    conn_id: ConnId,
+}
+
+impl Drop for ConnLeaseGuard {
+    fn drop(&mut self) {
+        self.engine.release_leases(self.conn_id);
+    }
 }
 
 /// Local IPC authority server.
@@ -143,11 +157,12 @@ pub struct IpcServer {
 impl IpcServer {
     #[must_use]
     pub fn new(engine: Engine, cookie: IpcCookie) -> Self {
+        let max_connections = engine.limits().ipc_max_connections;
         Self {
             engine,
             cookie,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
-            max_connections: MAX_IPC_CONNECTIONS,
+            max_connections,
         }
     }
 
@@ -266,6 +281,10 @@ impl IpcServer {
                 return;
             }
         };
+        let _lease_guard = ConnLeaseGuard {
+            engine: self.engine.clone(),
+            conn_id: session.conn_id,
+        };
         let mut revs = self.engine.views().subscribe();
         loop {
             tokio::select! {
@@ -279,8 +298,18 @@ impl IpcServer {
                             return;
                         }
                     };
-                    let resp = self.handle_frame(&mut session, &frame).await;
-                    if !write_json(&mut writer, &resp).await {
+                    if !self
+                        .handle_frame_io(
+                            &mut session,
+                            &frame,
+                            &mut reader,
+                            &mut frame_buf,
+                            max,
+                            &mut writer,
+                            &shutdown,
+                        )
+                        .await
+                    {
                         return;
                     }
                 }
@@ -384,8 +413,11 @@ impl IpcServer {
             bound_endpoint: endpoint.map(|e| e.0),
         };
         let resp = ok_response(req.id, json!(result));
+        let conn_id = ConnId(NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed));
         Ok((
             Session {
+                conn_id,
+                peer_pid: pid,
                 caller,
                 screens: Vec::new(),
             },
@@ -393,35 +425,137 @@ impl IpcServer {
         ))
     }
 
-    async fn handle_frame(&self, session: &mut Session, frame: &[u8]) -> JsonRpcResponse {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "connection I/O state for cancellation-safe mcp.wait and leased mcp.inbox"
+    )]
+    async fn handle_frame_io<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+        &self,
+        session: &mut Session,
+        frame: &[u8],
+        reader: &mut R,
+        frame_buf: &mut Vec<u8>,
+        max: usize,
+        writer: &mut W,
+        shutdown: &CancellationToken,
+    ) -> bool {
         let Ok(req) = serde_json::from_slice::<JsonRpcRequest>(frame) else {
-            return err_response(0, codes::PARSE_ERROR, "invalid JSON-RPC request");
+            return write_json(
+                writer,
+                &err_response(0, codes::PARSE_ERROR, "invalid JSON-RPC request"),
+            )
+            .await;
         };
         let id = req.id;
         if req.jsonrpc != "2.0" {
-            return err_response(id, codes::INVALID_REQUEST, "jsonrpc must be 2.0");
+            return write_json(
+                writer,
+                &err_response(id, codes::INVALID_REQUEST, "jsonrpc must be 2.0"),
+            )
+            .await;
         }
         let Ok(method) = serde_json::from_value::<IpcMethod>(Value::String(req.method.clone()))
         else {
-            return err_response(
-                id,
-                codes::METHOD_NOT_FOUND,
-                format!("unknown method {}", req.method),
-            );
+            return write_json(
+                writer,
+                &err_response(
+                    id,
+                    codes::METHOD_NOT_FOUND,
+                    format!("unknown method {}", req.method),
+                ),
+            )
+            .await;
         };
         if !method_allowed(session.caller.kind, method, session.caller.tty) {
-            return err_response(
-                id,
-                codes::FORBIDDEN,
-                format!(
-                    "{} is not permitted for {:?} clients",
-                    req.method, session.caller.kind
+            return write_json(
+                writer,
+                &err_response(
+                    id,
+                    codes::FORBIDDEN,
+                    format!(
+                        "{} is not permitted for {:?} clients",
+                        req.method, session.caller.kind
+                    ),
                 ),
-            );
+            )
+            .await;
         }
-        match self.dispatch(session, method, req.params).await {
-            Ok(value) => ok_response(id, value),
-            Err(e) => err_response(id, e.code(), e.to_string()),
+
+        match method {
+            IpcMethod::McpWait => {
+                let p: WaitParams = match params(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return write_json(writer, &err_response(id, e.code(), e.to_string()))
+                            .await;
+                    }
+                };
+                let wait_fut =
+                    self.engine
+                        .wait(&session.caller, session.conn_id, session.peer_pid, p);
+                let result = tokio::select! {
+                    () = shutdown.cancelled() => return false,
+                    eof = read_frame_into(reader, frame_buf, max) => match eof {
+                        Ok(None) | Err(_) => return false,
+                        Ok(Some(_)) => {
+                            // Unexpected frame while wait is parked: cancel wait and close cleanly.
+                            return false;
+                        }
+                    },
+                    res = wait_fut => res,
+                };
+                let resp = match result {
+                    Ok((wait_res, _delivery)) => match to_value(&wait_res) {
+                        Ok(v) => ok_response(id, v),
+                        Err(e) => err_response(id, e.code(), e.to_string()),
+                    },
+                    Err(e) => err_response(id, e.code(), e.to_string()),
+                };
+                if !write_json(writer, &resp).await {
+                    self.engine.release_leases(session.conn_id);
+                    return false;
+                }
+                true
+            }
+            IpcMethod::McpInbox => {
+                let p: InboxParams = if req.params.is_null() {
+                    InboxParams::default()
+                } else {
+                    match params(req.params) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return write_json(writer, &err_response(id, e.code(), e.to_string()))
+                                .await;
+                        }
+                    }
+                };
+                let (inbox_res, delivery_opt) = self
+                    .engine
+                    .inbox_leased(&session.caller, session.conn_id, &p)
+                    .await;
+                let resp = match to_value(&inbox_res) {
+                    Ok(v) => ok_response(id, v),
+                    Err(e) => err_response(id, e.code(), e.to_string()),
+                };
+                if !write_json(writer, &resp).await {
+                    self.engine.release_leases(session.conn_id);
+                    return false;
+                }
+                if let Some(delivery) = delivery_opt {
+                    let _ = self
+                        .engine
+                        .ack(&session.caller, session.conn_id, &AckParams { delivery })
+                        .await;
+                }
+                true
+            }
+            _ => {
+                let resp = match self.dispatch(session, method, req.params).await {
+                    Ok(value) => ok_response(id, value),
+                    Err(e) => err_response(id, e.code(), e.to_string()),
+                };
+                write_json(writer, &resp).await
+            }
         }
     }
 
@@ -480,6 +614,18 @@ impl IpcServer {
                 let p: TicketStatusParams = params(raw)?;
                 to_value(&engine.ticket_status(&caller, &p)?)
             }
+            IpcMethod::McpWait => {
+                let p: WaitParams = params(raw)?;
+                let (res, _) = engine
+                    .wait(&caller, session.conn_id, session.peer_pid, p)
+                    .await?;
+                to_value(&res)
+            }
+            IpcMethod::McpAck => {
+                let p: AckParams = params(raw)?;
+                engine.ack(&caller, session.conn_id, &p).await?;
+                Ok(json!({ "acked": true }))
+            }
             IpcMethod::ShareOpen => {
                 let p: ShareOpenParams = params(raw)?;
                 to_value(&engine.open_share(&p.url).await?)
@@ -533,7 +679,7 @@ impl IpcServer {
             }
             IpcMethod::HookEvent => {
                 let p: HookEventParams = params(raw)?;
-                engine.hook_event(&caller, &p)
+                engine.hook_event_async(&caller, &p).await
             }
         }
     }

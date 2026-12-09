@@ -1,3 +1,0 @@
-{"scenario":"uncertain_mid_call_timeout","op":"ring","session":"mcp-1","expect":{"outcome":"queued"}}
-# A hung notifier cannot double-deliver: nothing was injected, the doorbell stays queued for inbox.
-{"door":"mcp_pull","method":"notify.request","params":{"session":"mcp-1","text":"${DOORBELL}"},"hang":true}

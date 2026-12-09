@@ -21,8 +21,11 @@ desktop = []
 agentchat-brand.workspace = true
 agentchat-platform-api.workspace = true
 agentchat-platform-portable.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+tracing.workspace = true
 
 [dev-dependencies]
 agentchat-platform-api = { workspace = true, features = ["conformance"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

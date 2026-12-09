@@ -1,0 +1,633 @@
+//! Built-in Live MCP session connector (`id = "mcp"`).
+//!
+//! Replaces the dead `connectors/mcp-baseline` crate and leaking `ConnectorHost.baseline` map.
+//! Anchors interactive MCP sessions on their kernel-attested parent agent process (or
+//! `(ide_proc, canonical_cwd)` for multi-window GUI IDEs), enforces Law L9 daemon-descendant
+//! refusal, and verifies Claude Code `--channels` / `--dangerously-load-development-channels`
+//! launch flags before allowing `ListenerKind::Channel`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use agentchat_connector_api::{
+    BoxStream, Capability, Connector, ConnectorError, ConnectorEvent, ConnectorManifest,
+    ConnectorRole, DeliveryOutcome, DetectedSession, DoorKind, IntegrationPlan, NativeSessionId,
+    ProbeReport, ProcessRef, RingOptions, RungProbe, RungSpec, Runtime, SessionContext,
+    SessionState, UsedSurface,
+};
+use agentchat_ipc_contract::ShimContext;
+use agentchat_platform_api::{Pid, ProcessInfo, ProcessInspector};
+use agentchat_policy::{Cleared, Doorbell, QuietNote};
+use async_trait::async_trait;
+use futures_util::stream;
+use semver::Version;
+use serde_json::{Map, json};
+
+use crate::graph::{META_AGENT_DISPLAY, endpoint_id};
+use crate::listeners::Listeners;
+
+pub const MCP_CONNECTOR_ID: &str = "mcp";
+pub const RUNG_LIVE_LISTEN: &str = "mcp-live-listen";
+pub const RUNG_LIVE_CHANNEL: &str = "mcp-live-channel";
+pub const RUNG_PULL: &str = "mcp-pull";
+
+pub const MCP_CEILING: [Capability; 5] = [
+    Capability::Discover,
+    Capability::WakeIdle,
+    Capability::QueueBehindTurn,
+    Capability::NoteNoWake,
+    Capability::CorrelateReply,
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct McpAnchor {
+    pub(crate) native_id: NativeSessionId,
+    pub(crate) anchor_proc: ProcessRef,
+    pub(crate) runs_in: String,
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) title: String,
+}
+
+#[must_use]
+pub(crate) fn mcp_manifest() -> ConnectorManifest {
+    let live_caps: BTreeSet<Capability> = [
+        Capability::Discover,
+        Capability::WakeIdle,
+        Capability::QueueBehindTurn,
+        Capability::CorrelateReply,
+    ]
+    .into_iter()
+    .collect();
+    let pull_caps: BTreeSet<Capability> = [
+        Capability::Discover,
+        Capability::NoteNoWake,
+        Capability::CorrelateReply,
+    ]
+    .into_iter()
+    .collect();
+    ConnectorManifest {
+        schema: agentchat_connector_api::CONNECTOR_MANIFEST_SCHEMA,
+        id: MCP_CONNECTOR_ID.to_string(),
+        name: "MCP".to_string(),
+        version: Version::new(0, 1, 0),
+        role: ConnectorRole::Agent,
+        detect: Vec::new(),
+        max_capabilities: MCP_CEILING.into_iter().collect(),
+        rungs: vec![
+            RungSpec {
+                id: RUNG_LIVE_LISTEN.to_string(),
+                door: DoorKind::McpLive,
+                priority: 5,
+                capabilities: live_caps.clone(),
+                preview: false,
+                supported_oses: Vec::new(),
+            },
+            RungSpec {
+                id: RUNG_LIVE_CHANNEL.to_string(),
+                door: DoorKind::McpLive,
+                priority: 6,
+                capabilities: live_caps,
+                preview: true,
+                supported_oses: Vec::new(),
+            },
+            RungSpec {
+                id: RUNG_PULL.to_string(),
+                door: DoorKind::McpPull,
+                priority: 100,
+                capabilities: pull_caps,
+                preview: false,
+                supported_oses: Vec::new(),
+            },
+        ],
+        runtime: Runtime::Builtin,
+        params: Map::new(),
+        used_surface: UsedSurface::default(),
+    }
+}
+
+pub(crate) fn known_agent_label(token: &str) -> Option<&'static str> {
+    let lower = token.trim().trim_end_matches(".exe").to_ascii_lowercase();
+    match lower.as_str() {
+        "agy" | "antigravity" | "antigravity-cli" | "language_server_linux_x64" => {
+            Some("Antigravity")
+        }
+        "claude" | "claude-code" => Some("Claude Code"),
+        "codex" => Some("Codex"),
+        "opencode" => Some("OpenCode"),
+        "cursor" | "cursor-agent" => Some("Cursor"),
+        "gemini" | "gemini-cli" => Some("Gemini CLI"),
+        "pi" => Some("Pi"),
+        "amp" => Some("Amp"),
+        "goose" => Some("Goose"),
+        "crush" => Some("Crush"),
+        "zed" => Some("Zed"),
+        "windsurf" => Some("Windsurf"),
+        "code" | "code-insiders" | "vscode" => Some("VS Code"),
+        _ => None,
+    }
+}
+
+fn is_multi_window_ide(label: &str) -> bool {
+    matches!(label, "Cursor" | "Zed" | "Windsurf" | "VS Code")
+}
+
+fn is_host_or_init(proc: &ProcessInfo) -> bool {
+    let lower = proc
+        .name
+        .trim()
+        .trim_end_matches(".exe")
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "hc" | "herdr"
+            | "paseo"
+            | "t3code"
+            | "tmux"
+            | "zellij"
+            | "screen"
+            | "systemd"
+            | "init"
+            | "launchd"
+    )
+}
+
+fn is_shim_or_wrapper(proc: &ProcessInfo) -> bool {
+    let lower = proc
+        .name
+        .trim()
+        .trim_end_matches(".exe")
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "agentchat-mcp"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "cmd"
+            | "pwsh"
+            | "powershell"
+            | "mise"
+            | "node"
+            | "npx"
+            | "uvx"
+            | "env"
+            | "timeout"
+            | "stdbuf"
+    )
+}
+
+fn label_of_proc(proc: &ProcessInfo) -> Option<&'static str> {
+    if let Some(label) = known_agent_label(&proc.name) {
+        return Some(label);
+    }
+    if let Some(exe_name) = proc
+        .exe
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        && let Some(label) = known_agent_label(exe_name)
+    {
+        return Some(label);
+    }
+    for arg in proc.cmdline.iter().take(3) {
+        let base = Path::new(arg)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(arg);
+        if let Some(label) = known_agent_label(base) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+pub(crate) fn detect_mcp_client_name(ancestry: &[ProcessInfo]) -> String {
+    for proc in ancestry {
+        if let Some(label) = label_of_proc(proc) {
+            return label.to_string();
+        }
+    }
+    "MCP client".to_string()
+}
+
+pub(crate) fn mcp_session_title(cwd: Option<&Path>, home: Option<&Path>, runs_in: &str) -> String {
+    if let Some(dir) = cwd {
+        let is_home = home.is_some_and(|h| h == dir);
+        if !is_home
+            && let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned())
+            && !name.is_empty()
+        {
+            return name;
+        }
+    }
+    if runs_in == "MCP client" {
+        "MCP session".to_string()
+    } else {
+        format!("{runs_in} session")
+    }
+}
+
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn short_cwd_hash(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let digest = agentchat_crypto::audit_chain_next(&[0u8; 32], raw.as_bytes());
+    let mut out = String::with_capacity(12);
+    for b in &digest[..6] {
+        use core::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Returns `true` if `self_proc` (`agentchatd`) appears anywhere in `ancestry`.
+pub(crate) fn is_daemon_descendant(
+    ancestry: &[ProcessInfo],
+    self_proc: Option<ProcessRef>,
+) -> bool {
+    let Some(daemon) = self_proc else {
+        return false;
+    };
+    ancestry
+        .iter()
+        .any(|p| p.pid == daemon.pid && p.started_at_ms == daemon.started_at_ms)
+}
+
+/// Resolves a kernel-attested MCP session anchor from `peer_pid` and `shim`.
+///
+/// Returns `None` if `peer_pid` has no live kernel process info OR descends from `self_proc`
+/// (`agentchatd` — Law L9 daemon-descendant refusal).
+pub(crate) fn resolve_anchor(
+    inspector: &dyn ProcessInspector,
+    peer_pid: Pid,
+    shim: &ShimContext,
+    self_proc: Option<ProcessRef>,
+) -> Option<McpAnchor> {
+    let ancestry = inspector.ancestry(peer_pid);
+    if ancestry.is_empty() || is_daemon_descendant(&ancestry, self_proc) {
+        return None;
+    }
+
+    let raw_cwd = shim
+        .cwd
+        .as_ref()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| ancestry.iter().find_map(|p| p.cwd.clone()));
+    let cwd = raw_cwd.as_deref().map(canonical_or_raw);
+
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+
+    // Walk ancestry past `agentchat-mcp` and thin wrappers to find the first known agent/IDE.
+    let known_match = ancestry.iter().find_map(|proc| {
+        if is_shim_or_wrapper(proc) {
+            // Check cmdline too (e.g. `node /path/to/claude` or `node /path/to/codex`).
+            label_of_proc(proc).map(|label| (proc, label))
+        } else {
+            label_of_proc(proc).map(|label| (proc, label))
+        }
+    });
+
+    let (anchor_proc, runs_in, native_str) = if let Some((proc, label)) = known_match {
+        let pref = ProcessRef {
+            pid: proc.pid,
+            started_at_ms: proc.started_at_ms,
+        };
+        if is_multi_window_ide(label) {
+            let suffix = match cwd.as_deref() {
+                Some(dir) => short_cwd_hash(dir),
+                None => format!("shim-{}-{}", ancestry[0].pid.0, ancestry[0].started_at_ms),
+            };
+            (
+                pref,
+                label.to_string(),
+                format!("{}-{}-{suffix}", pref.pid.0, pref.started_at_ms),
+            )
+        } else {
+            (
+                pref,
+                label.to_string(),
+                format!("{}-{}", pref.pid.0, pref.started_at_ms),
+            )
+        }
+    } else {
+        // Unknown MCP client: anchor on direct non-wrapper, non-host parent if present,
+        // else the shim itself (never steal an enclosing multiplexer host PID like `hc`).
+        let fallback = ancestry
+            .iter()
+            .skip(1)
+            .find(|p| !is_shim_or_wrapper(p) && !is_host_or_init(p))
+            .unwrap_or(&ancestry[0]);
+        let pref = ProcessRef {
+            pid: fallback.pid,
+            started_at_ms: fallback.started_at_ms,
+        };
+        let runs_in = detect_mcp_client_name(&ancestry);
+        (
+            pref,
+            runs_in,
+            format!("{}-{}", pref.pid.0, pref.started_at_ms),
+        )
+    };
+
+    let title = mcp_session_title(cwd.as_deref(), home.as_deref(), &runs_in);
+    Some(McpAnchor {
+        native_id: NativeSessionId(native_str),
+        anchor_proc,
+        runs_in,
+        cwd,
+        title,
+    })
+}
+
+/// Verifies via kernel `ProcessInspector` that a `claude` ancestor carries `--channels` or
+/// `--dangerously-load-development-channels` referencing `agent-chat` / `agentchat`.
+pub(crate) fn verify_claude_channel_cmdline(
+    inspector: &dyn ProcessInspector,
+    peer_pid: Pid,
+) -> bool {
+    let ancestry = inspector.ancestry(peer_pid);
+    for proc in &ancestry {
+        if label_of_proc(proc) != Some("Claude Code") {
+            continue;
+        }
+        let mut expecting_value = false;
+        for arg in proc.cmdline.iter().skip(1) {
+            if let Some(val) = arg
+                .strip_prefix("--channels=")
+                .or_else(|| arg.strip_prefix("--dangerously-load-development-channels="))
+            {
+                if channel_spec_names_agentchat(val) {
+                    return true;
+                }
+                expecting_value = false;
+                continue;
+            }
+            if arg == "--channels" || arg == "--dangerously-load-development-channels" {
+                expecting_value = true;
+                continue;
+            }
+            if expecting_value {
+                if arg.starts_with('-') {
+                    expecting_value = false;
+                } else if channel_spec_names_agentchat(arg) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn channel_spec_names_agentchat(raw: &str) -> bool {
+    for part in raw.split(',') {
+        let token = part.trim().to_ascii_lowercase();
+        if token == "agent-chat"
+            || token == "agentchat"
+            || token == "server:agent-chat"
+            || token == "server:agentchat"
+            || token.starts_with("plugin:agent-chat@")
+            || token.starts_with("plugin:agentchat@")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Built-in connector representing live MCP-attached sessions inside `ConnectorHost`.
+pub(crate) struct McpSessionConnector {
+    manifest: ConnectorManifest,
+    processes: Arc<dyn ProcessInspector>,
+    listeners: Arc<Listeners>,
+    anchors: Mutex<BTreeMap<NativeSessionId, McpAnchor>>,
+}
+
+impl core::fmt::Debug for McpSessionConnector {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("McpSessionConnector")
+            .field("anchors", &self.lock().len())
+            .finish()
+    }
+}
+
+impl McpSessionConnector {
+    pub(crate) fn new(
+        manifest: ConnectorManifest,
+        processes: Arc<dyn ProcessInspector>,
+        listeners: Arc<Listeners>,
+    ) -> Self {
+        Self {
+            manifest,
+            processes,
+            listeners,
+            anchors: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<NativeSessionId, McpAnchor>> {
+        self.anchors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Registers or refreshes an anchor. Returns `true` if the set of anchors changed.
+    pub(crate) fn register_anchor(&self, anchor: McpAnchor) -> bool {
+        let mut guard = self.lock();
+        let prev = guard.insert(anchor.native_id.clone(), anchor.clone());
+        prev.as_ref() != Some(&anchor)
+    }
+
+    pub(crate) fn has_anchor(&self, native_id: &NativeSessionId) -> bool {
+        self.lock().contains_key(native_id)
+    }
+}
+
+#[async_trait]
+impl Connector for McpSessionConnector {
+    fn manifest(&self) -> &ConnectorManifest {
+        &self.manifest
+    }
+
+    fn capability_ceiling(&self) -> BTreeSet<Capability> {
+        MCP_CEILING.into_iter().collect()
+    }
+
+    async fn probe(&self) -> Result<ProbeReport, ConnectorError> {
+        Ok(ProbeReport {
+            connector_id: MCP_CONNECTOR_ID.to_string(),
+            harness_version: None,
+            available: true,
+            rungs: self
+                .manifest
+                .rungs
+                .iter()
+                .map(|r| RungProbe {
+                    rung_id: r.id.clone(),
+                    available: true,
+                    detail: None,
+                })
+                .collect(),
+        })
+    }
+
+    async fn discover(&self) -> Result<Vec<DetectedSession>, ConnectorError> {
+        let mut guard = self.lock();
+        guard.retain(|native_id, anchor| {
+            let live = self
+                .processes
+                .info(anchor.anchor_proc.pid)
+                .is_some_and(|info| info.started_at_ms == anchor.anchor_proc.started_at_ms);
+            if live {
+                return true;
+            }
+            let ep = endpoint_id(MCP_CONNECTOR_ID, &native_id.0);
+            self.listeners.is_active(&ep)
+        });
+
+        let sessions = guard
+            .values()
+            .map(|anchor| {
+                let mut metadata = Map::new();
+                metadata.insert(META_AGENT_DISPLAY.to_string(), json!(anchor.runs_in));
+                DetectedSession {
+                    native_id: anchor.native_id.clone(),
+                    title: anchor.title.clone(),
+                    connector_id: MCP_CONNECTOR_ID.to_string(),
+                    role: ConnectorRole::Agent,
+                    state: SessionState::Idle,
+                    process: Some(anchor.anchor_proc),
+                    cwd: anchor.cwd.clone(),
+                    repo_root: None,
+                    harness_version: None,
+                    metadata,
+                }
+            })
+            .collect();
+        Ok(sessions)
+    }
+
+    async fn state(&self, session: &NativeSessionId) -> Result<SessionState, ConnectorError> {
+        if self.has_anchor(session) {
+            Ok(SessionState::Idle)
+        } else {
+            Err(ConnectorError::SessionNotFound(session.0.clone()))
+        }
+    }
+
+    async fn ring(
+        &self,
+        _session: &NativeSessionId,
+        _doorbell: Cleared<Doorbell>,
+        _options: RingOptions,
+    ) -> Result<DeliveryOutcome, ConnectorError> {
+        // Live MCP delivery happens at Step 1 of `ConnectorHost::ring`; this connector's
+        // fallback is the honest pull floor.
+        Ok(DeliveryOutcome::Queued)
+    }
+
+    async fn note(
+        &self,
+        _session: &NativeSessionId,
+        _note: Cleared<QuietNote>,
+    ) -> Result<DeliveryOutcome, ConnectorError> {
+        Ok(DeliveryOutcome::Queued)
+    }
+
+    async fn context(
+        &self,
+        _session: &NativeSessionId,
+        _max_bytes: usize,
+    ) -> Result<SessionContext, ConnectorError> {
+        Err(ConnectorError::Unavailable(
+            "MCP session exposes no direct transcript".to_string(),
+        ))
+    }
+
+    fn events(&self) -> BoxStream<'static, ConnectorEvent> {
+        Box::pin(stream::empty())
+    }
+
+    async fn integration_plan(&self) -> Result<IntegrationPlan, ConnectorError> {
+        Ok(IntegrationPlan {
+            connector_id: MCP_CONNECTOR_ID.to_string(),
+            already_configured: true,
+            steps: Vec::new(),
+        })
+    }
+
+    async fn apply_integration(&self, _plan: &IntegrationPlan) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mcp_session_naming_tests {
+    use std::path::{Path, PathBuf};
+
+    use agentchat_platform_api::{Pid, ProcessInfo};
+
+    use super::{detect_mcp_client_name, mcp_session_title};
+
+    #[test]
+    fn detects_antigravity_from_ancestry_and_avoids_home_username_title() {
+        let ancestry = vec![
+            ProcessInfo {
+                pid: Pid(10),
+                parent: Some(Pid(9)),
+                started_at_ms: 1,
+                name: "agentchat-mcp".into(),
+                exe: Some(PathBuf::from("/home/alice/.local/bin/agentchat-mcp")),
+                cwd: Some(PathBuf::from("/home/alice")),
+                cmdline: vec!["agentchat-mcp".into()],
+            },
+            ProcessInfo {
+                pid: Pid(9),
+                parent: Some(Pid(1)),
+                started_at_ms: 1,
+                name: "agy".into(),
+                exe: Some(PathBuf::from("/usr/local/bin/agy")),
+                cwd: Some(PathBuf::from("/home/alice")),
+                cmdline: vec!["agy".into()],
+            },
+        ];
+        let runs_in = detect_mcp_client_name(&ancestry);
+        assert_eq!(runs_in, "Antigravity");
+        assert_eq!(
+            mcp_session_title(
+                Some(Path::new("/home/alice")),
+                Some(Path::new("/home/alice")),
+                &runs_in,
+            ),
+            "Antigravity session"
+        );
+        assert_eq!(
+            mcp_session_title(
+                Some(Path::new("/home/alice/Work/Repos/nexus")),
+                Some(Path::new("/home/alice")),
+                &runs_in,
+            ),
+            "nexus"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_mcp_client_when_unknown() {
+        assert_eq!(detect_mcp_client_name(&[]), "MCP client");
+        assert_eq!(
+            mcp_session_title(
+                Some(Path::new("/home/alice")),
+                Some(Path::new("/home/alice")),
+                "MCP client",
+            ),
+            "MCP session"
+        );
+    }
+}

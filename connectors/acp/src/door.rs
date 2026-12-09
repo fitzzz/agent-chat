@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentchat_connector_api::SessionState;
@@ -18,8 +18,6 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, oneshot};
-
-pub(crate) type OnPromptDone = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DoorError {
@@ -117,18 +115,14 @@ pub(crate) struct AcpProcessDoor {
     pending: Pending,
     dispatched_prompts: Arc<Mutex<BTreeSet<u64>>>,
     in_flight_prompts: Arc<AtomicUsize>,
-    closed: Arc<AtomicBool>,
     next_id: Mutex<u64>,
     timeout_ms: u64,
-    pid: Option<u32>,
-    child: Option<Mutex<Child>>,
+    _child: Option<Child>,
 }
 
 impl core::fmt::Debug for AcpProcessDoor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("AcpProcessDoor")
-            .field("pid", &self.pid)
-            .finish_non_exhaustive()
+        f.debug_struct("AcpProcessDoor").finish_non_exhaustive()
     }
 }
 
@@ -140,19 +134,6 @@ impl AcpProcessDoor {
         cwd: &Path,
         passthrough: &[String],
         timeout_ms: u64,
-    ) -> Result<Self, DoorError> {
-        Self::spawn_with_hook(program, args, cwd, passthrough, timeout_ms, None)
-    }
-
-    /// Spawns the agent with an optional callback fired when a dispatched prompt completes or
-    /// the agent stream closes.
-    pub(crate) fn spawn_with_hook(
-        program: &str,
-        args: &[String],
-        cwd: &Path,
-        passthrough: &[String],
-        timeout_ms: u64,
-        on_prompt_done: Option<OnPromptDone>,
     ) -> Result<Self, DoorError> {
         if args
             .iter()
@@ -178,7 +159,6 @@ impl AcpProcessDoor {
         let mut child = cmd
             .spawn()
             .map_err(|e| DoorError::Unreachable(format!("{program}: {e}")))?;
-        let pid = child.id();
         let stdin = child
             .stdin
             .take()
@@ -187,29 +167,14 @@ impl AcpProcessDoor {
             .stdout
             .take()
             .ok_or_else(|| DoorError::Unreachable("no stdout".to_string()))?;
-        let mut door = Self::from_io_with_hook(stdout, stdin, timeout_ms, on_prompt_done);
-        door.pid = pid;
-        door.child = Some(Mutex::new(child));
+        let mut door = Self::from_io(stdout, stdin, timeout_ms);
+        door._child = Some(child);
         Ok(door)
     }
 
-    /// Drives the ACP NDJSON protocol over an arbitrary async reader/writer pair (used by
+    /// Drives the ACP NDJSON protocol over an arbitrary async reader/writer pair (also used by
     /// hermetic duplex tests).
-    #[cfg(test)]
     pub(crate) fn from_io<R, W>(stdout: R, stdin: W, timeout_ms: u64) -> Self
-    where
-        R: AsyncRead + Send + Unpin + 'static,
-        W: AsyncWrite + Send + Unpin + 'static,
-    {
-        Self::from_io_with_hook(stdout, stdin, timeout_ms, None)
-    }
-
-    pub(crate) fn from_io_with_hook<R, W>(
-        stdout: R,
-        stdin: W,
-        timeout_ms: u64,
-        on_prompt_done: Option<OnPromptDone>,
-    ) -> Self
     where
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
@@ -217,12 +182,10 @@ impl AcpProcessDoor {
         let pending: Pending = Arc::new(Mutex::new(BTreeMap::new()));
         let dispatched_prompts: Arc<Mutex<BTreeSet<u64>>> = Arc::new(Mutex::new(BTreeSet::new()));
         let in_flight_prompts = Arc::new(AtomicUsize::new(0));
-        let closed = Arc::new(AtomicBool::new(false));
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let reader_pending = pending.clone();
         let reader_dispatched = dispatched_prompts.clone();
         let reader_in_flight = in_flight_prompts.clone();
-        let reader_closed = closed.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -241,8 +204,7 @@ impl AcpProcessDoor {
                     }
                     (None, Some(id)) => {
                         if let Some(n) = id.as_u64() {
-                            let finished_prompt = reader_dispatched.lock().await.remove(&n);
-                            if finished_prompt {
+                            if reader_dispatched.lock().await.remove(&n) {
                                 reader_in_flight.fetch_sub(1, Ordering::SeqCst);
                             }
                             if let Some(tx) = reader_pending.lock().await.remove(&n) {
@@ -265,23 +227,16 @@ impl AcpProcessDoor {
                                 };
                                 let _ = tx.send(res);
                             }
-                            if finished_prompt && let Some(cb) = &on_prompt_done {
-                                cb();
-                            }
                         }
                     }
                     _ => {}
                 }
             }
             // Stream closed: release any remaining in-flight prompt markers so callers aren't stuck.
-            reader_closed.store(true, Ordering::SeqCst);
             let remaining = reader_dispatched.lock().await.len();
             if remaining > 0 {
                 reader_dispatched.lock().await.clear();
                 reader_in_flight.store(0, Ordering::SeqCst);
-            }
-            if let Some(cb) = &on_prompt_done {
-                cb();
             }
         });
         let stdin: Arc<Mutex<BoxWriter>> = Arc::new(Mutex::new(Box::new(stdin)));
@@ -298,35 +253,9 @@ impl AcpProcessDoor {
             pending,
             dispatched_prompts,
             in_flight_prompts,
-            closed,
             next_id: Mutex::new(0),
             timeout_ms,
-            pid: None,
-            child: None,
-        }
-    }
-
-    pub(crate) fn child_pid(&self) -> Option<u32> {
-        self.pid
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
-    }
-
-    /// Closes stdin so the ACP server can flush its transcript and exit cleanly, falling back
-    /// to killing the process if it does not terminate within a short grace window.
-    pub(crate) async fn close_gracefully(&self) {
-        let _ = self.stdin.lock().await.shutdown().await;
-        if let Some(child_lock) = &self.child {
-            let mut child = child_lock.lock().await;
-            if tokio::time::timeout(Duration::from_secs(2), child.wait())
-                .await
-                .is_err()
-            {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
+            _child: None,
         }
     }
 }

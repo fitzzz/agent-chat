@@ -72,16 +72,20 @@ fn notification(card: &ApprovalCard) -> Notification {
 }
 
 fn activity_notification(item: &ActivityItem) -> Option<Notification> {
-    let body = if item.summary.contains(" replied on ") {
-        copy::NOTIFY_REPLY_BODY
+    let (title, body) = if item.summary.contains(" replied on ") {
+        if let Some(stripped) = item.summary.strip_suffix(" (delivered)") {
+            (stripped.to_string(), copy::NOTIFY_REPLY_DELIVERED_BODY)
+        } else {
+            (item.summary.clone(), copy::NOTIFY_REPLY_BODY)
+        }
     } else if item.summary.starts_with("Your agent answered ") {
-        copy::NOTIFY_ANSWERED_BODY
+        (item.summary.clone(), copy::NOTIFY_ANSWERED_BODY)
     } else {
         return None;
     };
     Some(Notification {
         key: format!("activity:{}:{}", item.at.0, item.summary),
-        title: item.summary.clone(),
+        title,
         body: body.to_string(),
         urgent: false,
         actions: Vec::new(),

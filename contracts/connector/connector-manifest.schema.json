@@ -100,6 +100,7 @@
         "cli",
         "hooks",
         "acp_stdio",
+        "mcp_live",
         "mcp_pull"
       ],
       "type": "string"

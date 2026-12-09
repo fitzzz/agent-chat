@@ -304,6 +304,11 @@ pub struct Limits {
     pub side_helper_max_tool_calls: u16,
     pub answer_concurrency: u16,
     pub ipc_max_frame_bytes: usize,
+    pub listen_max_s: u32,
+    pub listener_accept_timeout_ms: u64,
+    pub wake_grace_s: u32,
+    pub park_progress_interval_s: u32,
+    pub ipc_max_connections: usize,
 }
 
 impl Default for Limits {
@@ -325,6 +330,11 @@ impl Default for Limits {
             side_helper_max_tool_calls: 32,
             answer_concurrency: 2,
             ipc_max_frame_bytes: 1_048_576,
+            listen_max_s: 28_800,
+            listener_accept_timeout_ms: 3_000,
+            wake_grace_s: 120,
+            park_progress_interval_s: 20,
+            ipc_max_connections: 256,
         }
     }
 }
@@ -546,6 +556,18 @@ impl Limits {
         }
         if (self.ipc_max_frame_bytes as u64) < 4 * u64::from(self.max_envelope_bytes) {
             return Err(LimitsError("ipc_max_frame_bytes must fit 4 envelopes"));
+        }
+        if self.listen_max_s == 0
+            || self.listener_accept_timeout_ms == 0
+            || self.wake_grace_s == 0
+            || self.park_progress_interval_s == 0
+        {
+            return Err(LimitsError(
+                "live MCP listener durations and intervals must be positive",
+            ));
+        }
+        if self.ipc_max_connections < 16 {
+            return Err(LimitsError("ipc_max_connections must be at least 16"));
         }
         Ok(())
     }

@@ -1584,6 +1584,7 @@ async fn publish_note_enforces_outbound_dlp_and_inbox_include_notes_filters_info
         &InboxParams {
             limit: None,
             include_notes: true,
+            ticket: None,
         },
     );
     assert_eq!(with_notes.items.len(), 1);
@@ -3503,6 +3504,7 @@ async fn popup_token_lifecycle_and_content_free_reply_and_answer_activity_toasts
         &InboxParams {
             limit: None,
             include_notes: false,
+            ticket: None,
         },
     );
     assert_eq!(inbox.items.len(), 1);

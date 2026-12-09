@@ -1,16 +1,37 @@
-//! Harness hook events (`ClientKind::Hook`): during a `TaintedTurnLease` the owner's live
-//! session may only answer the approved ticket — `PreToolUse` hooks block shell egress,
-//! destructive git, and secret reads; `Stop` hooks decrement `turns_left` and clear exhausted
-//! leases; outbound `ask`/`share_session`/`set_mode` are refused.
+//! Harness hook events (`ClientKind::Hook`):
+//! - During a `TaintedTurnLease`, `PreToolUse` blocks shell egress, destructive git, and secret
+//!   reads; `Stop` decrements `turns_left` and clears exhausted leases (never firing a nudge).
+//! - Outside a lease, `SessionStart` / `UserPromptSubmit` / `PreInvocation` emit daemon-authored
+//!   `Doorbell::render()` context lines for unread inbox items (Law L6: zero peer free text), and
+//!   `Stop` fires a one-shot nudge per undelivered pull-floor ticket (`last_ring_floor && !nudged`).
 
-use agentchat_ipc_contract::HookEventParams;
+use agentchat_ipc_contract::{HookEventParams, WakePath};
+use agentchat_policy::{Doorbell, DoorbellKind, SafeLabel};
+use agentchat_protocol::Intent;
 use serde_json::{Value, json};
 
-use crate::engine::{Caller, Engine, EngineError};
+use crate::engine::{Caller, Engine, EngineError, InboxEntry};
 use crate::tripwire::tainted_tool_block_reason;
 
+fn doorbell_for_entry(entry: &InboxEntry) -> String {
+    let kind = if entry.is_note {
+        DoorbellKind::NoteAvailable
+    } else if entry.item.intent == Intent::Inform {
+        DoorbellKind::ReplyReady
+    } else {
+        DoorbellKind::ApprovedRequest
+    };
+    Doorbell {
+        kind,
+        from: SafeLabel::new(&entry.item.from_display),
+        thread_label: SafeLabel::new("inbox"),
+        ticket: entry.item.ticket.clone(),
+    }
+    .render()
+}
+
 impl Engine {
-    /// `hook.event`: returns `{ "decision": "allow" | "block", "reason"? }`.
+    /// `hook.event`: synchronous core handler for `PreToolUse`, `Stop`, and prompt-context hooks.
     pub fn hook_event(
         &self,
         caller: &Caller,
@@ -19,45 +40,144 @@ impl Engine {
         let Some(endpoint) = caller.endpoint.as_ref() else {
             return Ok(json!({ "decision": "allow" }));
         };
-        let Some(lease) = self.active_lease(endpoint) else {
-            return Ok(json!({ "decision": "allow" }));
-        };
         let event = params.event.to_ascii_lowercase();
-        if event == "pretooluse" || event == "pre_tool_use" {
-            let tool_text = params.payload.to_string();
-            if let Some(reason) = tainted_tool_block_reason(&tool_text) {
+
+        if let Some(lease) = self.active_lease(endpoint) {
+            if event == "pretooluse" || event == "pre_tool_use" {
+                let tool_text = params.payload.to_string();
+                if let Some(reason) = tainted_tool_block_reason(&tool_text) {
+                    return Ok(json!({
+                        "decision": "block",
+                        "reason": reason,
+                        "ticket": lease.ticket,
+                    }));
+                }
+            } else if event == "stop" || event == "turn_stop" || event == "turnstop" {
+                let remaining = {
+                    let mut st = self.state();
+                    if let Some(active) = st.leases.get_mut(endpoint) {
+                        active.turns_left = active.turns_left.saturating_sub(1);
+                        let rem = active.turns_left;
+                        if rem == 0 {
+                            st.leases.remove(endpoint);
+                        }
+                        rem
+                    } else {
+                        0
+                    }
+                };
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let engine = self.clone();
+                    self.inner.tasks.spawn(async move {
+                        engine.persist_leases().await;
+                    });
+                }
+                return Ok(json!({
+                    "decision": "allow",
+                    "tainted_ticket": lease.ticket,
+                    "turns_left": remaining,
+                }));
+            }
+            return Ok(json!({ "decision": "allow", "tainted_ticket": lease.ticket }));
+        }
+
+        // No active tainted-turn lease.
+        if event == "stop" || event == "turn_stop" || event == "turnstop" {
+            let nudge = {
+                let mut st = self.state();
+                let found = st.inbox.iter_mut().find(|entry| {
+                    entry.endpoint.as_ref() == Some(endpoint)
+                        && !entry.is_note
+                        && entry.lease.is_none()
+                        && entry.last_ring_floor
+                        && !entry.nudged
+                });
+                found.map(|entry| {
+                    entry.nudged = true;
+                    (entry.item.ticket.clone(), doorbell_for_entry(entry))
+                })
+            };
+            if let Some((ticket, reason)) = nudge {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let engine = self.clone();
+                    self.inner.tasks.spawn(async move {
+                        engine.persist_inbox().await;
+                    });
+                }
                 return Ok(json!({
                     "decision": "block",
                     "reason": reason,
-                    "ticket": lease.ticket,
+                    "ticket": ticket,
                 }));
             }
-        } else if event == "stop" || event == "turn_stop" || event == "turnstop" {
-            let remaining = {
-                let mut st = self.state();
-                if let Some(active) = st.leases.get_mut(endpoint) {
-                    active.turns_left = active.turns_left.saturating_sub(1);
-                    let rem = active.turns_left;
-                    if rem == 0 {
-                        st.leases.remove(endpoint);
-                    }
-                    rem
-                } else {
-                    0
-                }
-            };
-            if tokio::runtime::Handle::try_current().is_ok() {
-                let engine = self.clone();
-                self.inner.tasks.spawn(async move {
-                    engine.persist_leases().await;
-                });
-            }
-            return Ok(json!({
-                "decision": "allow",
-                "tainted_ticket": lease.ticket,
-                "turns_left": remaining,
-            }));
+            return Ok(json!({ "decision": "allow" }));
         }
-        Ok(json!({ "decision": "allow", "tainted_ticket": lease.ticket }))
+
+        if matches!(
+            event.as_str(),
+            "sessionstart"
+                | "session_start"
+                | "userpromptsubmit"
+                | "user_prompt_submit"
+                | "preinvocation"
+                | "pre_invocation"
+        ) {
+            let lines: Vec<String> = {
+                let st = self.state();
+                st.inbox
+                    .iter()
+                    .filter(|entry| {
+                        entry.endpoint.as_ref() == Some(endpoint)
+                            && !entry.is_note
+                            && entry.lease.is_none()
+                    })
+                    .map(doorbell_for_entry)
+                    .collect()
+            };
+            if !lines.is_empty() {
+                return Ok(json!({
+                    "decision": "allow",
+                    "context": lines.join("\n"),
+                }));
+            }
+        }
+
+        Ok(json!({ "decision": "allow" }))
+    }
+
+    /// Async IPC entrypoint for `hook.event`: adds daemon-authored wake-path hint on
+    /// `SessionStart` / `UserPromptSubmit` / `PreInvocation` when no unread inbox items exist yet.
+    pub async fn hook_event_async(
+        &self,
+        caller: &Caller,
+        params: &HookEventParams,
+    ) -> Result<Value, EngineError> {
+        let mut resp = self.hook_event(caller, params)?;
+        let Some(endpoint) = caller.endpoint.as_ref() else {
+            return Ok(resp);
+        };
+        let event = params.event.to_ascii_lowercase();
+        let is_prompt_hook = matches!(
+            event.as_str(),
+            "sessionstart"
+                | "session_start"
+                | "userpromptsubmit"
+                | "user_prompt_submit"
+                | "preinvocation"
+                | "pre_invocation"
+        );
+        if is_prompt_hook
+            && resp.get("context").is_none()
+            && self.active_lease(endpoint).is_none()
+            && self.has_active_interest(endpoint).await
+            && self.endpoint_wake_path(Some(endpoint)).await == WakePath::NextTurn
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert(
+                "context".to_string(),
+                json!("[agent-chat] This session has an active share or pending request; call `inbox` or `listen` to receive updates."),
+            );
+        }
+        Ok(resp)
     }
 }

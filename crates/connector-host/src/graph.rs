@@ -4,21 +4,19 @@
 //! `ProcessRef { pid, started_at_ms }` so recycled PIDs never collide with old sessions.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agentchat_connector_api::{ConnectorRole, DetectedSession, NativeSessionId, ProcessRef};
 use agentchat_platform_api::{Pid, ProcessInspector};
 use agentchat_ports::{EndpointId, EndpointSummary};
 
 use crate::markers::{HostMarker, host_marker, read_markers};
+use crate::mcp::MCP_CONNECTOR_ID;
 
 /// Metadata key a host connector sets to the pid of the program in its foreground.
 pub const META_FOREGROUND_PID: &str = "foreground_pid";
-/// Metadata key an agent connector sets to the pid of an active daemon-spawned per-turn wake
-/// process (e.g. an ACP `session/resume` turn) so its child MCP shim binds to the same endpoint.
-pub const META_WAKE_PID: &str = "wake_pid";
 /// Metadata key an agent connector may set to a specific human-readable agent name (e.g.
-/// `"Antigravity"` instead of generic `"ACP Agents"`).
+/// `"Antigravity"` instead of generic `"MCP"`).
 pub const META_AGENT_DISPLAY: &str = "agent_display";
 /// Metadata key an agent connector sets when its own wake door is suppressed
 /// (for example Codex `--no-daemon`, or a platform without a Codex control socket).
@@ -56,11 +54,17 @@ pub struct GraphEndpoint {
     pub host_process: Option<ProcessRef>,
     /// Host whose state (`blocked` / human draft) is checked BEFORE any rung rings.
     pub guard: Option<Member>,
-    /// Ordered ring ladder (connector-level steps; MCP pull is the implicit final floor).
+    /// Ordered ring ladder (native agent and host doors; Live MCP runs at Step 1).
     pub ladder: Vec<Member>,
     /// Ordered quiet-note / context order (single-writer restricts it to the host).
     pub note_order: Vec<Member>,
     pub context_order: Vec<Member>,
+    /// Enclosing orchestrator owns ALL writes (Paseo, T3 Code) — suppresses live MCP listeners.
+    pub single_writer: bool,
+    /// Built-in Live MCP session is attached to this endpoint (either primary or merged).
+    pub has_mcp: bool,
+    /// Native agent or host door can wake this endpoint without an active MCP `listen` call.
+    pub native_can_wake: bool,
     pub wakes_by_itself: bool,
     pub cwd: Option<PathBuf>,
     pub repo_root: Option<PathBuf>,
@@ -95,8 +99,6 @@ pub struct SessionGraph {
     endpoints: BTreeMap<EndpointId, GraphEndpoint>,
     /// Live host-reported foreground process anchor per endpoint (confirmed at graph build time).
     host_foreground: BTreeMap<EndpointId, ProcessRef>,
-    /// Live agent-reported per-turn wake child anchor per endpoint (confirmed at graph build time).
-    agent_wake: BTreeMap<EndpointId, ProcessRef>,
     /// Sessions dropped because their PID was recycled or the process is gone.
     stale: Vec<Member>,
 }
@@ -173,25 +175,41 @@ fn match_host(
     inspector: &dyn ProcessInspector,
 ) -> Option<HostMatch> {
     let process = agent.session.process?;
-    // 1. Verified env markers of the kernel-identified agent process (Herdr precedence rule).
-    let markers = read_markers(inspector, process.pid);
-    if let Some(marker) = host_marker(&markers) {
-        let found = hosts.iter().position(|h| {
-            h.connector_id == marker.connector_id()
-                && match &marker {
-                    HostMarker::HerdrLegacyPane(pane) => {
-                        h.session.native_id.0 == *pane
-                            || h.session
-                                .metadata
-                                .get("pane_id")
-                                .and_then(serde_json::Value::as_str)
-                                == Some(pane.as_str())
+    // 1. Verified env markers of the kernel-identified agent process or its immediate wrapper
+    //    ancestors (Herdr precedence rule).
+    let ancestry = inspector.ancestry(process.pid);
+    for ancestor in &ancestry {
+        let markers = read_markers(inspector, ancestor.pid);
+        if let Some(marker) = host_marker(&markers) {
+            let found = hosts.iter().position(|h| {
+                h.connector_id == marker.connector_id()
+                    && match &marker {
+                        HostMarker::HerdrLegacyPane(pane) => {
+                            h.session.native_id.0 == *pane
+                                || h.session
+                                    .metadata
+                                    .get("pane_id")
+                                    .and_then(serde_json::Value::as_str)
+                                    == Some(pane.as_str())
+                        }
+                        other => h.session.native_id.0 == other.native_id(),
                     }
-                    other => h.session.native_id.0 == other.native_id(),
+            });
+            if let Some(index) = found {
+                // Only trust a marker if the host process itself is in ancestry OR the host has
+                // no process recorded (marker-only hosts like T3 Code) AND it came from the
+                // agent process itself (preventing unenclosed spoofing).
+                let host_in_ancestry = hosts[index].session.process.is_some_and(|hp| {
+                    ancestry
+                        .iter()
+                        .any(|a| a.pid == hp.pid && a.started_at_ms == hp.started_at_ms)
+                });
+                let direct_non_mcp =
+                    ancestor.pid == process.pid && agent.connector_id != MCP_CONNECTOR_ID;
+                if host_in_ancestry || direct_non_mcp {
+                    return Some(HostMatch { index, distance: 0 });
                 }
-        });
-        if let Some(index) = found {
-            return Some(HostMatch { index, distance: 0 });
+            }
         }
     }
     // 2. Host reports this exact pid as its foreground program.
@@ -202,7 +220,6 @@ fn match_host(
         return Some(HostMatch { index, distance: 0 });
     }
     // 3. Process-tree ancestry walk (closest enclosing host wins, PID reuse checked).
-    let ancestry = inspector.ancestry(process.pid);
     for (depth, ancestor) in ancestry.iter().enumerate().skip(1) {
         if let Some(index) = hosts.iter().position(|h| {
             h.session.process.is_some_and(|hp| {
@@ -241,14 +258,57 @@ impl SessionGraph {
             .iter()
             .filter(|c| c.role == ConnectorRole::Host)
             .collect();
-        let agents: Vec<&Candidate> = live
+        let raw_agents: Vec<&Candidate> = live
             .iter()
             .filter(|c| c.role == ConnectorRole::Agent)
             .collect();
 
+        // Same-process agent merge: when a native agent connector (e.g. `claude-code`, `codex`)
+        // and the built-in `mcp` connector share the exact same `ProcessRef`, the native connector
+        // remains primary for `EndpointId` stability and `runs_in`, while `has_mcp` records the
+        // live MCP plane alongside it.
+        let proc_key = |p: ProcessRef| (p.pid.0, p.started_at_ms);
+        let mut native_procs: BTreeSet<(u32, u64)> = BTreeSet::new();
+        for a in &raw_agents {
+            if a.connector_id != MCP_CONNECTOR_ID
+                && let Some(p) = a.session.process
+            {
+                native_procs.insert(proc_key(p));
+            }
+        }
+        let mut mcp_procs: BTreeSet<(u32, u64)> = BTreeSet::new();
+        for a in &raw_agents {
+            if a.connector_id == MCP_CONNECTOR_ID
+                && let Some(p) = a.session.process
+            {
+                mcp_procs.insert(proc_key(p));
+            }
+        }
+        let agents: Vec<(&Candidate, bool)> = raw_agents
+            .into_iter()
+            .filter_map(|a| {
+                if a.connector_id == MCP_CONNECTOR_ID {
+                    if a.session
+                        .process
+                        .is_some_and(|p| native_procs.contains(&proc_key(p)))
+                    {
+                        None
+                    } else {
+                        Some((a, true))
+                    }
+                } else {
+                    let has_mcp = a
+                        .session
+                        .process
+                        .is_some_and(|p| mcp_procs.contains(&proc_key(p)));
+                    Some((a, has_mcp))
+                }
+            })
+            .collect();
+
         // Assign each agent to its closest host; one agent per host (closest wins).
         let mut best_for_host: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-        for (ai, agent) in agents.iter().enumerate() {
+        for (ai, (agent, _)) in agents.iter().enumerate() {
             if let Some(m) = match_host(agent, &hosts, inspector) {
                 let replace = best_for_host
                     .get(&m.index)
@@ -265,7 +325,6 @@ impl SessionGraph {
 
         let mut endpoints = BTreeMap::new();
         let mut host_foreground = BTreeMap::new();
-        let mut agent_wake = BTreeMap::new();
         let mut merged_hosts = BTreeSet::new();
         let pid_anchor = |session: &DetectedSession, key: &str| -> Option<ProcessRef> {
             let raw_pid = meta_u64(session, key)?;
@@ -276,25 +335,22 @@ impl SessionGraph {
                 started_at_ms: info.started_at_ms,
             })
         };
-        for (ai, agent) in agents.iter().enumerate() {
+        for (ai, (agent, has_mcp)) in agents.iter().enumerate() {
             let host = agent_host.get(&ai).map(|hi| hosts[*hi]);
             if let Some(hi) = agent_host.get(&ai) {
                 merged_hosts.insert(*hi);
             }
-            let ep = merge(host, Some(agent));
+            let ep = merge(host, Some(agent), *has_mcp);
             if let Some(h) = host
                 && let Some(fg) = pid_anchor(&h.session, META_FOREGROUND_PID)
             {
                 host_foreground.insert(ep.id.clone(), fg);
             }
-            if let Some(wake) = pid_anchor(&agent.session, META_WAKE_PID) {
-                agent_wake.insert(ep.id.clone(), wake);
-            }
             endpoints.insert(ep.id.clone(), ep);
         }
         for (hi, host) in hosts.iter().enumerate() {
             if !merged_hosts.contains(&hi) {
-                let ep = merge(Some(host), None);
+                let ep = merge(Some(host), None, false);
                 if let Some(fg) = pid_anchor(&host.session, META_FOREGROUND_PID) {
                     host_foreground.insert(ep.id.clone(), fg);
                 }
@@ -304,7 +360,6 @@ impl SessionGraph {
         Self {
             endpoints,
             host_foreground,
-            agent_wake,
             stale,
         }
     }
@@ -339,6 +394,19 @@ impl SessionGraph {
     /// markers are never trusted (Law L9).
     #[must_use]
     pub fn bind_pid(&self, inspector: &dyn ProcessInspector, pid: Pid) -> Option<EndpointId> {
+        self.bind_pid_with_cwd(inspector, pid, None)
+    }
+
+    /// Kernel-PID MCP binding with optional canonical `cwd` disambiguation strictly among
+    /// endpoints whose `agent_process` is ALREADY kernel-attested in `pid`'s ancestry (used so
+    /// two multi-window GUI IDE windows sharing one IDE PID bind to distinct endpoints).
+    #[must_use]
+    pub fn bind_pid_with_cwd(
+        &self,
+        inspector: &dyn ProcessInspector,
+        pid: Pid,
+        cwd: Option<&Path>,
+    ) -> Option<EndpointId> {
         let ancestry = inspector.ancestry(pid);
         if ancestry.is_empty() {
             return None;
@@ -351,22 +419,25 @@ impl SessionGraph {
             })
             .collect();
 
-        // 1. Direct containment inside a detected agent process, active wake child, or
-        //    host-reported foreground PID.
+        // 1. Direct containment inside a detected agent process or host-reported foreground PID.
         for &anchor in &anchors {
-            if let Some(ep) = self
+            let matching_agents: Vec<&GraphEndpoint> = self
                 .endpoints
                 .values()
-                .find(|ep| ep.agent_process == Some(anchor))
-            {
-                return Some(ep.id.clone());
+                .filter(|ep| ep.agent_process == Some(anchor))
+                .collect();
+            if matching_agents.len() == 1 {
+                return Some(matching_agents[0].id.clone());
             }
-            if let Some(ep) = self
-                .endpoints
-                .values()
-                .find(|ep| self.agent_wake.get(&ep.id) == Some(&anchor))
-            {
-                return Some(ep.id.clone());
+            if matching_agents.len() > 1 {
+                if let Some(dir) = cwd
+                    && let Some(exact) = matching_agents
+                        .iter()
+                        .find(|ep| ep.cwd.as_deref() == Some(dir))
+                {
+                    return Some(exact.id.clone());
+                }
+                return Some(matching_agents[0].id.clone());
             }
             if let Some(ep) = self
                 .endpoints
@@ -427,7 +498,7 @@ fn member(c: &Candidate) -> Member {
     }
 }
 
-fn merge(host: Option<&Candidate>, agent: Option<&&Candidate>) -> GraphEndpoint {
+fn merge(host: Option<&Candidate>, agent: Option<&&Candidate>, has_mcp: bool) -> GraphEndpoint {
     let agent = agent.copied();
     let anchor = host.or(agent);
     let id = match (host, agent) {
@@ -440,9 +511,13 @@ fn merge(host: Option<&Candidate>, agent: Option<&&Candidate>) -> GraphEndpoint 
     let mut note_order = Vec::new();
     let mut context_order = Vec::new();
     let mut guard = None;
+    let single_writer = host.is_some_and(|h| h.single_writer);
 
+    // Built-in `mcp` is handled at Step 1 (LiveListener) in `ConnectorHost::ring`, never as a
+    // passive native rung in `ladder`.
+    let agent_is_native = agent.is_some_and(|a| a.connector_id != MCP_CONNECTOR_ID);
     let agent_wake_allowed = agent.is_some_and(|a| {
-        if meta_bool(&a.session, META_WAKE_SUPPRESSED) {
+        if !agent_is_native || meta_bool(&a.session, META_WAKE_SUPPRESSED) {
             false
         } else {
             a.can_wake
@@ -463,35 +538,26 @@ fn merge(host: Option<&Candidate>, agent: Option<&&Candidate>) -> GraphEndpoint 
             ladder.push(member(h));
             note_order.push(member(h));
             context_order.push(member(h));
-            context_order.push(member(a));
+            if agent_is_native {
+                context_order.push(member(a));
+            }
             suppressed.push(format!(
                 "{} rungs suppressed: {} is the single writer",
                 a.connector_id, h.connector_id
             ));
         }
         (Some(h), Some(a)) => {
-            // Multiplexer host (Herdr): host guard checked first.
-            // For ACP agents (e.g. Antigravity `agy` inside Herdr), prefer the live host terminal
-            // door (`herdr`) before spawning a background ACP turn (`acp`), stepping down to `acp`
-            // only if the host door is unavailable. Native socket agents (`claude-code`, `codex`,
-            // `opencode`) keep `[agent, host]`.
+            // Multiplexer host (Herdr): host guard checked first, then [native agent, host].
             guard = Some(member(h));
-            let prefer_host_first =
-                a.connector_id == "acp" || meta_bool(&a.session, "acp_resumable");
-            if prefer_host_first {
-                ladder.push(member(h));
-                if agent_wake_allowed {
-                    ladder.push(member(a));
-                }
-            } else {
-                if agent_wake_allowed {
-                    ladder.push(member(a));
-                }
-                ladder.push(member(h));
+            if agent_wake_allowed {
+                ladder.push(member(a));
             }
-            note_order.push(member(a));
+            ladder.push(member(h));
+            if agent_is_native {
+                note_order.push(member(a));
+                context_order.push(member(a));
+            }
             note_order.push(member(h));
-            context_order.push(member(a));
             context_order.push(member(h));
         }
         (Some(h), None) => {
@@ -509,9 +575,12 @@ fn merge(host: Option<&Candidate>, agent: Option<&&Candidate>) -> GraphEndpoint 
         (None, None) => {}
     }
 
-    let wakes_by_itself = ladder.iter().any(|m| {
+    let native_can_wake = ladder.iter().any(|m| {
         [host, agent].into_iter().flatten().any(|c| {
-            c.connector_id == m.connector_id && c.session.native_id == m.native_id && c.can_wake
+            c.connector_id != MCP_CONNECTOR_ID
+                && c.connector_id == m.connector_id
+                && c.session.native_id == m.native_id
+                && c.can_wake
         })
     });
 
@@ -546,7 +615,10 @@ fn merge(host: Option<&Candidate>, agent: Option<&&Candidate>) -> GraphEndpoint 
         ladder,
         note_order,
         context_order,
-        wakes_by_itself,
+        single_writer,
+        has_mcp,
+        native_can_wake,
+        wakes_by_itself: native_can_wake,
         cwd: agent
             .and_then(|a| a.session.cwd.clone())
             .or_else(|| anchor.and_then(|c| c.session.cwd.clone())),

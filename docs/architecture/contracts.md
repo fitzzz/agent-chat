@@ -16,6 +16,10 @@ During parallel WP-1..WP-6 execution, these crates are frozen on `main`:
 
 Generated schemas live in `contracts/{wire,ipc,server,view,connector}/` and `apps/server/resources/js/types/contracts.d.ts`, verified by `mise run contracts:check`.
 
+## Applied ICRs
+
+- **[LIVE-001](icr/LIVE-001-live-mcp-wakeup.md):** Additive Ring 0/1 live cross-client MCP wakeup contracts (`IpcMethod::{McpWait, McpAck}`, `ListenerKind`, `WakePath`, `DeliveryId`, `ListenParams`, `WaitParams`, `WakeNotice`, `WaitResult`, `AckParams`, `InboxParams.ticket`, `wake`/`has_active_interest` fields, `DoorKind::McpLive`, `Endpoints::{attach_listener, wake_path}`, and five `policy::Limits` entries) keeping `IPC_VERSION = 1`.
+
 ## Filing an ICR
 
 If a parallel builder discovers a missing field, variant, or trait method in a frozen crate:

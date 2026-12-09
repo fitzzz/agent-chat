@@ -169,12 +169,15 @@ dependencies = [
  "agentchat-viewmodel",
  "clap",
  "crossterm",
+ "etcetera",
  "ratatui",
  "serde",
  "serde_json",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
+ "which",
 ]
 
 [[package]]
@@ -277,21 +280,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentchat-connector-mcp-baseline"
-version = "0.1.0"
-dependencies = [
- "agentchat-connector-api",
- "agentchat-policy",
- "agentchat-testkit",
- "async-trait",
- "futures-util",
- "semver",
- "serde_json",
- "tokio",
- "toml",
-]
-
-[[package]]
 name = "agentchat-connector-opencode"
 version = "0.1.0"
 dependencies = [
@@ -369,7 +357,6 @@ dependencies = [
  "agentchat-connector-codex",
  "agentchat-connector-herdr",
  "agentchat-connector-host",
- "agentchat-connector-mcp-baseline",
  "agentchat-connector-opencode",
  "agentchat-connector-paseo",
  "agentchat-connector-t3code",
@@ -442,12 +429,14 @@ dependencies = [
  "agentchat-ipc-contract",
  "agentchat-platform-api",
  "agentchat-platform-portable",
+ "agentchat-policy",
  "agentchat-protocol",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]
@@ -506,8 +495,10 @@ dependencies = [
  "agentchat-brand",
  "agentchat-platform-api",
  "agentchat-platform-portable",
+ "async-trait",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

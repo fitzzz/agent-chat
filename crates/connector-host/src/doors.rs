@@ -577,7 +577,7 @@ impl DescriptorConnector {
                     .map_err(|e| DoorError::Unreachable(e.to_string()))?;
                 Ok(Value::Null)
             }
-            DoorKind::McpPull | DoorKind::LocalSocket | DoorKind::AcpStdio => {
+            DoorKind::McpLive | DoorKind::McpPull | DoorKind::LocalSocket | DoorKind::AcpStdio => {
                 Err(DoorError::Unreachable(format!(
                     "door {:?} has no generic descriptor driver",
                     op.door

@@ -1,0 +1,138 @@
+//! Per-client parking profile negotiation (`Task` > `Background` > `Inline`) and CLI options.
+
+use rmcp::service::{RequestContext, RoleServer};
+
+/// How `agentchat-mcp` parks long-running waits (`ask` and `listen`) for the current client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParkMode {
+    /// Negotiated per request via `io.modelcontextprotocol/tasks` (SEP-2663).
+    Task,
+    /// Explicit client config `--park background` (e.g. Antigravity `tools.listen.background: "always"`).
+    Background,
+    /// Foreground-only client: hide `listen`, keep `ask` bounded inline.
+    Inline,
+}
+
+/// CLI and environment configuration for `agentchat-mcp`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CliOptions {
+    /// `--park background` or `AGENTCHAT_MCP_PARK=background`.
+    pub park_background: bool,
+    /// `--claude-channel` or `AGENTCHAT_MCP_CLAUDE_CHANNEL=1`.
+    pub claude_channel: bool,
+    /// `--list-tools`: print tool JSON and exit.
+    pub list_tools: bool,
+}
+
+impl CliOptions {
+    /// Parse CLI arguments and environment variables.
+    ///
+    /// # Errors
+    /// Returns an error message on unknown flags or invalid `--park` values.
+    pub fn parse<I, S>(args: I, env_lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut opts = Self::default();
+        if let Some(park) = env_lookup("AGENTCHAT_MCP_PARK") {
+            match park.trim().to_ascii_lowercase().as_str() {
+                "" | "inline" => opts.park_background = false,
+                "background" => opts.park_background = true,
+                other => {
+                    return Err(format!(
+                        "invalid AGENTCHAT_MCP_PARK={other:?} (expected `background` or `inline`)"
+                    ));
+                }
+            }
+        }
+        if let Some(ch) = env_lookup("AGENTCHAT_MCP_CLAUDE_CHANNEL") {
+            let trimmed = ch.trim().to_ascii_lowercase();
+            opts.claude_channel = matches!(trimmed.as_str(), "1" | "true" | "yes" | "on");
+        }
+
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            let a = arg.as_ref();
+            match a {
+                "--list-tools" => opts.list_tools = true,
+                "--claude-channel" => opts.claude_channel = true,
+                "--park" => {
+                    let Some(val) = iter.next() else {
+                        return Err("--park requires a value (`background` or `inline`)".into());
+                    };
+                    match val.as_ref() {
+                        "background" => opts.park_background = true,
+                        "inline" => opts.park_background = false,
+                        other => {
+                            return Err(format!(
+                                "invalid --park {other:?} (expected `background` or `inline`)"
+                            ));
+                        }
+                    }
+                }
+                s if s.starts_with("--park=") => match &s["--park=".len()..] {
+                    "background" => opts.park_background = true,
+                    "inline" => opts.park_background = false,
+                    other => {
+                        return Err(format!(
+                            "invalid --park={other:?} (expected `background` or `inline`)"
+                        ));
+                    }
+                },
+                other => {
+                    return Err(format!("unknown argument: {other}"));
+                }
+            }
+        }
+        Ok(opts)
+    }
+}
+
+/// Resolve the parking mode for a request using per-request (or session) client capabilities.
+#[must_use]
+pub fn resolve_park(ctx: &RequestContext<RoleServer>, opts: &CliOptions) -> ParkMode {
+    if ctx
+        .client_capabilities()
+        .is_some_and(|c| c.supports_tasks())
+    {
+        ParkMode::Task
+    } else if opts.park_background {
+        ParkMode::Background
+    } else {
+        ParkMode::Inline
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_options_parse_flags_and_env() {
+        let none = |_k: &str| None;
+        assert_eq!(
+            CliOptions::parse(["--park", "background", "--claude-channel"], none).unwrap(),
+            CliOptions {
+                park_background: true,
+                claude_channel: true,
+                list_tools: false,
+            }
+        );
+        assert_eq!(
+            CliOptions::parse(["--park=inline", "--list-tools"], |k| match k {
+                "AGENTCHAT_MCP_PARK" => Some("background".into()),
+                "AGENTCHAT_MCP_CLAUDE_CHANNEL" => Some("1".into()),
+                _ => None,
+            })
+            .unwrap(),
+            CliOptions {
+                park_background: false,
+                claude_channel: true,
+                list_tools: true,
+            }
+        );
+        assert!(CliOptions::parse(["--park", "invalid"], none).is_err());
+        assert!(CliOptions::parse(["--unknown"], none).is_err());
+    }
+}

@@ -51,7 +51,7 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
 
 | Route | Result |
 | :--- | :--- |
-| `ReplyToAsker` | Completes the ticket and records a content-free local `ActivityRecorded` summary (`<Peer> replied on <session>`). If no `ask(wait_s)` call is waiting, the engine adds a framed inbox item and rings a `Cleared<Doorbell>`. |
+| `ReplyToAsker` | Completes the ticket, persists a framed `InboxEntry` (encrypted under `SecretStore`), rings a `Cleared<Doorbell>` when no `ask(wait_s)` or `mcp.wait { ticket }` call is actively waiting (`WaitGuard`), and records a delivery-aware local `ActivityRecorded` summary (`<Peer> replied on <session> (delivered)` when Step 0–4 woke the live session vs `<Peer> replied on <session>` on pull floor). |
 | `NoteNoWake` | A status updates the ticket. An inform goes to the inbox and sends a `Cleared<QuietNote>`. |
 | `AutoAnswer(mode)` | Starts an answer job. The engine first runs its own tripwires (`tripwire.rs`, behind policy G12); a hit escalates to a `SensitiveContent` hold. |
 | `Hold` | Creates a MAC-persisted hold. |
@@ -77,7 +77,7 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
    - replies `Control::ShareAccept`.
 
    The grantee verifies the accept proof and upgrades the owner to `VerifiedByLink`.
-4. **Revoke.** `revoke_share` stops the session, bumps its binding generation, cancels in-flight jobs, rejects pending holds for that session, revokes server links and grants, and sends `Control::GrantRevoked` to grantees (persisting received revocations across restarts).
+4. **Revoke.** `revoke_share` stops the session, bumps its binding generation, cancels in-flight jobs, rejects pending holds for that session, revokes server links and grants, sends `Control::GrantRevoked` to grantees (persisting received revocations across restarts), and calls `Engine::bump()` so any parked `mcp.wait` listener with no remaining active interest exits cleanly with `WaitResult::Idle`.
 
 ## State machines
 
@@ -103,11 +103,20 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
   - `ask`, `share_session`, and `set_mode` are refused, which enforces `max_hops = 1` in both directions;
   - `hook.event` `PreToolUse` blocks shell egress, destructive git, and secret reads.
 - **BindingGeneration / GrantEpoch** (`answer.rs`). Answer jobs record the session's generation and mode. Narrowing the mode cancels every in-flight job wider than the new mode, and revoking a share cancels every job. A job that finishes after a narrowing is voided. The request is then re-dispatched under the narrower mode, held under `AskMeFirst`, or rejected with `NotAuthorized` after a revocation.
+- **Live MCP Wakeup & Leased Encrypted Inbox (`wait.rs`, `ask.rs`, `ipc.rs`):**
+  - `mcp.wait` (`WaitParams`) supports two branches on a dedicated IPC #2 connection: (A) ticket-scoped wait for an owned outbound ticket (`WaitGuard` suppresses redundant rings while a SEP-2663 `ask` Task is awaiting the reply), and (B) endpoint-wide live listener attaching to `Endpoints::attach_listener` **before** scanning `State.inbox` (level-triggered zero-lost-wakeup ordering).
+  - **Law L6 two-channel-class boundary:** `ListenerKind::Channel` and `ListenerKind::HookRewake` ALWAYS receive `items: []` and ONLY daemon-authored `Doorbell::render()` notices; `ListenerKind::ToolResult` returns leased framed `InboxItem`s alongside `WakeNotice`s.
+  - **Leased + encrypted-persisted inbox:** Unread `InboxEntry` items are persisted encrypted in `SecretStore` (`PENDING_INBOX_ENTRIES_KEY`, reloaded in `reconcile_on_start` so unread messages survive daemon restarts). `mcp.wait` and `mcp.inbox` lease entries to `(DeliveryId, ConnId)` rather than destructively draining; `mcp.ack` commits removal, while connection drop or cancellation releases leases immediately via `ConnLeaseGuard` (zero lost messages). Under an active `TaintedTurnLease`, `mcp.inbox` exposes only the leased ticket (lease-scoped drain) and `mcp.wait` returns `WaitResult::Busy { ticket }`.
+  - `mcp.share_session`, `mcp.ask`, `mcp.reply`, and `mcp.inbox` return daemon-truthful `wake: WakePath` (`native` | `listening` | `next_turn`) and `has_active_interest: bool` so shims only recommend `listen` when genuinely needed.
 - **Ring ledger and `DeliveryUncertain`** (crash boundary 4).
   - `ring_with_ledger` writes `begin_ring_attempt` before calling `Endpoints::ring`.
-  - An `Uncertain` or timeout result marks the task `DeliveryUncertain` and alerts the owner.
+  - An `Uncertain` or timeout result marks the task `DeliveryUncertain` while **preserving** any stored `reply_text` (SQLite `COALESCE` + in-memory preservation) and alerts the owner.
   - `reconcile_on_start` turns any `dispatching` row into `DeliveryUncertain`.
   - A wake is never retried on another rung.
+- **Harness lifecycle hooks (`hooks.rs`):**
+  - `PreToolUse` enforces the tainted-turn tripwire block during an active `TaintedTurnLease`.
+  - `SessionStart` / `UserPromptSubmit` / `PreInvocation` surface unread `Doorbell::render()` context (or one `NextTurn` listening hint when active interest exists and no listener is attached).
+  - `Stop` decrements `turns_left` when a lease is active, or emits a one-shot (`nudged = true`) `{"decision": "block", "reason": <Doorbell::render()>}` nudge once per undelivered pull-floor ticket when no lease is active.
 
 ## Tighten-only settings (Law L8, `settings.rs`)
 
@@ -123,7 +132,8 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
   3. The 32-byte `ipc.cookie` is compared in constant time.
   4. `Popup` clients must present a single-use token from `Engine::issue_popup_token`.
 - **Session binding.** MCP shim, hook, and CLI sessions are bound with `Endpoints::bind_client(peer.pid, shim_markers)`. Callers never pass a session id.
-- **Authorization.** Every call runs `ipc_contract::method_allowed`. The engine adds ownership rules:
+- **Connections & cancellation (`ipc.rs`).** Maximum concurrent connections defaults to `Limits::ipc_max_connections` (256, accommodating 2+ IPC connections per MCP session across multi-tab and Fleet setups). `mcp.wait` races inside `tokio::select!` against `read_frame_into` EOF and shutdown so a dropped client immediately detaches its `LiveListener` and releases all leases via RAII `ConnLeaseGuard`.
+- **Authorization.** Every call runs `ipc_contract::method_allowed` (`mcp.wait` and `mcp.ack` are restricted strictly to `McpShim | Hook`). The engine adds ownership rules:
   - MCP shims act only on their bound session.
   - Shims may only lower the mode, and only an approved owner session may reply.
 - **View push.** `view.subscribe` pushes a `view.snapshot` notification on every presenter revision.

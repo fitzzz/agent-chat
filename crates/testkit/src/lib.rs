@@ -16,7 +16,7 @@ use agentchat_connector_api::{
     SpawnRequest, VerifiedCompatFeed,
 };
 use agentchat_crypto::audit_chain_next;
-use agentchat_ipc_contract::ShimContext;
+use agentchat_ipc_contract::{ListenerKind, ShimContext, WakePath};
 use agentchat_platform_api::{
     AppPaths, AutostartStatus, DaemonPlatform, IpcConnection, IpcListener, IpcStream, Lifecycle,
     LocalIpc, Notification, NotificationEvent, Notifier, NotifierCapabilities, Os, PeerProcess,
@@ -31,10 +31,10 @@ use agentchat_policy::{
 use agentchat_ports::{
     Accepted, AckToken, AnswerError, AnswerOutcome, AnswerScope, Answerer, Clock, Directory,
     DirectoryError, Disposition, EndpointId, EndpointSummary, Endpoints, Entropy, GrepMatch,
-    Incoming, Link, LinkError, LinkKind, OutboxRecord, OutboxState, PinnedPeerDevice, Reachability,
-    Readiness, ReceivedShareRecord, RepoFile, RepoReader, RingAttemptId, RingAttemptRecord,
-    RingAttemptStatus, SharedNote, SharedSessionRecord, Store, StoreError, WorkerJob, WorkerOutput,
-    WorkerRuntime,
+    Incoming, Link, LinkError, LinkKind, ListenerId, ListenerWake, LiveListener, OutboxRecord,
+    OutboxState, PinnedPeerDevice, Reachability, Readiness, ReceivedShareRecord, RepoFile,
+    RepoReader, RingAttemptId, RingAttemptRecord, RingAttemptStatus, SharedNote,
+    SharedSessionRecord, Store, StoreError, WorkerJob, WorkerOutput, WorkerRuntime,
 };
 use agentchat_protocol::{
     AnsweringMode, B64, DeviceAddr, DeviceId, EnvelopeId, GrantId, HoldId, ParticipantId,
@@ -431,10 +431,11 @@ impl Store for InMemoryStore {
         reply_text: Option<&str>,
     ) -> Result<(), StoreError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.tasks.insert(
-            task.clone(),
-            (state, reason, reply_text.map(str::to_string)),
-        );
+        let existing_reply = guard.tasks.get(task).and_then(|(_, _, r)| r.clone());
+        let next_reply = reply_text.map(str::to_string).or(existing_reply);
+        guard
+            .tasks
+            .insert(task.clone(), (state, reason, next_reply));
         Ok(())
     }
 
@@ -926,6 +927,15 @@ struct EndpointsState {
     rings: Vec<(EndpointId, Doorbell)>,
     notes: Vec<(EndpointId, QuietNote)>,
     contexts: BTreeMap<EndpointId, SessionContext>,
+    listeners: BTreeMap<
+        EndpointId,
+        (
+            ListenerId,
+            ListenerKind,
+            mpsc::UnboundedSender<ListenerWake>,
+        ),
+    >,
+    next_listener: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -980,8 +990,26 @@ impl Endpoints for FakeEndpoints {
         doorbell: Cleared<Doorbell>,
         _mode: RingMode,
     ) -> Result<DeliveryOutcome, ConnectorError> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.rings.push((endpoint.clone(), doorbell.get().clone()));
+        let listener_tx = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.rings.push((endpoint.clone(), doorbell.get().clone()));
+            guard.listeners.remove(endpoint).map(|(_, _, tx)| tx)
+        };
+        if let Some(tx) = listener_tx {
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            if tx
+                .send(ListenerWake::Doorbell {
+                    bell: doorbell,
+                    accept: Box::new(move |ok| {
+                        let _ = ack_tx.send(ok);
+                    }),
+                })
+                .is_ok()
+                && matches!(ack_rx.await, Ok(true))
+            {
+                return Ok(DeliveryOutcome::Delivered { native_turn: None });
+            }
+        }
         Ok(DeliveryOutcome::Delivered { native_turn: None })
     }
 
@@ -1010,6 +1038,54 @@ impl Endpoints for FakeEndpoints {
 
     fn changes(&self) -> BoxStream<'static, EndpointId> {
         Box::pin(stream::empty())
+    }
+
+    async fn attach_listener(
+        &self,
+        endpoint: &EndpointId,
+        _peer: Option<Pid>,
+        kind: ListenerKind,
+    ) -> Result<LiveListener, ConnectorError> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let id = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.next_listener += 1;
+            let id = ListenerId(guard.next_listener);
+            if let Some((_, _, prev)) = guard.listeners.insert(endpoint.clone(), (id, kind, tx)) {
+                let _ = prev.send(ListenerWake::Superseded);
+            }
+            id
+        };
+        let inner = Arc::clone(&self.inner);
+        let ep = endpoint.clone();
+        let wakes = Box::pin(stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        Ok(LiveListener::new(id, wakes, move || {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .listeners
+                .get(&ep)
+                .is_some_and(|(cur, _, _)| *cur == id)
+            {
+                guard.listeners.remove(&ep);
+            }
+        }))
+    }
+
+    async fn wake_path(&self, endpoint: &EndpointId) -> WakePath {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .endpoints
+            .iter()
+            .any(|e| e.id == *endpoint && e.wakes_by_itself)
+        {
+            WakePath::Native
+        } else if guard.listeners.contains_key(endpoint) {
+            WakePath::Listening
+        } else {
+            WakePath::NextTurn
+        }
     }
 }
 
@@ -1238,6 +1314,16 @@ impl FakeProcessInspector {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(pid, env);
+    }
+    pub fn remove(&self, pid: Pid) {
+        self.processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
+        self.envs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
     }
 }
 

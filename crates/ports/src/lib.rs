@@ -12,7 +12,7 @@ use std::sync::Arc;
 use agentchat_connector_api::{
     BoxStream, ConnectorError, DeliveryOutcome, RingMode, SessionContext, VerifiedCompatFeed,
 };
-use agentchat_ipc_contract::ShimContext;
+use agentchat_ipc_contract::{ListenerKind, ShimContext, WakePath};
 use agentchat_platform_api::Pid;
 use agentchat_policy::{
     Cleared, Doorbell, GrantSnapshot, HeldRecord, HoldReason, InboundDelivery, OutboundMessage,
@@ -168,6 +168,67 @@ pub struct EndpointSummary {
     pub repo_root: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ListenerId(pub u64);
+
+pub enum ListenerWake {
+    /// Ladder selected this listener (Law L6: ONLY `Cleared<Doorbell>`).
+    /// Call `accept(true)` once delivered to client, `accept(false)` if pre-write unavailable.
+    Doorbell {
+        bell: Cleared<Doorbell>,
+        accept: Box<dyn FnOnce(bool) + Send>,
+    },
+    Superseded,
+}
+
+impl fmt::Debug for ListenerWake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Doorbell { bell, .. } => f
+                .debug_struct("ListenerWake::Doorbell")
+                .field("bell", bell)
+                .finish_non_exhaustive(),
+            Self::Superseded => f.write_str("ListenerWake::Superseded"),
+        }
+    }
+}
+
+pub struct LiveListener {
+    pub id: ListenerId,
+    pub wakes: BoxStream<'static, ListenerWake>,
+    detach: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl fmt::Debug for LiveListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveListener")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LiveListener {
+    pub fn new(
+        id: ListenerId,
+        wakes: BoxStream<'static, ListenerWake>,
+        detach: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            id,
+            wakes,
+            detach: Some(Box::new(detach)),
+        }
+    }
+}
+
+impl Drop for LiveListener {
+    fn drop(&mut self) {
+        if let Some(detach) = self.detach.take() {
+            detach();
+        }
+    }
+}
+
 #[async_trait]
 pub trait Endpoints: Send + Sync {
     async fn list(&self) -> Vec<EndpointSummary>;
@@ -190,6 +251,21 @@ pub trait Endpoints: Send + Sync {
     ) -> Result<SessionContext, ConnectorError>;
     async fn apply_compat_feed(&self, feed: &VerifiedCompatFeed) -> Result<(), ConnectorError>;
     fn changes(&self) -> BoxStream<'static, EndpointId>;
+
+    async fn attach_listener(
+        &self,
+        endpoint: &EndpointId,
+        peer: Option<Pid>,
+        kind: ListenerKind,
+    ) -> Result<LiveListener, ConnectorError> {
+        let _ = (endpoint, peer, kind);
+        Err(ConnectorError::NotImplemented("attach_listener"))
+    }
+
+    async fn wake_path(&self, endpoint: &EndpointId) -> WakePath {
+        let _ = endpoint;
+        WakePath::NextTurn
+    }
 }
 
 // --- Directory (Server Control Plane REST Client) ---

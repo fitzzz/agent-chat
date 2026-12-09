@@ -538,9 +538,13 @@ impl Engine {
                     received_at: now,
                 },
                 is_note: false,
+                lease: None,
+                nudged: false,
+                last_ring_floor: false,
             });
         }
         self.persist_leases().await;
+        self.persist_inbox().await;
         self.record_activity(
             ActivityEventKind::OwnerApproved,
             "Approved a request for your live session.",
@@ -554,11 +558,24 @@ impl Engine {
             return Err(EngineError::Internal("doorbell refused".to_string()));
         };
         let outcome = self.ring_with_ledger(&task, &record.endpoint, bell).await?;
+        let wake = self.endpoint_wake_path(Some(&record.endpoint)).await;
+        if outcome == agentchat_connector_api::DeliveryOutcome::Queued
+            && wake == agentchat_ipc_contract::WakePath::NextTurn
+        {
+            {
+                let mut st = self.state();
+                if let Some(entry) = st.inbox.iter_mut().rev().find(|e| {
+                    e.endpoint.as_ref() == Some(&record.endpoint) && e.item.ticket == task
+                }) {
+                    entry.last_ring_floor = true;
+                }
+            }
+            self.persist_inbox().await;
+        }
         Ok(DecideOutcome::RangLive {
             delivered: matches!(
                 outcome,
                 agentchat_connector_api::DeliveryOutcome::Delivered { .. }
-                    | agentchat_connector_api::DeliveryOutcome::Queued
             ),
             uncertain: outcome == agentchat_connector_api::DeliveryOutcome::Uncertain,
         })

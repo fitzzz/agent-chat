@@ -68,6 +68,7 @@ impl Engine {
         self.load_rate_state().await;
         self.load_outbox_meta().await;
         self.load_outbound_tickets().await;
+        self.load_inbox().await;
         if let Ok(Some(url)) = self
             .inner
             .platform

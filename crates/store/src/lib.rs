@@ -1286,8 +1286,8 @@ impl SqliteInner {
             .execute(
                 "INSERT INTO tasks (id, state, reason, reply_ct, reply_nonce) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(id) DO UPDATE SET state = excluded.state, reason = excluded.reason,
-                                               reply_ct = excluded.reply_ct,
-                                               reply_nonce = excluded.reply_nonce",
+                                               reply_ct = COALESCE(excluded.reply_ct, tasks.reply_ct),
+                                               reply_nonce = COALESCE(excluded.reply_nonce, tasks.reply_nonce)",
                 params![task.as_str(), state_sql, reason_sql, reply_ct, reply_nonce],
             )
             .map_err(sql_err)?;
@@ -1863,5 +1863,26 @@ mod tests {
             worker_tid, caller_tid,
             "SQLite work must run on a blocking pool thread, not the Tokio runtime thread"
         );
+    }
+
+    #[tokio::test]
+    async fn task_set_without_reply_preserves_existing_reply_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("tasks.db"), [0x77; 32]).unwrap();
+        let tk = TaskId::from_timestamp_and_random(1, [2; 10]);
+
+        store
+            .task_set(&tk, TaskState::Completed, None, Some("answer"))
+            .await
+            .unwrap();
+        store
+            .task_set(&tk, TaskState::DeliveryUncertain, None, None)
+            .await
+            .unwrap();
+
+        let (state, reason, reply) = store.task_get(&tk).await.unwrap().unwrap();
+        assert_eq!(state, TaskState::DeliveryUncertain);
+        assert_eq!(reason, None);
+        assert_eq!(reply.as_deref(), Some("answer"));
     }
 }

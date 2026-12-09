@@ -4,6 +4,7 @@
 //! `agentchatd` over local IPC; approvals require an interactive terminal and a typed
 //! confirmation code.
 
+mod clients;
 mod commands;
 mod confirm;
 mod fixtures;
@@ -63,10 +64,25 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Connect this device to your team server.
+    /// Connect this device to your team server, or configure an MCP client harness.
     Setup {
         #[arg(long)]
         server: Option<String>,
+        /// Configure an MCP client (`auto`, `agy`, `claude`, `codex`, `opencode`, `cursor`, `zed`, `gemini`).
+        #[arg(long)]
+        client: Option<String>,
+        /// Opt in to Claude Code's experimental channel push (`--claude-channel`).
+        #[arg(long)]
+        claude_channel: bool,
+        /// Write workspace-local config when supported (for example `.agents/mcp_config.json` for `agy`).
+        #[arg(long)]
+        workspace: bool,
+        /// Show the planned config edits without modifying any files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove Agent Chat's entries from the client configuration.
+        #[arg(long)]
+        remove: bool,
     },
     /// Show whether Agent Chat is running and connected.
     Status,
@@ -143,7 +159,27 @@ enum DevCommand {
 async fn run(cli: Cli) -> Result<(), CliError> {
     let target = || Target::resolve(cli.endpoint.as_deref());
     match cli.command {
-        Command::Setup { server } => commands::setup(&target()?, server).await,
+        Command::Setup {
+            server,
+            client,
+            claude_channel,
+            workspace,
+            dry_run,
+            remove,
+        } => {
+            commands::setup(
+                &target()?,
+                server,
+                client,
+                clients::ClientSetupOptions {
+                    claude_channel,
+                    workspace,
+                    dry_run,
+                    remove,
+                },
+            )
+            .await
+        }
         Command::Status => commands::status(&target()?).await,
         Command::Sessions => commands::sessions(&target()?).await,
         Command::Share { title, mode, paths } => {
@@ -277,6 +313,22 @@ mod tests {
             hook.command,
             Command::Hook { ref harness, ref event }
                 if harness == "claude" && event == "PreToolUse"
+        ));
+        let setup_client =
+            Cli::try_parse_from(["agentchat", "setup", "--client", "agy", "--dry-run"]).unwrap();
+        assert!(matches!(
+            setup_client.command,
+            Command::Setup {
+                client: Some(ref c),
+                dry_run: true,
+                ..
+            } if c == "agy"
+        ));
+        let connect_cmd =
+            Cli::try_parse_from(["agentchat", "connect", "agentchat://share/abc#key"]).unwrap();
+        assert!(matches!(
+            connect_cmd.command,
+            Command::Connect { ref url } if url == "agentchat://share/abc#key"
         ));
     }
 }

@@ -12,13 +12,14 @@ Sections and items are ordered by descending importance. Scores run `1–10` (`R
 
 | Capability | Score | Ramp | Linux | macOS | Windows | Verification Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| Send/receive structured messages with active Claude Code sessions | 10 | Ramp 1 | Planned | Planned | Planned | Discovery |
-| Send/receive structured messages with active Codex app-server sessions | 10 | Ramp 1 | Planned | Planned | Planned | Discovery |
-| Send/receive structured messages with active Herdr (`herdr-app`/`hc`) sessions | 10 | Ramp 1 | Planned | Planned | Planned | Discovery |
-| Send/receive structured messages with active Paseo sessions | 9 | Ramp 1 | Planned | Planned | Planned | Discovery |
-| Normalized thread/transcript history read across harnesses | 8 | Ramp 1 | Planned | Planned | Planned | Discovery |
-| Upstream harness provider daily/nightly + on-demand schema sync | 8 | Ramp 1 | Planned | Planned | Planned | Discovery |
-| Additional popular coding harnesses (Cursor, OpenCode, Pi, etc.) | 7 | Ramp 1 | Planned | Planned | Planned | Discovery |
+| Live cross-client 2-way MCP wakeup (SEP-2663 Tasks, `--park background`, opt-in `--claude-channel`, `mcp.wait`/`mcp.ack`) | 10 | Ramp 1 | Implemented | Implemented | Implemented | Automated (Hermetic) |
+| Send/receive structured messages with active Claude Code sessions | 10 | Ramp 1 | Implemented | Implemented | Planned | Automated (Hermetic) |
+| Send/receive structured messages with active Codex app-server sessions | 10 | Ramp 1 | Implemented | Implemented | Planned | Automated (Hermetic) |
+| Send/receive structured messages with active Herdr (`herdr-app`/`hc`) sessions | 10 | Ramp 1 | Implemented | Implemented | Planned | Automated (Hermetic) |
+| Send/receive structured messages with active Paseo sessions | 9 | Ramp 1 | Implemented | Implemented | Planned | Automated (Hermetic) |
+| Normalized thread/transcript history read across harnesses | 8 | Ramp 1 | Implemented | Implemented | Planned | Automated (Hermetic) |
+| Upstream harness provider daily/nightly + on-demand schema sync | 8 | Ramp 1 | Implemented | Implemented | Planned | Automated (Hermetic) |
+| Additional popular coding harnesses (Antigravity, Cursor, OpenCode, Zed, Gemini CLI, etc.) | 7 | Ramp 1 | Implemented | Implemented | Implemented | Automated (Hermetic) |
 
 ## 2. Security, Privacy & Cross-Agent Policy Enforcement
 
