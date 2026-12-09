@@ -1,0 +1,18 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+disallowed-types = [
+  { path = "std::os::unix::net::UnixStream", reason = "OS-specific — use platform-api LocalIpc", allow-invalid = true },
+  { path = "std::os::unix::net::UnixListener", reason = "OS-specific — use platform-api LocalIpc", allow-invalid = true },
+  { path = "tokio::net::UnixStream", reason = "OS-specific — use platform-api LocalIpc", allow-invalid = true },
+  { path = "tokio::net::UnixListener", reason = "OS-specific — use platform-api LocalIpc", allow-invalid = true },
+  { path = "tokio::net::windows::named_pipe::NamedPipeServer", reason = "OS-specific — use platform-api LocalIpc", allow-invalid = true },
+  { path = "std::time::SystemTime", reason = "Read time via ports::Clock for determinism" },
+  { path = "std::time::Instant", reason = "Use ports::Clock (adapters opt out with #[allow(..., reason = ...)])" },
+]
+disallowed-methods = [
+  { path = "std::env::set_var", reason = "Unsafe in Edition 2024; pass typed config" },
+  { path = "std::env::remove_var", reason = "Unsafe in Edition 2024" },
+  { path = "std::process::exit", reason = "Only apps/*/src/main.rs may exit via ExitCode" },
+  { path = "std::env::vars", reason = "Use allowlisted env keys via ProcessInspector or ShimContext" },
+]

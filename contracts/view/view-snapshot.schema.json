@@ -1,0 +1,572 @@
+{
+  "$defs": {
+    "ActionButton": {
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "style": {
+          "$ref": "#/$defs/ActionStyle"
+        },
+        "token": {
+          "$ref": "#/$defs/ActionToken"
+        }
+      },
+      "required": [
+        "label",
+        "style",
+        "token"
+      ],
+      "type": "object"
+    },
+    "ActionStyle": {
+      "enum": [
+        "primary",
+        "secondary",
+        "danger",
+        "subtle"
+      ],
+      "type": "string"
+    },
+    "ActionToken": {
+      "description": "HMAC(view_key, rev || target || intent) — rejects stale or forged UI clicks.",
+      "type": "string"
+    },
+    "ActivityItem": {
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AnsweringMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "peer_display": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "redactions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "summary",
+        "redactions",
+        "at"
+      ],
+      "type": "object"
+    },
+    "ActivityView": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/ActivityItem"
+          },
+          "type": "array"
+        },
+        "paused": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "items",
+        "paused"
+      ],
+      "type": "object"
+    },
+    "AnsweringMode": {
+      "description": "`Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).",
+      "enum": [
+        "ask_me_first",
+        "shared_context_only",
+        "read_only_side_helper"
+      ],
+      "type": "string"
+    },
+    "ApprovalCard": {
+      "properties": {
+        "choices": {
+          "items": {
+            "$ref": "#/$defs/ActionButton"
+          },
+          "type": "array"
+        },
+        "draft": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from_display": {
+          "type": "string"
+        },
+        "from_verified": {
+          "type": "boolean"
+        },
+        "hold": {
+          "$ref": "#/$defs/HoldId"
+        },
+        "intent": {
+          "$ref": "#/$defs/Intent"
+        },
+        "received_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "risk_chips": {
+          "items": {
+            "$ref": "#/$defs/RiskChip"
+          },
+          "type": "array"
+        },
+        "session_title": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "why_held": {
+          "$ref": "#/$defs/HoldReason"
+        }
+      },
+      "required": [
+        "hold",
+        "from_display",
+        "from_verified",
+        "session_title",
+        "intent",
+        "why_held",
+        "text",
+        "choices",
+        "received_at"
+      ],
+      "type": "object"
+    },
+    "ApprovalsView": {
+      "properties": {
+        "empty_message": {
+          "type": "string"
+        },
+        "waiting": {
+          "items": {
+            "$ref": "#/$defs/ApprovalCard"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "waiting",
+        "empty_message"
+      ],
+      "type": "object"
+    },
+    "ConnectionState": {
+      "enum": [
+        "connected",
+        "direct_lan",
+        "relay_only",
+        "reconnecting",
+        "disconnected"
+      ],
+      "type": "string"
+    },
+    "HoldId": {
+      "description": "Owner approval hold identifier (`hd_<ULID>`).",
+      "type": "string"
+    },
+    "HoldReason": {
+      "enum": [
+        "intent_requires_owner",
+        "sensitive_content",
+        "needs_private_context",
+        "loop_breaker",
+        "draft_needs_review",
+        "ask_me_first_mode",
+        "paused",
+        "budget_exceeded"
+      ],
+      "type": "string"
+    },
+    "Intent": {
+      "enum": [
+        "ask",
+        "inform",
+        "request_action",
+        "handoff"
+      ],
+      "type": "string"
+    },
+    "RiskChip": {
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "severe": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "label",
+        "severe"
+      ],
+      "type": "object"
+    },
+    "SessionRow": {
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "runs_in": {
+          "type": "string"
+        },
+        "shared": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SharedState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "wakes_by_itself": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "key",
+        "title",
+        "runs_in",
+        "wakes_by_itself"
+      ],
+      "type": "object"
+    },
+    "SessionsView": {
+      "properties": {
+        "headline": {
+          "type": "string"
+        },
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/SessionRow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "headline",
+        "sessions"
+      ],
+      "type": "object"
+    },
+    "SettingRequestBanner": {
+      "properties": {
+        "accept_token": {
+          "$ref": "#/$defs/ActionToken"
+        },
+        "decline_token": {
+          "$ref": "#/$defs/ActionToken"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "summary",
+        "accept_token",
+        "decline_token"
+      ],
+      "type": "object"
+    },
+    "SetupView": {
+      "oneOf": [
+        {
+          "properties": {
+            "default_url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "step": {
+              "const": "enter_server",
+              "type": "string"
+            }
+          },
+          "required": [
+            "step"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "step": {
+              "const": "confirm_in_browser",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "step",
+            "url",
+            "code"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "account": {
+              "type": "string"
+            },
+            "device_fp": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "step": {
+              "const": "ready",
+              "type": "string"
+            }
+          },
+          "required": [
+            "step",
+            "account",
+            "server",
+            "device_fp"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SharedSessionId": {
+      "description": "Explicitly shared session identifier (`ss_<ULID>`).",
+      "type": "string"
+    },
+    "SharedState": {
+      "properties": {
+        "active_grants": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mode": {
+          "$ref": "#/$defs/AnsweringMode"
+        },
+        "session": {
+          "$ref": "#/$defs/SharedSessionId"
+        },
+        "share_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "session",
+        "mode",
+        "active_grants"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "UTC milliseconds since Unix epoch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "Tone": {
+      "enum": [
+        "idle",
+        "needs_attention",
+        "paused",
+        "offline",
+        "problem"
+      ],
+      "type": "string"
+    },
+    "TrayView": {
+      "properties": {
+        "actions": {
+          "items": {
+            "$ref": "#/$defs/ActionButton"
+          },
+          "type": "array"
+        },
+        "connection": {
+          "$ref": "#/$defs/ConnectionState"
+        },
+        "headline": {
+          "type": "string"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/SessionRow"
+          },
+          "type": "array"
+        },
+        "setting_requests": {
+          "items": {
+            "$ref": "#/$defs/SettingRequestBanner"
+          },
+          "type": "array"
+        },
+        "tone": {
+          "$ref": "#/$defs/Tone"
+        },
+        "waiting": {
+          "items": {
+            "$ref": "#/$defs/ApprovalCard"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "headline",
+        "tone",
+        "waiting",
+        "sessions",
+        "paused",
+        "connection",
+        "actions"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "properties": {
+        "screen": {
+          "const": "tray",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/TrayView"
+        }
+      },
+      "required": [
+        "screen",
+        "state"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "screen": {
+          "const": "setup",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/SetupView"
+        }
+      },
+      "required": [
+        "screen",
+        "state"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "screen": {
+          "const": "sessions",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionsView"
+        }
+      },
+      "required": [
+        "screen",
+        "state"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "screen": {
+          "const": "approvals",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/ApprovalsView"
+        }
+      },
+      "required": [
+        "screen",
+        "state"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "screen": {
+          "const": "activity",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/ActivityView"
+        }
+      },
+      "required": [
+        "screen",
+        "state"
+      ],
+      "type": "object"
+    }
+  ],
+  "properties": {
+    "rev": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "v": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "v",
+    "rev"
+  ],
+  "title": "ViewSnapshot",
+  "type": "object"
+}

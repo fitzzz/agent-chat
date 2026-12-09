@@ -1,0 +1,520 @@
+{
+  "$defs": {
+    "AnsweredBy": {
+      "enum": [
+        "shared_context",
+        "side_helper",
+        "live_session",
+        "human"
+      ],
+      "type": "string"
+    },
+    "AnsweringMode": {
+      "description": "`Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).",
+      "enum": [
+        "ask_me_first",
+        "shared_context_only",
+        "read_only_side_helper"
+      ],
+      "type": "string"
+    },
+    "B64": {
+      "description": "Unpadded base64url bytes in JSON; `Debug` prints byte length only.",
+      "type": "string"
+    },
+    "CipherSuite": {
+      "enum": [
+        "x25519-hkdfsha256-chacha20poly1305",
+        "xwing-sha256-chacha20poly1305"
+      ],
+      "type": "string"
+    },
+    "ContentRef": {
+      "oneOf": [
+        {
+          "properties": {
+            "commit": {
+              "type": "string"
+            },
+            "lines": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "remote_hash": {
+              "type": "string"
+            },
+            "type": {
+              "const": "repo_path",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "remote_hash",
+            "commit",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/NoteId"
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "const": "note",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "title"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "url",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Control": {
+      "oneOf": [
+        {
+          "properties": {
+            "control": {
+              "const": "receipt",
+              "type": "string"
+            },
+            "of": {
+              "$ref": "#/$defs/EnvelopeId"
+            }
+          },
+          "required": [
+            "control",
+            "of"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "control": {
+              "const": "share_redeem",
+              "type": "string"
+            },
+            "device_keys": {
+              "$ref": "#/$defs/DevicePublicKeys"
+            },
+            "proof": {
+              "$ref": "#/$defs/B64"
+            },
+            "share": {
+              "$ref": "#/$defs/ShareId"
+            }
+          },
+          "required": [
+            "control",
+            "share",
+            "device_keys",
+            "proof"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "control": {
+              "const": "share_accept",
+              "type": "string"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "proof": {
+              "$ref": "#/$defs/B64"
+            },
+            "session": {
+              "$ref": "#/$defs/SharedSessionId"
+            },
+            "share": {
+              "$ref": "#/$defs/ShareId"
+            }
+          },
+          "required": [
+            "control",
+            "share",
+            "grant",
+            "session",
+            "proof"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "control": {
+              "const": "grant_revoked",
+              "type": "string"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            }
+          },
+          "required": [
+            "control",
+            "grant"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DevicePublicKeys": {
+      "properties": {
+        "agree": {
+          "$ref": "#/$defs/B64"
+        },
+        "kem_cert_sig": {
+          "$ref": "#/$defs/B64"
+        },
+        "kem_key_id": {
+          "$ref": "#/$defs/KemKeyId"
+        },
+        "kem_not_after": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "sign": {
+          "$ref": "#/$defs/B64"
+        },
+        "suite": {
+          "$ref": "#/$defs/CipherSuite"
+        }
+      },
+      "required": [
+        "sign",
+        "kem_key_id",
+        "agree",
+        "suite",
+        "kem_cert_sig",
+        "kem_not_after"
+      ],
+      "type": "object"
+    },
+    "EnvelopeId": {
+      "description": "Wire envelope identifier (`env_<ULID>`).",
+      "type": "string"
+    },
+    "GrantId": {
+      "description": "Peer grant identifier (`gr_<ULID>`).",
+      "type": "string"
+    },
+    "Intent": {
+      "enum": [
+        "ask",
+        "inform",
+        "request_action",
+        "handoff"
+      ],
+      "type": "string"
+    },
+    "KemKeyId": {
+      "description": "Rotatable HPKE KEM key identifier (`kem_<ULID>`).",
+      "type": "string"
+    },
+    "NoteId": {
+      "description": "Published shared note identifier (`nt_<ULID>`).",
+      "type": "string"
+    },
+    "Provenance": {
+      "properties": {
+        "answered_by": {
+          "$ref": "#/$defs/AnsweredBy"
+        },
+        "as_of": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "binding_generation": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AnsweringMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "needs_owner": {
+          "type": "boolean"
+        },
+        "redactions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/ContentRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "answered_by",
+        "as_of",
+        "needs_owner",
+        "redactions",
+        "binding_generation"
+      ],
+      "type": "object"
+    },
+    "ReasonCode": {
+      "description": "Deliberately coarse to eliminate existence oracles.",
+      "enum": [
+        "policy_denied",
+        "not_authorized",
+        "rate_limited",
+        "expired",
+        "unavailable",
+        "held_for_owner",
+        "too_large",
+        "unsupported_version"
+      ],
+      "type": "string"
+    },
+    "Reply": {
+      "properties": {
+        "provenance": {
+          "$ref": "#/$defs/Provenance"
+        },
+        "refs": {
+          "items": {
+            "$ref": "#/$defs/ContentRef"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "provenance"
+      ],
+      "type": "object"
+    },
+    "Request": {
+      "properties": {
+        "intent": {
+          "$ref": "#/$defs/Intent"
+        },
+        "refs": {
+          "items": {
+            "$ref": "#/$defs/ContentRef"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "intent",
+        "text"
+      ],
+      "type": "object"
+    },
+    "ShareId": {
+      "description": "Share link identifier (`sh_<ULID>`).",
+      "type": "string"
+    },
+    "SharedSessionId": {
+      "description": "Explicitly shared session identifier (`ss_<ULID>`).",
+      "type": "string"
+    },
+    "StatusUpdate": {
+      "properties": {
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/TaskState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "TaskId": {
+      "description": "Asynchronous ticket identifier (`tk_<ULID>`, A2A Task.id).",
+      "type": "string"
+    },
+    "TaskState": {
+      "enum": [
+        "submitted",
+        "working",
+        "input_required",
+        "auth_required",
+        "completed",
+        "rejected",
+        "canceled",
+        "failed",
+        "delivery_uncertain"
+      ],
+      "type": "string"
+    },
+    "ThreadId": {
+      "description": "Conversation thread identifier (`th_<ULID>`, A2A contextId).",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "UTC milliseconds since Unix epoch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Plaintext payload (A2A v1.0 aligned). Exists ONLY on the two endpoint devices.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Request",
+      "properties": {
+        "kind": {
+          "const": "request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/Reply",
+      "properties": {
+        "kind": {
+          "const": "reply",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/StatusUpdate",
+      "properties": {
+        "kind": {
+          "const": "status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/Control",
+      "properties": {
+        "kind": {
+          "const": "control",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    }
+  ],
+  "properties": {
+    "binding_generation": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "hops": {
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "seq": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "target": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SharedSessionId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "task": {
+      "$ref": "#/$defs/TaskId"
+    },
+    "thread": {
+      "$ref": "#/$defs/ThreadId"
+    }
+  },
+  "required": [
+    "thread",
+    "task",
+    "seq",
+    "hops",
+    "binding_generation"
+  ],
+  "title": "EnvelopeBody",
+  "type": "object"
+}

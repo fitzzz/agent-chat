@@ -1,0 +1,15 @@
+schema = 1
+id = "codex"
+name = "Codex (app-server)"
+version = "0.1.0"
+role = "agent"
+max_capabilities = ["discover", "report_state", "wake_idle", "note_no_wake", "correlate_reply", "read_context", "fork_read_only"]
+
+[runtime]
+kind = "builtin"
+
+[[rungs]]
+id = "codex-app-server"
+door = "local_socket"
+priority = 10
+capabilities = ["discover", "report_state", "wake_idle", "note_no_wake", "correlate_reply", "read_context", "fork_read_only"]

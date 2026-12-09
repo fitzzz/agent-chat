@@ -1,0 +1,16 @@
+schema = 1
+id = "t3code"
+name = "T3 Code"
+version = "0.1.0"
+role = "host"
+max_capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn", "read_context"]
+
+[runtime]
+kind = "builtin"
+
+[[rungs]]
+id = "t3code-ws"
+door = "host_rpc"
+priority = 10
+preview = true
+capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn", "read_context"]

@@ -1,0 +1,545 @@
+#![forbid(unsafe_code)]
+
+//! Frozen Ring-1 hexagonal ports consumed exclusively by `agentchat-engine` (Law L4) and
+//! implemented by Ring-2 adapters (`store`, `transport`, `transport-iroh`, `server-client`,
+//! `connector-host`, `answering`, and `testkit` doubles).
+
+use core::fmt;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use agentchat_connector_api::{
+    BoxStream, ConnectorError, DeliveryOutcome, RingMode, SessionContext, VerifiedCompatFeed,
+};
+use agentchat_ipc_contract::ShimContext;
+use agentchat_platform_api::Pid;
+use agentchat_policy::{
+    Cleared, Doorbell, GrantSnapshot, HeldRecord, HoldReason, InboundDelivery, OutboundMessage,
+    QuietNote, Receipt,
+};
+use agentchat_protocol::{
+    AnsweringMode, ContentRef, DeviceAddr, DeviceId, DevicePublicKeys, EnvelopeId, GrantId, HoldId,
+    Intent, NoteId, ParticipantId, ReasonCode, SealedEnvelope, ShareId, SharedSessionId, TaskId,
+    TaskState, Timestamp, TrustLevel,
+};
+use agentchat_server_contract::{
+    ActivityEventDto, CreateShareRequest, DeviceLoginPollRequest, DeviceLoginPollResponse,
+    DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord, DirectoryParticipant,
+    PeerPresence, PresenceUpdate, RedeemShareRequest, RedeemShareResponse, ServerInfo,
+    SettingRequestDto, ShareRecord, SignedConnectorFeedDto, UpdateDeviceKeysRequest,
+};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+// --- Clock & Entropy ---
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+}
+
+pub trait Entropy: Send + Sync {
+    fn fill(&self, dst: &mut [u8]);
+}
+
+// --- Transport Link ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    Direct,
+    Relay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reachability {
+    Online,
+    Degraded,
+    Offline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    DeliveredLive,
+    QueuedOffline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AckToken {
+    pub link: LinkKind,
+    pub cursor: u64,
+    pub envelope_id: EnvelopeId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Incoming {
+    pub envelope: SealedEnvelope,
+    pub ack: AckToken,
+    pub received_via: LinkKind,
+}
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum LinkError {
+    #[error("peer unreachable: {0}")]
+    Unreachable(String),
+    #[error("connection timed out")]
+    Timeout,
+    #[error("peer rejected envelope: {0:?}")]
+    Rejected(ReasonCode),
+    #[error("transport I/O error: {0}")]
+    Io(String),
+    #[error("not yet implemented ({0})")]
+    NotImplemented(&'static str),
+}
+
+#[async_trait]
+pub trait Link: Send + Sync {
+    fn kind(&self) -> LinkKind;
+    async fn reachability(&self, peer: &DeviceAddr) -> Reachability;
+    async fn send(
+        &self,
+        to: &DeviceAddr,
+        envelope: &SealedEnvelope,
+    ) -> Result<Disposition, LinkError>;
+    fn incoming(&self) -> BoxStream<'static, Incoming>;
+    async fn ack(&self, token: AckToken) -> Result<(), LinkError>;
+    async fn update_peer_candidates(
+        &self,
+        peer: &DeviceAddr,
+        transport_key: Option<&[u8]>,
+        candidates: &[String],
+    ) -> Result<(), LinkError>;
+}
+
+// --- Endpoints (SessionGraph + ConnectorHost) ---
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EndpointId(pub String);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointSummary {
+    pub id: EndpointId,
+    pub title: String,
+    pub runs_in: String,
+    pub connector_id: String,
+    pub wakes_by_itself: bool,
+    pub cwd: Option<PathBuf>,
+    pub repo_root: Option<PathBuf>,
+}
+
+#[async_trait]
+pub trait Endpoints: Send + Sync {
+    async fn list(&self) -> Vec<EndpointSummary>;
+    async fn bind_client(&self, peer: Option<Pid>, shim: &ShimContext) -> Option<EndpointId>;
+    async fn ring(
+        &self,
+        endpoint: &EndpointId,
+        doorbell: Cleared<Doorbell>,
+        mode: RingMode,
+    ) -> Result<DeliveryOutcome, ConnectorError>;
+    async fn note(
+        &self,
+        endpoint: &EndpointId,
+        note: Cleared<QuietNote>,
+    ) -> Result<DeliveryOutcome, ConnectorError>;
+    async fn context(
+        &self,
+        endpoint: &EndpointId,
+        max_bytes: usize,
+    ) -> Result<SessionContext, ConnectorError>;
+    async fn apply_compat_feed(&self, feed: &VerifiedCompatFeed) -> Result<(), ConnectorError>;
+    fn changes(&self) -> BoxStream<'static, EndpointId>;
+}
+
+// --- Directory (Server Control Plane REST Client) ---
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum DirectoryError {
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("validation failed: {0}")]
+    Validation(String),
+    #[error("network error: {0}")]
+    Network(String),
+    #[error("not yet implemented ({0})")]
+    NotImplemented(&'static str),
+}
+
+#[async_trait]
+pub trait Directory: Send + Sync {
+    async fn server_info(&self) -> Result<ServerInfo, DirectoryError>;
+    async fn start_device_login(
+        &self,
+        req: &DeviceLoginStartRequest,
+    ) -> Result<DeviceLoginStartResponse, DirectoryError>;
+    async fn poll_device_login(
+        &self,
+        req: &DeviceLoginPollRequest,
+    ) -> Result<DeviceLoginPollResponse, DirectoryError>;
+    async fn update_device_keys(&self, req: &UpdateDeviceKeysRequest)
+    -> Result<(), DirectoryError>;
+    async fn find_participants(
+        &self,
+        query: &str,
+    ) -> Result<Vec<DirectoryParticipant>, DirectoryError>;
+    async fn devices(
+        &self,
+        participant: &ParticipantId,
+    ) -> Result<Vec<DeviceRecord>, DirectoryError>;
+    async fn create_share(&self, req: &CreateShareRequest) -> Result<ShareRecord, DirectoryError>;
+    async fn get_share(&self, share: &ShareId) -> Result<ShareRecord, DirectoryError>;
+    async fn redeem_share(
+        &self,
+        share: &ShareId,
+        req: &RedeemShareRequest,
+    ) -> Result<RedeemShareResponse, DirectoryError>;
+    async fn revoke_share(&self, share: &ShareId) -> Result<(), DirectoryError>;
+    async fn publish_presence(&self, update: &PresenceUpdate) -> Result<(), DirectoryError>;
+    async fn fetch_presence(
+        &self,
+        participant: &ParticipantId,
+    ) -> Result<Vec<PeerPresence>, DirectoryError>;
+    async fn fetch_setting_requests(&self) -> Result<Vec<SettingRequestDto>, DirectoryError>;
+    async fn ack_setting_request(&self, id: &str, accepted: bool) -> Result<(), DirectoryError>;
+    async fn post_activity_meta(&self, event: &ActivityEventDto) -> Result<(), DirectoryError>;
+    async fn fetch_connector_feed(&self) -> Result<Option<SignedConnectorFeedDto>, DirectoryError>;
+}
+
+// --- Local Durable Store ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accepted {
+    New,
+    Duplicate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxState {
+    Reserved,
+    Sent,
+    Acknowledged,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxRecord {
+    pub envelope_id: EnvelopeId,
+    pub to: DeviceAddr,
+    pub sealed: SealedEnvelope,
+    pub state: OutboxState,
+    pub attempts: u32,
+    pub next_retry_at: Timestamp,
+    pub expires_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RingAttemptId(pub String);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RingAttemptStatus {
+    Dispatching,
+    Delivered,
+    Queued,
+    Refused,
+    Uncertain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingAttemptRecord {
+    pub id: RingAttemptId,
+    pub task: TaskId,
+    pub endpoint: EndpointId,
+    pub status: RingAttemptStatus,
+    pub started_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedPeerDevice {
+    pub addr: DeviceAddr,
+    pub keys: DevicePublicKeys,
+    pub trust: TrustLevel,
+    pub display_name: String,
+    pub revoked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceivedShareRecord {
+    pub share: ShareId,
+    pub grant: GrantId,
+    pub session: SharedSessionId,
+    pub owner: DeviceAddr,
+    pub owner_display: String,
+    pub title: String,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedSessionRecord {
+    pub id: SharedSessionId,
+    pub endpoint: EndpointId,
+    pub title: String,
+    pub runs_in: String,
+    pub mode: AnsweringMode,
+    pub binding_generation: u32,
+    pub shared_paths: Vec<String>,
+    pub repo_root: Option<PathBuf>,
+    pub stopped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedNote {
+    pub id: NoteId,
+    pub session: SharedSessionId,
+    pub title: String,
+    pub body: String,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantCreate {
+    pub id: GrantId,
+    pub session: SharedSessionId,
+    pub grantee_devices: Vec<DeviceAddr>,
+    pub intents: BTreeSet<Intent>,
+    pub mode: AnsweringMode,
+    pub expires_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum StoreError {
+    #[error("storage I/O error: {0}")]
+    Io(String),
+    #[error("encryption or integrity failure: {0}")]
+    Integrity(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("audit hash-chain tampered at seq {seq}")]
+    AuditTampered { seq: u64 },
+    #[error("not yet implemented ({0})")]
+    NotImplemented(&'static str),
+}
+
+#[async_trait]
+pub trait Store: Send + Sync {
+    async fn outbox_reserve(
+        &self,
+        message: Cleared<OutboundMessage>,
+        to: &DeviceAddr,
+        sealed: &SealedEnvelope,
+        now: Timestamp,
+        expires_at: Timestamp,
+    ) -> Result<(), StoreError>;
+    async fn outbox_set(
+        &self,
+        id: &EnvelopeId,
+        state: OutboxState,
+        attempts: u32,
+        next_retry_at: Timestamp,
+    ) -> Result<(), StoreError>;
+    async fn outbox_due(&self, now: Timestamp) -> Result<Vec<OutboxRecord>, StoreError>;
+
+    async fn inbox_accept(
+        &self,
+        sealed: &SealedEnvelope,
+        envelope_id: &EnvelopeId,
+        now: Timestamp,
+    ) -> Result<Accepted, StoreError>;
+
+    async fn begin_ring_attempt(
+        &self,
+        task: &TaskId,
+        endpoint: &EndpointId,
+        now: Timestamp,
+    ) -> Result<RingAttemptId, StoreError>;
+    async fn finish_ring_attempt(
+        &self,
+        attempt: &RingAttemptId,
+        status: RingAttemptStatus,
+    ) -> Result<(), StoreError>;
+    async fn incomplete_ring_attempts(&self) -> Result<Vec<RingAttemptRecord>, StoreError>;
+
+    async fn put_pinned_device(&self, peer: &PinnedPeerDevice) -> Result<(), StoreError>;
+    async fn get_pinned_device(
+        &self,
+        addr: &DeviceAddr,
+    ) -> Result<Option<PinnedPeerDevice>, StoreError>;
+
+    async fn put_shared_session(&self, session: &SharedSessionRecord) -> Result<(), StoreError>;
+    async fn get_shared_session(
+        &self,
+        id: &SharedSessionId,
+    ) -> Result<Option<SharedSessionRecord>, StoreError>;
+    async fn list_shared_sessions(&self) -> Result<Vec<SharedSessionRecord>, StoreError>;
+
+    async fn grant(&self, id: &GrantId) -> Result<Option<GrantSnapshot>, StoreError>;
+    async fn put_grant(&self, grant: &GrantSnapshot) -> Result<(), StoreError>;
+    async fn revoke_grant(&self, id: &GrantId) -> Result<(), StoreError>;
+    async fn set_mode(
+        &self,
+        session: &SharedSessionId,
+        mode: AnsweringMode,
+    ) -> Result<u32, StoreError>;
+
+    async fn put_received_share(&self, share: &ReceivedShareRecord) -> Result<(), StoreError>;
+    async fn list_received_shares(&self) -> Result<Vec<ReceivedShareRecord>, StoreError>;
+
+    async fn hold_put(&self, id: &HoldId, record: &HeldRecord) -> Result<(), StoreError>;
+    async fn hold_take(&self, id: &HoldId) -> Result<Option<HeldRecord>, StoreError>;
+    async fn hold_list(&self) -> Result<Vec<(HoldId, HeldRecord)>, StoreError>;
+
+    async fn task_set(
+        &self,
+        task: &TaskId,
+        state: TaskState,
+        reason: Option<ReasonCode>,
+        reply_text: Option<&str>,
+    ) -> Result<(), StoreError>;
+    async fn task_get(
+        &self,
+        task: &TaskId,
+    ) -> Result<Option<(TaskState, Option<ReasonCode>, Option<String>)>, StoreError>;
+
+    async fn publish_note(&self, note: &SharedNote) -> Result<(), StoreError>;
+    async fn notes_for_share(
+        &self,
+        session: &SharedSessionId,
+    ) -> Result<Vec<SharedNote>, StoreError>;
+
+    async fn audit_append(&self, receipt: &Receipt) -> Result<[u8; 32], StoreError>;
+    async fn verify_audit_chain(&self) -> Result<u64, StoreError>;
+}
+
+// --- Dual Answering Engine Ports ---
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "readiness", rename_all = "snake_case")]
+pub enum Readiness {
+    Ready,
+    Degraded { reason: String },
+    Unavailable { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoFile {
+    pub rel_path: String,
+    pub content: String,
+    pub commit: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrepMatch {
+    pub rel_path: String,
+    pub line: u32,
+    pub excerpt: String,
+}
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum AnswerError {
+    #[error("worker runtime unavailable: {0}")]
+    Unavailable(String),
+    #[error("sandbox strength insufficient for worker: {0}")]
+    InsufficientSandbox(String),
+    #[error("repository access denied: {0}")]
+    PathDenied(String),
+    #[error("inference error: {0}")]
+    Inference(String),
+    #[error("not yet implemented ({0})")]
+    NotImplemented(&'static str),
+}
+
+#[async_trait]
+pub trait RepoReader: Send + Sync {
+    async fn list(&self) -> Result<Vec<String>, AnswerError>;
+    async fn read(
+        &self,
+        rel_path: &str,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+    ) -> Result<RepoFile, AnswerError>;
+    async fn grep(&self, query: &str, max_matches: usize) -> Result<Vec<GrepMatch>, AnswerError>;
+}
+
+pub struct AnswerScope<'a> {
+    pub session: &'a SharedSessionRecord,
+    pub repo: Arc<dyn RepoReader>,
+    pub notes: &'a [SharedNote],
+    pub session_context: Option<&'a SessionContext>,
+    pub max_tool_calls: u16,
+    pub now: Timestamp,
+}
+
+impl fmt::Debug for AnswerScope<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnswerScope")
+            .field("session", &self.session.id)
+            .field("notes", &self.notes.len())
+            .field("has_context", &self.session_context.is_some())
+            .field("max_tool_calls", &self.max_tool_calls)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnswerOutcome {
+    Draft {
+        text: String,
+        sources: Vec<ContentRef>,
+        emit_quiet_note: bool,
+    },
+    AskOwner {
+        reason: HoldReason,
+        partial: Option<String>,
+    },
+}
+
+#[async_trait]
+pub trait Answerer: Send + Sync {
+    fn mode(&self) -> AnsweringMode;
+    async fn readiness(&self) -> Readiness;
+    async fn answer(
+        &self,
+        delivery: &Cleared<InboundDelivery>,
+        scope: AnswerScope<'_>,
+    ) -> Result<AnswerOutcome, AnswerError>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerJob {
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub allow_read_tools: bool,
+    pub max_tool_calls: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerOutput {
+    pub answer_text: String,
+    pub needs_owner: bool,
+    pub sources: Vec<ContentRef>,
+    pub tool_calls_used: u16,
+}
+
+#[async_trait]
+pub trait WorkerRuntime: Send + Sync {
+    fn id(&self) -> &str;
+    async fn run(
+        &self,
+        job: WorkerJob,
+        repo: Option<Arc<dyn RepoReader>>,
+    ) -> Result<WorkerOutput, AnswerError>;
+}
+
+/// Optional helper alias for consistent `DeviceId` re-export across ports consumers.
+pub type LocalDeviceId = DeviceId;

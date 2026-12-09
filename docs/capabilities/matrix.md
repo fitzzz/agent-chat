@@ -1,9 +1,8 @@
 ---
-read_when: Prioritizing work, checking Linux/macOS/Windows platform parity, or updating capability delivery status
+read_when: Prioritizing work or updating Linux/macOS/Windows capability status
 paths:
   - "docs/capabilities/**"
-checks:
-  - "tools/docs.mjs"
+checks: []
 ---
 # Capability Matrix
 

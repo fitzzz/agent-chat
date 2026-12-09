@@ -1,0 +1,28 @@
+[package]
+name = "agentchat-platform-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.agentchat]
+ring = 3
+
+[lints]
+workspace = true
+
+[features]
+default = []
+daemon = []
+desktop = []
+
+[dependencies]
+agentchat-brand.workspace = true
+agentchat-platform-api.workspace = true
+agentchat-platform-portable.workspace = true
+
+[dev-dependencies]
+agentchat-platform-api = { workspace = true, features = ["conformance"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }

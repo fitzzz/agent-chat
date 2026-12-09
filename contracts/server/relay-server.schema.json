@@ -1,0 +1,179 @@
+{
+  "$defs": {
+    "B64": {
+      "description": "Unpadded base64url bytes in JSON; `Debug` prints byte length only.",
+      "type": "string"
+    },
+    "EnvelopeId": {
+      "description": "Wire envelope identifier (`env_<ULID>`).",
+      "type": "string"
+    },
+    "ReasonCode": {
+      "description": "Deliberately coarse to eliminate existence oracles.",
+      "enum": [
+        "policy_denied",
+        "not_authorized",
+        "rate_limited",
+        "expired",
+        "unavailable",
+        "held_for_owner",
+        "too_large",
+        "unsupported_version"
+      ],
+      "type": "string"
+    },
+    "SealedEnvelope": {
+      "additionalProperties": false,
+      "description": "Outer wire unit carried identically over iroh LAN QUIC, raw WebSocket relay, SSE, and mailbox.",
+      "properties": {
+        "ct": {
+          "$ref": "#/$defs/B64"
+        },
+        "enc": {
+          "$ref": "#/$defs/B64"
+        },
+        "hdr": {
+          "$ref": "#/$defs/B64"
+        },
+        "sig": {
+          "$ref": "#/$defs/B64"
+        }
+      },
+      "required": [
+        "hdr",
+        "enc",
+        "ct",
+        "sig"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "properties": {
+        "nonce": {
+          "$ref": "#/$defs/B64"
+        },
+        "type": {
+          "const": "challenge",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "nonce"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "head": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "ready",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "head"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "cursor": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "envelope": {
+          "$ref": "#/$defs/SealedEnvelope"
+        },
+        "type": {
+          "const": "deliver",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "cursor",
+        "envelope"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/EnvelopeId"
+        },
+        "live": {
+          "type": "boolean"
+        },
+        "type": {
+          "const": "accepted",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "live"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ReasonCode"
+        },
+        "id": {
+          "$ref": "#/$defs/EnvelopeId"
+        },
+        "type": {
+          "const": "rejected",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "code"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "changed",
+          "type": "string"
+        },
+        "what": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "what"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "pong",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "ServerFrame"
+}

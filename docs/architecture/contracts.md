@@ -1,0 +1,25 @@
+---
+read_when: Proposing ICRs or updating frozen Ring 0/1 contracts and schemas
+paths:
+  - "contracts/**"
+checks:
+  - "cargo xtask contracts --check"
+---
+# Frozen Contracts & Interface Change Request (ICR) Protocol
+
+## Frozen Baseline Crates (Law L2)
+
+During parallel WP-1..WP-6 execution, these crates are frozen on `main`:
+- **Ring 0 Contracts:** `agentchat-brand`, `agentchat-protocol`, `agentchat-viewmodel`, `agentchat-ipc-contract`, `agentchat-server-contract`.
+- **Ring 1 Ports & APIs:** `agentchat-platform-api`, `agentchat-connector-api`, `agentchat-ports`.
+- **Ring 2 Doubles & Tooling:** `agentchat-testkit`, `agentchat-xtask`.
+
+Generated schemas live in `contracts/{wire,ipc,server,view,connector}/` and `apps/server/resources/js/types/contracts.d.ts`, verified by `mise run contracts:check`.
+
+## Filing an ICR
+
+If a parallel builder discovers a missing field, variant, or trait method in a frozen crate:
+1. Do **not** edit frozen crates or root manifests on a WP branch.
+2. Create `docs/architecture/icr/WP<n>-<NNN>-<slug>.md` stating the exact Rust diff, affected crates, and rationale.
+3. Unblock locally behind a private shim inside your owned crate so `mise run verify` stays green.
+4. Phase-4 integration applies approved ICRs centrally during merge.

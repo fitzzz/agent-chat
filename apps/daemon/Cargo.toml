@@ -1,0 +1,52 @@
+[package]
+name = "agentchat-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.agentchat]
+ring = 4
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "agentchatd"
+path = "src/main.rs"
+
+[dependencies]
+agentchat-answering.workspace = true
+agentchat-brand.workspace = true
+agentchat-connector-acp.workspace = true
+agentchat-connector-api.workspace = true
+agentchat-connector-claude-code.workspace = true
+agentchat-connector-codex.workspace = true
+agentchat-connector-herdr.workspace = true
+agentchat-connector-host.workspace = true
+agentchat-connector-mcp-baseline.workspace = true
+agentchat-connector-opencode.workspace = true
+agentchat-connector-paseo.workspace = true
+agentchat-connector-t3code.workspace = true
+agentchat-engine.workspace = true
+agentchat-platform-api.workspace = true
+agentchat-ports.workspace = true
+agentchat-server-client.workspace = true
+agentchat-store.workspace = true
+agentchat-transport.workspace = true
+agentchat-transport-iroh.workspace = true
+clap.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+agentchat-platform-linux = { workspace = true, features = ["daemon"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+agentchat-platform-macos = { workspace = true, features = ["daemon"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+agentchat-platform-windows = { workspace = true, features = ["daemon"] }

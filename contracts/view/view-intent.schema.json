@@ -1,0 +1,251 @@
+{
+  "$defs": {
+    "ActionToken": {
+      "description": "HMAC(view_key, rev || target || intent) — rejects stale or forged UI clicks.",
+      "type": "string"
+    },
+    "AnsweringMode": {
+      "description": "`Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).",
+      "enum": [
+        "ask_me_first",
+        "shared_context_only",
+        "read_only_side_helper"
+      ],
+      "type": "string"
+    },
+    "HoldId": {
+      "description": "Owner approval hold identifier (`hd_<ULID>`).",
+      "type": "string"
+    },
+    "OwnerDecision": {
+      "enum": [
+        "approve_live",
+        "approve_side_helper",
+        "approve_shared_files",
+        "send_edited_reply",
+        "decline"
+      ],
+      "type": "string"
+    },
+    "Screen": {
+      "enum": [
+        "tray",
+        "setup",
+        "sessions",
+        "approvals",
+        "activity"
+      ],
+      "type": "string"
+    },
+    "SharedSessionId": {
+      "description": "Explicitly shared session identifier (`ss_<ULID>`).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "properties": {
+        "intent": {
+          "const": "invoke_token",
+          "type": "string"
+        },
+        "token": {
+          "$ref": "#/$defs/ActionToken"
+        }
+      },
+      "required": [
+        "intent",
+        "token"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "intent": {
+          "const": "set_server",
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "intent",
+        "url"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "intent": {
+          "const": "start_sign_in",
+          "type": "string"
+        }
+      },
+      "required": [
+        "intent"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "intent": {
+          "const": "sign_out",
+          "type": "string"
+        }
+      },
+      "required": [
+        "intent"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/OwnerDecision"
+        },
+        "edited_reply": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hold": {
+          "$ref": "#/$defs/HoldId"
+        },
+        "intent": {
+          "const": "decide",
+          "type": "string"
+        }
+      },
+      "required": [
+        "intent",
+        "hold",
+        "decision"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "hold": {
+          "$ref": "#/$defs/HoldId"
+        },
+        "intent": {
+          "const": "mute_sender",
+          "type": "string"
+        }
+      },
+      "required": [
+        "intent",
+        "hold"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "intent": {
+          "const": "set_answering_mode",
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/AnsweringMode"
+        },
+        "session": {
+          "$ref": "#/$defs/SharedSessionId"
+        }
+      },
+      "required": [
+        "intent",
+        "session",
+        "mode"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "intent": {
+          "const": "stop_sharing",
+          "type": "string"
+        },
+        "session": {
+          "$ref": "#/$defs/SharedSessionId"
+        }
+      },
+      "required": [
+        "intent",
+        "session"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "intent": {
+          "const": "set_paused",
+          "type": "string"
+        },
+        "paused": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "intent",
+        "paused"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "accept": {
+          "type": "boolean"
+        },
+        "intent": {
+          "const": "confirm_server_request",
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "intent",
+        "request_id",
+        "accept"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "intent": {
+          "const": "open",
+          "type": "string"
+        },
+        "screen": {
+          "$ref": "#/$defs/Screen"
+        }
+      },
+      "required": [
+        "intent",
+        "screen"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "intent": {
+          "const": "open_web",
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "intent",
+        "path"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "ViewIntent"
+}

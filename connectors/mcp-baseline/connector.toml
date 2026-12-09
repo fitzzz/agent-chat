@@ -1,0 +1,15 @@
+schema = 1
+id = "mcp-baseline"
+name = "Universal MCP Baseline"
+version = "0.1.0"
+role = "agent"
+max_capabilities = ["discover", "correlate_reply"]
+
+[runtime]
+kind = "builtin"
+
+[[rungs]]
+id = "mcp-pull"
+door = "mcp_pull"
+priority = 100
+capabilities = ["discover", "correlate_reply"]

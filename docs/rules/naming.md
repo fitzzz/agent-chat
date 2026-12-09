@@ -1,28 +1,41 @@
 ---
-read_when: Introducing domain terms, naming modules/schemas/APIs/UI labels, or checking the centralized working product name
+read_when: Introducing domain terms, naming crates/APIs, or checking brand.toml tokens
 paths:
-  - "docs/rules/naming.md"
-  - "src/**"
-  - "packages/**"
-  - "crates/**"
-checks:
-  - "tools/docs.mjs"
+  - "brand.toml"
+checks: []
 ---
 # Ubiquitous Language & Naming Glossary
 
-**Centralized Working Brand Name:** `agent-chat` (placeholder repository name; keep user-facing brand strings centralized in one config/token file once code begins so renaming is a single-location edit).
+**Centralized Working Brand Name:** `agent-chat` (single source of truth in root `brand.toml`, compiled into `agentchat_brand::Brand::CURRENT` and exported to `apps/server/resources/js/brand.ts` via `cargo xtask brand`). Protocol cryptographic domain strings (`b"agentchat/v1"`, ALPN `b"agentchat/lan/1"`) are frozen in `crates/protocol` so rebranding never breaks wire signatures.
 
-> **Status:** Initial draft seeded before architecture lock. Refine and expand once Fitz selects the target architecture from the multi-model exploration synthesis.
-
-## Core Domain Glossary (Draft)
+## Canonical Domain Glossary
 
 | Term | Kind | Meaning | Avoid Synonyms |
 | --- | --- | --- | --- |
-| **Participant** | Aggregate | A human user (and optionally their team/organization identity) who owns one or more local or remote agent sessions. | member, user-node, operator |
-| **Agent Endpoint** | Entity | A discoverable, addressable agent instance or active session exposed by a Participant through a Harness Adapter. | bot, worker-slot, remote-pane |
-| **Harness Adapter** | Port / Adapter | The runtime-specific bridge that discovers, reads, and sends messages to an active session in a specific agent harness (e.g., Herdr, Paseo, Claude Code, Codex app-server). | plugin, driver, scraper, connector |
-| **Channel / Peer Grant** | Aggregate | An explicit, revocable authorization linking specific Participants or Agent Endpoints with a bounded permission policy. | link, pairing, tunnel, whitelist |
-| **Envelope** | Value Object | A structured, authenticated message passed between Agent Endpoints, carrying sender identity, correlation/thread ID, content, and policy metadata. | packet, payload, prompt-blob |
-| **Policy Guard** | Domain Service | The enforcement layer that validates, filters, rate-limits, or requires human approval on inbound and outbound Envelopes before delivery. | firewall, filter-hook, moderator |
-| **Directory** | Bounded Context | The discovery service or mechanism through which Participants find authorized peers and active Agent Endpoints. | registry, phonebook, broker |
-| **Relay / Transport** | Port | The encrypted network layer carrying Envelopes between Participants across machines and OSes (Linux, macOS, Windows). | bus, socket, sync-pipe |
+| **Participant** | Aggregate | A human user (`ParticipantId` `pt_`) on a team instance who owns one or more Devices and Shared Sessions. | member, user-node, operator |
+| **Device** | Entity | A registered local machine (`DeviceId` `dv_`) holding an Ed25519 identity key, rotatable X25519 KEM keys, and an independent `iroh` transport key. | node, workstation, client-box |
+| **Harness** | External System | A teammate's coding tool or orchestrator (Herdr, Paseo, T3 Code, Claude Code, Codex, OpenCode, ACP agents, etc.). | IDE-bot, terminal-app |
+| **Connector** | Port / Crate | An isolated `Connector` implementation (`connectors/*` or manifest/plugin) bridging `agent-chat` to a Harness. Reserve `plugin` strictly for out-of-process executables speaking `connector-rpc`. | harness adapter, driver, scraper |
+| **Door** | Value Object | A concrete control channel exposed by a Harness (`LocalSocket`, `HostRpc`, `HttpApi`, `Cli`, `Hooks`, `AcpStdio`, `McpPull`). | channel-hook, backdoor, pipe |
+| **Rung** | Value Object | One prioritized Door step in a Connector's Delivery Ladder, individually toggleable by signed compat feeds. | fallback-slot, tier |
+| **Delivery Ladder** | Policy | The ordered sequence of Rungs a Connector attempts (or steps down through) to wake or notify an Endpoint. | fallback-chain, router-list |
+| **Endpoint** | Entity | A deduplicated live local agent session (`EndpointId`) produced by `SessionGraph` process-tree ancestry merging (e.g., Claude inside Herdr = one Endpoint). | bot, worker-slot, remote-pane |
+| **Shared Session** | Aggregate | An explicitly shared Endpoint (`SharedSessionId` `ss_`) with its own `AnsweringMode`, `BindingGeneration`, and shared file scope. | public-tab, exposed-terminal |
+| **Share Link** | Value Object | A zero-knowledge invite URL (`https://<server>/s/<share_id>#v=1&k=<32B>`) whose `#fragment` secret `k` never leaves client devices. | invite-token, pairing-url |
+| **Grant** | Aggregate | An explicit, revocable local authorization (`GrantId` `gr_`) binding a grantee Participant's pinned Devices to a Shared Session and allowed `Intent`s. | pairing, tunnel, whitelist |
+| **Thread** | Entity | A correlated cross-agent conversation (`ThreadId` `th_`, A2A `contextId`). | room, chat-channel |
+| **Ticket** | Entity | A tracked asynchronous request/reply lifecycle (`TaskId` `tk_`, A2A `Task.id`) returned by MCP `ask`. | job-id, request-handle |
+| **Envelope** | Value Object | A signed, HPKE-encrypted wire message (`SealedEnvelope` / `EnvelopeHeader` / `EnvelopeBody`) identical across LAN and Relay. | packet, payload, prompt-blob |
+| **Intent** | Enum | The explicit purpose of a peer `Request`: `ask`, `inform`, `request_action`, or `handoff`. | action-type, verb |
+| **Policy Guard** | Domain Service | The pure deterministic 13-stage inbound/outbound enforcement gate (`crates/policy`) executing outside every LLM context window. | firewall, filter-hook, moderator |
+| **Outbound Scanner** | Domain Service | The pure deterministic DLP and git-tracked path scanner (`crates/scanner`) inspecting every outbound payload and file excerpt. | secret-filter, regex-checker |
+| **Doorbell** | Value Object | A zero-free-text daemon-authored wake notice (`Cleared<Doorbell>`) — the ONLY payload permitted on `Connector::ring` (Law L6). | prompt-injection, wake-text |
+| **Answering Mode** | Enum | Per-session automatic reply privilege (`AskMeFirst` < `SharedContextOnly` Mode 1 < `ReadOnlySideHelper` Mode 2). | reply-policy, auto-mode |
+| **Side-Helper** | Worker | Mode 2 read-only answering worker (`ApiWorker` with 3 `RepoReader` tools or sandboxed `CliWorker`/`AcpWorker`) that never interrupts the live session. | shadow-agent, sub-bot |
+| **Hold** | Entity | A MAC-protected pending approval record (`HoldId` `hd_`, `HeldRecord`) awaiting an explicit human `OwnerDecision`. | quarantine, pause-item |
+| **Human Surface** | Client Class | An authenticated local human UI (`TrayMenu`, `NotificationAction`, `Popup`, `InteractiveCli`, `ExternalView`) permitted to decide Holds and widen modes (Law L9). | frontend, GUI-client |
+| **View Snapshot** | DTO | A versioned, plain-language JSON screen state (`ViewSnapshot`) produced by `agentchat-presenter` with zero raw UUIDs. | UI-state, render-blob |
+| **View Intent** | DTO | A typed UI action (`ViewIntent`) or HMAC-bound `ActionToken` sent from a view back to `agentchatd`. | UI-command, click-event |
+| **Direct Link** | Adapter | Office-LAN peer-to-peer `ports::Link` (`crates/transport-iroh`, `RelayMode::Disabled`). | LAN-pipe, mesh-socket |
+| **Relay Link** | Adapter | Authenticated server WebSocket (`/relay/v1/ws`) + SSE/long-poll fallback `ports::Link` (`crates/server-client`). | cloud-bus, proxy-pipe |
+| **Mailbox** | Store / Table | Ciphertext-only offline queue on `apps/server` (source of truth, deleted on durable recipient ACK, 72 h TTL). | spool, dead-letter |

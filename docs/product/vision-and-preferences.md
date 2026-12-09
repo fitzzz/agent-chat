@@ -1,9 +1,8 @@
 ---
-read_when: Checking product goals, locked human requirements, scope boundaries, or distinguishing Fitz's decisions from agent proposals
+read_when: Checking locked human requirements and strict provenance boundaries
 paths:
   - "docs/product/**"
-checks:
-  - "tools/docs.mjs"
+checks: []
 ---
 # Vision and Preferences
 

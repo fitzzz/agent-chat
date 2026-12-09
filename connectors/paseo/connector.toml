@@ -1,0 +1,15 @@
+schema = 1
+id = "paseo"
+name = "Paseo"
+version = "0.1.0"
+role = "host"
+max_capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn", "read_context"]
+
+[runtime]
+kind = "builtin"
+
+[[rungs]]
+id = "paseo-ws"
+door = "host_rpc"
+priority = 10
+capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn", "read_context"]

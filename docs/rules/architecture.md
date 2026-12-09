@@ -1,23 +1,37 @@
 ---
-read_when: Designing modules, adding dependencies, wiring adapters or UI frontends, or checking architectural boundaries
+read_when: Designing modules, adding dependencies, or checking architectural Laws L1-L12
 paths:
   - "docs/rules/architecture.md"
-  - "docs/architecture/**"
-  - "src/**"
-  - "packages/**"
-  - "crates/**"
 checks:
-  - "tools/docs.mjs"
+  - "tools/check-boundaries.mjs"
 ---
 # Architecture Guardrails
 
-> **Status:** Pre-architecture discovery phase. Concrete language, protocol, upstream provider, and transport choices await Fitz's review of the 6-model Fleet synthesis (see `H-001` in [human-in-the-loop.md](../operations/human-in-the-loop.md)).
+The monorepo architecture is locked in [PLAN.md](../architecture/PLAN.md) (40 Cargo workspace members across Rings 0–4, Rust Edition 2024, `rustc 1.99.1`, Apache-2.0 open-core).
 
-## Non-Negotiable Architectural Invariants
+## Twelve Enforced Architecture Laws (L1–L12)
 
-1. **Core Engine Decoupled from UI & Frontends:** Protocol framing, identity/authorization, Policy Guard, and Harness Adapters must live in a headless core engine cleanly separated from any desktop UI, web dashboard, CLI, or MCP wrapper.
-2. **Adapter Isolation for Upstream Schema Drift:** Each external agent harness (Herdr, Paseo, Claude Code, Codex app-server, etc.) sits behind a versioned Harness Adapter port so nightly/on-demand upstream schema sync updates affect only isolated adapters and contract tests.
-3. **Zero-Trust Cross-Agent Boundary:** Policy enforcement (authorization, capability restrictions, human approval gates, secret redaction) must execute deterministically outside the receiving LLM's context window—never rely solely on system prompt instructions to block disallowed requests.
-4. **Cross-Platform First (Linux, macOS, Windows):** Never assume POSIX-only IPC (e.g., Unix domain sockets without Windows named-pipe/loopback equivalents), POSIX-only PTYs, or macOS/Linux-only config paths in the core engine.
-5. **License & Monetization Optionality:** Track licenses of every adopted upstream library/provider explicitly so open-source, source-available, or commercial distribution remains Fitz's choice (`H-002`).
-6. **No Arbitrary Magic Limits:** Derive rate limits, message size bounds, timeouts, and retention windows from verified protocol/platform/security constraints or explicit Fitz decisions.
+1. **L1 — Zero OS Leakage in Shared Code:** OS-specific code lives strictly in `crates/platform-{linux,macos,windows}`. Platform selection exists ONLY in `apps/daemon/src/platform_select.rs` (`daemon` feature) and `apps/tray/src/platform_select.rs` (`desktop` feature). Zero Linux crates (`ksni`, `zbus`, `dbus`, `notify-rust`, `nix`, `wayland-*`, etc.) may enter any Ring 0–2 crate or `apps/{server,cli,mcp}`.
+2. **L2 — Frozen Baseline Contracts:** Ring-0 contract crates (`brand`, `protocol`, `viewmodel`, `ipc-contract`, `server-contract`), all Ring-1 crates (`platform-api`, `connector-api`, `ports`), `crates/testkit`, `xtask`, and root manifests are frozen during parallel WP-1..WP-6 builds. Changes require an ICR under `docs/architecture/icr/`.
+3. **L3 — Pure Functional Security & Presentation Core:** All 9 Ring-0 crates (`brand`, `protocol`, `viewmodel`, `ipc-contract`, `server-contract`, `crypto`, `scanner`, `policy`, `presenter`) perform zero I/O, zero async, zero ambient clock/RNG reads, and compile cleanly to `wasm32-unknown-unknown` (`mise run arch:wasm`).
+4. **L4 — Ports-Only Engine:** `agentchat-engine` depends solely on Ring 0–1 crates (plus `crypto`, `scanner`, `policy`, `presenter`). It never imports `store`, `transport*`, `server-client`, `connector-host`, `connectors/*`, `answering`, `shell`, or `platform-*`.
+5. **L5 — Interchangeable Views Over Process IPC:** Desktop tray, notifications, review TUI, CLI, and Round-2 UI winners are IPC clients rendering `ViewSnapshot` JSON and emitting `ViewIntent`/`ActionToken`. Web views render generated `contracts.d.ts` Inertia props. Zero business logic lives in any view.
+6. **L6 — Type-Enforced Custody (`Opened`, `Cleared<T>`) & Doorbell-Not-Delivery:** Only `crypto::open_envelope` mints `Opened`. Only `policy` mints `Cleared<T>`. Peer free text never enters a live harness's user-authority door: `Connector::ring` accepts ONLY `Cleared<Doorbell>` (zero free-text field).
+7. **L7 — Server Blindness (True E2EE & `#fragment` Isolation):** `apps/server` (`laravel-rust 0.3.0`) stores and routes ciphertext and coarse metadata only. Its allowed workspace dependencies are strictly `{brand, protocol, crypto, server-contract}`.
+8. **L8 — Asymmetric Privilege (Tighten Freely, Widen Locally):** Remote compat feeds, `.agentchat/policy.toml`, and web settings can tighten or step down immediately, but never widen capabilities or switch a share to `ReadOnlySideHelper` without local human confirmation or a signed binary release.
+9. **L9 — IPC Authority Separation (`ClientKind` + `ipc.cookie`):** MCP shims (`ClientKind::McpShim`) bind strictly via kernel PID (`SO_PEERCRED`), accept zero caller-session arguments, and are hard-blocked from `approval.decide`, `plugin.trust`, and mode elevation.
+10. **L10 — Single Seal/Send Call Sites & Derived Limits:** `crypto::seal_envelope` is called solely from `crates/engine/src/pipeline/outbound.rs`; `Link::send` solely from `crates/transport/src/router.rs`. Every numeric limit lives in `policy::Limits` and is justified in [limits.md](limits.md).
+11. **L11 — Schema-Driven Contract Freshness:** Committed schemas and TypeScript definitions in `contracts/` and `apps/server/resources/js/types/contracts.d.ts` are generated from Rust types and checked by `mise run contracts:check`.
+12. **L12 — Autonomous Agent-Managed Repository:** Never hand-edit `AGENTS.md` or `.ai/rules/index.md`; zero `CLAUDE.md` or nested `AGENTS.md` anywhere; update governing docs in the same commit as code.
+
+## Five-Ring Dependency DAG
+
+Dependencies point strictly inward (`R4 -> R3/R2 -> R1 -> R0`):
+
+- **Ring 0 (Pure, WASM32-verified):** `brand`, `protocol`, `viewmodel`, `ipc-contract`, `server-contract`, `crypto`, `scanner`, `policy`, `presenter`.
+- **Ring 1 (Traits & Ports):** `platform-api`, `connector-api`, `ports`.
+- **Ring 2 (Portable Core, Adapters & Connectors):** `testkit`, `store`, `transport`, `transport-iroh`, `server-client`, `engine`, `answering`, `connector-host`, `mock-model`, `shell`, `connectors/*` (8 isolated crates with zero cross-connector deps).
+- **Ring 3 (Peer OS Platform Crates):** `platform-portable`, `platform-linux`, `platform-macos`, `platform-windows`.
+- **Ring 4 (Thin Composition Roots, Server & Tooling):** `apps/daemon` (`agentchatd`), `apps/tray` (`agentchat-tray`), `apps/cli` (`agentchat`), `apps/mcp` (`agentchat-mcp`), `apps/server` (`agentchat-server` / `[lib] name = "app"`), `xtask`.
+
+See [boundaries.md](../architecture/boundaries.md) for the mechanical Rules A1–A14 enforced by `cargo xtask arch-check` and `tools/check-boundaries.mjs`.

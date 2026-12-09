@@ -1,0 +1,15 @@
+schema = 1
+id = "herdr"
+name = "Herdr (hc OpenRPC)"
+version = "0.1.0"
+role = "host"
+max_capabilities = ["discover", "report_state", "wake_idle", "read_context"]
+
+[runtime]
+kind = "builtin"
+
+[[rungs]]
+id = "hc-openrpc"
+door = "host_rpc"
+priority = 10
+capabilities = ["discover", "report_state", "wake_idle", "read_context"]

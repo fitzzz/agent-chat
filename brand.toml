@@ -1,0 +1,12 @@
+product_name = "agent-chat"
+display_name = "Agent Chat"
+slug = "agentchat"
+url_scheme = "agentchat"
+reverse_dns = "dev.agentchat"
+env_prefix = "AGENTCHAT_"
+
+[bins]
+daemon = "agentchatd"
+tray = "agentchat-tray"
+cli = "agentchat"
+mcp = "agentchat-mcp"

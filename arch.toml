@@ -1,0 +1,200 @@
+# Canonical Architecture Boundary & Supply-Chain Policy (Rules A1-A14)
+# SHA-256 of (arch.toml + deny.toml) is pinned in docs/architecture/boundaries.md (Rule A13).
+
+target_triples = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+]
+
+[platform_leaves]
+daemon_apps = ["agentchat-daemon"]
+desktop_apps = ["agentchat-tray"]
+portable_consumers = [
+  "agentchat-platform-linux",
+  "agentchat-platform-macos",
+  "agentchat-platform-windows",
+  "agentchat-cli",
+  "agentchat-mcp",
+]
+os_crates = [
+  "agentchat-platform-linux",
+  "agentchat-platform-macos",
+  "agentchat-platform-windows",
+]
+
+[bans]
+# Rule A3: Banned transitively from Ring 0-2 and apps/{server,cli,mcp}
+shared_transitive_prefixes = [
+  "ksni",
+  "notify-rust",
+  "zbus",
+  "dbus",
+  "libdbus-sys",
+  "nix",
+  "secret-service",
+  "zbus-secret-service-keyring-store",
+  "libsystemd",
+  "sd-notify",
+  "wayland-",
+  "x11",
+  "xcb",
+  "gtk",
+  "glib",
+  "gio",
+  "ashpd",
+  "libappindicator",
+  "objc2-app-kit",
+  "objc2-user-notifications",
+  "winrt-",
+  "landlock",
+]
+
+# Rule A3 (daemon): No desktop/tray crates in agentchatd
+daemon_transitive_prefixes = [
+  "ksni",
+  "notify-rust",
+  "wayland-",
+  "x11",
+  "gtk",
+  "ashpd",
+]
+
+# Rule A4: Banned from macOS/Windows target closures of daemon & tray
+linux_only_crates = [
+  "agentchat-platform-linux",
+  "ksni",
+  "zbus",
+  "zbus-secret-service-keyring-store",
+]
+
+# Rule A5: Banned as DIRECT dependencies of Ring 0-2 crates and apps/server
+direct_os_bindings = [
+  "libc",
+  "rustix",
+  "windows-sys",
+  "winapi",
+  "objc2",
+  "core-foundation",
+  "mio",
+]
+
+# Rule A14: Banned upstream crates workspace-wide
+banned_workspace_prefixes = [
+  "mcp_agent_mail",
+  "trufflehog",
+  "agentapi",
+  "native-tls",
+  "nucleo",
+  "notify-rust",
+]
+banned_workspace_exact = [
+  "openssl",
+  "openssl-sys",
+]
+
+[source_scan]
+# Rule A6: Forbidden OS tokens in Ring 0-2, platform-portable, apps/{cli,mcp,server}
+forbidden_tokens = [
+  "cfg(target_os",
+  "cfg(unix",
+  "cfg(windows",
+  "cfg(target_family",
+  "std::os::",
+  "tokio::net::Unix",
+  "tokio::net::windows",
+  "/proc/",
+  "XDG_RUNTIME_DIR",
+  "\\\\.\\pipe\\",
+]
+allowlisted_files = [
+  "apps/daemon/src/platform_select.rs",
+  "apps/tray/src/platform_select.rs",
+]
+
+[quarantines]
+# Rule A7: Heavy dependencies allowed ONLY in the specified workspace packages
+iroh = ["agentchat-transport-iroh"]
+laravel-rust = ["agentchat-server"]
+rusqlite = ["agentchat-store", "agentchat-server"]
+rmcp = ["agentchat-mcp"]
+agent-client-protocol = ["agentchat-connector-acp"]
+ratatui = ["agentchat-cli"]
+crossterm = ["agentchat-cli"]
+ksni = ["agentchat-platform-linux", "agentchat-tray"]
+zbus = ["agentchat-platform-linux", "agentchat-daemon", "agentchat-tray"]
+zbus-secret-service-keyring-store = ["agentchat-platform-linux", "agentchat-daemon"]
+
+[isolation]
+# Rule A8: Strict engine & server isolation
+engine_banned_workspace_deps = [
+  "agentchat-store",
+  "agentchat-transport",
+  "agentchat-transport-iroh",
+  "agentchat-server-client",
+  "agentchat-connector-host",
+  "agentchat-answering",
+  "agentchat-shell",
+  "agentchat-platform-portable",
+  "agentchat-platform-linux",
+  "agentchat-platform-macos",
+  "agentchat-platform-windows",
+]
+server_allowed_workspace_deps = [
+  "agentchat-brand",
+  "agentchat-protocol",
+  "agentchat-crypto",
+  "agentchat-server-contract",
+]
+# Rule A9: View isolation
+view_crates = [
+  "agentchat-shell",
+  "agentchat-tray",
+  "agentchat-cli",
+  "agentchat-mcp",
+]
+view_banned_workspace_deps = [
+  "agentchat-engine",
+  "agentchat-store",
+  "agentchat-transport",
+  "agentchat-transport-iroh",
+]
+# Rule A10: Ring-0 forbidden direct dependencies and source tokens
+ring0_banned_deps = [
+  "tokio",
+  "async-trait",
+  "reqwest",
+]
+ring0_forbidden_tokens = [
+  "std::fs",
+  "std::net",
+  "std::process",
+  "SystemTime",
+  "Instant",
+]
+
+[call_sites]
+# Rule A12: Sole seal_envelope and Link::send call sites (outside tests/ and #[cfg(test)])
+seal_envelope_file = "crates/engine/src/pipeline/outbound.rs"
+link_send_file = "crates/transport/src/router.rs"
+
+[licenses]
+# Rule A14: OSI-permissive allowlist
+allowed = [
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "0BSD",
+  "Zlib",
+  "CC0-1.0",
+  "BSL-1.0",
+  "Unicode-3.0",
+  "CDLA-Permissive-2.0",
+]
+scoped_exceptions = [
+  { name = "ksni", allow = ["Unlicense"] },
+]

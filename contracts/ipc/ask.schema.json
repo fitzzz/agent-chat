@@ -1,0 +1,148 @@
+{
+  "$defs": {
+    "ContentRef": {
+      "oneOf": [
+        {
+          "properties": {
+            "commit": {
+              "type": "string"
+            },
+            "lines": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "remote_hash": {
+              "type": "string"
+            },
+            "type": {
+              "const": "repo_path",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "remote_hash",
+            "commit",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/NoteId"
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "const": "note",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "title"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "url",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Intent": {
+      "enum": [
+        "ask",
+        "inform",
+        "request_action",
+        "handoff"
+      ],
+      "type": "string"
+    },
+    "NoteId": {
+      "description": "Published shared note identifier (`nt_<ULID>`).",
+      "type": "string"
+    },
+    "ThreadId": {
+      "description": "Conversation thread identifier (`th_<ULID>`, A2A contextId).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "intent": {
+      "$ref": "#/$defs/Intent",
+      "default": "ask"
+    },
+    "peer": {
+      "type": "string"
+    },
+    "refs": {
+      "items": {
+        "$ref": "#/$defs/ContentRef"
+      },
+      "type": "array"
+    },
+    "text": {
+      "type": "string"
+    },
+    "thread": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ThreadId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "wait_s": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "peer",
+    "text"
+  ],
+  "title": "AskParams",
+  "type": "object"
+}

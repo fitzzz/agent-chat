@@ -1,0 +1,700 @@
+#![forbid(unsafe_code)]
+
+//! Frozen Ring-0 wire protocol types, prefixed Crockford-ULID identifiers, A2A-aligned
+//! envelopes, answering modes, share links, and tighten-only repository policy types.
+
+use core::fmt;
+use core::str::FromStr;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use ts_rs::TS;
+use ulid::Ulid;
+use url::Url;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+
+/// Frozen wire domain strings — NEVER tied to `brand.toml` so rebranding never breaks signatures.
+pub const WIRE_DOMAIN: &[u8] = b"agentchat/v1";
+pub const LAN_ALPN_V1: &[u8] = b"agentchat/lan/1";
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum IdError {
+    #[error("expected prefix `{expected}_`, got `{actual}`")]
+    WrongPrefix {
+        expected: &'static str,
+        actual: String,
+    },
+    #[error("invalid Crockford ULID payload in `{value}`")]
+    InvalidUlid { value: String },
+}
+
+macro_rules! define_prefixed_id {
+    ($name:ident, $prefix:literal, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(
+            Clone,
+            Debug,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Hash,
+            Serialize,
+            Deserialize,
+            JsonSchema,
+            TS,
+        )]
+        #[serde(try_from = "String", into = "String")]
+        #[ts(type = "string")]
+        pub struct $name(String);
+
+        impl $name {
+            pub const PREFIX: &'static str = $prefix;
+
+            pub fn parse(raw: &str) -> Result<Self, IdError> {
+                let Some((prefix, rest)) = raw.split_once('_') else {
+                    return Err(IdError::WrongPrefix {
+                        expected: Self::PREFIX,
+                        actual: raw.to_string(),
+                    });
+                };
+                if prefix != Self::PREFIX {
+                    return Err(IdError::WrongPrefix {
+                        expected: Self::PREFIX,
+                        actual: raw.to_string(),
+                    });
+                }
+                if rest.len() != 26 || !rest.is_ascii() {
+                    return Err(IdError::InvalidUlid {
+                        value: raw.to_string(),
+                    });
+                }
+                let parsed = Ulid::from_string(rest).map_err(|_| IdError::InvalidUlid {
+                    value: raw.to_string(),
+                })?;
+                Ok(Self::from_ulid(parsed))
+            }
+
+            #[must_use]
+            pub fn from_ulid(id: Ulid) -> Self {
+                Self(format!("{}_{}", Self::PREFIX, id))
+            }
+
+            #[must_use]
+            pub fn from_timestamp_and_random(timestamp_ms: u64, random_bytes: [u8; 10]) -> Self {
+                let mut wide = [0u8; 16];
+                wide[6..16].copy_from_slice(&random_bytes);
+                let random = u128::from_be_bytes(wide);
+                Self::from_ulid(Ulid::from_parts(timestamp_ms, random))
+            }
+
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+
+            #[must_use]
+            pub fn ulid(&self) -> Ulid {
+                let rest = self.0.split_once('_').map_or("", |(_, suffix)| suffix);
+                Ulid::from_string(rest).unwrap_or(Ulid::nil())
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = IdError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::parse(s)
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = IdError;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                Self::parse(&value)
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = IdError;
+
+            fn try_from(value: &str) -> Result<Self, Self::Error> {
+                Self::parse(value)
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(value: $name) -> Self {
+                value.0
+            }
+        }
+    };
+}
+
+define_prefixed_id!(ParticipantId, "pt", "Participant identifier (`pt_<ULID>`).");
+define_prefixed_id!(DeviceId, "dv", "Device identifier (`dv_<ULID>`).");
+define_prefixed_id!(
+    SharedSessionId,
+    "ss",
+    "Explicitly shared session identifier (`ss_<ULID>`)."
+);
+define_prefixed_id!(GrantId, "gr", "Peer grant identifier (`gr_<ULID>`).");
+define_prefixed_id!(ShareId, "sh", "Share link identifier (`sh_<ULID>`).");
+define_prefixed_id!(
+    ThreadId,
+    "th",
+    "Conversation thread identifier (`th_<ULID>`, A2A contextId)."
+);
+define_prefixed_id!(
+    TaskId,
+    "tk",
+    "Asynchronous ticket identifier (`tk_<ULID>`, A2A Task.id)."
+);
+define_prefixed_id!(
+    EnvelopeId,
+    "env",
+    "Wire envelope identifier (`env_<ULID>`)."
+);
+define_prefixed_id!(
+    HoldId,
+    "hd",
+    "Owner approval hold identifier (`hd_<ULID>`)."
+);
+define_prefixed_id!(
+    NoteId,
+    "nt",
+    "Published shared note identifier (`nt_<ULID>`)."
+);
+define_prefixed_id!(
+    KemKeyId,
+    "kem",
+    "Rotatable HPKE KEM key identifier (`kem_<ULID>`)."
+);
+
+/// UTC milliseconds since Unix epoch.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    TS,
+)]
+#[serde(transparent)]
+#[ts(type = "number")]
+pub struct Timestamp(pub u64);
+
+impl Timestamp {
+    #[must_use]
+    pub const fn as_millis(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn saturating_add_secs(self, secs: u64) -> Self {
+        Self(self.0.saturating_add(secs.saturating_mul(1_000)))
+    }
+
+    #[must_use]
+    pub const fn saturating_sub_secs(self, secs: u64) -> Self {
+        Self(self.0.saturating_sub(secs.saturating_mul(1_000)))
+    }
+}
+
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, TS,
+)]
+pub struct DeviceAddr {
+    pub participant: ParticipantId,
+    pub device: DeviceId,
+}
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[error("invalid base64url bytes: {0}")]
+pub struct B64Error(String);
+
+/// Unpadded base64url bytes in JSON; `Debug` prints byte length only.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(try_from = "String", into = "String")]
+#[ts(type = "string")]
+pub struct B64(pub Vec<u8>);
+
+impl B64 {
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> String {
+        URL_SAFE_NO_PAD.encode(&self.0)
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, B64Error> {
+        URL_SAFE_NO_PAD
+            .decode(raw)
+            .map(Self)
+            .map_err(|err| B64Error(err.to_string()))
+    }
+}
+
+impl fmt::Debug for B64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "B64({}B)", self.0.len())
+    }
+}
+
+impl TryFrom<String> for B64 {
+    type Error = B64Error;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::decode(&value)
+    }
+}
+
+impl From<B64> for String {
+    fn from(value: B64) -> Self {
+        value.encode()
+    }
+}
+
+impl From<Vec<u8>> for B64 {
+    fn from(value: Vec<u8>) -> Self {
+        Self(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+pub enum CipherSuite {
+    #[serde(rename = "x25519-hkdfsha256-chacha20poly1305")]
+    X25519ChaCha20,
+    #[serde(rename = "xwing-sha256-chacha20poly1305")]
+    XWingChaCha20,
+}
+
+impl CipherSuite {
+    #[must_use]
+    pub const fn domain_tag(self) -> &'static [u8] {
+        match self {
+            Self::X25519ChaCha20 => b"x25519-hkdfsha256-chacha20poly1305",
+            Self::XWingChaCha20 => b"xwing-sha256-chacha20poly1305",
+        }
+    }
+}
+
+/// Routing header visible to relay and LAN peers. Serialized ONCE by sender into
+/// `SealedEnvelope.hdr`; those exact bytes are bound as HPKE AEAD AAD and signed by Ed25519.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct EnvelopeHeader {
+    pub v: u16,
+    pub id: EnvelopeId,
+    pub from: DeviceAddr,
+    pub to: DeviceAddr,
+    pub to_kem_key: KemKeyId,
+    pub grant: GrantId,
+    pub sent_at: Timestamp,
+    pub ttl_s: u32,
+    pub suite: CipherSuite,
+}
+
+/// Outer wire unit carried identically over iroh LAN QUIC, raw WebSocket relay, SSE, and mailbox.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct SealedEnvelope {
+    pub hdr: B64,
+    pub enc: B64,
+    pub ct: B64,
+    pub sig: B64,
+}
+
+/// Plaintext payload (A2A v1.0 aligned). Exists ONLY on the two endpoint devices.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct EnvelopeBody {
+    pub thread: ThreadId,
+    pub task: TaskId,
+    pub seq: u32,
+    pub hops: u8,
+    pub target: Option<SharedSessionId>,
+    pub binding_generation: u32,
+    #[serde(flatten)]
+    pub kind: BodyKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BodyKind {
+    Request(Request),
+    Reply(Reply),
+    Status(StatusUpdate),
+    Control(Control),
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, TS,
+)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Intent {
+    Ask,
+    Inform,
+    RequestAction,
+    Handoff,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct Request {
+    pub intent: Intent,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<ContentRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct Reply {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<ContentRef>,
+    pub provenance: Provenance,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct Provenance {
+    pub answered_by: AnsweredBy,
+    pub mode: Option<AnsweringMode>,
+    pub as_of: Timestamp,
+    pub needs_owner: bool,
+    pub redactions: u32,
+    pub binding_generation: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<ContentRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AnsweredBy {
+    SharedContext,
+    SideHelper,
+    LiveSession,
+    Human,
+}
+
+/// `Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, TS,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AnsweringMode {
+    AskMeFirst,
+    SharedContextOnly,
+    ReadOnlySideHelper,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentRef {
+    RepoPath {
+        remote_hash: String,
+        commit: String,
+        path: String,
+        lines: Option<(u32, u32)>,
+    },
+    Note {
+        id: NoteId,
+        title: String,
+    },
+    Url {
+        url: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Submitted,
+    Working,
+    InputRequired,
+    AuthRequired,
+    Completed,
+    Rejected,
+    Canceled,
+    Failed,
+    DeliveryUncertain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct StatusUpdate {
+    pub state: TaskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ReasonCode>,
+}
+
+/// Deliberately coarse to eliminate existence oracles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasonCode {
+    PolicyDenied,
+    NotAuthorized,
+    RateLimited,
+    Expired,
+    Unavailable,
+    HeldForOwner,
+    TooLarge,
+    UnsupportedVersion,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "control", rename_all = "snake_case")]
+pub enum Control {
+    Receipt {
+        of: EnvelopeId,
+    },
+    ShareRedeem {
+        share: ShareId,
+        device_keys: DevicePublicKeys,
+        proof: B64,
+    },
+    ShareAccept {
+        share: ShareId,
+        grant: GrantId,
+        session: SharedSessionId,
+        proof: B64,
+    },
+    GrantRevoked {
+        grant: GrantId,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DevicePublicKeys {
+    pub sign: B64,
+    pub kem_key_id: KemKeyId,
+    pub agree: B64,
+    pub suite: CipherSuite,
+    pub kem_cert_sig: B64,
+    pub kem_not_after: Timestamp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareRole {
+    Owner,
+    Grantee,
+}
+
+/// Plaintext descriptor sealed with AES-256-GCM under `k_desc` for WebCrypto browser landing card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ShareDescriptor {
+    pub session_label: String,
+    pub owner_display: String,
+    pub harness: String,
+    pub answering_hint: AnsweringMode,
+    pub created_at: Timestamp,
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, TS,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustLevel {
+    Unverified,
+    DirectoryObserved,
+    VerifiedByLink,
+    VerifiedInPerson,
+}
+
+/// Tighten-only local repository policy (`.agentchat/policy.toml`, Law L8).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct RepoPolicy {
+    pub max_mode: Option<AnsweringMode>,
+    #[serde(default)]
+    pub extra_denied_globs: Vec<String>,
+    #[serde(default)]
+    pub disable_auto_answer: bool,
+}
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum ShareLinkError {
+    #[error("invalid share link URL: {0}")]
+    InvalidUrl(String),
+    #[error("missing share identifier in URL")]
+    MissingShareId,
+    #[error("invalid share identifier: {0}")]
+    InvalidShareId(#[from] IdError),
+    #[error("missing #fragment parameters")]
+    MissingFragment,
+    #[error("unsupported share link version `{0}`")]
+    UnsupportedVersion(String),
+    #[error("invalid 32-byte link secret in #fragment")]
+    InvalidSecret,
+}
+
+/// `https://<server>/s/<share_id>#v=1&k=<base64url-32B-secret>`
+/// `Debug` impl ALWAYS redacts `secret`.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct ShareLink {
+    #[zeroize(skip)]
+    pub server: String,
+    #[zeroize(skip)]
+    pub share: ShareId,
+    pub secret: [u8; 32],
+}
+
+impl fmt::Debug for ShareLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShareLink")
+            .field("server", &self.server)
+            .field("share", &self.share)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl ShareLink {
+    #[must_use]
+    pub fn to_https_url(&self) -> String {
+        let base = self.server.trim_end_matches('/');
+        let k = URL_SAFE_NO_PAD.encode(self.secret);
+        format!("{base}/s/{}#v=1&k={k}", self.share)
+    }
+
+    pub fn parse_url(raw: &str) -> Result<Self, ShareLinkError> {
+        let parsed = Url::parse(raw).map_err(|err| ShareLinkError::InvalidUrl(err.to_string()))?;
+        let fragment = parsed.fragment().ok_or(ShareLinkError::MissingFragment)?;
+
+        let mut version: Option<&str> = None;
+        let mut secret_b64: Option<&str> = None;
+        for pair in fragment.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                match k {
+                    "v" => version = Some(v),
+                    "k" => secret_b64 = Some(v),
+                    _ => {}
+                }
+            }
+        }
+        match version {
+            Some("1") => {}
+            Some(other) => return Err(ShareLinkError::UnsupportedVersion(other.to_string())),
+            None => return Err(ShareLinkError::UnsupportedVersion(String::new())),
+        }
+
+        let secret_bytes = URL_SAFE_NO_PAD
+            .decode(secret_b64.ok_or(ShareLinkError::InvalidSecret)?)
+            .map_err(|_| ShareLinkError::InvalidSecret)?;
+        let secret: [u8; 32] = secret_bytes
+            .try_into()
+            .map_err(|_| ShareLinkError::InvalidSecret)?;
+
+        let (server, share_str) = if parsed.scheme() == "http" || parsed.scheme() == "https" {
+            let origin = parsed.origin().ascii_serialization();
+            let mut segments = parsed
+                .path_segments()
+                .ok_or(ShareLinkError::MissingShareId)?;
+            let first = segments.next().ok_or(ShareLinkError::MissingShareId)?;
+            let second = segments.next().ok_or(ShareLinkError::MissingShareId)?;
+            if first != "s" {
+                return Err(ShareLinkError::MissingShareId);
+            }
+            (origin, second.to_string())
+        } else {
+            // Custom scheme: `<scheme>://open?server=<origin>&share=<sh_...>#v=1&k=...`
+            let mut server_q: Option<String> = None;
+            let mut share_q: Option<String> = None;
+            for (k, v) in parsed.query_pairs() {
+                match k.as_ref() {
+                    "server" => server_q = Some(v.into_owned()),
+                    "share" => share_q = Some(v.into_owned()),
+                    _ => {}
+                }
+            }
+            let server = server_q.ok_or_else(|| {
+                ShareLinkError::InvalidUrl("missing `server` query parameter".to_string())
+            })?;
+            let share = share_q.ok_or(ShareLinkError::MissingShareId)?;
+            (server, share)
+        };
+
+        let share = ShareId::parse(&share_str)?;
+        Ok(Self {
+            server,
+            share,
+            secret,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefixed_ulid_roundtrip_and_rejection() {
+        let id = ShareId::from_timestamp_and_random(1_700_000_000_000, [7u8; 10]);
+        assert!(id.as_str().starts_with("sh_"));
+        let reparsed = ShareId::parse(id.as_str()).unwrap();
+        assert_eq!(id, reparsed);
+
+        let wrong_prefix = ParticipantId::parse(id.as_str());
+        assert!(matches!(wrong_prefix, Err(IdError::WrongPrefix { .. })));
+
+        let bad_ulid = ShareId::parse("sh_notavalidulid");
+        assert!(matches!(bad_ulid, Err(IdError::InvalidUlid { .. })));
+    }
+
+    #[test]
+    fn share_link_roundtrip_and_debug_redaction() {
+        let share = ShareId::from_timestamp_and_random(1_700_000_000_000, [42u8; 10]);
+        let link = ShareLink {
+            server: "https://chat.example.com".to_string(),
+            share: share.clone(),
+            secret: [0xAB; 32],
+        };
+        let url = link.to_https_url();
+        assert!(url.contains("#v=1&k="));
+        let parsed = ShareLink::parse_url(&url).unwrap();
+        assert_eq!(parsed, link);
+
+        let dbg = format!("{link:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("171"));
+
+        let custom = format!(
+            "agentchat://open?server=https%3A%2F%2Fchat.example.com&share={share}#v=1&k={}",
+            URL_SAFE_NO_PAD.encode([0xAB; 32])
+        );
+        let parsed_custom = ShareLink::parse_url(&custom).unwrap();
+        assert_eq!(parsed_custom, link);
+    }
+
+    #[test]
+    fn answering_mode_privilege_order() {
+        assert!(AnsweringMode::AskMeFirst < AnsweringMode::SharedContextOnly);
+        assert!(AnsweringMode::SharedContextOnly < AnsweringMode::ReadOnlySideHelper);
+    }
+}

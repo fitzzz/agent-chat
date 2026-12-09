@@ -1,0 +1,194 @@
+[workspace]
+resolver = "3"
+members = [
+    # Ring 0: Pure (wasm32-unknown-unknown verified)
+    "crates/brand",
+    "crates/protocol",
+    "crates/viewmodel",
+    "crates/ipc-contract",
+    "crates/server-contract",
+    "crates/crypto",
+    "crates/scanner",
+    "crates/policy",
+    "crates/presenter",
+    # Ring 1: Contracts & Ports
+    "crates/platform-api",
+    "crates/connector-api",
+    "crates/ports",
+    # Ring 2: Portable Engine, Adapters, Views, Connectors & Testkits
+    "crates/testkit",
+    "crates/store",
+    "crates/transport",
+    "crates/transport-iroh",
+    "crates/server-client",
+    "crates/engine",
+    "crates/answering",
+    "crates/connector-host",
+    "crates/mock-model",
+    "crates/shell",
+    "connectors/mcp-baseline",
+    "connectors/herdr",
+    "connectors/paseo",
+    "connectors/t3code",
+    "connectors/claude-code",
+    "connectors/codex",
+    "connectors/opencode",
+    "connectors/acp",
+    # Ring 3: Peer OS Platform Crates
+    "crates/platform-portable",
+    "crates/platform-linux",
+    "crates/platform-macos",
+    "crates/platform-windows",
+    # Ring 4: Thin Composition Roots, Server & Tooling
+    "apps/daemon",
+    "apps/tray",
+    "apps/cli",
+    "apps/mcp",
+    "apps/server",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+allow_attributes_without_reason = "deny"
+disallowed_types = "deny"
+disallowed_methods = "deny"
+
+[workspace.dependencies]
+# --- Internal workspace crates ---
+agentchat-brand                  = { path = "crates/brand" }
+agentchat-protocol               = { path = "crates/protocol" }
+agentchat-viewmodel              = { path = "crates/viewmodel" }
+agentchat-ipc-contract           = { path = "crates/ipc-contract" }
+agentchat-server-contract        = { path = "crates/server-contract" }
+agentchat-crypto                 = { path = "crates/crypto" }
+agentchat-scanner                = { path = "crates/scanner" }
+agentchat-policy                 = { path = "crates/policy" }
+agentchat-presenter              = { path = "crates/presenter" }
+agentchat-platform-api           = { path = "crates/platform-api" }
+agentchat-connector-api          = { path = "crates/connector-api" }
+agentchat-ports                  = { path = "crates/ports" }
+agentchat-testkit                = { path = "crates/testkit" }
+agentchat-store                  = { path = "crates/store" }
+agentchat-transport              = { path = "crates/transport" }
+agentchat-transport-iroh         = { path = "crates/transport-iroh" }
+agentchat-server-client          = { path = "crates/server-client" }
+agentchat-engine                 = { path = "crates/engine" }
+agentchat-answering              = { path = "crates/answering" }
+agentchat-connector-host         = { path = "crates/connector-host" }
+agentchat-mock-model             = { path = "crates/mock-model" }
+agentchat-shell                  = { path = "crates/shell" }
+agentchat-platform-portable      = { path = "crates/platform-portable" }
+agentchat-platform-linux         = { path = "crates/platform-linux", default-features = false }
+agentchat-platform-macos         = { path = "crates/platform-macos", default-features = false }
+agentchat-platform-windows       = { path = "crates/platform-windows", default-features = false }
+agentchat-connector-mcp-baseline = { path = "connectors/mcp-baseline" }
+agentchat-connector-herdr        = { path = "connectors/herdr" }
+agentchat-connector-paseo        = { path = "connectors/paseo" }
+agentchat-connector-t3code       = { path = "connectors/t3code" }
+agentchat-connector-claude-code  = { path = "connectors/claude-code" }
+agentchat-connector-codex        = { path = "connectors/codex" }
+agentchat-connector-opencode     = { path = "connectors/opencode" }
+agentchat-connector-acp          = { path = "connectors/acp" }
+
+# --- External dependencies ---
+serde              = { version = "1", features = ["derive"] }
+serde_json         = "1"
+toml               = "1"
+schemars           = { version = "1.2", features = ["derive"] }
+ts-rs              = { version = "12", features = ["no-serde-warnings"] }
+thiserror          = "2"
+anyhow             = "1"
+async-trait        = "0.1"
+futures-core       = "0.3"
+futures-util       = "0.3"
+tokio              = { version = "1", default-features = false }
+tokio-util         = { version = "0.7", features = ["codec", "rt"] }
+bytes              = "1"
+tracing            = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+ulid               = { version = "3.0.0", default-features = false }
+url                = { version = "2.5", features = ["serde"] }
+semver             = { version = "1", features = ["serde"] }
+base64             = "0.23"
+hex                = "0.4"
+
+# Crypto (pure RustCrypto/dalek — WASM32 compatible)
+ed25519-dalek     = { version = "3.0.0", default-features = false, features = ["alloc", "zeroize"] }
+hpke              = { version = "0.15.2", default-features = false, features = ["alloc", "x25519", "chacha"] }
+aes-gcm           = { version = "0.11", default-features = false, features = ["alloc", "aes"] }
+chacha20poly1305  = { version = "0.11", default-features = false, features = ["alloc"] }
+hkdf              = "0.13"
+hmac              = "0.13"
+sha2              = { version = "0.11", default-features = false }
+rand_core         = { version = "0.10", default-features = false }
+getrandom         = "0.4"
+zeroize           = { version = "1.9", features = ["derive"] }
+subtle            = "2"
+
+# Text, scanning & matching
+regex                 = "1.13"
+aho-corasick          = "1.1"
+globset               = "0.4"
+unicode-normalization = "0.1"
+unicode-security      = "0.1"
+strsim                = "0.11"
+
+# Quarantined I/O, storage, networking, MCP & ACP
+rusqlite                 = { version = "0.43.0", features = ["bundled"] }
+iroh                     = { version = "1.6.0", default-features = false, features = ["tls-ring"] }
+reqwest                  = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
+rustls                   = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-tungstenite        = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+rustls-platform-verifier = "0.7"
+interprocess             = { version = "2.4.11", features = ["tokio"] }
+rmcp                     = { version = "3.12.1", default-features = false, features = ["macros", "server", "transport-io", "schemars"] }
+agent-client-protocol    = "5.7.0"
+axum                     = { version = "0.8", features = ["ws", "json"] }
+laravel-rust             = { version = "0.3.0", default-features = false }
+
+# Portable platform & CLI helpers
+sysinfo      = { version = "0.40", default-features = false, features = ["system"] }
+etcetera     = "0.11"
+which        = "8"
+open         = "5"
+clap         = { version = "4.6", features = ["derive", "env"] }
+ratatui      = { version = "0.30", default-features = false, features = ["crossterm", "all-widgets", "layout-cache", "macros"] }
+crossterm    = "0.29"
+keyring-core = "1.1.0"
+
+# Linux-ONLY crates (STRICTLY quarantined to crates/platform-linux)
+ksni                              = { version = "0.3.8", default-features = false, features = ["tokio"] }
+zbus                              = { version = "5", default-features = false, features = ["tokio"] }
+zbus-secret-service-keyring-store = { version = "1.0.1", default-features = false, features = ["rt-tokio-crypto-rust"] }
+
+# Testing & xtask
+cargo_metadata = "0.23"
+proptest       = "1.12"
+insta          = { version = "1.49", features = ["json"] }
+tempfile       = "3.27"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

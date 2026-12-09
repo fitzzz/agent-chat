@@ -1,0 +1,15 @@
+schema = 1
+id = "acp"
+name = "Shared ACP (40+ Agents)"
+version = "0.1.0"
+role = "agent"
+max_capabilities = ["discover", "report_state", "wake_idle", "correlate_reply", "read_context"]
+
+[runtime]
+kind = "builtin"
+
+[[rungs]]
+id = "acp-stdio"
+door = "acp_stdio"
+priority = 20
+capabilities = ["discover", "report_state", "wake_idle", "correlate_reply", "read_context"]

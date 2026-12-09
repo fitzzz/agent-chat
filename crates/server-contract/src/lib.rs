@@ -1,0 +1,428 @@
+#![forbid(unsafe_code)]
+
+//! Frozen Ring-0 control-plane REST, raw WebSocket relay, SSE fallback, and Inertia web prop
+//! contracts shared by `apps/server` (WP-6) and `crates/server-client` (WP-2).
+//!
+//! Enforces Law L7 (Server Blindness): zero message plaintext or `#fragment` secret fields.
+
+use agentchat_protocol::{
+    AnsweringMode, B64, DeviceId, DevicePublicKeys, EnvelopeId, GrantId, ParticipantId, ReasonCode,
+    SealedEnvelope, ShareId, SharedSessionId, Timestamp,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+pub const SERVER_API_VERSION: u16 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ServerInfo {
+    pub api_version: u16,
+    pub product_name: String,
+    pub server_signing_key: B64,
+    pub supports_ws_relay: bool,
+    pub supports_sse_fallback: bool,
+    pub max_envelope_bytes: u32,
+    pub mailbox_ttl_s: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DeviceLoginStartRequest {
+    pub device_name: String,
+    pub os: String,
+    pub device_keys: DevicePublicKeys,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DeviceLoginStartResponse {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in_s: u32,
+    pub interval_s: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DeviceLoginPollRequest {
+    pub device_code: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DeviceLoginPollResponse {
+    Pending,
+    Expired,
+    Denied,
+    Approved {
+        participant: ParticipantId,
+        device: DeviceId,
+        handle: String,
+        display_name: String,
+        bearer_token: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DirectoryParticipant {
+    pub id: ParticipantId,
+    pub handle: String,
+    pub display_name: String,
+    pub online: bool,
+    pub devices: Vec<DeviceRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DeviceRecord {
+    pub id: DeviceId,
+    pub name: String,
+    pub os: String,
+    pub keys: DevicePublicKeys,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_key: Option<B64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_candidates: Vec<String>,
+    pub last_seen_at: Timestamp,
+    pub revoked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct UpdateDeviceKeysRequest {
+    pub keys: DevicePublicKeys,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SharePublicMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub wakes_by_itself: bool,
+}
+
+/// Carries sealed descriptor + `SHA-256(t_redeem)` verifier; NEVER carries `#fragment` secret `k`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct CreateShareRequest {
+    pub shared_session: SharedSessionId,
+    pub title: String,
+    pub runs_in: String,
+    pub answering_mode: AnsweringMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grantee: Option<ParticipantId>,
+    pub sealed_descriptor: B64,
+    pub redeem_verifier: B64,
+    #[serde(default)]
+    pub max_redemptions: u32,
+    pub expires_at: Timestamp,
+    #[serde(default)]
+    pub public_meta: SharePublicMeta,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct RedeemShareRequest {
+    pub redeem_token: B64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ShareRecord {
+    pub id: ShareId,
+    pub shared_session: SharedSessionId,
+    pub owner: ParticipantId,
+    pub owner_device: DeviceId,
+    pub owner_display: String,
+    pub owner_keys: DevicePublicKeys,
+    pub sealed_descriptor: B64,
+    pub answering_mode: AnsweringMode,
+    pub expires_at: Timestamp,
+    pub revoked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct RedeemShareResponse {
+    pub share: ShareRecord,
+    pub grant_id: GrantId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ShareDescriptorResponse {
+    pub share: ShareId,
+    pub owner_display: String,
+    pub sealed_descriptor: B64,
+    pub expires_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct PresenceUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_key: Option<B64>,
+    #[serde(default)]
+    pub direct_candidates: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct PeerPresence {
+    pub participant: ParticipantId,
+    pub device: DeviceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_key: Option<B64>,
+    #[serde(default)]
+    pub direct_candidates: Vec<String>,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct MailboxPostRequest {
+    pub envelope: SealedEnvelope,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum MailboxPostOutcome {
+    Accepted { id: EnvelopeId, live: bool },
+    Rejected { id: EnvelopeId, code: ReasonCode },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct MailboxEnvelopeItem {
+    pub cursor: u64,
+    pub envelope: SealedEnvelope,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct MailboxPage {
+    pub items: Vec<MailboxEnvelopeItem>,
+    pub head: u64,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct MailboxAckRequest {
+    pub cursor: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingRequestKind {
+    WidenAnsweringMode,
+    AllowIntent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingRequestStatus {
+    Pending,
+    Accepted,
+    Declined,
+    Expired,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SettingRequestDto {
+    pub id: String,
+    pub device: DeviceId,
+    pub kind: SettingRequestKind,
+    #[ts(type = "unknown")]
+    pub payload: serde_json::Value,
+    pub status: SettingRequestStatus,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SettingRequestAckRequest {
+    pub accepted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityEventKind {
+    AutoAnswered,
+    HeldForOwner,
+    OwnerApproved,
+    OwnerDeclined,
+    BlockedByPolicy,
+    RedactedOutbound,
+}
+
+/// Strictly content-free enum/counter metadata for `/activity` and Mode 1 vs Mode 2 pilot comparison.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ActivityEventDto {
+    pub kind: ActivityEventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<ParticipantId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_session: Option<SharedSessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answering_mode: Option<AnsweringMode>,
+    pub outcome: String,
+    pub redactions: u32,
+    pub duration_ms: u32,
+    pub at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SignedConnectorFeedDto {
+    pub index_json: String,
+    pub signature: B64,
+}
+
+/// Raw Axum WebSocket relay frames (`GET /relay/v1/ws`).
+pub mod relay {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum ClientFrame {
+        Hello {
+            device: DeviceId,
+            token: String,
+            resume_after: u64,
+        },
+        Prove {
+            signature: B64,
+        },
+        Send {
+            envelope: SealedEnvelope,
+        },
+        Ack {
+            cursor: u64,
+        },
+        Presence {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            transport_key: Option<B64>,
+            #[serde(default)]
+            direct_candidates: Vec<String>,
+        },
+        Ping,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum ServerFrame {
+        Challenge {
+            nonce: B64,
+        },
+        Ready {
+            head: u64,
+        },
+        Deliver {
+            cursor: u64,
+            envelope: SealedEnvelope,
+        },
+        Accepted {
+            id: EnvelopeId,
+            live: bool,
+        },
+        Rejected {
+            id: EnvelopeId,
+            code: ReasonCode,
+        },
+        Changed {
+            what: String,
+        },
+        Pong,
+    }
+}
+
+/// Native SSE mailbox stream fallback (`GET /api/v1/mailbox/stream`).
+pub mod sse {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    #[serde(tag = "event", rename_all = "snake_case")]
+    pub enum MailboxEvent {
+        Deliver {
+            cursor: u64,
+            envelope: SealedEnvelope,
+        },
+        Available {
+            head: u64,
+        },
+        Changed {
+            what: String,
+        },
+    }
+}
+
+/// Inertia React/TS page props exported into `apps/server/resources/js/types/contracts.d.ts`.
+pub mod web {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct DashboardPage {
+        pub user_handle: String,
+        pub user_name: String,
+        pub active_sessions: u32,
+        pub online_devices: u32,
+        pub pending_setting_requests: u32,
+        pub recent_activity: Vec<ActivityEventDto>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct PeoplePage {
+        pub participants: Vec<DirectoryParticipant>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct ManagedSessionDto {
+        pub id: SharedSessionId,
+        pub device_id: DeviceId,
+        pub device_name: String,
+        pub title: String,
+        pub runs_in: String,
+        pub answering_mode: AnsweringMode,
+        pub wakes_by_itself: bool,
+        pub active_grants: u32,
+        pub pending_widening_request: Option<SettingRequestDto>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct SessionsPage {
+        pub sessions: Vec<ManagedSessionDto>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct ActivityPage {
+        pub events: Vec<ActivityEventDto>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct DevicesPage {
+        pub devices: Vec<DeviceRecord>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct LinkDevicePage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub prefilled_code: Option<String>,
+        pub device_name: Option<String>,
+        pub os: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct InstallCommand {
+        pub os: String,
+        pub label: String,
+        pub command: String,
+    }
+
+    /// Zero-knowledge `/s/{share}` landing page props. NEVER includes `#fragment` secret `k`.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct ShareLandingPage {
+        pub share_id: ShareId,
+        pub server_url: String,
+        pub owner_display: String,
+        pub sealed_descriptor_b64: String,
+        pub install_commands: Vec<InstallCommand>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct InstallPage {
+        pub server_url: String,
+        pub install_commands: Vec<InstallCommand>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct SettingsPage {
+        pub server_url: String,
+        pub default_answering_mode: AnsweringMode,
+        pub insecure_http_warning: bool,
+    }
+}

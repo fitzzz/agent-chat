@@ -1,0 +1,12 @@
+agent-chat
+Copyright 2026 agent-chat contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+Third-Party Attributions:
+- Outbound secret detection patterns in `crates/scanner/rules/secrets.toml` include
+  patterns derived from gitleaks (MIT License, https://github.com/gitleaks/gitleaks).
+- System tray StatusNotifierItem integration in `crates/platform-linux` uses `ksni`
+  (Unlicense, OSI-approved permissive license; scoped exception D-3).

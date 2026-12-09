@@ -1,0 +1,310 @@
+{
+  "$defs": {
+    "Capability": {
+      "enum": [
+        "discover",
+        "report_state",
+        "wake_idle",
+        "queue_behind_turn",
+        "note_no_wake",
+        "correlate_reply",
+        "read_context",
+        "fork_read_only"
+      ],
+      "type": "string"
+    },
+    "ConnectorRole": {
+      "enum": [
+        "agent",
+        "host"
+      ],
+      "type": "string"
+    },
+    "DetectRule": {
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "process_name",
+              "type": "string"
+            },
+            "pattern": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "pattern"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "env_var",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "require_non_empty": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "name",
+            "require_non_empty"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "binary_on_path",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "local_socket",
+              "type": "string"
+            },
+            "path_template": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path_template"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DoorKind": {
+      "enum": [
+        "local_socket",
+        "host_rpc",
+        "http_api",
+        "cli",
+        "hooks",
+        "acp_stdio",
+        "mcp_pull"
+      ],
+      "type": "string"
+    },
+    "Os": {
+      "enum": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "type": "string"
+    },
+    "RungSpec": {
+      "properties": {
+        "capabilities": {
+          "items": {
+            "$ref": "#/$defs/Capability"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "door": {
+          "$ref": "#/$defs/DoorKind"
+        },
+        "id": {
+          "type": "string"
+        },
+        "preview": {
+          "default": false,
+          "type": "boolean"
+        },
+        "priority": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "supported_oses": {
+          "items": {
+            "$ref": "#/$defs/Os"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "door",
+        "priority",
+        "capabilities"
+      ],
+      "type": "object"
+    },
+    "Runtime": {
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "builtin",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "descriptor",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "args": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "command": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "process",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "command"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "UsedSurface": {
+      "properties": {
+        "commands": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "env_vars": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "http_routes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rpc_methods": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "detect": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/DetectRule"
+      },
+      "type": "array"
+    },
+    "id": {
+      "type": "string"
+    },
+    "max_capabilities": {
+      "items": {
+        "$ref": "#/$defs/Capability"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "name": {
+      "type": "string"
+    },
+    "params": {
+      "additionalProperties": true,
+      "default": {},
+      "type": "object"
+    },
+    "role": {
+      "$ref": "#/$defs/ConnectorRole"
+    },
+    "rungs": {
+      "items": {
+        "$ref": "#/$defs/RungSpec"
+      },
+      "type": "array"
+    },
+    "runtime": {
+      "$ref": "#/$defs/Runtime"
+    },
+    "schema": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "used_surface": {
+      "$ref": "#/$defs/UsedSurface",
+      "default": {
+        "commands": [],
+        "env_vars": [],
+        "http_routes": [],
+        "rpc_methods": []
+      }
+    },
+    "version": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "id",
+    "name",
+    "version",
+    "role",
+    "max_capabilities",
+    "rungs",
+    "runtime"
+  ],
+  "title": "ConnectorManifest",
+  "type": "object"
+}

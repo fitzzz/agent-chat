@@ -1,12 +1,80 @@
+[tools]
+node = "26"
+"github:nextest-rs/nextest" = "cargo-nextest-0.9.143"
+
+[env]
+CARGO_TERM_COLOR = "always"
+RUST_BACKTRACE = "1"
+
 [tasks."docs:build"]
 description = "Regenerate AGENTS.md and .ai/rules/index.md from .ai/ and docs/"
 run = "node tools/docs.mjs build"
 
 [tasks."docs:check"]
-description = "Verify docs front matter, links, symlinks, caps, absence of CLAUDE.md, and freshness"
+description = "Verify docs front matter, links, symlinks, 8KB/200-line AGENTS.md cap, zero CLAUDE.md, freshness"
 run = "node tools/docs.mjs check"
 
+[tasks."fmt:check"]
+description = "Check rustfmt formatting across all 40 workspace members"
+run = "cargo fmt --all -- --check"
+
+[tasks."arch:check"]
+description = "Run stdlib boundary/license audit and self-testing xtask arch-check (Rules A1-A14)"
+run = [
+  "node tools/check-boundaries.mjs",
+  "cargo xtask arch-check --self-test",
+  "cargo xtask arch-check",
+  "cargo xtask brand check",
+]
+
+[tasks."arch:wasm"]
+description = "Compile all 9 Ring-0 pure crates for wasm32-unknown-unknown (zero OS-leak canary)"
+run = """cargo check --locked --target wasm32-unknown-unknown \
+  -p agentchat-brand -p agentchat-protocol -p agentchat-viewmodel \
+  -p agentchat-ipc-contract -p agentchat-server-contract \
+  -p agentchat-crypto -p agentchat-scanner -p agentchat-policy -p agentchat-presenter"""
+
+[tasks."contracts:check"]
+description = "Verify committed JSON Schemas, TS contracts.d.ts, and ViewModel fixtures match Rust types"
+run = "cargo xtask contracts --check"
+
+[tasks.lint]
+description = "Run clippy with -D warnings and disallowed OS/time/env types across workspace"
+run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
+
+[tasks.test]
+description = "Run workspace tests with cargo-nextest and doctests"
+run = [
+  "cargo nextest run --workspace --locked --no-fail-fast",
+  "cargo test --workspace --locked --doc",
+]
+
+[tasks."web:check"]
+description = "Check apps/server TS types, Vite bundle, and npm OSI licenses (required when node_modules present or AGENTCHAT_REQUIRE_WEB=1)"
+run = "node tools/npm-licenses.mjs --check-web"
+
+[tasks.deny]
+description = "Run cargo-deny when installed (enforced hermetically locally by arch:check and required in CI)"
+run = "command -v cargo-deny >/dev/null && cargo deny --all-features check bans licenses sources || echo 'SKIP cargo-deny not installed locally (enforced hermetically by arch:check and in CI)'"
+
 [tasks.verify]
-description = "Run all automated repository verification gates"
-depends = ["docs:check"]
-run = "echo 'verify OK (docs:check passed; code/contract/E2E gates will attach as implementation lands)'"
+description = "THE single repository verification gate. Every PR and WP branch MUST pass."
+run = [
+  "mise run docs:check",
+  "mise run fmt:check",
+  "mise run arch:check",
+  "mise run arch:wasm",
+  "mise run contracts:check",
+  "mise run lint",
+  "mise run test",
+  "mise run web:check",
+  "mise run deny",
+]
+
+[tasks."connectors:live"]
+description = "Nightly / on-demand $0 live contract run against real host harness binaries + MockModel"
+run = "cargo run --locked -p agentchat-mock-model -- live --report target/contract/compat-report.json"
+
+[tasks."conformance:desktop"]
+description = "Run platform conformance suite live on Omarchy Linux desktop session"
+run = "cargo run --locked -p agentchat-daemon -- conformance --desktop"

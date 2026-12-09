@@ -1,12 +1,7 @@
 ---
-read_when: Planning, architecting, building, or reviewing the agent-chat Rust monorepo build-out
-paths:
-  - "docs/architecture/**"
-  - "Cargo.toml"
-  - "crates/**"
-  - "apps/**"
-checks:
-  - "tools/docs.mjs"
+read_when: Checking locked human build brief
+paths: []
+checks: []
 ---
 # Agent Chat: Master Build Brief
 

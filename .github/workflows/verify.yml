@@ -1,0 +1,29 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - run: mise run verify
+      - run: cargo check --locked -p agentchat-server --no-default-features --features postgres,redis
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - run: cargo nextest run --locked -p agentchat-platform-portable -p agentchat-platform-macos -p agentchat-cli -p agentchat-mcp
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - run: cargo nextest run --locked -p agentchat-platform-portable -p agentchat-platform-windows -p agentchat-cli -p agentchat-mcp

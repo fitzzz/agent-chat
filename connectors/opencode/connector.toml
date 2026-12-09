@@ -1,0 +1,15 @@
+schema = 1
+id = "opencode"
+name = "OpenCode"
+version = "0.1.0"
+role = "agent"
+max_capabilities = ["discover", "report_state", "wake_idle", "correlate_reply", "read_context"]
+
+[runtime]
+kind = "builtin"
+
+[[rungs]]
+id = "opencode-http"
+door = "http_api"
+priority = 10
+capabilities = ["discover", "report_state", "wake_idle", "correlate_reply", "read_context"]

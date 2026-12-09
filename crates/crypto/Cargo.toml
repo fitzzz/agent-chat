@@ -1,0 +1,32 @@
+[package]
+name = "agentchat-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.agentchat]
+ring = 0
+
+[lints]
+workspace = true
+
+[features]
+default = []
+pq = ["hpke/mlkem"]
+
+[dependencies]
+aes-gcm.workspace = true
+agentchat-protocol.workspace = true
+chacha20poly1305.workspace = true
+ed25519-dalek.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+hpke.workspace = true
+rand_core.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

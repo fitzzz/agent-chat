@@ -1,0 +1,22 @@
+[package]
+name = "agentchat-ipc-contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.agentchat]
+ring = 0
+
+[lints]
+workspace = true
+
+[dependencies]
+agentchat-policy.workspace = true
+agentchat-protocol.workspace = true
+agentchat-viewmodel.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ts-rs.workspace = true

@@ -1,0 +1,424 @@
+#![forbid(unsafe_code)]
+
+//! Frozen Ring-0 local NDJSON JSON-RPC 2.0 IPC contract & Law L9 capability matrix.
+//!
+//! Enforces zero caller-session parameters on all 6 MCP tool request structs (`FindPeerParams`,
+//! `ShareSessionParams`, `AskParams`, `ReplyParams`, `InboxParams`, `TicketStatusParams`).
+
+use std::collections::BTreeMap;
+
+use agentchat_policy::OwnerDecision;
+use agentchat_protocol::{
+    AnsweringMode, ContentRef, HoldId, Intent, ParticipantId, Provenance, ReasonCode,
+    SharedSessionId, TaskId, TaskState, ThreadId, Timestamp,
+};
+use agentchat_viewmodel::{Screen, ViewIntent, ViewSnapshot};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+pub const IPC_VERSION: u16 = 1;
+
+/// Caller identity class attested by local IPC handshake + OS peer credentials (Law L9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    McpShim,
+    Cli,
+    Shell,
+    View,
+    Popup,
+    Hook,
+}
+
+impl ClientKind {
+    #[must_use]
+    pub const fn is_human_surface(self) -> bool {
+        matches!(self, Self::Shell | Self::View | Self::Popup)
+    }
+}
+
+/// Canonical JSON-RPC method names over local IPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+pub enum IpcMethod {
+    #[serde(rename = "daemon.hello")]
+    DaemonHello,
+    #[serde(rename = "daemon.status")]
+    DaemonStatus,
+    #[serde(rename = "view.subscribe")]
+    ViewSubscribe,
+    #[serde(rename = "view.dispatch")]
+    ViewDispatch,
+    #[serde(rename = "mcp.find_peer")]
+    McpFindPeer,
+    #[serde(rename = "mcp.share_session")]
+    McpShareSession,
+    #[serde(rename = "mcp.ask")]
+    McpAsk,
+    #[serde(rename = "mcp.reply")]
+    McpReply,
+    #[serde(rename = "mcp.inbox")]
+    McpInbox,
+    #[serde(rename = "mcp.status")]
+    McpStatus,
+    #[serde(rename = "share.open")]
+    ShareOpen,
+    #[serde(rename = "share.revoke")]
+    ShareRevoke,
+    #[serde(rename = "share.set_mode")]
+    ShareSetMode,
+    #[serde(rename = "approval.decide")]
+    ApprovalDecide,
+    #[serde(rename = "plugin.trust")]
+    PluginTrust,
+    #[serde(rename = "setup.set_server")]
+    SetupSetServer,
+    #[serde(rename = "setup.start_login")]
+    SetupStartLogin,
+    #[serde(rename = "setup.sign_out")]
+    SetupSignOut,
+    #[serde(rename = "hook.event")]
+    HookEvent,
+}
+
+/// Pure Law L9 capability check matching PLAN.md §4.7.
+#[must_use]
+pub const fn method_allowed(client: ClientKind, method: IpcMethod, is_tty: bool) -> bool {
+    match method {
+        IpcMethod::DaemonHello | IpcMethod::DaemonStatus => true,
+        IpcMethod::ViewSubscribe | IpcMethod::ViewDispatch => match client {
+            ClientKind::Shell | ClientKind::View | ClientKind::Popup => true,
+            ClientKind::Cli => is_tty,
+            ClientKind::McpShim | ClientKind::Hook => false,
+        },
+        IpcMethod::McpFindPeer | IpcMethod::McpAsk | IpcMethod::McpInbox | IpcMethod::McpStatus => {
+            matches!(client, ClientKind::McpShim | ClientKind::Cli)
+        }
+        IpcMethod::McpShareSession => match client {
+            ClientKind::McpShim | ClientKind::Shell | ClientKind::View | ClientKind::Popup => true,
+            ClientKind::Cli => is_tty,
+            ClientKind::Hook => false,
+        },
+        IpcMethod::McpReply => match client {
+            ClientKind::McpShim | ClientKind::Popup => true,
+            ClientKind::Cli => is_tty,
+            ClientKind::Shell | ClientKind::View | ClientKind::Hook => false,
+        },
+        IpcMethod::ShareOpen | IpcMethod::ShareRevoke => !matches!(client, ClientKind::Hook),
+        IpcMethod::ShareSetMode => match client {
+            ClientKind::McpShim | ClientKind::Shell | ClientKind::View | ClientKind::Popup => true,
+            ClientKind::Cli => is_tty,
+            ClientKind::Hook => false,
+        },
+        IpcMethod::ApprovalDecide
+        | IpcMethod::PluginTrust
+        | IpcMethod::SetupSetServer
+        | IpcMethod::SetupStartLogin
+        | IpcMethod::SetupSignOut => match client {
+            ClientKind::Shell | ClientKind::View | ClientKind::Popup => true,
+            ClientKind::Cli => is_tty,
+            ClientKind::McpShim | ClientKind::Hook => false,
+        },
+        IpcMethod::HookEvent => matches!(client, ClientKind::Hook),
+    }
+}
+
+/// Allowlisted environment markers captured by `agentchat-mcp` for `SessionGraph` binding.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ShimContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub markers: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct JsonRpcRequest {
+    pub jsonrpc: String,
+    pub id: u64,
+    pub method: String,
+    #[serde(default)]
+    #[ts(type = "unknown")]
+    pub params: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct JsonRpcError {
+    pub code: i32,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "unknown | null")]
+    pub data: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: String,
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "unknown | null")]
+    pub result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<JsonRpcError>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct JsonRpcNotification {
+    pub jsonrpc: String,
+    pub method: String,
+    #[ts(type = "unknown")]
+    pub params: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct HelloParams {
+    pub client: ClientKind,
+    pub ipc_version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_contract: Option<u16>,
+    pub cookie: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup_token: Option<String>,
+    #[serde(default)]
+    pub tty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim: Option<ShimContext>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct HelloResult {
+    pub ipc_version: u16,
+    pub view_contract: u16,
+    pub bound_endpoint: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DaemonStatusResult {
+    pub running: bool,
+    pub connected: bool,
+    pub server_url: Option<String>,
+    pub active_sessions: u32,
+    pub pending_holds: u32,
+    pub paused: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ViewSubscribeParams {
+    pub screens: Vec<Screen>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ViewDispatchParams {
+    pub intent: ViewIntent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ViewSnapshotNotification {
+    pub snapshot: ViewSnapshot,
+}
+
+// --- 6 MCP Tools (ZERO caller-session argument on any param struct — Law L9!) ---
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct FindPeerParams {
+    pub query: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct PeerSummary {
+    pub participant: ParticipantId,
+    pub handle: String,
+    pub display_name: String,
+    pub online: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct FindPeerResult {
+    pub peers: Vec<PeerSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ShareSessionParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_participant: Option<ParticipantId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<AnsweringMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_s: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ShareSessionResult {
+    pub session: SharedSessionId,
+    pub share_url: String,
+    pub mode: AnsweringMode,
+    pub wakes_by_itself: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AskParams {
+    pub peer: String,
+    pub text: String,
+    #[serde(default = "default_ask_intent")]
+    pub intent: Intent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<ContentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_s: Option<u32>,
+}
+
+const fn default_ask_intent() -> Intent {
+    Intent::Ask
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AskResult {
+    pub ticket: TaskId,
+    pub thread: ThreadId,
+    pub state: TaskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ReasonCode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ReplyParams {
+    pub ticket: TaskId,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<ContentRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ReplyResult {
+    pub ticket: TaskId,
+    pub state: TaskState,
+    pub redactions: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct InboxParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub include_notes: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct InboxItem {
+    pub ticket: TaskId,
+    pub thread: ThreadId,
+    pub from_display: String,
+    pub intent: Intent,
+    pub framed_text: String,
+    pub received_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct InboxResult {
+    pub items: Vec<InboxItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct TicketStatusParams {
+    pub ticket: TaskId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct TicketStatusResult {
+    pub ticket: TaskId,
+    pub thread: ThreadId,
+    pub state: TaskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ReasonCode>,
+}
+
+// --- Management / Human Surface / Hook Params ---
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ShareOpenParams {
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ShareRevokeParams {
+    pub session: SharedSessionId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ShareSetModeParams {
+    pub session: SharedSessionId,
+    pub mode: AnsweringMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ApprovalDecideParams {
+    pub hold: HoldId,
+    pub decision: OwnerDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_code: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct PluginTrustParams {
+    pub publisher: String,
+    pub sha256_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct HookEventParams {
+    pub harness: String,
+    pub event: String,
+    #[serde(default)]
+    #[ts(type = "unknown")]
+    pub payload: serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_shim_cannot_approve_or_trust_plugins() {
+        assert!(!method_allowed(
+            ClientKind::McpShim,
+            IpcMethod::ApprovalDecide,
+            true
+        ));
+        assert!(!method_allowed(
+            ClientKind::McpShim,
+            IpcMethod::PluginTrust,
+            true
+        ));
+        assert!(method_allowed(
+            ClientKind::Popup,
+            IpcMethod::ApprovalDecide,
+            false
+        ));
+        assert!(!method_allowed(
+            ClientKind::Cli,
+            IpcMethod::ApprovalDecide,
+            false
+        ));
+        assert!(method_allowed(
+            ClientKind::Cli,
+            IpcMethod::ApprovalDecide,
+            true
+        ));
+    }
+}

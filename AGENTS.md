@@ -27,49 +27,63 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 
 | You are | Read |
 | --- | --- |
-| Planning, architecting, building, or reviewing the agent-chat Rust monorepo build-out | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
-| Prioritizing work, checking Linux/macOS/Windows platform parity, or updating capability delivery status | [docs/capabilities/matrix.md](docs/capabilities/matrix.md) |
-| Auditing operational bottlenecks, closing automatable loops, or checking reserved human-authority decisions | [docs/operations/human-in-the-loop.md](docs/operations/human-in-the-loop.md) |
-| Checking product goals, locked human requirements, scope boundaries, or distinguishing Fitz's decisions from agent proposals | [docs/product/vision-and-preferences.md](docs/product/vision-and-preferences.md) |
-| Designing modules, adding dependencies, wiring adapters or UI frontends, or checking architectural boundaries | [docs/rules/architecture.md](docs/rules/architecture.md) |
-| Introducing domain terms, naming modules/schemas/APIs/UI labels, or checking the centralized working product name | [docs/rules/naming.md](docs/rules/naming.md) |
+| Checking locked human build brief | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
+| Consolidating, scaffolding, implementing, or reviewing the agent-chat Rust monorepo | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
+| Checking mechanical rules A1-A14, clippy allowlist, or arch.toml/deny.toml lock hash | [docs/architecture/boundaries.md](docs/architecture/boundaries.md) |
+| Implementing connectors, SessionGraph dedupe, compat feeds, or $0 MockModel tests (WP-4) | [docs/architecture/connectors.md](docs/architecture/connectors.md) |
+| Proposing ICRs or updating frozen Ring 0/1 contracts and schemas | [docs/architecture/contracts.md](docs/architecture/contracts.md) |
+| Implementing the ports-only daemon engine, IPC server, or dual answering modes (WP-3) | [docs/architecture/engine.md](docs/architecture/engine.md) |
+| Building platform crates, Omarchy tray/notifications, or local binaries (WP-5) | [docs/architecture/platform.md](docs/architecture/platform.md) |
+| Building E2EE crypto, PolicyGuard, or outbound DLP scanner (WP-1) | [docs/architecture/security.md](docs/architecture/security.md) |
+| Implementing the Laravel Rust web control plane, directory, or ciphertext relay (WP-6) | [docs/architecture/server.md](docs/architecture/server.md) |
+| Building SQLite store, iroh LAN, WS/SSE relay, or HybridRouter (WP-2) | [docs/architecture/transport.md](docs/architecture/transport.md) |
+| Implementing presenter reducers, shell IPC view loop, or Round-2 UI fixtures (WP-5) | [docs/architecture/views.md](docs/architecture/views.md) |
+| Prioritizing work or updating Linux/macOS/Windows capability status | [docs/capabilities/matrix.md](docs/capabilities/matrix.md) |
+| Auditing open/closed loops or reserved human-authority decisions | [docs/operations/human-in-the-loop.md](docs/operations/human-in-the-loop.md) |
+| Diagnosing failing verification gates, ownership checks, or CI | [docs/operations/verification.md](docs/operations/verification.md) |
+| Checking locked human requirements and strict provenance boundaries | [docs/product/vision-and-preferences.md](docs/product/vision-and-preferences.md) |
+| Designing modules, adding dependencies, or checking architectural Laws L1-L12 | [docs/rules/architecture.md](docs/rules/architecture.md) |
+| Checking derived protocol/policy numeric limits (WP-1) | [docs/rules/limits.md](docs/rules/limits.md) |
+| Introducing domain terms, naming crates/APIs, or checking brand.toml tokens | [docs/rules/naming.md](docs/rules/naming.md) |
 
 ### By the path you are editing
 
 | Path | Read |
 | --- | --- |
 | `**/*` | [.ai/rules/security-and-secrets.md](.ai/rules/security-and-secrets.md) |
-| `apps/**` | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
-| `Cargo.toml` | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
-| `crates/**` | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
-| `crates/**` | [docs/rules/architecture.md](docs/rules/architecture.md) |
-| `crates/**` | [docs/rules/naming.md](docs/rules/naming.md) |
-| `docs/architecture/**` | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
-| `docs/architecture/**` | [docs/rules/architecture.md](docs/rules/architecture.md) |
+| `apps/**` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
+| `apps/server/**` | [docs/architecture/server.md](docs/architecture/server.md) |
+| `arch.toml` | [docs/architecture/boundaries.md](docs/architecture/boundaries.md) |
+| `brand.toml` | [docs/rules/naming.md](docs/rules/naming.md) |
+| `Cargo.toml` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
+| `connectors/**` | [docs/architecture/connectors.md](docs/architecture/connectors.md) |
+| `contracts/**` | [docs/architecture/contracts.md](docs/architecture/contracts.md) |
+| `crates/**` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
+| `crates/crypto/**` | [docs/architecture/security.md](docs/architecture/security.md) |
+| `crates/engine/**` | [docs/architecture/engine.md](docs/architecture/engine.md) |
+| `crates/platform-*/**` | [docs/architecture/platform.md](docs/architecture/platform.md) |
+| `crates/presenter/**` | [docs/architecture/views.md](docs/architecture/views.md) |
+| `crates/store/**` | [docs/architecture/transport.md](docs/architecture/transport.md) |
 | `docs/capabilities/**` | [docs/capabilities/matrix.md](docs/capabilities/matrix.md) |
-| `docs/operations/**` | [docs/operations/human-in-the-loop.md](docs/operations/human-in-the-loop.md) |
 | `docs/product/**` | [docs/product/vision-and-preferences.md](docs/product/vision-and-preferences.md) |
 | `docs/rules/architecture.md` | [docs/rules/architecture.md](docs/rules/architecture.md) |
-| `docs/rules/naming.md` | [docs/rules/naming.md](docs/rules/naming.md) |
-| `mise.toml` | [docs/operations/human-in-the-loop.md](docs/operations/human-in-the-loop.md) |
-| `packages/**` | [docs/rules/architecture.md](docs/rules/architecture.md) |
-| `packages/**` | [docs/rules/naming.md](docs/rules/naming.md) |
-| `src/**` | [docs/rules/architecture.md](docs/rules/architecture.md) |
-| `src/**` | [docs/rules/naming.md](docs/rules/naming.md) |
+| `mise.toml` | [docs/operations/verification.md](docs/operations/verification.md) |
 
 ### By the check that failed
 
 | Check | Read |
 | --- | --- |
-| `tools/docs.mjs` | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
-| `tools/docs.mjs` | [docs/capabilities/matrix.md](docs/capabilities/matrix.md) |
-| `tools/docs.mjs` | [docs/operations/human-in-the-loop.md](docs/operations/human-in-the-loop.md) |
-| `tools/docs.mjs` | [docs/product/vision-and-preferences.md](docs/product/vision-and-preferences.md) |
-| `tools/docs.mjs` | [docs/rules/architecture.md](docs/rules/architecture.md) |
-| `tools/docs.mjs` | [docs/rules/naming.md](docs/rules/naming.md) |
+| `cargo xtask arch-check` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
+| `cargo xtask contracts --check` | [docs/architecture/contracts.md](docs/architecture/contracts.md) |
+| `tools/check-boundaries.mjs` | [docs/rules/architecture.md](docs/rules/architecture.md) |
+| `tools/check-ownership.mjs` | [docs/operations/verification.md](docs/operations/verification.md) |
+| `tools/docs.mjs` | [docs/operations/verification.md](docs/operations/verification.md) |
 
 ### Repository Skills
 
 | Skill | Purpose | Path |
 | --- | --- | --- |
+| `add-connector` | Add an isolated connector crate or manifest honoring Law L6 (Doorbell-only) and Rule A9. | [.ai/skills/add-connector/SKILL.md](.ai/skills/add-connector/SKILL.md) |
+| `change-contract` | Evolve frozen Ring 0/1 contracts via ICRs and regenerate schemas and TypeScript definitions. | [.ai/skills/change-contract/SKILL.md](.ai/skills/change-contract/SKILL.md) |
 | `ddd-naming` | Enforce DDD ubiquitous language across docs, schemas, APIs, and code, and keep working brand names centralized. | [.ai/skills/ddd-naming/SKILL.md](.ai/skills/ddd-naming/SKILL.md) |
+| `upgrading-laravel-rust` | Safely upgrade laravel-rust in apps/server while keeping [lib] name = "app" and zero CLAUDE.md. | [.ai/skills/upgrading-laravel-rust/SKILL.md](.ai/skills/upgrading-laravel-rust/SKILL.md) |

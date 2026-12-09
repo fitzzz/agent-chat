@@ -1,0 +1,29 @@
+[package]
+name = "agentchat-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.agentchat]
+ring = 0
+
+[lints]
+workspace = true
+
+[dependencies]
+agentchat-crypto.workspace = true
+agentchat-protocol.workspace = true
+agentchat-scanner.workspace = true
+hmac.workspace = true
+regex.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+ts-rs.workspace = true
+unicode-normalization.workspace = true
+unicode-security.workspace = true
+zeroize.workspace = true
