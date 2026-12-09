@@ -7,7 +7,8 @@ use std::sync::Arc;
 use agentchat_crypto::audit_chain_next;
 use agentchat_ports::{Clock, Entropy};
 use agentchat_protocol::{
-    EnvelopeId, GrantId, HoldId, KemKeyId, NoteId, SharedSessionId, TaskId, ThreadId, Timestamp,
+    EnvelopeId, GrantId, HoldId, KemKeyId, NoteId, ShareId, SharedSessionId, TaskId, ThreadId,
+    Timestamp,
 };
 use rand_core::{TryCryptoRng, TryRng};
 
@@ -175,6 +176,7 @@ impl IdGen {
     id_fn!(thread, ThreadId);
     id_fn!(hold, HoldId);
     id_fn!(session, SharedSessionId);
+    id_fn!(share, ShareId);
     id_fn!(grant, GrantId);
     id_fn!(note, NoteId);
     id_fn!(kem, KemKeyId);

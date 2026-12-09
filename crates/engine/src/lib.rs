@@ -34,6 +34,7 @@ pub mod tripwire;
 pub mod view;
 
 use core::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use agentchat_brand::Brand;
@@ -103,11 +104,25 @@ impl fmt::Debug for RepoAccess {
 pub type RepoOpener =
     Arc<dyn Fn(&SharedSessionRecord) -> Result<RepoAccess, AnswerError> + Send + Sync>;
 
+/// Composition-root supplied atomic private-file writer (`0600` file inside `0700` dir on Unix).
+/// Keeps OS-specific file permissions out of the portable Ring-2 engine (Law L1 / Rule A6).
+pub type PrivateFileWriter = Arc<dyn Fn(&Path, &[u8]) -> Result<(), String> + Send + Sync>;
+
 /// Exact local secret value fingerprinted by the Outbound Scanner (live env / `.env*` values).
 #[derive(Clone)]
 pub struct NamedSecret {
     pub label: String,
     pub value: Zeroizing<Vec<u8>>,
+}
+
+impl NamedSecret {
+    #[must_use]
+    pub fn new(label: impl Into<String>, value: Vec<u8>) -> Self {
+        Self {
+            label: label.into(),
+            value: Zeroizing::new(value),
+        }
+    }
 }
 
 impl fmt::Debug for NamedSecret {
@@ -128,6 +143,8 @@ pub struct DaemonConfig {
     pub display_name: String,
     /// Jailed repository access per shared session (None = notes-only Mode 1 context).
     pub repo_opener: Option<RepoOpener>,
+    /// Atomic owner-only file writer (`0600`) for `ipc.cookie` rotation on daemon start.
+    pub write_private_file: Option<PrivateFileWriter>,
     /// Exact-value secrets the Outbound Scanner must never let leave the device.
     pub local_secrets: Vec<NamedSecret>,
 }
@@ -140,6 +157,7 @@ impl fmt::Debug for DaemonConfig {
             .field("server_url", &self.server_url)
             .field("display_name", &self.display_name)
             .field("repo_opener", &self.repo_opener.is_some())
+            .field("write_private_file", &self.write_private_file.is_some())
             .field("local_secrets", &self.local_secrets.len())
             .finish()
     }
@@ -153,6 +171,7 @@ impl Default for DaemonConfig {
             server_url: None,
             display_name: "Me".to_string(),
             repo_opener: None,
+            write_private_file: None,
             local_secrets: Vec::new(),
         }
     }
@@ -182,14 +201,38 @@ impl fmt::Debug for DaemonParts {
 pub struct Daemon;
 
 impl Daemon {
-    /// Frozen WP-0 entry point: loads identity from the platform `SecretStore`, writes the IPC
-    /// cookie, reconciles crash state, binds local IPC, and runs until `shutdown` fires.
+    /// Frozen WP-0 entry point: acquires the single-instance IPC listener FIRST, rotates and
+    /// writes `ipc.cookie` privately, loads identity from `SecretStore`, reconciles crash state,
+    /// publishes rotated/unpublished device keys, and supervises IPC + background tasks until
+    /// `shutdown` fires or either task exits unexpectedly.
     pub fn run(
         parts: DaemonParts,
         cfg: DaemonConfig,
         shutdown: CancellationToken,
     ) -> BoxFuture<'static, Result<(), DaemonError>> {
         Box::pin(async move {
+            // 1. Acquire single-instance lock / bind local IPC listener BEFORE mutating cookies,
+            //    rotating/publishing device keys, or running crash reconciliation.
+            let socket = parts.platform.paths.daemon_socket_name();
+            let ipc = Arc::clone(&parts.platform.ipc);
+            let listener = ipc
+                .bind(&socket)
+                .await
+                .map_err(|e| DaemonError::Ipc(format!("bind {socket}: {e}")))?;
+
+            // 2. Rotate `ipc.cookie` on every daemon start using private (`0600`) file writes.
+            let state_dir = parts.platform.paths.state_dir();
+            let cookie_path = state_dir.join("ipc.cookie");
+            let cookie = match &cfg.write_private_file {
+                Some(writer) => {
+                    IpcCookie::rotate_file_with(&cookie_path, parts.entropy.as_ref(), |p, b| {
+                        writer(p, b)
+                    })?
+                }
+                None => IpcCookie::rotate_file(&cookie_path, parts.entropy.as_ref())?,
+            };
+
+            // 3. Load/create identity and construct the engine.
             let ids = rng::IdGen::new(Arc::clone(&parts.clock), Arc::clone(&parts.entropy));
             let identity = LocalIdentity::load_or_create(
                 parts.platform.secrets.as_ref(),
@@ -197,30 +240,44 @@ impl Daemon {
                 &cfg.display_name,
             )
             .await?;
-            let rotated = identity.rotated;
-            let state_dir = parts.platform.paths.state_dir();
-            let cookie =
-                IpcCookie::ensure_file(&state_dir.join("ipc.cookie"), parts.entropy.as_ref())?;
-            let socket = parts.platform.paths.daemon_socket_name();
-            let ipc = Arc::clone(&parts.platform.ipc);
             let engine = Engine::new(parts, cfg, identity);
-            if rotated {
-                engine.publish_device_keys().await;
-            }
             engine.reconcile_on_start().await;
-            let listener = ipc
-                .bind(&socket)
-                .await
-                .map_err(|e| DaemonError::Ipc(format!("bind {socket}: {e}")))?;
+
+            // 4. Supervise IPC and background tasks; any unexpected exit or panic tears down both.
             let server = IpcServer::new(engine.clone(), cookie);
-            let ipc_task = tokio::spawn(server.serve(listener, shutdown.clone()));
-            let bg_task = tokio::spawn(engine.clone().run_background(shutdown.clone()));
-            shutdown.cancelled().await;
-            engine.shutdown();
-            let _ = ipc_task.await;
-            let _ = bg_task.await;
+            let mut ipc_task = tokio::spawn(server.serve(listener, shutdown.clone()));
+            let mut bg_task = tokio::spawn(engine.clone().run_background(shutdown.clone()));
+            let exit_err: Option<DaemonError> = tokio::select! {
+                () = shutdown.cancelled() => {
+                    engine.shutdown();
+                    let _ = ipc_task.await;
+                    let _ = bg_task.await;
+                    None
+                }
+                res = &mut ipc_task => {
+                    shutdown.cancel();
+                    engine.shutdown();
+                    let _ = bg_task.await;
+                    match res {
+                        Ok(()) => Some(DaemonError::Ipc("IPC server exited unexpectedly".to_string())),
+                        Err(e) => Some(DaemonError::Ipc(format!("IPC server task panicked: {e}"))),
+                    }
+                }
+                res = &mut bg_task => {
+                    shutdown.cancel();
+                    engine.shutdown();
+                    let _ = ipc_task.await;
+                    match res {
+                        Ok(()) => Some(DaemonError::Config("background loop exited unexpectedly".to_string())),
+                        Err(e) => Some(DaemonError::Config(format!("background task panicked: {e}"))),
+                    }
+                }
+            };
             engine.drain().await;
-            Ok(())
+            match exit_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         })
     }
 }

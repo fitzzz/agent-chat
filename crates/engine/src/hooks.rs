@@ -1,6 +1,7 @@
 //! Harness hook events (`ClientKind::Hook`): during a `TaintedTurnLease` the owner's live
 //! session may only answer the approved ticket — `PreToolUse` hooks block shell egress,
-//! destructive git, and secret reads, and outbound `ask`/`share_session`/`set_mode` are refused.
+//! destructive git, and secret reads; `Stop` hooks decrement `turns_left` and clear exhausted
+//! leases; outbound `ask`/`share_session`/`set_mode` are refused.
 
 use agentchat_ipc_contract::HookEventParams;
 use serde_json::{Value, json};
@@ -31,6 +32,31 @@ impl Engine {
                     "ticket": lease.ticket,
                 }));
             }
+        } else if event == "stop" || event == "turn_stop" || event == "turnstop" {
+            let remaining = {
+                let mut st = self.state();
+                if let Some(active) = st.leases.get_mut(endpoint) {
+                    active.turns_left = active.turns_left.saturating_sub(1);
+                    let rem = active.turns_left;
+                    if rem == 0 {
+                        st.leases.remove(endpoint);
+                    }
+                    rem
+                } else {
+                    0
+                }
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let engine = self.clone();
+                self.inner.tasks.spawn(async move {
+                    engine.persist_leases().await;
+                });
+            }
+            return Ok(json!({
+                "decision": "allow",
+                "tainted_ticket": lease.ticket,
+                "turns_left": remaining,
+            }));
         }
         Ok(json!({ "decision": "allow", "tainted_ticket": lease.ticket }))
     }

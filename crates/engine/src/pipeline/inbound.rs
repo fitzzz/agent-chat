@@ -1,23 +1,29 @@
-//! Inbound pipeline: header parse → sender key lookup (pinned, or directory for an in-flight
-//! share redemption) → `crypto::open_envelope` (sole `Opened` mint) → durable
-//! `Store::inbox_accept` → `Link::ack` (crash boundary 3) → `policy::evaluate_inbound`
-//! (13-stage guard) → routing (auto-answer, hold, reply-to-asker, quiet note) — or the
-//! cryptographic control path for receipts and `#fragment` share key pinning.
+//! Inbound pipeline: header parse → sender key lookup (pinned, pending redeem, or directory for
+//! an in-flight share redemption) → `crypto::open_envelope` (sole `Opened` mint) → durable
+//! `Store::inbox_accept` → persist pending-inbox marker → `Link::ack` (crash boundary 3) →
+//! `policy::evaluate_inbound` (13-stage guard) → fail-closed `audit_append` → routing
+//! (auto-answer, hold, reply-to-asker, quiet note) — or the cryptographic control path for
+//! authorized receipts, authorized revocations, and `#fragment` share key pinning.
 
-use agentchat_crypto::{Opened, open_envelope};
+use agentchat_crypto::{Opened, audit_chain_next, open_envelope};
 use agentchat_ipc_contract::InboxItem;
 use agentchat_policy::{
     Cleared, GrantSnapshot, InboundContext, InboundDelivery, InboundVerdict, QuietNoteKind, Route,
     build_doorbell, build_quiet_note, evaluate_inbound, frame_for_model,
 };
-use agentchat_ports::{Accepted, Incoming};
+use agentchat_ports::{Accepted, DirectoryError, Incoming};
 use agentchat_protocol::{
     BodyKind, Control, DeviceAddr, DevicePublicKeys, EnvelopeBody, EnvelopeHeader, EnvelopeId,
-    GrantId, Intent, ReasonCode, RepoPolicy, StatusUpdate, TaskState,
+    GrantId, Intent, ReasonCode, RepoPolicy, SealedEnvelope, StatusUpdate, TaskState,
 };
+use serde::{Deserialize, Serialize};
 
-use crate::engine::{Direction, Engine, InboxEntry, Ticket};
+use crate::engine::{
+    Direction, Engine, InboxEntry, MAX_LABEL_CHARS, MAX_TRACKED_GRANTS, Ticket, sanitize_label,
+};
 use crate::tripwire;
+
+const PENDING_INBOX_INDEX_KEY: &str = "agentchat/pending-inbox-index";
 
 /// What happened to one incoming envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,8 +31,21 @@ pub enum InboundOutcome {
     Processed,
     Duplicate,
     Dropped(&'static str),
-    /// Not acknowledged; the link will redeliver (e.g. store unavailable).
+    /// Not acknowledged; the link will redeliver (e.g. store or directory unavailable).
     Retry,
+}
+
+enum SenderLookup {
+    Found(DevicePublicKeys),
+    NotFound,
+    Retry,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingInboxRow {
+    envelope_id: EnvelopeId,
+    sealed: SealedEnvelope,
+    sender_pinned: bool,
 }
 
 fn needs_receipt(body: &EnvelopeBody) -> bool {
@@ -52,13 +71,17 @@ impl Engine {
             let _ = self.inner.link.ack(incoming.ack).await;
             return InboundOutcome::Dropped("malformed header");
         };
-        if &header.to != self.me() {
+        let me = self.me();
+        if header.to != me {
             let _ = self.inner.link.ack(incoming.ack).await;
             return InboundOutcome::Dropped("wrong recipient");
         }
         let pinned = match self.inner.store.get_pinned_device(&header.from).await {
             Ok(p) => p,
-            Err(_) => return InboundOutcome::Retry,
+            Err(_) => {
+                let _ = self.inner.link.nack(incoming.ack).await;
+                return InboundOutcome::Retry;
+            }
         };
         let (sender_keys, sender_pinned) = match pinned {
             Some(p) if p.revoked => {
@@ -67,20 +90,19 @@ impl Engine {
             }
             Some(p) => (p.keys, true),
             None => match self.unpinned_sender_keys(&header.from).await {
-                Some(keys) => (keys, false),
-                None => {
+                SenderLookup::Found(keys) => (keys, false),
+                SenderLookup::NotFound => {
                     let _ = self.inner.link.ack(incoming.ack).await;
                     return InboundOutcome::Dropped("unknown sender");
                 }
+                SenderLookup::Retry => {
+                    let _ = self.inner.link.nack(incoming.ack).await;
+                    return InboundOutcome::Retry;
+                }
             },
         };
-        let opened = match open_envelope(
-            sealed,
-            &header.from,
-            &sender_keys,
-            self.me(),
-            &self.inner.identity.keys,
-        ) {
+        let my_keys = self.keys_snapshot();
+        let opened = match open_envelope(sealed, &header.from, &sender_keys, &me, &my_keys) {
             Ok(o) => o,
             Err(_) => {
                 let _ = self.inner.link.ack(incoming.ack).await;
@@ -95,14 +117,16 @@ impl Engine {
             .await
         {
             Ok(a) => a,
-            Err(_) => return InboundOutcome::Retry,
-        };
-        // ACK only after the durable inbox commit (crash boundary 3).
-        let _ = self.inner.link.ack(incoming.ack).await;
-        let Ok(body) = serde_json::from_slice::<EnvelopeBody>(opened.body()) else {
-            return InboundOutcome::Dropped("malformed body");
+            Err(_) => {
+                let _ = self.inner.link.nack(incoming.ack).await;
+                return InboundOutcome::Retry;
+            }
         };
         if accepted == Accepted::Duplicate {
+            let _ = self.inner.link.ack(incoming.ack).await;
+            let Ok(body) = serde_json::from_slice::<EnvelopeBody>(opened.body()) else {
+                return InboundOutcome::Duplicate;
+            };
             // G2: drop, but resend the receipt so the sender stops retrying.
             if sender_pinned && needs_receipt(&body) {
                 self.send_receipt(&header.from, &header.grant, &body, &header.id)
@@ -110,6 +134,35 @@ impl Engine {
             }
             return InboundOutcome::Duplicate;
         }
+        // Record pending-inbox row BEFORE acknowledging the link so a crash between `link.ack`
+        // and completing `handle_control` / `handle_policy` can resume on restart.
+        if self
+            .record_pending_inbox(&header.id, sealed, sender_pinned)
+            .await
+            .is_err()
+        {
+            let _ = self.inner.link.nack(incoming.ack).await;
+            return InboundOutcome::Retry;
+        }
+        // ACK only after durable inbox acceptance + crash-recovery marker (crash boundary 3).
+        let _ = self.inner.link.ack(incoming.ack).await;
+
+        let outcome = self.process_accepted_envelope(opened, sender_pinned).await;
+        if outcome != InboundOutcome::Retry {
+            self.clear_pending_inbox(&header.id).await;
+        }
+        outcome
+    }
+
+    async fn process_accepted_envelope(
+        &self,
+        opened: Opened,
+        sender_pinned: bool,
+    ) -> InboundOutcome {
+        let header = opened.header().clone();
+        let Ok(body) = serde_json::from_slice::<EnvelopeBody>(opened.body()) else {
+            return InboundOutcome::Dropped("malformed body");
+        };
         if let BodyKind::Control(control) = &body.kind {
             if !self.fresh(&header) {
                 return InboundOutcome::Dropped("stale control");
@@ -131,8 +184,128 @@ impl Engine {
         }
         self.send_receipt(&header.from, &header.grant, &body, &header.id)
             .await;
-        self.handle_policy(opened, body).await;
-        InboundOutcome::Processed
+        self.handle_policy(opened, body).await
+    }
+
+    async fn record_pending_inbox(
+        &self,
+        envelope_id: &EnvelopeId,
+        sealed: &SealedEnvelope,
+        sender_pinned: bool,
+    ) -> Result<(), crate::engine::EngineError> {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let row = PendingInboxRow {
+            envelope_id: envelope_id.clone(),
+            sealed: sealed.clone(),
+            sender_pinned,
+        };
+        let key = format!("agentchat/pending-inbox/{envelope_id}");
+        self.put_encrypted_secret(&key, b"agentchat/v1/pending-inbox", &row)
+            .await?;
+        let mut index: Vec<EnvelopeId> = self
+            .get_encrypted_secret(PENDING_INBOX_INDEX_KEY, b"agentchat/v1/pending-inbox-index")
+            .await
+            .unwrap_or_default();
+        if !index.contains(envelope_id) {
+            index.push(envelope_id.clone());
+        }
+        self.put_encrypted_secret(
+            PENDING_INBOX_INDEX_KEY,
+            b"agentchat/v1/pending-inbox-index",
+            &index,
+        )
+        .await
+    }
+
+    async fn clear_pending_inbox(&self, envelope_id: &EnvelopeId) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let _ = self
+            .inner
+            .platform
+            .secrets
+            .delete(&format!("agentchat/pending-inbox/{envelope_id}"))
+            .await;
+        let mut index: Vec<EnvelopeId> = self
+            .get_encrypted_secret(PENDING_INBOX_INDEX_KEY, b"agentchat/v1/pending-inbox-index")
+            .await
+            .unwrap_or_default();
+        index.retain(|id| id != envelope_id);
+        let _ = self
+            .put_encrypted_secret(
+                PENDING_INBOX_INDEX_KEY,
+                b"agentchat/v1/pending-inbox-index",
+                &index,
+            )
+            .await;
+    }
+
+    /// Resumes any accepted-but-unprocessed inbox envelopes that were interrupted by a crash
+    /// after `inbox_accept` + `link.ack` and before routing finished.
+    pub(crate) async fn resume_pending_inbox(&self) -> usize {
+        let index: Vec<EnvelopeId> = {
+            let _guard = self.inner.secrets_lock.lock().await;
+            self.get_encrypted_secret(PENDING_INBOX_INDEX_KEY, b"agentchat/v1/pending-inbox-index")
+                .await
+                .unwrap_or_default()
+        };
+        let mut resumed = 0usize;
+        for envelope_id in index {
+            let row: Option<PendingInboxRow> = {
+                let _guard = self.inner.secrets_lock.lock().await;
+                self.get_encrypted_secret(
+                    &format!("agentchat/pending-inbox/{envelope_id}"),
+                    b"agentchat/v1/pending-inbox",
+                )
+                .await
+            };
+            let Some(row) = row else {
+                self.clear_pending_inbox(&envelope_id).await;
+                continue;
+            };
+            let Ok(header) = serde_json::from_slice::<EnvelopeHeader>(row.sealed.hdr.as_bytes())
+            else {
+                self.clear_pending_inbox(&envelope_id).await;
+                continue;
+            };
+            let me = self.me();
+            if header.to != me {
+                self.clear_pending_inbox(&envelope_id).await;
+                continue;
+            }
+            let (sender_keys, sender_pinned) =
+                match self.inner.store.get_pinned_device(&header.from).await {
+                    Ok(Some(p)) if p.revoked => {
+                        self.clear_pending_inbox(&envelope_id).await;
+                        continue;
+                    }
+                    Ok(Some(p)) => (p.keys, true),
+                    Ok(None) => match self.unpinned_sender_keys(&header.from).await {
+                        SenderLookup::Found(keys) => (keys, false),
+                        SenderLookup::NotFound => {
+                            self.clear_pending_inbox(&envelope_id).await;
+                            continue;
+                        }
+                        SenderLookup::Retry => continue,
+                    },
+                    Err(_) => continue,
+                };
+            let my_keys = self.keys_snapshot();
+            let Ok(opened) = open_envelope(&row.sealed, &header.from, &sender_keys, &me, &my_keys)
+            else {
+                self.clear_pending_inbox(&envelope_id).await;
+                continue;
+            };
+            let outcome = self
+                .process_accepted_envelope(opened, sender_pinned || row.sender_pinned)
+                .await;
+            if outcome != InboundOutcome::Retry {
+                self.clear_pending_inbox(&envelope_id).await;
+                if outcome == InboundOutcome::Processed {
+                    resumed += 1;
+                }
+            }
+        }
+        resumed
     }
 
     async fn is_pinned(&self, addr: &DeviceAddr) -> bool {
@@ -147,17 +320,38 @@ impl Engine {
             && header.ttl_s <= self.limits().max_ttl_s
     }
 
-    /// Keys for a not-yet-pinned sender: only consulted while an owner share link is open,
-    /// fetched from the directory and later bound by the `#fragment` key-auth proof.
-    async fn unpinned_sender_keys(&self, from: &DeviceAddr) -> Option<DevicePublicKeys> {
-        if !self.has_open_owner_share().await {
-            return None;
+    /// Keys for a not-yet-pinned sender:
+    /// 1. Pending grantee redemption (`PendingRedeem.owner_keys` for incoming `ShareAccept`), or
+    /// 2. Directory lookup while an owner share link is open (later bound by `#fragment` proof).
+    ///
+    /// Distinguishes transient directory outages (`Retry`) from missing/revoked devices (`NotFound`).
+    async fn unpinned_sender_keys(&self, from: &DeviceAddr) -> SenderLookup {
+        if let Some(keys) = self.pending_redeem_keys_for_owner(from) {
+            return SenderLookup::Found(keys);
         }
-        let devices = self.inner.directory.devices(&from.participant).await.ok()?;
-        devices
-            .into_iter()
-            .find(|d| d.id == from.device && !d.revoked)
-            .map(|d| d.keys)
+        if !self.has_open_owner_share().await {
+            return SenderLookup::NotFound;
+        }
+        match self.inner.directory.devices(&from.participant).await {
+            Ok(devices) => match devices
+                .into_iter()
+                .find(|d| d.id == from.device && !d.revoked)
+                .map(|d| d.keys)
+            {
+                Some(keys) => SenderLookup::Found(keys),
+                None => SenderLookup::NotFound,
+            },
+            Err(
+                DirectoryError::NotFound(_)
+                | DirectoryError::Forbidden(_)
+                | DirectoryError::Validation(_),
+            ) => SenderLookup::NotFound,
+            Err(
+                DirectoryError::Network(_)
+                | DirectoryError::Unauthorized
+                | DirectoryError::NotImplemented(_),
+            ) => SenderLookup::Retry,
+        }
     }
 
     pub(crate) async fn send_receipt(
@@ -209,6 +403,16 @@ impl Engine {
         let header = opened.header();
         match control {
             Control::Receipt { of } if sender_pinned => {
+                // Authorize by object ownership: only the addressee of `of` may ACK it.
+                if !self.outbox_addressed_to(&of, &header.from) {
+                    tracing::warn!(
+                        target: "agentchat::inbound",
+                        envelope = %of,
+                        from = %header.from.device,
+                        "dropping unauthorized Control::Receipt from non-recipient"
+                    );
+                    return InboundOutcome::Dropped("receipt sender mismatch");
+                }
                 self.acknowledge(&of).await;
                 InboundOutcome::Processed
             }
@@ -233,7 +437,9 @@ impl Engine {
                 grant,
                 session,
                 proof,
-            } if sender_pinned => {
+            } => {
+                // Owner may not be pinned yet (pre-proof keys stay solely in PendingRedeem);
+                // `grantee_complete_share` verifies the HMAC proof bound to `pending.owner_keys`.
                 match self
                     .grantee_complete_share(header, &share, &grant, &session, proof.as_bytes())
                     .await
@@ -246,6 +452,25 @@ impl Engine {
                 }
             }
             Control::GrantRevoked { grant } if sender_pinned => {
+                // Authorize by object ownership: only the owner of a received share with `grant`
+                // may revoke it.
+                let authorized = self
+                    .inner
+                    .store
+                    .list_received_shares()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|r| r.grant == grant && r.owner == header.from);
+                if !authorized {
+                    tracing::warn!(
+                        target: "agentchat::inbound",
+                        %grant,
+                        from = %header.from.device,
+                        "dropping unauthorized Control::GrantRevoked from non-owner"
+                    );
+                    return InboundOutcome::Dropped("grant revocation not authorized by owner");
+                }
                 self.mark_received_revoked(grant).await;
                 self.refresh_sessions_view().await;
                 self.bump();
@@ -287,14 +512,13 @@ impl Engine {
         grant: Option<&GrantSnapshot>,
     ) -> Option<RepoPolicy> {
         let grant = grant?;
-        let opener = self.inner.cfg.repo_opener.as_ref()?;
         let session = self
             .inner
             .store
             .get_shared_session(&grant.session)
             .await
             .ok()??;
-        opener(&session).ok().and_then(|a| a.policy)
+        self.repo_policy_fail_closed(&session)
     }
 
     /// Builds the policy context. `force_hold` re-evaluates an already-cleared request with
@@ -314,6 +538,13 @@ impl Engine {
             None
         };
         let sender_pinned = self.is_pinned(&header.from).await;
+        let req_digest = match &body.kind {
+            BodyKind::Request(r) if !r.text.is_empty() => Some(audit_chain_next(
+                &self.inner.identity.view_key,
+                r.text.as_bytes(),
+            )),
+            _ => None,
+        };
         let (paused, open_ticket, window, turns, repeats) = {
             let mut st = self.state();
             let open_ticket = st.tickets.get(&body.task).is_some_and(|t| {
@@ -326,16 +557,18 @@ impl Engine {
                 }
                 u32::try_from(q.len()).unwrap_or(u32::MAX)
             });
-            let turns = st.thread_turns.get(&body.thread).copied().unwrap_or(0);
-            let text = match &body.kind {
-                BodyKind::Request(r) => r.text.clone(),
-                _ => String::new(),
-            };
-            let repeats = st
-                .repeats
-                .get(&header.grant)
-                .filter(|(last, _)| !text.is_empty() && *last == text)
-                .map_or(0, |(_, n)| *n);
+            let turns = st.grant_auto_turns.get_mut(&header.grant).map_or(0, |q| {
+                while q.front().is_some_and(|t| *t < window_start) {
+                    q.pop_front();
+                }
+                u32::try_from(q.len()).unwrap_or(u32::MAX)
+            });
+            let repeats = req_digest.map_or(0, |digest| {
+                st.repeats
+                    .get(&header.grant)
+                    .filter(|(last, _)| *last == digest)
+                    .map_or(0, |(_, n)| *n)
+            });
             (st.paused, open_ticket, window, turns, repeats)
         };
         let ctx = InboundContext {
@@ -356,7 +589,8 @@ impl Engine {
     }
 
     /// After a restart the in-memory ticket table is empty; a reply/status for a still-open
-    /// persisted task from the owner of the matching received share re-creates the ticket.
+    /// persisted task from the owner of the matching received share re-creates the ticket,
+    /// restoring its persisted asker `endpoint` so the original session is rung and notified.
     async fn recover_outbound_ticket(&self, header: &EnvelopeHeader, body: &EnvelopeBody) {
         if !matches!(body.kind, BodyKind::Reply(_) | BodyKind::Status(_))
             || self.state().tickets.contains_key(&body.task)
@@ -373,6 +607,33 @@ impl Engine {
                 | TaskState::InputRequired
                 | TaskState::AuthRequired
         ) {
+            return;
+        }
+        let persisted = self.state().outbound_tickets.get(&body.task).cloned();
+        if let Some(stored) = persisted
+            && stored.peer == header.from
+        {
+            self.state().tickets.insert(
+                body.task.clone(),
+                Ticket {
+                    task: body.task.clone(),
+                    thread: stored.thread,
+                    direction: Direction::Outbound,
+                    peer: stored.peer,
+                    grant: stored.grant,
+                    session: stored.session,
+                    endpoint: stored.endpoint,
+                    intent: stored.intent,
+                    state,
+                    reason,
+                    reply_text: None,
+                    provenance: None,
+                    seq: body.seq,
+                    created_at: stored.created_at,
+                    waiting: 0,
+                    live_approved: false,
+                },
+            );
             return;
         }
         let Some(target) = body.target.as_ref() else {
@@ -412,9 +673,14 @@ impl Engine {
         );
     }
 
-    async fn handle_policy(&self, opened: Opened, body: EnvelopeBody) {
+    async fn handle_policy(&self, opened: Opened, body: EnvelopeBody) -> InboundOutcome {
         let header = opened.header().clone();
         self.recover_outbound_ticket(&header, &body).await;
+        let has_valid_grant = if matches!(body.kind, BodyKind::Request(_)) {
+            self.effective_grant(&header.grant, &body).await.is_some()
+        } else {
+            false
+        };
         let verdict = self.evaluate(&opened, &body, false).await;
         let receipt = match &verdict {
             InboundVerdict::Deliver(c) => c.receipt().clone(),
@@ -423,23 +689,63 @@ impl Engine {
                 receipt.clone()
             }
         };
-        let _ = self.inner.store.audit_append(&receipt).await;
-        if let BodyKind::Request(req) = &body.kind {
+        // Fail closed if the tamper-evident audit log cannot record this inbound verdict.
+        if let Err(err) = self.inner.store.audit_append(&receipt).await {
+            tracing::error!(
+                target: "agentchat::inbound",
+                %err,
+                envelope = %header.id,
+                "audit_append failed; failing closed without routing message"
+            );
+            return InboundOutcome::Retry;
+        }
+        // Allocate per-grant rate & repeat digest state ONLY for valid grants, with bounded eviction.
+        if has_valid_grant && let BodyKind::Request(req) = &body.kind {
             let now = self.now();
-            let mut st = self.state();
-            st.rate
-                .entry(header.grant.clone())
-                .or_default()
-                .push_back(now);
-            let entry = st
-                .repeats
-                .entry(header.grant.clone())
-                .or_insert_with(|| (String::new(), 0));
-            if entry.0 == req.text {
-                entry.1 = entry.1.saturating_add(1);
-            } else {
-                *entry = (req.text.clone(), 1);
+            let window_start = now.saturating_sub_secs(u64::from(self.limits().rate_window_s));
+            let digest = audit_chain_next(&self.inner.identity.view_key, req.text.as_bytes());
+            let rate_cap = (self.limits().grant_requests_per_window as usize + 8).max(64);
+            {
+                let mut st = self.state();
+                if !st.rate.contains_key(&header.grant) && st.rate.len() >= MAX_TRACKED_GRANTS {
+                    st.rate.retain(|_, q| {
+                        while q.front().is_some_and(|t| *t < window_start) {
+                            q.pop_front();
+                        }
+                        !q.is_empty()
+                    });
+                    if st.rate.len() >= MAX_TRACKED_GRANTS
+                        && let Some(oldest) = st.rate.keys().next().cloned()
+                    {
+                        st.rate.remove(&oldest);
+                    }
+                }
+                let q = st.rate.entry(header.grant.clone()).or_default();
+                while q.front().is_some_and(|t| *t < window_start) {
+                    q.pop_front();
+                }
+                if q.len() >= rate_cap {
+                    q.pop_front();
+                }
+                q.push_back(now);
+
+                if !st.repeats.contains_key(&header.grant)
+                    && st.repeats.len() >= MAX_TRACKED_GRANTS
+                    && let Some(oldest) = st.repeats.keys().next().cloned()
+                {
+                    st.repeats.remove(&oldest);
+                }
+                let entry = st
+                    .repeats
+                    .entry(header.grant.clone())
+                    .or_insert_with(|| ([0u8; 32], 0));
+                if entry.1 > 0 && entry.0 == digest {
+                    entry.1 = entry.1.saturating_add(1);
+                } else {
+                    *entry = (digest, 1);
+                }
             }
+            self.persist_rate_state().await;
         }
         match verdict {
             InboundVerdict::Deliver(delivery) => self.route_delivery(opened, delivery).await,
@@ -472,6 +778,7 @@ impl Engine {
             }
             InboundVerdict::Drop { .. } => {}
         }
+        InboundOutcome::Processed
     }
 
     pub(crate) async fn open_inbound_ticket(&self, header: &EnvelopeHeader, body: &EnvelopeBody) {
@@ -558,8 +865,11 @@ impl Engine {
             t.reason = None;
             t.reply_text = Some(d.sanitized_text.clone());
             t.provenance = Some(reply.provenance.clone());
-            (t.endpoint.clone(), t.waiting, t.session.clone())
+            let res = (t.endpoint.clone(), t.waiting, t.session.clone());
+            st.outbound_tickets.remove(&task);
+            res
         };
+        self.persist_outbound_tickets().await;
         let _ = self
             .inner
             .store
@@ -605,13 +915,16 @@ impl Engine {
             .unwrap_or_default()
             .into_iter()
             .find(|r| &r.session == session)
-            .map_or_else(|| "a shared session".to_string(), |r| r.title)
+            .map_or_else(
+                || "a shared session".to_string(),
+                |r| sanitize_label(&r.title, MAX_LABEL_CHARS, "a shared session"),
+            )
     }
 
     async fn on_status(&self, delivery: &Cleared<InboundDelivery>, status: StatusUpdate) {
         let d = delivery.get();
         let task = d.body.task.clone();
-        let known = {
+        let (known, terminal) = {
             let mut st = self.state();
             match st.tickets.get_mut(&task) {
                 Some(t)
@@ -619,11 +932,18 @@ impl Engine {
                 {
                     t.state = status.state;
                     t.reason = status.reason;
-                    true
+                    let is_terminal = !t.is_open();
+                    if is_terminal {
+                        st.outbound_tickets.remove(&task);
+                    }
+                    (true, is_terminal)
                 }
-                _ => false,
+                _ => (false, false),
             }
         };
+        if terminal {
+            self.persist_outbound_tickets().await;
+        }
         if known {
             let _ = self
                 .inner
@@ -643,6 +963,7 @@ impl Engine {
             return;
         };
         let (from_display, _, trust_label) = self.peer_trust_label(&header.from).await;
+        let safe_title = sanitize_label(&session.title, MAX_LABEL_CHARS, "a shared session");
         self.state().inbox.push(InboxEntry {
             endpoint: Some(session.endpoint.clone()),
             item: InboxItem {
@@ -659,7 +980,7 @@ impl Engine {
             delivery,
             QuietNoteKind::InformReceived,
             &from_display,
-            &session.title,
+            &safe_title,
         );
         let _ = self.inner.endpoints.note(&session.endpoint, note).await;
         self.bump();

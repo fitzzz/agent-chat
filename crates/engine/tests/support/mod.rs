@@ -32,11 +32,13 @@ use agentchat_protocol::{
     AnsweringMode, B64, DeviceAddr, DeviceId, GrantId, ParticipantId, SealedEnvelope, ShareId,
     Timestamp,
 };
+use agentchat_server_contract::web::ManagedSessionDto;
 use agentchat_server_contract::{
     ActivityEventDto, CreateShareRequest, DeviceLoginPollRequest, DeviceLoginPollResponse,
     DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord, DirectoryParticipant,
     PeerPresence, PresenceUpdate, RedeemShareRequest, RedeemShareResponse, ServerInfo,
-    SettingRequestDto, ShareRecord, SignedConnectorFeedDto, UpdateDeviceKeysRequest,
+    SettingRequestDto, ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto,
+    UpdateDeviceKeysRequest,
 };
 use agentchat_testkit::{
     FakeClock, FakeSecretStore, InMemoryStore, SeededEntropy, SimLink, SimNet,
@@ -60,6 +62,14 @@ pub struct DirState {
     pub settings: Vec<SettingRequestDto>,
     pub acks: Vec<(String, bool)>,
     pub activity: Vec<ActivityEventDto>,
+    pub server_sessions: Option<Vec<ManagedSessionDto>>,
+    pub fail_get_share_404: bool,
+    pub fail_devices_network: bool,
+    pub fail_update_keys: bool,
+    pub update_keys_calls: usize,
+    pub event_log: Vec<String>,
+    pub reconfigured_urls: Vec<String>,
+    pub credentials_cleared: usize,
     pub seq: u64,
 }
 
@@ -141,6 +151,12 @@ impl Directory for NodeDirectory {
     {
         Box::pin(async move {
             let mut st = self.team.lock();
+            st.update_keys_calls += 1;
+            if st.fail_update_keys {
+                return Err(DirectoryError::Network(
+                    "simulated key publish outage".into(),
+                ));
+            }
             for p in &mut st.participants {
                 for d in &mut p.devices {
                     if d.id == self.me.device {
@@ -185,9 +201,13 @@ impl Directory for NodeDirectory {
         Self: 'b,
     {
         Box::pin(async move {
-            Ok(self
-                .team
-                .lock()
+            let st = self.team.lock();
+            if st.fail_devices_network {
+                return Err(DirectoryError::Network(
+                    "simulated transient directory outage".into(),
+                ));
+            }
+            Ok(st
                 .participants
                 .iter()
                 .find(|p| &p.id == participant)
@@ -204,12 +224,30 @@ impl Directory for NodeDirectory {
         'r: 'b,
         Self: 'b,
     {
+        self.create_share_with_id(None, req)
+    }
+    fn create_share_with_id<'a, 'i, 'r, 'b>(
+        &'a self,
+        client_id: Option<&'i ShareId>,
+        req: &'r CreateShareRequest,
+    ) -> BoxFuture<'b, Result<ShareRecord, DirectoryError>>
+    where
+        'a: 'b,
+        'i: 'b,
+        'r: 'b,
+        Self: 'b,
+    {
         Box::pin(async move {
             let mut st = self.team.lock();
             st.seq += 1;
-            let mut rnd = [0u8; 10];
-            rnd[..8].copy_from_slice(&st.seq.to_be_bytes());
-            let id = ShareId::from_timestamp_and_random(T0, rnd);
+            let id = match client_id {
+                Some(id) => id.clone(),
+                None => {
+                    let mut rnd = [0u8; 10];
+                    rnd[..8].copy_from_slice(&st.seq.to_be_bytes());
+                    ShareId::from_timestamp_and_random(T0, rnd)
+                }
+            };
             let record = ShareRecord {
                 id: id.clone(),
                 shared_session: req.shared_session.clone(),
@@ -237,12 +275,40 @@ impl Directory for NodeDirectory {
         Self: 'b,
     {
         Box::pin(async move {
-            self.team
-                .lock()
-                .shares
+            let st = self.team.lock();
+            if st.fail_get_share_404 {
+                return Err(DirectoryError::NotFound("owner/grantee only".into()));
+            }
+            st.shares
                 .get(share)
                 .cloned()
                 .ok_or_else(|| DirectoryError::NotFound(share.to_string()))
+        })
+    }
+    fn get_share_descriptor<'a, 's, 'b>(
+        &'a self,
+        share: &'s ShareId,
+    ) -> BoxFuture<'b, Result<ShareDescriptorResponse, DirectoryError>>
+    where
+        'a: 'b,
+        's: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            let rec = self
+                .team
+                .lock()
+                .shares
+                .get(share)
+                .filter(|r| !r.revoked)
+                .cloned()
+                .ok_or_else(|| DirectoryError::NotFound(share.to_string()))?;
+            Ok(ShareDescriptorResponse {
+                share: rec.id,
+                owner_display: rec.owner_display,
+                sealed_descriptor: rec.sealed_descriptor,
+                expires_at: rec.expires_at,
+            })
         })
     }
     fn redeem_share<'a, 's, 'r, 'b>(
@@ -286,7 +352,9 @@ impl Directory for NodeDirectory {
         Self: 'b,
     {
         Box::pin(async move {
-            if let Some(r) = self.team.lock().shares.get_mut(share) {
+            let mut st = self.team.lock();
+            st.event_log.push(format!("revoke_share:{share}"));
+            if let Some(r) = st.shares.get_mut(share) {
                 r.revoked = true;
             }
             Ok(())
@@ -362,6 +430,48 @@ impl Directory for NodeDirectory {
         Self: 'b,
     {
         Box::pin(async { Ok(None) })
+    }
+    fn list_sessions<'a, 'b>(
+        &'a self,
+    ) -> BoxFuture<'b, Result<Vec<ManagedSessionDto>, DirectoryError>>
+    where
+        'a: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            match self.team.lock().server_sessions.clone() {
+                Some(list) => Ok(list),
+                None => Err(DirectoryError::NotImplemented("list_sessions")),
+            }
+        })
+    }
+    fn reconfigure_server<'a, 'u, 'b>(
+        &'a self,
+        base_url: &'u str,
+        _allow_insecure_http: bool,
+    ) -> BoxFuture<'b, Result<(), DirectoryError>>
+    where
+        'a: 'b,
+        'u: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            self.team
+                .lock()
+                .reconfigured_urls
+                .push(base_url.to_string());
+            Ok(())
+        })
+    }
+    fn clear_credentials<'a, 'b>(&'a self) -> BoxFuture<'b, Result<(), DirectoryError>>
+    where
+        'a: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            self.team.lock().credentials_cleared += 1;
+            Ok(())
+        })
     }
 }
 
@@ -591,7 +701,9 @@ impl Answerer for ScriptedAnswerer {
 pub struct TapLink {
     pub inner: SimLink,
     pub fail_sends: AtomicBool,
+    pub reject_sends_with: Mutex<Option<agentchat_protocol::ReasonCode>>,
     pub sent: Mutex<Vec<(DeviceAddr, SealedEnvelope)>>,
+    pub event_log: Option<TeamDirectory>,
 }
 
 impl Link for TapLink {
@@ -622,6 +734,12 @@ impl Link for TapLink {
                 .lock()
                 .unwrap()
                 .push((to.clone(), envelope.clone()));
+            if let Some(team) = &self.event_log {
+                team.lock().event_log.push(format!("send:{}", to.device));
+            }
+            if let Some(code) = *self.reject_sends_with.lock().unwrap() {
+                return Err(LinkError::Rejected(code));
+            }
             if self.fail_sends.load(Ordering::SeqCst) {
                 return Err(LinkError::Unreachable("simulated crash before send".into()));
             }
@@ -637,6 +755,13 @@ impl Link for TapLink {
         Self: 'b,
     {
         self.inner.ack(token)
+    }
+    fn nack<'a, 'b>(&'a self, token: AckToken) -> BoxFuture<'b, Result<(), LinkError>>
+    where
+        'a: 'b,
+        Self: 'b,
+    {
+        self.inner.nack(token)
     }
     fn update_peer_candidates<'a, 'p, 'k, 'c, 'b>(
         &'a self,
@@ -760,8 +885,8 @@ impl World {
         let identity = LocalIdentity::load_or_create(secrets.as_ref(), &ids, name)
             .await
             .unwrap();
-        let addr = identity.me.clone();
-        let keys = identity.keys.public_keys();
+        let addr = identity.me();
+        let keys = identity.public_keys();
         self.team.lock().participants.push(DirectoryParticipant {
             id: addr.participant.clone(),
             handle: name.to_lowercase(),
@@ -782,7 +907,9 @@ impl World {
         let link = Arc::new(TapLink {
             inner: sim.clone(),
             fail_sends: AtomicBool::new(false),
+            reject_sends_with: Mutex::new(None),
             sent: Mutex::new(Vec::new()),
+            event_log: Some(self.team.clone()),
         });
         let endpoint = EndpointId(format!("ep-{}", name.to_lowercase()));
         let endpoints = Arc::new(RecordingEndpoints::new(
@@ -855,7 +982,7 @@ impl World {
         let identity = LocalIdentity::load_or_create(node.secrets.as_ref(), &ids, &node.name)
             .await
             .unwrap();
-        assert_eq!(identity.me, node.addr);
+        assert_eq!(identity.me(), node.addr);
         node.engine = Engine::new(
             dummy_parts(
                 self,

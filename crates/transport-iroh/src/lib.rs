@@ -579,6 +579,65 @@ impl Link for IrohLink {
         Ok(())
     }
 
+    async fn nack(&self, token: AckToken) -> Result<(), LinkError> {
+        if token.link != LinkKind::Direct {
+            return Err(LinkError::Io("nack token belongs to another link".into()));
+        }
+        // Dropping the pending oneshot wakes `serve_stream` immediately to reset the stream.
+        self.shared
+            .pending_acks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&token.cursor);
+        Ok(())
+    }
+
+    fn local_presence(&self) -> Option<(Vec<u8>, Vec<String>)> {
+        Some((
+            self.transport_public_key().to_vec(),
+            self.local_candidates(),
+        ))
+    }
+
+    async fn allow_peer(&self, _peer: &DeviceAddr, transport_key: &[u8]) -> Result<(), LinkError> {
+        let key_bytes: [u8; 32] = transport_key
+            .try_into()
+            .map_err(|_| LinkError::Io("transport key must be 32 bytes".into()))?;
+        self.shared.allowlist.allow(key_bytes);
+        Ok(())
+    }
+
+    async fn revoke_peer(&self, peer: &DeviceAddr) -> Result<(), LinkError> {
+        let (removed, still_used) = {
+            let mut routes = self
+                .shared
+                .routes
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let removed = routes.remove(peer);
+            let still_used = removed
+                .as_ref()
+                .is_some_and(|r| routes.values().any(|other| other.key == r.key));
+            (removed, still_used)
+        };
+        if let Some(route) = removed
+            && !still_used
+        {
+            self.shared.allowlist.revoke(route.key.as_bytes());
+            self.shared.lookup.remove_endpoint_info(route.key);
+            if let Some(conn) = self
+                .shared
+                .pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&route.key)
+            {
+                conn.close(VarInt::from_u32(REJECT_CODE), b"peer revoked");
+            }
+        }
+        Ok(())
+    }
+
     async fn update_peer_candidates(
         &self,
         peer: &DeviceAddr,

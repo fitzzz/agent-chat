@@ -1,16 +1,23 @@
 //! Answering-mode changes and server setting requests under Law L8 (tighten freely, widen
 //! locally), view-intent dispatch from human surfaces, plugin trust, and setup.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use agentchat_ipc_contract::ClientKind;
+use agentchat_platform_api::PlatformError;
+use agentchat_ports::DirectoryError;
 use agentchat_protocol::{AnsweringMode, Intent, SharedSessionId};
 use agentchat_server_contract::{
     DeviceLoginStartRequest, DeviceLoginStartResponse, SettingRequestKind, SettingRequestStatus,
 };
-use agentchat_viewmodel::{DomainEvent, SetupView, ViewIntent};
+use agentchat_viewmodel::{ConnectionState, DomainEvent, SetupView, ViewIntent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Caller, ChangeOrigin, Engine, EngineError, PendingSetting};
+use crate::share::canonical_origin;
 
 /// Result of a mode change request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +34,7 @@ pub enum ModeChange {
 #[derive(Debug, Deserialize)]
 struct WidenModePayload {
     session: SharedSessionId,
+    #[serde(alias = "to")]
     mode: AnsweringMode,
 }
 
@@ -34,6 +42,117 @@ struct WidenModePayload {
 struct AllowIntentPayload {
     session: SharedSessionId,
     intent: Intent,
+}
+
+/// Validates and normalizes a team server URL.
+///
+/// Allows `https://` for any valid host, and `http://` ONLY for exact loopback hosts
+/// (`localhost`, `127.0.0.1`, `::1`). Rejects prefix bypasses like `http://localhost.evil.example`,
+/// userinfo credentials (`@`), queries, fragments, backslashes, and control characters.
+/// Returns `(normalized_url, is_loopback_http)`.
+pub(crate) fn validate_server_url(raw: &str) -> Result<(String, bool), EngineError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '?' | '#' | '\\'))
+    {
+        return Err(EngineError::Invalid("invalid server URL".to_string()));
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(EngineError::Invalid(
+            "server URL must include scheme (https://)".to_string(),
+        ));
+    };
+    let scheme_lc = scheme.to_ascii_lowercase();
+    if scheme_lc != "https" && scheme_lc != "http" {
+        return Err(EngineError::Invalid(
+            "server URL must use https".to_string(),
+        ));
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err(EngineError::Invalid("server URL needs a host".to_string()));
+    }
+    // Parse host and optional port strictly.
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_str, tail)) = after_open.split_once(']') else {
+            return Err(EngineError::Invalid("unterminated IPv6 host".to_string()));
+        };
+        let port = match tail {
+            "" => None,
+            t => match t.strip_prefix(':') {
+                Some(p) if !p.is_empty() => Some(p),
+                _ => return Err(EngineError::Invalid("invalid host/port".to_string())),
+            },
+        };
+        (ipv6_str, port)
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => {
+                if p.is_empty() || p.contains(':') {
+                    return Err(EngineError::Invalid("invalid port".to_string()));
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() {
+        return Err(EngineError::Invalid("server URL needs a host".to_string()));
+    }
+    if let Some(p) = port_str {
+        let port: u16 = p
+            .parse()
+            .map_err(|_| EngineError::Invalid("invalid port".to_string()))?;
+        if port == 0 {
+            return Err(EngineError::Invalid("port must be non-zero".to_string()));
+        }
+    }
+    let is_loopback = if authority.starts_with('[') {
+        let ip: Ipv6Addr = host
+            .parse()
+            .map_err(|_| EngineError::Invalid("invalid IPv6 address".to_string()))?;
+        ip == Ipv6Addr::LOCALHOST
+    } else if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        ip == Ipv4Addr::LOCALHOST
+    } else {
+        // Strict DNS hostname validation: labels of ASCII alphanumeric/hyphen.
+        let valid_dns = host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        if !valid_dns {
+            return Err(EngineError::Invalid("invalid server host".to_string()));
+        }
+        host.eq_ignore_ascii_case("localhost")
+    };
+
+    if scheme_lc == "http" && !is_loopback {
+        return Err(EngineError::Invalid(
+            "server URL must use https (http is only allowed for loopback hosts 127.0.0.1, ::1, or localhost)"
+                .to_string(),
+        ));
+    }
+
+    // Reject path traversal segments.
+    if path.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err(EngineError::Invalid("invalid server URL path".to_string()));
+    }
+
+    // Cross-validate with `url::Url` via `ShareLink::parse_url` (origin canonicalization).
+    let origin = canonical_origin(&format!("{scheme_lc}://{authority}"))
+        .ok_or_else(|| EngineError::Invalid("invalid server URL".to_string()))?;
+    let clean_path = path.trim_end_matches('/');
+    let normalized = format!("{origin}{clean_path}");
+    Ok((normalized, scheme_lc == "http"))
 }
 
 impl Engine {
@@ -83,19 +202,16 @@ impl Engine {
                 "web widening must go through a setting request".to_string(),
             ));
         }
-        if widening {
-            let access = self.repo_access(&session);
-            if let Some(policy) = access.policy {
-                if policy.disable_auto_answer && mode > AnsweringMode::AskMeFirst {
-                    return Err(EngineError::Forbidden(
-                        "repository policy disables automatic answers".to_string(),
-                    ));
-                }
-                if policy.max_mode.is_some_and(|cap| mode > cap) {
-                    return Err(EngineError::Forbidden(
-                        "repository policy caps the answering mode".to_string(),
-                    ));
-                }
+        if widening && let Some(policy) = self.repo_policy_fail_closed(&session) {
+            if policy.disable_auto_answer && mode > AnsweringMode::AskMeFirst {
+                return Err(EngineError::Forbidden(
+                    "repository policy disables automatic answers".to_string(),
+                ));
+            }
+            if policy.max_mode.is_some_and(|cap| mode > cap) {
+                return Err(EngineError::Forbidden(
+                    "repository policy caps the answering mode".to_string(),
+                ));
             }
         }
         let generation = self.inner.store.set_mode(session_id, mode).await?;
@@ -123,12 +239,7 @@ impl Engine {
                 "allowing new intents needs a local human surface".to_string(),
             ));
         }
-        let grants = self
-            .state()
-            .session_grants
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default();
+        let grants = self.grants_for_session(session_id).await;
         let mut changed = 0;
         for id in grants {
             if let Some(mut grant) = self.inner.store.grant(&id).await?
@@ -141,13 +252,85 @@ impl Engine {
         Ok(changed)
     }
 
+    /// Syncs server-side session tightenings and stops (`GET /api/v1/sessions`) immediately onto
+    /// local daemon state under Law L8: lower modes and stopped sessions apply immediately;
+    /// server-side higher modes are NEVER applied automatically.
+    pub async fn sync_server_sessions(&self) -> Result<usize, EngineError> {
+        let server_sessions = match self.inner.directory.list_sessions().await {
+            Ok(list) => list,
+            Err(DirectoryError::NotImplemented(_)) => return Ok(0),
+            Err(err) => return Err(err.into()),
+        };
+        let my_device = self.me().device;
+        let server_map: BTreeMap<SharedSessionId, AnsweringMode> = server_sessions
+            .into_iter()
+            .filter(|s| s.device_id == my_device)
+            .map(|s| (s.id, s.answering_mode))
+            .collect();
+        let local_sessions = self.inner.store.list_shared_sessions().await?;
+        let system = Caller::human(ClientKind::Shell);
+        let mut applied = 0usize;
+        for local in local_sessions {
+            if local.stopped {
+                continue;
+            }
+            match server_map.get(&local.id) {
+                Some(&server_mode) => {
+                    if server_mode < local.mode
+                        && self
+                            .set_mode(&system, &local.id, server_mode, ChangeOrigin::Web)
+                            .await
+                            .is_ok()
+                    {
+                        applied += 1;
+                    }
+                }
+                None => {
+                    // Session was stopped on the web control plane: stop locally immediately.
+                    if self.revoke_share(&system, &local.id).await.is_ok() {
+                        applied += 1;
+                    }
+                }
+            }
+        }
+        Ok(applied)
+    }
+
     /// Pulls pending web setting requests: tightening applies immediately; widening becomes a
-    /// local confirmation banner and is NOT applied until a human clicks.
+    /// local confirmation banner and is NOT applied until a human clicks; requests that were
+    /// canceled/expired on the server are reconciled out of local view state.
     pub async fn sync_setting_requests(&self) -> Result<usize, EngineError> {
         let requests = self.inner.directory.fetch_setting_requests().await?;
+        let my_device = self.me().device;
+        let pending_ids: BTreeSet<String> = requests
+            .iter()
+            .filter(|r| r.status == SettingRequestStatus::Pending && r.device == my_device)
+            .map(|r| r.id.clone())
+            .collect();
+
+        // Reconcile canceled / expired / remotely-resolved requests out of local view state.
+        let stale: Vec<String> = {
+            let mut st = self.state();
+            let stale: Vec<String> = st
+                .settings
+                .keys()
+                .filter(|id| !pending_ids.contains(*id))
+                .cloned()
+                .collect();
+            for id in &stale {
+                st.settings.remove(id);
+            }
+            stale
+        };
+        for request_id in stale {
+            self.inner
+                .views
+                .emit(&DomainEvent::SettingRequestResolved { request_id });
+        }
+
         let mut handled = 0;
         for req in requests {
-            if req.status != SettingRequestStatus::Pending || req.device != self.me().device {
+            if req.status != SettingRequestStatus::Pending || req.device != my_device {
                 continue;
             }
             if self.state().settings.contains_key(&req.id) {
@@ -392,40 +575,37 @@ impl Engine {
             .map_err(|e| EngineError::Unavailable(e.to_string()))
     }
 
-    /// `setup.set_server`.
+    /// `setup.set_server`: validates strictly, reconfigures `Directory` live, and persists to
+    /// `SecretStore` (propagating persistence errors).
     pub async fn set_server(&self, caller: &Caller, url: &str) -> Result<(), EngineError> {
         if !caller.is_local_human() {
             return Err(EngineError::Forbidden(
                 "setup needs a local human".to_string(),
             ));
         }
-        let parsed = url.trim();
-        if !(parsed.starts_with("https://")
-            || parsed.starts_with("http://127.0.0.1")
-            || parsed.starts_with("http://localhost"))
-        {
-            return Err(EngineError::Invalid(
-                "server URL must use https".to_string(),
-            ));
-        }
-        self.state().server_url = Some(parsed.trim_end_matches('/').to_string());
-        let _ = self
-            .inner
+        let (normalized, is_loopback_http) = validate_server_url(url)?;
+        self.inner
+            .directory
+            .reconfigure_server(&normalized, is_loopback_http)
+            .await?;
+        self.inner
             .platform
             .secrets
-            .put("agentchat/server-url", parsed.as_bytes())
-            .await;
+            .put("agentchat/server-url", normalized.as_bytes())
+            .await
+            .map_err(|e| EngineError::Unavailable(format!("persist server url: {e}")))?;
+        self.state().server_url = Some(normalized.clone());
         self.inner
             .views
             .emit(&DomainEvent::SetupUpdated(SetupView::EnterServer {
-                default_url: Some(parsed.to_string()),
+                default_url: Some(normalized),
                 error: None,
             }));
         Ok(())
     }
 
     /// `setup.start_login`: RFC 8628 device login; polls in the background and persists the
-    /// approved enrollment + bearer token in the `SecretStore`.
+    /// approved enrollment + bearer token in the `SecretStore`, taking effect immediately.
     pub async fn start_login(
         &self,
         caller: &Caller,
@@ -435,11 +615,15 @@ impl Engine {
                 "setup needs a local human".to_string(),
             ));
         }
+        // Cancel any previous in-flight login poll before starting a new one.
+        if let Some(prev) = self.state().login_poll_cancel.take() {
+            prev.cancel();
+        }
         let started = self
             .inner
             .directory
             .start_device_login(&DeviceLoginStartRequest {
-                device_name: self.inner.identity.display_name.clone(),
+                device_name: self.display_name(),
                 os: format!("{:?}", self.inner.platform.caps.os).to_lowercase(),
                 device_keys: self.public_keys(),
             })
@@ -450,23 +634,37 @@ impl Engine {
                 url: started.verification_uri.clone(),
                 code: started.user_code.clone(),
             }));
+        let poll_cancel = CancellationToken::new();
+        self.state().login_poll_cancel = Some(poll_cancel.clone());
         let engine = self.clone();
         let device_code = started.device_code.clone();
         let interval = u64::from(started.interval_s.max(1));
         let attempts = u64::from(started.expires_in_s) / interval;
         self.inner.tasks.spawn(async move {
-            engine.poll_login(device_code, interval, attempts).await;
+            engine
+                .poll_login(device_code, interval, attempts, poll_cancel)
+                .await;
         });
         Ok(started)
     }
 
-    async fn poll_login(&self, device_code: String, interval_s: u64, attempts: u64) {
+    async fn poll_login(
+        &self,
+        device_code: String,
+        interval_s: u64,
+        attempts: u64,
+        cancel: CancellationToken,
+    ) {
         use agentchat_server_contract::{DeviceLoginPollRequest, DeviceLoginPollResponse};
         for _ in 0..attempts.max(1) {
-            if self.inner.shutdown.is_cancelled() {
+            tokio::select! {
+                () = self.inner.shutdown.cancelled() => return,
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(std::time::Duration::from_secs(interval_s)) => {}
+            }
+            if self.inner.shutdown.is_cancelled() || cancel.is_cancelled() {
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(interval_s)).await;
             let resp = self
                 .inner
                 .directory
@@ -474,6 +672,9 @@ impl Engine {
                     device_code: device_code.clone(),
                 })
                 .await;
+            if cancel.is_cancelled() {
+                return;
+            }
             match resp {
                 Ok(DeviceLoginPollResponse::Pending) | Err(_) => {}
                 Ok(DeviceLoginPollResponse::Expired | DeviceLoginPollResponse::Denied) => {
@@ -493,48 +694,176 @@ impl Engine {
                     ..
                 }) => {
                     let secrets = &self.inner.platform.secrets;
-                    let _ = secrets
-                        .put("agentchat/bearer-token", bearer_token.as_bytes())
-                        .await;
-                    let _ = crate::identity::LocalIdentity::persist_enrollment(
-                        secrets.as_ref(),
-                        participant,
-                        device,
-                        &display_name,
-                    )
+                    let persisted = async {
+                        secrets
+                            .put("agentchat/bearer-token", bearer_token.as_bytes())
+                            .await
+                            .map_err(|e| format!("save bearer token: {e}"))?;
+                        self.inner
+                            .identity
+                            .apply_enrollment(
+                                secrets.as_ref(),
+                                participant,
+                                device.clone(),
+                                &display_name,
+                            )
+                            .await
+                            .map_err(|e| format!("save enrollment: {e}"))?;
+                        self.inner
+                            .directory
+                            .set_credentials(device, &bearer_token)
+                            .await
+                            .map_err(|e| format!("apply credentials: {e}"))?;
+                        Ok::<(), String>(())
+                    }
                     .await;
-                    self.inner
-                        .views
-                        .emit(&DomainEvent::SetupUpdated(SetupView::Ready {
-                            account: display_name,
-                            server: self.state().server_url.clone().unwrap_or_default(),
-                            device_fp: agentchat_crypto::safety_number(&self.public_keys()),
-                        }));
+                    match persisted {
+                        Ok(()) => {
+                            self.publish_device_keys().await;
+                            self.inner
+                                .views
+                                .emit(&DomainEvent::SetupUpdated(SetupView::Ready {
+                                    account: display_name,
+                                    server: self.state().server_url.clone().unwrap_or_default(),
+                                    device_fp: agentchat_crypto::safety_number(&self.public_keys()),
+                                }));
+                            self.bump();
+                        }
+                        Err(err) => {
+                            tracing::error!(target: "agentchat::setup", %err, "enrollment persistence failed");
+                            let _ = self.inner.directory.clear_credentials().await;
+                            let _ = secrets.delete("agentchat/bearer-token").await;
+                            self.inner.views.emit(&DomainEvent::SetupUpdated(
+                                SetupView::EnterServer {
+                                    default_url: self.state().server_url.clone(),
+                                    error: Some(format!("Failed to save sign-in: {err}")),
+                                },
+                            ));
+                        }
+                    }
                     return;
                 }
             }
         }
     }
 
-    /// `setup.sign_out`: forgets the bearer token (keys stay; re-login re-binds the device).
+    /// `setup.sign_out`: complete sign-out teardown — cancels active login polls, clears
+    /// in-memory `ServerClient` credentials and disconnects/resets the live relay session,
+    /// deletes the persisted bearer token, and clears enrolled state before emitting `EnterServer`.
     pub async fn sign_out(&self, caller: &Caller) -> Result<(), EngineError> {
         if !caller.is_local_human() {
             return Err(EngineError::Forbidden(
                 "setup needs a local human".to_string(),
             ));
         }
-        let _ = self
+        // 1. Cancel any active login poll.
+        if let Some(tok) = self.state().login_poll_cancel.take() {
+            tok.cancel();
+        }
+        // 2. Clear ServerClient in-memory bearer credentials & disconnect/reset live relay session.
+        self.inner.directory.clear_credentials().await?;
+        // 3. Delete persisted bearer token (propagate non-NotFound errors).
+        match self
             .inner
             .platform
             .secrets
             .delete("agentchat/bearer-token")
-            .await;
+            .await
+        {
+            Ok(()) | Err(PlatformError::NotFound(_)) => {}
+            Err(e) => {
+                return Err(EngineError::Unavailable(format!(
+                    "delete bearer token: {e}"
+                )));
+            }
+        }
+        // 4. Clear enrolled state in memory and in SecretStore.
+        self.inner
+            .identity
+            .clear_enrollment(self.inner.platform.secrets.as_ref())
+            .await
+            .map_err(|e| EngineError::Unavailable(e.to_string()))?;
+        // 5. Update connection state before emitting EnterServer.
+        self.state().connection = Some(ConnectionState::Disconnected);
+        self.inner.views.emit(&DomainEvent::ConnectionChanged {
+            state: ConnectionState::Disconnected,
+        });
         self.inner
             .views
             .emit(&DomainEvent::SetupUpdated(SetupView::EnterServer {
                 default_url: self.state().server_url.clone(),
                 error: None,
             }));
+        self.bump();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_server_url_validation_blocks_loopback_prefix_bypasses() {
+        assert_eq!(
+            validate_server_url("https://chat.example.com/").unwrap(),
+            ("https://chat.example.com".to_string(), false)
+        );
+        assert_eq!(
+            validate_server_url("https://chat.example.com/team-a/").unwrap(),
+            ("https://chat.example.com/team-a".to_string(), false)
+        );
+        assert_eq!(
+            validate_server_url("http://localhost:8080").unwrap(),
+            ("http://localhost:8080".to_string(), true)
+        );
+        assert_eq!(
+            validate_server_url("http://127.0.0.1:8080").unwrap(),
+            ("http://127.0.0.1:8080".to_string(), true)
+        );
+        assert_eq!(
+            validate_server_url("http://[::1]:8080").unwrap(),
+            ("http://[::1]:8080".to_string(), true)
+        );
+        for bad in [
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://127.0.0.2:8080",
+            "http://[::1].evil.example",
+            "http://localhost@evil.example",
+            "https://user:pass@chat.example.com",
+            "http://chat.example.com",
+            "ftp://chat.example.com",
+            "https://chat.example.com?foo=bar",
+            "https://chat.example.com#frag",
+            "https://chat.example.com/../etc",
+            "https://chat.example.com\\evil",
+            "https://chat.example.com:0",
+            "",
+        ] {
+            assert!(
+                validate_server_url(bad).is_err(),
+                "expected URL `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn widen_mode_payload_accepts_both_to_and_mode() {
+        let session = SharedSessionId::from_timestamp_and_random(1_700_000_000_000, [1; 10]);
+        let with_to: WidenModePayload = serde_json::from_value(serde_json::json!({
+            "session": session,
+            "from": "ask_me_first",
+            "to": "read_only_side_helper",
+        }))
+        .unwrap();
+        assert_eq!(with_to.mode, AnsweringMode::ReadOnlySideHelper);
+
+        let with_mode: WidenModePayload = serde_json::from_value(serde_json::json!({
+            "session": session,
+            "mode": "shared_context_only",
+        }))
+        .unwrap();
+        assert_eq!(with_mode.mode, AnsweringMode::SharedContextOnly);
     }
 }

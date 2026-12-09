@@ -576,3 +576,32 @@ fn link_send_is_called_from_exactly_one_site_in_router_rs() {
     assert!(production_part(&pump_src).contains("router.deliver("));
     assert!(!production_part(&pump_src).contains(".send("));
 }
+
+#[tokio::test]
+async fn nack_releases_pending_dedup_entry_for_immediate_redelivery() {
+    let (alice, bob) = (addr(21), addr(22));
+    let wan = SimNet::new();
+    let a_wan = wan.attach(alice.clone(), LinkKind::Relay);
+    let bob_router = HybridRouter::new(
+        None,
+        Arc::new(wan.attach(bob.clone(), LinkKind::Relay)),
+        RouterConfig::default(),
+        clock(),
+    );
+    let mut inbox = bob_router.incoming();
+    let env = envelope(&env_id(77), &alice, &bob);
+    a_wan.send(&bob, &env).await.unwrap();
+    let first = inbox.next().await.unwrap();
+
+    // Nacking must remove the pending dedup marker so a redelivery surfaces right away.
+    bob_router.nack(first.ack.clone()).await.unwrap();
+    assert_eq!(wan.nacked_tokens().len(), 1);
+
+    a_wan.send(&bob, &env).await.unwrap();
+    let redelivered = tokio::time::timeout(Duration::from_secs(1), inbox.next())
+        .await
+        .expect("redelivery must not be suppressed after nack")
+        .unwrap();
+    assert_eq!(redelivered.envelope, env);
+    bob_router.ack(redelivered.ack).await.unwrap();
+}

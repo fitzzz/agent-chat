@@ -1,18 +1,21 @@
 //! Explicit single-session sharing and the three-key `#fragment` protocol:
 //!
-//! 1. Owner `share_session`: random 32-byte `k`; `k_desc` seals the `ShareDescriptor`
-//!    (WebCrypto AES-256-GCM), the server stores only `SHA-256(t_redeem)`; `k` lives solely in the
-//!    returned `#fragment` URL.
-//! 2. Grantee `open_share`: decrypts the descriptor (proves `k`), redeems with `t_redeem`, pins the
-//!    directory-observed owner keys, and sends E2EE `Control::ShareRedeem { proof =
-//!    HMAC(k_auth, "redeem" || owner_keys || grantee_keys) }`.
+//! 1. Owner `share_session`: mints `ShareId` + random 32-byte `k`; derives `k_desc`, `t_redeem`,
+//!    `SHA-256(t_redeem)`, and `k_auth` bound to `ShareId` (matching browser `landing.js`);
+//!    seals the `ShareDescriptor` (WebCrypto AES-256-GCM under AAD
+//!    `"agentchat/v1/share-descriptor/" + share_id`); uploads the client-minted `ShareId` via
+//!    `Directory::create_share_with_id`. `k` lives solely in the returned `#fragment` URL.
+//! 2. Grantee `open_share`: validates the link's server origin against the configured server,
+//!    fetches and decrypts the public ciphertext descriptor (`GET /api/v1/s/{share}/descriptor`)
+//!    BEFORE redeeming, redeems with `t_redeem`, keeps tentative owner keys solely in a
+//!    persisted `PendingRedeem` (never overwriting any existing device pin pre-proof), and sends
+//!    E2EE `Control::ShareRedeem { proof = HMAC(k_auth, "redeem" || owner_keys || grantee_keys) }`.
 //! 3. Owner recomputes the proof with its TRUE keys and the directory's grantee keys (a server
-//!    key substitution fails here), pins the grantee `VerifiedByLink`, creates the `Grant`, and
-//!    replies `Control::ShareAccept { proof = HMAC(k_auth, "accept" || …) }`; the grantee verifies
-//!    and upgrades the owner pin to `VerifiedByLink`.
-//!
-//! HKDF salt: the owner must seal the descriptor before the server assigns a `ShareId`, so both
-//! sides derive with `ShareId::from_ulid(shared_session.ulid())` (see ICR `WP3-002`).
+//!    key substitution fails here), pins the grantee `VerifiedByLink`, creates or updates the
+//!    `Grant` (never clearing `muted` or colliding an existing `GrantId`, always binding
+//!    `expires_at`), and replies `Control::ShareAccept { proof = HMAC(k_auth, "accept" || …) }`.
+//! 4. Grantee verifies `ShareAccept`, pins the owner `VerifiedByLink` (preserving higher trust),
+//!    and clears the persisted `PendingRedeem`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,23 +25,30 @@ use agentchat_crypto::{
 };
 use agentchat_ipc_contract::{ShareSessionParams, ShareSessionResult};
 use agentchat_policy::GrantSnapshot;
-use agentchat_ports::{PinnedPeerDevice, ReceivedShareRecord, SharedSessionRecord};
+use agentchat_ports::{PinnedPeerDevice, ReceivedShareRecord, SharedSessionRecord, StoreError};
 use agentchat_protocol::{
-    AnsweringMode, B64, BodyKind, Control, DevicePublicKeys, EnvelopeBody, EnvelopeHeader, GrantId,
-    Intent, ParticipantId, ReasonCode, ShareDescriptor, ShareId, ShareLink, ShareRole,
-    SharedSessionId, TaskState, Timestamp, TrustLevel,
+    AnsweringMode, B64, BodyKind, Control, DeviceAddr, DevicePublicKeys, EnvelopeBody,
+    EnvelopeHeader, GrantId, Intent, ParticipantId, ReasonCode, ShareDescriptor, ShareId,
+    ShareLink, ShareRole, SharedSessionId, TaskState, Timestamp, TrustLevel,
 };
 use agentchat_server_contract::{CreateShareRequest, RedeemShareRequest, SharePublicMeta};
 use agentchat_viewmodel::DomainEvent;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
-use crate::engine::{Caller, Engine, EngineError, OwnerShare, PendingRedeem};
+use crate::engine::{
+    Caller, Engine, EngineError, MAX_LABEL_CHARS, OwnerShare, PendingRedeem, sanitize_label,
+};
 use crate::rng::{EntropyRng, from_hex, to_hex};
 
 /// Default share-link lifetime.
 pub const DEFAULT_SHARE_TTL_S: u32 = 7 * 86_400;
+/// Redemption cap for untargeted links (matches server `MAX_REDEMPTIONS`).
+pub const UNTARGETED_MAX_REDEMPTIONS: u32 = 100;
+
 const SHARE_INDEX_KEY: &str = "agentchat/share-index";
-const SESSION_GRANTS_KEY: &str = "agentchat/session-grants";
+const PENDING_REDEEM_INDEX_KEY: &str = "agentchat/pending-redeem-index";
+const SESSION_GRANTS_FALLBACK_KEY: &str = "agentchat/session-grants";
 const REVOKED_RECEIVED_KEY: &str = "agentchat/revoked-received";
 
 /// Result of opening a `#fragment` share link on the grantee device.
@@ -65,16 +75,36 @@ struct StoredOwnerShare {
     for_participant: Option<ParticipantId>,
 }
 
-/// HKDF salt shared by owner and grantee (see module docs / ICR WP3-002).
-#[must_use]
-pub fn share_salt(session: &SharedSessionId) -> ShareId {
-    ShareId::from_ulid(session.ulid())
+#[derive(Serialize, Deserialize)]
+struct StoredPendingRedeem {
+    share: ShareId,
+    key_auth_hex: String,
+    grant: GrantId,
+    session: SharedSessionId,
+    owner: DeviceAddr,
+    owner_keys: DevicePublicKeys,
+    owner_display: String,
+    title: String,
+    expires_at: Timestamp,
 }
 
 /// Default intents granted on redemption (request_action/handoff need a local widening).
 #[must_use]
 pub fn default_intents() -> BTreeSet<Intent> {
     [Intent::Ask, Intent::Inform].into_iter().collect()
+}
+
+/// Normalizes a server URL to its canonical ASCII origin (`scheme://host[:port]`) using
+/// `ShareLink::parse_url` (which parses via `url::Url`).
+pub(crate) fn canonical_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let probe = format!(
+        "{trimmed}/s/sh_01ARZ3NDEKTSV4RRFFQ69G5FAV#v=1&k=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    );
+    ShareLink::parse_url(&probe).ok().map(|l| l.server.clone())
 }
 
 impl Engine {
@@ -144,12 +174,9 @@ impl Engine {
         if !params.shared_paths.is_empty() {
             session.shared_paths.clone_from(&params.shared_paths);
         }
-        // Repository policy can only clamp downward.
+        // Repository policy can only clamp downward (and fails closed on policy/repo errors).
         let mut mode = requested;
-        if let Some(opener) = &self.inner.cfg.repo_opener
-            && let Ok(access) = opener(&session)
-            && let Some(policy) = access.policy
-        {
+        if let Some(policy) = self.repo_policy_fail_closed(&session) {
             if policy.disable_auto_answer {
                 mode = AnsweringMode::AskMeFirst;
             } else if let Some(cap) = policy.max_mode {
@@ -164,13 +191,15 @@ impl Engine {
             self.cancel_jobs(&session.id, Some(mode));
         }
 
-        let mut k = [0u8; 32];
-        self.inner.entropy.fill(&mut k);
-        let salt = share_salt(&session.id);
-        let derived = derive_share_link_keys(&k, &salt);
+        // Mint ShareId BEFORE sealing so HKDF salt and AES-GCM AAD bind directly to ShareId
+        // (matching browser landing.js and server CreateShareBody.id).
+        let share_id = self.inner.ids.share();
+        let mut k = Zeroizing::new([0u8; 32]);
+        self.inner.entropy.fill(k.as_mut_slice());
+        let derived = derive_share_link_keys(&k, &share_id);
         let descriptor = ShareDescriptor {
             session_label: session.title.clone(),
-            owner_display: self.inner.identity.display_name.clone(),
+            owner_display: self.display_name(),
             harness: session.runs_in.clone(),
             answering_hint: mode,
             created_at: now,
@@ -179,38 +208,53 @@ impl Engine {
             .map_err(|e| EngineError::Internal(format!("descriptor encode: {e}")))?;
         let sealed_descriptor = seal_share_descriptor(
             &derived.descriptor_aes_key,
-            &salt,
+            &share_id,
             &plaintext,
             &mut EntropyRng(self.inner.entropy.as_ref()),
         )?;
         let ttl = params.ttl_s.unwrap_or(DEFAULT_SHARE_TTL_S);
         let expires_at = now.saturating_add_secs(u64::from(ttl));
         let single_use = params.for_participant.is_some();
+        let max_redemptions = if single_use {
+            1
+        } else {
+            UNTARGETED_MAX_REDEMPTIONS
+        };
         let record = self
             .inner
             .directory
-            .create_share(&CreateShareRequest {
-                shared_session: session.id.clone(),
-                title: session.title.clone(),
-                runs_in: session.runs_in.clone(),
-                answering_mode: mode,
-                grantee: params.for_participant.clone(),
-                sealed_descriptor: B64(sealed_descriptor),
-                redeem_verifier: B64(derived.redeem_verifier.to_vec()),
-                max_redemptions: u32::from(single_use),
-                expires_at,
-                public_meta: SharePublicMeta {
-                    harness: Some(session.runs_in.clone()),
-                    wakes_by_itself: endpoint.wakes_by_itself,
+            .create_share_with_id(
+                Some(&share_id),
+                &CreateShareRequest {
+                    shared_session: session.id.clone(),
+                    title: session.title.clone(),
+                    runs_in: session.runs_in.clone(),
+                    answering_mode: mode,
+                    grantee: params.for_participant.clone(),
+                    sealed_descriptor: B64(sealed_descriptor),
+                    redeem_verifier: B64(derived.redeem_verifier.to_vec()),
+                    max_redemptions,
+                    expires_at,
+                    public_meta: SharePublicMeta {
+                        harness: Some(session.runs_in.clone()),
+                        wakes_by_itself: endpoint.wakes_by_itself,
+                    },
                 },
-            })
+            )
             .await?;
+        if record.id != share_id {
+            return Err(EngineError::Unavailable(
+                "server ignored client-minted share id; refusing to issue undecryptable link"
+                    .to_string(),
+            ));
+        }
+        let effective_expiry = expires_at.min(record.expires_at);
         let owner_share = OwnerShare {
             share: record.id.clone(),
             session: session.id.clone(),
-            key_auth: derived.key_auth_key,
+            key_auth: Zeroizing::new(derived.key_auth_key),
             mode,
-            expires_at,
+            expires_at: effective_expiry,
             single_use,
             for_participant: params.for_participant.clone(),
         };
@@ -231,10 +275,8 @@ impl Engine {
         let link = ShareLink {
             server,
             share: record.id,
-            secret: k,
+            secret: *k,
         };
-        k = [0u8; 32];
-        let _ = k;
         self.refresh_sessions_view().await;
         Ok(ShareSessionResult {
             session: session.id,
@@ -245,10 +287,11 @@ impl Engine {
     }
 
     async fn persist_owner_share(&self, share: &OwnerShare) {
+        let _guard = self.inner.secrets_lock.lock().await;
         let secrets = &self.inner.platform.secrets;
         let stored = StoredOwnerShare {
             session: share.session.clone(),
-            key_auth_hex: to_hex(&share.key_auth),
+            key_auth_hex: to_hex(share.key_auth.as_slice()),
             mode: share.mode,
             expires_at: share.expires_at,
             single_use: share.single_use,
@@ -273,6 +316,7 @@ impl Engine {
 
     /// Reloads unexpired open owner shares from the `SecretStore` after a restart.
     pub(crate) async fn load_owner_shares(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
         let secrets = &self.inner.platform.secrets;
         let index: Vec<ShareId> = match secrets.get(SHARE_INDEX_KEY).await {
             Ok(Some(raw)) => serde_json::from_slice(&raw).unwrap_or_default(),
@@ -304,7 +348,7 @@ impl Engine {
                 OwnerShare {
                     share,
                     session: stored.session,
-                    key_auth,
+                    key_auth: Zeroizing::new(key_auth),
                     mode: stored.mode,
                     expires_at: stored.expires_at,
                     single_use: stored.single_use,
@@ -314,7 +358,197 @@ impl Engine {
         }
     }
 
-    pub(crate) async fn persist_session_grants(&self) {
+    async fn persist_pending_redeem(&self, pending: &PendingRedeem) -> Result<(), EngineError> {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let stored = StoredPendingRedeem {
+            share: pending.share.clone(),
+            key_auth_hex: to_hex(pending.key_auth.as_slice()),
+            grant: pending.grant.clone(),
+            session: pending.session.clone(),
+            owner: pending.owner.clone(),
+            owner_keys: pending.owner_keys.clone(),
+            owner_display: pending.owner_display.clone(),
+            title: pending.title.clone(),
+            expires_at: pending.expires_at,
+        };
+        let key = format!("agentchat/pending-redeem/{}", pending.share);
+        self.put_encrypted_secret(&key, b"agentchat/v1/pending-redeem", &stored)
+            .await?;
+        let mut index: Vec<ShareId> = self
+            .get_encrypted_secret(
+                PENDING_REDEEM_INDEX_KEY,
+                b"agentchat/v1/pending-redeem-index",
+            )
+            .await
+            .unwrap_or_default();
+        if !index.contains(&pending.share) {
+            index.push(pending.share.clone());
+        }
+        self.put_encrypted_secret(
+            PENDING_REDEEM_INDEX_KEY,
+            b"agentchat/v1/pending-redeem-index",
+            &index,
+        )
+        .await
+    }
+
+    async fn forget_pending_redeem(&self, share: &ShareId) {
+        self.state().redeems.remove(share);
+        let _guard = self.inner.secrets_lock.lock().await;
+        let _ = self
+            .inner
+            .platform
+            .secrets
+            .delete(&format!("agentchat/pending-redeem/{share}"))
+            .await;
+        let mut index: Vec<ShareId> = self
+            .get_encrypted_secret(
+                PENDING_REDEEM_INDEX_KEY,
+                b"agentchat/v1/pending-redeem-index",
+            )
+            .await
+            .unwrap_or_default();
+        index.retain(|s| s != share);
+        let _ = self
+            .put_encrypted_secret(
+                PENDING_REDEEM_INDEX_KEY,
+                b"agentchat/v1/pending-redeem-index",
+                &index,
+            )
+            .await;
+    }
+
+    /// Reloads unexpired grantee-side pending redemptions from `SecretStore` after a restart.
+    pub(crate) async fn load_pending_redeems(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let index: Vec<ShareId> = self
+            .get_encrypted_secret(
+                PENDING_REDEEM_INDEX_KEY,
+                b"agentchat/v1/pending-redeem-index",
+            )
+            .await
+            .unwrap_or_default();
+        let now = self.now();
+        for share in index {
+            let key = format!("agentchat/pending-redeem/{share}");
+            let Some(stored) = self
+                .get_encrypted_secret::<StoredPendingRedeem>(&key, b"agentchat/v1/pending-redeem")
+                .await
+            else {
+                continue;
+            };
+            if stored.expires_at <= now {
+                let _ = self.inner.platform.secrets.delete(&key).await;
+                continue;
+            }
+            let Some(key_auth) = from_hex(&stored.key_auth_hex)
+                .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+            else {
+                continue;
+            };
+            self.state().redeems.insert(
+                stored.share.clone(),
+                PendingRedeem {
+                    share: stored.share,
+                    key_auth: Zeroizing::new(key_auth),
+                    grant: stored.grant,
+                    session: stored.session,
+                    owner: stored.owner,
+                    owner_keys: stored.owner_keys,
+                    owner_display: stored.owner_display,
+                    title: stored.title,
+                    expires_at: stored.expires_at,
+                },
+            );
+        }
+    }
+
+    /// Looks up tentative owner keys for an outbound `Control::ShareRedeem` before the owner is
+    /// pinned in `Store`.
+    pub(crate) fn pending_redeem_keys_for_share(
+        &self,
+        owner: &DeviceAddr,
+        share: &ShareId,
+    ) -> Option<DevicePublicKeys> {
+        let now = self.now();
+        self.state()
+            .redeems
+            .get(share)
+            .filter(|p| &p.owner == owner && p.expires_at > now)
+            .map(|p| p.owner_keys.clone())
+    }
+
+    /// Looks up tentative owner keys for an inbound `Control::ShareAccept` from an owner whose
+    /// pin has not yet been committed to `Store`.
+    pub(crate) fn pending_redeem_keys_for_owner(
+        &self,
+        owner: &DeviceAddr,
+    ) -> Option<DevicePublicKeys> {
+        let now = self.now();
+        self.state()
+            .redeems
+            .values()
+            .find(|p| &p.owner == owner && p.expires_at > now)
+            .map(|p| p.owner_keys.clone())
+    }
+
+    /// Derives the active (non-revoked, unexpired) `session -> grants` map directly from
+    /// `Store::list_grants`, falling back to store-validated state if a concrete store does not
+    /// implement `list_grants`.
+    pub(crate) async fn active_grants_by_session(
+        &self,
+    ) -> BTreeMap<SharedSessionId, BTreeSet<GrantId>> {
+        let now = self.now();
+        match self.inner.store.list_grants().await {
+            Ok(all) => {
+                let mut map: BTreeMap<SharedSessionId, BTreeSet<GrantId>> = BTreeMap::new();
+                for g in all {
+                    if !g.revoked && g.expires_at.is_none_or(|e| e > now) {
+                        map.entry(g.session).or_default().insert(g.id);
+                    }
+                }
+                self.state().session_grants = map.clone();
+                map
+            }
+            Err(StoreError::NotImplemented(_)) => {
+                let cached = self.state().session_grants.clone();
+                let mut verified: BTreeMap<SharedSessionId, BTreeSet<GrantId>> = BTreeMap::new();
+                for (session, ids) in cached {
+                    for id in ids {
+                        if let Ok(Some(g)) = self.inner.store.grant(&id).await
+                            && !g.revoked
+                            && g.expires_at.is_none_or(|e| e > now)
+                        {
+                            verified.entry(session.clone()).or_default().insert(id);
+                        }
+                    }
+                }
+                self.state().session_grants = verified.clone();
+                verified
+            }
+            Err(_) => self.state().session_grants.clone(),
+        }
+    }
+
+    pub(crate) async fn grants_for_session(
+        &self,
+        session_id: &SharedSessionId,
+    ) -> BTreeSet<GrantId> {
+        self.active_grants_by_session()
+            .await
+            .remove(session_id)
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn persist_session_grants_fallback(&self) {
+        // Only write fallback index when Store::list_grants is unavailable.
+        if !matches!(
+            self.inner.store.list_grants().await,
+            Err(StoreError::NotImplemented(_))
+        ) {
+            return;
+        }
+        let _guard = self.inner.secrets_lock.lock().await;
         let map: BTreeMap<SharedSessionId, Vec<GrantId>> = self
             .state()
             .session_grants
@@ -326,29 +560,53 @@ impl Engine {
                 .inner
                 .platform
                 .secrets
-                .put(SESSION_GRANTS_KEY, &json)
+                .put(SESSION_GRANTS_FALLBACK_KEY, &json)
                 .await;
         }
     }
 
     pub(crate) async fn load_session_grants(&self) {
-        let Ok(Some(raw)) = self.inner.platform.secrets.get(SESSION_GRANTS_KEY).await else {
-            return;
-        };
-        let Ok(map) = serde_json::from_slice::<BTreeMap<SharedSessionId, Vec<GrantId>>>(&raw)
-        else {
-            return;
-        };
-        let mut st = self.state();
-        for (session, grants) in map {
-            let entry = st.session_grants.entry(session).or_default();
-            for g in grants {
-                entry.insert(g);
+        match self.inner.store.list_grants().await {
+            Ok(_) => {
+                let _ = self.active_grants_by_session().await;
             }
+            Err(StoreError::NotImplemented(_)) => {
+                let _guard = self.inner.secrets_lock.lock().await;
+                let Ok(Some(raw)) = self
+                    .inner
+                    .platform
+                    .secrets
+                    .get(SESSION_GRANTS_FALLBACK_KEY)
+                    .await
+                else {
+                    return;
+                };
+                let Ok(map) =
+                    serde_json::from_slice::<BTreeMap<SharedSessionId, Vec<GrantId>>>(&raw)
+                else {
+                    return;
+                };
+                drop(_guard);
+                let now = self.now();
+                let mut verified: BTreeMap<SharedSessionId, BTreeSet<GrantId>> = BTreeMap::new();
+                for (session, grants) in map {
+                    for id in grants {
+                        if let Ok(Some(g)) = self.inner.store.grant(&id).await
+                            && !g.revoked
+                            && g.expires_at.is_none_or(|e| e > now)
+                        {
+                            verified.entry(session.clone()).or_default().insert(id);
+                        }
+                    }
+                }
+                self.state().session_grants = verified;
+            }
+            Err(_) => {}
         }
     }
 
     pub(crate) async fn mark_received_revoked(&self, grant: GrantId) {
+        let _guard = self.inner.secrets_lock.lock().await;
         let list: Vec<GrantId> = {
             let mut st = self.state();
             st.revoked_received.insert(grant);
@@ -365,6 +623,7 @@ impl Engine {
     }
 
     pub(crate) async fn load_revoked_received(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
         let Ok(Some(raw)) = self.inner.platform.secrets.get(REVOKED_RECEIVED_KEY).await else {
             return;
         };
@@ -379,12 +638,26 @@ impl Engine {
 
     async fn forget_owner_share(&self, share: &ShareId) {
         self.state().owner_shares.remove(share);
+        let _guard = self.inner.secrets_lock.lock().await;
         let _ = self
             .inner
             .platform
             .secrets
             .delete(&format!("agentchat/share/{share}"))
             .await;
+        if let Ok(Some(raw)) = self.inner.platform.secrets.get(SHARE_INDEX_KEY).await
+            && let Ok(mut index) = serde_json::from_slice::<Vec<ShareId>>(&raw)
+        {
+            index.retain(|s| s != share);
+            if let Ok(json) = serde_json::to_vec(&index) {
+                let _ = self
+                    .inner
+                    .platform
+                    .secrets
+                    .put(SHARE_INDEX_KEY, &json)
+                    .await;
+            }
+        }
     }
 
     pub(crate) async fn has_open_owner_share(&self) -> bool {
@@ -395,26 +668,72 @@ impl Engine {
             .any(|s| s.expires_at > now)
     }
 
+    /// Best-effort LAN presence sync for an already-pinned peer: admits the peer's transport key
+    /// into the LAN allowlist and refreshes its direct address candidates.
+    pub(crate) async fn sync_pinned_peer_presence(&self, peer: &DeviceAddr) {
+        let Ok(Some(pinned)) = self.inner.store.get_pinned_device(peer).await else {
+            return;
+        };
+        if pinned.revoked {
+            let _ = self.inner.link.revoke_peer(peer).await;
+            return;
+        }
+        let Ok(presences) = self.inner.directory.fetch_presence(&peer.participant).await else {
+            return;
+        };
+        let Some(p) = presences.into_iter().find(|p| p.device == peer.device) else {
+            return;
+        };
+        if let Some(key) = &p.transport_key {
+            let _ = self.inner.link.allow_peer(peer, key.as_bytes()).await;
+            let _ = self
+                .inner
+                .link
+                .update_peer_candidates(peer, Some(key.as_bytes()), &p.direct_candidates)
+                .await;
+        }
+    }
+
     /// `share.open`: grantee side of the `#fragment` flow.
     pub async fn open_share(&self, url: &str) -> Result<OpenShareResult, EngineError> {
         let link = ShareLink::parse_url(url).map_err(|e| EngineError::Invalid(e.to_string()))?;
-        let record = self.inner.directory.get_share(&link.share).await?;
+        let configured_server = self.state().server_url.clone().ok_or_else(|| {
+            EngineError::Unavailable("no team server is configured on this device".to_string())
+        })?;
+        let configured_origin = canonical_origin(&configured_server)
+            .ok_or_else(|| EngineError::Invalid("configured server URL is invalid".to_string()))?;
+        let link_origin = canonical_origin(&link.server)
+            .ok_or_else(|| EngineError::Invalid("share link server URL is invalid".to_string()))?;
+        if configured_origin != link_origin {
+            return Err(EngineError::Forbidden(
+                "share link belongs to a different server than the one this device is signed into"
+                    .to_string(),
+            ));
+        }
+
+        // Fetch and decrypt the public ciphertext-only descriptor BEFORE redeeming so a wrong
+        // `#fragment` secret fails locally and first-time grantees never hit the owner-only 404.
+        let desc_resp = self
+            .inner
+            .directory
+            .get_share_descriptor(&link.share)
+            .await?;
         let now = self.now();
-        if record.revoked || record.expires_at <= now {
+        if desc_resp.share != link.share || desc_resp.expires_at <= now {
             return Err(EngineError::Forbidden(
                 "this share link is no longer active".to_string(),
             ));
         }
-        let salt = share_salt(&record.shared_session);
-        let derived = derive_share_link_keys(&link.secret, &salt);
+        let derived = derive_share_link_keys(&link.secret, &link.share);
         let plaintext = open_share_descriptor(
             &derived.descriptor_aes_key,
-            &salt,
-            record.sealed_descriptor.as_bytes(),
+            &link.share,
+            desc_resp.sealed_descriptor.as_bytes(),
         )
         .map_err(|_| EngineError::Invalid("share link secret does not match".to_string()))?;
         let descriptor: ShareDescriptor = serde_json::from_slice(&plaintext)
             .map_err(|e| EngineError::Invalid(format!("descriptor: {e}")))?;
+
         let redeemed = self
             .inner
             .directory
@@ -425,35 +744,56 @@ impl Engine {
                 },
             )
             .await?;
-        let owner = agentchat_protocol::DeviceAddr {
+        if redeemed.share.id != link.share
+            || redeemed.share.revoked
+            || redeemed.share.expires_at <= now
+        {
+            return Err(EngineError::Forbidden(
+                "this share link is no longer active".to_string(),
+            ));
+        }
+        if redeemed.share.sealed_descriptor != desc_resp.sealed_descriptor {
+            return Err(EngineError::Forbidden(
+                "server returned a different descriptor on redemption".to_string(),
+            ));
+        }
+        let owner = DeviceAddr {
             participant: redeemed.share.owner.clone(),
             device: redeemed.share.owner_device.clone(),
         };
-        if &owner == self.me() {
+        if owner == self.me() {
             return Err(EngineError::Invalid(
                 "you cannot redeem your own share".to_string(),
             ));
         }
         let owner_keys = redeemed.share.owner_keys.clone();
         verify_kem_cert(&owner_keys, now)?;
-        // Directory-observed pin; upgraded to VerifiedByLink only after the owner's proof.
-        let existing = self.inner.store.get_pinned_device(&owner).await?;
-        let trust = existing
-            .as_ref()
-            .filter(|p| p.keys.sign == owner_keys.sign)
-            .map_or(TrustLevel::DirectoryObserved, |p| {
-                p.trust.max(TrustLevel::DirectoryObserved)
-            });
-        self.inner
-            .store
-            .put_pinned_device(&PinnedPeerDevice {
-                addr: owner.clone(),
-                keys: owner_keys.clone(),
-                trust,
-                display_name: descriptor.owner_display.clone(),
-                revoked: false,
-            })
-            .await?;
+
+        // Never overwrite an existing pinned device key (especially verified or revoked pins)
+        // before `ShareAccept` cryptographically proves key possession!
+        if let Some(existing) = self.inner.store.get_pinned_device(&owner).await? {
+            if existing.revoked {
+                return Err(EngineError::Forbidden(
+                    "peer device is revoked; refusing to open share".to_string(),
+                ));
+            }
+            if existing.trust >= TrustLevel::VerifiedByLink && existing.keys.sign != owner_keys.sign
+            {
+                return Err(EngineError::Forbidden(
+                    "server returned a different identity key for an already-verified peer"
+                        .to_string(),
+                ));
+            }
+        }
+
+        let owner_display =
+            sanitize_label(&descriptor.owner_display, MAX_LABEL_CHARS, "Unknown sender");
+        let session_label = sanitize_label(
+            &descriptor.session_label,
+            MAX_LABEL_CHARS,
+            "a shared session",
+        );
+
         let my_keys = self.public_keys();
         let proof = share_link_proof(
             &derived.key_auth_key,
@@ -461,25 +801,26 @@ impl Engine {
             &owner_keys,
             &my_keys,
         );
-        self.state().redeems.insert(
-            link.share.clone(),
-            PendingRedeem {
-                share: link.share.clone(),
-                key_auth: derived.key_auth_key,
-                grant: redeemed.grant_id.clone(),
-                session: record.shared_session.clone(),
-                owner: owner.clone(),
-                owner_keys,
-                owner_display: descriptor.owner_display.clone(),
-                title: descriptor.session_label.clone(),
-            },
-        );
+        let pending = PendingRedeem {
+            share: link.share.clone(),
+            key_auth: Zeroizing::new(derived.key_auth_key),
+            grant: redeemed.grant_id.clone(),
+            session: redeemed.share.shared_session.clone(),
+            owner: owner.clone(),
+            owner_keys,
+            owner_display: owner_display.clone(),
+            title: session_label.clone(),
+            expires_at: redeemed.share.expires_at,
+        };
+        self.persist_pending_redeem(&pending).await?;
+        self.state().redeems.insert(link.share.clone(), pending);
+
         let body = EnvelopeBody {
             thread: self.inner.ids.thread(),
             task: self.inner.ids.task(),
             seq: 0,
             hops: 0,
-            target: Some(record.shared_session.clone()),
+            target: Some(redeemed.share.shared_session.clone()),
             binding_generation: 0,
             kind: BodyKind::Control(Control::ShareRedeem {
                 share: link.share.clone(),
@@ -491,9 +832,9 @@ impl Engine {
             .await?;
         Ok(OpenShareResult {
             share: link.share.clone(),
-            session: record.shared_session,
-            title: descriptor.session_label,
-            owner_display: descriptor.owner_display,
+            session: redeemed.share.shared_session,
+            title: session_label,
+            owner_display,
             harness: descriptor.harness,
             answering_hint: descriptor.answering_hint,
             state: "pending".to_string(),
@@ -548,6 +889,12 @@ impl Engine {
                 "share link is restricted to a different participant".to_string(),
             ));
         }
+        let session = self.session_record(&owner_share.session).await?;
+        if session.stopped {
+            return Err(EngineError::Forbidden(
+                "session is no longer shared".to_string(),
+            ));
+        }
         let devices = self
             .inner
             .directory
@@ -571,37 +918,84 @@ impl Engine {
                 "share key-auth proof mismatch (possible key substitution)".to_string(),
             ));
         }
+
+        // Preserve higher trust and never un-revoke a revoked peer.
+        let existing_pin = self.inner.store.get_pinned_device(&header.from).await?;
+        if existing_pin.as_ref().is_some_and(|p| p.revoked) {
+            return Err(EngineError::Forbidden(
+                "grantee device is revoked".to_string(),
+            ));
+        }
+        let pin_trust = existing_pin
+            .as_ref()
+            .filter(|p| p.keys.sign == claimed_keys.sign)
+            .map_or(TrustLevel::VerifiedByLink, |p| {
+                p.trust.max(TrustLevel::VerifiedByLink)
+            });
+
+        // Never let a re-redeeming peer overwrite `muted`, un-revoke, or collide an existing GrantId.
+        let grant = match self.inner.store.grant(&header.grant).await? {
+            Some(mut existing) => {
+                if existing.session != owner_share.session {
+                    return Err(EngineError::Forbidden(
+                        "grant id collides with another session".to_string(),
+                    ));
+                }
+                if existing.revoked {
+                    return Err(EngineError::Forbidden("grant has been revoked".to_string()));
+                }
+                if existing
+                    .grantee_devices
+                    .iter()
+                    .any(|d| d.participant != header.from.participant)
+                {
+                    return Err(EngineError::Forbidden(
+                        "grant id belongs to another participant".to_string(),
+                    ));
+                }
+                if !existing.grantee_devices.contains(&header.from) {
+                    existing.grantee_devices.push(header.from.clone());
+                }
+                existing.mode = existing.mode.min(session.mode);
+                existing.expires_at = existing
+                    .expires_at
+                    .map(|e| e.min(owner_share.expires_at))
+                    .or(Some(owner_share.expires_at));
+                existing
+            }
+            None => GrantSnapshot {
+                id: header.grant.clone(),
+                session: owner_share.session.clone(),
+                grantee_devices: vec![header.from.clone()],
+                intents: default_intents(),
+                mode: session.mode.min(owner_share.mode),
+                expires_at: Some(owner_share.expires_at),
+                revoked: false,
+                muted: false,
+            },
+        };
+
         self.inner
             .store
             .put_pinned_device(&PinnedPeerDevice {
                 addr: header.from.clone(),
                 keys: claimed_keys.clone(),
-                trust: TrustLevel::VerifiedByLink,
-                display_name: device.name.clone(),
+                trust: pin_trust,
+                display_name: sanitize_label(&device.name, MAX_LABEL_CHARS, "Unknown sender"),
                 revoked: false,
             })
             .await?;
-        let session = self.session_record(&owner_share.session).await?;
-        let grant = GrantSnapshot {
-            id: header.grant.clone(),
-            session: owner_share.session.clone(),
-            grantee_devices: vec![header.from.clone()],
-            intents: default_intents(),
-            mode: session.mode,
-            expires_at: None,
-            revoked: false,
-            muted: false,
-        };
         self.inner.store.put_grant(&grant).await?;
         self.state()
             .session_grants
             .entry(owner_share.session.clone())
             .or_default()
             .insert(grant.id.clone());
-        self.persist_session_grants().await;
+        self.persist_session_grants_fallback().await;
         if owner_share.single_use {
             self.forget_owner_share(share).await;
         }
+        self.sync_pinned_peer_presence(&header.from).await;
         let accept_proof =
             share_link_proof(&owner_share.key_auth, ShareRole::Owner, &me, claimed_keys);
         let accept = EnvelopeBody {
@@ -657,12 +1051,32 @@ impl Engine {
                 "owner key-auth proof mismatch (possible key substitution)".to_string(),
             ));
         }
+        let existing_pin = self.inner.store.get_pinned_device(&pending.owner).await?;
+        if existing_pin.as_ref().is_some_and(|p| p.revoked) {
+            return Err(EngineError::Forbidden(
+                "owner device is revoked".to_string(),
+            ));
+        }
+        if let Some(existing) = &existing_pin
+            && existing.trust >= TrustLevel::VerifiedInPerson
+            && existing.keys.sign != pending.owner_keys.sign
+        {
+            return Err(EngineError::Forbidden(
+                "owner identity key differs from in-person verified pin".to_string(),
+            ));
+        }
+        let trust = existing_pin
+            .as_ref()
+            .filter(|p| p.keys.sign == pending.owner_keys.sign)
+            .map_or(TrustLevel::VerifiedByLink, |p| {
+                p.trust.max(TrustLevel::VerifiedByLink)
+            });
         self.inner
             .store
             .put_pinned_device(&PinnedPeerDevice {
                 addr: pending.owner.clone(),
                 keys: pending.owner_keys.clone(),
-                trust: TrustLevel::VerifiedByLink,
+                trust,
                 display_name: pending.owner_display.clone(),
                 revoked: false,
             })
@@ -679,14 +1093,15 @@ impl Engine {
                 created_at: self.now(),
             })
             .await?;
-        self.state().redeems.remove(share);
+        self.forget_pending_redeem(share).await;
+        self.sync_pinned_peer_presence(&pending.owner).await;
         self.refresh_sessions_view().await;
         self.bump();
         Ok(())
     }
 
     /// `share.revoke`: stops sharing an owned session (revokes every grant, cancels in-flight
-    /// answers, revokes server share links) or forgets a received share.
+    /// answers, notifies grantees BEFORE revoking server share links) or forgets a received share.
     pub async fn revoke_share(
         &self,
         caller: &Caller,
@@ -750,23 +1165,23 @@ impl Engine {
                     Some(ReasonCode::NotAuthorized),
                 );
             }
-            let (grants, shares) = {
+            let grants = self.grants_for_session(session_id).await;
+            let shares = {
                 let mut st = self.state();
-                (
-                    st.session_grants.remove(session_id).unwrap_or_default(),
-                    st.session_shares.remove(session_id).unwrap_or_default(),
-                )
+                st.session_grants.remove(session_id);
+                st.session_shares.remove(session_id).unwrap_or_default()
             };
-            self.persist_session_grants().await;
-            for share in shares {
-                let _ = self.inner.directory.revoke_share(&share).await;
-                self.forget_owner_share(&share).await;
-            }
+            self.persist_session_grants_fallback().await;
+
+            // Notify grantees with Control::GrantRevoked BEFORE revoking server share links so
+            // the relay does not reject the revocation envelope due to a deleted server grant!
+            let mut revoked_devices: BTreeSet<DeviceAddr> = BTreeSet::new();
             for grant_id in grants {
                 let snapshot = self.inner.store.grant(&grant_id).await.ok().flatten();
                 let _ = self.inner.store.revoke_grant(&grant_id).await;
                 if let Some(g) = snapshot {
                     for device in &g.grantee_devices {
+                        revoked_devices.insert(device.clone());
                         let body = EnvelopeBody {
                             thread: self.inner.ids.thread(),
                             task: self.inner.ids.task(),
@@ -782,6 +1197,12 @@ impl Engine {
                     }
                 }
             }
+            for share in shares {
+                let _ = self.inner.directory.revoke_share(&share).await;
+                self.forget_owner_share(&share).await;
+            }
+            // Revoke LAN direct routes for any peer that no longer has an active grant/share.
+            self.prune_revoked_peer_routes(&revoked_devices).await;
             self.refresh_sessions_view().await;
             self.bump();
             return Ok(());
@@ -795,7 +1216,40 @@ impl Engine {
             .find(|r| &r.session == session_id)
             .ok_or_else(|| EngineError::NotFound(format!("session {session_id}")))?;
         self.mark_received_revoked(received.grant).await;
+        let mut revoked_devices = BTreeSet::new();
+        revoked_devices.insert(received.owner);
+        self.prune_revoked_peer_routes(&revoked_devices).await;
         self.bump();
         Ok(())
+    }
+
+    async fn prune_revoked_peer_routes(&self, candidates: &BTreeSet<DeviceAddr>) {
+        if candidates.is_empty() {
+            return;
+        }
+        let mut active_peers: BTreeSet<DeviceAddr> = BTreeSet::new();
+        let active_grants = self.active_grants_by_session().await;
+        for ids in active_grants.values() {
+            for id in ids {
+                if let Ok(Some(g)) = self.inner.store.grant(id).await {
+                    for d in g.grantee_devices {
+                        active_peers.insert(d);
+                    }
+                }
+            }
+        }
+        let revoked_received = self.state().revoked_received.clone();
+        if let Ok(received) = self.inner.store.list_received_shares().await {
+            for r in received {
+                if !revoked_received.contains(&r.grant) {
+                    active_peers.insert(r.owner);
+                }
+            }
+        }
+        for device in candidates {
+            if !active_peers.contains(device) {
+                let _ = self.inner.link.revoke_peer(device).await;
+            }
+        }
     }
 }

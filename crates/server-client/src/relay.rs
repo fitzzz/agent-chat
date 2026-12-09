@@ -1,22 +1,23 @@
 //! Relay session engine: raw WebSocket (`/relay/v1/ws`, Ed25519 challenge-prove, cursor resume)
 //! with automatic SSE (`/api/v1/mailbox/stream`) and HTTPS long-poll (`/api/v1/mailbox`)
 //! fallback. The server mailbox is the source of truth; rows are deleted only when this client
-//! ACKs a cursor, which the daemon does after `Store::inbox_accept` commits.
+//! ACKs a contiguous watermark of durably processed cursors.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agentchat_ports::{AckToken, Incoming, LinkKind};
+use agentchat_ports::{AckToken, Incoming, LinkKind, Reachability};
 use agentchat_protocol::{B64, EnvelopeHeader, EnvelopeId, SealedEnvelope};
 use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
 use agentchat_server_contract::sse::MailboxEvent;
 use agentchat_server_contract::{MailboxAckRequest, MailboxPage};
 use futures_util::{SinkExt as _, StreamExt as _};
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use crate::Core;
@@ -24,8 +25,12 @@ use crate::sse::SseParser;
 
 /// Ed25519 domain for `ClientFrame::Prove` (`sign(domain, nonce || origin)`).
 pub const RELAY_HELLO_DOMAIN: &[u8] = b"agentchat/v1/relay-hello";
-/// Acks re-sent after an abnormal WebSocket drop (server deletion is idempotent).
-const CARRY_OVER_ACKS: usize = 256;
+/// Bounded incoming delivery buffer (applies backpressure to the relay socket).
+pub const INCOMING_CHANNEL_CAPACITY: usize = 128;
+/// Bounded outbound WebSocket frame queue.
+const WS_OUT_CAPACITY: usize = 128;
+/// Bounded broadcast queue for server-pushed change notices (`ServerFrame::Changed`).
+const CHANGE_NOTICE_CAPACITY: usize = 64;
 
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -68,50 +73,126 @@ impl Default for RelayTuning {
     }
 }
 
-/// Delivered-but-unacked cursor bookkeeping driving `resume_after`.
+/// Delivered-but-unacked cursor bookkeeping driving `resume_after` and contiguous server ACKs.
+///
+/// Server `Ack { cursor }` deletes all mailbox rows with `cursor <= N`, so we NEVER emit a
+/// server ACK for `N` while any lower cursor is still outstanding or awaiting retry.
 #[derive(Debug, Default)]
 struct CursorBook {
+    /// Cursors currently surfaced to the daemon and awaiting `ack` or `nack`.
     outstanding: BTreeSet<u64>,
+    /// Cursors that failed processing and were explicitly `nack`ed for retry.
+    needs_retry: BTreeSet<u64>,
+    /// Cursors durably acked by the daemon that sit above an older unacked/retried cursor.
+    acked_pending: BTreeSet<u64>,
+    /// Highest contiguous cursor durably acked (every delivered cursor `<= contiguous_acked` is done).
+    contiguous_acked: u64,
+    /// Highest cursor delivered from the server so far.
     max_delivered: u64,
-    ws_acks: Vec<u64>,
-    carry_over: Vec<u64>,
+    /// Highest contiguous ACK watermark queued on the current WebSocket (carried over on drop).
+    ws_acked_watermark: u64,
+    /// Contiguous ACK watermark that failed delivery and must be re-sent on the next session.
+    carry_over_watermark: u64,
 }
 
 impl CursorBook {
-    /// Returns `true` when `cursor` is not already surfaced-and-pending.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Returns `true` when `cursor` should be surfaced to the daemon.
     fn deliver(&mut self, cursor: u64) -> bool {
+        if cursor <= self.contiguous_acked || self.acked_pending.contains(&cursor) {
+            return false;
+        }
+        self.needs_retry.remove(&cursor);
         self.max_delivered = self.max_delivered.max(cursor);
         self.outstanding.insert(cursor)
     }
 
-    fn ack(&mut self, cursor: u64) {
-        self.outstanding.remove(&cursor);
+    /// Reverses `deliver` if pushing into the incoming channel was cancelled/dropped.
+    fn undo_deliver(&mut self, cursor: u64) {
+        if self.outstanding.remove(&cursor) {
+            self.needs_retry.insert(cursor);
+        }
     }
 
-    /// Everything at or below this cursor has been acked by the daemon.
+    /// Lowest cursor that still blocks advancing the contiguous ACK watermark.
+    fn lowest_blocked(&self) -> Option<u64> {
+        match (self.outstanding.first(), self.needs_retry.first()) {
+            (Some(&a), Some(&b)) => Some(a.min(b)),
+            (Some(&a), None) => Some(a),
+            (None, Some(&b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Marks `cursor` durably processed. Returns `Some(watermark)` ONLY when the contiguous
+    /// ACK watermark strictly advances (safe to delete `<= watermark` on the server).
+    fn ack(&mut self, cursor: u64) -> Option<u64> {
+        self.outstanding.remove(&cursor);
+        self.needs_retry.remove(&cursor);
+        if cursor > self.contiguous_acked {
+            self.acked_pending.insert(cursor);
+        }
+        let prev = self.contiguous_acked;
+        let barrier = self.lowest_blocked();
+        while let Some(&next) = self.acked_pending.first() {
+            if barrier.is_some_and(|b| next >= b) {
+                break;
+            }
+            self.acked_pending.pop_first();
+            self.contiguous_acked = self.contiguous_acked.max(next);
+        }
+        (self.contiguous_acked > prev).then_some(self.contiguous_acked)
+    }
+
+    /// Releases a cursor for retry without advancing the ACK watermark.
+    fn nack(&mut self, cursor: u64) {
+        if cursor <= self.contiguous_acked || self.acked_pending.contains(&cursor) {
+            return;
+        }
+        self.outstanding.remove(&cursor);
+        self.needs_retry.insert(cursor);
+    }
+
+    /// Everything at or below this cursor has been durably processed; resuming after this cursor
+    /// replays every unacked or nacked envelope.
     fn resume_after(&self) -> u64 {
-        self.outstanding
-            .first()
-            .map_or(self.max_delivered, |c| c.saturating_sub(1))
+        self.lowest_blocked()
+            .map_or(self.max_delivered.max(self.contiguous_acked), |c| {
+                c.saturating_sub(1)
+            })
+    }
+
+    fn has_retry_pending(&self) -> bool {
+        !self.needs_retry.is_empty()
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct RelayState {
     mode: Mutex<RelayMode>,
-    ws_out: Mutex<Option<mpsc::UnboundedSender<ClientFrame>>>,
+    ws_out: Mutex<Option<mpsc::Sender<ClientFrame>>>,
     pending: Mutex<HashMap<EnvelopeId, oneshot::Sender<ServerFrame>>>,
     book: Mutex<CursorBook>,
-    incoming_tx: mpsc::UnboundedSender<Incoming>,
-    pub(crate) incoming_rx: Arc<AsyncMutex<Option<mpsc::UnboundedReceiver<Incoming>>>>,
+    incoming_tx: mpsc::Sender<Incoming>,
+    pub(crate) incoming_rx: Arc<AsyncMutex<Option<mpsc::Receiver<Incoming>>>>,
+    changes_tx: broadcast::Sender<String>,
+    liveness_tx: watch::Sender<Reachability>,
     head: AtomicU64,
+    reset_gen: AtomicU64,
     sessions: Mutex<HashMap<RelayMode, u64>>,
     wake: Notify,
+    reset_notify: Notify,
+    retry_notify: Notify,
 }
 
 impl Default for RelayState {
     fn default() -> Self {
-        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_CHANNEL_CAPACITY);
+        let (changes_tx, _) = broadcast::channel(CHANGE_NOTICE_CAPACITY);
+        let (liveness_tx, _) = watch::channel(Reachability::Offline);
         Self {
             mode: Mutex::new(RelayMode::Disconnected),
             ws_out: Mutex::new(None),
@@ -119,9 +200,14 @@ impl Default for RelayState {
             book: Mutex::new(CursorBook::default()),
             incoming_tx,
             incoming_rx: Arc::new(AsyncMutex::new(Some(incoming_rx))),
+            changes_tx,
+            liveness_tx,
             head: AtomicU64::new(0),
+            reset_gen: AtomicU64::new(0),
             sessions: Mutex::new(HashMap::new()),
             wake: Notify::new(),
+            reset_notify: Notify::new(),
+            retry_notify: Notify::new(),
         }
     }
 }
@@ -135,11 +221,29 @@ impl RelayState {
         *lock(&self.mode)
     }
 
-    fn set_mode(&self, mode: RelayMode) {
+    fn set_mode(&self, mode: RelayMode, has_credentials: bool) {
         *lock(&self.mode) = mode;
         if mode != RelayMode::Disconnected {
             *lock(&self.sessions).entry(mode).or_default() += 1;
         }
+        let reach = match mode {
+            RelayMode::Disconnected if has_credentials => Reachability::Degraded,
+            RelayMode::Disconnected => Reachability::Offline,
+            RelayMode::WebSocket | RelayMode::Sse | RelayMode::LongPoll => Reachability::Online,
+        };
+        let _ = self.liveness_tx.send(reach);
+    }
+
+    pub(crate) fn subscribe_changes(&self) -> broadcast::Receiver<String> {
+        self.changes_tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_liveness(&self) -> watch::Receiver<Reachability> {
+        self.liveness_tx.subscribe()
+    }
+
+    fn emit_change(&self, what: String) {
+        let _ = self.changes_tx.send(what);
     }
 
     pub(crate) fn sessions(&self, mode: RelayMode) -> u64 {
@@ -154,11 +258,30 @@ impl RelayState {
         lock(&self.book).resume_after()
     }
 
-    /// Sends a frame over the live WebSocket, if any.
+    pub(crate) fn reset_generation(&self) -> u64 {
+        self.reset_gen.load(Ordering::SeqCst)
+    }
+
+    /// Forces any active relay session to disconnect immediately. When `clear_cursors` is true
+    /// (sign-out or server change), all cursor watermarks are cleared so state never leaks across
+    /// accounts or servers.
+    pub(crate) fn reset_session(&self, clear_cursors: bool, has_credentials: bool) {
+        self.reset_gen.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.ws_out) = None;
+        lock(&self.pending).clear();
+        if clear_cursors {
+            lock(&self.book).clear();
+            self.head.store(0, Ordering::SeqCst);
+        }
+        self.set_mode(RelayMode::Disconnected, has_credentials);
+        self.reset_notify.notify_waiters();
+        self.wake.notify_waiters();
+    }
+
+    /// Attempts to enqueue a frame over the live WebSocket without blocking.
     pub(crate) fn ws_send(&self, frame: ClientFrame) -> bool {
-        lock(&self.ws_out)
-            .as_ref()
-            .is_some_and(|tx| tx.send(frame).is_ok())
+        let tx = lock(&self.ws_out).clone();
+        tx.is_some_and(|tx| tx.try_send(frame).is_ok())
     }
 
     pub(crate) fn register_pending(&self, id: EnvelopeId) -> oneshot::Receiver<ServerFrame> {
@@ -175,40 +298,50 @@ impl RelayState {
         self.wake.notify_waiters();
     }
 
-    /// Records a cursor whose ACK needs to be re-sent on the next relay session.
-    pub(crate) fn record_carry_over(&self, cursor: u64) {
+    /// Records a contiguous watermark whose ACK needs to be re-sent on the next relay session.
+    pub(crate) fn record_carry_over(&self, watermark: u64) {
         let mut book = lock(&self.book);
-        book.carry_over.push(cursor);
-        let overflow = book.carry_over.len().saturating_sub(CARRY_OVER_ACKS);
-        book.carry_over.drain(..overflow);
+        book.carry_over_watermark = book.carry_over_watermark.max(watermark);
     }
 
-    /// Records a cursor queued on the active WebSocket so an abnormal drop carries it over.
-    fn record_ws_ack(&self, cursor: u64) {
+    fn record_ws_ack(&self, watermark: u64) {
         let mut book = lock(&self.book);
-        book.ws_acks.push(cursor);
-        let overflow = book.ws_acks.len().saturating_sub(CARRY_OVER_ACKS);
-        book.ws_acks.drain(..overflow);
+        book.ws_acked_watermark = book.ws_acked_watermark.max(watermark);
     }
 
-    /// Records a daemon ACK; returns whether it went out over the WebSocket.
-    pub(crate) fn ack_cursor(&self, cursor: u64) -> bool {
-        lock(&self.book).ack(cursor);
-        let sent = self.ws_send(ClientFrame::Ack { cursor });
+    /// Records a daemon ACK and computes whether the contiguous watermark advanced.
+    /// Returns `(Some(watermark), sent_over_ws)` when a server ACK should be sent, or
+    /// `(None, true)` when this cursor is waiting on a lower unacked cursor.
+    pub(crate) fn ack_cursor(&self, cursor: u64) -> (Option<u64>, bool) {
+        let Some(watermark) = lock(&self.book).ack(cursor) else {
+            return (None, true);
+        };
+        let sent = self.ws_send(ClientFrame::Ack { cursor: watermark });
         if sent {
-            self.record_ws_ack(cursor);
+            self.record_ws_ack(watermark);
         }
-        sent
+        (Some(watermark), sent)
     }
 
-    fn surface(&self, cursor: u64, envelope: SealedEnvelope) -> Option<u64> {
+    /// Releases a failed cursor for retry without acknowledging it.
+    pub(crate) fn nack_cursor(&self, cursor: u64) {
+        lock(&self.book).nack(cursor);
+        self.retry_notify.notify_one();
+    }
+
+    /// Surfaces an envelope to the bounded incoming channel with backpressure.
+    /// Returns `Some(watermark)` if a poison envelope advanced the contiguous ACK watermark.
+    async fn surface(&self, cursor: u64, envelope: SealedEnvelope, epoch: u64) -> Option<u64> {
         let Ok(header) = serde_json::from_slice::<EnvelopeHeader>(envelope.hdr.as_bytes()) else {
-            // Poison row: nothing downstream could ever process it; drop it from the mailbox.
+            // Poison row: nothing downstream could ever process it; record as processed in cursor
+            // bookkeeping so it advances the watermark only once earlier valid cursors finish.
             tracing::warn!(cursor, "dropping relay envelope with malformed header");
-            return Some(cursor);
+            let mut book = lock(&self.book);
+            book.max_delivered = book.max_delivered.max(cursor);
+            return book.ack(cursor);
         };
         if !lock(&self.book).deliver(cursor) {
-            return None; // already surfaced and awaiting the daemon's ack
+            return None; // already surfaced or durably acked
         }
         let item = Incoming {
             envelope,
@@ -219,24 +352,37 @@ impl RelayState {
             },
             received_via: LinkKind::Relay,
         };
-        if self.incoming_tx.send(item).is_err() {
-            tracing::debug!("relay incoming consumer dropped");
+        let reset = self.reset_notify.notified();
+        tokio::pin!(reset);
+        tokio::select! {
+            res = self.incoming_tx.send(item) => {
+                if res.is_err() {
+                    lock(&self.book).undo_deliver(cursor);
+                    tracing::debug!("relay incoming consumer dropped");
+                }
+            }
+            () = &mut reset => {
+                if self.reset_generation() != epoch {
+                    lock(&self.book).undo_deliver(cursor);
+                }
+            }
         }
         None
     }
 
-    fn take_carry_over(&self) -> Vec<u64> {
-        std::mem::take(&mut lock(&self.book).carry_over)
+    fn take_carry_over(&self) -> Option<u64> {
+        let mut book = lock(&self.book);
+        let w = book.carry_over_watermark;
+        book.carry_over_watermark = 0;
+        (w > 0).then_some(w)
     }
 
     fn end_ws_session(&self) {
         *lock(&self.ws_out) = None;
         lock(&self.pending).clear();
         let mut book = lock(&self.book);
-        let acks = std::mem::take(&mut book.ws_acks);
-        book.carry_over.extend(acks);
-        let overflow = book.carry_over.len().saturating_sub(CARRY_OVER_ACKS);
-        book.carry_over.drain(..overflow);
+        let ws_w = std::mem::take(&mut book.ws_acked_watermark);
+        book.carry_over_watermark = book.carry_over_watermark.max(ws_w);
     }
 }
 
@@ -245,26 +391,48 @@ pub(crate) async fn run(core: Arc<Core>) {
     let tuning = core.tuning.clone();
     let mut backoff = tuning.reconnect_min;
     loop {
-        let established = match ws_session(&core).await {
+        if core.credentials().is_none() {
+            core.relay.set_mode(RelayMode::Disconnected, false);
+            core.relay.wake.notified().await;
+            backoff = tuning.reconnect_min;
+            continue;
+        }
+        let epoch = core.relay.reset_generation();
+        let established = match ws_session(&core, epoch).await {
             Ok(()) => true,
             Err(err) => {
                 tracing::debug!(error = %err, "relay websocket unavailable; trying SSE");
-                match sse_session(&core).await {
-                    Ok(()) => true,
-                    Err(err) => {
-                        tracing::debug!(error = %err, "relay SSE unavailable; trying long-poll");
-                        match poll_session(&core).await {
-                            Ok(()) => true,
-                            Err(err) => {
-                                tracing::debug!(error = %err, "relay long-poll unavailable");
+                if core.relay.reset_generation() != epoch || core.credentials().is_none() {
+                    false
+                } else {
+                    match sse_session(&core, epoch).await {
+                        Ok(()) => true,
+                        Err(err) => {
+                            tracing::debug!(error = %err, "relay SSE unavailable; trying long-poll");
+                            if core.relay.reset_generation() != epoch
+                                || core.credentials().is_none()
+                            {
                                 false
+                            } else {
+                                match poll_session(&core, epoch).await {
+                                    Ok(()) => true,
+                                    Err(err) => {
+                                        tracing::debug!(error = %err, "relay long-poll unavailable");
+                                        false
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         };
-        core.relay.set_mode(RelayMode::Disconnected);
+        let has_creds = core.credentials().is_some();
+        core.relay.set_mode(RelayMode::Disconnected, has_creds);
+        if core.relay.reset_generation() != epoch {
+            backoff = tuning.reconnect_min;
+            continue;
+        }
         let sleep_for = if established {
             backoff = tuning.reconnect_min;
             tuning.reconnect_min
@@ -303,24 +471,44 @@ async fn send_frame(ws: &mut Ws, frame: &ClientFrame) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+async fn wait_reset(core: &Core, epoch: u64) {
+    loop {
+        let notified = core.relay.reset_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if core.relay.reset_generation() != epoch {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// `Err` = could not establish (caller falls back); `Ok` = established, later ended.
-async fn ws_session(core: &Arc<Core>) -> Result<(), String> {
+async fn ws_session(core: &Arc<Core>, epoch: u64) -> Result<(), String> {
     let (device, token) = core.credentials().ok_or("not enrolled")?;
     let prover = core.prover().ok_or("no device prover configured")?;
-    let url = core.ws_url().map_err(|e| e.to_string())?;
+    let (url, origin, tls) = core.ws_connect_parts().map_err(|e| e.to_string())?;
     let request = url
         .as_str()
         .into_client_request()
         .map_err(|e| e.to_string())?;
-    let connector = match (url.scheme(), &core.tls) {
+    let connector = match (url.scheme(), &tls) {
         ("wss", Some(tls)) => Connector::Rustls(Arc::clone(tls)),
         ("wss", None) => return Err("TLS unavailable for wss".into()),
         _ => Connector::Plain,
     };
     let tuning = &core.tuning;
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(tuning.max_event_bytes);
+    ws_cfg.max_frame_size = Some(tuning.max_event_bytes);
     let (mut ws, _resp) = tokio::time::timeout(
         tuning.handshake_timeout,
-        tokio_tungstenite::connect_async_tls_with_config(request, None, true, Some(connector)),
+        tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            Some(ws_cfg),
+            true,
+            Some(connector),
+        ),
     )
     .await
     .map_err(|_| "websocket connect timed out".to_string())?
@@ -341,7 +529,7 @@ async fn ws_session(core: &Arc<Core>) -> Result<(), String> {
         )
         .await?;
         let mut payload = nonce.as_bytes().to_vec();
-        payload.extend_from_slice(core.origin.as_bytes());
+        payload.extend_from_slice(origin.as_bytes());
         let signature = prover.sign_relay_hello(RELAY_HELLO_DOMAIN, &payload);
         send_frame(
             &mut ws,
@@ -359,27 +547,38 @@ async fn ws_session(core: &Arc<Core>) -> Result<(), String> {
         .await
         .map_err(|_| "relay handshake timed out".to_string())??;
 
+    if core.relay.reset_generation() != epoch {
+        let _ = ws.close(None).await;
+        return Ok(());
+    }
+
     // Established.
     core.relay.head.store(head, Ordering::SeqCst);
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientFrame>();
-    for cursor in core.relay.take_carry_over() {
-        if out_tx.send(ClientFrame::Ack { cursor }).is_ok() {
-            core.relay.record_ws_ack(cursor);
-        }
+    let (out_tx, mut out_rx) = mpsc::channel::<ClientFrame>(WS_OUT_CAPACITY);
+    if let Some(watermark) = core.relay.take_carry_over()
+        && out_tx
+            .try_send(ClientFrame::Ack { cursor: watermark })
+            .is_ok()
+    {
+        core.relay.record_ws_ack(watermark);
     }
     *lock(&core.relay.ws_out) = Some(out_tx);
-    core.relay.set_mode(RelayMode::WebSocket);
+    core.relay.set_mode(RelayMode::WebSocket, true);
 
     let mut ping = tokio::time::interval(tuning.ping_interval);
     ping.tick().await;
     let mut awaiting_pong = false;
     loop {
+        if core.relay.reset_generation() != epoch {
+            break;
+        }
         tokio::select! {
+            () = wait_reset(core, epoch) => break,
             msg = ws.next() => match msg {
                 Some(Ok(Message::Text(text))) => {
                     awaiting_pong = false;
                     match serde_json::from_str::<ServerFrame>(text.as_str()) {
-                        Ok(frame) => handle_ws_frame(core, frame),
+                        Ok(frame) => handle_ws_frame(core, frame, epoch).await,
                         Err(err) => tracing::debug!(error = %err, "ignoring unknown relay frame"),
                     }
                 }
@@ -403,6 +602,15 @@ async fn ws_session(core: &Arc<Core>) -> Result<(), String> {
                 }
                 None => break,
             },
+            () = core.relay.retry_notify.notified() => {
+                if lock(&core.relay.book).has_retry_pending() {
+                    tokio::time::sleep(tuning.reconnect_min).await;
+                    let after = core.relay.resume_after();
+                    if let Ok(page) = core.fetch_page(after, 0).await {
+                        surface_page(core, page, epoch).await;
+                    }
+                }
+            },
             _ = ping.tick() => {
                 if awaiting_pong {
                     tracing::debug!("relay websocket missed pong; reconnecting");
@@ -420,11 +628,15 @@ async fn ws_session(core: &Arc<Core>) -> Result<(), String> {
     Ok(())
 }
 
-fn handle_ws_frame(core: &Core, frame: ServerFrame) {
+async fn handle_ws_frame(core: &Core, frame: ServerFrame, epoch: u64) {
     match frame {
         ServerFrame::Deliver { cursor, envelope } => {
-            if let Some(poison) = core.relay.surface(cursor, envelope) {
-                core.relay.ack_cursor(poison);
+            if let Some(watermark) = core.relay.surface(cursor, envelope, epoch).await {
+                if core.relay.ws_send(ClientFrame::Ack { cursor: watermark }) {
+                    core.relay.record_ws_ack(watermark);
+                } else {
+                    core.relay.record_carry_over(watermark);
+                }
             }
         }
         ServerFrame::Accepted { ref id, .. } | ServerFrame::Rejected { ref id, .. } => {
@@ -434,28 +646,34 @@ fn handle_ws_frame(core: &Core, frame: ServerFrame) {
             }
         }
         ServerFrame::Ready { head } => core.relay.head.store(head, Ordering::SeqCst),
-        ServerFrame::Changed { what } => tracing::debug!(%what, "relay change notice"),
+        ServerFrame::Changed { what } => {
+            tracing::debug!(%what, "relay change notice");
+            core.relay.emit_change(what);
+        }
         ServerFrame::Challenge { .. } | ServerFrame::Pong => {}
     }
 }
 
 async fn reack_over_http(core: &Core) {
-    for cursor in core.relay.take_carry_over() {
-        if let Err(err) = core.post_ack(cursor).await {
-            tracing::debug!(error = %err, cursor, "carry-over ack failed; will retry");
-            core.relay.record_carry_over(cursor);
-        }
+    if let Some(watermark) = core.relay.take_carry_over()
+        && let Err(err) = core.post_ack(watermark).await
+    {
+        tracing::debug!(error = %err, watermark, "carry-over ack failed; will retry");
+        core.relay.record_carry_over(watermark);
     }
 }
 
-async fn drain_available_pages(core: &Core) {
+async fn drain_available_pages(core: &Core, epoch: u64) {
     loop {
+        if core.relay.reset_generation() != epoch {
+            break;
+        }
         let before = lock(&core.relay.book).max_delivered;
         let Ok(page) = core.fetch_page(before, 0).await else {
             break;
         };
         let has_more = page.has_more;
-        surface_page(core, page).await;
+        surface_page(core, page, epoch).await;
         let after = lock(&core.relay.book).max_delivered;
         if !has_more || after <= before {
             break;
@@ -483,7 +701,7 @@ async fn wait_for_ws_upgrade(core: &Core, started_without_prover: bool) {
     }
 }
 
-async fn sse_session(core: &Arc<Core>) -> Result<(), String> {
+async fn sse_session(core: &Arc<Core>, epoch: u64) -> Result<(), String> {
     let (_device, token) = core.credentials().ok_or("not enrolled")?;
     let started_without_prover = core.prover().is_none();
     let mut url = core
@@ -491,10 +709,10 @@ async fn sse_session(core: &Arc<Core>) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     url.query_pairs_mut()
         .append_pair("after", &core.relay.resume_after().to_string());
+    let http = core.http_client();
     let resp = tokio::time::timeout(
         core.tuning.handshake_timeout,
-        core.http
-            .get(url)
+        http.get(url)
             .bearer_auth(token.as_str())
             .header("accept", "text/event-stream")
             .send(),
@@ -511,66 +729,102 @@ async fn sse_session(core: &Arc<Core>) -> Result<(), String> {
         return Err(format!("SSE refused with HTTP {}", resp.status()));
     }
 
-    core.relay.set_mode(RelayMode::Sse);
+    if core.relay.reset_generation() != epoch {
+        return Ok(());
+    }
+
+    core.relay.set_mode(RelayMode::Sse, true);
     reack_over_http(core).await;
     let body = async {
         let mut parser = SseParser::new(core.tuning.max_event_bytes);
         let mut bytes = resp.bytes_stream();
-        while let Some(chunk) = bytes.next().await {
-            let Ok(chunk) = chunk else { break };
-            let Ok(events) = parser.push(&chunk) else {
-                break;
-            };
-            for data in events {
-                match serde_json::from_str::<MailboxEvent>(&data) {
-                    Ok(MailboxEvent::Deliver { cursor, envelope }) => {
-                        if let Some(poison) = core.relay.surface(cursor, envelope) {
-                            let _ = core.post_ack(poison).await;
+        loop {
+            tokio::select! {
+                chunk = bytes.next() => {
+                    let Some(Ok(chunk)) = chunk else { break };
+                    let Ok(events) = parser.push(&chunk) else {
+                        break;
+                    };
+                    for data in events {
+                        match serde_json::from_str::<MailboxEvent>(&data) {
+                            Ok(MailboxEvent::Deliver { cursor, envelope }) => {
+                                if let Some(watermark) =
+                                    core.relay.surface(cursor, envelope, epoch).await
+                                    && core.post_ack(watermark).await.is_err()
+                                {
+                                    core.relay.record_carry_over(watermark);
+                                }
+                            }
+                            Ok(MailboxEvent::Available { head }) => {
+                                core.relay.head.store(head, Ordering::SeqCst);
+                                drain_available_pages(core, epoch).await;
+                            }
+                            Ok(MailboxEvent::Changed { what }) => {
+                                tracing::debug!(%what, "relay change notice");
+                                core.relay.emit_change(what);
+                            }
+                            Err(err) => tracing::debug!(error = %err, "ignoring unknown SSE event"),
                         }
                     }
-                    Ok(MailboxEvent::Available { head }) => {
-                        core.relay.head.store(head, Ordering::SeqCst);
-                        drain_available_pages(core).await;
+                }
+                () = core.relay.retry_notify.notified() => {
+                    if lock(&core.relay.book).has_retry_pending() {
+                        tokio::time::sleep(core.tuning.reconnect_min).await;
+                        let after = core.relay.resume_after();
+                        if let Ok(page) = core.fetch_page(after, 0).await {
+                            surface_page(core, page, epoch).await;
+                        }
                     }
-                    Ok(MailboxEvent::Changed { what }) => {
-                        tracing::debug!(%what, "relay change notice")
-                    }
-                    Err(err) => tracing::debug!(error = %err, "ignoring unknown SSE event"),
                 }
             }
         }
     };
     tokio::select! {
+        () = wait_reset(core, epoch) => {}
         () = body => {}
         () = wait_for_ws_upgrade(core, started_without_prover) => {}
     }
     Ok(())
 }
 
-async fn surface_page(core: &Core, page: MailboxPage) {
+async fn surface_page(core: &Core, page: MailboxPage, epoch: u64) {
     core.relay.head.store(page.head, Ordering::SeqCst);
     for item in page.items {
-        if let Some(poison) = core.relay.surface(item.cursor, item.envelope) {
-            let _ = core.post_ack(poison).await;
+        if core.relay.reset_generation() != epoch {
+            return;
+        }
+        if let Some(watermark) = core.relay.surface(item.cursor, item.envelope, epoch).await
+            && core.post_ack(watermark).await.is_err()
+        {
+            core.relay.record_carry_over(watermark);
         }
     }
 }
 
-async fn poll_session(core: &Arc<Core>) -> Result<(), String> {
+async fn poll_session(core: &Arc<Core>, epoch: u64) -> Result<(), String> {
     let started_without_prover = core.prover().is_none();
     // First page (no hold) proves the endpoint works and replays anything unacked.
     let first = core
         .fetch_page(core.relay.resume_after(), 0)
         .await
         .map_err(|e| e.to_string())?;
-    core.relay.set_mode(RelayMode::LongPoll);
+    if core.relay.reset_generation() != epoch {
+        return Ok(());
+    }
+    core.relay.set_mode(RelayMode::LongPoll, true);
     reack_over_http(core).await;
     let mut has_more = first.has_more;
-    surface_page(core, first).await;
+    surface_page(core, first, epoch).await;
     let body = async {
         loop {
-            let after = lock(&core.relay.book).max_delivered;
-            let wait = if has_more {
+            let retry_pending = lock(&core.relay.book).has_retry_pending();
+            let after = if retry_pending {
+                tokio::time::sleep(core.tuning.reconnect_min).await;
+                core.relay.resume_after()
+            } else {
+                lock(&core.relay.book).max_delivered
+            };
+            let wait = if has_more || retry_pending {
                 0
             } else {
                 core.tuning.long_poll_wait_s
@@ -578,7 +832,7 @@ async fn poll_session(core: &Arc<Core>) -> Result<(), String> {
             match core.fetch_page(after, wait).await {
                 Ok(page) => {
                     has_more = page.has_more;
-                    surface_page(core, page).await;
+                    surface_page(core, page, epoch).await;
                 }
                 Err(err) => {
                     tracing::debug!(error = %err, "long-poll ended");
@@ -588,6 +842,7 @@ async fn poll_session(core: &Arc<Core>) -> Result<(), String> {
         }
     };
     tokio::select! {
+        () = wait_reset(core, epoch) => {}
         () = body => {}
         () = wait_for_ws_upgrade(core, started_without_prover) => {}
     }
@@ -636,9 +891,31 @@ mod tests {
             "re-delivery of a pending cursor is suppressed"
         );
         assert_eq!(book.resume_after(), 2);
-        book.ack(3);
-        assert_eq!(book.resume_after(), 4);
-        book.ack(5);
+        // Acking 5 out-of-order MUST NOT advance the server ACK watermark past unacked cursor 3.
+        assert_eq!(book.ack(5), None);
+        assert_eq!(book.resume_after(), 2);
+        // Once cursor 3 is acked, watermark jumps contiguously to 5.
+        assert_eq!(book.ack(3), Some(5));
         assert_eq!(book.resume_after(), 5);
+    }
+
+    #[test]
+    fn cursor_book_nack_releases_for_retry_and_holds_watermark() {
+        let mut book = CursorBook::default();
+        assert!(book.deliver(1));
+        assert!(book.deliver(2));
+        book.nack(1);
+        assert!(book.has_retry_pending());
+        assert_eq!(book.resume_after(), 0);
+        // Acking 2 while 1 is nacked must NOT delete 1 on the server.
+        assert_eq!(book.ack(2), None);
+        assert_eq!(book.resume_after(), 0);
+        // Re-delivering 1 succeeds; re-delivering already-acked 2 is suppressed.
+        assert!(book.deliver(1));
+        assert!(!book.deliver(2));
+        assert!(!book.has_retry_pending());
+        // Acking 1 advances the contiguous watermark to 2.
+        assert_eq!(book.ack(1), Some(2));
+        assert_eq!(book.resume_after(), 2);
     }
 }

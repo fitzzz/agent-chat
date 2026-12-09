@@ -1,11 +1,15 @@
 //! Daemon lifecycle: crash reconciliation on start (the four non-transactional boundaries),
-//! the background loop (incoming envelopes, outbox retries, setting-request sync), and key
+//! the background loop (incoming envelopes, relay liveness & change notices, outbox retries,
+//! server session & setting-request sync, runtime KEM rotation, LAN presence), and key
 //! publication after KEM rotation.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
-use agentchat_ports::RingAttemptStatus;
-use agentchat_server_contract::UpdateDeviceKeysRequest;
+use agentchat_ports::{Reachability, RingAttemptStatus};
+use agentchat_protocol::{B64, DeviceAddr};
+use agentchat_server_contract::{PresenceUpdate, UpdateDeviceKeysRequest};
+use agentchat_viewmodel::{ConnectionState, DomainEvent};
 use futures_util::StreamExt as _;
 use tokio_util::sync::CancellationToken;
 
@@ -13,7 +17,7 @@ use crate::engine::Engine;
 
 /// Outbox retry / housekeeping tick.
 pub const TICK_MS: u64 = 2_000;
-/// Setting-request sync period (in ticks).
+/// Setting-request & server-session sync period (in ticks).
 pub const SETTINGS_EVERY_TICKS: u64 = 15;
 
 /// What `reconcile_on_start` repaired.
@@ -22,13 +26,24 @@ pub struct Reconciliation {
     pub uncertain_rings: usize,
     pub restored_holds: usize,
     pub tampered_holds: u32,
+    pub resumed_envelopes: usize,
     pub resent_envelopes: usize,
+}
+
+fn reachability_to_connection(reach: Reachability) -> ConnectionState {
+    match reach {
+        Reachability::Online => ConnectionState::Connected,
+        Reachability::Degraded => ConnectionState::Reconnecting,
+        Reachability::Offline => ConnectionState::Disconnected,
+    }
 }
 
 impl Engine {
     /// Crash recovery: (4) any ring stuck in `dispatching` becomes `DeliveryUncertain` and is
-    /// NEVER retried on another rung; MAC-verified holds are restored; open owner shares are
-    /// reloaded; (1)/(2) due outbox envelopes are re-sent with their identical `EnvelopeId`.
+    /// NEVER retried on another rung; MAC-verified holds are restored; open owner shares,
+    /// pending redeems, tainted leases, rate counters, outbox metadata, and outbound tickets
+    /// are reloaded; (3) unprocessed inbox rows are resumed; (1)/(2) due outbox envelopes are
+    /// re-sent with their identical `EnvelopeId`.
     pub async fn reconcile_on_start(&self) -> Reconciliation {
         let mut report = Reconciliation::default();
         if let Ok(stuck) = self.inner.store.incomplete_ring_attempts().await {
@@ -46,8 +61,13 @@ impl Engine {
         report.tampered_holds = self.restore_holds().await;
         report.restored_holds = self.state().holds.len().saturating_sub(before);
         self.load_owner_shares().await;
+        self.load_pending_redeems().await;
         self.load_session_grants().await;
         self.load_revoked_received().await;
+        self.load_leases().await;
+        self.load_rate_state().await;
+        self.load_outbox_meta().await;
+        self.load_outbound_tickets().await;
         if let Ok(Some(url)) = self
             .inner
             .platform
@@ -58,23 +78,115 @@ impl Engine {
         {
             self.state().server_url.get_or_insert(url);
         }
+        report.resumed_envelopes = self.resume_pending_inbox().await;
         report.resent_envelopes = self.retry_outbox().await;
+        if self.inner.identity.rotated || self.inner.identity.keys_unpublished() {
+            self.publish_device_keys().await;
+        }
+        self.publish_local_presence().await;
+        self.sync_active_peer_presences().await;
         self.refresh_sessions_view().await;
         report
     }
 
-    /// Publishes rotated device keys to the directory (best effort).
+    /// Publishes device keys to the directory; clears the persisted `keys_unpublished` retry flag
+    /// ONLY when publication succeeds so transient outages retry automatically on future ticks.
     pub async fn publish_device_keys(&self) {
-        let _ = self
+        if self
             .inner
             .directory
             .update_device_keys(&UpdateDeviceKeysRequest {
                 keys: self.public_keys(),
             })
+            .await
+            .is_ok()
+        {
+            let _ = self
+                .inner
+                .identity
+                .mark_keys_published(self.inner.platform.secrets.as_ref())
+                .await;
+        }
+    }
+
+    /// Checks whether runtime KEM rotation is due (within `KEM_ROTATION_LEAD_S` of expiry) and
+    /// publishes updated device keys if rotated or previously unpublished.
+    pub async fn maybe_rotate_kem(&self) -> bool {
+        let rotated = match self
+            .inner
+            .identity
+            .rotate_kem_if_due(self.inner.platform.secrets.as_ref(), &self.inner.ids)
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(target: "agentchat::identity", %err, "runtime KEM rotation failed");
+                false
+            }
+        };
+        if rotated || self.inner.identity.keys_unpublished() {
+            self.publish_device_keys().await;
+        }
+        rotated
+    }
+
+    /// Publishes this device's LAN transport key and direct candidates to the directory (best effort).
+    pub(crate) async fn publish_local_presence(&self) {
+        let Some((transport_key, direct_candidates)) = self.inner.link.local_presence() else {
+            return;
+        };
+        let _ = self
+            .inner
+            .directory
+            .publish_presence(&PresenceUpdate {
+                transport_key: Some(B64(transport_key)),
+                direct_candidates,
+            })
             .await;
     }
 
-    /// Background loop: drains incoming envelopes, retries the outbox, syncs setting requests.
+    /// Admits and refreshes LAN presence routes for all pinned peers holding an active grant or share.
+    pub(crate) async fn sync_active_peer_presences(&self) {
+        let mut peers: BTreeSet<DeviceAddr> = BTreeSet::new();
+        let active_grants = self.active_grants_by_session().await;
+        for ids in active_grants.values() {
+            for id in ids {
+                if let Ok(Some(g)) = self.inner.store.grant(id).await {
+                    for d in g.grantee_devices {
+                        peers.insert(d);
+                    }
+                }
+            }
+        }
+        let revoked_received = self.state().revoked_received.clone();
+        if let Ok(received) = self.inner.store.list_received_shares().await {
+            for r in received {
+                if !revoked_received.contains(&r.grant) {
+                    peers.insert(r.owner);
+                }
+            }
+        }
+        for peer in peers {
+            self.sync_pinned_peer_presence(&peer).await;
+        }
+    }
+
+    fn apply_connection_state(&self, next: ConnectionState) -> bool {
+        let mut st = self.state();
+        let changed = st.connection != Some(next);
+        st.connection = Some(next);
+        drop(st);
+        if changed {
+            self.inner
+                .views
+                .emit(&DomainEvent::ConnectionChanged { state: next });
+            self.bump();
+        }
+        changed
+    }
+
+    /// Background loop: drains incoming envelopes, handles relay liveness & change notices,
+    /// retries the outbox, rotates KEM keys, and syncs server sessions & setting requests.
     pub async fn run_background(self, shutdown: CancellationToken) {
         self.run_background_every(shutdown, Duration::from_millis(TICK_MS))
             .await;
@@ -86,6 +198,8 @@ impl Engine {
         let mut incoming = self.inner.link.incoming();
         let mut changes = self.inner.endpoints.changes();
         let mut changes_open = true;
+        let mut link_changes = self.inner.link.change_notices();
+        let mut liveness = self.inner.link.liveness();
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         let mut n: u64 = 0;
         loop {
@@ -100,11 +214,48 @@ impl Engine {
                     Some(_) => self.refresh_sessions_view().await,
                     None => changes_open = false,
                 },
+                notice = async {
+                    match link_changes.as_mut() {
+                        Some(stream) => stream.next().await,
+                        None => std::future::pending().await,
+                    }
+                }, if link_changes.is_some() => match notice {
+                    Some(_) => {
+                        let _ = self.sync_server_sessions().await;
+                        let _ = self.sync_setting_requests().await;
+                    }
+                    None => link_changes = None,
+                },
+                reach = async {
+                    match liveness.as_mut() {
+                        Some(stream) => stream.next().await,
+                        None => std::future::pending().await,
+                    }
+                }, if liveness.is_some() => match reach {
+                    Some(reach) => {
+                        let next = reachability_to_connection(reach);
+                        let changed = self.apply_connection_state(next);
+                        if changed && next == ConnectionState::Connected {
+                            let _ = self.sync_server_sessions().await;
+                            let _ = self.sync_setting_requests().await;
+                            self.publish_local_presence().await;
+                            self.sync_active_peer_presences().await;
+                            if self.inner.identity.keys_unpublished() {
+                                self.publish_device_keys().await;
+                            }
+                            self.retry_outbox().await;
+                        }
+                    }
+                    None => liveness = None,
+                },
                 _ = tick.tick() => {
                     n = n.wrapping_add(1);
                     self.retry_outbox().await;
+                    let _ = self.maybe_rotate_kem().await;
                     if n % SETTINGS_EVERY_TICKS == 1 {
+                        let _ = self.sync_server_sessions().await;
                         let _ = self.sync_setting_requests().await;
+                        self.publish_local_presence().await;
                     }
                 }
             }

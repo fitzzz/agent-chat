@@ -1,13 +1,15 @@
 //! Outbound pipeline: `policy::evaluate_outbound` (DLP + tainted-turn gate) → pinned-key /
-//! KEM-certificate check → **the workspace's only `crypto::seal_envelope` call** (Rule A12) →
-//! durable `Store::outbox_reserve` (crash boundary 1) → `Link::send` → `OutboxState::Sent`
-//! (crash boundary 2, retried with jittered backoff until a `Control::Receipt` arrives).
+//! KEM-certificate check (or tentative `PendingRedeem` keys solely for `Control::ShareRedeem`) →
+//! **the workspace's only `crypto::seal_envelope` call** (Rule A12) → durable
+//! `Store::outbox_reserve` (crash boundary 1) → `Link::send` → `OutboxState::Sent`
+//! (crash boundary 2, retried with jittered backoff until a `Control::Receipt` arrives or
+//! terminal rejection / expiry).
 
 use agentchat_crypto::{CryptoError, DeviceKeys};
 use agentchat_policy::{
     Cleared, OutboundContext, OutboundMessage, OutboundVerdict, evaluate_outbound,
 };
-use agentchat_ports::{OutboxState, PinnedPeerDevice};
+use agentchat_ports::{LinkError, OutboxState, PinnedPeerDevice};
 use agentchat_protocol::{
     BodyKind, CipherSuite, Control, DeviceAddr, DevicePublicKeys, EnvelopeBody, EnvelopeHeader,
     EnvelopeId, GrantId, PROTOCOL_VERSION, ReasonCode, SealedEnvelope, Timestamp,
@@ -15,7 +17,7 @@ use agentchat_protocol::{
 use agentchat_scanner::Severity;
 use rand_core::CryptoRng;
 
-use crate::engine::{Engine, EngineError, RETRY_BASE_S, RETRY_MAX_S};
+use crate::engine::{Engine, EngineError, OutboxMeta, RETRY_BASE_S, RETRY_MAX_S};
 use crate::rng::EntropyRng;
 
 /// Sole authorized `crypto::seal_envelope` call site across the entire workspace (Law L10 / Rule A12).
@@ -44,6 +46,12 @@ pub enum SendOutcome {
     Blocked(ReasonCode),
 }
 
+enum TransmitOutcome {
+    Delivered { live: bool },
+    Rejected(ReasonCode),
+    WillRetry,
+}
+
 /// Jittered exponential backoff for outbox retries.
 #[must_use]
 pub fn backoff_secs(attempts: u32, jitter: u64) -> u64 {
@@ -54,7 +62,8 @@ pub fn backoff_secs(attempts: u32, jitter: u64) -> u64 {
 }
 
 impl Engine {
-    /// Runs `body` through the full outbound pipeline toward a pinned peer device.
+    /// Runs `body` through the full outbound pipeline toward a pinned peer device (or tentative
+    /// `PendingRedeem` owner keys solely for `Control::ShareRedeem`).
     pub(crate) async fn send_body(
         &self,
         to: &DeviceAddr,
@@ -73,6 +82,10 @@ impl Engine {
             return Ok(SendOutcome::Blocked(ReasonCode::TooLarge));
         }
         let needs_receipt = !matches!(body.kind, BodyKind::Control(Control::Receipt { .. }));
+        let pending_redeem_share = match &body.kind {
+            BodyKind::Control(Control::ShareRedeem { share, .. }) => Some(share.clone()),
+            _ => None,
+        };
         let verdict = evaluate_outbound(
             body,
             &OutboundContext {
@@ -88,11 +101,12 @@ impl Engine {
             OutboundVerdict::Send(c) => (c, 0),
             OutboundVerdict::SendRedacted { message, removed } => (message, removed),
             OutboundVerdict::HoldForOwner { worst, receipt } => {
-                let _ = self.inner.store.audit_append(&receipt).await;
+                // Fail closed if the audit trail cannot record the decision.
+                self.inner.store.audit_append(&receipt).await?;
                 return Ok(SendOutcome::Held { worst });
             }
             OutboundVerdict::Block { code, receipt } => {
-                let _ = self.inner.store.audit_append(&receipt).await;
+                self.inner.store.audit_append(&receipt).await?;
                 return Ok(SendOutcome::Blocked(code));
             }
         };
@@ -102,22 +116,48 @@ impl Engine {
         if serialized_len > self.limits().max_body_bytes as usize {
             return Ok(SendOutcome::Blocked(ReasonCode::TooLarge));
         }
-        let _ = self.inner.store.audit_append(cleared.receipt()).await;
-        let pinned = self
-            .inner
-            .store
-            .get_pinned_device(to)
-            .await?
-            .ok_or_else(|| EngineError::NotFound(format!("no pinned keys for {}", to.device)))?;
-        if pinned.revoked {
-            return Ok(SendOutcome::Blocked(ReasonCode::NotAuthorized));
-        }
-        let recipient = self.fresh_peer_keys(pinned).await?;
+        // Fail closed on audit_append errors BEFORE sealing or transmitting.
+        self.inner.store.audit_append(cleared.receipt()).await?;
+
+        let recipient = match self.inner.store.get_pinned_device(to).await? {
+            Some(pinned) => {
+                if pinned.revoked {
+                    return Ok(SendOutcome::Blocked(ReasonCode::NotAuthorized));
+                }
+                if let Some(share) = &pending_redeem_share
+                    && let Some(pending_keys) = self.pending_redeem_keys_for_share(to, share)
+                    && pending_keys.sign != pinned.keys.sign
+                {
+                    // Seal ShareRedeem to the tentative PendingRedeem keys (already vetted against
+                    // verified/revoked pins in `open_share`) without touching the store pin.
+                    agentchat_crypto::verify_kem_cert(&pending_keys, now)?;
+                    pending_keys
+                } else {
+                    self.fresh_peer_keys(pinned).await?
+                }
+            }
+            None => {
+                let Some(share) = &pending_redeem_share else {
+                    return Err(EngineError::NotFound(format!(
+                        "no pinned keys for {}",
+                        to.device
+                    )));
+                };
+                let keys = self
+                    .pending_redeem_keys_for_share(to, share)
+                    .ok_or_else(|| {
+                        EngineError::NotFound(format!("no pending keys for {}", to.device))
+                    })?;
+                agentchat_crypto::verify_kem_cert(&keys, now)?;
+                keys
+            }
+        };
+
         let ttl_s = self.limits().max_ttl_s;
         let header = EnvelopeHeader {
             v: PROTOCOL_VERSION,
             id: envelope_id.clone(),
-            from: self.me().clone(),
+            from: self.me(),
             to: to.clone(),
             to_kem_key: recipient.kem_key_id.clone(),
             grant: grant.clone(),
@@ -125,42 +165,70 @@ impl Engine {
             ttl_s,
             suite: CipherSuite::X25519ChaCha20,
         };
+        let sender_keys = self.keys_snapshot();
         let sealed = seal(
             &header,
             &cleared,
-            &self.inner.identity.keys,
+            &sender_keys,
             &recipient,
             &mut EntropyRng(self.inner.entropy.as_ref()),
         )?;
         let expires_at = now.saturating_add_secs(u64::from(ttl_s));
-        if !needs_receipt {
-            self.state().fire_and_forget.insert(envelope_id.clone());
-        }
+        self.state().outbox_meta.insert(
+            envelope_id.clone(),
+            OutboxMeta {
+                to: to.clone(),
+                requires_receipt: needs_receipt,
+                expires_at,
+            },
+        );
+        self.persist_outbox_meta().await;
         self.inner
             .store
             .outbox_reserve(cleared, to, &sealed, now, expires_at)
             .await?;
-        let delivered_live = self
-            .transmit(&envelope_id, to, &sealed, 1, needs_receipt, now)
-            .await;
-        Ok(SendOutcome::Sent {
-            envelope: envelope_id,
-            redactions,
-            delivered_live,
-        })
+        match self
+            .transmit(
+                &envelope_id,
+                to,
+                &sealed,
+                OutboxState::Reserved,
+                1,
+                needs_receipt,
+                now,
+            )
+            .await
+        {
+            TransmitOutcome::Delivered { live } => Ok(SendOutcome::Sent {
+                envelope: envelope_id,
+                redactions,
+                delivered_live: live,
+            }),
+            TransmitOutcome::Rejected(code) => Ok(SendOutcome::Blocked(code)),
+            TransmitOutcome::WillRetry => Ok(SendOutcome::Sent {
+                envelope: envelope_id,
+                redactions,
+                delivered_live: false,
+            }),
+        }
     }
 
-    /// One transmission attempt for an already-reserved envelope. Returns `true` when the link
-    /// reports live delivery.
+    /// Single consolidated transmission + retry state transition used by both `send_body` and
+    /// `retry_outbox`. Permanent `LinkError::Rejected` transitions directly to `OutboxState::Failed`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared outbox transmission step for send_body and retry_outbox"
+    )]
     async fn transmit(
         &self,
         id: &EnvelopeId,
         to: &DeviceAddr,
         sealed: &SealedEnvelope,
+        current_state: OutboxState,
         attempts: u32,
         needs_receipt: bool,
         now: Timestamp,
-    ) -> bool {
+    ) -> TransmitOutcome {
         let jitter = self.inner.ids.u64();
         let next = now.saturating_add_secs(backoff_secs(attempts, jitter));
         match self.inner.link.send(to, sealed).await {
@@ -169,36 +237,59 @@ impl Engine {
                 let state = if needs_receipt {
                     OutboxState::Sent
                 } else {
-                    self.state().fire_and_forget.remove(id);
+                    self.state().outbox_meta.remove(id);
+                    self.persist_outbox_meta().await;
                     OutboxState::Acknowledged
                 };
                 let _ = self.inner.store.outbox_set(id, state, attempts, next).await;
-                disposition == agentchat_ports::Disposition::DeliveredLive
+                TransmitOutcome::Delivered {
+                    live: disposition == agentchat_ports::Disposition::DeliveredLive,
+                }
+            }
+            Err(LinkError::Rejected(code)) => {
+                tracing::info!(
+                    target: "agentchat::outbound",
+                    envelope = %id,
+                    ?code,
+                    "envelope permanently rejected; marking outbox Failed"
+                );
+                self.state().outbox_meta.remove(id);
+                self.persist_outbox_meta().await;
+                let _ = self
+                    .inner
+                    .store
+                    .outbox_set(id, OutboxState::Failed, attempts, now)
+                    .await;
+                TransmitOutcome::Rejected(code)
             }
             Err(err) => {
                 tracing::debug!(target: "agentchat::outbound", %err, "send failed; will retry");
                 let _ = self
                     .inner
                     .store
-                    .outbox_set(id, OutboxState::Reserved, attempts, next)
+                    .outbox_set(id, current_state, attempts, next)
                     .await;
-                false
+                TransmitOutcome::WillRetry
             }
         }
     }
 
     /// Re-sends every due `Reserved`/`Sent` outbox record with its IDENTICAL sealed envelope
     /// (crash boundaries 1 and 2; the receiver deduplicates on `EnvelopeId`). Expired records
-    /// (`expires_at <= now`) transition to `OutboxState::Failed` and stop retrying.
+    /// (`expires_at <= now`) or permanently rejected records transition to `OutboxState::Failed`
+    /// and stop retrying.
     pub async fn retry_outbox(&self) -> usize {
         let now = self.now();
         let Ok(due) = self.inner.store.outbox_due(now).await else {
             return 0;
         };
         let mut sent = 0;
+        let mut pruned_meta = false;
         for rec in due {
             if rec.expires_at <= now {
-                self.state().fire_and_forget.remove(&rec.envelope_id);
+                if self.state().outbox_meta.remove(&rec.envelope_id).is_some() {
+                    pruned_meta = true;
+                }
                 let _ = self
                     .inner
                     .store
@@ -207,11 +298,16 @@ impl Engine {
                 continue;
             }
             let attempts = rec.attempts.saturating_add(1);
-            let needs_receipt = !self.state().fire_and_forget.contains(&rec.envelope_id);
+            let needs_receipt = self
+                .state()
+                .outbox_meta
+                .get(&rec.envelope_id)
+                .is_none_or(|m| m.requires_receipt);
             self.transmit(
                 &rec.envelope_id,
                 &rec.to,
                 &rec.sealed,
+                rec.state,
                 attempts,
                 needs_receipt,
                 now,
@@ -219,11 +315,24 @@ impl Engine {
             .await;
             sent += 1;
         }
+        if pruned_meta {
+            self.persist_outbox_meta().await;
+        }
         sent
     }
 
-    /// Marks an outbox envelope acknowledged after the peer's `Control::Receipt`.
+    /// Returns whether `of` is an outstanding outbox envelope addressed to `sender`.
+    pub(crate) fn outbox_addressed_to(&self, of: &EnvelopeId, sender: &DeviceAddr) -> bool {
+        self.state()
+            .outbox_meta
+            .get(of)
+            .is_some_and(|m| &m.to == sender)
+    }
+
+    /// Marks an outbox envelope acknowledged after verifying the peer's `Control::Receipt`.
     pub(crate) async fn acknowledge(&self, of: &EnvelopeId) {
+        self.state().outbox_meta.remove(of);
+        self.persist_outbox_meta().await;
         let _ = self
             .inner
             .store

@@ -16,14 +16,16 @@ use agentchat_ports::{
 };
 use agentchat_protocol::{
     AnsweredBy, AnsweringMode, BodyKind, ContentRef, EnvelopeBody, Intent, Provenance, ReasonCode,
-    Reply, SharedSessionId, TaskState,
+    Reply, RepoPolicy, SharedSessionId, TaskState,
 };
 use agentchat_server_contract::ActivityEventKind;
 use futures_util::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
 use crate::RepoAccess;
-use crate::engine::{AnswerJob, Engine, InboxEntry};
+use crate::engine::{
+    AnswerJob, Engine, InboxEntry, MAX_LABEL_CHARS, MAX_TRACKED_GRANTS, sanitize_label,
+};
 use crate::pipeline::outbound::SendOutcome;
 
 /// Mode 2 live-session snapshot budget requested from `Endpoints::context`.
@@ -75,16 +77,43 @@ impl RepoReader for NoRepo {
 }
 
 impl Engine {
+    /// Opens repository access for `session`, failing closed on policy/repo errors: if a
+    /// `repo_opener` is configured for a session with a `repo_root` and fails to open, auto-answer
+    /// is disabled (`AskMeFirst`) rather than silently dropping repo policy!
     pub(crate) fn repo_access(&self, session: &SharedSessionRecord) -> RepoAccess {
-        self.inner
-            .cfg
-            .repo_opener
-            .as_ref()
-            .and_then(|open| open(session).ok())
-            .unwrap_or_else(|| RepoAccess {
+        let Some(opener) = &self.inner.cfg.repo_opener else {
+            return RepoAccess {
                 reader: Arc::new(NoRepo),
                 policy: None,
-            })
+            };
+        };
+        match opener(session) {
+            Ok(access) => access,
+            Err(err) => {
+                tracing::warn!(
+                    target: "agentchat::answer",
+                    session = %session.id,
+                    %err,
+                    "repo_opener failed; failing closed to AskMeFirst"
+                );
+                let policy = session.repo_root.is_some().then(|| RepoPolicy {
+                    disable_auto_answer: true,
+                    max_mode: Some(AnsweringMode::AskMeFirst),
+                    extra_denied_globs: Vec::new(),
+                });
+                RepoAccess {
+                    reader: Arc::new(NoRepo),
+                    policy,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn repo_policy_fail_closed(
+        &self,
+        session: &SharedSessionRecord,
+    ) -> Option<RepoPolicy> {
+        self.repo_access(session).policy
     }
 
     /// Cancels in-flight jobs for `session` wider than `keep_at_or_below` (all when `None`).
@@ -147,6 +176,7 @@ impl Engine {
             return;
         };
         let token = CancellationToken::new();
+        let now = self.now();
         {
             let mut st = self.state();
             st.jobs.insert(
@@ -158,8 +188,36 @@ impl Engine {
                     token: token.clone(),
                 },
             );
-            *st.thread_turns.entry(d.body.thread.clone()).or_insert(0) += 1;
+            let window_start = now.saturating_sub_secs(u64::from(self.limits().rate_window_s));
+            if !st.grant_auto_turns.contains_key(&d.grant)
+                && st.grant_auto_turns.len() >= MAX_TRACKED_GRANTS
+            {
+                st.grant_auto_turns.retain(|_, q| {
+                    while q.front().is_some_and(|t| *t < window_start) {
+                        q.pop_front();
+                    }
+                    !q.is_empty()
+                });
+                if st.grant_auto_turns.len() >= MAX_TRACKED_GRANTS
+                    && let Some(oldest) = st.grant_auto_turns.keys().next().cloned()
+                {
+                    st.grant_auto_turns.remove(&oldest);
+                }
+            }
+            let q = st.grant_auto_turns.entry(d.grant.clone()).or_default();
+            while q.front().is_some_and(|t| *t < window_start) {
+                q.pop_front();
+            }
+            let cap = (self.limits().max_auto_round_trips_per_thread as usize + 8).max(32);
+            if q.len() >= cap {
+                q.pop_front();
+            }
+            q.push_back(now);
         }
+        let persist_engine = self.clone();
+        self.inner.tasks.spawn(async move {
+            persist_engine.persist_rate_state().await;
+        });
         let engine = self.clone();
         self.inner.tasks.spawn(async move {
             engine
@@ -395,11 +453,13 @@ impl Engine {
                     Some(&session.id),
                 );
                 if emit_quiet_note {
+                    let safe_title =
+                        sanitize_label(&session.title, MAX_LABEL_CHARS, "a shared session");
                     let note = build_quiet_note(
                         delivery,
                         QuietNoteKind::SideHelperAnswered,
                         &from_display,
-                        &session.title,
+                        &safe_title,
                     );
                     self.emit_quiet_note(&session.endpoint, delivery, &from_display, note)
                         .await;

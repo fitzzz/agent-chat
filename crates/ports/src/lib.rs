@@ -23,11 +23,13 @@ use agentchat_protocol::{
     Intent, NoteId, ParticipantId, ReasonCode, SealedEnvelope, ShareId, SharedSessionId, TaskId,
     TaskState, Timestamp, TrustLevel,
 };
+use agentchat_server_contract::web::ManagedSessionDto;
 use agentchat_server_contract::{
     ActivityEventDto, CreateShareRequest, DeviceLoginPollRequest, DeviceLoginPollResponse,
     DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord, DirectoryParticipant,
     PeerPresence, PresenceUpdate, RedeemShareRequest, RedeemShareResponse, ServerInfo,
-    SettingRequestDto, ShareRecord, SignedConnectorFeedDto, UpdateDeviceKeysRequest,
+    SettingRequestDto, ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto,
+    UpdateDeviceKeysRequest,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -112,6 +114,41 @@ pub trait Link: Send + Sync {
         transport_key: Option<&[u8]>,
         candidates: &[String],
     ) -> Result<(), LinkError>;
+
+    /// Releases a failed delivery cursor for retry instead of acknowledging it.
+    async fn nack(&self, _token: AckToken) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    /// Server-pushed change notifications (`ServerFrame::Changed` / `MailboxEvent::Changed`).
+    fn change_notices(&self) -> Option<BoxStream<'static, String>> {
+        None
+    }
+
+    /// Link-level connection state changes (e.g. relay connected / reconnecting / offline).
+    fn liveness(&self) -> Option<BoxStream<'static, Reachability>> {
+        None
+    }
+
+    /// Whether this link currently holds a live connection (independent of a specific peer).
+    async fn is_connected(&self) -> bool {
+        false
+    }
+
+    /// Local direct-transport public key and address candidates for presence publishing.
+    fn local_presence(&self) -> Option<(Vec<u8>, Vec<String>)> {
+        None
+    }
+
+    /// Explicitly admits a verified/pinned peer's transport public key into the LAN allowlist.
+    async fn allow_peer(&self, _peer: &DeviceAddr, _transport_key: &[u8]) -> Result<(), LinkError> {
+        Ok(())
+    }
+
+    /// Removes a peer's direct route and revokes its transport key from the LAN allowlist.
+    async fn revoke_peer(&self, _peer: &DeviceAddr) -> Result<(), LinkError> {
+        Ok(())
+    }
 }
 
 // --- Endpoints (SessionGraph + ConnectorHost) ---
@@ -195,7 +232,31 @@ pub trait Directory: Send + Sync {
         participant: &ParticipantId,
     ) -> Result<Vec<DeviceRecord>, DirectoryError>;
     async fn create_share(&self, req: &CreateShareRequest) -> Result<ShareRecord, DirectoryError>;
+    /// Creates a share with an optional client-minted `ShareId` so the descriptor HKDF salt and
+    /// AAD match the server's share id before upload.
+    async fn create_share_with_id(
+        &self,
+        id: Option<&ShareId>,
+        req: &CreateShareRequest,
+    ) -> Result<ShareRecord, DirectoryError> {
+        let _ = id;
+        self.create_share(req).await
+    }
     async fn get_share(&self, share: &ShareId) -> Result<ShareRecord, DirectoryError>;
+    /// Public ciphertext-only descriptor (`GET /api/v1/s/{share}/descriptor`) usable before the
+    /// grantee has redeemed the share.
+    async fn get_share_descriptor(
+        &self,
+        share: &ShareId,
+    ) -> Result<ShareDescriptorResponse, DirectoryError> {
+        let rec = self.get_share(share).await?;
+        Ok(ShareDescriptorResponse {
+            share: rec.id,
+            owner_display: rec.owner_display,
+            sealed_descriptor: rec.sealed_descriptor,
+            expires_at: rec.expires_at,
+        })
+    }
     async fn redeem_share(
         &self,
         share: &ShareId,
@@ -211,6 +272,30 @@ pub trait Directory: Send + Sync {
     async fn ack_setting_request(&self, id: &str, accepted: bool) -> Result<(), DirectoryError>;
     async fn post_activity_meta(&self, event: &ActivityEventDto) -> Result<(), DirectoryError>;
     async fn fetch_connector_feed(&self) -> Result<Option<SignedConnectorFeedDto>, DirectoryError>;
+    /// Server-side mirror of this device's active shared sessions (`GET /api/v1/sessions`).
+    async fn list_sessions(&self) -> Result<Vec<ManagedSessionDto>, DirectoryError> {
+        Err(DirectoryError::NotImplemented("list_sessions"))
+    }
+    /// Dynamically updates the target server URL without restarting the daemon.
+    async fn reconfigure_server(
+        &self,
+        _base_url: &str,
+        _allow_insecure_http: bool,
+    ) -> Result<(), DirectoryError> {
+        Ok(())
+    }
+    /// Dynamically installs device credentials after enrollment completes.
+    async fn set_credentials(
+        &self,
+        _device: DeviceId,
+        _bearer_token: &str,
+    ) -> Result<(), DirectoryError> {
+        Ok(())
+    }
+    /// Clears in-memory bearer credentials and tears down any active relay session on sign-out.
+    async fn clear_credentials(&self) -> Result<(), DirectoryError> {
+        Ok(())
+    }
 }
 
 // --- Local Durable Store ---
@@ -384,6 +469,10 @@ pub trait Store: Send + Sync {
     async fn list_shared_sessions(&self) -> Result<Vec<SharedSessionRecord>, StoreError>;
 
     async fn grant(&self, id: &GrantId) -> Result<Option<GrantSnapshot>, StoreError>;
+    /// Lists all persisted grants so callers can derive session-grant indices directly from the store.
+    async fn list_grants(&self) -> Result<Vec<GrantSnapshot>, StoreError> {
+        Err(StoreError::NotImplemented("list_grants"))
+    }
     async fn put_grant(&self, grant: &GrantSnapshot) -> Result<(), StoreError>;
     async fn revoke_grant(&self, id: &GrantId) -> Result<(), StoreError>;
     async fn set_mode(

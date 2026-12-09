@@ -119,6 +119,17 @@ impl DedupWindow {
         }
     }
 
+    /// Releases a `Pending` entry on `nack` so a redelivery is immediately surfaced, returning
+    /// any parked duplicate tokens that should also be released.
+    fn nacked(&mut self, id: &EnvelopeId) -> Vec<AckToken> {
+        if matches!(self.entries.get(id), Some(Seen::Pending { .. }))
+            && let Some(Seen::Pending { parked, .. }) = self.entries.remove(id)
+        {
+            return parked;
+        }
+        Vec::new()
+    }
+
     fn insert(&mut self, id: EnvelopeId, seen: Seen) {
         self.entries.insert(id.clone(), seen);
         self.order.push_back(id);
@@ -146,6 +157,14 @@ impl Links {
             (LinkKind::Direct, Some(direct)) => direct.ack(token).await,
             (LinkKind::Direct, None) => Err(LinkError::Io("no direct link configured".into())),
             (LinkKind::Relay, _) => self.relay.ack(token).await,
+        }
+    }
+
+    async fn nack_on(&self, token: AckToken) -> Result<(), LinkError> {
+        match (token.link, &self.direct) {
+            (LinkKind::Direct, Some(direct)) => direct.nack(token).await,
+            (LinkKind::Direct, None) => Err(LinkError::Io("no direct link configured".into())),
+            (LinkKind::Relay, _) => self.relay.nack(token).await,
         }
     }
 }
@@ -297,6 +316,57 @@ impl Link for HybridRouter {
             }
         }
         Ok(())
+    }
+
+    async fn nack(&self, token: AckToken) -> Result<(), LinkError> {
+        let id = token.envelope_id.clone();
+        let parked = self
+            .dedup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .nacked(&id);
+        let first = self.links.nack_on(token).await;
+        for dup in parked {
+            if let Err(err) = self.links.nack_on(dup).await {
+                tracing::debug!(error = %err, "failed to nack parked duplicate");
+            }
+        }
+        first
+    }
+
+    fn change_notices(&self) -> Option<BoxStream<'static, String>> {
+        self.links.relay.change_notices()
+    }
+
+    fn liveness(&self) -> Option<BoxStream<'static, Reachability>> {
+        self.links.relay.liveness()
+    }
+
+    async fn is_connected(&self) -> bool {
+        self.links.relay.is_connected().await
+    }
+
+    fn local_presence(&self) -> Option<(Vec<u8>, Vec<String>)> {
+        self.links
+            .direct
+            .as_ref()
+            .and_then(|direct| direct.local_presence())
+    }
+
+    async fn allow_peer(&self, peer: &DeviceAddr, transport_key: &[u8]) -> Result<(), LinkError> {
+        if let Some(direct) = &self.links.direct {
+            direct.allow_peer(peer, transport_key).await?;
+        }
+        self.links.relay.allow_peer(peer, transport_key).await
+    }
+
+    async fn revoke_peer(&self, peer: &DeviceAddr) -> Result<(), LinkError> {
+        let direct = match &self.links.direct {
+            Some(direct) => direct.revoke_peer(peer).await,
+            None => Ok(()),
+        };
+        self.links.relay.revoke_peer(peer).await?;
+        direct
     }
 
     async fn update_peer_candidates(

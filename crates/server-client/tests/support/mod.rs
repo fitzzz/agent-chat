@@ -20,12 +20,13 @@ use agentchat_protocol::{
 use agentchat_server_client::RELAY_HELLO_DOMAIN;
 use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
 use agentchat_server_contract::sse::MailboxEvent;
+use agentchat_server_contract::web::ManagedSessionDto;
 use agentchat_server_contract::{
     ActivityEventDto, CreateShareRequest, DeviceLoginPollRequest, DeviceLoginPollResponse,
     DeviceLoginStartRequest, DeviceLoginStartResponse, DirectoryParticipant, MailboxAckRequest,
     MailboxEnvelopeItem, MailboxPage, MailboxPostOutcome, MailboxPostRequest, PeerPresence,
     PresenceUpdate, RedeemShareRequest, RedeemShareResponse, ServerInfo, SettingRequestAckRequest,
-    SettingRequestDto, ShareRecord, UpdateDeviceKeysRequest,
+    SettingRequestDto, ShareDescriptorResponse, ShareRecord, UpdateDeviceKeysRequest,
 };
 use agentchat_testkit::SeededRng;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -53,9 +54,11 @@ pub struct ServerState {
     pub activity_events: Vec<ActivityEventDto>,
     pub key_updates: u32,
     pub shares: HashMap<ShareId, ShareRecord>,
+    pub sessions: Vec<ManagedSessionDto>,
     pub setting_requests: Vec<SettingRequestDto>,
     presence: HashMap<ParticipantId, Vec<PeerPresence>>,
     participants: Vec<DirectoryParticipant>,
+    changed_live: HashMap<DeviceId, Vec<mpsc::UnboundedSender<String>>>,
 }
 
 #[derive(Clone)]
@@ -116,6 +119,8 @@ impl FakeServer {
             .route("/api/v1/shares", post(share_create))
             .route("/api/v1/shares/{id}", get(share_get).delete(share_revoke))
             .route("/api/v1/shares/{id}/redeem", post(share_redeem))
+            .route("/api/v1/s/{id}/descriptor", get(share_descriptor))
+            .route("/api/v1/sessions", get(list_sessions))
             .route("/api/v1/presence", put(presence_put).get(presence_get))
             .route("/api/v1/connectors/feed", get(connector_feed))
             .route("/api/v1/setting-requests", get(setting_list))
@@ -210,11 +215,28 @@ impl FakeServer {
             .collect()
     }
 
+    pub fn push_changed(&self, device: &DeviceId, what: &str) {
+        let mut st = lock(&self.state);
+        if let Some(subs) = st.changed_live.get_mut(device) {
+            subs.retain(|tx| tx.send(what.to_string()).is_ok());
+        }
+    }
+
+    fn subscribe_changed(&self, device: &DeviceId) -> mpsc::UnboundedReceiver<String> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        lock(&self.state)
+            .changed_live
+            .entry(device.clone())
+            .or_default()
+            .push(tx);
+        rx
+    }
+
     fn ack(&self, device: &DeviceId, cursor: u64) {
         let mut st = lock(&self.state);
-        if st.mailbox.get(&cursor).is_some_and(|(d, _)| d == device) {
-            st.mailbox.remove(&cursor);
-        }
+        // Matches real server semantics: Ack { cursor } deletes all rows for `device` with c <= cursor.
+        st.mailbox
+            .retain(|&c, (d, _)| !(d == device && c <= cursor));
     }
 
     fn subscribe(&self, device: &DeviceId) -> mpsc::UnboundedReceiver<(u64, SealedEnvelope)> {
@@ -373,15 +395,26 @@ async fn update_keys(
     StatusCode::NO_CONTENT
 }
 
+#[derive(serde::Deserialize)]
+struct CreateShareBody {
+    #[serde(default)]
+    id: Option<ShareId>,
+    #[serde(flatten)]
+    request: CreateShareRequest,
+}
+
 async fn share_create(
     State(s): State<FakeServer>,
     headers: HeaderMap,
-    Json(req): Json<CreateShareRequest>,
+    Json(CreateShareBody {
+        id: client_id,
+        request: req,
+    }): Json<CreateShareBody>,
 ) -> Response {
     let Some(me) = s.device_for(&headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let id = ShareId::from_timestamp_and_random(NOW, [77; 10]);
+    let id = client_id.unwrap_or_else(|| ShareId::from_timestamp_and_random(NOW, [77; 10]));
     let record = ShareRecord {
         id: id.clone(),
         shared_session: req.shared_session,
@@ -396,6 +429,30 @@ async fn share_create(
     };
     lock(&s.state).shares.insert(id, record.clone());
     Json(record).into_response()
+}
+
+async fn share_descriptor(State(s): State<FakeServer>, Path(id): Path<String>) -> Response {
+    let Ok(share_id) = ShareId::parse(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let st = lock(&s.state);
+    match st.shares.get(&share_id).filter(|r| !r.revoked) {
+        Some(rec) => Json(ShareDescriptorResponse {
+            share: rec.id.clone(),
+            owner_display: rec.owner_display.clone(),
+            sealed_descriptor: rec.sealed_descriptor.clone(),
+            expires_at: rec.expires_at,
+        })
+        .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn list_sessions(State(s): State<FakeServer>, headers: HeaderMap) -> Response {
+    if s.device_for(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(lock(&s.state).sessions.clone()).into_response()
 }
 
 async fn share_get(
@@ -640,6 +697,7 @@ async fn serve_ws(s: FakeServer, mut ws: WebSocket) {
         .hello_resume_after
         .push((device.clone(), resume_after));
     let mut rx = s.subscribe(&device);
+    let mut changed_rx = s.subscribe_changed(&device);
     let mut kick = s.kick.subscribe();
     if !send(&mut ws, &ServerFrame::Ready { head: s.head() }).await {
         return;
@@ -681,6 +739,12 @@ async fn serve_ws(s: FakeServer, mut ws: WebSocket) {
             live = rx.recv() => match live {
                 Some((cursor, envelope)) => {
                     if !send(&mut ws, &ServerFrame::Deliver { cursor, envelope }).await { break; }
+                }
+                None => break,
+            },
+            what = changed_rx.recv() => match what {
+                Some(what) => {
+                    if !send(&mut ws, &ServerFrame::Changed { what }).await { break; }
                 }
                 None => break,
             },

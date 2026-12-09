@@ -12,7 +12,7 @@ use agentchat_protocol::{
     AnsweredBy, BodyKind, EnvelopeBody, Provenance, ReasonCode, Reply, Request, TaskState,
 };
 
-use crate::engine::{Caller, Direction, Engine, EngineError, Ticket};
+use crate::engine::{Caller, Direction, Engine, EngineError, StoredOutboundTicket, Ticket};
 use crate::pipeline::outbound::SendOutcome;
 
 /// Default number of inbox items returned.
@@ -126,27 +126,44 @@ impl Engine {
             .wait_s
             .unwrap_or(0)
             .min(self.limits().inbox_wait_max_s);
-        self.state().tickets.insert(
-            task.clone(),
-            Ticket {
-                task: task.clone(),
-                thread: thread.clone(),
-                direction: Direction::Outbound,
-                peer: share.owner.clone(),
-                grant: share.grant.clone(),
-                session: Some(share.session.clone()),
-                endpoint: caller.endpoint.clone(),
-                intent: params.intent,
-                state: TaskState::Submitted,
-                reason: None,
-                reply_text: None,
-                provenance: None,
-                seq: 0,
-                created_at: self.now(),
-                waiting: 0,
-                live_approved: false,
-            },
-        );
+        {
+            let mut st = self.state();
+            let now = self.now();
+            st.tickets.insert(
+                task.clone(),
+                Ticket {
+                    task: task.clone(),
+                    thread: thread.clone(),
+                    direction: Direction::Outbound,
+                    peer: share.owner.clone(),
+                    grant: share.grant.clone(),
+                    session: Some(share.session.clone()),
+                    endpoint: caller.endpoint.clone(),
+                    intent: params.intent,
+                    state: TaskState::Submitted,
+                    reason: None,
+                    reply_text: None,
+                    provenance: None,
+                    seq: 0,
+                    created_at: now,
+                    waiting: 0,
+                    live_approved: false,
+                },
+            );
+            st.outbound_tickets.insert(
+                task.clone(),
+                StoredOutboundTicket {
+                    thread: thread.clone(),
+                    peer: share.owner.clone(),
+                    grant: share.grant.clone(),
+                    session: Some(share.session.clone()),
+                    endpoint: caller.endpoint.clone(),
+                    intent: params.intent,
+                    created_at: now,
+                },
+            );
+        }
+        self.persist_outbound_tickets().await;
         // Register the inline waiter and persist `Submitted` BEFORE transmitting so a fast
         // concurrent reply neither rings a spurious doorbell nor gets overwritten by `Submitted`.
         let _wait_guard = (wait_s > 0).then(|| WaitGuard::enter(self, &task));
@@ -162,6 +179,8 @@ impl Engine {
             Ok(SendOutcome::Sent { .. }) => {}
             Ok(SendOutcome::Held { .. }) => {
                 // Our own outgoing text tripped the DLP scanner: never sent.
+                self.state().outbound_tickets.remove(&task);
+                self.persist_outbound_tickets().await;
                 let _ = self
                     .inner
                     .store
@@ -183,6 +202,8 @@ impl Engine {
                 });
             }
             Ok(SendOutcome::Blocked(code)) => {
+                self.state().outbound_tickets.remove(&task);
+                self.persist_outbound_tickets().await;
                 let _ = self
                     .inner
                     .store
@@ -199,6 +220,8 @@ impl Engine {
                 });
             }
             Err(e) => {
+                self.state().outbound_tickets.remove(&task);
+                self.persist_outbound_tickets().await;
                 let _ = self
                     .inner
                     .store
@@ -271,12 +294,21 @@ impl Engine {
         }
         match caller.kind {
             ClientKind::McpShim => {
-                if !ticket.live_approved
-                    || caller.endpoint.is_none()
-                    || caller.endpoint != ticket.endpoint
-                {
+                let Some(ep) = caller.endpoint.as_ref() else {
                     return Err(EngineError::Forbidden(
                         "only the owner session the request was approved for may reply".to_string(),
+                    ));
+                };
+                if !ticket.live_approved || caller.endpoint != ticket.endpoint {
+                    return Err(EngineError::Forbidden(
+                        "only the owner session the request was approved for may reply".to_string(),
+                    ));
+                }
+                if let Some(lease) = self.active_lease(ep)
+                    && lease.ticket != params.ticket
+                {
+                    return Err(EngineError::Forbidden(
+                        "tainted turn may only reply to the approved ticket".to_string(),
                     ));
                 }
             }
@@ -324,11 +356,16 @@ impl Engine {
             .await?
         {
             SendOutcome::Sent { redactions, .. } => {
+                let mut lease_removed = false;
                 if let Some(ep) = &ticket.endpoint {
                     let mut st = self.state();
                     if st.leases.get(ep).is_some_and(|l| l.ticket == ticket.task) {
                         st.leases.remove(ep);
+                        lease_removed = true;
                     }
+                }
+                if lease_removed {
+                    self.persist_leases().await;
                 }
                 let _ = self
                     .inner
@@ -349,7 +386,9 @@ impl Engine {
         }
     }
 
-    /// `mcp.inbox`: drains framed untrusted items addressed to the caller's session.
+    /// `mcp.inbox`: drains framed untrusted items addressed to the caller's PID-bound session
+    /// (for `McpShim` and non-TTY `Cli`), or performs a non-destructive peek for interactive TTY
+    /// `Cli` and local human surfaces.
     pub fn inbox(&self, caller: &Caller, params: &InboxParams) -> InboxResult {
         let limit = params
             .limit
@@ -357,18 +396,25 @@ impl Engine {
                 usize::try_from(l).unwrap_or(DEFAULT_INBOX_LIMIT)
             })
             .clamp(1, 100);
+        let scoped_drain = matches!(caller.kind, ClientKind::McpShim)
+            || (caller.kind == ClientKind::Cli && !caller.tty);
         let mut st = self.state();
+        if !scoped_drain {
+            // Interactive TTY CLI / human surfaces peek without stealing items from agents.
+            let items = st
+                .inbox
+                .iter()
+                .filter(|entry| params.include_notes || !entry.is_note)
+                .take(limit)
+                .map(|entry| entry.item.clone())
+                .collect();
+            return InboxResult { items };
+        }
         let mut items = Vec::new();
         let mut keep = Vec::new();
         for entry in st.inbox.drain(..) {
             let note_ok = params.include_notes || !entry.is_note;
-            let visible = note_ok
-                && match caller.kind {
-                    ClientKind::McpShim => {
-                        caller.endpoint.is_some() && entry.endpoint == caller.endpoint
-                    }
-                    _ => true,
-                };
+            let visible = note_ok && caller.endpoint.is_some() && entry.endpoint == caller.endpoint;
             if visible && items.len() < limit {
                 items.push(entry.item);
             } else {
@@ -379,18 +425,17 @@ impl Engine {
         InboxResult { items }
     }
 
-    /// `mcp.status`: ticket state (MCP shims only see their own tickets).
+    /// `mcp.status`: ticket state (`McpShim` and non-TTY `Cli` only see their own tickets).
     pub fn ticket_status(
         &self,
         caller: &Caller,
         params: &TicketStatusParams,
     ) -> Result<TicketStatusResult, EngineError> {
+        let endpoint_scoped = matches!(caller.kind, ClientKind::McpShim)
+            || (caller.kind == ClientKind::Cli && !caller.tty);
         let t = self
             .ticket(&params.ticket)
-            .filter(|t| {
-                caller.kind != ClientKind::McpShim
-                    || (t.endpoint.is_some() && t.endpoint == caller.endpoint)
-            })
+            .filter(|t| !endpoint_scoped || (t.endpoint.is_some() && t.endpoint == caller.endpoint))
             .ok_or_else(|| EngineError::NotFound(format!("ticket {}", params.ticket)))?;
         Ok(TicketStatusResult {
             ticket: t.task,

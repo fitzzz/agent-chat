@@ -7,6 +7,7 @@
 //! decide holds, trust plugins, or widen modes). Frames are bounded by `Limits::ipc_max_frame_bytes`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentchat_ipc_contract::{
     ApprovalDecideParams, AskParams, ClientKind, FindPeerParams, HelloParams, HelloResult,
@@ -15,16 +16,24 @@ use agentchat_ipc_contract::{
     ShareRevokeParams, ShareSessionParams, ShareSetModeParams, TicketStatusParams,
     ViewDispatchParams, ViewSnapshotNotification, ViewSubscribeParams, method_allowed,
 };
-use agentchat_platform_api::{IpcConnection, IpcListener};
+use agentchat_platform_api::{IpcConnection, IpcListener, PlatformError};
 use agentchat_viewmodel::{Screen, VIEW_CONTRACT_VERSION};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::cookie::IpcCookie;
 use crate::engine::{Caller, ChangeOrigin, Engine, EngineError};
+
+/// Maximum concurrent local IPC connections accepted by the daemon.
+pub const MAX_IPC_CONNECTIONS: usize = 64;
+/// Maximum time a newly accepted local IPC connection has to complete `daemon.hello`.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(2);
 
 /// JSON-RPC error codes used by the IPC server (engine errors map via `EngineError::code`).
 pub mod codes {
@@ -42,19 +51,22 @@ enum FrameError {
     Io,
 }
 
-/// Reads one `\n`-terminated frame of at most `max` bytes (None on clean EOF).
-async fn read_frame<R: AsyncBufRead + Unpin>(
+/// Cancellation-safe reader for one `\n`-terminated frame of at most `max` bytes (None on clean
+/// EOF). Partial bytes remain in caller-owned `out` if this future is cancelled inside
+/// `tokio::select!`, preventing frame corruption when view notifications interleave with reads.
+async fn read_frame_into<R: AsyncBufRead + Unpin>(
     reader: &mut R,
+    out: &mut Vec<u8>,
     max: usize,
 ) -> Result<Option<Vec<u8>>, FrameError> {
-    let mut out = Vec::new();
     loop {
         let buf = reader.fill_buf().await.map_err(|_| FrameError::Io)?;
         if buf.is_empty() {
-            return Ok((!out.is_empty()).then_some(out));
+            return Ok((!out.is_empty()).then(|| std::mem::take(out)));
         }
         if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
             if out.len() + pos > max {
+                out.clear();
                 return Err(FrameError::TooLarge);
             }
             out.extend_from_slice(&buf[..pos]);
@@ -62,10 +74,11 @@ async fn read_frame<R: AsyncBufRead + Unpin>(
             if out.last() == Some(&b'\r') {
                 out.pop();
             }
-            return Ok(Some(out));
+            return Ok(Some(std::mem::take(out)));
         }
         let n = buf.len();
         if out.len() + n > max {
+            out.clear();
             return Err(FrameError::TooLarge);
         }
         out.extend_from_slice(buf);
@@ -123,31 +136,71 @@ struct Session {
 pub struct IpcServer {
     engine: Engine,
     cookie: IpcCookie,
+    handshake_timeout: Duration,
+    max_connections: usize,
 }
 
 impl IpcServer {
     #[must_use]
     pub fn new(engine: Engine, cookie: IpcCookie) -> Self {
-        Self { engine, cookie }
+        Self {
+            engine,
+            cookie,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: MAX_IPC_CONNECTIONS,
+        }
     }
 
-    /// Accept loop over a platform `IpcListener` until `shutdown`.
+    #[must_use]
+    pub const fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = max_connections;
+        self
+    }
+
+    /// Accept loop over a platform `IpcListener` until `shutdown`. Enforces a concurrency ceiling,
+    /// retries transient accept errors with exponential backoff, and bounds handshake duration.
     pub async fn serve(self, listener: Box<dyn IpcListener>, shutdown: CancellationToken) {
+        let slots = Arc::new(Semaphore::new(self.max_connections.max(1)));
         let this = Arc::new(self);
+        let mut backoff = ACCEPT_BACKOFF_MIN;
         loop {
+            let permit = tokio::select! {
+                () = shutdown.cancelled() => break,
+                p = Arc::clone(&slots).acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+            };
             tokio::select! {
                 () = shutdown.cancelled() => break,
                 conn = listener.accept() => match conn {
                     Ok(conn) => {
+                        backoff = ACCEPT_BACKOFF_MIN;
                         let server = Arc::clone(&this);
                         let conn_shutdown = shutdown.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             server.serve_connection_until(conn, conn_shutdown).await;
                         });
                     }
-                    Err(err) => {
-                        tracing::warn!(target: "agentchat::ipc", %err, "accept failed");
+                    Err(PlatformError::Io(msg)) if msg == "listener closed" => {
+                        drop(permit);
                         break;
+                    }
+                    Err(err) => {
+                        drop(permit);
+                        tracing::warn!(target: "agentchat::ipc", %err, ?backoff, "accept failed; retrying with backoff");
+                        tokio::select! {
+                            () = shutdown.cancelled() => break,
+                            () = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
                     }
                 },
             }
@@ -166,6 +219,7 @@ impl IpcServer {
         let peer = conn.peer;
         let (read_half, mut writer) = tokio::io::split(conn.stream);
         let mut reader = BufReader::new(read_half);
+        let mut frame_buf = Vec::new();
         if !peer.same_user {
             let _ = write_json(
                 &mut writer,
@@ -176,13 +230,24 @@ impl IpcServer {
         }
         let first = tokio::select! {
             () = shutdown.cancelled() => return,
-            f = read_frame(&mut reader, max) => match f {
-                Ok(Some(frame)) => frame,
-                Ok(None) | Err(FrameError::Io) => return,
-                Err(FrameError::TooLarge) => {
+            f = tokio::time::timeout(
+                self.handshake_timeout,
+                read_frame_into(&mut reader, &mut frame_buf, max),
+            ) => match f {
+                Ok(Ok(Some(frame))) => frame,
+                Ok(Ok(None) | Err(FrameError::Io)) => return,
+                Ok(Err(FrameError::TooLarge)) => {
                     let _ = write_json(
                         &mut writer,
                         &err_response(0, codes::INVALID_REQUEST, "frame too large"),
+                    )
+                    .await;
+                    return;
+                }
+                Err(_) => {
+                    let _ = write_json(
+                        &mut writer,
+                        &err_response(0, codes::UNAUTHENTICATED, "handshake timed out"),
                     )
                     .await;
                     return;
@@ -205,7 +270,7 @@ impl IpcServer {
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
-                frame = read_frame(&mut reader, max) => {
+                frame = read_frame_into(&mut reader, &mut frame_buf, max) => {
                     let frame = match frame {
                         Ok(Some(f)) => f,
                         Ok(None) | Err(FrameError::Io) => return,
