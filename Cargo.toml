@@ -26,7 +26,6 @@ members = [
     "crates/connector-host",
     "crates/mock-model",
     "crates/shell",
-    "connectors/mcp-baseline",
     "connectors/herdr",
     "connectors/paseo",
     "connectors/t3code",
@@ -99,7 +98,6 @@ agentchat-platform-portable      = { path = "crates/platform-portable" }
 agentchat-platform-linux         = { path = "crates/platform-linux", default-features = false }
 agentchat-platform-macos         = { path = "crates/platform-macos", default-features = false }
 agentchat-platform-windows       = { path = "crates/platform-windows", default-features = false }
-agentchat-connector-mcp-baseline = { path = "connectors/mcp-baseline" }
 agentchat-connector-herdr        = { path = "connectors/herdr" }
 agentchat-connector-paseo        = { path = "connectors/paseo" }
 agentchat-connector-t3code       = { path = "connectors/t3code" }

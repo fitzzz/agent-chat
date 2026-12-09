@@ -514,7 +514,11 @@ impl Engine {
                     received_at: self.now(),
                 },
                 is_note: true,
+                lease: None,
+                nudged: false,
+                last_ring_floor: false,
             });
+            self.persist_inbox().await;
         }
         self.state().quiet_notes += 1;
         self.bump();

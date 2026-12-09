@@ -471,6 +471,65 @@ fn link_send_violation(
     None
 }
 
+/// Forbidden tokens for Invariant I1 ("No Hidden Turns") in `connectors/**` and
+/// `crates/connector-host/**` production Rust & TOML files.
+const NO_HIDDEN_TURNS_TOKENS: [&str; 8] = [
+    "session/resume",
+    "session/load",
+    "session/fork",
+    "thread/resume",
+    "thread/fork",
+    "--conversation",
+    "--resume",
+    "--continue",
+];
+
+fn no_hidden_turns_violation(content: &str, rel: &str) -> Option<&'static str> {
+    let body = if rel.ends_with(".rs") {
+        strip_cfg_test_tail(content)
+    } else {
+        content
+    };
+    for tok in NO_HIDDEN_TURNS_TOKENS {
+        if tok == "thread/fork" && rel.starts_with("connectors/codex/") {
+            continue;
+        }
+        if body.contains(tok) {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+fn collect_rs_and_toml_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            let name = entry.file_name();
+            if name == "target"
+                || name == "node_modules"
+                || name == ".git"
+                || name == ".herdr"
+                || name == "tests"
+                || name == "fixtures"
+            {
+                continue;
+            }
+            collect_rs_and_toml_files(&path, out)?;
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("rs" | "toml")
+        ) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -792,6 +851,27 @@ pub fn run_arch_check(root: &Path) -> Result<()> {
         }
     }
 
+    // Invariant I1: No Hidden Turns scan across `connectors/**` and `crates/connector-host/**`.
+    let mut i1_files = Vec::new();
+    collect_rs_and_toml_files(&root.join("connectors"), &mut i1_files)?;
+    collect_rs_and_toml_files(&root.join("crates/connector-host"), &mut i1_files)?;
+    for file in i1_files {
+        let rel = file
+            .strip_prefix(root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.ends_with("Cargo.toml") || rel.starts_with("connectors/conformance/") {
+            continue;
+        }
+        let content = fs::read_to_string(&file)?;
+        if let Some(tok) = no_hidden_turns_violation(&content, &rel) {
+            violations.push(format!(
+                "[I1] forbidden hidden-turn token `{tok}` found in `{rel}`"
+            ));
+        }
+    }
+
     // Rule A7: Heavy-dependency quarantines (direct deps)
     for pkg in ws_by_name.values() {
         for dep in &pkg.dependencies {
@@ -1107,8 +1187,66 @@ pub fn run_self_tests() -> Result<()> {
         bail!("self-test failed: A12 should ignore #[cfg(test)] tail");
     }
 
+    // Invariant I1 ("No Hidden Turns") negative & positive fixtures
+    for bad in [
+        (
+            "connectors/acp/src/lib.rs",
+            "door.call(\"session/resume\", params)",
+        ),
+        (
+            "connectors/acp/src/lib.rs",
+            "door.call(\"session/load\", params)",
+        ),
+        (
+            "connectors/acp/src/lib.rs",
+            "door.call(\"session/fork\", params)",
+        ),
+        (
+            "connectors/acp/connector.toml",
+            "rpc_methods = [\"session/fork\"]",
+        ),
+        (
+            "connectors/codex/src/lib.rs",
+            "door.call(\"thread/resume\", params)",
+        ),
+        (
+            "connectors/acp/src/lib.rs",
+            "let flag = \"--conversation\";",
+        ),
+        ("connectors/claude-code/src/lib.rs", "cmd.arg(\"--resume\")"),
+        (
+            "connectors/claude-code/src/lib.rs",
+            "cmd.arg(\"--continue\")",
+        ),
+        (
+            "crates/connector-host/src/lib.rs",
+            "let _ = \"thread/fork\";",
+        ),
+    ] {
+        if no_hidden_turns_violation(bad.1, bad.0).is_none() {
+            bail!(
+                "self-test failed: I1 missed hidden-turn token in `{}`: `{}`",
+                bad.0,
+                bad.1
+            );
+        }
+    }
+    // Narrow allowlist for Codex read-only ephemeral `thread/fork` context and test-only code.
+    if let Some(hit) = no_hidden_turns_violation(
+        "door.call(\"thread/fork\", params)",
+        "connectors/codex/src/lib.rs",
+    ) {
+        bail!("self-test failed: I1 false positive `{hit}` on Codex thread/fork");
+    }
+    if let Some(hit) = no_hidden_turns_violation(
+        "fn ok() {}\n#[cfg(test)]\nmod tests { const X: &str = \"session/resume\"; }",
+        "connectors/acp/src/lib.rs",
+    ) {
+        bail!("self-test failed: I1 should ignore #[cfg(test)] tail, got `{hit}`");
+    }
+
     println!(
-        "arch-check --self-test OK (license evaluator, banned prefix matcher, A6 source scanner, A12 Link::send detector verified)"
+        "arch-check --self-test OK (license evaluator, banned prefix matcher, A6 source scanner, A12 Link::send detector, I1 No-Hidden-Turns scanner verified)"
     );
     Ok(())
 }

@@ -247,7 +247,6 @@ mod tests {
             "claude-code",
             "codex",
             "herdr",
-            "mcp-baseline",
             "opencode",
             "paseo",
             "t3code",

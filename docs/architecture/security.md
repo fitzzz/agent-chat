@@ -9,7 +9,12 @@ checks: []
 The baseline specification is [PLAN.md](PLAN.md) §4.3–§4.5 and §5. This document records what `crates/crypto`, `crates/scanner`, and `crates/policy` implement today, and where they differ from or extend the plan. Numeric constants and their derivations live in [limits.md](../rules/limits.md).
 
 - **Ring 0 purity (Law L3):** zero I/O, zero async, no ambient clock or RNG. All randomness comes from a caller-supplied `CryptoRng` and all time from a caller-supplied `Timestamp`. All three crates use `#![forbid(unsafe_code)]` and are `wasm32-unknown-unknown` clean (`mise run arch:wasm`; `agentchat-crypto --features pq` is wasm-clean too).
-- **Type-enforced custody (Law L6):** only `crypto::open_envelope` mints `Opened`, and only `agentchat-policy` mints `Cleared<T>`. `Doorbell`, `QuietNote`, and `SafeLabel` carry no peer free text.
+- **Type-enforced custody (Law L6 — two channel classes):** only `crypto::open_envelope` mints `Opened`, and only `agentchat-policy` mints `Cleared<T>`. `Doorbell`, `QuietNote`, and `SafeLabel` carry no peer free text.
+  - **User-authority doors** (`Connector::ring`, `ListenerKind::Channel` for `--claude-channel`, `ListenerKind::HookRewake`, and hook Stop/PreInvocation nudges) accept ONLY daemon-authored `Doorbell::render()` and receive ZERO `InboxItem`s.
+  - **Framed tool-result channels** (`ListenerKind::ToolResult` on `ask` / `listen` and `mcp.inbox`) carry framed untrusted data (`INBOX_PREAMBLE` + `<<<UNTRUSTED PEER MESSAGE ...>>>` with `neutralize(...)` applied consistently to both `content` and `structuredContent` plus `untrusted: true`).
+  - **Excluded MCP primitives:** MCP `elicitation`, MCP `sampling`, and `claude/channel/permission` are deliberately never advertised or invoked (preserving human-only approval authority under Laws L6/L8/L9).
+- **Daemon-descendant refusal & fail-closed PID binding (Law L9):** `ConnectorHost::bind_client` refuses any shim whose process ancestry includes `agentchatd` itself (preventing Mode 2 workers or daemon-spawned helpers from binding an owner's live session) and fails closed (`None`) whenever kernel peer PID attestation is missing.
+- **No Hidden Turns (Invariant I1) & Unified Live Door (Invariant I2):** Production connectors and `connector-host` are statically scanned by `cargo xtask arch-check` to forbid resuming/forking live user conversations (`session/resume`, `session/load`, `session/fork`, `thread/resume`, `--conversation`, `--resume`, `--continue`, with a narrow allowlist solely for Codex ephemeral read-only `thread/fork`). All live wakeups route through one unified 6-step ladder.
 
 ## 1. `agentchat-crypto`
 

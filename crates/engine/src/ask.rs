@@ -6,9 +6,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use agentchat_ipc_contract::{
-    AskParams, AskResult, ClientKind, FindPeerResult, InboxParams, InboxResult, PeerDeviceSummary,
-    PeerSharedSessionSummary, PeerSummary, ReplyParams, ReplyResult, TicketStatusParams,
-    TicketStatusResult,
+    AskParams, AskResult, ClientKind, DeliveryId, FindPeerResult, InboxParams, InboxResult,
+    PeerDeviceSummary, PeerSharedSessionSummary, PeerSummary, ReplyParams, ReplyResult,
+    TicketStatusParams, TicketStatusResult, WakePath,
 };
 use agentchat_ports::ReceivedShareRecord;
 use agentchat_protocol::{
@@ -18,7 +18,7 @@ use agentchat_protocol::{
 use agentchat_server_contract::{DeviceRecord, DirectoryParticipant};
 
 use crate::engine::{
-    Caller, Direction, Engine, EngineError, MAX_LABEL_CHARS, StoredOutboundTicket, Ticket,
+    Caller, ConnId, Direction, Engine, EngineError, MAX_LABEL_CHARS, StoredOutboundTicket, Ticket,
     sanitize_label,
 };
 use crate::pipeline::outbound::SendOutcome;
@@ -32,13 +32,13 @@ const DIRECTORY_PAGE_LIMIT: usize = 50;
 
 /// RAII waiter registration ensuring `Ticket::waiting` is always decremented even on early return
 /// or future cancellation.
-struct WaitGuard<'a> {
+pub(crate) struct WaitGuard<'a> {
     engine: &'a Engine,
     task: agentchat_protocol::TaskId,
 }
 
 impl<'a> WaitGuard<'a> {
-    fn enter(engine: &'a Engine, task: &agentchat_protocol::TaskId) -> Self {
+    pub(crate) fn enter(engine: &'a Engine, task: &agentchat_protocol::TaskId) -> Self {
         if let Some(t) = engine.state().tickets.get_mut(task) {
             t.waiting = t.waiting.saturating_add(1);
         }
@@ -460,6 +460,11 @@ impl Engine {
                     )
                     .await;
                 self.set_ticket_state(&task, TaskState::Rejected, Some(ReasonCode::HeldForOwner));
+                let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+                let has_active_interest = match caller.endpoint.as_ref() {
+                    Some(ep) => self.has_active_interest(ep).await,
+                    None => false,
+                };
                 return Ok(AskResult {
                     ticket: task,
                     thread,
@@ -467,6 +472,8 @@ impl Engine {
                     reply_text: None,
                     provenance: None,
                     reason: Some(ReasonCode::HeldForOwner),
+                    wake,
+                    has_active_interest,
                 });
             }
             Ok(SendOutcome::Blocked(code)) => {
@@ -478,6 +485,11 @@ impl Engine {
                     .task_set(&task, TaskState::Rejected, Some(code), None)
                     .await;
                 self.set_ticket_state(&task, TaskState::Rejected, Some(code));
+                let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+                let has_active_interest = match caller.endpoint.as_ref() {
+                    Some(ep) => self.has_active_interest(ep).await,
+                    None => false,
+                };
                 return Ok(AskResult {
                     ticket: task,
                     thread,
@@ -485,6 +497,8 @@ impl Engine {
                     reply_text: None,
                     provenance: None,
                     reason: Some(code),
+                    wake,
+                    has_active_interest,
                 });
             }
             Err(e) => {
@@ -510,6 +524,11 @@ impl Engine {
             self.ticket(&task)
         }
         .ok_or_else(|| EngineError::Internal("ticket vanished".to_string()))?;
+        let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+        let has_active_interest = match caller.endpoint.as_ref() {
+            Some(ep) => self.has_active_interest(ep).await,
+            None => false,
+        };
         Ok(AskResult {
             ticket: task,
             thread,
@@ -517,6 +536,8 @@ impl Engine {
             reply_text: ticket.reply_text,
             provenance: ticket.provenance,
             reason: ticket.reason,
+            wake,
+            has_active_interest,
         })
     }
 
@@ -657,10 +678,18 @@ impl Engine {
                         redactions,
                     );
                 }
+                let ep = caller.endpoint.as_ref().or(ticket.endpoint.as_ref());
+                let wake = self.endpoint_wake_path(ep).await;
+                let has_active_interest = match ep {
+                    Some(ep) => self.has_active_interest(ep).await,
+                    None => false,
+                };
                 Ok(ReplyResult {
                     ticket: ticket.task,
                     state: TaskState::Completed,
                     redactions,
+                    wake,
+                    has_active_interest,
                 })
             }
             SendOutcome::Held { worst } => Err(EngineError::HeldForOwner(format!(
@@ -670,9 +699,15 @@ impl Engine {
         }
     }
 
-    /// `mcp.inbox`: drains framed untrusted items addressed to the caller's PID-bound session
+    /// `mcp.inbox`: returns framed untrusted items addressed to the caller's PID-bound session
     /// (for `McpShim` and non-TTY `Cli`), or performs a non-destructive peek for interactive TTY
     /// `Cli` and local human surfaces.
+    ///
+    /// Enforces:
+    /// - Optional `params.ticket` scoping (still scoped to `caller.endpoint`).
+    /// - Lease-scoped drain: under an active `TaintedTurnLease`, `McpShim` sees ONLY the leased
+    ///   ticket's items.
+    /// - Skips entries currently leased by another in-flight IPC connection (`entry.lease.is_none()`).
     pub fn inbox(&self, caller: &Caller, params: &InboxParams) -> InboxResult {
         let limit = params
             .limit
@@ -682,31 +717,169 @@ impl Engine {
             .clamp(1, 100);
         let scoped_drain = matches!(caller.kind, ClientKind::McpShim)
             || (caller.kind == ClientKind::Cli && !caller.tty);
+        let active_lease_ticket = if matches!(caller.kind, ClientKind::McpShim) {
+            caller
+                .endpoint
+                .as_ref()
+                .and_then(|ep| self.active_lease(ep))
+                .map(|l| l.ticket)
+        } else {
+            None
+        };
         let mut st = self.state();
         if !scoped_drain {
             // Interactive TTY CLI / human surfaces peek without stealing items from agents.
             let items = st
                 .inbox
                 .iter()
-                .filter(|entry| params.include_notes || !entry.is_note)
+                .filter(|entry| {
+                    (params.include_notes || !entry.is_note)
+                        && params
+                            .ticket
+                            .as_ref()
+                            .is_none_or(|tk| entry.item.ticket == *tk)
+                })
                 .take(limit)
                 .map(|entry| entry.item.clone())
                 .collect();
-            return InboxResult { items };
+            return InboxResult {
+                items,
+                wake: WakePath::NextTurn,
+                has_active_interest: false,
+            };
         }
         let mut items = Vec::new();
-        let mut keep = Vec::new();
-        for entry in st.inbox.drain(..) {
+        let mut keep = Vec::with_capacity(st.inbox.len());
+        for entry in std::mem::take(&mut st.inbox) {
             let note_ok = params.include_notes || !entry.is_note;
-            let visible = note_ok && caller.endpoint.is_some() && entry.endpoint == caller.endpoint;
+            let ticket_ok = params
+                .ticket
+                .as_ref()
+                .is_none_or(|tk| entry.item.ticket == *tk);
+            let lease_ok = active_lease_ticket
+                .as_ref()
+                .is_none_or(|tk| entry.item.ticket == *tk);
+            let visible = note_ok
+                && ticket_ok
+                && lease_ok
+                && entry.lease.is_none()
+                && caller.endpoint.is_some()
+                && entry.endpoint == caller.endpoint;
             if visible && items.len() < limit {
                 items.push(entry.item);
             } else {
                 keep.push(entry);
             }
         }
+        let changed = !items.is_empty();
         st.inbox = keep;
-        InboxResult { items }
+        drop(st);
+        if changed && tokio::runtime::Handle::try_current().is_ok() {
+            let engine = self.clone();
+            self.inner.tasks.spawn(async move {
+                engine.persist_inbox().await;
+            });
+        }
+        InboxResult {
+            items,
+            wake: WakePath::NextTurn,
+            has_active_interest: false,
+        }
+    }
+
+    /// IPC-backed `mcp.inbox` that leases matched entries to `conn` before writing the response
+    /// frame so a broken socket never loses unread items. Caller commits with `Engine::ack` on
+    /// write success or releases with `Engine::release_leases` on write failure.
+    pub async fn inbox_leased(
+        &self,
+        caller: &Caller,
+        conn: ConnId,
+        params: &InboxParams,
+    ) -> (InboxResult, Option<DeliveryId>) {
+        let limit = params
+            .limit
+            .map_or(DEFAULT_INBOX_LIMIT, |l| {
+                usize::try_from(l).unwrap_or(DEFAULT_INBOX_LIMIT)
+            })
+            .clamp(1, 100);
+        let scoped_drain = matches!(caller.kind, ClientKind::McpShim)
+            || (caller.kind == ClientKind::Cli && !caller.tty);
+        let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+        let has_active_interest = match caller.endpoint.as_ref() {
+            Some(ep) => self.has_active_interest(ep).await,
+            None => false,
+        };
+        if !scoped_drain {
+            let st = self.state();
+            let items = st
+                .inbox
+                .iter()
+                .filter(|entry| {
+                    (params.include_notes || !entry.is_note)
+                        && params
+                            .ticket
+                            .as_ref()
+                            .is_none_or(|tk| entry.item.ticket == *tk)
+                })
+                .take(limit)
+                .map(|entry| entry.item.clone())
+                .collect();
+            return (
+                InboxResult {
+                    items,
+                    wake,
+                    has_active_interest,
+                },
+                None,
+            );
+        }
+
+        let active_lease_ticket = if matches!(caller.kind, ClientKind::McpShim) {
+            caller
+                .endpoint
+                .as_ref()
+                .and_then(|ep| self.active_lease(ep))
+                .map(|l| l.ticket)
+        } else {
+            None
+        };
+        let delivery = self.next_delivery_id();
+        let mut items = Vec::new();
+        {
+            let mut st = self.state();
+            for entry in &mut st.inbox {
+                if items.len() >= limit {
+                    break;
+                }
+                let note_ok = params.include_notes || !entry.is_note;
+                let ticket_ok = params
+                    .ticket
+                    .as_ref()
+                    .is_none_or(|tk| entry.item.ticket == *tk);
+                let lease_ok = active_lease_ticket
+                    .as_ref()
+                    .is_none_or(|tk| entry.item.ticket == *tk);
+                let visible = note_ok
+                    && ticket_ok
+                    && lease_ok
+                    && entry.lease.is_none()
+                    && caller.endpoint.is_some()
+                    && entry.endpoint == caller.endpoint;
+                if visible {
+                    entry.lease = Some((delivery.clone(), conn));
+                    items.push(entry.item.clone());
+                }
+            }
+        }
+        let delivery_opt = (!items.is_empty()).then_some(delivery);
+        (
+            InboxResult {
+                items,
+                wake,
+                has_active_interest,
+            },
+            delivery_opt,
+        )
     }
 
     /// `mcp.status`: ticket state (`McpShim` and non-TTY `Cli` only see their own tickets).

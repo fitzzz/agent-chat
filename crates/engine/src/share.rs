@@ -23,7 +23,7 @@ use agentchat_crypto::{
     derive_share_link_keys, open_share_descriptor, proofs_match, seal_share_descriptor,
     share_link_proof, verify_kem_cert,
 };
-use agentchat_ipc_contract::{ShareSessionParams, ShareSessionResult};
+use agentchat_ipc_contract::{ShareSessionParams, ShareSessionResult, WakePath};
 use agentchat_policy::GrantSnapshot;
 use agentchat_ports::{PinnedPeerDevice, ReceivedShareRecord, SharedSessionRecord, StoreError};
 use agentchat_protocol::{
@@ -278,11 +278,15 @@ impl Engine {
             secret: *k,
         };
         self.refresh_sessions_view().await;
+        let wake = self.endpoint_wake_path(Some(&endpoint_id)).await;
+        let wakes_by_itself = wake != WakePath::NextTurn || endpoint.wakes_by_itself;
         Ok(ShareSessionResult {
             session: session.id,
             share_url: link.to_https_url(),
             mode,
-            wakes_by_itself: endpoint.wakes_by_itself,
+            wakes_by_itself,
+            wake,
+            has_active_interest: true,
         })
     }
 
@@ -1202,6 +1206,7 @@ impl Engine {
                 let _ = self.inner.directory.revoke_share(&share).await;
                 self.forget_owner_share(&share).await;
             }
+            self.bump();
             // Revoke LAN direct routes for any peer that no longer has an active grant/share.
             self.prune_revoked_peer_routes(&revoked_devices).await;
             self.refresh_sessions_view().await;

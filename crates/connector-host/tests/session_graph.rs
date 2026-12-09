@@ -10,9 +10,9 @@
 mod support;
 
 use agentchat_connector_api::{
-    ConnectorError, ConnectorRole, DeliveryOutcome, DoorKind, RingMode, SessionState,
+    ConnectorError, ConnectorRole, DeliveryOutcome, DoorKind, ProcessRef, RingMode, SessionState,
 };
-use agentchat_connector_host::{ConnectorHost, MCP_BASELINE_ID, endpoint_id};
+use agentchat_connector_host::{ConnectorHost, MCP_CONNECTOR_ID, endpoint_id};
 use agentchat_ipc_contract::ShimContext;
 use agentchat_platform_api::Pid;
 use agentchat_ports::Endpoints;
@@ -327,16 +327,46 @@ async fn pid_reuse_is_detected_via_started_at() {
 }
 
 #[tokio::test]
-async fn kernel_pid_mcp_binding_and_honest_baseline_fallback() {
+async fn kernel_pid_mcp_binding_and_built_in_mcp_anchoring() {
     let t = test_env();
     herdr_tree(&t.processes, "claude", &[("HC_TERMINAL_ID", "t7")]);
+    // Standalone Antigravity TUI (pid 900) with shim (pid 901), later reloaded as shim (pid 902).
+    proc(&t.processes, 900, Some(1), 9_000, "agy", &["agy"], &[]);
     proc(
         &t.processes,
-        900,
-        None,
-        9_000,
-        "cursor-agent",
-        &["cursor-agent"],
+        901,
+        Some(900),
+        9_100,
+        "agentchat-mcp",
+        &["agentchat-mcp"],
+        &[],
+    );
+    proc(
+        &t.processes,
+        902,
+        Some(900),
+        9_200,
+        "agentchat-mcp",
+        &["agentchat-mcp"],
+        &[],
+    );
+    // Daemon process (pid 50) and a descendant shim (pid 51) — MUST be refused (Law L9).
+    proc(
+        &t.processes,
+        50,
+        Some(1),
+        500,
+        "agentchatd",
+        &["agentchatd"],
+        &[],
+    );
+    proc(
+        &t.processes,
+        51,
+        Some(50),
+        510,
+        "agentchat-mcp",
+        &["agentchat-mcp"],
         &[],
     );
     let (herdr, herdr_s) = fake("herdr", ConnectorRole::Host, DoorKind::HostRpc, false);
@@ -348,30 +378,41 @@ async fn kernel_pid_mcp_binding_and_honest_baseline_fallback() {
     );
     script(&herdr_s).sessions = vec![session("t7", Some((100, 1_000)), &[])];
     script(&claude_s).sessions = vec![session("c1", Some((300, 3_000)), &[])];
-    let host = ConnectorHost::new(t.env.clone(), vec![herdr, claude], Vec::new());
+    let host = ConnectorHost::new(t.env.clone(), vec![herdr, claude], Vec::new())
+        .with_self_process(Some(ProcessRef {
+            pid: Pid(50),
+            started_at_ms: 500,
+        }));
 
-    // The MCP shim (pid 400) is a child of Claude (300): bound by kernel-attested ancestry.
+    // The MCP shim (pid 400) is a child of Claude (300): bound by kernel-attested ancestry
+    // and merged with native `claude-code` + `herdr` under one stable EndpointId.
     let bound = host
         .bind_client(Some(Pid(400)), &ShimContext::default())
         .await;
     assert_eq!(bound, Some(endpoint_id("herdr", "t7")));
+    assert!(host.endpoint(&endpoint_id("herdr", "t7")).unwrap().has_mcp);
 
-    // A forged caller marker is ignored: the unknown pid 900 gets an honest pull-only endpoint.
+    // Forged caller marker is ignored: standalone `agy` gets its own built-in `mcp` endpoint.
     let mut shim = ShimContext::default();
     shim.markers
         .insert("HC_TERMINAL_ID".to_string(), "t7".to_string());
     shim.cwd = Some("/work/other".to_string());
-    let baseline = host.bind_client(Some(Pid(900)), &shim).await.unwrap();
-    assert_ne!(baseline, endpoint_id("herdr", "t7"));
+    let agy_ep = host.bind_client(Some(Pid(901)), &shim).await.unwrap();
+    assert_ne!(agy_ep, endpoint_id("herdr", "t7"));
+    // `/mcp` reload spawns a new shim (902) under the SAME `agy` parent (900) -> identical EndpointId!
+    let agy_reloaded = host.bind_client(Some(Pid(902)), &shim).await.unwrap();
+    assert_eq!(agy_reloaded, agy_ep);
+
     let listed = host.list().await;
-    let b = listed.iter().find(|e| e.id == baseline).unwrap();
-    assert_eq!(b.connector_id, MCP_BASELINE_ID);
+    let b = listed.iter().find(|e| e.id == agy_ep).unwrap();
+    assert_eq!(b.connector_id, MCP_CONNECTOR_ID);
+    assert_eq!(b.runs_in, "Antigravity");
     assert!(!b.wakes_by_itself);
     assert_eq!(b.title, "other");
 
-    // Unattested peers also get a pull-only endpoint, never someone else's session.
-    let anon = host.bind_client(None, &shim).await.unwrap();
-    assert!(anon.0.starts_with("ep_mcp-baseline_anon"));
+    // Fail closed: missing peer PID and daemon-descendant shims return `None`.
+    assert_eq!(host.bind_client(None, &shim).await, None);
+    assert_eq!(host.bind_client(Some(Pid(51)), &shim).await, None);
 
     // MCP reply correlation: a doorbell for the bound endpoint reaches exactly that session.
     let (bell, _) = cleared("Lium", "billing-api");
@@ -381,9 +422,9 @@ async fn kernel_pid_mcp_binding_and_honest_baseline_fallback() {
         .unwrap();
     assert!(matches!(out, DeliveryOutcome::Delivered { .. }));
     assert_eq!(script(&claude_s).rings[0].0, "c1");
-    // Pull-only endpoints are honestly queued for `inbox`.
+    // Unparked MCP endpoints honestly fall through to `Queued` pull floor.
     assert_eq!(
-        host.ring(&baseline, bell, RingMode::IdleOrQueue)
+        host.ring(&agy_ep, bell, RingMode::IdleOrQueue)
             .await
             .unwrap(),
         DeliveryOutcome::Queued
@@ -686,8 +727,8 @@ async fn bind_pid_blocks_self_controlled_env_marker_spoofing() {
         assert_ne!(bound, t8_id, "pid {} must not hijack t8", spoof_pid.0);
         assert_ne!(bound, th1_id, "pid {} must not hijack th-1", spoof_pid.0);
         assert!(
-            bound.0.starts_with("ep_mcp-baseline_"),
-            "expected pull-only baseline, got {}",
+            bound.0.starts_with("ep_mcp_"),
+            "expected isolated built-in mcp endpoint, got {}",
             bound.0
         );
     }
@@ -711,167 +752,4 @@ async fn distinct_punctuation_and_unicode_native_ids_do_not_collide_in_graph() {
         5,
         "all 5 distinct native ids must remain distinct endpoints: {listed:?}"
     );
-}
-
-#[tokio::test]
-async fn wake_pid_binds_per_turn_acp_child_to_same_endpoint_and_preserves_display_name() {
-    let t = test_env();
-    // Interactive `agy` (pid 300) and its MCP shim (pid 301).
-    proc(&t.processes, 300, None, 3_000, "agy", &["agy"], &[]);
-    proc(
-        &t.processes,
-        301,
-        Some(300),
-        3_100,
-        "agentchat-mcp",
-        &["agentchat-mcp"],
-        &[],
-    );
-    // Daemon-spawned per-turn `agy acp --stdio` child (pid 400) and its MCP shim (pid 401).
-    proc(
-        &t.processes,
-        400,
-        None,
-        4_000,
-        "agy",
-        &["agy", "acp", "--stdio"],
-        &[],
-    );
-    proc(
-        &t.processes,
-        401,
-        Some(400),
-        4_100,
-        "agentchat-mcp",
-        &["agentchat-mcp"],
-        &[],
-    );
-
-    let (acp, acp_s) = fake("acp", ConnectorRole::Agent, DoorKind::AcpStdio, false);
-    script(&acp_s).sessions = vec![session(
-        "antigravity:conv-1",
-        Some((300, 3_000)),
-        &[
-            ("agent_display", json!("Antigravity")),
-            ("wake_pid", json!(400)),
-        ],
-    )];
-
-    let host = ConnectorHost::new(t.env.clone(), vec![acp], Vec::new());
-    let listed = host.list().await;
-    assert_eq!(listed.len(), 1);
-    let expected_id = endpoint_id("acp", "antigravity:conv-1");
-    assert_eq!(listed[0].id, expected_id);
-    assert_eq!(listed[0].runs_in, "Antigravity");
-    assert!(listed[0].wakes_by_itself);
-
-    // Interactive TUI's MCP shim binds to the ACP endpoint.
-    assert_eq!(
-        host.bind_client(Some(Pid(301)), &ShimContext::default())
-            .await,
-        Some(expected_id.clone())
-    );
-    // Per-turn wake child's MCP shim binds to the EXACT SAME ACP endpoint.
-    assert_eq!(
-        host.bind_client(Some(Pid(401)), &ShimContext::default())
-            .await,
-        Some(expected_id)
-    );
-}
-
-#[tokio::test]
-async fn acp_in_herdr_prefers_herdr_before_acp_while_standalone_acp_keeps_acp_ladder() {
-    let t = test_env();
-    // `agy` inside Herdr terminal t7 (pid 300 under zsh 200 under hc 100).
-    herdr_tree(&t.processes, "agy", &[("HC_TERMINAL_ID", "t7")]);
-    // Standalone bare `agy` outside Herdr (pid 600).
-    proc(&t.processes, 600, Some(1), 6_000, "agy", &["agy"], &[]);
-
-    let (herdr, herdr_s) = fake("herdr", ConnectorRole::Host, DoorKind::HostRpc, false);
-    let (acp, acp_s) = fake("acp", ConnectorRole::Agent, DoorKind::AcpStdio, false);
-    script(&herdr_s).sessions = vec![session(
-        "t7",
-        Some((100, 1_000)),
-        &[("foreground_pid", json!(300))],
-    )];
-    script(&acp_s).sessions = vec![
-        session(
-            "antigravity:in-herdr",
-            Some((300, 3_000)),
-            &[
-                ("agent_display", json!("Antigravity")),
-                ("acp_resumable", json!(true)),
-            ],
-        ),
-        session(
-            "antigravity:bare",
-            Some((600, 6_000)),
-            &[
-                ("agent_display", json!("Antigravity")),
-                ("acp_resumable", json!(true)),
-            ],
-        ),
-    ];
-
-    let host = ConnectorHost::new(t.env.clone(), vec![herdr, acp], Vec::new());
-    let listed = host.list().await;
-    assert_eq!(
-        listed.len(),
-        2,
-        "expected 1 merged + 1 standalone: {listed:?}"
-    );
-
-    let merged_id = endpoint_id("herdr", "t7");
-    let merged = host.endpoint(&merged_id).unwrap();
-    assert_eq!(merged.guard.as_ref().unwrap().connector_id, "herdr");
-    let merged_order: Vec<&str> = merged
-        .ladder
-        .iter()
-        .map(|m| m.connector_id.as_str())
-        .collect();
-    assert_eq!(merged_order, ["herdr", "acp"]);
-
-    let bare_id = endpoint_id("acp", "antigravity:bare");
-    let bare = host.endpoint(&bare_id).unwrap();
-    assert!(bare.guard.is_none());
-    let bare_order: Vec<&str> = bare
-        .ladder
-        .iter()
-        .map(|m| m.connector_id.as_str())
-        .collect();
-    assert_eq!(bare_order, ["acp"]);
-
-    // Idle Herdr tab: live delivery goes to `herdr` first (zero ACP background spawn).
-    let (bell, _) = cleared("Fitz", "agent-chat");
-    let out = host
-        .ring(&merged_id, bell.clone(), RingMode::IdleOrQueue)
-        .await
-        .unwrap();
-    assert!(matches!(out, DeliveryOutcome::Delivered { .. }));
-    assert_eq!(script(&herdr_s).rings.len(), 1);
-    assert!(script(&acp_s).rings.is_empty());
-
-    // If Herdr door is unavailable, step down to ACP fallback.
-    script(&herdr_s).ring_outcomes.insert(
-        "t7".to_string(),
-        Err(ConnectorError::Unavailable(
-            "hc send unavailable".to_string(),
-        )),
-    );
-    let out = host
-        .ring(&merged_id, bell.clone(), RingMode::IdleOrQueue)
-        .await
-        .unwrap();
-    assert!(matches!(out, DeliveryOutcome::Delivered { .. }));
-    assert_eq!(script(&acp_s).rings.len(), 1);
-    assert_eq!(script(&acp_s).rings[0].0, "antigravity:in-herdr");
-
-    // Standalone bare ACP still rings ACP directly.
-    let out = host
-        .ring(&bare_id, bell, RingMode::IdleOrQueue)
-        .await
-        .unwrap();
-    assert!(matches!(out, DeliveryOutcome::Delivered { .. }));
-    assert_eq!(script(&acp_s).rings.len(), 2);
-    assert_eq!(script(&acp_s).rings[1].0, "antigravity:bare");
 }

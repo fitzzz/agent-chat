@@ -1,2 +1,0 @@
-{"scenario":"quiet_note_no_wake","op":"note","session":"mcp-1","expect":{"outcome":"queued"}}
-# Notes ride the inbox digest (zero exchanges).

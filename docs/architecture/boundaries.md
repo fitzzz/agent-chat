@@ -6,7 +6,7 @@ checks: []
 ---
 # Mechanical Architecture Boundaries & Policy Lock (Rules A1–A14)
 
-`cargo xtask arch-check` and `tools/check-boundaries.mjs` enforce `arch.toml` and `deny.toml` across all 40 workspace members and all three target triples (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`).
+`cargo xtask arch-check` and `tools/check-boundaries.mjs` enforce `arch.toml` and `deny.toml` across all 39 workspace members and all three target triples (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`).
 
 ## Tamper-Proof Lock (Rule A13)
 
@@ -31,4 +31,4 @@ Any intentional change to `arch.toml` or `deny.toml` must update this hash in th
 
 Every `#[allow(...)]` attribute must include an explicit `reason = "..."` string. Permitted narrow opt-outs:
 - `clippy::disallowed_types` for `std::time::Instant` / `SystemTime` inside concrete Ring-2/3 adapters implementing `ports::Clock` or timing timeouts.
-- `clippy::disallowed_types` for `tokio::net::UnixListener` / `UnixStream` strictly inside `crates/platform-linux`.
+- `clippy::disallowed_types` for `tokio::net::UnixListener` / `UnixStream` strictly inside `crates/platform-{linux,macos}`.

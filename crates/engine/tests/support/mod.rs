@@ -18,7 +18,7 @@ use agentchat_connector_api::{
 use agentchat_engine::{
     Caller, DaemonConfig, DaemonParts, Engine, LocalIdentity, NamedSecret, rng::IdGen,
 };
-use agentchat_ipc_contract::{ClientKind, ShimContext};
+use agentchat_ipc_contract::{ClientKind, ListenerKind, ShimContext, WakePath};
 use agentchat_platform_api::{
     DaemonPlatform, Pid, PlatformError, PresenceProof, SecretStore, UserPresence,
 };
@@ -26,7 +26,7 @@ use agentchat_policy::{Cleared, Doorbell, InboundDelivery, QuietNote};
 use agentchat_ports::{
     AckToken, AnswerError, AnswerOutcome, AnswerScope, Answerer, Directory, DirectoryError,
     Disposition, EndpointId, EndpointSummary, Endpoints, Incoming, Link, LinkError, LinkKind,
-    Reachability, Readiness,
+    ListenerId, ListenerWake, LiveListener, Reachability, Readiness,
 };
 use agentchat_protocol::{
     AnsweringMode, B64, DeviceAddr, DeviceId, GrantId, ParticipantId, SealedEnvelope, ShareId,
@@ -479,6 +479,9 @@ impl Directory for NodeDirectory {
 // Endpoints double: records rings (live wakes) and quiet notes; configurable ring outcome.
 // ---------------------------------------------------------------------------------------------
 
+type ListenerSlot = (ListenerId, tokio::sync::mpsc::UnboundedSender<ListenerWake>);
+type ListenerMap = Arc<Mutex<BTreeMap<EndpointId, ListenerSlot>>>;
+
 #[derive(Debug)]
 pub struct RecordingEndpoints {
     pub endpoints: Vec<EndpointSummary>,
@@ -488,6 +491,9 @@ pub struct RecordingEndpoints {
     pub pid_bindings: Mutex<BTreeMap<Pid, EndpointId>>,
     pub ring_outcome: Mutex<DeliveryOutcome>,
     pub context_reads: AtomicUsize,
+    pub listeners: ListenerMap,
+    pub next_listener: AtomicU64,
+    pub wake_path_override: Mutex<Option<WakePath>>,
 }
 
 impl RecordingEndpoints {
@@ -508,6 +514,9 @@ impl RecordingEndpoints {
             pid_bindings: Mutex::new(BTreeMap::new()),
             ring_outcome: Mutex::new(DeliveryOutcome::Delivered { native_turn: None }),
             context_reads: AtomicUsize::new(0),
+            listeners: Arc::new(Mutex::new(BTreeMap::new())),
+            next_listener: AtomicU64::new(1),
+            wake_path_override: Mutex::new(None),
         }
     }
 
@@ -558,6 +567,27 @@ impl Endpoints for RecordingEndpoints {
                 .lock()
                 .unwrap()
                 .push((endpoint.clone(), doorbell.get().clone()));
+            let listener_tx = self
+                .listeners
+                .lock()
+                .unwrap()
+                .remove(endpoint)
+                .map(|(_, tx)| tx);
+            if let Some(tx) = listener_tx {
+                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                if tx
+                    .send(ListenerWake::Doorbell {
+                        bell: doorbell,
+                        accept: Box::new(move |ok| {
+                            let _ = ack_tx.send(ok);
+                        }),
+                    })
+                    .is_ok()
+                    && matches!(ack_rx.await, Ok(true))
+                {
+                    return Ok(DeliveryOutcome::Delivered { native_turn: None });
+                }
+            }
             Ok(self.ring_outcome.lock().unwrap().clone())
         })
     }
@@ -607,6 +637,62 @@ impl Endpoints for RecordingEndpoints {
     }
     fn changes(&self) -> BoxStream<'static, EndpointId> {
         Box::pin(futures_util::stream::pending())
+    }
+    fn attach_listener<'a, 'e, 'b>(
+        &'a self,
+        endpoint: &'e EndpointId,
+        _peer: Option<Pid>,
+        _kind: ListenerKind,
+    ) -> BoxFuture<'b, Result<LiveListener, ConnectorError>>
+    where
+        'a: 'b,
+        'e: 'b,
+        Self: 'b,
+    {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let id = ListenerId(self.next_listener.fetch_add(1, Ordering::Relaxed));
+        let ep = endpoint.clone();
+        let listeners = Arc::clone(&self.listeners);
+        Box::pin(async move {
+            if let Some((_, prev)) = listeners.lock().unwrap().insert(ep.clone(), (id, tx)) {
+                let _ = prev.send(ListenerWake::Superseded);
+            }
+            let drop_listeners = Arc::clone(&listeners);
+            let drop_ep = ep;
+            let wakes = Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            }));
+            Ok(LiveListener::new(id, wakes, move || {
+                let mut map = drop_listeners.lock().unwrap();
+                if map.get(&drop_ep).is_some_and(|(cur, _)| *cur == id) {
+                    map.remove(&drop_ep);
+                }
+            }))
+        })
+    }
+    fn wake_path<'a, 'e, 'b>(&'a self, endpoint: &'e EndpointId) -> BoxFuture<'b, WakePath>
+    where
+        'a: 'b,
+        'e: 'b,
+        Self: 'b,
+    {
+        let ep = endpoint.clone();
+        Box::pin(async move {
+            if let Some(ov) = *self.wake_path_override.lock().unwrap() {
+                return ov;
+            }
+            if self.listeners.lock().unwrap().contains_key(&ep) {
+                WakePath::Listening
+            } else if self
+                .endpoints
+                .iter()
+                .any(|e| e.id == ep && e.wakes_by_itself)
+            {
+                WakePath::Native
+            } else {
+                WakePath::NextTurn
+            }
+        })
     }
 }
 

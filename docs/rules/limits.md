@@ -32,6 +32,11 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 | `side_helper_max_tool_calls` | `32` | Bounds side-helper latency and inference cost. |
 | `answer_concurrency` | `2` | Keeps recipient laptop responsive and caps burst spend. |
 | `ipc_max_frame_bytes` | `1,048,576` | 1 MiB NDJSON frame limit (fits 4 x 256 KiB decrypted inbox items). |
+| `listen_max_s` | `28,800` | 8-hour work-session ceiling for parked `mcp.wait` / SEP-2663 `listen` calls so idle sessions never burn tokens. |
+| `listener_accept_timeout_ms` | `3,000` | 3-second local IPC write+handoff confirmation timeout before `ConnectorHost::ring` marks delivery `Uncertain`. |
+| `wake_grace_s` | `120` | 2-minute coalescing window after a live MCP wake (`Waking` state) so burst arrivals do not double-wake an active turn. |
+| `park_progress_interval_s` | `20` | 20-second MCP progress keepalive interval while a backgrounded `listen` call is parked (under typical client idle timeouts). |
+| `ipc_max_connections` | `256` | Concurrent local IPC connection ceiling supporting 2+ connections (command + wake) per session across multi-tab workstations and Fleet runs. |
 
 ## Cryptographic key lifetimes (`agentchat_crypto`)
 
@@ -61,4 +66,4 @@ Calibration evidence: `crates/scanner/tests/corpus.rs` (74 positives, 100 % dete
 3. `max_refs <= side_helper_max_tool_calls`.
 4. `max_ttl_s + max_clock_skew_s <= KEM_RETENTION_AFTER_EXPIRY_S`.
 5. `min_secret_fingerprint_len >= MIN_SECRET_LEN`.
-6. All rate, loop-breaker, inbox-wait and concurrency values are positive; `ipc_max_frame_bytes >= 4 * max_envelope_bytes`.
+6. All rate, loop-breaker, inbox-wait, concurrency, and live MCP listener timing values are positive; `ipc_max_frame_bytes >= 4 * max_envelope_bytes`; `ipc_max_connections >= 16`.

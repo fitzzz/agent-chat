@@ -15,6 +15,9 @@
 //! `UNUserNotificationCenter`, Keychain secret store, `SMAppService` login item, Touch ID user
 //! presence.
 
+#[cfg(unix)]
+pub mod uds;
+
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -246,13 +249,23 @@ pub fn platform(brand: &Brand) -> Result<HeadlessPlatform, PlatformError> {
 /// # Errors
 /// Fails when the home directory cannot be determined or no private socket path fits in `sun_path`.
 pub fn daemon_platform(brand: &Brand) -> Result<DaemonPlatform, PlatformError> {
-    Ok(platform(brand)?.daemon())
+    let mut daemon = platform(brand)?.daemon();
+    #[cfg(unix)]
+    {
+        daemon.ipc = Arc::new(uds::MacosUdsIpc::new()?);
+    }
+    Ok(daemon)
 }
 
 /// # Errors
 /// Fails when the home directory cannot be determined or no private socket path fits in `sun_path`.
 pub fn shell_platform(brand: &Brand) -> Result<ShellPlatform, PlatformError> {
-    Ok(platform(brand)?.shell())
+    let mut shell = platform(brand)?.shell();
+    #[cfg(unix)]
+    {
+        shell.ipc = Arc::new(uds::MacosUdsIpc::new()?);
+    }
+    Ok(shell)
 }
 
 /// Fills `buf` from the OS CSPRNG.

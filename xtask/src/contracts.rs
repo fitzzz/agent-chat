@@ -127,6 +127,22 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
             serde_json::to_value(schema_for!(agentchat_ipc_contract::AskParams))?,
         ),
         (
+            "contracts/ipc/wait.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::WaitParams))?,
+        ),
+        (
+            "contracts/ipc/wait-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::WaitResult))?,
+        ),
+        (
+            "contracts/ipc/ack.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::AckParams))?,
+        ),
+        (
+            "contracts/ipc/listen.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::ListenParams))?,
+        ),
+        (
             "contracts/server/relay-client.schema.json",
             serde_json::to_value(schema_for!(agentchat_server_contract::relay::ClientFrame))?,
         ),

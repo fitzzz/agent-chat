@@ -41,6 +41,9 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
 23. **Office Pilot Friction & Guardrail Defaults (Stated by Fitz via Ops Hub, 2026-12-09):**
     - **Local approval prompts (`p-17-ipc-human-approval-authority-v2` -> Option C):** Skip OS password/fingerprint prompts for fast tray clicks during the private office pilot; harden local approval attestation before public release.
     - **Daily AI answer budget (`p-17-daily-model-budget-cap-v2` -> Option C):** Track daily automatic answer counts in Activity without blocking replies during the office pilot; enforce spend caps before public release.
+24. **Live Cross-Client 2-Way MCP Wakeup & Zero Hidden Turns (Stated by Fitz, 2026-12-09):**
+    - *"I initiated that MCP 'share link' request inside that agy terminal on my desktop... that agent + local daemon for agentchat... they literally know about this 2-way channel."* — Wake the user's open live session over the existing 2-way MCP <-> `agentchatd` channel rather than spawning hidden detached processes against the conversation.
+    - *"So that means MCP in general supports it, not just agy... its likely going to happen on the other clients my colleagues/users use right? Like claude? Codex? Does the same solution work for all of them?"* — Build one general cross-client MCP wakeup architecture covering `agy`, `claude`, `codex`, `opencode`, `cursor`, `zed`, `gemini`, and host orchestrators, and clean up all legacy baggage from the old resumable/fork ACP approach in the same PR.
 
 ## Agent / Reviewer / Console Operational Decisions
 

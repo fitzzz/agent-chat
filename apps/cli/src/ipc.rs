@@ -12,18 +12,13 @@ use agentchat_viewmodel::VIEW_CONTRACT_VERSION;
 
 use crate::CliError;
 
-/// Allowlisted environment markers forwarded to the daemon's `SessionGraph` for session binding.
+/// Allowlisted host environment markers forwarded to the daemon's `SessionGraph`.
 pub const MARKER_ALLOWLIST: &[&str] = &[
     "HC_TERMINAL_ID",
     "HERDR_PANE_ID",
     "HERDR_ENV",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "CODEX_SANDBOX",
-    "OPENCODE",
     "PASEO_AGENT_ID",
     "T3CODE_THREAD_ID",
-    "TERM_PROGRAM",
 ];
 
 /// Captures working directory and allowlisted environment markers for `SessionGraph` binding.

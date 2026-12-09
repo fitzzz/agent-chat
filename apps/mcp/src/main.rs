@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! `agentchat-mcp`: a stdio MCP server exposing Agent Chat's six tools to any MCP-capable agent
+//! `agentchat-mcp`: a stdio MCP server exposing Agent Chat's tools to any MCP-capable agent
 //! harness. It is a thin, OS-agnostic shim over local IPC: it connects lazily (fast spawn), never
-//! accepts a caller-session argument, and frames all peer-authored text as untrusted data.
+//! accepts a caller-session argument (Law L9), frames all peer-authored text as untrusted data,
+//! and supports live cross-client wakeups via SEP-2663 Tasks, `--park background`, or opt-in
+//! `--claude-channel`.
 
 mod daemon;
+mod profile;
 mod tools;
+mod wake;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -15,9 +19,10 @@ use agentchat_platform_portable::{PortableIpc, PortablePaths};
 use rmcp::ServiceExt as _;
 
 use crate::daemon::{DaemonClient, DaemonTarget, shim_context};
-use crate::tools::{AgentChatMcp, TOOL_NAMES};
+use crate::profile::{CliOptions, ParkMode};
+use crate::tools::{ALL_TOOL_NAMES, AgentChatMcp, TOOL_NAMES};
 
-async fn serve() -> Result<(), String> {
+async fn serve(opts: CliOptions) -> Result<(), String> {
     let brand = Brand::CURRENT;
     let paths = PortablePaths::for_brand(&brand).map_err(|e| e.to_string())?;
     let endpoint = std::env::var(brand.env_var("ENDPOINT")).ok();
@@ -26,7 +31,7 @@ async fn serve() -> Result<(), String> {
         .map(|p| p.to_string_lossy().into_owned());
     let shim = shim_context(|k| std::env::var(k).ok(), cwd);
     let target = DaemonTarget::local(Arc::new(PortableIpc), &paths, endpoint.as_deref(), shim);
-    let server = AgentChatMcp::new(Arc::new(DaemonClient::new(target)))
+    let server = AgentChatMcp::with_options(Arc::new(DaemonClient::new(target)), opts)
         .serve(rmcp::transport::stdio())
         .await
         .map_err(|e| format!("MCP handshake failed: {e}"))?;
@@ -38,9 +43,26 @@ async fn serve() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    if std::env::args().any(|a| a == "--list-tools") {
-        let tools = AgentChatMcp::tools();
-        debug_assert_eq!(tools.len(), TOOL_NAMES.len());
+    let opts = match CliOptions::parse(std::env::args().skip(1), |k| std::env::var(k).ok()) {
+        Ok(opts) => opts,
+        Err(e) => {
+            eprintln!("agentchat-mcp: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if opts.list_tools {
+        let park = if opts.park_background {
+            ParkMode::Background
+        } else {
+            ParkMode::Inline
+        };
+        let tools = AgentChatMcp::tools_for_park(park);
+        let expected_len = if park == ParkMode::Inline {
+            TOOL_NAMES.len()
+        } else {
+            ALL_TOOL_NAMES.len()
+        };
+        debug_assert_eq!(tools.len(), expected_len);
         match serde_json::to_string_pretty(&tools) {
             Ok(json) => println!("{json}"),
             Err(e) => {
@@ -68,7 +90,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(serve()) {
+    match runtime.block_on(serve(opts)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("agentchat-mcp: {e}");

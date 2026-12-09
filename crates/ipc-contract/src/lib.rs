@@ -2,12 +2,13 @@
 
 //! Frozen Ring-0 local NDJSON JSON-RPC 2.0 IPC contract & Law L9 capability matrix.
 //!
-//! Enforces zero caller-session parameters on all 6 MCP tool request structs (`FindPeerParams`,
-//! `ShareSessionParams`, `AskParams`, `ReplyParams`, `InboxParams`, `TicketStatusParams`).
+//! Enforces zero caller-session parameters on all MCP tool request structs (`FindPeerParams`,
+//! `ShareSessionParams`, `AskParams`, `ReplyParams`, `InboxParams`, `TicketStatusParams`,
+//! `ListenParams`) and live wake IPC params (`WaitParams`, `AckParams`).
 
 use std::collections::BTreeMap;
 
-use agentchat_policy::OwnerDecision;
+use agentchat_policy::{DoorbellKind, OwnerDecision};
 use agentchat_protocol::{
     AnsweringMode, ContentRef, HoldId, Intent, ParticipantId, Provenance, ReasonCode,
     SharedSessionId, TaskId, TaskState, ThreadId, Timestamp,
@@ -61,6 +62,10 @@ pub enum IpcMethod {
     McpInbox,
     #[serde(rename = "mcp.status")]
     McpStatus,
+    #[serde(rename = "mcp.wait")]
+    McpWait,
+    #[serde(rename = "mcp.ack")]
+    McpAck,
     #[serde(rename = "share.open")]
     ShareOpen,
     #[serde(rename = "share.revoke")]
@@ -93,6 +98,9 @@ pub const fn method_allowed(client: ClientKind, method: IpcMethod, is_tty: bool)
         },
         IpcMethod::McpFindPeer | IpcMethod::McpAsk | IpcMethod::McpInbox | IpcMethod::McpStatus => {
             matches!(client, ClientKind::McpShim | ClientKind::Cli)
+        }
+        IpcMethod::McpWait | IpcMethod::McpAck => {
+            matches!(client, ClientKind::McpShim | ClientKind::Hook)
         }
         IpcMethod::McpShareSession => match client {
             ClientKind::McpShim | ClientKind::Shell | ClientKind::View | ClientKind::Popup => true,
@@ -278,6 +286,10 @@ pub struct ShareSessionResult {
     pub share_url: String,
     pub mode: AnsweringMode,
     pub wakes_by_itself: bool,
+    #[serde(default)]
+    pub wake: WakePath,
+    #[serde(default)]
+    pub has_active_interest: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -309,6 +321,10 @@ pub struct AskResult {
     pub provenance: Option<Provenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<ReasonCode>,
+    #[serde(default)]
+    pub wake: WakePath,
+    #[serde(default)]
+    pub has_active_interest: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -324,6 +340,10 @@ pub struct ReplyResult {
     pub ticket: TaskId,
     pub state: TaskState,
     pub redactions: u32,
+    #[serde(default)]
+    pub wake: WakePath,
+    #[serde(default)]
+    pub has_active_interest: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -332,6 +352,8 @@ pub struct InboxParams {
     pub limit: Option<u32>,
     #[serde(default)]
     pub include_notes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<TaskId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -347,6 +369,10 @@ pub struct InboxItem {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct InboxResult {
     pub items: Vec<InboxItem>,
+    #[serde(default)]
+    pub wake: WakePath,
+    #[serde(default)]
+    pub has_active_interest: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -365,6 +391,97 @@ pub struct TicketStatusResult {
     pub provenance: Option<Provenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<ReasonCode>,
+}
+
+// --- Live MCP Wakeup Types (ZERO caller-session args — Law L9!) ---
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, TS,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenerKind {
+    /// Tool call held open by harness (SEP-2663 Task or client-backgrounded `listen`).
+    ToolResult,
+    /// Harness push channel (`notifications/claude/channel`). Daemon returns ZERO items (L6).
+    Channel,
+    /// Harness background hook process. Daemon returns ZERO items (L6).
+    HookRewake,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WakePath {
+    /// Native agent or enclosing host door wakes this session without model action.
+    Native,
+    /// Live MCP listener is currently parked or waking this session.
+    Listening,
+    /// No active wake path; messages wait in inbox until next turn.
+    #[default]
+    NextTurn,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(transparent)]
+pub struct DeliveryId(pub String);
+
+/// Tool parameter struct for MCP `listen` tool — ZERO caller-session args (Law L9).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ListenParams {
+    #[serde(default)]
+    pub include_notes: bool,
+}
+
+/// IPC params for `mcp.wait` — ZERO caller-session args (Law L9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct WaitParams {
+    /// Optional outbound ticket owned by the calling PID-bound endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<TaskId>,
+    pub kind: ListenerKind,
+    /// Requested wait seconds; clamped by daemon to `Limits::listen_max_s`.
+    pub max_wait_s: u32,
+    #[serde(default)]
+    pub include_notes: bool,
+}
+
+/// Daemon-authored wake line (`text` is strictly `Doorbell::render()`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct WakeNotice {
+    pub kind: DoorbellKind,
+    pub ticket: TaskId,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum WaitResult {
+    /// Ready to deliver. For `ToolResult`, `items` remain leased until `mcp.ack`.
+    /// For `Channel` / `HookRewake`, `items` is ALWAYS empty (Law L6).
+    Ready {
+        delivery: DeliveryId,
+        notices: Vec<WakeNotice>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        items: Vec<InboxItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<TicketStatusResult>,
+        #[serde(default)]
+        has_active_interest: bool,
+    },
+    /// `max_wait_s` elapsed with no event.
+    Timeout,
+    /// Endpoint has no active owner share and no open outbound ticket.
+    Idle,
+    /// Replaced by a newer listener of equal or higher priority.
+    Superseded,
+    /// Tainted-turn lease active; answer `ticket` with `reply` before listening again.
+    Busy { ticket: TaskId },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AckParams {
+    pub delivery: DeliveryId,
 }
 
 // --- Management / Human Surface / Hook Params ---
@@ -441,5 +558,61 @@ mod tests {
             IpcMethod::ApprovalDecide,
             true
         ));
+    }
+
+    #[test]
+    fn mcp_wait_and_ack_allowed_only_for_mcp_shim_and_hook() {
+        let all_clients = [
+            ClientKind::McpShim,
+            ClientKind::Cli,
+            ClientKind::Shell,
+            ClientKind::View,
+            ClientKind::Popup,
+            ClientKind::Hook,
+        ];
+        for method in [IpcMethod::McpWait, IpcMethod::McpAck] {
+            for client in all_clients {
+                let expected = matches!(client, ClientKind::McpShim | ClientKind::Hook);
+                assert_eq!(
+                    method_allowed(client, method, false),
+                    expected,
+                    "{client:?} non-tty {method:?}"
+                );
+                assert_eq!(
+                    method_allowed(client, method, true),
+                    expected,
+                    "{client:?} tty {method:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn live_wake_param_schemas_have_zero_caller_session_fields() {
+        let forbidden = [
+            "session",
+            "endpoint",
+            "caller",
+            "pid",
+            "from_session",
+            "source_session",
+            "endpoint_id",
+        ];
+        for (name, schema) in [
+            ("WaitParams", schemars::schema_for!(WaitParams)),
+            ("AckParams", schemars::schema_for!(AckParams)),
+            ("ListenParams", schemars::schema_for!(ListenParams)),
+        ] {
+            let val = serde_json::to_value(schema).unwrap_or_default();
+            if let Some(props) = val.get("properties").and_then(|v| v.as_object()) {
+                for key in props.keys() {
+                    let lower = key.to_ascii_lowercase();
+                    assert!(
+                        !forbidden.iter().any(|bad| lower == *bad),
+                        "{name} must not carry caller-session field `{key}`"
+                    );
+                }
+            }
+        }
     }
 }

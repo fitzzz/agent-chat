@@ -25,7 +25,6 @@ agentchat-connector-claude-code.workspace = true
 agentchat-connector-codex.workspace = true
 agentchat-connector-herdr.workspace = true
 agentchat-connector-host.workspace = true
-agentchat-connector-mcp-baseline.workspace = true
 agentchat-connector-opencode.workspace = true
 agentchat-connector-paseo.workspace = true
 agentchat-connector-t3code.workspace = true

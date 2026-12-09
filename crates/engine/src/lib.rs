@@ -32,6 +32,7 @@ pub mod settings;
 pub mod share;
 pub mod tripwire;
 pub mod view;
+pub mod wait;
 
 use core::fmt;
 use std::path::Path;
@@ -52,7 +53,7 @@ use zeroize::Zeroizing;
 
 pub use cookie::IpcCookie;
 pub use doctor::DoctorReport;
-pub use engine::{Caller, ChangeOrigin, Engine, EngineError, Ticket};
+pub use engine::{Caller, ChangeOrigin, ConnId, Engine, EngineError, Ticket};
 pub use identity::LocalIdentity;
 pub use ipc::IpcServer;
 

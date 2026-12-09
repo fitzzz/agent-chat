@@ -1,3 +1,0 @@
-{"scenario":"busy_queue_no_interrupt","op":"ring","session":"mcp-1","expect":{"outcome":"queued"}}
-# Pull-only: never typed into the tool, whatever its state; the agent pulls `inbox` itself.
-{"door":"mcp_pull","method":"notify.request","params":{"session":"mcp-1","text":"${DOORBELL}"},"result":{}}
