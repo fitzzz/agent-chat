@@ -875,9 +875,27 @@ impl World {
     pub async fn node_with(
         &self,
         name: &str,
+        cfg: DaemonConfig,
+        m1: Option<ScriptedAnswerer>,
+        m2: Option<ScriptedAnswerer>,
+    ) -> Node {
+        self.node_with_root(
+            name,
+            cfg,
+            m1,
+            m2,
+            PathBuf::from("/nonexistent/agentchat-test"),
+        )
+        .await
+    }
+
+    pub async fn node_with_root(
+        &self,
+        name: &str,
         mut cfg: DaemonConfig,
         m1: Option<ScriptedAnswerer>,
         m2: Option<ScriptedAnswerer>,
+        paths_root: PathBuf,
     ) -> Node {
         let seed = self.seed.fetch_add(17, Ordering::SeqCst);
         let ids = IdGen::new(self.clock.clone(), Arc::new(SeededEntropy::new(seed)));
@@ -945,6 +963,123 @@ impl World {
         let store = Arc::new(InMemoryStore::new());
         let mut node = Node {
             name: name.to_string(),
+            engine: Engine::new(
+                dummy_parts_with_root(
+                    self, &secrets, &presence, &store, &link, &endpoints, &m1, &m2, &directory,
+                    seed, paths_root,
+                ),
+                cfg.clone(),
+                identity,
+            ),
+            addr,
+            store,
+            endpoints,
+            link,
+            sim,
+            secrets,
+            presence,
+            m1,
+            m2,
+            endpoint,
+            bg: CancellationToken::new(),
+            cfg,
+            directory,
+        };
+        node.start();
+        node
+    }
+
+    /// Creates a node enrolled as a specific device under an existing (or new) participant so
+    /// tests can exercise multi-device same-user discovery and routing.
+    pub async fn node_device(
+        &self,
+        participant: ParticipantId,
+        handle: &str,
+        display_name: &str,
+        device_name: &str,
+        last_seen_at: Timestamp,
+        m1: Option<ScriptedAnswerer>,
+    ) -> Node {
+        let mut cfg = DaemonConfig::default();
+        let seed = self.seed.fetch_add(17, Ordering::SeqCst);
+        let ids = IdGen::new(self.clock.clone(), Arc::new(SeededEntropy::new(seed)));
+        let secrets = Arc::new(FakeSecretStore::default());
+        let identity = LocalIdentity::load_or_create(secrets.as_ref(), &ids, display_name)
+            .await
+            .unwrap();
+        let device_id = identity.me().device;
+        identity
+            .apply_enrollment(
+                secrets.as_ref(),
+                participant.clone(),
+                device_id.clone(),
+                display_name,
+            )
+            .await
+            .unwrap();
+        let addr = identity.me();
+        let keys = identity.public_keys();
+        {
+            let mut team = self.team.lock();
+            let rec = DeviceRecord {
+                id: device_id,
+                name: device_name.to_string(),
+                os: "linux".into(),
+                keys: keys.clone(),
+                transport_key: None,
+                direct_candidates: Vec::new(),
+                last_seen_at,
+                revoked: false,
+            };
+            if let Some(p) = team.participants.iter_mut().find(|p| p.id == participant) {
+                p.devices.push(rec);
+            } else {
+                team.participants.push(DirectoryParticipant {
+                    id: participant,
+                    handle: handle.to_string(),
+                    display_name: display_name.to_string(),
+                    online: true,
+                    devices: vec![rec],
+                });
+            }
+        }
+        let sim = self.net.attach(addr.clone(), LinkKind::Relay);
+        let link = Arc::new(TapLink {
+            inner: sim.clone(),
+            fail_sends: AtomicBool::new(false),
+            reject_sends_with: Mutex::new(None),
+            sent: Mutex::new(Vec::new()),
+            event_log: Some(self.team.clone()),
+        });
+        let endpoint = EndpointId(format!("ep-{}", device_name.to_lowercase()));
+        let endpoints = Arc::new(RecordingEndpoints::new(&endpoint.0, device_name));
+        let m1 = Arc::new(m1.unwrap_or_else(|| {
+            ScriptedAnswerer::new(
+                AnsweringMode::SharedContextOnly,
+                "Reply from device.",
+                false,
+            )
+        }));
+        let m2 = Arc::new(ScriptedAnswerer::new(
+            AnsweringMode::ReadOnlySideHelper,
+            "Helper reply from device.",
+            true,
+        ));
+        let presence = Arc::new(Presence {
+            verified: AtomicBool::new(true),
+            asked: AtomicUsize::new(0),
+        });
+        cfg.display_name = display_name.to_string();
+        cfg.server_url = Some("https://chat.test".into());
+        let directory = NodeDirectory {
+            team: self.team.clone(),
+            me: addr.clone(),
+            display: display_name.to_string(),
+            keys,
+        };
+        let store = Arc::new(InMemoryStore::new());
+        let mut node = Node {
+            name: device_name.to_string(),
             engine: Engine::new(
                 dummy_parts(
                     self, &secrets, &presence, &store, &link, &endpoints, &m1, &m2, &directory,
@@ -1019,8 +1154,36 @@ fn dummy_parts(
     directory: &NodeDirectory,
     seed: u64,
 ) -> DaemonParts {
-    let mut platform: DaemonPlatform =
-        agentchat_testkit::fake_daemon_platform(PathBuf::from("/nonexistent/agentchat-test"));
+    dummy_parts_with_root(
+        world,
+        secrets,
+        presence,
+        store,
+        link,
+        endpoints,
+        m1,
+        m2,
+        directory,
+        seed,
+        PathBuf::from("/nonexistent/agentchat-test"),
+    )
+}
+
+#[allow(clippy::too_many_arguments, reason = "test wiring helper")]
+fn dummy_parts_with_root(
+    world: &World,
+    secrets: &Arc<FakeSecretStore>,
+    presence: &Arc<Presence>,
+    store: &Arc<InMemoryStore>,
+    link: &Arc<TapLink>,
+    endpoints: &Arc<RecordingEndpoints>,
+    m1: &Arc<ScriptedAnswerer>,
+    m2: &Arc<ScriptedAnswerer>,
+    directory: &NodeDirectory,
+    seed: u64,
+    paths_root: PathBuf,
+) -> DaemonParts {
+    let mut platform: DaemonPlatform = agentchat_testkit::fake_daemon_platform(paths_root);
     platform.secrets = secrets.clone() as Arc<dyn SecretStore>;
     platform.presence = presence.clone();
     DaemonParts {

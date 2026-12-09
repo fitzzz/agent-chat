@@ -224,12 +224,33 @@ pub struct FindPeerParams {
     pub query: String,
 }
 
+/// Active (non-revoked) computer/device linked to a participant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct PeerDeviceSummary {
+    pub name: String,
+    pub os: String,
+    pub online: bool,
+}
+
+/// Accepted shared session belonging to a participant that this device can `ask`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct PeerSharedSessionSummary {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    pub session: SharedSessionId,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct PeerSummary {
     pub participant: ParticipantId,
     pub handle: String,
     pub display_name: String,
     pub online: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<PeerDeviceSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_sessions: Vec<PeerSharedSessionSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]

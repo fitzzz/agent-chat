@@ -58,15 +58,23 @@ NDJSON JSON-RPC 2.0 (one object per line, 1 MiB frames) over the daemon endpoint
 ## Desktop shell (`crates/shell`)
 
 `run_shell(ShellPlatform, ShellConfig, CancellationToken)` connects, handshakes as `shell`, subscribes
-to `tray` (all screens when the bridge is on), and reconnects every 2 s while showing an offline
-placeholder. `projection.rs` maps `TrayView` to `TrayModel` (header, up to five request submenus with
-their choices and `Review…`, setting-request submenus, shared-session submenus with mode toggles and
-`Stop sharing`, the presenter's tray actions, `Quit tray`) plus a menu-id → target table.
-`alerts.rs` shows one notification per new hold (`Review`, `Decline`, and `Shared files only` only for
-non-risky questions; risky ones are urgent), maps buttons to the hold's *current* tokens, and withdraws
-notifications for holds resolved anywhere. Left click opens the first waiting request (else sessions).
-Review popups receive `runtime_dir/popups/<hold>.token`; without that file the CLI falls back to TTY +
-confirmation code.
+to `tray` and `activity` (all five screens when the bridge is on), and reconnects every 2 s while
+showing an offline placeholder. `projection.rs` maps `TrayView` to `TrayModel` (header, up to five
+request submenus with their choices and `Review…`, setting-request submenus, shared-session submenus
+with mode toggles and `Stop sharing`, the presenter's tray actions, `Quit tray`) plus a menu-id →
+target table. `alerts.rs` shows one notification per new hold (`Review`, `Decline`, and `Shared files
+only` only for non-risky questions; risky ones are urgent), maps buttons to the hold's *current*
+tokens, withdraws notifications for holds resolved anywhere, and emits non-urgent, content-free
+desktop toasts for newly arrived replies (`<Peer> replied on <session>`) and completed agent answers
+(`Your agent answered <Peer> on <session>`) without replaying historical items on subscribe or
+reconnect. Tray hosts honor `ItemIsMenu` / `MENU_ON_ACTIVATE` so plain left-clicks open the native
+tray menu; hosts that still emit `TrayEvent::Activated` dispatch `ViewIntent::OpenWeb { path: "/" }`
+and open the web portal (or setup if unconfigured) instead of dumping terminal sessions. Dispatching
+`ViewIntent::OpenWeb` (including the presenter's `"Open web dashboard"` token) opens the returned
+`http(s)` URL in the browser. Clicking `Review…` (or a hold notification body) first dispatches
+`ViewIntent::Open { screen: Approvals }` so the daemon refreshes the single-use `0600` popup token at
+`runtime_dir/popups/<hold>.token` before launching `agentchat review` without a 6-digit code prompt;
+without that file the CLI still falls back to TTY + confirmation code.
 
 ### Loopback View bridge (optional, `agentchat-tray --ui-bridge`)
 

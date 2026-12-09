@@ -105,7 +105,8 @@ pub async fn find_by_public_id(public_id: &str) -> laravel::Result<Option<UserRo
     .await
 }
 
-/// Directory search over handle and display name (case-insensitive prefix/substring match).
+/// Directory search over handle, display name, and active device names
+/// (case-insensitive prefix/substring match).
 pub async fn search(query: &str, limit: i64) -> laravel::Result<Vec<UserRow>> {
     let needle = format!(
         "%{}%",
@@ -118,7 +119,14 @@ pub async fn search(query: &str, limit: i64) -> laravel::Result<Vec<UserRow>> {
     );
     db::query!(
         "SELECT id, public_id, handle, name, email, password, created_at FROM users \
-         WHERE LOWER(handle) LIKE {needle} ESCAPE '!' OR LOWER(name) LIKE {needle} ESCAPE '!' \
+         WHERE LOWER(handle) LIKE {needle} ESCAPE '!' \
+            OR LOWER(name) LIKE {needle} ESCAPE '!' \
+            OR EXISTS ( \
+                SELECT 1 FROM devices d \
+                WHERE d.user_id = users.id \
+                  AND d.revoked_at IS NULL \
+                  AND LOWER(d.name) LIKE {needle} ESCAPE '!' \
+            ) \
          ORDER BY handle LIMIT {limit}"
     )
     .select_as()

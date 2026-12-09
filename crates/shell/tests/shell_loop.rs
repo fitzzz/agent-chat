@@ -21,7 +21,7 @@ use agentchat_shell::bridge::BridgeInfo;
 use agentchat_shell::client::read_frame;
 use agentchat_shell::{ShellConfig, run_shell};
 use agentchat_testkit::{FakeLifecycle, FakeLocalIpc, FakePaths};
-use agentchat_viewmodel::{ScreenState, TrayView, ViewIntent, ViewSnapshot};
+use agentchat_viewmodel::{Screen, ScreenState, TrayView, ViewIntent, ViewSnapshot};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -244,11 +244,15 @@ impl FakeDaemon {
         self.reply(sub.id, subscribe_result).await;
     }
 
-    async fn expect_dispatch(&mut self) -> ViewIntent {
+    async fn expect_dispatch_with(&mut self, result: Value) -> ViewIntent {
         let req = self.next_request().await;
         assert_eq!(req.method, "view.dispatch");
-        self.reply(req.id, json!({ "accepted": true })).await;
+        self.reply(req.id, result).await;
         serde_json::from_value(req.params["intent"].clone()).unwrap()
+    }
+
+    async fn expect_dispatch(&mut self) -> ViewIntent {
+        self.expect_dispatch_with(json!({ "accepted": true })).await
     }
 }
 
@@ -291,7 +295,7 @@ async fn tray_and_notifications_follow_snapshots_and_clicks_dispatch_tokens() {
     let shell = tokio::spawn(run_shell(h.platform.clone(), config(), shutdown.clone()));
 
     let mut daemon = FakeDaemon::new(listener.accept().await.unwrap());
-    daemon.handshake(1).await;
+    daemon.handshake(2).await;
 
     let needs_you = fixture("tray-needs-you");
     let view = tray_view(&needs_you);
@@ -393,18 +397,39 @@ async fn tray_and_notifications_follow_snapshots_and_clicks_dispatch_tokens() {
         other => panic!("unexpected intent {other:?}"),
     }
 
-    // Review opens the popup surface for that hold; left click opens the first waiting card.
+    // Review refreshes popup tokens via `Open(Approvals)` then opens the popup surface for that
+    // hold; plain left-click `Activated` opens the web portal (never a raw terminal session dump).
     let review = find_id(&model.items, "Review…").unwrap();
     tray_events
         .send(TrayEvent::MenuAction { id: review })
         .await
         .unwrap();
+    assert_eq!(
+        daemon.expect_dispatch().await,
+        ViewIntent::Open {
+            screen: Screen::Approvals,
+        }
+    );
     tray_events.send(TrayEvent::Activated).await.unwrap();
+    assert_eq!(
+        daemon
+            .expect_dispatch_with(json!({ "url": "https://chat.example.com/" }))
+            .await,
+        ViewIntent::OpenWeb {
+            path: "/".to_string(),
+        }
+    );
     eventually("surfaces", || h.surfaces.opened.lock().unwrap().len() == 2).await;
     assert!(matches!(
         &h.surfaces.opened.lock().unwrap()[0],
         SurfaceRequest::Approval { hold, .. } if *hold == view.waiting[0].hold
     ));
+    assert_eq!(
+        h.surfaces.opened.lock().unwrap()[1],
+        SurfaceRequest::Web {
+            url: "https://chat.example.com/".to_string(),
+        }
+    );
 
     // Resolved holds are withdrawn everywhere.
     daemon.push(&fixture("tray-idle")).await;
@@ -456,7 +481,7 @@ async fn shows_offline_then_reconnects() {
             .unwrap()
             .unwrap(),
     );
-    daemon.handshake(1).await;
+    daemon.handshake(2).await;
     daemon.push(&fixture("tray-paused")).await;
     eventually("paused icon", || {
         h.tray
@@ -622,7 +647,7 @@ async fn initial_subscribe_snapshots_envelope_renders_before_any_push() {
     let needs_you = fixture("tray-needs-you");
     // Reply with canonical daemon `{ "snapshots": [...] }` and send NO push notifications.
     daemon
-        .handshake_with(1, json!({ "snapshots": [&needs_you] }))
+        .handshake_with(2, json!({ "snapshots": [&needs_you] }))
         .await;
 
     eventually("initial needs-you model from view.subscribe", || {
@@ -640,6 +665,91 @@ async fn initial_subscribe_snapshots_envelope_renders_before_any_push() {
         h.notifier.shown.lock().unwrap().len() == 2
     })
     .await;
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), shell)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activity_toasts_fire_for_new_replies_and_answers_without_replaying_history() {
+    let h = harness();
+    let listener = h.ipc.bind(ENDPOINT).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let shell = tokio::spawn(run_shell(h.platform.clone(), config(), shutdown.clone()));
+
+    let mut daemon = FakeDaemon::new(listener.accept().await.unwrap());
+    let initial_activity: ViewSnapshot = serde_json::from_value(json!({
+        "v": 1,
+        "rev": 1,
+        "screen": "activity",
+        "state": {
+            "items": [{
+                "summary": "Fitz replied on old-session",
+                "peer_display": "Fitz",
+                "redactions": 0,
+                "at": 1_000
+            }],
+            "paused": false
+        }
+    }))
+    .unwrap();
+    daemon
+        .handshake_with(
+            2,
+            json!({ "snapshots": [&fixture("tray-idle"), &initial_activity] }),
+        )
+        .await;
+
+    // Historical item in the initial subscribe snapshot must NOT toast.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(h.notifier.shown.lock().unwrap().is_empty());
+
+    // New reply + new agent answer emit clean, content-free toasts.
+    let updated_activity: ViewSnapshot = serde_json::from_value(json!({
+        "v": 1,
+        "rev": 2,
+        "screen": "activity",
+        "state": {
+            "items": [
+                {
+                    "summary": "Your agent answered Fitz on agent-chat",
+                    "peer_display": "Fitz",
+                    "redactions": 0,
+                    "at": 3_000
+                },
+                {
+                    "summary": "Fitz replied on agent-chat",
+                    "peer_display": "Fitz",
+                    "redactions": 0,
+                    "at": 2_000
+                },
+                {
+                    "summary": "Fitz replied on old-session",
+                    "peer_display": "Fitz",
+                    "redactions": 0,
+                    "at": 1_000
+                }
+            ],
+            "paused": false
+        }
+    }))
+    .unwrap();
+    daemon.push(&updated_activity).await;
+    eventually("two activity toasts", || {
+        h.notifier.shown.lock().unwrap().len() == 2
+    })
+    .await;
+    let shown = h.notifier.shown.lock().unwrap().clone();
+    assert_eq!(shown[0].title, "Fitz replied on agent-chat");
+    assert!(!shown[0].urgent);
+    assert!(shown[0].actions.is_empty());
+    assert_eq!(shown[1].title, "Your agent answered Fitz on agent-chat");
+    assert!(!shown[1].urgent);
+    assert!(shown[1].actions.is_empty());
 
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(2), shell)

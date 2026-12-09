@@ -113,7 +113,7 @@ impl AgentChatMcp {
     }
 
     #[tool(
-        description = "Find a teammate (and their agent) by name or handle. Returns matching people and whether they are online."
+        description = "Find teammates, their linked computers, and accepted shared sessions by name, handle, computer name, or session title. Pass an empty query \"\" to list everyone along with their devices and accepted shared sessions."
     )]
     async fn find_peer(
         &self,
@@ -144,7 +144,7 @@ impl AgentChatMcp {
     }
 
     #[tool(
-        description = "Ask a teammate's shared session a question. Returns a ticket immediately; read the answer later with `status` or `inbox`. Set wait_s (max 25) to wait briefly for a fast answer."
+        description = "Ask a teammate's accepted shared session a question. Target `peer` by handle, display name, computer name (e.g. `office-pc`), `handle/device`, or shared session title. Returns a ticket immediately; read the answer later with `status` or `inbox`. Set wait_s (max 25) to wait briefly for a fast answer."
     )]
     async fn ask(
         &self,

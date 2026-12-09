@@ -116,6 +116,7 @@ impl Engine {
         let (from, grant, body) = (h.from.clone(), h.grant.clone(), h.body.clone());
         let reason = entry.display_reason;
         let session = entry.session.clone();
+        self.write_hold_popup_token(&id);
         self.inner
             .views
             .emit(&DomainEvent::HoldAdded(entry.card.clone()));
@@ -262,6 +263,7 @@ impl Engine {
                         waiting: 0,
                         live_approved: false,
                     };
+                    self.write_hold_popup_token(&id);
                     self.inner
                         .views
                         .emit(&DomainEvent::HoldAdded(entry.card.clone()));
@@ -377,6 +379,7 @@ impl Engine {
             return self.send_edited_reply(hold, entry, edited_reply).await;
         }
         let _ = self.inner.store.hold_take(hold).await;
+        self.clear_hold_popup_token(hold);
         self.inner
             .views
             .emit(&DomainEvent::HoldResolved { hold: hold.clone() });
@@ -599,6 +602,7 @@ impl Engine {
         match self.send_body(&from, &grant, reply, false).await {
             Ok(SendOutcome::Sent { redactions, .. }) => {
                 let _ = self.inner.store.hold_take(hold).await;
+                self.clear_hold_popup_token(hold);
                 self.inner
                     .views
                     .emit(&DomainEvent::HoldResolved { hold: hold.clone() });

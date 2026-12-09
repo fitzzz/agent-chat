@@ -355,6 +355,7 @@ pub async fn build_worker_runtime(
 /// Composed daemon parts plus resolved configuration defaults (saved server URL, local secrets).
 pub struct ComposedDaemon {
     pub parts: DaemonParts,
+    pub direct_link: Option<Arc<IrohLink>>,
     pub configured_server_url: Option<String>,
     pub local_secrets: Vec<NamedSecret>,
 }
@@ -453,13 +454,15 @@ pub async fn compose(
     let transport_key =
         load_or_create_key(platform.secrets.as_ref(), TRANSPORT_KEY, entropy.as_ref()).await?;
     let allowlist = PeerAllowlist::new();
-    let direct: Option<Arc<dyn Link>> = match IrohLink::bind(transport_key, allowlist).await {
+    let direct_link: Option<Arc<IrohLink>> = match IrohLink::bind(transport_key, allowlist).await {
         Ok(link) => Some(Arc::new(link)),
         Err(e) => {
             tracing::warn!(error = %e, "office-LAN direct link unavailable; relay only");
             None
         }
     };
+    let direct: Option<Arc<dyn Link>> =
+        direct_link.as_ref().map(|l| Arc::clone(l) as Arc<dyn Link>);
     let link: Arc<dyn Link> = Arc::new(HybridRouter::new(
         direct,
         relay,
@@ -498,6 +501,7 @@ pub async fn compose(
             endpoints,
             answerers,
         },
+        direct_link,
         configured_server_url,
         local_secrets,
     })
@@ -557,9 +561,14 @@ pub async fn run(
         local_secrets: composed.local_secrets,
         ..DaemonConfig::default()
     };
-    Daemon::run(composed.parts, cfg, shutdown)
+    let direct_link = composed.direct_link;
+    let res = Daemon::run(composed.parts, cfg, shutdown)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    if let Some(iroh) = direct_link {
+        iroh.close().await;
+    }
+    res
 }
 
 #[cfg(test)]

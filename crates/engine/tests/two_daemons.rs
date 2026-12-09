@@ -3129,3 +3129,455 @@ async fn audit_append_failure_fails_closed_on_outbound_and_inbound() {
     assert_eq!(rec.resumed_envelopes, 1);
     assert_eq!(alice.pending_holds().len(), 1);
 }
+
+#[tokio::test]
+async fn find_peer_and_ask_match_computer_names_and_shared_sessions_across_multi_device_same_user()
+{
+    let w = World::new();
+    let fitz_id = agentchat_protocol::ParticipantId::from_timestamp_and_random(T0, [81; 10]);
+    let threadripper = w
+        .node_device(
+            fitz_id.clone(),
+            "fitz",
+            "Fitz",
+            "workstation",
+            Timestamp(T0),
+            None,
+        )
+        .await;
+    let office = w
+        .node_device(
+            fitz_id.clone(),
+            "fitz",
+            "Fitz",
+            "office-pc",
+            Timestamp(T0),
+            Some(ScriptedAnswerer::new(
+                AnsweringMode::SharedContextOnly,
+                "Reply from office-pc.",
+                false,
+            )),
+        )
+        .await;
+    let zenbook = w
+        .node_device(
+            fitz_id.clone(),
+            "fitz",
+            "Fitz",
+            "travel-laptop",
+            Timestamp(T0 - 300_000), // 5 minutes stale -> offline (> 90s server window)
+            Some(ScriptedAnswerer::new(
+                AnsweringMode::SharedContextOnly,
+                "Reply from travel-laptop.",
+                false,
+            )),
+        )
+        .await;
+
+    // Office shares "agent-chat"; Zenbook shares "notes" AFTER Office so Zenbook is newest.
+    let office_share = office
+        .engine
+        .share_session(
+            &office.me_mcp(),
+            ShareSessionParams {
+                mode: Some(AnsweringMode::SharedContextOnly),
+                title: Some("agent-chat".into()),
+                shared_paths: vec![],
+                ttl_s: None,
+                for_participant: None,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = threadripper
+        .engine
+        .open_share(&office_share.share_url)
+        .await
+        .unwrap();
+    for _ in 0..300 {
+        if threadripper
+            .store
+            .list_received_shares()
+            .await
+            .unwrap()
+            .len()
+            == 1
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        threadripper
+            .store
+            .list_received_shares()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let zenbook_share = zenbook
+        .engine
+        .share_session(
+            &zenbook.me_mcp(),
+            ShareSessionParams {
+                mode: Some(AnsweringMode::SharedContextOnly),
+                title: Some("notes".into()),
+                shared_paths: vec![],
+                ttl_s: None,
+                for_participant: None,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = threadripper
+        .engine
+        .open_share(&zenbook_share.share_url)
+        .await
+        .unwrap();
+    for _ in 0..300 {
+        if threadripper
+            .store
+            .list_received_shares()
+            .await
+            .unwrap()
+            .len()
+            == 2
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        threadripper
+            .store
+            .list_received_shares()
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 1. Empty query lists self (when other devices exist), excludes own device, shows per-device
+    //    online status, and lists accepted shared sessions with their owning computer name.
+    let all = threadripper.engine.find_peer("").await.unwrap();
+    assert_eq!(all.peers.len(), 1);
+    let fitz = &all.peers[0];
+    assert_eq!(fitz.handle, "fitz");
+    assert!(fitz.online, "office-pc is online");
+    let dev_names: Vec<(&str, bool)> = fitz
+        .devices
+        .iter()
+        .map(|d| (d.name.as_str(), d.online))
+        .collect();
+    assert_eq!(
+        dev_names,
+        vec![("office-pc", true), ("travel-laptop", false)]
+    );
+    assert_eq!(fitz.shared_sessions.len(), 2);
+    assert!(
+        fitz.shared_sessions
+            .iter()
+            .any(|s| s.title == "agent-chat" && s.device.as_deref() == Some("office-pc"))
+    );
+    assert!(
+        fitz.shared_sessions
+            .iter()
+            .any(|s| s.title == "notes" && s.device.as_deref() == Some("travel-laptop"))
+    );
+
+    // 2. Queries by computer name, session title, handle/device, and multi-token match all work.
+    assert_eq!(
+        threadripper
+            .engine
+            .find_peer("office-pc")
+            .await
+            .unwrap()
+            .peers
+            .len(),
+        1
+    );
+    assert_eq!(
+        threadripper
+            .engine
+            .find_peer("agent-chat")
+            .await
+            .unwrap()
+            .peers
+            .len(),
+        1
+    );
+    assert_eq!(
+        threadripper
+            .engine
+            .find_peer("fitz office")
+            .await
+            .unwrap()
+            .peers
+            .len(),
+        1
+    );
+    assert!(
+        threadripper
+            .engine
+            .find_peer("nonexistent-machine")
+            .await
+            .unwrap()
+            .peers
+            .is_empty()
+    );
+
+    // 3. `ask` routes to `office-pc` by computer name or `fitz/office-pc` even though
+    //    `travel-laptop`'s share was redeemed more recently!
+    for target in [
+        "office-pc",
+        "fitz/office-pc",
+        "office-pc/agent-chat",
+    ] {
+        let res = threadripper
+            .engine
+            .ask(
+                &threadripper.me_mcp(),
+                AskParams {
+                    peer: target.into(),
+                    text: format!("ping {target}"),
+                    intent: Intent::Ask,
+                    thread: None,
+                    refs: vec![],
+                    wait_s: Some(5),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.state, TaskState::Completed, "target={target}");
+        assert_eq!(
+            res.reply_text.as_deref(),
+            Some("Reply from office-pc."),
+            "target={target}"
+        );
+    }
+
+    // 4. Targeting `notes` or `zenbook` routes to `travel-laptop`.
+    let res_zen = threadripper
+        .engine
+        .ask(
+            &threadripper.me_mcp(),
+            AskParams {
+                peer: "notes".into(),
+                text: "ping zen".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: Some(5),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_zen.state, TaskState::Completed);
+    assert_eq!(
+        res_zen.reply_text.as_deref(),
+        Some("Reply from travel-laptop.")
+    );
+
+    // 5. Empty peer target is rejected.
+    let err = threadripper
+        .engine
+        .ask(
+            &threadripper.me_mcp(),
+            AskParams {
+                peer: "   ".into(),
+                text: "ping".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("open a share link first"));
+}
+
+#[tokio::test]
+async fn popup_token_lifecycle_and_content_free_reply_and_answer_activity_toasts() {
+    let w = World::new();
+    let popup_root =
+        std::env::temp_dir().join(format!("agentchat-popup-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&popup_root);
+    let written_tokens: Arc<std::sync::Mutex<Vec<(std::path::PathBuf, String)>>> = Arc::default();
+    let recorded = Arc::clone(&written_tokens);
+    let cfg = DaemonConfig {
+        write_private_file: Some(Arc::new(move |path, bytes| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+            recorded.lock().unwrap().push((
+                path.to_path_buf(),
+                String::from_utf8_lossy(bytes).trim().to_string(),
+            ));
+            Ok(())
+        })),
+        ..DaemonConfig::default()
+    };
+    let alice = w
+        .node_with_root("Alice", cfg, None, None, popup_root.clone())
+        .await;
+    let bob = w.node("Bob").await;
+
+    // 1. Hold registration writes a one-time popup token file at `<runtime_dir>/popups/<hold>.token`.
+    let share = share_between(&alice, &bob, Some(AnsweringMode::AskMeFirst)).await;
+    let asked = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            AskParams {
+                peer: share.title.clone(),
+                text: "SECRET_BODY_DO_NOT_LEAK".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(eventually(3_000, || !alice.engine.pending_holds().is_empty()).await);
+    let (hold_id, _, _) = alice.engine.pending_holds().remove(0);
+
+    let (token_path, first_token) = {
+        let writes = written_tokens.lock().unwrap();
+        assert_eq!(writes.len(), 1, "hold registration must write popup token");
+        writes[0].clone()
+    };
+    assert!(token_path.ends_with(format!("popups/{hold_id}.token")));
+    assert!(!first_token.is_empty());
+    assert!(token_path.exists());
+
+    // Re-minting via `ViewIntent::Open { screen: Approvals }` writes a fresh token for Shell.
+    let _ = std::fs::remove_file(&token_path);
+    let shell_caller = Caller {
+        kind: ClientKind::Shell,
+        endpoint: None,
+        tty: false,
+    };
+    alice
+        .engine
+        .dispatch_view_intent(
+            &shell_caller,
+            agentchat_viewmodel::ViewIntent::Open {
+                screen: agentchat_viewmodel::Screen::Approvals,
+            },
+        )
+        .await
+        .unwrap();
+    let second_token = {
+        let writes = written_tokens.lock().unwrap();
+        assert_eq!(writes.len(), 2, "Open(Approvals) must refresh popup token");
+        assert_eq!(writes[1].0, token_path);
+        writes[1].1.clone()
+    };
+    assert_ne!(first_token, second_token);
+    assert!(token_path.exists());
+
+    // 2. Approving for the live session removes the unused popup token file, lets Alice's agent
+    //    reply, and emits content-free activity items on BOTH Alice and Bob.
+    alice
+        .engine
+        .decide(
+            &Node::shell(),
+            &hold_id,
+            OwnerDecision::ApproveLive,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !token_path.exists(),
+        "resolving a hold must delete its unused popup token file"
+    );
+    let inbox = alice.engine.inbox(
+        &alice.me_mcp(),
+        &InboxParams {
+            limit: None,
+            include_notes: false,
+        },
+    );
+    assert_eq!(inbox.items.len(), 1);
+    alice
+        .engine
+        .reply(
+            &alice.me_mcp(),
+            ReplyParams {
+                ticket: inbox.items[0].ticket.clone(),
+                text: "PRIVATE_ANSWER_BODY_TEXT".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Alice records "Your agent answered Bob on ..." with ZERO answer body text.
+    let alice_activity = match alice
+        .engine
+        .views()
+        .snapshot(agentchat_viewmodel::Screen::Activity)
+        .state
+    {
+        agentchat_viewmodel::ScreenState::Activity(v) => v,
+        other => panic!("expected Activity, got {other:?}"),
+    };
+    assert!(
+        alice_activity
+            .items
+            .iter()
+            .any(|i| i.summary.starts_with("Your agent answered Bob on ")),
+        "items={:?}",
+        alice_activity.items
+    );
+    assert!(
+        alice_activity
+            .items
+            .iter()
+            .all(|i| !i.summary.contains("PRIVATE_ANSWER_BODY_TEXT")
+                && !i.summary.contains("SECRET_BODY_DO_NOT_LEAK")),
+        "activity must never include untrusted peer or reply body text"
+    );
+
+    // Bob receives the reply and records "Alice replied on ..." with ZERO reply body text.
+    assert!(
+        eventually(3_000, || {
+            bob.engine
+                .ticket(&asked.ticket)
+                .is_some_and(|t| t.state == TaskState::Completed)
+        })
+        .await
+    );
+    let bob_activity = match bob
+        .engine
+        .views()
+        .snapshot(agentchat_viewmodel::Screen::Activity)
+        .state
+    {
+        agentchat_viewmodel::ScreenState::Activity(v) => v,
+        other => panic!("expected Activity, got {other:?}"),
+    };
+    assert!(
+        bob_activity
+            .items
+            .iter()
+            .any(|i| i.summary.starts_with("Alice replied on ")),
+        "items={:?}",
+        bob_activity.items
+    );
+    assert!(
+        bob_activity
+            .items
+            .iter()
+            .all(|i| !i.summary.contains("PRIVATE_ANSWER_BODY_TEXT")),
+        "reply activity must never include untrusted peer text"
+    );
+    let _ = std::fs::remove_dir_all(&popup_root);
+}

@@ -876,12 +876,18 @@ impl Engine {
             .task_set(&task, TaskState::Completed, None, Some(&d.sanitized_text))
             .await;
         self.bump();
+        let (from_display, _, trust_label) = self.peer_trust_label(&d.from).await;
+        let label = self.received_title(thread_label.as_ref()).await;
+        self.record_local_activity(
+            format!("{from_display} replied on {label}"),
+            Some(from_display.clone()),
+            reply.provenance.mode,
+            reply.provenance.redactions,
+        );
         if waiting > 0 {
             // An `ask(wait_s)` call returns the reply inline; no wake needed.
             return;
         }
-        let (from_display, _, trust_label) = self.peer_trust_label(&d.from).await;
-        let label = self.received_title(thread_label.as_ref()).await;
         self.state().inbox.push(InboxEntry {
             endpoint: endpoint.clone(),
             item: InboxItem {

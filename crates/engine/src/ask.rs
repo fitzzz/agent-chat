@@ -3,20 +3,32 @@
 //! None of these accept a caller-supplied session: the caller's endpoint comes from the IPC
 //! handshake (kernel PID binding, Law L9).
 
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use agentchat_ipc_contract::{
-    AskParams, AskResult, ClientKind, FindPeerResult, InboxParams, InboxResult, PeerSummary,
-    ReplyParams, ReplyResult, TicketStatusParams, TicketStatusResult,
+    AskParams, AskResult, ClientKind, FindPeerResult, InboxParams, InboxResult, PeerDeviceSummary,
+    PeerSharedSessionSummary, PeerSummary, ReplyParams, ReplyResult, TicketStatusParams,
+    TicketStatusResult,
 };
 use agentchat_ports::ReceivedShareRecord;
 use agentchat_protocol::{
-    AnsweredBy, BodyKind, EnvelopeBody, Provenance, ReasonCode, Reply, Request, TaskState,
+    AnsweredBy, BodyKind, DeviceId, EnvelopeBody, ParticipantId, Provenance, ReasonCode, Reply,
+    Request, SharedSessionId, TaskState, Timestamp,
 };
+use agentchat_server_contract::{DeviceRecord, DirectoryParticipant};
 
-use crate::engine::{Caller, Direction, Engine, EngineError, StoredOutboundTicket, Ticket};
+use crate::engine::{
+    Caller, Direction, Engine, EngineError, MAX_LABEL_CHARS, StoredOutboundTicket, Ticket,
+    sanitize_label,
+};
 use crate::pipeline::outbound::SendOutcome;
 
 /// Default number of inbox items returned.
 pub const DEFAULT_INBOX_LIMIT: usize = 20;
+/// Matches the server's `devices::ONLINE_WINDOW_MS` (90 s) for per-device online status.
+const DEVICE_ONLINE_WINDOW_MS: u64 = 90_000;
+/// Matches the server's `limits::DIRECTORY_LIMIT` for deciding whether a follow-up query is needed.
+const DIRECTORY_PAGE_LIMIT: usize = 50;
 
 /// RAII waiter registration ensuring `Ticket::waiting` is always decremented even on early return
 /// or future cancellation.
@@ -45,54 +57,305 @@ impl Drop for WaitGuard<'_> {
     }
 }
 
-fn matches_peer(share: &ReceivedShareRecord, query: &str) -> bool {
+fn device_is_online(d: &DeviceRecord, participant_online: bool, now: Timestamp) -> bool {
+    if d.revoked {
+        return false;
+    }
+    if d.last_seen_at.0 > 0 {
+        now.0.saturating_sub(d.last_seen_at.0) <= DEVICE_ONLINE_WINDOW_MS
+    } else {
+        participant_online
+    }
+}
+
+fn matches_query(haystacks: &[String], query: &str) -> bool {
     let q = query.trim().to_lowercase();
-    !q.is_empty()
-        && (share.title.to_lowercase() == q
-            || share.owner_display.to_lowercase() == q
-            || share.session.as_str() == query.trim()
-            || share.share.as_str() == query.trim()
-            || format!("{}/{}", share.owner_display, share.title).to_lowercase() == q)
+    if q.is_empty() {
+        return true;
+    }
+    let lowered: Vec<String> = haystacks
+        .iter()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| h.to_lowercase())
+        .collect();
+    if lowered.iter().any(|h| h.contains(&q)) {
+        return true;
+    }
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    !tokens.is_empty()
+        && tokens
+            .iter()
+            .all(|tok| lowered.iter().any(|h| h.contains(tok)))
+}
+
+fn peer_haystacks(peer: &PeerSummary) -> Vec<String> {
+    let mut out = vec![peer.handle.clone(), peer.display_name.clone()];
+    for d in &peer.devices {
+        out.push(d.name.clone());
+        if !peer.handle.is_empty() {
+            out.push(format!("{}/{}", peer.handle, d.name));
+        }
+        if !peer.display_name.is_empty() {
+            out.push(format!("{}/{}", peer.display_name, d.name));
+        }
+    }
+    for s in &peer.shared_sessions {
+        out.push(s.title.clone());
+        out.push(s.session.as_str().to_string());
+        if !peer.handle.is_empty() {
+            out.push(format!("{}/{}", peer.handle, s.title));
+        }
+        if !peer.display_name.is_empty() {
+            out.push(format!("{}/{}", peer.display_name, s.title));
+        }
+        if let Some(dev) = &s.device {
+            out.push(format!("{dev}/{}", s.title));
+            if !peer.handle.is_empty() {
+                out.push(format!("{}/{dev}/{}", peer.handle, s.title));
+            }
+        }
+    }
+    out
+}
+
+fn share_match_candidates(
+    share: &ReceivedShareRecord,
+    participant: Option<&DirectoryParticipant>,
+    device_name: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let exact_ids = vec![
+        share.session.as_str().to_string(),
+        share.share.as_str().to_string(),
+    ];
+    let mut names = vec![share.title.clone(), share.owner_display.clone()];
+    if !share.owner_display.is_empty() {
+        names.push(format!("{}/{}", share.owner_display, share.title));
+    }
+    if let Some(p) = participant {
+        if !p.handle.is_empty() {
+            names.push(p.handle.clone());
+            names.push(format!("{}/{}", p.handle, share.title));
+        }
+        if !p.display_name.is_empty() {
+            names.push(p.display_name.clone());
+            names.push(format!("{}/{}", p.display_name, share.title));
+        }
+    }
+    if let Some(dev) = device_name
+        && !dev.is_empty()
+    {
+        names.push(dev.to_string());
+        names.push(format!("{dev}/{}", share.title));
+        if !share.owner_display.is_empty() {
+            names.push(format!("{}/{dev}", share.owner_display));
+        }
+        if let Some(p) = participant {
+            if !p.handle.is_empty() {
+                names.push(format!("{}/{dev}", p.handle));
+                names.push(format!("{}/{dev}/{}", p.handle, share.title));
+            }
+            if !p.display_name.is_empty() {
+                names.push(format!("{}/{dev}", p.display_name));
+            }
+        }
+    }
+    (exact_ids, names)
 }
 
 impl Engine {
-    /// `mcp.find_peer`: directory search (display data only). Includes self when the participant
-    /// has at least one other active device linked so one person's machines can find each other.
+    /// `mcp.find_peer`: directory search enriched with peer devices (computer names) and locally
+    /// accepted shared sessions. Matches handle, display name, computer name, or shared session
+    /// title (case-insensitive substring / token match; empty query `""` lists all known peers).
+    /// Includes self when the participant has at least one other active device or accepted share.
     pub async fn find_peer(&self, query: &str) -> Result<FindPeerResult, EngineError> {
         let me = self.me();
-        let found = self.inner.directory.find_participants(query).await?;
-        Ok(FindPeerResult {
-            peers: found
-                .into_iter()
-                .filter(|p| {
-                    p.id != me.participant
-                        || p.devices.iter().any(|d| d.id != me.device && !d.revoked)
+        let now = self.now();
+        let mut found = self.inner.directory.find_participants("").await?;
+        let trimmed = query.trim();
+        if !trimmed.is_empty()
+            && trimmed.chars().count() <= 64
+            && found.len() >= DIRECTORY_PAGE_LIMIT
+            && let Ok(extra) = self.inner.directory.find_participants(trimmed).await
+        {
+            let mut seen: HashSet<ParticipantId> = found.iter().map(|p| p.id.clone()).collect();
+            for p in extra {
+                if seen.insert(p.id.clone()) {
+                    found.push(p);
+                }
+            }
+        }
+        let revoked = self.state().revoked_received.clone();
+        let received: Vec<ReceivedShareRecord> = self
+            .inner
+            .store
+            .list_received_shares()
+            .await?
+            .into_iter()
+            .filter(|s| !revoked.contains(&s.grant))
+            .collect();
+
+        let mut peers = Vec::new();
+        let mut included_participants: HashSet<ParticipantId> = HashSet::new();
+        for p in found {
+            let is_self = p.id == me.participant;
+            let device_names: HashMap<DeviceId, String> = p
+                .devices
+                .iter()
+                .filter(|d| !d.revoked)
+                .map(|d| (d.id.clone(), d.name.clone()))
+                .collect();
+            let devices: Vec<PeerDeviceSummary> = p
+                .devices
+                .iter()
+                .filter(|d| !d.revoked && (!is_self || d.id != me.device))
+                .map(|d| PeerDeviceSummary {
+                    name: d.name.clone(),
+                    os: d.os.clone(),
+                    online: device_is_online(d, p.online, now),
                 })
-                .map(|p| PeerSummary {
-                    participant: p.id,
-                    handle: p.handle,
-                    display_name: p.display_name,
-                    online: p.online,
+                .collect();
+            let mut seen_sessions: BTreeSet<SharedSessionId> = BTreeSet::new();
+            let shared_sessions: Vec<PeerSharedSessionSummary> = received
+                .iter()
+                .rev()
+                .filter(|s| {
+                    s.owner.participant == p.id
+                        && (!is_self || s.owner.device != me.device)
+                        && seen_sessions.insert(s.session.clone())
                 })
-                .collect(),
-        })
+                .map(|s| PeerSharedSessionSummary {
+                    title: s.title.clone(),
+                    device: device_names.get(&s.owner.device).cloned(),
+                    session: s.session.clone(),
+                })
+                .collect();
+            if is_self && devices.is_empty() && shared_sessions.is_empty() {
+                continue;
+            }
+            let online = if is_self && !devices.is_empty() {
+                devices.iter().any(|d| d.online)
+            } else {
+                p.online || devices.iter().any(|d| d.online)
+            };
+            included_participants.insert(p.id.clone());
+            peers.push(PeerSummary {
+                participant: p.id,
+                handle: p.handle,
+                display_name: p.display_name,
+                online,
+                devices,
+                shared_sessions,
+            });
+        }
+
+        // Also surface any accepted shared sessions whose owner isn't in the directory response.
+        let mut fallback_by_owner: HashMap<ParticipantId, PeerSummary> = HashMap::new();
+        for s in received.iter().rev() {
+            if included_participants.contains(&s.owner.participant) {
+                continue;
+            }
+            if s.owner.participant == me.participant && s.owner.device == me.device {
+                continue;
+            }
+            let entry = fallback_by_owner
+                .entry(s.owner.participant.clone())
+                .or_insert_with(|| PeerSummary {
+                    participant: s.owner.participant.clone(),
+                    handle: String::new(),
+                    display_name: s.owner_display.clone(),
+                    online: false,
+                    devices: Vec::new(),
+                    shared_sessions: Vec::new(),
+                });
+            if !entry
+                .shared_sessions
+                .iter()
+                .any(|existing| existing.session == s.session)
+            {
+                entry.shared_sessions.push(PeerSharedSessionSummary {
+                    title: s.title.clone(),
+                    device: None,
+                    session: s.session.clone(),
+                });
+            }
+        }
+        peers.extend(fallback_by_owner.into_values());
+
+        let matched = peers
+            .into_iter()
+            .filter(|peer| matches_query(&peer_haystacks(peer), query))
+            .collect();
+        Ok(FindPeerResult { peers: matched })
     }
 
     async fn resolve_peer(&self, query: &str) -> Result<ReceivedShareRecord, EngineError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(EngineError::NotFound(
+                "no active shared session matches ``; open a share link first".to_string(),
+            ));
+        }
         let revoked = self.state().revoked_received.clone();
-        self.inner
+        let shares: Vec<ReceivedShareRecord> = self
+            .inner
             .store
             .list_received_shares()
             .await?
             .into_iter()
             .rev()
             .filter(|s| !revoked.contains(&s.grant))
-            .find(|s| matches_peer(s, query))
-            .ok_or_else(|| {
-                EngineError::NotFound(format!(
-                    "no active shared session matches `{query}`; open a share link first"
-                ))
+            .collect();
+        if shares.is_empty() {
+            return Err(EngineError::NotFound(format!(
+                "no active shared session matches `{query}`; open a share link first"
+            )));
+        }
+        let participants = self
+            .inner
+            .directory
+            .find_participants("")
+            .await
+            .unwrap_or_default();
+        let by_participant: HashMap<ParticipantId, &DirectoryParticipant> =
+            participants.iter().map(|p| (p.id.clone(), p)).collect();
+        let device_names: HashMap<DeviceId, &str> = participants
+            .iter()
+            .flat_map(|p| p.devices.iter())
+            .filter(|d| !d.revoked)
+            .map(|d| (d.id.clone(), d.name.as_str()))
+            .collect();
+
+        let q_lower = trimmed.to_lowercase();
+        let enriched: Vec<(ReceivedShareRecord, Vec<String>, Vec<String>)> = shares
+            .into_iter()
+            .map(|s| {
+                let participant = by_participant.get(&s.owner.participant).copied();
+                let device_name = device_names.get(&s.owner.device).copied();
+                let (exact_ids, names) = share_match_candidates(&s, participant, device_name);
+                (s, exact_ids, names)
             })
+            .collect();
+
+        // Priority 1: exact match on session/share ID, computer name, title, handle, display name,
+        // or compound (`handle/device`, `device/title`, `handle/title`).
+        if let Some((share, _, _)) = enriched.iter().find(|(_, exact_ids, names)| {
+            exact_ids.iter().any(|id| id == trimmed)
+                || names.iter().any(|n| n.to_lowercase() == q_lower)
+        }) {
+            return Ok(share.clone());
+        }
+
+        // Priority 2: case-insensitive substring or multi-token match across the same fields.
+        if let Some((share, _, _)) = enriched
+            .into_iter()
+            .find(|(_, _, names)| matches_query(names, trimmed))
+        {
+            return Ok(share);
+        }
+
+        Err(EngineError::NotFound(format!(
+            "no active shared session matches `{query}`; open a share link first"
+        )))
     }
 
     /// `mcp.ask`: sends a request to a shared session and optionally waits for the reply.
@@ -378,6 +641,22 @@ impl Engine {
                     .task_set(&ticket.task, TaskState::Completed, None, None)
                     .await;
                 self.set_ticket_state(&ticket.task, TaskState::Completed, None);
+                if caller.kind == ClientKind::McpShim {
+                    let (peer_display, _) = self.peer_display(&ticket.peer).await;
+                    let session_title = match &ticket.session {
+                        Some(s) => match self.session_record(s).await {
+                            Ok(r) => sanitize_label(&r.title, MAX_LABEL_CHARS, "a shared session"),
+                            Err(_) => "a shared session".to_string(),
+                        },
+                        None => "a shared session".to_string(),
+                    };
+                    self.record_local_activity(
+                        format!("Your agent answered {peer_display} on {session_title}"),
+                        Some(peer_display),
+                        None,
+                        redactions,
+                    );
+                }
                 Ok(ReplyResult {
                     ticket: ticket.task,
                     state: TaskState::Completed,

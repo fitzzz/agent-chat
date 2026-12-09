@@ -1,12 +1,13 @@
-//! Desktop notifications for held requests: show new holds once, keep their action buttons bound
-//! to the current revision's tokens, and withdraw notifications as soon as a hold is resolved
-//! anywhere (tray, CLI, web).
+//! Desktop notifications for held requests and background replies/answers: show new holds once,
+//! keep their action buttons bound to the current revision's tokens, withdraw hold notifications
+//! as soon as a hold is resolved anywhere (tray, CLI, web), and show clean, content-free toasts
+//! when a teammate replies or your agent finishes answering in the background.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use agentchat_platform_api::{Notification, NotificationAction};
 use agentchat_presenter::copy;
-use agentchat_viewmodel::{ApprovalCard, ViewIntent};
+use agentchat_viewmodel::{ActivityItem, ApprovalCard, ViewIntent};
 
 use crate::projection::MenuTarget;
 
@@ -26,6 +27,8 @@ pub struct AlertChanges {
 #[derive(Debug, Default)]
 pub struct AlertTracker {
     cards: BTreeMap<String, ApprovalCard>,
+    activity_seeded: bool,
+    activity_seen: BTreeSet<(u64, String)>,
 }
 
 fn excerpt(text: &str) -> String {
@@ -68,6 +71,23 @@ fn notification(card: &ApprovalCard) -> Notification {
     }
 }
 
+fn activity_notification(item: &ActivityItem) -> Option<Notification> {
+    let body = if item.summary.contains(" replied on ") {
+        copy::NOTIFY_REPLY_BODY
+    } else if item.summary.starts_with("Your agent answered ") {
+        copy::NOTIFY_ANSWERED_BODY
+    } else {
+        return None;
+    };
+    Some(Notification {
+        key: format!("activity:{}:{}", item.at.0, item.summary),
+        title: item.summary.clone(),
+        body: body.to_string(),
+        urgent: false,
+        actions: Vec::new(),
+    })
+}
+
 impl AlertTracker {
     /// Updates from the current waiting list.
     pub fn update(&mut self, waiting: &[ApprovalCard]) -> AlertChanges {
@@ -88,6 +108,35 @@ impl AlertTracker {
         }
         self.cards = current;
         changes
+    }
+
+    /// Marks the next `Activity` snapshot as a baseline (on initial subscribe or reconnect) so
+    /// historical items are never replayed as fresh desktop toasts.
+    pub fn mark_activity_reconnecting(&mut self) {
+        self.activity_seeded = false;
+    }
+
+    /// Diffs the `Activity` snapshot (newest first) and emits plain-English, content-free desktop
+    /// toasts for newly arrived replies and background agent answers.
+    pub fn update_activity(&mut self, items: &[ActivityItem]) -> Vec<Notification> {
+        let current: BTreeSet<(u64, String)> =
+            items.iter().map(|i| (i.at.0, i.summary.clone())).collect();
+        if !self.activity_seeded {
+            self.activity_seeded = true;
+            self.activity_seen = current;
+            return Vec::new();
+        }
+        let mut show = Vec::new();
+        for item in items.iter().rev() {
+            let key = (item.at.0, item.summary.clone());
+            if !self.activity_seen.contains(&key)
+                && let Some(note) = activity_notification(item)
+            {
+                show.push(note);
+            }
+        }
+        self.activity_seen = current;
+        show
     }
 
     /// Maps a notification button to its meaning, using the latest tokens for that hold.

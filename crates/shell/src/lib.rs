@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use crate::alerts::AlertTracker;
 use crate::bridge::{BridgeInfo, Snapshots, screen_name, screen_of, start_bridge};
 use crate::client::{DaemonClient, decode_subscribe_snapshots, read_cookie};
-use crate::projection::{MenuTarget, activation_screen, placeholder, project};
+use crate::projection::{MenuTarget, placeholder, project};
 
 /// Persists bridge connection details (the tray writes `ui-bridge.json` with mode `0600`).
 pub type BridgeSink = Arc<dyn Fn(&BridgeInfo) -> Result<(), String> + Send + Sync>;
@@ -89,7 +89,7 @@ pub fn subscribed_screens(bridge: bool) -> Vec<Screen> {
             Screen::Activity,
         ]
     } else {
-        vec![Screen::Tray]
+        vec![Screen::Tray, Screen::Activity]
     }
 }
 
@@ -138,23 +138,32 @@ impl Shell {
         self.snapshots.send_modify(|all| {
             all.insert(screen_name(screen).to_string(), snapshot.clone());
         });
-        let ScreenState::Tray(view) = snapshot.state else {
-            return;
-        };
-        let (model, targets) = project(&view);
-        self.apply(model, targets).await;
-        let changes = self.alerts.update(&view.waiting);
-        for key in changes.dismiss {
-            if let Err(e) = self.platform.notifier.dismiss(&key).await {
-                tracing::debug!(error = %e, "notification dismiss failed");
+        match snapshot.state {
+            ScreenState::Tray(view) => {
+                let (model, targets) = project(&view);
+                self.apply(model, targets).await;
+                let changes = self.alerts.update(&view.waiting);
+                for key in changes.dismiss {
+                    if let Err(e) = self.platform.notifier.dismiss(&key).await {
+                        tracing::debug!(error = %e, "notification dismiss failed");
+                    }
+                }
+                for note in changes.show {
+                    if let Err(e) = self.platform.notifier.show(note).await {
+                        tracing::warn!(error = %e, "notification failed");
+                    }
+                }
+                self.tray_view = Some(view);
             }
-        }
-        for note in changes.show {
-            if let Err(e) = self.platform.notifier.show(note).await {
-                tracing::warn!(error = %e, "notification failed");
+            ScreenState::Activity(view) => {
+                for note in self.alerts.update_activity(&view.items) {
+                    if let Err(e) = self.platform.notifier.show(note).await {
+                        tracing::warn!(error = %e, "activity notification failed");
+                    }
+                }
             }
+            _ => {}
         }
-        self.tray_view = Some(view);
     }
 
     fn review_request(&self, card: &agentchat_viewmodel::ApprovalCard) -> SurfaceRequest {
@@ -181,8 +190,25 @@ impl Shell {
     async fn act(&self, target: MenuTarget, client: Option<&DaemonClient>) -> bool {
         match target {
             MenuTarget::Quit => return true,
-            MenuTarget::Review(card) => self.open(self.review_request(&card)).await,
-            MenuTarget::Dispatch(intent) => dispatch(client, intent).await,
+            MenuTarget::Review(card) => {
+                if client.is_some() {
+                    let _ = dispatch(
+                        client,
+                        ViewIntent::Open {
+                            screen: Screen::Approvals,
+                        },
+                    )
+                    .await;
+                }
+                self.open(self.review_request(&card)).await;
+            }
+            MenuTarget::Dispatch(intent) => {
+                if let Some(resp) = dispatch(client, intent).await
+                    && let Some(url) = openable_web_url(&resp)
+                {
+                    self.open(SurfaceRequest::Web { url }).await;
+                }
+            }
         }
         false
     }
@@ -197,14 +223,24 @@ impl Shell {
                 }
             },
             TrayEvent::Activated => {
-                let request = match (activation_screen(self.tray_view.as_ref()), &self.tray_view) {
-                    (Screen::Approvals, Some(view)) => match view.waiting.first() {
-                        Some(card) => self.review_request(card),
-                        None => SurfaceRequest::Sessions,
+                // Most hosts honor `MENU_ON_ACTIVATE` / `ItemIsMenu` and open the native tray
+                // menu directly. For hosts that still emit a plain left-click `Activated` event,
+                // open the web portal (or setup if no server is configured) rather than launching
+                // a raw terminal session dump or unauthenticated confirmation-code prompt.
+                if let Some(resp) = dispatch(
+                    client,
+                    ViewIntent::OpenWeb {
+                        path: "/".to_string(),
                     },
-                    _ => SurfaceRequest::Sessions,
-                };
-                self.open(request).await;
+                )
+                .await
+                {
+                    if let Some(url) = openable_web_url(&resp) {
+                        self.open(SurfaceRequest::Web { url }).await;
+                    } else {
+                        self.open(SurfaceRequest::Setup).await;
+                    }
+                }
                 false
             }
             TrayEvent::HostChanged => {
@@ -314,17 +350,29 @@ impl Shell {
     }
 }
 
-async fn dispatch(client: Option<&DaemonClient>, intent: ViewIntent) {
+async fn dispatch(client: Option<&DaemonClient>, intent: ViewIntent) -> Option<serde_json::Value> {
     let Some(client) = client else {
         tracing::info!("daemon offline; view intent dropped");
-        return;
+        return None;
     };
-    let sent: Result<serde_json::Value, _> = client
-        .request("view.dispatch", &ViewDispatchParams { intent })
-        .await;
-    if let Err(e) = sent {
-        tracing::warn!(error = %e, "view.dispatch failed");
+    match client
+        .request::<_, serde_json::Value>("view.dispatch", &ViewDispatchParams { intent })
+        .await
+    {
+        Ok(val) => Some(val),
+        Err(e) => {
+            tracing::warn!(error = %e, "view.dispatch failed");
+            None
+        }
     }
+}
+
+fn openable_web_url(resp: &serde_json::Value) -> Option<String> {
+    if resp.get("code").is_some() {
+        return None;
+    }
+    let url = resp.get("url").and_then(serde_json::Value::as_str)?;
+    (url.starts_with("http://") || url.starts_with("https://")).then(|| url.to_string())
 }
 
 async fn connect(
@@ -425,6 +473,7 @@ pub async fn run_shell(
         .await
         {
             Ok((client, initial)) => {
+                shell.alerts.mark_activity_reconnecting();
                 for snapshot in initial {
                     shell.on_snapshot(snapshot).await;
                 }

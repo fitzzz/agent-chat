@@ -778,3 +778,100 @@ async fn wake_pid_binds_per_turn_acp_child_to_same_endpoint_and_preserves_displa
         Some(expected_id)
     );
 }
+
+#[tokio::test]
+async fn acp_in_herdr_prefers_herdr_before_acp_while_standalone_acp_keeps_acp_ladder() {
+    let t = test_env();
+    // `agy` inside Herdr terminal t7 (pid 300 under zsh 200 under hc 100).
+    herdr_tree(&t.processes, "agy", &[("HC_TERMINAL_ID", "t7")]);
+    // Standalone bare `agy` outside Herdr (pid 600).
+    proc(&t.processes, 600, Some(1), 6_000, "agy", &["agy"], &[]);
+
+    let (herdr, herdr_s) = fake("herdr", ConnectorRole::Host, DoorKind::HostRpc, false);
+    let (acp, acp_s) = fake("acp", ConnectorRole::Agent, DoorKind::AcpStdio, false);
+    script(&herdr_s).sessions = vec![session(
+        "t7",
+        Some((100, 1_000)),
+        &[("foreground_pid", json!(300))],
+    )];
+    script(&acp_s).sessions = vec![
+        session(
+            "antigravity:in-herdr",
+            Some((300, 3_000)),
+            &[
+                ("agent_display", json!("Antigravity")),
+                ("acp_resumable", json!(true)),
+            ],
+        ),
+        session(
+            "antigravity:bare",
+            Some((600, 6_000)),
+            &[
+                ("agent_display", json!("Antigravity")),
+                ("acp_resumable", json!(true)),
+            ],
+        ),
+    ];
+
+    let host = ConnectorHost::new(t.env.clone(), vec![herdr, acp], Vec::new());
+    let listed = host.list().await;
+    assert_eq!(
+        listed.len(),
+        2,
+        "expected 1 merged + 1 standalone: {listed:?}"
+    );
+
+    let merged_id = endpoint_id("herdr", "t7");
+    let merged = host.endpoint(&merged_id).unwrap();
+    assert_eq!(merged.guard.as_ref().unwrap().connector_id, "herdr");
+    let merged_order: Vec<&str> = merged
+        .ladder
+        .iter()
+        .map(|m| m.connector_id.as_str())
+        .collect();
+    assert_eq!(merged_order, ["herdr", "acp"]);
+
+    let bare_id = endpoint_id("acp", "antigravity:bare");
+    let bare = host.endpoint(&bare_id).unwrap();
+    assert!(bare.guard.is_none());
+    let bare_order: Vec<&str> = bare
+        .ladder
+        .iter()
+        .map(|m| m.connector_id.as_str())
+        .collect();
+    assert_eq!(bare_order, ["acp"]);
+
+    // Idle Herdr tab: live delivery goes to `herdr` first (zero ACP background spawn).
+    let (bell, _) = cleared("Fitz", "agent-chat");
+    let out = host
+        .ring(&merged_id, bell.clone(), RingMode::IdleOrQueue)
+        .await
+        .unwrap();
+    assert!(matches!(out, DeliveryOutcome::Delivered { .. }));
+    assert_eq!(script(&herdr_s).rings.len(), 1);
+    assert!(script(&acp_s).rings.is_empty());
+
+    // If Herdr door is unavailable, step down to ACP fallback.
+    script(&herdr_s).ring_outcomes.insert(
+        "t7".to_string(),
+        Err(ConnectorError::Unavailable(
+            "hc send unavailable".to_string(),
+        )),
+    );
+    let out = host
+        .ring(&merged_id, bell.clone(), RingMode::IdleOrQueue)
+        .await
+        .unwrap();
+    assert!(matches!(out, DeliveryOutcome::Delivered { .. }));
+    assert_eq!(script(&acp_s).rings.len(), 1);
+    assert_eq!(script(&acp_s).rings[0].0, "antigravity:in-herdr");
+
+    // Standalone bare ACP still rings ACP directly.
+    let out = host
+        .ring(&bare_id, bell, RingMode::IdleOrQueue)
+        .await
+        .unwrap();
+    assert!(matches!(out, DeliveryOutcome::Delivered { .. }));
+    assert_eq!(script(&acp_s).rings.len(), 2);
+    assert_eq!(script(&acp_s).rings[1].0, "antigravity:bare");
+}

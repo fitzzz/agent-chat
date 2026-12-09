@@ -11,10 +11,13 @@
 //!   session discovery below.
 //! - **Resumable ACP sessions** (`discover_existing = true`, e.g. Antigravity `agy acp --stdio`):
 //!   discovers live interactive sessions via ACP `session/list` matched to running processes by
-//!   explicit session flag or `(cwd, updatedAt)` and wakes idle sessions via a dedicated per-turn
-//!   ACP child (`initialize` -> optional `authenticate` -> `session/resume` / `session/load` ->
-//!   `session/prompt`) whose child PID is published as `wake_pid` so its MCP shim binds to the
-//!   same kernel-attested `EndpointId`.
+//!   explicit session flag or `(cwd, updatedAt)`. Only owner-approved incoming requests
+//!   (`DoorbellKind::ApprovedRequest`) wake a dedicated per-turn ACP child (`initialize` ->
+//!   optional `authenticate` -> `session/fork` when supported else `session/resume` / `session/load`
+//!   -> `session/prompt`, closing forked sessions cleanly on `stopReason`) whose child PID is
+//!   published as `wake_pid` so its MCP shim binds to the same kernel-attested `EndpointId`.
+//!   Replies and quiet notes (`ReplyReady` / `NoteAvailable`) return `DeliveryOutcome::Queued`
+//!   without spawning a background child so they are never stolen from the user's open TUI.
 //! - Doorbells are ACP `session/prompt` text blocks carrying ONLY the daemon-authored rendering.
 //! - Agent permission requests on daemon-spawned ACP sessions are answered `cancelled`; never approved.
 
@@ -35,7 +38,7 @@ use agentchat_connector_api::{
     IntegrationPlan, NativeSessionId, ProbeReport, ProcessRef, RingOptions, RungProbe,
     SessionContext, SessionState,
 };
-use agentchat_policy::{Cleared, Doorbell, QuietNote};
+use agentchat_policy::{Cleared, Doorbell, DoorbellKind, QuietNote};
 use async_trait::async_trait;
 use futures_util::stream;
 use serde_json::{Map, Value, json};
@@ -84,6 +87,8 @@ impl AgentDescriptor {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct AcpCapabilities {
     supports_list: bool,
+    supports_fork: bool,
+    supports_close: bool,
     supports_resume: bool,
     supports_load: bool,
 }
@@ -107,6 +112,8 @@ struct DiscoveredSession {
     raw_session_id: String,
     cwd: PathBuf,
     title: String,
+    supports_fork: bool,
+    supports_close: bool,
     supports_resume: bool,
     supports_load: bool,
 }
@@ -136,6 +143,8 @@ struct DiscoverSnapshot<'a> {
 struct ActiveRing {
     child_pid: Option<u32>,
     door: Arc<AcpProcessDoor>,
+    forked_session_id: Option<String>,
+    supports_close: bool,
 }
 
 pub struct AcpConnector {
@@ -384,6 +393,8 @@ async fn init_and_auth(
     let agent_caps = init.get("agentCapabilities");
     let session_caps = agent_caps.and_then(|c| c.get("sessionCapabilities"));
     let supports_list = session_caps.and_then(|c| c.get("list")).is_some();
+    let supports_fork = session_caps.and_then(|c| c.get("fork")).is_some();
+    let supports_close = session_caps.and_then(|c| c.get("close")).is_some();
     let supports_resume = session_caps.and_then(|c| c.get("resume")).is_some();
     let supports_load = agent_caps
         .and_then(|c| c.get("loadSession"))
@@ -392,6 +403,8 @@ async fn init_and_auth(
         || session_caps.and_then(|c| c.get("load")).is_some();
     Ok(AcpCapabilities {
         supports_list,
+        supports_fork,
+        supports_close,
         supports_resume,
         supports_load,
     })
@@ -614,7 +627,9 @@ impl AcpConnector {
         let (door, caps) = {
             let client = doors.get(&desc.name)?;
             if !client.caps.supports_list
-                || (!client.caps.supports_resume && !client.caps.supports_load)
+                || (!client.caps.supports_fork
+                    && !client.caps.supports_resume
+                    && !client.caps.supports_load)
             {
                 return None;
             }
@@ -702,6 +717,8 @@ impl AcpConnector {
                     raw_session_id: item.session_id.clone(),
                     cwd: item.cwd.clone(),
                     title: title.clone(),
+                    supports_fork: caps.supports_fork,
+                    supports_close: caps.supports_close,
                     supports_resume: caps.supports_resume,
                     supports_load: caps.supports_load,
                 };
@@ -794,27 +811,55 @@ impl AcpConnector {
                 return Err(e);
             }
         };
-        let resume_method = if caps.supports_resume || disc.supports_resume {
-            "session/resume"
-        } else if caps.supports_load || disc.supports_load {
-            "session/load"
-        } else {
-            self.cleanup_active_ring(key).await;
-            return Err(ConnectorError::Unavailable(
-                "ACP agent supports neither session/resume nor session/load".to_string(),
-            ));
-        };
-        let resume_params = json!({
+        let session_params = json!({
             "sessionId": disc.raw_session_id,
             "cwd": disc.cwd,
             "mcpServers": [],
         });
-        if let Err(e) = door.call(resume_method, resume_params).await {
-            self.cleanup_active_ring(key).await;
-            return Err(map_err(e));
-        }
+        let prompt_session_id = if caps.supports_fork || disc.supports_fork {
+            let forked = match door.call("session/fork", session_params).await {
+                Ok(v) => v,
+                Err(e) => {
+                    self.cleanup_active_ring(key).await;
+                    return Err(map_err(e));
+                }
+            };
+            let Some(forked_id) = forked
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                self.cleanup_active_ring(key).await;
+                return Err(ConnectorError::Drift(
+                    "session/fork result lacks sessionId".to_string(),
+                ));
+            };
+            let forked_id = forked_id.to_string();
+            if let Some(ring) = self.lock_active_rings().get_mut(key) {
+                ring.forked_session_id = Some(forked_id.clone());
+                ring.supports_close = caps.supports_close || disc.supports_close;
+            }
+            forked_id
+        } else {
+            let resume_method = if caps.supports_resume || disc.supports_resume {
+                "session/resume"
+            } else if caps.supports_load || disc.supports_load {
+                "session/load"
+            } else {
+                self.cleanup_active_ring(key).await;
+                return Err(ConnectorError::Unavailable(
+                    "ACP agent supports neither session/fork, session/resume, nor session/load"
+                        .to_string(),
+                ));
+            };
+            if let Err(e) = door.call(resume_method, session_params).await {
+                self.cleanup_active_ring(key).await;
+                return Err(map_err(e));
+            }
+            disc.raw_session_id.clone()
+        };
         let req = PromptRequest::new(
-            disc.raw_session_id.clone(),
+            prompt_session_id,
             vec![ContentBlock::from(doorbell.render())],
         );
         let params = serde_json::to_value(&req).map_err(json_err)?;
@@ -835,10 +880,22 @@ impl AcpConnector {
         }
     }
 
+    async fn close_active_ring(ring: ActiveRing) {
+        if ring.supports_close
+            && let Some(fsid) = ring.forked_session_id
+        {
+            let _ = ring
+                .door
+                .call("session/close", json!({ "sessionId": fsid }))
+                .await;
+        }
+        ring.door.close_gracefully().await;
+    }
+
     async fn cleanup_active_ring(&self, key: &str) {
         let removed = self.lock_active_rings().remove(key);
         if let Some(ring) = removed {
-            ring.door.close_gracefully().await;
+            Self::close_active_ring(ring).await;
         }
     }
 
@@ -851,7 +908,7 @@ impl AcpConnector {
                 .remove(&key);
             if let Some(ring) = removed {
                 tokio::spawn(async move {
-                    ring.door.close_gracefully().await;
+                    Self::close_active_ring(ring).await;
                 });
             }
         })
@@ -904,6 +961,12 @@ impl AcpConnector {
                 session.0
             )));
         };
+        if doorbell.kind != DoorbellKind::ApprovedRequest {
+            // Never spawn a hidden background ACP child over a live interactive TUI for replies or
+            // notes: doing so would drain `inbox` into a closed background pipe and steal the reply
+            // from the user's open terminal. Queue it in `inbox` instead.
+            return Ok(DeliveryOutcome::Queued);
+        }
         if self.lock_active_rings().contains_key(&session.0) {
             return Ok(DeliveryOutcome::Refused {
                 state: SessionState::Busy,
@@ -938,6 +1001,8 @@ impl AcpConnector {
             ActiveRing {
                 child_pid: door.child_pid(),
                 door: Arc::clone(&door),
+                forked_session_id: None,
+                supports_close: false,
             },
         );
         self.ring_discovered_on_door(
@@ -1683,6 +1748,8 @@ mod tests {
 
         let caps = AcpCapabilities {
             supports_list: true,
+            supports_fork: false,
+            supports_close: false,
             supports_resume: true,
             supports_load: true,
         };
@@ -1804,6 +1871,8 @@ mod tests {
             ActiveRing {
                 child_pid: Some(400),
                 door: Arc::clone(&door),
+                forked_session_id: None,
+                supports_close: false,
             },
         );
         let outcome = c
@@ -1860,6 +1929,194 @@ mod tests {
             tokio::task::yield_now().await;
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        assert_eq!(
+            Connector::state(&c, &NativeSessionId(key)).await.unwrap(),
+            SessionState::Idle
+        );
+    }
+
+    #[tokio::test]
+    async fn discovered_acp_queues_replies_and_uses_session_fork_plus_close_for_approved_requests()
+    {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let c = AcpConnector::new(bundled_manifest().unwrap(), env);
+        let key = "antigravity:conv-parent".to_string();
+        c.lock_discovered().insert(
+            key.clone(),
+            DiscoveredSession {
+                agent: "antigravity".into(),
+                display_name: "Antigravity".into(),
+                raw_session_id: "conv-parent".into(),
+                cwd: PathBuf::from("/work/agent-chat"),
+                title: "Live TUI".into(),
+                supports_fork: true,
+                supports_close: true,
+                supports_resume: true,
+                supports_load: true,
+            },
+        );
+
+        // 1. ReplyReady and NoteAvailable MUST queue without spawning a background child.
+        let reply_bell = doorbell();
+        assert_eq!(reply_bell.kind, DoorbellKind::ReplyReady);
+        assert_eq!(
+            c.ring_doorbell(
+                &NativeSessionId(key.clone()),
+                &reply_bell,
+                RingOptions::default()
+            )
+            .await
+            .unwrap(),
+            DeliveryOutcome::Queued
+        );
+        let mut note_bell = reply_bell.clone();
+        note_bell.kind = DoorbellKind::NoteAvailable;
+        assert_eq!(
+            c.ring_doorbell(
+                &NativeSessionId(key.clone()),
+                &note_bell,
+                RingOptions::default()
+            )
+            .await
+            .unwrap(),
+            DeliveryOutcome::Queued
+        );
+        assert!(c.lock_active_rings().is_empty());
+
+        // 2. ApprovedRequest when `fork` + `close` are advertised forks the parent session,
+        //    prompts ONLY the forked session id, and closes the fork on stopReason.
+        let (c2a_w, c2a_r) = tokio::io::duplex(8192);
+        let (a2c_w, a2c_r) = tokio::io::duplex(8192);
+        let on_done = c.make_ring_done_hook(key.clone());
+        let door = Arc::new(AcpProcessDoor::from_io_with_hook(
+            a2c_r,
+            c2a_w,
+            2_000,
+            Some(on_done),
+        ));
+        let approved_bell = hostile_doorbell();
+        assert_eq!(approved_bell.kind, DoorbellKind::ApprovedRequest);
+        let expected_bell = approved_bell.render();
+        let (close_seen_tx, close_seen_rx) = tokio::sync::oneshot::channel::<String>();
+
+        let fake_agy = tokio::spawn(async move {
+            let mut lines = BufReader::new(c2a_r).lines();
+            let mut w = a2c_w;
+            // initialize
+            let req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(req["method"], "initialize");
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": {
+                                "sessionCapabilities": {"list": {}, "fork": {}, "close": {}, "resume": {}}
+                            }
+                        }
+                    })
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            // authenticate
+            let req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(req["method"], "authenticate");
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc": "2.0", "id": req["id"], "result": {}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            // session/fork (NOT session/resume!)
+            let req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(req["method"], "session/fork");
+            assert_eq!(req["params"]["sessionId"], "conv-parent");
+            assert_eq!(req["params"]["cwd"], "/work/agent-chat");
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc": "2.0", "id": req["id"], "result": {"sessionId": "conv-fork-42"}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            // session/prompt targets the forked sessionId
+            let req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(req["method"], "session/prompt");
+            assert_eq!(req["params"]["sessionId"], "conv-fork-42");
+            assert_eq!(req["params"]["prompt"][0]["text"], expected_bell);
+            let prompt_id = req["id"].clone();
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            w.flush().await.unwrap();
+            // session/close cleans up the forked session id
+            let req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(req["method"], "session/close");
+            let closed_sid = req["params"]["sessionId"].as_str().unwrap().to_string();
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc": "2.0", "id": req["id"], "result": {}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            w.flush().await.unwrap();
+            let _ = close_seen_tx.send(closed_sid);
+        });
+
+        let disc = c.lock_discovered().get(&key).cloned().unwrap();
+        c.lock_active_rings().insert(
+            key.clone(),
+            ActiveRing {
+                child_pid: Some(402),
+                door: Arc::clone(&door),
+                forked_session_id: None,
+                supports_close: false,
+            },
+        );
+        let outcome = c
+            .ring_discovered_on_door(
+                &key,
+                &disc,
+                Some("oauth-personal"),
+                Arc::clone(&door),
+                &approved_bell,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Delivered { native_turn: None });
+
+        let closed_sid = tokio::time::timeout(std::time::Duration::from_secs(2), close_seen_rx)
+            .await
+            .expect("session/close must be sent for forked turn")
+            .unwrap();
+        assert_eq!(closed_sid, "conv-fork-42");
+        fake_agy.await.unwrap();
         assert_eq!(
             Connector::state(&c, &NativeSessionId(key)).await.unwrap(),
             SessionState::Idle

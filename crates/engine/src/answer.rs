@@ -444,17 +444,17 @@ impl Engine {
                     .await;
                 self.set_ticket_state(&d.body.task, TaskState::Completed, None);
                 let (from_display, _) = self.peer_display(&d.from).await;
+                let safe_title =
+                    sanitize_label(&session.title, MAX_LABEL_CHARS, "a shared session");
                 self.record_activity(
                     ActivityEventKind::AutoAnswered,
-                    format!("Answered {from_display} automatically ({mode:?})."),
+                    format!("Your agent answered {from_display} on {safe_title}"),
                     Some(mode),
                     redactions,
                     Some(&d.from),
                     Some(&session.id),
                 );
                 if emit_quiet_note {
-                    let safe_title =
-                        sanitize_label(&session.title, MAX_LABEL_CHARS, "a shared session");
                     let note = build_quiet_note(
                         delivery,
                         QuietNoteKind::SideHelperAnswered,

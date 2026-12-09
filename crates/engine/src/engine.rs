@@ -433,6 +433,7 @@ pub struct State {
     pub settings: BTreeMap<String, PendingSetting>,
     pub activity: VecDeque<ActivityRecord>,
     pub popup_tokens: BTreeSet<String>,
+    pub hold_popup_tokens: BTreeMap<HoldId, String>,
     pub outbox_meta: BTreeMap<EnvelopeId, OutboxMeta>,
     pub outbound_tickets: BTreeMap<TaskId, StoredOutboundTicket>,
     pub login_poll_cancel: Option<CancellationToken>,
@@ -661,6 +662,27 @@ impl Engine {
         });
     }
 
+    /// Records a content-free local activity item for desktop views and toast notifications
+    /// without posting a duplicate server analytics event.
+    pub(crate) fn record_local_activity(
+        &self,
+        summary: impl Into<String>,
+        peer_display: Option<String>,
+        mode: Option<AnsweringMode>,
+        redactions: u32,
+    ) {
+        let at = self.now();
+        self.inner
+            .views
+            .emit(&DomainEvent::ActivityRecorded(ActivityItem {
+                summary: summary.into(),
+                peer_display,
+                mode,
+                redactions,
+                at,
+            }));
+    }
+
     /// Recent activity (newest first).
     #[must_use]
     pub fn activity(&self) -> Vec<ActivityRecord> {
@@ -755,7 +777,61 @@ impl Engine {
     }
 
     pub(crate) fn consume_popup_token(&self, token: &str) -> bool {
-        self.state().popup_tokens.remove(token)
+        let mut st = self.state();
+        let ok = st.popup_tokens.remove(token);
+        if ok {
+            st.hold_popup_tokens.retain(|_, v| v != token);
+        }
+        ok
+    }
+
+    fn popup_token_path(&self, hold: &HoldId) -> std::path::PathBuf {
+        self.inner
+            .platform
+            .paths
+            .runtime_dir()
+            .join("popups")
+            .join(format!("{hold}.token"))
+    }
+
+    /// Mints and atomically writes (`0600` in a `0700` dir) a single-use popup token for `hold`
+    /// so explicit desktop `Review…` popups authenticate as `ClientKind::Popup` without a 6-digit
+    /// code prompt. No-ops when no private-file writer is configured.
+    pub(crate) fn write_hold_popup_token(&self, hold: &HoldId) {
+        let Some(writer) = &self.inner.cfg.write_private_file else {
+            return;
+        };
+        let token = crate::rng::to_hex(&self.inner.ids.bytes32());
+        let path = self.popup_token_path(hold);
+        if let Err(err) = writer(&path, format!("{token}\n").as_bytes()) {
+            tracing::warn!(
+                target: "agentchat::holds",
+                %hold,
+                %err,
+                "could not write one-time popup token file"
+            );
+            return;
+        }
+        let mut st = self.state();
+        if let Some(prev) = st.hold_popup_tokens.insert(hold.clone(), token.clone()) {
+            st.popup_tokens.remove(&prev);
+        }
+        st.popup_tokens.insert(token);
+    }
+
+    /// Revokes any unused popup token for `hold` and removes its runtime file.
+    pub(crate) fn clear_hold_popup_token(&self, hold: &HoldId) {
+        let prev = {
+            let mut st = self.state();
+            let prev = st.hold_popup_tokens.remove(hold);
+            if let Some(tok) = &prev {
+                st.popup_tokens.remove(tok);
+            }
+            prev
+        };
+        if prev.is_some() || self.inner.cfg.write_private_file.is_some() {
+            let _ = std::fs::remove_file(self.popup_token_path(hold));
+        }
     }
 
     /// Rebuilds the Sessions rows from the store + live endpoints.

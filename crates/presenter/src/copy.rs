@@ -41,6 +41,8 @@ pub const SETTING_DECLINE: &str = "Keep my setting";
 pub const NOTIFY_REVIEW: &str = "Review";
 pub const NOTIFY_DECLINE: &str = "Decline";
 pub const NOTIFY_SHARED_FILES: &str = "Shared files only";
+pub const NOTIFY_REPLY_BODY: &str = "Open your agent session or check inbox to read it.";
+pub const NOTIFY_ANSWERED_BODY: &str = "Reply sent — check Activity for details.";
 
 /// Every answering mode, least privileged first (for mode pickers).
 pub const ANSWERING_MODES: [AnsweringMode; 3] = [

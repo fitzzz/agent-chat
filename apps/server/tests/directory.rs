@@ -43,6 +43,19 @@ async fn directory_search_never_exposes_emails_or_revoked_devices(app: Applicati
         "token material must never leave the server"
     );
 
+    // Active device names match directory search; revoked device names never match.
+    app.get("/api/v1/directory?q=alice-laptop")
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1)
+        .assert_json_path("0.handle", "alice");
+    app.get("/api/v1/directory?q=alice-old-desktop")
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count(0);
+
     // LIKE wildcards in the query are literals.
     app.get("/api/v1/directory?q=%25")
         .token(&alice.token)

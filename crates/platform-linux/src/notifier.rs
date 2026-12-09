@@ -282,6 +282,7 @@ impl Notifier for FreedesktopNotifier {
                 flat.push(&a.label);
             }
         }
+        let actionable = !notification.actions.is_empty();
         let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
         hints.insert(
             "urgency",
@@ -289,7 +290,7 @@ impl Notifier for FreedesktopNotifier {
         );
         hints.insert("desktop-entry", Value::from(self.brand.slug));
         hints.insert("category", Value::from("im.received"));
-        if caps.persistence && notification.urgent {
+        if caps.persistence && (notification.urgent || actionable) {
             hints.insert("resident", Value::Bool(true));
         }
         let replaces = self
@@ -299,6 +300,15 @@ impl Notifier for FreedesktopNotifier {
             .copied()
             .unwrap_or(0);
         let icon = format!("{}-needs-you-symbolic", self.brand.slug);
+        // Urgent holds wait until acted on (0); normal actionable holds request 30 s so the user
+        // has time to notice and act; informational toasts use the server's default (-1).
+        let expire_timeout = if notification.urgent {
+            0
+        } else if actionable {
+            30_000
+        } else {
+            -1
+        };
         let id = proxy
             .notify(
                 self.brand.display_name,
@@ -308,7 +318,7 @@ impl Notifier for FreedesktopNotifier {
                 &body,
                 &flat,
                 hints,
-                if notification.urgent { 0 } else { -1 },
+                expire_timeout,
             )
             .await
             .map_err(|e| dbus_err("Notify", &e))?;

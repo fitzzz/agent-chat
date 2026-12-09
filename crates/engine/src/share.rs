@@ -1137,6 +1137,7 @@ impl Engine {
             };
             for (hold_id, entry) in stale_holds {
                 let _ = self.inner.store.hold_take(&hold_id).await;
+                self.clear_hold_popup_token(&hold_id);
                 self.inner
                     .views
                     .emit(&DomainEvent::HoldResolved { hold: hold_id });

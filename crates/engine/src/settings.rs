@@ -538,8 +538,18 @@ impl Engine {
                 .map_err(|e| EngineError::Internal(e.to_string()))
             }
             ViewIntent::SignOut => self.sign_out(caller).await.map(|()| ok),
-            ViewIntent::Open { screen } => serde_json::to_value(self.inner.views.snapshot(screen))
-                .map_err(|e| EngineError::Internal(e.to_string())),
+            ViewIntent::Open { screen } => {
+                if screen == agentchat_viewmodel::Screen::Approvals
+                    && caller.kind.is_human_surface()
+                {
+                    let holds: Vec<_> = self.state().holds.keys().cloned().collect();
+                    for hold_id in holds {
+                        self.write_hold_popup_token(&hold_id);
+                    }
+                }
+                serde_json::to_value(self.inner.views.snapshot(screen))
+                    .map_err(|e| EngineError::Internal(e.to_string()))
+            }
             ViewIntent::OpenWeb { path } => {
                 let base = self.state().server_url.clone().unwrap_or_default();
                 Ok(serde_json::json!({ "url": format!("{}{}", base.trim_end_matches('/'), path) }))

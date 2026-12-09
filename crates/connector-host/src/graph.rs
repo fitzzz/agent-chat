@@ -470,13 +470,25 @@ fn merge(host: Option<&Candidate>, agent: Option<&&Candidate>) -> GraphEndpoint 
             ));
         }
         (Some(h), Some(a)) => {
-            // Multiplexer host (Herdr): host guard checked first, then the agent's own
-            // inbox door, then the host's terminal door.
+            // Multiplexer host (Herdr): host guard checked first.
+            // For ACP agents (e.g. Antigravity `agy` inside Herdr), prefer the live host terminal
+            // door (`herdr`) before spawning a background ACP turn (`acp`), stepping down to `acp`
+            // only if the host door is unavailable. Native socket agents (`claude-code`, `codex`,
+            // `opencode`) keep `[agent, host]`.
             guard = Some(member(h));
-            if agent_wake_allowed {
-                ladder.push(member(a));
+            let prefer_host_first =
+                a.connector_id == "acp" || meta_bool(&a.session, "acp_resumable");
+            if prefer_host_first {
+                ladder.push(member(h));
+                if agent_wake_allowed {
+                    ladder.push(member(a));
+                }
+            } else {
+                if agent_wake_allowed {
+                    ladder.push(member(a));
+                }
+                ladder.push(member(h));
             }
-            ladder.push(member(h));
             note_order.push(member(a));
             note_order.push(member(h));
             context_order.push(member(a));

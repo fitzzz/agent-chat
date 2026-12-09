@@ -66,6 +66,8 @@ rpc_methods = [
   "authenticate",
   "session/new",
   "session/list",
+  "session/fork",
+  "session/close",
   "session/resume",
   "session/load",
   "session/prompt",

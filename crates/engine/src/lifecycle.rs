@@ -9,7 +9,7 @@ use std::time::Duration;
 use agentchat_ports::{Reachability, RingAttemptStatus};
 use agentchat_protocol::{B64, DeviceAddr};
 use agentchat_server_contract::{PresenceUpdate, UpdateDeviceKeysRequest};
-use agentchat_viewmodel::{ConnectionState, DomainEvent};
+use agentchat_viewmodel::{ConnectionState, DomainEvent, SetupView};
 use futures_util::StreamExt as _;
 use tokio_util::sync::CancellationToken;
 
@@ -77,6 +77,25 @@ impl Engine {
             && let Ok(url) = String::from_utf8(url.to_vec())
         {
             self.state().server_url.get_or_insert(url);
+        }
+        let server_url = self.state().server_url.clone();
+        if self.is_enrolled()
+            && let Some(server) = server_url
+        {
+            self.inner
+                .views
+                .emit(&DomainEvent::SetupUpdated(SetupView::Ready {
+                    account: self.display_name(),
+                    server,
+                    device_fp: agentchat_crypto::safety_number(&self.public_keys()),
+                }));
+        } else if let Some(server) = server_url {
+            self.inner
+                .views
+                .emit(&DomainEvent::SetupUpdated(SetupView::EnterServer {
+                    default_url: Some(server),
+                    error: None,
+                }));
         }
         report.resumed_envelopes = self.resume_pending_inbox().await;
         report.resent_envelopes = self.retry_outbox().await;

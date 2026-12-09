@@ -84,6 +84,10 @@ fn menu_items(items: &[TrayMenuItem]) -> Vec<MenuItem<SniTray>> {
 }
 
 impl ksni::Tray for SniTray {
+    // Left-click opens the native tray menu directly (ItemIsMenu = true, no Activate method) so
+    // users get 1-click approve/decline/open-web instead of a floating terminal popup.
+    const MENU_ON_ACTIVATE: bool = true;
+
     fn id(&self) -> String {
         self.brand.reverse_dns.to_string()
     }

@@ -51,7 +51,7 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
 
 | Route | Result |
 | :--- | :--- |
-| `ReplyToAsker` | Completes the ticket. If no `ask(wait_s)` call is waiting, the engine adds a framed inbox item and rings a `Cleared<Doorbell>`. |
+| `ReplyToAsker` | Completes the ticket and records a content-free local `ActivityRecorded` summary (`<Peer> replied on <session>`). If no `ask(wait_s)` call is waiting, the engine adds a framed inbox item and rings a `Cleared<Doorbell>`. |
 | `NoteNoWake` | A status updates the ticket. An inform goes to the inbox and sends a `Cleared<QuietNote>`. |
 | `AutoAnswer(mode)` | Starts an answer job. The engine first runs its own tripwires (`tripwire.rs`, behind policy G12); a hit escalates to a `SensitiveContent` hold. |
 | `Hold` | Creates a MAC-persisted hold. |
@@ -81,12 +81,16 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
 
 ## State machines
 
-- **Tickets** (`Ticket`, `ask.rs`):
+- **Tickets & Discovery** (`Ticket`, `ask.rs`):
+  - `mcp.find_peer` queries the team directory and merges locally accepted shared sessions so each `PeerSummary` includes active peer devices (computer names, OS, per-device online status using the 90 s server window, excluding self's own device) and accepted `shared_sessions` (title, owning device name, session id). Matching is case-insensitive substring or multi-token across handle, display name, computer name, `handle/device`, and shared session title; empty query `""` lists all known peers and shares.
+  - `mcp.ask` resolves its `peer` target against active received shares enriched with directory handle/display/device names (exact match first on session/share ID, computer name, title, handle, display name, or compound `handle/device` / `device/title` / `handle/title`, then substring/token fallback).
+  - `mcp.reply` emits a content-free local `ActivityRecorded` summary (`Your agent answered <Peer> on <session>`) for MCP agent replies, matching Mode 1/2 auto-answers (`answer.rs`).
   - Outbound: `Submitted → InputRequired/HeldForOwner → Completed | Rejected | Failed | DeliveryUncertain`.
   - Inbound: `Working → InputRequired → Completed | Rejected | Canceled | DeliveryUncertain`.
   - `ask(wait_s)` waits at most `Limits::inbox_wait_max_s`.
 - **Holds** (`holds.rs`):
   - Every hold is a `Cleared<HeldRequest>` persisted with `policy::to_record` (MAC under the `ClearanceKey`). Holds and their inbound tickets are restored with `policy::restore` on start; tampered records are discarded and reported by `doctor`.
+  - When `write_private_file` is configured, registering/restoring a hold writes a single-use `0600` popup token to `<runtime_dir>/popups/<hold>.token` (refreshed when a human surface dispatches `ViewIntent::Open { screen: Approvals }`, revoked and deleted when the hold resolves or its share is revoked).
   - Approval cards carry risk chips, a redacted draft, and a 6-digit confirm code. A TTY CLI must echo the code.
   - Only local human surfaces can call `decide`:
     - `ApproveLive` requires `UserPresence::verify` when presence is available (a desktop surface or a TTY CLI with the confirm code otherwise).
@@ -138,7 +142,7 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
 
 ## View host and doctor
 
-- **View host** (`view.rs`). Wraps the pure `agentchat-presenter`. The engine emits `DomainEvent`s (holds, sessions, activity, setting requests, pause, setup) and views receive `ViewSnapshot`s. Engine approval cards leave `choices` empty: the presenter mints the HMAC `ActionToken`s, and forged or stale tokens are rejected.
+- **View host** (`view.rs`). Wraps the pure `agentchat-presenter`. The engine emits `DomainEvent`s (holds, sessions, activity, setting requests, pause, setup — including restoring `SetupView::Ready` in `reconcile_on_start` when enrolled with a configured server URL) and views receive `ViewSnapshot`s. Engine approval cards leave `choices` empty: the presenter mints the HMAC `ActionToken`s, and forged or stale tokens are rejected.
 - **Doctor** (`doctor.rs`). Runs `Store::verify_audit_chain`, counts unresolved ring attempts and tampered holds, and reports secret-store status, sandbox strength, and answerer readiness. The report contains no message content.
 
 ## Dual answering modes (`crates/answering`)
