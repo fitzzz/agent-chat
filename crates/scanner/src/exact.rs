@@ -76,8 +76,7 @@ impl ExactIndex {
             }
             let idx = labels.len();
             labels.push(secret.label.to_string());
-            let mut push = |bytes: Vec<u8>, enc: Encoding| {
-                let bytes = Zeroizing::new(bytes);
+            let mut push = |bytes: Zeroizing<Vec<u8>>, enc: Encoding| {
                 if bytes.len() >= min_len
                     && !patterns.iter().any(|p| p.as_slice() == bytes.as_slice())
                 {
@@ -85,25 +84,28 @@ impl ExactIndex {
                     owners.push((idx, enc));
                 }
             };
-            push(value.to_vec(), Encoding::Raw);
-            for upper in [true, false] {
-                let enc = percent_encode(value, upper, false);
-                if enc.as_slice() != value {
-                    push(enc, Encoding::UrlEncoded);
+            let mut index_value = |v: &[u8]| {
+                push(Zeroizing::new(v.to_vec()), Encoding::Raw);
+                for upper in [true, false] {
+                    let enc = percent_encode(v, upper, false);
+                    if enc.as_slice() != v {
+                        push(enc, Encoding::UrlEncoded);
+                    }
+                    let form = percent_encode(v, upper, true);
+                    if form.as_slice() != v {
+                        push(form, Encoding::UrlEncoded);
+                    }
                 }
-                let form = percent_encode(value, upper, true);
-                if form.as_slice() != value {
-                    push(form, Encoding::UrlEncoded);
+                for core in base64_cores(v) {
+                    push(core, Encoding::Base64);
                 }
-            }
-            for core in base64_cores(value) {
-                push(core, Encoding::Base64);
-            }
+            };
+            index_value(value);
             // Credentials embedded in a connection URI (`scheme://user:PASS@host`).
             if let Some(pass) = uri_password(value)
                 && pass.len() >= min_len
             {
-                push(pass.to_vec(), Encoding::Raw);
+                index_value(pass);
             }
         }
         let automaton = if patterns.is_empty() {
@@ -136,7 +138,9 @@ impl ExactIndex {
         let Some(ac) = &self.automaton else {
             return Vec::new();
         };
-        ac.find_iter(text.as_bytes())
+        let bytes = text.as_bytes();
+        let mut hits: Vec<ExactHit> = ac
+            .find_iter(bytes)
             .filter_map(|m| {
                 let &(secret, encoding) = self.owners.get(m.pattern().as_usize())?;
                 Some(ExactHit {
@@ -146,8 +150,94 @@ impl ExactIndex {
                     end: m.end(),
                 })
             })
-            .collect()
+            .collect();
+
+        // Catch any URL/percent-encoding dialect (JS encodeURIComponent, Python quote,
+        // mixed-case hex, partial/over-encoded ASCII, or form `+`) by scanning decoded
+        // views against raw patterns and mapping spans back to `text`.
+        let has_pct = bytes.contains(&b'%');
+        let has_plus = bytes.contains(&b'+');
+        if has_pct || has_plus {
+            for form in [false, true] {
+                if form && !has_plus {
+                    continue;
+                }
+                if !form && !has_pct {
+                    continue;
+                }
+                let (decoded, map) = decode_percent_with_map(bytes, form);
+                for m in ac.find_iter(&decoded) {
+                    let Some(&(secret, Encoding::Raw)) = self.owners.get(m.pattern().as_usize())
+                    else {
+                        continue;
+                    };
+                    let Some(&(orig_start, _)) = map.get(m.start()) else {
+                        continue;
+                    };
+                    let Some(&(_, orig_end)) = m.end().checked_sub(1).and_then(|i| map.get(i))
+                    else {
+                        continue;
+                    };
+                    // Skip spans where nothing inside the span was actually percent/form-decoded
+                    // (the raw pass already caught those).
+                    if bytes.get(orig_start..orig_end) == decoded.get(m.start()..m.end()) {
+                        continue;
+                    }
+                    if !hits
+                        .iter()
+                        .any(|h| h.secret == secret && h.start == orig_start && h.end == orig_end)
+                    {
+                        hits.push(ExactHit {
+                            secret,
+                            encoding: Encoding::UrlEncoded,
+                            start: orig_start,
+                            end: orig_end,
+                        });
+                    }
+                }
+            }
+        }
+
+        hits
     }
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_with_map(bytes: &[u8], form: bool) -> (Vec<u8>, Vec<(usize, usize)>) {
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut map = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'%')
+            && let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(hi), Some(lo)) = (hex_val(h1), hex_val(h2))
+        {
+            decoded.push((hi << 4) | lo);
+            map.push((i, i + 3));
+            i += 3;
+            continue;
+        }
+        if form && bytes.get(i) == Some(&b'+') {
+            decoded.push(b' ');
+            map.push((i, i + 1));
+            i += 1;
+            continue;
+        }
+        if let Some(&b) = bytes.get(i) {
+            decoded.push(b);
+            map.push((i, i + 1));
+        }
+        i += 1;
+    }
+    (decoded, map)
 }
 
 fn trim_ascii(v: &[u8]) -> &[u8] {
@@ -156,11 +246,11 @@ fn trim_ascii(v: &[u8]) -> &[u8] {
 
 /// RFC 3986 percent-encoding of everything outside the unreserved set. With `form`,
 /// spaces become `+` (application/x-www-form-urlencoded).
-fn percent_encode(value: &[u8], upper: bool, form: bool) -> Vec<u8> {
+fn percent_encode(value: &[u8], upper: bool, form: bool) -> Zeroizing<Vec<u8>> {
     const UPPER: &[u8; 16] = b"0123456789ABCDEF";
     const LOWER: &[u8; 16] = b"0123456789abcdef";
     let table = if upper { UPPER } else { LOWER };
-    let mut out = Vec::with_capacity(value.len() * 3);
+    let mut out = Zeroizing::new(Vec::with_capacity(value.len() * 3));
     for &b in value {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(b);
@@ -178,8 +268,8 @@ fn percent_encode(value: &[u8], upper: bool, form: bool) -> Vec<u8> {
 /// Stable base64 substrings of `value` for each of the three byte alignments, in both
 /// standard and URL-safe alphabets. Characters influenced by neighbouring bytes are
 /// dropped so the core matches wherever the secret sits inside a larger encoded blob.
-fn base64_cores(value: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
+fn base64_cores(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+    let mut out: Vec<Zeroizing<Vec<u8>>> = Vec::new();
     for offset in 0..3usize {
         let mut padded = Zeroizing::new(vec![0u8; offset]);
         padded.extend_from_slice(value);
@@ -191,11 +281,10 @@ fn base64_cores(value: &[u8]) -> Vec<Vec<u8>> {
         }
         for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
             let encoded = Zeroizing::new(engine.encode(padded.as_slice()));
-            if let Some(core) = encoded.as_bytes().get(start_char..end_char) {
-                let core = core.to_vec();
-                if !out.contains(&core) {
-                    out.push(core);
-                }
+            if let Some(core) = encoded.as_bytes().get(start_char..end_char)
+                && !out.iter().any(|existing| existing.as_slice() == core)
+            {
+                out.push(Zeroizing::new(core.to_vec()));
             }
         }
     }
@@ -270,7 +359,8 @@ pub fn parse_dotenv(contents: &str) -> Vec<DotenvEntry> {
             continue;
         }
         let trimmed = trimmed
-            .strip_prefix("export ")
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with([' ', '\t']))
             .map_or(trimmed, str::trim_start);
         let Some((key, raw)) = trimmed.split_once('=') else {
             continue;
@@ -286,26 +376,43 @@ pub fn parse_dotenv(contents: &str) -> Vec<DotenvEntry> {
         let raw = raw.trim_start();
         let value = if let Some(rest) = raw.strip_prefix('"') {
             let mut buf = Zeroizing::new(String::new());
-            let mut current: String = rest.to_string();
+            let mut current: &str = rest;
             loop {
-                if let Some(end) = find_unescaped_quote(&current) {
+                if let Some(end) = find_unescaped_quote(current) {
                     buf.push_str(current.get(..end).unwrap_or_default());
                     break;
                 }
-                buf.push_str(&current);
+                buf.push_str(current);
                 match lines.next() {
                     Some(next) => {
                         buf.push('\n');
-                        current = next.to_string();
+                        current = next;
                     }
                     None => break,
                 }
             }
             Zeroizing::new(unescape_double(&buf))
         } else if let Some(rest) = raw.strip_prefix('\'') {
-            Zeroizing::new(rest.split('\'').next().unwrap_or_default().to_string())
+            let mut buf = Zeroizing::new(String::new());
+            let mut current: &str = rest;
+            loop {
+                if let Some(end) = current.find('\'') {
+                    buf.push_str(current.get(..end).unwrap_or_default());
+                    break;
+                }
+                buf.push_str(current);
+                match lines.next() {
+                    Some(next) => {
+                        buf.push('\n');
+                        current = next;
+                    }
+                    None => break,
+                }
+            }
+            buf
         } else {
-            let v = match raw.find(" #") {
+            let comment_pos = raw.find(" #").into_iter().chain(raw.find("\t#")).min();
+            let v = match comment_pos {
                 Some(pos) => raw.get(..pos).unwrap_or_default(),
                 None => raw,
             };
@@ -376,7 +483,7 @@ mod tests {
 
     #[test]
     fn dotenv_parsing() {
-        let src = "# c\nexport DB_PASSWORD=\"multi\\nline\"\nAPI_KEY='single quoted'\nPLAIN=value # comment\nML=\"a\nb\"\nbad line\n";
+        let src = "# c\nexport DB_PASSWORD=\"multi\\nline\"\nexport\tTAB_KEY=val\t# tab comment\nAPI_KEY='single quoted'\nSINGLE_ML='line1\nline2'\nPLAIN=value # comment\nML=\"a\nb\"\nbad line\n";
         let entries = parse_dotenv(src);
         let get = |k: &str| {
             entries
@@ -385,10 +492,12 @@ mod tests {
                 .map(|e| e.value.as_str().to_string())
         };
         assert_eq!(get("DB_PASSWORD").as_deref(), Some("multi\nline"));
+        assert_eq!(get("TAB_KEY").as_deref(), Some("val"));
         assert_eq!(get("API_KEY").as_deref(), Some("single quoted"));
+        assert_eq!(get("SINGLE_ML").as_deref(), Some("line1\nline2"));
         assert_eq!(get("PLAIN").as_deref(), Some("value"));
         assert_eq!(get("ML").as_deref(), Some("a\nb"));
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 6);
     }
 
     #[test]

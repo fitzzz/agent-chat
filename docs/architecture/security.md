@@ -89,11 +89,10 @@ From the link secret `k` and `share_id` (HKDF salt = `share_id`):
    - Default severity is `High`; Anthropic, OpenAI, and age keys are `Critical`.
 2. **Private keys.** PEM, OpenSSH, PGP, and PuTTY private-key blocks are `Critical`. A block without an END marker is redacted for up to 16 KiB.
 3. **High-entropy tokens.** Hex or base64/base62 tokens of at least 24 characters are `Low`. `=` counts only as trailing padding. Git SHA-1 and SHA-256 hex is exempt, and word-heavy identifiers are filtered out by transition and word-coverage heuristics.
-4. **Live-environment exact values.** `LocalSecret`s with `len >= MIN_SECRET_LEN` are held in `Zeroizing` buffers. Each value is indexed in these forms:
+4. **Live-environment exact values.** `LocalSecret`s with `len >= MIN_SECRET_LEN` are held in `Zeroizing` buffers. Each value (and any password component of `scheme://user:pass@host` values) is indexed in these forms:
    - raw;
-   - RFC 3986 percent-encoded and form-encoded, in upper and lower hex;
-   - base64 "stable cores" for all three byte alignments, in both standard and URL-safe alphabets, so a secret embedded anywhere in a larger blob such as `Basic base64(user:pass)` is still found;
-   - the password component of `scheme://user:pass@host` values.
+   - RFC 3986 percent-encoded and form-encoded, in upper and lower hex; plus a percent/form-decoded scan when `%` or `+` appears in the text so JS `encodeURIComponent`, Python `urllib.parse.quote`, mixed-case hex, and partial percent-encoding are all caught with exact span mapping;
+   - base64 "stable cores" for all three byte alignments, in both standard and URL-safe alphabets, so a secret embedded anywhere in a larger blob such as `Basic base64(user:pass)` is still found.
 
    All forms are matched with one leftmost-longest Aho-Corasick automaton. Any hit is `Critical`, and `ScanReport::has_unredactable()` reports it so the hit is never auto-sent.
    - `parse_dotenv` (pure) and `is_secret_env_name` help the IO adapter choose which values to pass in.
@@ -162,7 +161,7 @@ If the pack is unavailable, the result fails closed with a `tripwires_unavailabl
 ### Doorbell, QuietNote, and SafeLabel
 
 - `Doorbell` and `QuietNote` hold only a kind, two `SafeLabel`s that come from the local grant or directory, and a `TaskId`.
-- `SafeLabel` allows only `[\p{L}\p{N} ._'-]` with no forbidden code points, collapses whitespace, and caps length at 60 characters. Filtering and NFC are iterated to a fixed point.
+- `SafeLabel` strips terminal escape sequences and their payloads first, then allows only `[\p{L}\p{N} ._'-]` with no forbidden code points, collapses whitespace, and caps length at 60 characters. Filtering and NFC are iterated to a fixed point.
 - `Deserialize` re-sanitizes, so a hostile persisted or received label cannot smuggle text.
 - `frame_for_model` rewrites any `untrusted_peer_message` inside peer text, so the peer cannot close the frame early.
 
@@ -173,8 +172,8 @@ If the pack is unavailable, the result fails closed with a `tripwires_unavailabl
   - `hops >= max_hops` → `Block(PolicyDenied)`.
   - A tainted turn (`ApproveLive` lease) blocks new requests and every control except `Receipt`. Replies and status still pass, and are still scanned.
   - An oversize body or too many refs → `Block(TooLarge)`.
-  - A `RepoPath` ref that cites a denied path → `HoldForOwner(Critical)`.
-  - Any finding inside a ref → hold.
+  - A `RepoPath` ref or `Reply.provenance.sources` entry that cites a denied path → `HoldForOwner(Critical)`.
+  - Any finding inside a ref or `Reply.provenance.sources` entry → hold.
   - In the text, `Critical`/`High` findings, exact local secrets, and private keys → `HoldForOwner`.
   - `Low` findings are redacted (`SendRedacted`) only when `allow_redacted_low` is set; the redaction count is added to `Provenance.redactions`. Otherwise they are held.
 

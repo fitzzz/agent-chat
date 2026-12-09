@@ -52,7 +52,7 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 | `B64_WORD_COVERAGE_MAX` | `0.45` | Fraction of a token covered by `[A-Z]?[a-z]{3,}` words; identifiers are mostly words. |
 | `MAX_PATTERN_LEN` / `MAX_COMPILED_SIZE` / `MAX_NEST_DEPTH` | `2,048` / `2 MiB` / `32` | Rule-pack safety envelope: a pack exceeding any of these is rejected at load. |
 
-Calibration evidence: `crates/scanner/tests/corpus.rs` (72 positives, 100 % detected; 2,967 code negatives harvested from this repository plus hand-written traps, 0 false positives; gate is <= 2 %).
+Calibration evidence: `crates/scanner/tests/corpus.rs` (74 positives, 100 % detected; 2,967 code negatives harvested from this repository plus hand-written traps, 0 false positives; gate is <= 2 %).
 
 ## Invariants checked by `Limits::validate()`
 

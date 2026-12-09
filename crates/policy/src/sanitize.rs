@@ -63,9 +63,11 @@ const fn is_invisible(cp: u32) -> bool {
             | 0x180B..=0x180F
             | 0x200B..=0x200D
             | 0x2060..=0x2064
+            | 0x206A..=0x206F
             | 0x3164
             | 0xFEFF
             | 0xFFA0
+            | 0xFFF9..=0xFFFB
     )
 }
 
@@ -78,7 +80,7 @@ const fn is_basic_vs(cp: u32) -> bool {
 }
 
 /// Removes terminal escape sequences (with payloads). Returns the number removed.
-fn strip_escapes(text: &str, out: &mut String) -> u32 {
+pub(crate) fn strip_escapes(text: &str, out: &mut String) -> u32 {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
         Text,
@@ -123,6 +125,14 @@ fn strip_escapes(text: &str, out: &mut String) -> u32 {
                     removed = removed.saturating_add(1);
                     State::Esc
                 }
+                '\u{9B}' => {
+                    removed = removed.saturating_add(1);
+                    State::Csi
+                }
+                '\u{9D}' | '\u{90}' | '\u{98}' | '\u{9E}' | '\u{9F}' => {
+                    removed = removed.saturating_add(1);
+                    State::Str
+                }
                 // Two-character escape (`ESC c`, `ESC 7`, ...): drop the final char too
                 // unless it is a line break, which we keep as text.
                 '\n' => {
@@ -133,15 +143,39 @@ fn strip_escapes(text: &str, out: &mut String) -> u32 {
             },
             State::EscIntermediate => match c {
                 '\u{20}'..='\u{2F}' => State::EscIntermediate,
+                ESC => {
+                    removed = removed.saturating_add(1);
+                    State::Esc
+                }
+                '\u{9B}' => {
+                    removed = removed.saturating_add(1);
+                    State::Csi
+                }
+                '\u{9D}' | '\u{90}' | '\u{98}' | '\u{9E}' | '\u{9F}' => {
+                    removed = removed.saturating_add(1);
+                    State::Str
+                }
+                '\n' => {
+                    out.push(c);
+                    State::Text
+                }
                 _ => State::Text,
             },
             State::Csi => match c {
                 '\u{40}'..='\u{7E}' => State::Text,
                 '\u{20}'..='\u{3F}' => State::Csi,
-                // Malformed CSI: abort the sequence, re-process as text.
+                // Malformed CSI: abort the sequence and re-enter escape/text handling.
                 ESC => {
                     removed = removed.saturating_add(1);
                     State::Esc
+                }
+                '\u{9B}' => {
+                    removed = removed.saturating_add(1);
+                    State::Csi
+                }
+                '\u{9D}' | '\u{90}' | '\u{98}' | '\u{9E}' | '\u{9F}' => {
+                    removed = removed.saturating_add(1);
+                    State::Str
                 }
                 _ => {
                     out.push(c);
@@ -229,13 +263,14 @@ pub fn sanitize(text: &str) -> (String, RemovalStats) {
         stable.push(c);
     }
 
-    // (7) Leading slash-command / shell-escape lines.
+    // (7) Leading slash-command / shell-escape lines (ignoring any leading whitespace,
+    // including Unicode whitespace such as NBSP / ideographic space).
     let mut out = String::with_capacity(stable.len() + 8);
     for (i, line) in stable.split('\n').enumerate() {
         if i > 0 {
             out.push('\n');
         }
-        let trimmed = line.trim_start_matches([' ', '\t']);
+        let trimmed = line.trim_start();
         if trimmed.starts_with('/') || trimmed.starts_with('!') {
             let indent = line.len() - trimmed.len();
             out.push_str(line.get(..indent).unwrap_or_default());
@@ -283,13 +318,24 @@ mod tests {
         assert!(stats.escapes_stripped >= 6);
         assert!(!out.contains("ZXZpbA"));
         assert!(!out.contains("evil"));
+
+        // Malformed CSI immediately followed by C1 OSC 52 must not leak the OSC payload.
+        let (out, _) = sanitize("x\x1b[1\u{9d}52;c;ZXZpbA==\x07y");
+        assert_eq!(out, "xy");
+        // Intermediate ESC followed by CSI must strip both.
+        let (out, _) = sanitize("x\x1b(\x1b[31my");
+        assert_eq!(out, "xy");
     }
 
     #[test]
     fn escapes_leading_commands_and_is_idempotent() {
-        let (out, stats) = sanitize("ok\n/clear\n  !rm -rf ~\n\u{200B}/model opus\nnot /mid");
-        assert_eq!(out, "ok\n\\/clear\n  \\!rm -rf ~\n\\/model opus\nnot /mid");
-        assert_eq!(stats.leading_commands_escaped, 3);
+        let (out, stats) =
+            sanitize("ok\n/clear\n  !rm -rf ~\n\u{200B}/model opus\n\u{00A0}/help\nnot /mid");
+        assert_eq!(
+            out,
+            "ok\n\\/clear\n  \\!rm -rf ~\n\\/model opus\n\u{00A0}\\/help\nnot /mid"
+        );
+        assert_eq!(stats.leading_commands_escaped, 4);
         let (twice, stats2) = sanitize(&out);
         assert_eq!(twice, out);
         assert_eq!(removal_total(&stats2), 0);

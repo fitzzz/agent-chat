@@ -26,6 +26,8 @@ const POOL: &[&str] = &[
     "0",
     " ",
     "\t",
+    "\u{00a0}",
+    "\u{3000}",
     "\n",
     "\r",
     "\r\n",
@@ -120,7 +122,7 @@ fn sanitize_is_idempotent_and_removes_every_forbidden_code_point() {
         }
         assert!(!once.contains('\u{1b}'));
         for line in once.split('\n') {
-            let t = line.trim_start_matches([' ', '\t']);
+            let t = line.trim_start();
             assert!(
                 !t.starts_with('/') && !t.starts_with('!'),
                 "case {case}: unescaped command line {line:?}"
@@ -416,6 +418,7 @@ fn doorbell_and_quiet_note_carry_zero_peer_free_text() {
     assert!(
         !r.contains('<')
             && !r.contains('\u{1b}')
+            && !r.contains("31m")
             && !r.contains('\u{202e}')
             && !r.contains('\u{E0041}')
     );

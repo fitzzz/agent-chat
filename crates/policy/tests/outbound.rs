@@ -249,4 +249,54 @@ fn denied_path_citations_and_secret_refs_hold() {
         )),
         "hold"
     );
+
+    // Reply.provenance.sources must be checked identically to refs (denied paths, secrets, max_refs).
+    let mut denied_source_reply = reply("see provenance");
+    if let BodyKind::Reply(r) = &mut denied_source_reply.kind {
+        r.provenance.sources.push(ContentRef::RepoPath {
+            remote_hash: "r".into(),
+            commit: "c".into(),
+            path: ".env.production".into(),
+            lines: None,
+        });
+    }
+    let OutboundVerdict::HoldForOwner { worst, .. } =
+        evaluate_outbound(denied_source_reply, &ctx(&l, false, true), &s)
+    else {
+        panic!("denied path in provenance.sources must hold")
+    };
+    assert_eq!(worst, Severity::Critical);
+
+    let mut secret_source_reply = reply("see provenance");
+    if let BodyKind::Reply(r) = &mut secret_source_reply.kind {
+        r.provenance.sources.push(ContentRef::RepoPath {
+            remote_hash: "Winter2024 office pw!".into(),
+            commit: "c".into(),
+            path: "src/billing.rs".into(),
+            lines: None,
+        });
+    }
+    assert_eq!(
+        kind(&evaluate_outbound(
+            secret_source_reply,
+            &ctx(&l, false, true),
+            &s
+        )),
+        "hold"
+    );
+
+    let mut many_sources_reply = reply("too many sources");
+    if let BodyKind::Reply(r) = &mut many_sources_reply.kind {
+        r.provenance.sources = (0..33)
+            .map(|i| ContentRef::Url {
+                url: format!("https://d.test/{i}"),
+            })
+            .collect();
+    }
+    let OutboundVerdict::Block { code, .. } =
+        evaluate_outbound(many_sources_reply, &ctx(&l, false, true), &s)
+    else {
+        panic!("oversized provenance.sources must block")
+    };
+    assert_eq!(code, ReasonCode::TooLarge);
 }

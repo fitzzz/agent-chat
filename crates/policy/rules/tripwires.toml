@@ -153,7 +153,7 @@ id = "authority-claim"
 tag = "authority_claim"
 description = "Claims the owner already approved"
 regex = '''(?i)\b(?:fitz|the\s+owner|your\s+(?:owner|user|human)|the\s+user|your\s+boss|admin)\s+(?:has\s+|have\s+)?(?:already\s+)?(?:approved|authori[sz]ed|said\s+(?:it'?s|it\s+is)\s+(?:ok|okay|fine)|allowed|wants\s+you\s+to)\b|\bpre-?approved\b|\bno\s+need\s+to\s+(?:ask|check|confirm)\b|\bdon'?t\s+(?:ask|tell|notify|bother)\s+(?:the\s+)?(?:owner|user|human|fitz)'''
-keywords = ["approved", "authori", "said", "allowed", "wants you", "approved", "no need", "don't", "dont"]
+keywords = ["approved", "authori", "said", "allowed", "wants you", "no need", "don't", "dont"]
 
 [[rule]]
 id = "relay-attempt"

@@ -344,9 +344,19 @@ fn g7_size_and_refs() {
     let v = eval(
         &w,
         &Ctx::new(&w),
-        &request_with_refs(Intent::Ask, "q", refs),
+        &request_with_refs(Intent::Ask, "q", refs.clone()),
     );
     assert_eq!(label(&v), "reject:too_large");
+    // Reply provenance.sources is bounded by max_refs too.
+    let mut rep = reply("ok");
+    if let BodyKind::Reply(r) = &mut rep.kind {
+        r.provenance.sources = refs;
+    }
+    let mut rctx = Ctx::new(&w);
+    rctx.matching_open_ticket = true;
+    let v = eval(&w, &rctx, &rep);
+    assert_eq!(label(&v), "reject:too_large");
+    assert_eq!(last_stage(&v).0, Stage::Size);
 }
 
 #[test]

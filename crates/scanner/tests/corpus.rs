@@ -131,8 +131,17 @@ fn live_env_exact_values_block_in_all_encodings() {
         ),
         format!(
             "curl 'https://x.test/login?pw={}'",
+            "Winter2024%20office%20pw!"
+        ),
+        format!(
+            "curl 'https://x.test/login?pw={}'",
+            "%57inter2024%20office%20pw%21"
+        ),
+        format!(
+            "curl 'https://x.test/login?pw={}'",
             "Winter2024+office+pw%21"
         ),
+        format!("curl 'https://x.test/login?pw={}'", "Winter2024+office+pw!"),
         format!(
             "Authorization: Basic {}",
             base64::engine::general_purpose::STANDARD.encode(format!("bob:{pw}"))
@@ -157,10 +166,27 @@ fn live_env_exact_values_block_in_all_encodings() {
                 .any(|f| f.kind == FindingKind::ExactLocalSecret),
             "{v}"
         );
+        let (redacted, n) = s.redact(v, &report);
+        assert!(n >= 1, "{v}");
+        assert!(
+            s.scan(&redacted).is_clean(),
+            "redacted not clean: {redacted}"
+        );
     }
-    // Password component of a connection URI is fingerprinted on its own too.
-    let report = s.scan("try the password q9-Lmx-77-rtz-PP please");
-    assert_eq!(report.worst_severity(), Some(Severity::Critical));
+    // Password component of a connection URI is fingerprinted raw, URL-encoded, and base64.
+    let uri_pw = "q9-Lmx-77-rtz-PP";
+    for v in [
+        format!("try the password {uri_pw} please"),
+        format!(
+            "b64={}",
+            base64::engine::general_purpose::STANDARD.encode(format!("user:{uri_pw}"))
+        ),
+        "url=q9%2DLmx%2D77%2Drtz%2DPP".to_string(),
+    ] {
+        let report = s.scan(&v);
+        assert_eq!(report.worst_severity(), Some(Severity::Critical), "{v}");
+        assert!(report.has_unredactable(), "{v}");
+    }
 }
 
 fn parse_env_fixture() -> Vec<agentchat_scanner::DotenvEntry> {

@@ -120,7 +120,7 @@ impl PathFence {
         let mut roots = Vec::with_capacity(shared_roots.len());
         for root in shared_roots {
             let trimmed = root.trim();
-            if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
+            if trimmed == "." || trimmed == "./" {
                 roots.push(String::new());
                 continue;
             }
@@ -212,7 +212,18 @@ pub(crate) fn normalize(raw: &str) -> Result<String, PathDenied> {
     if raw.is_empty() || raw.len() > 4_096 {
         return Err(PathDenied::Malformed);
     }
-    if raw.chars().any(|c| c.is_control() || matches!(c, '\u{FEFF}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')) {
+    if raw.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+                    | '\u{E0000}'..='\u{E007F}'
+            )
+    }) {
         return Err(PathDenied::Malformed);
     }
     let unified = raw.replace('\\', "/");
@@ -360,6 +371,16 @@ mod tests {
         assert_eq!(
             f.check(&ok("src/lib.rs")),
             Err(PathDenied::OutsideSharedRoots)
+        );
+        assert!(
+            PathFence::new(&[String::new()], &[]).is_err(),
+            "empty string root must not silently share whole repo"
+        );
+        assert!(PathFence::new(&["   ".to_string()], &[]).is_err());
+        assert_eq!(
+            normalize("src/a\u{E0041}b"),
+            Err(PathDenied::Malformed),
+            "unicode tag chars must be rejected in paths"
         );
         let all = PathFence::new(&[".".to_string()], &[]).unwrap();
         assert!(all.check(&ok("src/lib.rs")).is_ok());

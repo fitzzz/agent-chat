@@ -10,8 +10,9 @@
 mod common;
 
 use agentchat_crypto::{
-    CryptoError, KEM_RETENTION_AFTER_EXPIRY_S, KEM_ROTATION_S, open_envelope, seal_envelope,
-    verify_envelope, verify_kem_cert, verify_kem_cert_signature,
+    CryptoError, DeviceKeys, KEM_RETENTION_AFTER_EXPIRY_S, KEM_ROTATION_S, open_envelope,
+    seal_envelope, verify_detached_ed25519, verify_envelope, verify_kem_cert,
+    verify_kem_cert_signature,
 };
 use agentchat_protocol::{B64, CipherSuite, KemKeyId, SealedEnvelope};
 use common::{DeterministicRng, NOW, header, party};
@@ -391,6 +392,57 @@ fn restored_kem_keypair_matches_original() {
     .unwrap();
     assert_eq!(restored.public_bytes, k.public_bytes);
     assert!(!format!("{restored:?}").contains(&format!("{:?}", k.secret_bytes())));
+
+    let bundle = DeviceKeys::restore(
+        &agentchat_crypto::DeviceSecret::from_bytes([bob.seed; 32]),
+        restored,
+        vec![],
+    );
+    assert_eq!(bundle.public_keys(), bob.keys.public_keys());
+}
+
+#[test]
+fn detached_ed25519_signatures_verify_and_reject_tamper() {
+    let mut rng = DeterministicRng(13);
+    let alice = party(1, SUITE, &mut rng);
+    let bob = party(2, SUITE, &mut rng);
+    let pubkey = alice.keys.signing_verifying_bytes();
+    let domain = b"agentchat/v1/compat-feed";
+    let payload = b"{\"sequence\":7}";
+    let sig = alice.keys.sign_detached(domain, payload);
+
+    verify_detached_ed25519(&pubkey, domain, payload, &sig).unwrap();
+    assert_eq!(
+        verify_detached_ed25519(&pubkey, b"agentchat/v1/other", payload, &sig),
+        Err(CryptoError::BadSignature)
+    );
+    assert_eq!(
+        verify_detached_ed25519(&pubkey, domain, b"{\"sequence\":8}", &sig),
+        Err(CryptoError::BadSignature)
+    );
+    assert_eq!(
+        verify_detached_ed25519(&bob.keys.signing_verifying_bytes(), domain, payload, &sig),
+        Err(CryptoError::BadSignature)
+    );
+    let mut flipped = sig;
+    flipped[0] ^= 0x01;
+    assert_eq!(
+        verify_detached_ed25519(&pubkey, domain, payload, &flipped),
+        Err(CryptoError::BadSignature)
+    );
+    // Boundary separation: ("ab", "c") must not verify as ("a", "bc").
+    let sig_ab_c = alice.keys.sign_detached(b"ab", b"c");
+    assert_eq!(
+        verify_detached_ed25519(&pubkey, b"a", b"bc", &sig_ab_c),
+        Err(CryptoError::BadSignature)
+    );
+    // Invalid Ed25519 public-key encoding (y = 2 has no square root mod p, i.e. not on curve).
+    let mut bad_pk = [0u8; 32];
+    bad_pk[0] = 2;
+    assert_eq!(
+        verify_detached_ed25519(&bad_pk, domain, payload, &sig),
+        Err(CryptoError::Malformed)
+    );
 }
 
 #[test]

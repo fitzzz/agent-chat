@@ -81,9 +81,13 @@ pub struct SafeLabel(String);
 impl SafeLabel {
     #[must_use]
     pub fn new(raw: &str) -> Self {
+        // Strip terminal escape sequences (with their payloads) first so ANSI/OSC bytes
+        // like `31m` or OSC 52 payloads never survive as alphanumeric characters.
+        let mut stripped = String::with_capacity(raw.len());
+        let _ = sanitize::strip_escapes(raw, &mut stripped);
         // Filtering can bring composable characters together (e.g. Hangul jamo split by a
         // removed control), so iterate filter+NFC to a fixed point (bounded).
-        let mut current = Self::filter_once(raw);
+        let mut current = Self::filter_once(&stripped);
         for _ in 0..8 {
             let next = Self::filter_once(&current);
             if next == current {
@@ -651,8 +655,8 @@ struct Content {
     chips: Vec<String>,
 }
 
-fn ref_strings(refs: &[ContentRef]) -> Vec<String> {
-    refs.iter()
+fn ref_strings<'a>(refs: impl IntoIterator<Item = &'a ContentRef>) -> Vec<String> {
+    refs.into_iter()
         .map(|r| match r {
             ContentRef::RepoPath { path, .. } => path.clone(),
             ContentRef::Note { title, .. } => title.clone(),
@@ -661,7 +665,28 @@ fn ref_strings(refs: &[ContentRef]) -> Vec<String> {
         .collect()
 }
 
-fn analyze(text: &str, refs: &[ContentRef]) -> Content {
+fn outbound_ref_strings<'a>(refs: impl IntoIterator<Item = &'a ContentRef>) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for r in refs {
+        match r {
+            ContentRef::RepoPath {
+                remote_hash,
+                commit,
+                path,
+                ..
+            } => {
+                out.push(remote_hash.as_str());
+                out.push(commit.as_str());
+                out.push(path.as_str());
+            }
+            ContentRef::Note { title, .. } => out.push(title.as_str()),
+            ContentRef::Url { url } => out.push(url.as_str()),
+        }
+    }
+    out
+}
+
+fn analyze<'a>(text: &str, refs: impl IntoIterator<Item = &'a ContentRef>) -> Content {
     let (clean, stats) = sanitize(text);
     let sanitized_refs: Vec<String> = ref_strings(refs).iter().map(|r| sanitize(r).0).collect();
     let chips = risk_chips(
@@ -869,11 +894,15 @@ pub fn evaluate_inbound(
             ev.pass(Stage::Hops);
             if opened.body().len() > limits.max_body_bytes as usize
                 || reply.refs.len() > usize::from(limits.max_refs)
+                || reply.provenance.sources.len() > usize::from(limits.max_refs)
             {
                 return ev.reject(Stage::Size, "g7:too_large", ReasonCode::TooLarge, true);
             }
             ev.pass(Stage::Size);
-            let content = analyze(&reply.text, &reply.refs);
+            let content = analyze(
+                &reply.text,
+                reply.refs.iter().chain(&reply.provenance.sources),
+            );
             ev.pass(Stage::Sanitize);
             ev.pass_note(Stage::IntentAndRisk, "g11:reply_informational_chips_only");
             deliver(
@@ -1299,20 +1328,24 @@ pub fn evaluate_outbound(
         }
     }
     let encoded_len = serde_json::to_vec(&body).map_or(usize::MAX, |v| v.len());
-    let refs: &[ContentRef] = match &body.kind {
-        BodyKind::Request(r) => &r.refs,
-        BodyKind::Reply(r) => &r.refs,
-        BodyKind::Status(_) | BodyKind::Control(_) => &[],
+    let (refs, sources): (&[ContentRef], &[ContentRef]) = match &body.kind {
+        BodyKind::Request(r) => (&r.refs, &[]),
+        BodyKind::Reply(r) => (&r.refs, &r.provenance.sources),
+        BodyKind::Status(_) | BodyKind::Control(_) => (&[], &[]),
     };
-    if encoded_len > limits.max_body_bytes as usize || refs.len() > usize::from(limits.max_refs) {
+    if encoded_len > limits.max_body_bytes as usize
+        || refs.len() > usize::from(limits.max_refs)
+        || sources.len() > usize::from(limits.max_refs)
+    {
         return OutboundVerdict::Block {
             code: ReasonCode::TooLarge,
             receipt: outbound_receipt(ctx, false, 0, "out:too_large"),
         };
     }
 
-    // Citations of denied paths never leave the device.
-    let denied_ref = refs.iter().any(|r| match r {
+    // Citations of denied paths never leave the device (checked in both refs and
+    // Reply.provenance.sources).
+    let denied_ref = refs.iter().chain(sources).any(|r| match r {
         ContentRef::RepoPath { path, .. } => scanner.path_is_denied(path),
         ContentRef::Note { .. } | ContentRef::Url { .. } => false,
     });
@@ -1338,9 +1371,10 @@ pub fn evaluate_outbound(
         }
     };
 
-    // Refs are scanned too; any finding inside a ref cannot be redacted in place.
-    let ref_findings = ref_strings(refs)
-        .iter()
+    // Refs and provenance sources are scanned too; any finding inside a ref cannot be
+    // redacted in place.
+    let ref_findings = outbound_ref_strings(refs.iter().chain(sources))
+        .into_iter()
         .map(|s| scanner.scan(s))
         .filter_map(|r| r.worst_severity())
         .max();
@@ -1442,13 +1476,16 @@ mod tests {
         let ticket = TaskId::from_timestamp_and_random(1_700_000_000_000, [1; 10]);
         let bell = Doorbell {
             kind: DoorbellKind::ReplyReady,
-            from: SafeLabel::new("Lium\x1b[31m\u{202E}"),
+            from: SafeLabel::new("Lium\x1b[31m\x1b]52;c;ZXZpbA==\x07\u{202E}"),
             thread_label: SafeLabel::new("billing-api"),
             ticket,
         };
+        assert_eq!(bell.from.as_str(), "Lium");
         let rendered = bell.render();
         assert!(rendered.contains("Lium"));
         assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains("31m"));
+        assert!(!rendered.contains("ZXZpbA"));
         assert!(!rendered.contains('\u{202E}'));
     }
 

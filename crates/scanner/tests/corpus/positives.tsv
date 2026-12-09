@@ -35,10 +35,12 @@ gcp-service-account	"priva<<>>te_key_id": "c3be11dce2e3310f615e44cc022386411d39b
 jwt	Authorization: Bearer eyJhbG<<>>ciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJM-qz07hBJBnzLymYc2f5MQCBq-yAbwZ9ABpaMO50.bnfZgORWmS4zBjRZ0H44Yrpl1XXDPidpQNlaP9Q07vJ
 jwt	cookie session=eyJhbG<<>>ciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJVtTelk87SMAgYAPz7f7o9TBoSM5jSO1Y3Bd3XxRB.9Q2PdfH7sifCwbFLEMHqG5x7gG9sC4l5ES8wuvpkcdO
 laravel-app-key	APP_KEY=base<<>>64:IpRj48t/F+zB8nK4uoOyU9Rcm8BMTx5ZAXzshY9guXs=
+laravel-app-key	APP_KEY=base<<>>64:IpRj48t/F+zB8nK4uoOyU9==
 db-uri-credentials	DATABASE_URL=postgr<<>>es://app_user:O4O7GhSXGtPlAm4mbE@db.internal:5432/main
 db-uri-credentials	DATABASE_URL=mysql:<<>>//app_user:z1bHQjCcUHfasYB21y@db.internal:5432/main
 db-uri-credentials	DATABASE_URL=mongod<<>>b+srv://app_user:fl9iSnMYoXbje6ayG9@db.internal:5432/main
 db-uri-credentials	DATABASE_URL=redis:<<>>//app_user:QfgLBuDhRTJLcFnVja@db.internal:5432/main
+db-uri-credentials	REDIS_URL=redis:<<>>//:QfgLBuDhRTJLcFnVja@redis.internal:6379/0
 db-uri-credentials	DATABASE_URL=amqp:/<<>>/app_user:YX1SWvApwtD91EUeip@db.internal:5432/main
 npm-token	//registry.npmjs.org/:_authToken=np<<>>m_9hahqf72tv6WMLj2b1k7xb8YelWtypYfnsVk
 pypi-token	password = pypi-A<<>>gEIcHlwaS5vcmcuUvCdtDZpaJqF_d4r_6G6bsR3N46PfMiNFFoZV5xvV5y3lo-REuTtzouQBvSKVKhtFeyqe
