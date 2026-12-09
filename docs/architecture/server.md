@@ -6,7 +6,159 @@ checks: []
 ---
 # Laravel Rust Control Plane & Ciphertext Relay (WP-6)
 
-Baseline specification in [PLAN.md](PLAN.md) §10. WP-6 implements and updates this document alongside `apps/server` and `packaging/server`.
+Baseline specification in [PLAN.md](PLAN.md) §10. This document describes what `apps/server` (`agentchat-server`, `[lib] name = "app"`) and `packaging/server` implement. Zero `CLAUDE.md` or nested `AGENTS.md`; the upgrade skill lives in `.ai/skills/upgrading-laravel-rust/`.
 
-- **Framework:** `laravel-rust = "0.3.0"` with `[lib] name = "app"`, zero `CLAUDE.md` or nested `AGENTS.md`, portable Postgres (Laravel Cloud) + SQLite (self-hosted / tests) migrations sharing a single `libsqlite3-sys 0.40.0`.
-- **Law L7 (Server Blindness):** Allowed workspace deps = `{brand, protocol, crypto, server-contract}`; stores zero plaintext or `#fragment` secrets; raw Axum WebSocket relay (`/relay/v1/ws`) + SSE/long-poll fallback + WebCrypto AES-256-GCM `/s/{share}` landing page.
+- **Framework:** `laravel-rust = "0.3.0"` (Axum 0.8 + Tokio). Portable Rust migrations run unchanged on SQLite (tests, self-host) and PostgreSQL (Laravel Cloud), sharing the single `libsqlite3-sys 0.40.0`.
+- **Law L7 (Server Blindness):** workspace deps are exactly `{brand, protocol, crypto, server-contract}`. The server stores and routes ciphertext, public keys, hashes, and coarse metadata only. It never holds a key that opens an envelope and never sees the `#fragment` secret `k`.
+- **No new crates:** everything is built from the dependencies already locked for this package (`laravel-rust`, `axum`, `tokio`, `sha2`, `hex`, `serde`, `serde_json`, `tracing`). Tokio's `net`/`io-util` features are enabled (no lockfile change).
+
+## Module Map (`apps/server/src`)
+
+| Module | Role |
+| --- | --- |
+| `domain/` | Pure rules with unit tests: `limits`, `secrets` (CSPRNG tokens via `laravel::str::random`, SHA-256 at rest, constant-time `SHA-256(t_redeem)` check, RFC 8628 user codes), `relation` (relay truth table), `settings` (tighten-only classification), `envelope` (size/TTL/skew). |
+| `store/` | Raw portable SQL (`db::query!`) per table. Row structs never select `token_hash`. |
+| `http/guards.rs` | `DeviceTokens: RequestGuard` → `DeviceUser` (device + participant). |
+| `http/extract.rs` | `ApiJson<T>` (strict DTO parse → `422`, `413` over 1 MiB) and `QueryParams`. |
+| `http/handlers/api` | `/api/v1` device API. |
+| `http/handlers/web` | Inertia dashboard, `/s/{share}` landing, `/install.sh`, `/install.ps1`. |
+| `relay/` | `hub` (fan-out), `submit` (single intake pipeline), `session` (WebSocket protocol state machine), `ws` (Axum socket pump), `fallback` (POST/long-poll/SSE/ACK). |
+| `identity.rs` | Server Ed25519 identity for `ServerInfo` (see ICR WP6-001). |
+| `console/` | `mailbox:prune` (hourly schedule), `user:create`. |
+
+## Ciphertext-Only Schema
+
+All timestamps are `BIGINT` epoch milliseconds (portable, time-travel testable). Schema reflection (`tests/server_blindness.rs`) fails the build if any application column name suggests plaintext or secrets outside this allowlist: `devices.token_hash`, `device_logins.device_code_hash`, `device_logins.user_code_hash`, `shares.redeem_verifier_hex`, `shares.sealed_descriptor_b64`, `mailbox.sealed_json`, `users.password` (bcrypt).
+
+| Table | Notes |
+| --- | --- |
+| `users` | `public_id` (`pt_`), `handle`, `name`, `email`, bcrypt `password`. No remember-token column: "remember me" cookies are disabled. |
+| `devices` | Public key bundle (`sign_key`, `kem_key_id`, `agree_key`, `kem_suite`, `kem_cert_sig`, `kem_not_after`), `token_hash`, LAN presence hints, `last_seen_at`, `revoked_at`. |
+| `device_logins` | RFC 8628: SHA-256 of `device_code` and `user_code`, public key bundle, status `pending → approved|denied → consumed`. |
+| `shared_sessions` | Device-owned (`ss_` minted by the device), `answering_mode`, `stopped_at`. |
+| `shares` | Sealed descriptor + `SHA-256(t_redeem)` hex, `max_redemptions` (`0` ⇒ single-use, cap 100), lifetime ≤ 30 days. |
+| `grants` | `gr_`, session, share, grantee, `muted`, `revoked_at`, 1-year expiry (revocation is the normal end). |
+| `mailbox` | `id` = cursor, unique `envelope_id`, `sealed_json`, `expires_at` (≤ 72 h), `delivered_at`. |
+| `setting_requests` | Widening web changes waiting for a local confirmation (Law L8). |
+| `activity` | Enum `kind`, counters, and an `outcome` restricted to `^[a-z0-9_]{1,32}$` so no free text can ride along. |
+
+Framework tables: `cache`/`cache_locks` (rate limits, scheduler locks) and `sessions` (dashboard logins).
+
+## Routes
+
+- **Bare (no session, no CSRF, no cookies):** `GET /up`, `GET /.well-known/agent-chat` (`ServerInfo`), `GET /relay/v1/ws`, `GET /s/{share}`, `GET /s-assets/landing.{js,css}`, `GET /install.sh`, `GET /install.ps1`.
+- **API (`/api/v1`, stateless).** Public: `POST /device-login` (20/min/IP), `POST /device-login/token` (144 polls/min/IP; RFC 8628 `slow_down` as `429`), `GET /s/{share}/descriptor` (30/min/IP, `no-store`, `no-referrer`). Device (`Authenticate::via::<DeviceTokens>()`): `GET /me`, `PUT /devices/keys` (KEM rotation; identity key immutable), `GET /directory?q=` (≤ 50, no emails, no revoked devices, `LIKE` wildcards escaped), `GET /users/{id}/devices`, `PUT|GET /presence` (only devices related through an active grant), `POST /shares`, `GET /shares/{id}` (owner or grantee, else `404`), `POST /shares/{id}/redeem`, `DELETE /shares/{id}`, `GET /sessions`, `DELETE /sessions/{id}`, `GET /setting-requests`, `POST /setting-requests/{id}/ack`, `POST /activity`, `GET /connectors/feed`, `POST /mailbox`, `GET /mailbox?after=&wait=`, `POST /mailbox/ack`, `GET /mailbox/stream?after=&max_s=`.
+- **Web (session + CSRF + Inertia):** `/login`, `/logout`, `/`, `/people`, `/sessions` (+ `POST /sessions/{id}/mode`, `POST /sessions/{id}/stop`), `/activity`, `/devices` (+ `POST /devices/{id}/revoke`), `/link` (`GET ?code=`, `POST` approve/deny), `/install`, `/settings`.
+
+Bearer tokens are refused (`403`) over plain `http://` unless `AGENTCHAT_ALLOW_INSECURE_HTTP=1`, which also shows a dashboard warning banner.
+
+## Device Sign-In (RFC 8628)
+
+`POST /device-login` validates the name/os labels and the public key bundle (32-byte keys, X25519 suite, `crypto::verify_kem_cert`), stores only hashes, and returns `device_code`, `user_code` (`BCDF-GHJK`, 20-letter RFC alphabet), `verification_uri = <APP_URL>/link`, `expires_in_s = 600`, `interval_s = 5`. A signed-in human approves or denies the code at `/link`. The first poll after approval atomically claims the login (`approved → consumed`), creates the device, and returns the bearer token (`acdt_` + 48 alphanumerics) exactly once; later polls answer `expired`.
+
+## Relay Intake Pipeline (`relay/submit.rs`)
+
+The WebSocket `Send` frame and `POST /api/v1/mailbox` share one pipeline. Every policy outcome is a `MailboxPostOutcome`; denials use coarse `ReasonCode`s so callers cannot probe for grants or devices:
+
+1. Wire size ≤ `max_envelope_bytes` (262,144) → `too_large`.
+2. Per-device rate limit: 600 sends / 10 min (20× the per-grant policy cap) → `rate_limited`.
+3. `crypto::verify_envelope` with the **authenticated** device's Ed25519 key → `not_authorized`.
+4. `hdr.from` must be the authenticated device and participant → `not_authorized`.
+5. `v == 1`, `0 < ttl_s ≤ 259,200`, `sent_at ≤ now + 300 s`, not already expired → `unsupported_version` / `policy_denied` / `expired`.
+6. Recipient device + participant must match `hdr.to`; the grant named in `hdr.grant` must pass the relation check below.
+7. Idempotent insert by `envelope_id` (same sender retry ⇒ `accepted`, `live: false`; another sender ⇒ `policy_denied`).
+8. Hub wake for the recipient; `live` reports a connected recipient on this instance.
+
+### Relation truth table (`domain/relation.rs`)
+
+| Sender → recipient (grant active) | Result |
+| --- | --- |
+| grantee (any device) → owner's sharing device | allowed (`muted` ⇒ `policy_denied`, stopped session ⇒ `unavailable`) |
+| owner's sharing device → grantee (any device) | allowed, even when muted or stopped (replies and `GrantRevoked` notices still flow) |
+| owner's other device, strangers, self-loops, grantee ↔ grantee, owner = grantee | `not_authorized` |
+| revoked device or grant | `not_authorized` |
+| expired grant | `expired` (both directions) |
+
+The authoritative 13-stage Policy Guard still runs on the recipient (L7): this check only stops spam and unrelated delivery.
+
+## Raw WebSocket Relay (`GET /relay/v1/ws`)
+
+`relay/session.rs` is a transport-independent state machine driven over channels; `relay/ws.rs` spawns it with `laravel::task::spawn` (keeping the application context) and pumps text frames.
+
+1. Server → `Challenge { nonce }` (32 CSPRNG bytes).
+2. Client → `Hello { device, token, resume_after }`, then `Prove { signature }` where `signature = Ed25519.sign(u32be(len(D)) || D || nonce || device_id_utf8)` with `D = b"agentchat/v1/relay-prove"` (i.e. `DeviceKeys::sign_detached(D, nonce || device_id)`; verified with `crypto::verify_detached_ed25519`). Both factors are required: the bearer token must belong to that exact device **and** the signature must verify under its identity key. Handshake timeout 15 s. Failures close with `1008`; protocol violations with `1002`.
+3. Server → `Ready { head }`, then replays `Deliver { cursor, envelope }` for every pending row after `resume_after` (plus undelivered rows below it), subscribing to the hub *before* the replay.
+4. `Send` → `Accepted`/`Rejected`; `Ack { cursor }` hard-deletes delivered rows ≤ cursor; `Presence` updates LAN hints; `Ping` → `Pong`.
+5. Hub signals push `Deliver` (new mail) and `Changed { what }` (`grants`, `sessions`, `setting_requests`); device revocation closes the socket with `1008`.
+
+Frames are capped at `max_envelope_bytes + 16 KiB`; binary frames close with `1002`.
+
+### Mailbox semantics
+
+- The `mailbox` table is the source of truth; the hub only wakes waiters.
+- `delivered_at` is set when a row is served (page, WebSocket, SSE). `ACK` deletes only rows that were delivered and are ≤ the cursor, and pages always include undelivered rows below the cursor. This closes the PostgreSQL sequence race where a lower `id` commits after a higher one has already been acknowledged.
+- Rows past `expires_at` are never served and are hard-deleted by `mailbox:prune` (scheduled hourly, plus stale device logins after 24 h).
+
+### Fallbacks
+
+- `GET /api/v1/mailbox?after=&wait=` long-polls up to 25 s (`inbox_wait_max_s`), subscribing before the first read.
+- `GET /api/v1/mailbox/stream?after=&max_s=` (native `laravel::http::sse::EventStream`): backlog as `deliver` events, an `available { head }` event, then live `deliver`/`changed` events until `max_s` (≤ 300 s); clients reconnect with their cursor.
+
+### Hub
+
+`Hub` is a container singleton wrapping a `tokio::sync::broadcast` channel (cheap clones share it) plus a per-device live-connection count. `AGENTCHAT_HUB=local` (default) fans out in process; `AGENTCHAT_HUB=redis` (requires `--features redis`) publishes `HubEvent` JSON on the Valkey channel `agentchat:hub`, and every instance runs a background fan-in that republishes locally. Lost notifications only cost latency.
+
+## Shares and the `#fragment` Landing Page
+
+- `POST /shares` validates labels, descriptor size (28 B – 8 KiB), a 32-byte verifier, lifetime ≤ 30 days, redemptions ≤ 100, and an optional grantee (never yourself); it upserts the device-owned shared session (`403` if the id belongs to another device). The client may mint the share id itself (ICR WP6-002).
+- `POST /shares/{id}/redeem` first checks `SHA-256(redeem_token)` against the stored verifier in constant time (`403`), then rejects the owner (`422`) and non-designated grantees (`403`), returns an existing grant idempotently, and otherwise atomically consumes a redemption (`410` when revoked, expired, or exhausted) and creates the grant.
+- `DELETE /shares/{id}` (owner only, else `404`) revokes the link and every grant redeemed through it and pushes `Changed { what: "grants" }`.
+- `GET /s/{share}` renders a standalone page with `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `X-Frame-Options: DENY`, `nosniff`, `COOP same-origin`, and `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. It sets no cookies, embeds only `ShareLandingPage` props in a non-executable JSON block, and loads the first-party `resources/js/share/landing.js`, which:
+  1. reads `#v=1&k=…`, stores it in `sessionStorage` (survives an install/sign-in detour), and strips it from the address bar;
+  2. derives `k_desc` with WebCrypto HKDF-SHA256 (salt = share id, info = `agentchat/v1/share/descriptor`) and opens `nonce(12) || ct+tag` with AES-256-GCM (AAD = `agentchat/v1/share-descriptor/<share id>`);
+  3. shows **Open in Agent Chat** (`agentchat://open?server=<origin>&share=<id>#v=1&k=<k>`, clearing `sessionStorage` on click), **Copy prompt for your agent**, and OS-ordered install commands with `--server <origin>` pre-filled.
+- `tests/fixtures/share_descriptor_vectors.json` pins two vectors produced by `agentchat_crypto` (vector 1 is byte-for-byte the WP-1 crypto unit-test vector); `tests/landing.rs` regenerates/compares them (`AGENTCHAT_UPDATE_VECTORS=1`) and `resources/js/share/landing.test.mjs` decrypts them with Node's WebCrypto through the served module.
+
+## Law L8: Tighten Freely, Widen Locally
+
+`POST /sessions/{id}/mode` classifies the change with `AnsweringMode`'s privilege order. A tightening (or **Stop sharing**) applies immediately, supersedes any pending widening, and pushes `Changed { what: "sessions" }`; the device sees it in `GET /api/v1/sessions`. A widening is never applied by the server: it queues a `WidenAnsweringMode` setting request (`{session, from, to}`), pushes `Changed { what: "setting_requests" }`, and only `POST /api/v1/setting-requests/{id}/ack {accepted: true}` from the owning device applies it (`409` once decided).
+
+## Dashboard (Inertia React/TS)
+
+`resources/js/pages/*.tsx` are pure views over `agentchat_server_contract::web` DTOs typed by the generated `resources/js/types/contracts.d.ts` (plus `ids.d.ts`, ICR WP6-003); shared props (`app_name`, `user`, `insecure_http_warning`) come from `HandleInertiaRequests`. A Round-2 UI can replace any page without touching Rust. `npm run typecheck` runs `tsc` (strict, `checkJs`, no `skipLibCheck`) and the WebCrypto conformance test; `npm run build` writes `public/build` for Laravel's `vite()` helper. Dependencies are pinned and MIT/Apache-2.0 (`tools/npm-licenses.mjs`).
+
+## Server-Only Limits
+
+| Constant | Value | Derivation |
+| --- | --- | --- |
+| `RELAY_SENDS_PER_WINDOW` | 600 / 600 s | 20× `grant_requests_per_window` so a device with many grants is never throttled before its local Policy Guard. |
+| `DEVICE_LOGIN_TTL_S` / `INTERVAL_S` | 600 / 5 | RFC 8628 example values. |
+| `DEVICE_LOGIN_POLLS_PER_MINUTE` | 144 / IP | 12 devices behind one NAT polling every 5 s. |
+| `DEVICE_LOGIN_STARTS_PER_MINUTE` | 20 / IP | A whole office enrolling at once, not a row-spamming flood. |
+| `DESCRIPTOR_FETCHES_PER_MINUTE` | 30 / IP | Anti-enumeration for `/s/{share}`. |
+| `MAILBOX_PAGE_LIMIT` | 100 | 100 × 256 KiB = 25 MiB worst-case page. |
+| `DIRECTORY_LIMIT` | 50 | Single team per instance in v1. |
+| `SSE_MAX_STREAM_S` | 300 | Bounded stream lifetime; clients resume by cursor. |
+| `MAX_SHARE_LIFETIME_MS` / `MAX_REDEMPTIONS` | 30 days / 100 | Links are invitations, not standing credentials. |
+| `GRANT_LIFETIME_MS` | 365 days | Revocation is the normal end of a grant. |
+| `MAX_JSON_BODY_BYTES` | 1 MiB | Above `max_envelope_bytes` with headroom. |
+
+Protocol limits (`max_envelope_bytes`, `max_ttl_s`, `max_clock_skew_s`, `inbox_wait_max_s`, `rate_window_s`) mirror [limits.md](../rules/limits.md) in `domain/limits.rs` because the server may not depend on `policy`.
+
+## Deployment
+
+- **Laravel Cloud:** `--no-default-features --features postgres,redis`, `DATABASE_URL=postgres://…`, `REDIS_URL`, `AGENTCHAT_HUB=redis`, `SERVER_SIGNING_KEY` secret, `APP_DEBUG=false`, deploy hook `agentchat-server migrate --force`, health `/up`.
+- **Self-hosted:** default features, `DATABASE_URL=sqlite://storage/app/agentchat.sqlite?mode=rwc`, in-process hub, `packaging/server/agentchat-server.service` + `agentchat-server.env.example`, `agentchat-server user:create`, and a per-minute `schedule:run`. See `packaging/server/README.md`.
+
+## Verification
+
+`cargo nextest run --locked -p agentchat-server` runs the `#[laravel::test]` suites on in-memory SQLite (one migrated database per test): `auth_guards` (401/403/422/410), `device_login` (RFC 8628 lifecycle incl. `slow_down`, deny, expiry, single mint), `directory` (scoping, key bundles, rotation, presence), `shares` (create/show/redeem/max-redemptions/grantee pinning/revoke/descriptor), `relay_intake` (relation truth table over HTTP, forged/tampered/spoofed/expired/oversized envelopes, idempotency, rate limit), `setting_requests` (tighten-only L8), `relay_ws` (challenge-prove-deliver-resume-ack in process and over a real TCP WebSocket), `fallback` (long-poll, SSE, ACK safety), `prune` (TTL + schedule), `landing` (headers, CSP, zero third-party scripts, vectors), `dashboard` (Inertia pages), and `server_blindness` (schema reflection + four-canary run over HTTP, WebSocket frames, every table, and every `tracing` event). `cargo check --locked -p agentchat-server --no-default-features --features postgres,redis` covers the Cloud build, and `AGENTCHAT_REQUIRE_WEB=1 mise run web:check` covers the frontend.
+
+## Interface Change Requests (WP-6)
+
+These are recorded here rather than as `docs/architecture/icr/*.md` files because every Markdown file under `docs/` becomes a resolver guide and would force an `AGENTS.md` regeneration outside WP-6's owned paths. Each is unblocked by a private shim inside `apps/server`.
+
+- **WP6-001 — server signing key derivation and an RNG trait for the server.** `agentchat-crypto` offers no `derive_verifying_key(seed)`; `DeviceKeys::from_secret` also needs a `rand_core::CryptoRng`, and `rand_core` is not a dependency the server may add without touching `Cargo.lock`. Shim: `identity::SeedRng` implements `rand_core 0.10` through `sha2::digest::common::rand_core` (enabled by `laravel-rust-core`). Proposed diff: `pub fn ed25519_public_from_seed(seed: &[u8; 32]) -> [u8; 32]` in `crates/crypto`, and `rand_core` as a dev-dependency of `agentchat-server`.
+- **WP6-002 — client-minted share ids.** The device must seal the descriptor (HKDF salt and AAD) and build `ShareLink` with the share id *before* `POST /shares`, but `CreateShareRequest` has no id. Shim: `CreateShareBody { id: Option<ShareId>, #[serde(flatten)] request }`; the server uses the id when present (`409` on reuse) and mints one otherwise. Proposed diff: `#[serde(default)] pub id: Option<ShareId>` on `agentchat_server_contract::CreateShareRequest`.
+- **WP6-003 — `contracts.d.ts` id aliases.** The generated file references `ParticipantId`, `DeviceId`, `SharedSessionId`, `GrantId`, `ShareId`, `ThreadId`, `TaskId`, `EnvelopeId`, `HoldId`, `NoteId`, `KemKeyId`, `Timestamp`, and `B64` without declaring them, so `tsc` fails without `skipLibCheck`. Shim: `resources/js/types/ids.d.ts` declares them globally. Proposed diff: emit `export type <Id> = string;` / `Timestamp = number` / `B64 = string` from `cargo xtask contracts`.
+- **WP6-004 — relay prove domain.** `RELAY_PROVE_DOMAIN = b"agentchat/v1/relay-prove"` and the payload `nonce || device_id` are defined in `relay::session` and must match `crates/server-client` (WP-2). Proposed diff: freeze both as `agentchat_server_contract::relay::{PROVE_DOMAIN, prove_payload}`.

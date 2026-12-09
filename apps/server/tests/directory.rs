@@ -1,0 +1,140 @@
+//! Team directory scoping, device key bundle distribution, and presence scoping.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration tests and their helpers fail loudly"
+)]
+
+mod support;
+
+use laravel::testing::prelude::*;
+use serde_json::json;
+use support::{enroll, pair, user};
+
+#[laravel::test]
+async fn directory_search_never_exposes_emails_or_revoked_devices(app: Application) {
+    let alice_user = user("alice").await;
+    let _ = user("alicia").await;
+    let _ = user("bob").await;
+    let alice = enroll(&app, &alice_user, "alice-laptop", 1).await;
+    let old = enroll(&app, &alice_user, "alice-old-desktop", 2).await;
+    app.post(format!("/devices/{}/revoke", old.id))
+        .acting_as(&alice_user)
+        .await
+        .assert_redirect();
+
+    let response = app.get("/api/v1/directory?q=ALI").token(&alice.token).await;
+    response
+        .assert_ok()
+        .assert_json_count(2)
+        .assert_json_path("0.handle", "alice")
+        .assert_json_path("1.handle", "alicia")
+        .assert_json_count_at("0.devices", 1)
+        .assert_json_path("0.devices.0.name", "alice-laptop")
+        .assert_json_path("0.online", true);
+    assert!(
+        !response.text().contains("@example.com"),
+        "emails must never leave the server"
+    );
+    assert!(
+        !response.text().contains("token"),
+        "token material must never leave the server"
+    );
+
+    // LIKE wildcards in the query are literals.
+    app.get("/api/v1/directory?q=%25")
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count(0);
+    app.get("/api/v1/directory")
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count(3);
+    app.get(format!("/api/v1/directory?q={}", "x".repeat(65)))
+        .token(&alice.token)
+        .await
+        .assert_unprocessable();
+}
+
+#[laravel::test]
+async fn device_key_bundles_are_distributed_per_participant(app: Application) {
+    let alice_user = user("alice").await;
+    let bob_user = user("bob").await;
+    let alice = enroll(&app, &alice_user, "laptop", 1).await;
+    let bob = enroll(&app, &bob_user, "laptop", 2).await;
+    app.get(format!("/api/v1/users/{}/devices", bob_user.public_id))
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1)
+        .assert_json_path("0.id", bob.id.as_str())
+        .assert_json_path("0.keys.sign", bob.public_keys().sign.encode())
+        .assert_json_path("0.keys.kem_key_id", bob.public_keys().kem_key_id.as_str());
+    app.get("/api/v1/users/pt_01J00000000000000000000000/devices")
+        .token(&alice.token)
+        .await
+        .assert_not_found();
+}
+
+#[laravel::test]
+async fn key_rotation_keeps_the_identity_key(app: Application) {
+    let alice_user = user("alice").await;
+    let alice = enroll(&app, &alice_user, "laptop", 1).await;
+    let mut keys = alice.keys.clone();
+    let mut rng = support::rng(50);
+    let now = support::now_ms();
+    keys.rotate_kem(
+        agentchat_protocol::KemKeyId::from_timestamp_and_random(now, support::random10(&mut rng)),
+        agentchat_protocol::Timestamp(now + 7 * 86_400_000),
+        agentchat_protocol::Timestamp(now),
+        14 * 86_400_000,
+        &mut rng,
+    );
+    app.put("/api/v1/devices/keys")
+        .token(&alice.token)
+        .json(json!({ "keys": keys.public_keys() }))
+        .await
+        .assert_no_content();
+    app.get("/api/v1/me")
+        .token(&alice.token)
+        .await
+        .assert_json_path(
+            "devices.0.keys.kem_key_id",
+            keys.public_keys().kem_key_id.as_str(),
+        );
+}
+
+#[laravel::test]
+async fn presence_is_shared_only_along_grants(app: Application) {
+    let p = pair(&app).await;
+    let carol_user = user("carol").await;
+    let carol = enroll(&app, &carol_user, "laptop", 9).await;
+    for device in [&p.alice, &p.bob, &carol] {
+        app.put("/api/v1/presence")
+            .token(&device.token)
+            .json(json!({ "transport_key": agentchat_protocol::B64(vec![7; 32]), "direct_candidates": ["192.168.1.20:7777"] }))
+            .await
+            .assert_no_content();
+    }
+    app.get("/api/v1/presence")
+        .token(&p.bob.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1)
+        .assert_json_path("0.device", p.alice.id.as_str())
+        .assert_json_path("0.direct_candidates.0", "192.168.1.20:7777");
+    app.get("/api/v1/presence")
+        .token(&carol.token)
+        .await
+        .assert_ok()
+        .assert_json_count(0);
+    app.put("/api/v1/presence")
+        .token(&carol.token)
+        .json(json!({ "direct_candidates": vec!["x"; 17] }))
+        .await
+        .assert_unprocessable();
+}

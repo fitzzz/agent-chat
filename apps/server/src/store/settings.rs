@@ -1,0 +1,189 @@
+//! `setting_requests`: widening web changes waiting for one local confirmation (Law L8).
+
+use agentchat_protocol::DeviceId;
+use agentchat_server_contract::{SettingRequestDto, SettingRequestKind, SettingRequestStatus};
+use laravel::db;
+
+use crate::domain::{new_setting_request_id, now_ms, to_ts};
+
+#[derive(Clone, Debug, db::FromRow)]
+pub struct SettingRequestRow {
+    pub id: i64,
+    pub public_id: String,
+    pub user_id: i64,
+    pub device_id: i64,
+    pub shared_session_id: Option<i64>,
+    pub kind: String,
+    pub payload_json: String,
+    pub status: String,
+    pub created_at: i64,
+    pub decided_at: Option<i64>,
+}
+
+fn enum_str<T: serde::Serialize>(value: T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn parse_enum<T: serde::de::DeserializeOwned>(raw: &str) -> laravel::Result<T> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned()))
+        .map_err(|_| super::corrupt("setting request enum"))
+}
+
+impl SettingRequestRow {
+    pub fn status(&self) -> laravel::Result<SettingRequestStatus> {
+        parse_enum(&self.status)
+    }
+
+    pub fn kind(&self) -> laravel::Result<SettingRequestKind> {
+        parse_enum(&self.kind)
+    }
+
+    pub fn dto(&self, device: DeviceId) -> laravel::Result<SettingRequestDto> {
+        Ok(SettingRequestDto {
+            id: self.public_id.clone(),
+            device,
+            kind: self.kind()?,
+            payload: serde_json::from_str(&self.payload_json)
+                .map_err(|_| super::corrupt("setting request payload"))?,
+            status: self.status()?,
+            created_at: to_ts(self.created_at),
+        })
+    }
+}
+
+/// Queues a widening request, superseding any still-pending request for the same session/kind.
+pub async fn queue(
+    user_id: i64,
+    device_id: i64,
+    shared_session_id: Option<i64>,
+    kind: SettingRequestKind,
+    payload: &serde_json::Value,
+) -> laravel::Result<SettingRequestRow> {
+    let kind = enum_str(kind);
+    let pending = enum_str(SettingRequestStatus::Pending);
+    let expired = enum_str(SettingRequestStatus::Expired);
+    let now = now_ms();
+    if let Some(session_id) = shared_session_id {
+        db::query!(
+            "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
+             WHERE device_id = {device_id} AND kind = {kind} AND status = {pending} \
+             AND shared_session_id = {session_id}"
+        )
+        .update()
+        .await?;
+    } else {
+        db::query!(
+            "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
+             WHERE device_id = {device_id} AND kind = {kind} AND status = {pending} \
+             AND shared_session_id IS NULL"
+        )
+        .update()
+        .await?;
+    }
+    let public_id = new_setting_request_id()?;
+    let payload = serde_json::to_string(payload)?;
+    db::query!(
+        "INSERT INTO setting_requests (public_id, user_id, device_id, shared_session_id, kind, \
+         payload_json, status, created_at) VALUES ({public_id}, {user_id}, {device_id}, \
+         {shared_session_id}, {kind}, {payload}, {pending}, {now})"
+    )
+    .insert()
+    .await?;
+    find_by_public_id(&public_id)
+        .await?
+        .ok_or_else(|| laravel::abort_with(500, "inserted setting request vanished"))
+}
+
+pub async fn find_by_public_id(public_id: &str) -> laravel::Result<Option<SettingRequestRow>> {
+    db::query!(
+        "SELECT id, public_id, user_id, device_id, shared_session_id, kind, payload_json, status, \
+         created_at, decided_at FROM setting_requests WHERE public_id = {public_id}"
+    )
+    .select_one_as()
+    .await
+}
+
+/// Pending requests addressed to one device.
+pub async fn pending_for_device(device_id: i64) -> laravel::Result<Vec<SettingRequestRow>> {
+    let pending = enum_str(SettingRequestStatus::Pending);
+    db::query!(
+        "SELECT id, public_id, user_id, device_id, shared_session_id, kind, payload_json, status, \
+         created_at, decided_at FROM setting_requests WHERE device_id = {device_id} \
+         AND status = {pending} ORDER BY id"
+    )
+    .select_as()
+    .await
+}
+
+/// The pending widening request for a session, if any (shown on the sessions page).
+pub async fn pending_for_session(
+    shared_session_id: i64,
+) -> laravel::Result<Option<SettingRequestRow>> {
+    let pending = enum_str(SettingRequestStatus::Pending);
+    db::query!(
+        "SELECT id, public_id, user_id, device_id, shared_session_id, kind, payload_json, status, \
+         created_at, decided_at FROM setting_requests WHERE shared_session_id = {shared_session_id} \
+         AND status = {pending} ORDER BY id DESC LIMIT 1"
+    )
+    .select_one_as()
+    .await
+}
+
+pub async fn count_pending_for_user(user_id: i64) -> laravel::Result<i64> {
+    let pending = enum_str(SettingRequestStatus::Pending);
+    Ok(db::query!(
+        "SELECT COUNT(*) FROM setting_requests WHERE user_id = {user_id} AND status = {pending}"
+    )
+    .scalar::<i64>()
+    .await?
+    .unwrap_or(0))
+}
+
+/// Records the local human's decision; `false` if the request was no longer pending.
+pub async fn decide(id: i64, accepted: bool) -> laravel::Result<bool> {
+    let status = enum_str(if accepted {
+        SettingRequestStatus::Accepted
+    } else {
+        SettingRequestStatus::Declined
+    });
+    let pending = enum_str(SettingRequestStatus::Pending);
+    let now = now_ms();
+    let changed = db::query!(
+        "UPDATE setting_requests SET status = {status}, decided_at = {now} WHERE id = {id} \
+         AND status = {pending}"
+    )
+    .update()
+    .await?;
+    Ok(changed == 1)
+}
+
+/// Supersedes a pending widening request because the user tightened or stopped the same session.
+pub async fn expire_pending_for_session(shared_session_id: i64) -> laravel::Result<()> {
+    let pending = enum_str(SettingRequestStatus::Pending);
+    let expired = enum_str(SettingRequestStatus::Expired);
+    let now = now_ms();
+    db::query!(
+        "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
+         WHERE shared_session_id = {shared_session_id} AND status = {pending}"
+    )
+    .update()
+    .await?;
+    Ok(())
+}
+
+/// Expires any pending widening requests addressed to a revoked device.
+pub async fn expire_pending_for_device(device_id: i64) -> laravel::Result<()> {
+    let pending = enum_str(SettingRequestStatus::Pending);
+    let expired = enum_str(SettingRequestStatus::Expired);
+    let now = now_ms();
+    db::query!(
+        "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
+         WHERE device_id = {device_id} AND status = {pending}"
+    )
+    .update()
+    .await?;
+    Ok(())
+}

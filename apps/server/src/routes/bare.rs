@@ -1,0 +1,18 @@
+//! Routes outside the `web` and `api` middleware groups.
+
+use laravel::prelude::*;
+
+use crate::http::handlers::api::account;
+use crate::http::handlers::web::{install, landing};
+use crate::relay::ws;
+
+pub fn routes(route: &mut Router) {
+    route.get("/up", async || "ok");
+    route.get("/.well-known/agent-chat", account::well_known);
+    route.get("/relay/v1/ws", ws::upgrade);
+    route.get("/s/{share}", landing::show);
+    route.get("/s-assets/landing.js", landing::script);
+    route.get("/s-assets/landing.css", landing::stylesheet);
+    route.get("/install.sh", install::shell_script);
+    route.get("/install.ps1", install::powershell_script);
+}

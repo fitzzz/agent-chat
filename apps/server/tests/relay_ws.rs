@@ -1,0 +1,339 @@
+//! Raw WebSocket relay: challenge -> hello/prove -> ready -> deliver -> resume -> ack, exercised
+//! against the protocol state machine in-process and once over a real TCP socket.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration tests and their helpers fail loudly"
+)]
+
+mod support;
+#[path = "support/ws_client.rs"]
+mod ws_client;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentchat_protocol::{B64, DeviceId};
+use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
+use app::relay::hub::Hub;
+use app::relay::session::{
+    self, CLOSE_POLICY, CLOSE_PROTOCOL, Outbound, RELAY_PROVE_DOMAIN, prove_payload,
+};
+use laravel::testing::prelude::*;
+use serde_json::json;
+use support::{TestDevice, pair, seal};
+use tokio::sync::mpsc;
+
+const NONCE: [u8; 32] = [7; 32];
+
+struct Session {
+    tx: mpsc::Sender<String>,
+    rx: mpsc::Receiver<Outbound>,
+}
+
+impl Session {
+    async fn open() -> Self {
+        let hub: Arc<Hub> = laravel::resolve::<Hub>().await.unwrap().into();
+        let (in_tx, in_rx) = mpsc::channel(64);
+        let (out_tx, out_rx) = mpsc::channel(64);
+        laravel::task::spawn(session::run(in_rx, out_tx, hub, NONCE));
+        let mut session = Self {
+            tx: in_tx,
+            rx: out_rx,
+        };
+        assert_eq!(
+            session.next().await,
+            ServerFrame::Challenge {
+                nonce: B64(NONCE.to_vec())
+            }
+        );
+        session
+    }
+
+    async fn send(&self, frame: &ClientFrame) {
+        self.tx
+            .send(serde_json::to_string(frame).unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn outbound(&mut self) -> Outbound {
+        tokio::time::timeout(Duration::from_secs(5), self.rx.recv())
+            .await
+            .expect("the relay answered in time")
+            .expect("the session is alive")
+    }
+
+    async fn next(&mut self) -> ServerFrame {
+        match self.outbound().await {
+            Outbound::Frame(frame) => frame,
+            Outbound::Close { code, reason } => panic!("closed {code}: {reason}"),
+        }
+    }
+
+    async fn closed(&mut self) -> u16 {
+        match self.outbound().await {
+            Outbound::Close { code, .. } => code,
+            Outbound::Frame(frame) => panic!("expected close, got {frame:?}"),
+        }
+    }
+
+    fn quiet(&mut self) -> bool {
+        self.rx.try_recv().is_err()
+    }
+}
+
+fn hello(device: &TestDevice, resume_after: u64) -> ClientFrame {
+    ClientFrame::Hello {
+        device: device.id.clone(),
+        token: device.token.clone(),
+        resume_after,
+    }
+}
+
+fn prove(device: &TestDevice, nonce: &[u8], as_device: &DeviceId) -> ClientFrame {
+    ClientFrame::Prove {
+        signature: B64(device
+            .keys
+            .sign_detached(RELAY_PROVE_DOMAIN, &prove_payload(nonce, as_device))
+            .to_vec()),
+    }
+}
+
+async fn connect(device: &TestDevice, resume_after: u64) -> (Session, u64) {
+    let mut session = Session::open().await;
+    session.send(&hello(device, resume_after)).await;
+    session.send(&prove(device, &NONCE, &device.id)).await;
+    match session.next().await {
+        ServerFrame::Ready { head } => (session, head),
+        other => panic!("expected ready, got {other:?}"),
+    }
+}
+
+#[laravel::test]
+async fn challenge_prove_deliver_resume_and_ack(app: Application) {
+    let p = pair(&app).await;
+
+    // Bob sends while Alice is offline: stored in the mailbox (source of truth), not live.
+    let (offline_id, offline) = seal(&p.bob, &p.alice, &p.grant, b"offline", 3_600, 70);
+    let (mut bob, _) = connect(&p.bob, 0).await;
+    bob.send(&ClientFrame::Send {
+        envelope: offline.clone(),
+    })
+    .await;
+    assert_eq!(
+        bob.next().await,
+        ServerFrame::Accepted {
+            id: offline_id,
+            live: false
+        }
+    );
+
+    // Alice connects: Ready reports the head, then the backlog is replayed.
+    let (mut alice, head) = connect(&p.alice, 0).await;
+    let ServerFrame::Deliver {
+        cursor: first,
+        envelope,
+    } = alice.next().await
+    else {
+        panic!("expected the offline envelope");
+    };
+    assert_eq!(first, head);
+    assert_eq!(envelope, offline);
+
+    // Live delivery while both are connected.
+    let (live_id, live) = seal(&p.bob, &p.alice, &p.grant, b"live", 3_600, 71);
+    bob.send(&ClientFrame::Send {
+        envelope: live.clone(),
+    })
+    .await;
+    assert_eq!(
+        bob.next().await,
+        ServerFrame::Accepted {
+            id: live_id,
+            live: true
+        }
+    );
+    let ServerFrame::Deliver {
+        cursor: second,
+        envelope,
+    } = alice.next().await
+    else {
+        panic!("expected live delivery");
+    };
+    assert!(second > first);
+    assert_eq!(envelope, live);
+
+    // Resume: a reconnect after `first` only replays what came later.
+    drop(alice);
+    let (mut alice, _) = connect(&p.alice, first).await;
+    let ServerFrame::Deliver { cursor, .. } = alice.next().await else {
+        panic!("expected the resumed envelope");
+    };
+    assert_eq!(cursor, second);
+
+    // ACK hard-deletes everything delivered up to the cursor.
+    alice.send(&ClientFrame::Ack { cursor: second }).await;
+    alice.send(&ClientFrame::Ping).await;
+    assert_eq!(alice.next().await, ServerFrame::Pong);
+    app.assert_database_empty("mailbox").await;
+
+    // Presence over the socket.
+    alice
+        .send(&ClientFrame::Presence {
+            transport_key: Some(B64(vec![3; 32])),
+            direct_candidates: vec!["10.0.0.2:7000".into()],
+        })
+        .await;
+    alice.send(&ClientFrame::Ping).await;
+    assert_eq!(alice.next().await, ServerFrame::Pong);
+    app.assert_database_has(
+        "devices",
+        json!({ "id": p.alice.device_pk, "direct_candidates_json": "[\"10.0.0.2:7000\"]" }),
+    )
+    .await;
+    assert!(alice.quiet());
+
+    // A rejected send is answered with a coarse reason code, and the session stays up.
+    let (fake_id, mut forged) = seal(&p.bob, &p.alice, &p.grant, b"x", 3_600, 72);
+    forged.ct.0[0] ^= 1;
+    bob.send(&ClientFrame::Send { envelope: forged }).await;
+    assert_eq!(
+        bob.next().await,
+        ServerFrame::Rejected {
+            id: fake_id,
+            code: agentchat_protocol::ReasonCode::NotAuthorized
+        }
+    );
+}
+
+#[laravel::test]
+async fn the_handshake_needs_both_the_token_and_the_device_key(app: Application) {
+    let p = pair(&app).await;
+
+    // Right token, wrong key (Bob signs for Alice's device).
+    let mut s = Session::open().await;
+    s.send(&hello(&p.alice, 0)).await;
+    s.send(&prove(&p.bob, &NONCE, &p.alice.id)).await;
+    assert_eq!(s.closed().await, CLOSE_POLICY);
+
+    // Right key, wrong token.
+    let mut s = Session::open().await;
+    s.send(&ClientFrame::Hello {
+        device: p.alice.id.clone(),
+        token: "acdt_stolen".into(),
+        resume_after: 0,
+    })
+    .await;
+    s.send(&prove(&p.alice, &NONCE, &p.alice.id)).await;
+    assert_eq!(s.closed().await, CLOSE_POLICY);
+
+    // Bob's token claiming Alice's device id.
+    let mut s = Session::open().await;
+    s.send(&ClientFrame::Hello {
+        device: p.alice.id.clone(),
+        token: p.bob.token.clone(),
+        resume_after: 0,
+    })
+    .await;
+    s.send(&prove(&p.bob, &NONCE, &p.alice.id)).await;
+    assert_eq!(s.closed().await, CLOSE_POLICY);
+
+    // A signature over a different nonce (replay) fails.
+    let mut s = Session::open().await;
+    s.send(&hello(&p.alice, 0)).await;
+    s.send(&prove(&p.alice, &[8; 32], &p.alice.id)).await;
+    assert_eq!(s.closed().await, CLOSE_POLICY);
+
+    // Protocol violations close with 1002.
+    let mut s = Session::open().await;
+    s.send(&ClientFrame::Ping).await;
+    assert_eq!(s.closed().await, CLOSE_PROTOCOL);
+    let mut s = Session::open().await;
+    s.tx.send("{not json".into()).await.unwrap();
+    assert_eq!(s.closed().await, CLOSE_PROTOCOL);
+    let (mut s, _) = connect(&p.alice, 0).await;
+    s.send(&hello(&p.alice, 0)).await;
+    assert_eq!(s.closed().await, CLOSE_PROTOCOL);
+}
+
+#[laravel::test]
+async fn revoking_a_device_closes_its_live_socket(app: Application) {
+    let p = pair(&app).await;
+    let (mut alice, _) = connect(&p.alice, 0).await;
+    let alice_user = app::store::users::find(p.alice.user_pk)
+        .await
+        .unwrap()
+        .unwrap();
+    app.post(format!("/devices/{}/revoke", p.alice.id))
+        .acting_as(&alice_user)
+        .await
+        .assert_redirect();
+    assert_eq!(alice.closed().await, CLOSE_POLICY);
+}
+
+#[laravel::test]
+async fn grant_changes_are_pushed_as_changed_frames(app: Application) {
+    let p = pair(&app).await;
+    let (mut bob, _) = connect(&p.bob, 0).await;
+    app.delete(format!("/api/v1/shares/{}", p.share.id))
+        .token(&p.alice.token)
+        .await
+        .assert_no_content();
+    assert_eq!(
+        bob.next().await,
+        ServerFrame::Changed {
+            what: "grants".into()
+        }
+    );
+}
+
+#[laravel::test]
+async fn the_relay_works_over_a_real_websocket(app: Application) {
+    let p = pair(&app).await;
+    let (envelope_id, sealed) = seal(&p.bob, &p.alice, &p.grant, b"over tcp", 3_600, 80);
+    support::post_envelope(&app, &p.bob, &sealed).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.into_router();
+    laravel::task::spawn(async move {
+        let _ = laravel::axum::serve(listener, router.into_make_service()).await;
+    });
+
+    let mut socket = ws_client::WsClient::connect(addr, "/relay/v1/ws").await;
+    let challenge = socket.recv_json().await;
+    assert_eq!(challenge["type"], "challenge");
+    let nonce = B64::decode(challenge["nonce"].as_str().unwrap()).unwrap();
+    socket
+        .send_text(&serde_json::to_string(&hello(&p.alice, 0)).unwrap())
+        .await;
+    socket
+        .send_text(&serde_json::to_string(&prove(&p.alice, nonce.as_bytes(), &p.alice.id)).unwrap())
+        .await;
+    assert_eq!(socket.recv_json().await["type"], "ready");
+    let deliver = socket.recv_json().await;
+    assert_eq!(deliver["type"], "deliver");
+    let delivered: agentchat_protocol::SealedEnvelope =
+        serde_json::from_value(deliver["envelope"].clone()).unwrap();
+    assert_eq!(delivered, sealed);
+    let header = agentchat_crypto::verify_envelope(&delivered, &p.bob.public_keys()).unwrap();
+    assert_eq!(header.id, envelope_id);
+
+    socket
+        .send_text(
+            &serde_json::to_string(&ClientFrame::Ack {
+                cursor: deliver["cursor"].as_u64().unwrap(),
+            })
+            .unwrap(),
+        )
+        .await;
+    socket.send_text(r#"{"type":"ping"}"#).await;
+    assert_eq!(socket.recv_json().await["type"], "pong");
+    assert_eq!(
+        app::store::mailbox::head(p.alice.device_pk).await.unwrap(),
+        0
+    );
+}
