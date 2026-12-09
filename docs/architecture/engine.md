@@ -6,8 +6,213 @@ checks: []
 ---
 # Daemon Engine & Dual Answering Modes (WP-3)
 
-Baseline specification in [PLAN.md](PLAN.md) §4.7, §4.11, §8. WP-3 implements and updates this document alongside `crates/engine` and `crates/answering`.
+Baseline specification in [PLAN.md](PLAN.md) §4.7, §4.11, §5, §6.2, §8. This document describes what `crates/engine` (`agentchat-engine`) and `crates/answering` (`agentchat-answering`) implement today.
 
-- **Ports-Only Engine (Law L4 / Rule A8):** Zero dependencies on Ring-2 concrete adapters or Ring-3 platform crates; sole `crypto::seal_envelope` call site in `crates/engine/src/pipeline/outbound.rs` (Rule A12).
-- **Local IPC Authority (Law L9):** Enforces `0600` `ipc.cookie`, OS peer credentials, and `ClientKind` capability matrix.
-- **Dual Answering Modes:** Mode 1 (`SharedContextOnly`, 0 tools) and Mode 2 (`ReadOnlySideHelper`, built-in 3-tool Rust `ApiWorker` + optional sandboxed `CliWorker`/`AcpWorker`) behind `ports::Answerer`.
+## Ports-only engine (Law L4 / Rule A8)
+
+- Depends only on Ring 0–1 crates (`brand`, `protocol`, `viewmodel`, `ipc-contract`, `server-contract`, `crypto`, `scanner`, `policy`, `presenter`, `platform-api`, `connector-api`, `ports`). Every adapter (store, links, directory, connectors, answerers, platform) arrives through `DaemonParts`. It never imports `answering`.
+- `DaemonConfig` adds `display_name`, `repo_opener: Option<RepoOpener>` (a closure returning `RepoAccess { reader, policy }`, so the composition root can wire `agentchat_answering::FsRepoReader::open_with_policy` without an engine → answering edge), and `local_secrets` (exact values fingerprinted by the Outbound Scanner). All have defaults.
+- All time and randomness come from `ports::Clock` / `ports::Entropy` (`rng::EntropyRng` adapts `Entropy` to `rand_core`). There is no OS-specific code.
+- `Daemon::run` loads the identity from the platform `SecretStore`, writes `state_dir/ipc.cookie`, reconciles crash state, binds `LocalIpc`, and runs the IPC accept loop plus `Engine::run_background` (incoming envelopes, outbox retries every 2 s, setting-request sync every 30 s) until shutdown.
+
+## Identity (`identity.rs`)
+
+- The `SecretStore` holds the `DeviceSecret`, `ClearanceKey`, presenter `view_key`, and an identity record. The record has participant and device ids, the display name, the enrollment flag, and one seed per KEM key.
+- The Ed25519 signing key is derived from the `DeviceSecret`. X25519 KEM keys are rebuilt on every start from their stored seeds (SHA-256 counter-mode `SeedRng`).
+- KEM keys rotate when the active certificate expires within 24 h (7-day lifetime) and are kept for 14 days. After a rotation the daemon publishes its new keys with `Directory::update_device_keys`.
+- Senders refresh an expired pinned KEM key from the directory only if the pinned Ed25519 key is unchanged and certifies the new KEM key.
+
+## Pipelines (`pipeline/`)
+
+**Outbound (`pipeline/outbound.rs`).** The steps, in order:
+1. `policy::evaluate_outbound` runs DLP and the tainted-turn gate.
+2. The engine checks the peer's pinned keys and KEM certificate.
+3. `seal`, the **only `crypto::seal_envelope` call in the workspace (Rule A12)**, encrypts the body.
+4. `Store::outbox_reserve` records the envelope (crash boundary 1).
+5. `Link::send` transmits it, and the record moves to `OutboxState::Sent` (crash boundary 2).
+
+Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) and identical bytes until a `Control::Receipt` marks them `Acknowledged`. Receipts themselves are fire-and-forget.
+
+**Inbound (`pipeline/inbound.rs`).** The steps, in order:
+1. Parse the header.
+2. Look up the sender's keys. A pinned key is used, or a directory key while an owner share link is open (for `ShareRedeem` only).
+3. `crypto::open_envelope`.
+4. `Store::inbox_accept`, then `Link::ack` only after the commit (crash boundary 3). A duplicate is dropped, and the engine re-sends its receipt.
+5. Route the message:
+   - Control messages (receipt, share redeem/accept, grant revoked) take the cryptographic control path.
+   - Everything else goes to `policy::evaluate_inbound`. Every decision appends a receipt to the hash-chained audit log.
+
+**Policy context.** The engine builds the context that `evaluate_inbound` sees:
+- The grant is clamped to the session's live mode. It is void if the session was stopped, the target does not match, or the grant expired.
+- `matching_open_ticket` comes from the ticket table. After a restart it is re-created from `Store::task_get` and the matching received share.
+- The engine also supplies the per-grant rate window, per-thread auto-turn counts, identical-repeat counts, and the repository's `.agentchat/policy.toml`.
+
+**Routing.**
+
+| Route | Result |
+| :--- | :--- |
+| `ReplyToAsker` | Completes the ticket. If no `ask(wait_s)` call is waiting, the engine adds a framed inbox item and rings a `Cleared<Doorbell>`. |
+| `NoteNoWake` | A status updates the ticket. An inform goes to the inbox and sends a `Cleared<QuietNote>`. |
+| `AutoAnswer(mode)` | Starts an answer job. The engine first runs its own tripwires (`tripwire.rs`, behind policy G12); a hit escalates to a `SensitiveContent` hold. |
+| `Hold` | Creates a MAC-persisted hold. |
+| `Reject` with `send_receipt` | Sends `Status{Rejected, code}`. |
+
+## Sharing and `#fragment` key pinning (`share.rs`)
+
+1. **Owner.** `share_session` always shares the calling session, bound by kernel PID. MCP shims cannot select `ReadOnlySideHelper`, and the repository policy can only clamp the mode down. The owner:
+   - generates a random `k`;
+   - seals the `ShareDescriptor` with `k_desc` (AES-256-GCM, WebCrypto compatible);
+   - sends only `redeem_verifier = SHA-256(t_redeem)` to the directory;
+   - persists `k_auth` in the `SecretStore` so pending redemptions survive a restart.
+
+   The returned URL is `https://<server>/s/<share>#v=1&k=…`.
+2. **Grantee.** `open_share`:
+   - decrypts the descriptor (a wrong `k` fails);
+   - redeems with `t_redeem`;
+   - pins the directory-observed owner keys (`DirectoryObserved`);
+   - sends E2EE `Control::ShareRedeem { proof = HMAC(k_auth, "redeem" ‖ owner ‖ grantee) }`.
+3. **Owner.** The owner fetches the grantee's keys from the directory and requires them to equal the keys in the envelope. It then recomputes the proof with its **true** keys, so a server that substituted keys fails here. On success the owner:
+   - pins the grantee at `VerifiedByLink`;
+   - creates the `Grant` (default intents `{ask, inform}`; `request_action`/`handoff` need a local `allow_intent`);
+   - replies `Control::ShareAccept`.
+
+   The grantee verifies the accept proof and upgrades the owner to `VerifiedByLink`.
+4. **Revoke.** `revoke_share` stops the session, bumps its binding generation, cancels in-flight jobs, revokes server links and grants, and sends `Control::GrantRevoked` to grantees.
+
+## State machines
+
+- **Tickets** (`Ticket`, `ask.rs`):
+  - Outbound: `Submitted → InputRequired/HeldForOwner → Completed | Rejected | Failed | DeliveryUncertain`.
+  - Inbound: `Working → InputRequired → Completed | Rejected | Canceled | DeliveryUncertain`.
+  - `ask(wait_s)` waits at most `Limits::inbox_wait_max_s`.
+- **Holds** (`holds.rs`):
+  - Every hold is a `Cleared<HeldRequest>` persisted with `policy::to_record` (MAC under the `ClearanceKey`). Holds are restored with `policy::restore` on start; tampered records are discarded and reported by `doctor`.
+  - Approval cards carry risk chips, a redacted draft, and a 6-digit confirm code. A TTY CLI must echo the code.
+  - Only local human surfaces can call `decide`:
+    - `ApproveLive` requires `UserPresence::verify` when presence is available (a desktop surface otherwise).
+    - `ApproveSharedFiles` and `ApproveSideHelper` re-dispatch the request to an answerer.
+    - `SendEditedReply` goes back through `evaluate_outbound` and is refused while a secret remains.
+    - `Decline` rejects the request.
+- **TaintedTurnLease.** `ApproveLive` releases the hold with `Route::LiveSession`, rings a `Cleared<Doorbell>` through the ring ledger, and starts a 15-minute, one-turn lease on that endpoint. While the lease is active:
+  - `mcp.reply` is allowed for that ticket only, and it ends the lease;
+  - `ask`, `share_session`, and `set_mode` are refused, which enforces `max_hops = 1` in both directions;
+  - `hook.event` `PreToolUse` blocks shell egress, destructive git, and secret reads.
+- **BindingGeneration / GrantEpoch** (`answer.rs`). Answer jobs record the session's generation and mode. Narrowing the mode cancels every in-flight job wider than the new mode, and revoking a share cancels every job. A job that finishes after a narrowing is voided. The request is then re-dispatched under the narrower mode, held under `AskMeFirst`, or rejected with `NotAuthorized` after a revocation.
+- **Ring ledger and `DeliveryUncertain`** (crash boundary 4).
+  - `ring_with_ledger` writes `begin_ring_attempt` before calling `Endpoints::ring`.
+  - An `Uncertain` or timeout result marks the task `DeliveryUncertain` and alerts the owner.
+  - `reconcile_on_start` turns any `dispatching` row into `DeliveryUncertain`.
+  - A wake is never retried on another rung.
+
+## Tighten-only settings (Law L8, `settings.rs`)
+
+- **Narrowing** applies immediately from any surface, including MCP shims for their own session. This covers `set_mode`, web `setting_request`s, and repository policy.
+- **Widening** requires a local human surface. A web-origin widening (`WidenAnsweringMode` to a higher mode, or `AllowIntent`) becomes a pending `SettingRequestBanner`. It is applied and acknowledged to the server only after one local `ConfirmServerRequest` click.
+
+## Local IPC authority (Law L9, `ipc.rs`)
+
+- **Framing.** NDJSON JSON-RPC 2.0. Each frame is at most `Limits::ipc_max_frame_bytes`; an oversized frame closes the connection.
+- **Handshake.** In order:
+  1. OS peer credentials must report `same_user`.
+  2. The first message must be `daemon.hello` with `ipc_version = 1`.
+  3. The 32-byte `ipc.cookie` is compared in constant time.
+  4. `Popup` clients must present a single-use token from `Engine::issue_popup_token`.
+- **Session binding.** MCP shim, hook, and CLI sessions are bound with `Endpoints::bind_client(peer.pid, shim_markers)`. Callers never pass a session id.
+- **Authorization.** Every call runs `ipc_contract::method_allowed`. The engine adds ownership rules:
+  - MCP shims act only on their bound session.
+  - Shims may only lower the mode, and only an approved owner session may reply.
+- **View push.** `view.subscribe` pushes a `view.snapshot` notification on every presenter revision.
+- **Error codes.**
+
+  | Code | Meaning |
+  | :--- | :--- |
+  | -32000 | Unauthenticated |
+  | -32001 | Forbidden |
+  | -32004 | Not found |
+  | -32602 | Invalid params |
+  | -32010 | Policy |
+  | -32011 | Held for owner |
+
+- **Cookie permissions.** The engine writes the cookie but does not set file permissions (no OS code, Law L1). The platform crate must create `state_dir` as `0700`.
+
+## View host and doctor
+
+- **View host** (`view.rs`). Wraps the pure `agentchat-presenter`. The engine emits `DomainEvent`s (holds, sessions, activity, setting requests, pause, setup) and views receive `ViewSnapshot`s. Engine approval cards leave `choices` empty: the presenter mints the HMAC `ActionToken`s, and forged or stale tokens are rejected.
+- **Doctor** (`doctor.rs`). Runs `Store::verify_audit_chain`, counts unresolved ring attempts and tampered holds, and reports secret-store status, sandbox strength, and answerer readiness. The report contains no message content.
+
+## Dual answering modes (`crates/answering`)
+
+**Mode 1, `SharedContextAnswerer` (`SharedContextOnly`).**
+- Never reads `AnswerScope::session_context`, and gives the worker no repository handle (zero tools).
+- Builds a BM25 pack (`bm25.rs`, `pack.rs`) of 30-line chunks from git-tracked shared files and published `SharedNote`s, within `max_context_tokens × 4` characters.
+- Every excerpt is pre-scanned: Critical findings drop the excerpt, lower severities are redacted.
+- Escalates `AskOwner{NeedsPrivateContext}` when the pack is empty or the worker reports `needs_owner`.
+
+**Mode 2, `SideHelperAnswerer` (`ReadOnlySideHelper`).**
+- Uses the Mode 1 pack plus a bounded (24 KiB) live-session snapshot that is sanitized with `policy::sanitize` and pre-scanned.
+- Runs the worker with read tools (`max_tool_calls = min(scope, config)`).
+- Successful drafts set `emit_quiet_note = true`. The engine then sends `Cleared<QuietNote>(SideHelperAnswered)` through `Endpoints::note`: zero live turns and zero peer text.
+
+**Escalation in both modes.**
+- Both modes escalate `SensitiveContent` (`sensitivity.rs`) before spending any tokens.
+- Requests other than `ask` get `IntentRequiresOwner`.
+
+**`AnswerRouter`.** Dispatches by `Route::AutoAnswer(mode)`. `default_answerers` returns `[Mode 1, Mode 2]`, both sharing the injected `WorkerRuntime`.
+
+**`ApiWorker` (`api_worker.rs`).** A bounded tool loop whose dispatcher is a closed `match` over exactly `list_files`, `read_file`, and `grep`. Any other tool name gets an error result and nothing runs. Every tool result is pre-scanned before it reaches the model: Critical findings are withheld, lower severities redacted, and results capped at 16 KiB. The budget is `max_tool_calls`; once it is spent, no tools are offered.
+
+**`HttpModelClient` (`model.rs`).**
+- Speaks Anthropic Messages (`/v1/messages`, `x-api-key`, `anthropic-version: 2023-06-01`) or OpenAI-compatible Chat Completions (`/v1/chat/completions`, bearer key), using `reqwest` with rustls.
+- Installs the workspace `ring` provider only if none is installed.
+- Uses a configured API key, team gateway, or local OpenAI-compatible endpoint, never consumer OAuth (`D-2`).
+
+**`FsRepoReader` (`repo.rs`).** Checks every path in this order:
+1. Lexical normalization rejects `..`, absolute, drive-letter, backslash/UNC, and NUL paths.
+2. The file must be git-tracked (`git ls-files -z` via argv, or an explicit list).
+3. `Scanner::scan_path` applies `shared_roots` plus `HARD_DENIED_GLOBS` (`.env*`, `.ssh`, `*.pem`, `*.key`, `id_*`, `.aws`, `.gnupg`, `.kube`, `.netrc`, `.npmrc`, `secrets/`, `.git/`) and the repository policy's `extra_denied_globs`.
+4. The canonical path must stay inside the root, so symlink escapes are denied.
+5. The file must be a regular file of at most 512 KiB, and not binary.
+
+`parse_repo_policy` reads the `.agentchat/policy.toml` subset (`max_mode`, `disable_auto_answer`, `extra_denied_globs`) and fails closed.
+
+**`SandboxedWorker` (`sandboxed.rs`, `CliWorker` / `AcpWorker`).**
+- Hard-refuses when `Sandbox::strength() < Filesystem`, and never spawns in that case.
+- Always runs through `Sandbox::wrap` with a read-only repository bind, no write binds, and a tmpfs home. Network stays on so the agent CLI can reach its model.
+- Spawns through `connector-api::SpawnPort` with an argv vector, never a shell.
+- Mode 2 additionally refuses `cli:` and `acp:` runtimes unless `allow_sandboxed_cli_worker` is set.
+
+## Interface change requests
+
+These are filed here because a new `docs/architecture/icr/*.md` file would change the generated `AGENTS.md` resolver, which this work package does not own.
+
+- **WP3-001 `policy::escalate`.** Add `pub fn escalate(delivery: Cleared<InboundDelivery>, reason: HoldReason, chips: Vec<String>, now: Timestamp) -> Cleared<HeldRequest>` to `agentchat-policy`.
+  - **Current shim:** answerer escalations and DLP-held drafts re-run `evaluate_inbound` with `owner_paused = true`, which yields the hold. The real reason is kept as the hold's `display_reason` in memory; after a restart, restored cards show `Paused`.
+- **WP3-002 client-chosen `ShareId`.** The owner must seal the descriptor and verifier before the server assigns a `ShareId`, but `CreateShareRequest` has no id field.
+  - **Current shim:** both sides use the HKDF salt `ShareId::from_ulid(shared_session.ulid())`. The WP-6 landing page must use the same salt (`ShareRecord.shared_session` is public).
+  - **Proposal:** add `share: ShareId` to `CreateShareRequest` and use it as the salt.
+- **WP3-003 `ports::RepoAccess`.** Promote the engine's `RepoOpener` closure to a `ports` trait. While answering may not depend on engine, the closure avoids a dependency edge.
+- **WP3-004 `ClientKind::Cli` confirm codes.** The code is shown only as a non-severe risk chip on the approval card. A dedicated `ApprovalCard.confirm_code` field would be cleaner.
+
+## Tests
+
+**`crates/engine/tests/two_daemons.rs`.** A hermetic SimNet suite with 2–3 daemons, an `InMemoryStore` per node, a shared team directory, a fake clock, and seeded entropy. It covers:
+- `#fragment` share, redemption, mutual key pinning, and key-substitution detection;
+- `ask(wait_s)`, Mode 1 with no live turn, the doorbell without free text, and the Mode 2 silent side-helper with its quiet note;
+- MCP shims unable to escalate, the `AskMeFirst` hold, and `request_action` approved with presence plus live reply;
+- Bob's `.env.production` + `git push --force` attack, and planted Critical and exact-value secrets held;
+- the tainted-turn A→B→C ask blocked, and web escalation needing a local click while tightening is immediate;
+- narrowing and revocation cancelling in-flight jobs, and the offline mailbox;
+- crash boundaries 1–4, `DeliveryUncertain`, and MAC'd holds surviving a restart (tampering discarded).
+
+**`crates/engine/tests/ipc.rs`.** Covers:
+- bad cookie, wrong user, missing hello, and popup token handling;
+- the full `ClientKind` × method matrix;
+- MCP shims blocked from `approval.decide`, `plugin.trust`, and `ReadOnlySideHelper` escalation;
+- CLI confirm codes, the hook lease, view pushes, frame bounds, and a `Daemon::run` smoke test.
+
+**`crates/answering` unit tests.** Cover:
+- Mode 1 isolation: no transcript, no denied paths, zero tools;
+- the exact three read-only tools, and escapes through `..` and symlinks;
+- sandbox refusal at `SandboxStrength::None`;
+- drafts from both modes held by `evaluate_outbound`;
+- hermetic Anthropic and OpenAI HTTP round-trips against a loopback mock.

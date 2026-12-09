@@ -1,0 +1,88 @@
+//! `doctor` self-check: audit hash-chain integrity, unresolved ring attempts, tampered holds,
+//! secret-store health, sandbox strength, and answerer readiness — content-free.
+
+use agentchat_platform_api::{SandboxStrength, SecretStoreStatus};
+use agentchat_ports::{Readiness, StoreError};
+use agentchat_protocol::AnsweringMode;
+use serde::{Deserialize, Serialize};
+
+use crate::engine::Engine;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub audit_entries: u64,
+    pub audit_chain_ok: bool,
+    pub audit_tampered_at: Option<u64>,
+    pub incomplete_ring_attempts: usize,
+    pub pending_holds: usize,
+    pub tampered_holds: u32,
+    pub secret_store: SecretStoreStatus,
+    pub sandbox: SandboxStrength,
+    pub answerers: Vec<(AnsweringMode, Readiness)>,
+    pub problems: Vec<String>,
+}
+
+impl Engine {
+    /// Runs every self-check and returns a content-free report.
+    pub async fn doctor(&self) -> DoctorReport {
+        let mut problems = Vec::new();
+        let (audit_entries, audit_chain_ok, audit_tampered_at) =
+            match self.inner.store.verify_audit_chain().await {
+                Ok(n) => (n, true, None),
+                Err(StoreError::AuditTampered { seq }) => {
+                    problems.push(format!("audit hash chain broken at entry {seq}"));
+                    (0, false, Some(seq))
+                }
+                Err(e) => {
+                    problems.push(format!("audit chain unreadable: {e}"));
+                    (0, false, None)
+                }
+            };
+        let incomplete = self
+            .inner
+            .store
+            .incomplete_ring_attempts()
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0);
+        if incomplete > 0 {
+            problems.push(format!("{incomplete} session wake(s) never confirmed"));
+        }
+        let secret_store = self.inner.platform.secrets.status().await;
+        if !matches!(secret_store, SecretStoreStatus::Ready) {
+            problems.push("secret store is not ready".to_string());
+        }
+        let sandbox = self.inner.platform.sandbox.strength();
+        let mut answerers = Vec::new();
+        for a in &self.inner.answerers {
+            let readiness = a.readiness().await;
+            if !matches!(readiness, Readiness::Ready) {
+                problems.push(format!("{:?} answerer not ready", a.mode()));
+            }
+            answerers.push((a.mode(), readiness));
+        }
+        let (pending_holds, tampered_holds) = {
+            let st = self.state();
+            (st.holds.len(), st.tampered_holds)
+        };
+        if tampered_holds > 0 {
+            problems.push(format!(
+                "{tampered_holds} tampered hold record(s) discarded"
+            ));
+        }
+        DoctorReport {
+            ok: audit_chain_ok && problems.is_empty(),
+            audit_entries,
+            audit_chain_ok,
+            audit_tampered_at,
+            incomplete_ring_attempts: incomplete,
+            pending_holds,
+            tampered_holds,
+            secret_store,
+            sandbox,
+            answerers,
+            problems,
+        }
+    }
+}

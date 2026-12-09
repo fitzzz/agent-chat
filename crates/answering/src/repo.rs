@@ -1,0 +1,605 @@
+//! Symlink-jailed, git-tracked-only `RepoReader` backing Mode 1 packs and the Mode 2 `ApiWorker`
+//! tools. Every path passes `Scanner::scan_path` (git-tracked, inside `shared_roots`, hard-deny
+//! globs) AND canonical containment inside the repository root before a single byte is read.
+
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use agentchat_ports::{AnswerError, GrepMatch, RepoFile, RepoReader};
+use agentchat_protocol::{AnsweringMode, RepoPolicy};
+use agentchat_scanner::{PathPolicy, Scanner};
+use async_trait::async_trait;
+
+/// Hard-denied path globs (PLAN.md §5.3) applied in addition to `RepoPolicy.extra_denied_globs`.
+pub const HARD_DENIED_GLOBS: &[&str] = &[
+    "**/.env*",
+    "**/.ssh/**",
+    "**/*.pem",
+    "**/*.key",
+    "**/id_*",
+    "**/.aws/**",
+    "**/.gnupg/**",
+    "**/.kube/**",
+    "**/.netrc",
+    "**/.npmrc",
+    "**/secrets/**",
+    "**/.git/**",
+];
+
+/// Largest single file the reader will open (bytes).
+pub const MAX_FILE_BYTES: u64 = 512 * 1024;
+/// Largest `list_files` result.
+pub const MAX_LISTED_FILES: usize = 2_000;
+/// Hard ceiling on `grep` matches regardless of the caller's request.
+pub const MAX_GREP_MATCHES: usize = 200;
+const MAX_EXCERPT_CHARS: usize = 240;
+
+/// Source of the git-tracked file set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrackedFiles {
+    /// Runs `git ls-files -z` (argv vector, never a shell) inside the repository root.
+    Git,
+    /// Explicit tracked set (tests, or callers that already enumerated the index).
+    Listed(Vec<String>),
+}
+
+/// Validates a peer/model-supplied relative path *lexically* (before touching the filesystem).
+pub fn normalize_rel_path(raw: &str) -> Result<String, AnswerError> {
+    let deny = |why: &str| Err(AnswerError::PathDenied(format!("{why}: {raw}")));
+    if raw.is_empty() {
+        return deny("empty path");
+    }
+    if raw.contains('\0') {
+        return deny("NUL byte in path");
+    }
+    if raw.contains('\\') {
+        return deny("backslash / UNC paths are not accepted");
+    }
+    if raw.starts_with('/') {
+        return deny("absolute path");
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        return deny("drive-qualified path");
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(part) => {
+                let Some(part) = part.to_str() else {
+                    return deny("non UTF-8 path");
+                };
+                parts.push(part.to_string());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => return deny("parent traversal"),
+            Component::RootDir | Component::Prefix(_) => return deny("rooted path"),
+        }
+    }
+    if parts.is_empty() {
+        return deny("empty path");
+    }
+    Ok(parts.join("/"))
+}
+
+/// Minimal, lenient parser for `.agentchat/policy.toml` (`max_mode`, `disable_auto_answer`,
+/// `extra_denied_globs`). Unknown keys are ignored; malformed values fail *closed* where it
+/// matters (`disable_auto_answer = <garbage>` disables auto-answer).
+#[must_use]
+pub fn parse_repo_policy(text: &str) -> RepoPolicy {
+    let mut policy = RepoPolicy::default();
+    let mut lines = text.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let mut value = value.trim().to_string();
+        if key == "extra_denied_globs" && value.starts_with('[') && !value.contains(']') {
+            for next in lines.by_ref() {
+                value.push_str(next);
+                if next.contains(']') {
+                    break;
+                }
+            }
+        }
+        let unquote = |v: &str| v.trim().trim_matches('"').trim_matches('\'').to_string();
+        match key {
+            "max_mode" => {
+                policy.max_mode = match unquote(&value).as_str() {
+                    "ask_me_first" => Some(AnsweringMode::AskMeFirst),
+                    "shared_context_only" => Some(AnsweringMode::SharedContextOnly),
+                    "read_only_side_helper" => Some(AnsweringMode::ReadOnlySideHelper),
+                    _ => Some(AnsweringMode::AskMeFirst),
+                };
+            }
+            "disable_auto_answer" => {
+                policy.disable_auto_answer = unquote(&value) != "false";
+            }
+            "extra_denied_globs" => {
+                let inner = value.trim().trim_start_matches('[').trim_end_matches(']');
+                policy.extra_denied_globs = inner
+                    .split(',')
+                    .map(unquote)
+                    .filter(|g| !g.is_empty())
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    policy
+}
+
+/// Reads `<repo_root>/.agentchat/policy.toml` if present.
+#[must_use]
+pub fn load_repo_policy(repo_root: &Path) -> Option<RepoPolicy> {
+    let path = repo_root.join(".agentchat").join("policy.toml");
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|t| parse_repo_policy(&t))
+}
+
+/// Filesystem `RepoReader` jailed to one repository root.
+#[derive(Debug)]
+pub struct FsRepoReader {
+    root: PathBuf,
+    tracked: BTreeSet<String>,
+    fence: Scanner,
+    commit: String,
+}
+
+impl FsRepoReader {
+    /// Opens a jailed reader. `shared_paths` limits visibility (empty = whole repository).
+    pub fn open(
+        root: &Path,
+        shared_paths: &[String],
+        extra_denied_globs: &[String],
+        tracked: TrackedFiles,
+    ) -> Result<Self, AnswerError> {
+        let root = root
+            .canonicalize()
+            .map_err(|e| AnswerError::PathDenied(format!("repository root unavailable: {e}")))?;
+        let tracked: BTreeSet<String> = match tracked {
+            TrackedFiles::Listed(list) => list
+                .iter()
+                .filter_map(|p| normalize_rel_path(p).ok())
+                .collect(),
+            TrackedFiles::Git => git_ls_files(&root)?,
+        };
+        let shared_roots = shared_paths
+            .iter()
+            .filter_map(|p| normalize_rel_path(p.trim_end_matches('/')).ok())
+            .collect();
+        let deny_globs = HARD_DENIED_GLOBS
+            .iter()
+            .map(|g| (*g).to_string())
+            .chain(extra_denied_globs.iter().cloned())
+            .collect();
+        let fence = Scanner::new(
+            Scanner::default_rules_toml(),
+            &[],
+            PathPolicy {
+                shared_roots,
+                deny_globs,
+            },
+            [0u8; 16],
+        )
+        .map_err(|e| AnswerError::PathDenied(format!("invalid path policy: {e}")))?;
+        let commit = git_head(&root).unwrap_or_else(|| "worktree".to_string());
+        Ok(Self {
+            root,
+            tracked,
+            fence,
+            commit,
+        })
+    }
+
+    /// Opens a reader for a repository, applying `.agentchat/policy.toml` deny globs, and returns
+    /// the parsed `RepoPolicy` (so the engine can clamp the answering mode).
+    pub fn open_with_policy(
+        root: &Path,
+        shared_paths: &[String],
+        tracked: TrackedFiles,
+    ) -> Result<(Arc<dyn RepoReader>, Option<RepoPolicy>), AnswerError> {
+        let policy = load_repo_policy(root);
+        let extra = policy
+            .as_ref()
+            .map(|p| p.extra_denied_globs.clone())
+            .unwrap_or_default();
+        let reader = Self::open(root, shared_paths, &extra, tracked)?;
+        Ok((Arc::new(reader), policy))
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Full gate: lexical normalization, git-tracked + shared-root + deny-glob fence, then
+    /// canonical containment (rejects symlinks escaping the root) and regular-file check.
+    pub fn resolve(&self, raw: &str) -> Result<(String, PathBuf), AnswerError> {
+        let rel = normalize_rel_path(raw)?;
+        let tracked = self.tracked.contains(&rel);
+        self.fence
+            .scan_path(&rel, tracked)
+            .map_err(AnswerError::PathDenied)?;
+        let joined = self.root.join(&rel);
+        let canonical = joined
+            .canonicalize()
+            .map_err(|_| AnswerError::PathDenied(format!("unreadable path: {rel}")))?;
+        if !canonical.starts_with(&self.root) {
+            return Err(AnswerError::PathDenied(format!(
+                "path escapes repository root via symlink: {rel}"
+            )));
+        }
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|_| AnswerError::PathDenied(format!("unreadable path: {rel}")))?;
+        if !meta.is_file() {
+            return Err(AnswerError::PathDenied(format!(
+                "not a regular file: {rel}"
+            )));
+        }
+        if meta.len() > MAX_FILE_BYTES {
+            return Err(AnswerError::PathDenied(format!("file too large: {rel}")));
+        }
+        Ok((rel, canonical))
+    }
+
+    fn read_text(&self, raw: &str) -> Result<(String, String), AnswerError> {
+        let (rel, path) = self.resolve(raw)?;
+        let bytes = std::fs::read(&path)
+            .map_err(|_| AnswerError::PathDenied(format!("unreadable path: {rel}")))?;
+        if bytes.contains(&0) {
+            return Err(AnswerError::PathDenied(format!("binary file: {rel}")));
+        }
+        Ok((rel, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    fn visible(&self) -> Vec<String> {
+        self.tracked
+            .iter()
+            .filter(|rel| self.resolve(rel).is_ok())
+            .take(MAX_LISTED_FILES)
+            .cloned()
+            .collect()
+    }
+}
+
+#[async_trait]
+impl RepoReader for FsRepoReader {
+    async fn list(&self) -> Result<Vec<String>, AnswerError> {
+        Ok(self.visible())
+    }
+
+    async fn read(
+        &self,
+        rel_path: &str,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+    ) -> Result<RepoFile, AnswerError> {
+        let (rel, text) = self.read_text(rel_path)?;
+        let content = match (start_line, end_line) {
+            (None, None) => text,
+            (start, end) => {
+                let start = start.unwrap_or(1).max(1) as usize;
+                let end = end.map_or(usize::MAX, |e| e as usize);
+                text.lines()
+                    .enumerate()
+                    .filter(|(idx, _)| *idx + 1 >= start && *idx < end)
+                    .map(|(_, l)| l)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        };
+        Ok(RepoFile {
+            rel_path: rel,
+            content,
+            commit: self.commit.clone(),
+        })
+    }
+
+    async fn grep(&self, query: &str, max_matches: usize) -> Result<Vec<GrepMatch>, AnswerError> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cap = max_matches.clamp(1, MAX_GREP_MATCHES);
+        let mut out = Vec::new();
+        for rel in self.visible() {
+            let Ok((rel, text)) = self.read_text(&rel) else {
+                continue;
+            };
+            for (idx, line) in text.lines().enumerate() {
+                if line.to_lowercase().contains(&needle) {
+                    out.push(GrepMatch {
+                        rel_path: rel.clone(),
+                        line: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+                        excerpt: line.trim().chars().take(MAX_EXCERPT_CHARS).collect(),
+                    });
+                    if out.len() >= cap {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn git_ls_files(root: &Path) -> Result<BTreeSet<String>, AnswerError> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--cached"])
+        .output()
+        .map_err(|e| AnswerError::Unavailable(format!("git unavailable: {e}")))?;
+    if !output.status.success() {
+        return Err(AnswerError::Unavailable(
+            "repository is not a git work tree".to_string(),
+        ));
+    }
+    Ok(output
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| core::str::from_utf8(s).ok())
+        .filter_map(|s| normalize_rel_path(s).ok())
+        .collect())
+}
+
+fn git_head(root: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// An always-empty reader (sessions without a repository: Mode 1 relies on notes only).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct EmptyRepoReader;
+
+#[async_trait]
+impl RepoReader for EmptyRepoReader {
+    async fn list(&self) -> Result<Vec<String>, AnswerError> {
+        Ok(Vec::new())
+    }
+
+    async fn read(
+        &self,
+        rel_path: &str,
+        _start_line: Option<u32>,
+        _end_line: Option<u32>,
+    ) -> Result<RepoFile, AnswerError> {
+        Err(AnswerError::PathDenied(format!(
+            "no repository shared: {rel_path}"
+        )))
+    }
+
+    async fn grep(&self, _query: &str, _max_matches: usize) -> Result<Vec<GrepMatch>, AnswerError> {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Self-cleaning temporary directory (no `tempfile` dependency).
+    pub(crate) struct TempRepo {
+        pub root: PathBuf,
+    }
+
+    impl TempRepo {
+        pub(crate) fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::SeqCst);
+            let root = std::env::temp_dir().join(format!(
+                "agentchat-answering-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+
+        pub(crate) fn write(&self, rel: &str, content: &str) {
+            let path = self.root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, content).unwrap();
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    pub(crate) fn sample_repo() -> (TempRepo, FsRepoReader) {
+        let repo = TempRepo::new("sample");
+        repo.write("src/webhook.rs", "/// Webhook payload.\npub struct Webhook {\n    pub event_id: String, // idempotency key\n}\n");
+        repo.write(
+            "docs/api.md",
+            "# API\nThe webhook `event_id` field is the idempotency key.\n",
+        );
+        repo.write(
+            ".env.production",
+            "STRIPE_SECRET=sk_live_abcdefghijklmnop\n",
+        );
+        repo.write(
+            "config/.ssh/id_ed25519",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+        );
+        repo.write("untracked.txt", "webhook notes not in git\n");
+        repo.write("private/notes.md", "outside shared roots webhook\n");
+        let tracked = TrackedFiles::Listed(vec![
+            "src/webhook.rs".into(),
+            "docs/api.md".into(),
+            ".env.production".into(),
+            "config/.ssh/id_ed25519".into(),
+            "private/notes.md".into(),
+        ]);
+        let reader = FsRepoReader::open(
+            &repo.root,
+            &["src".to_string(), "docs".to_string(), "config".to_string()],
+            &[],
+            tracked,
+        )
+        .unwrap();
+        (repo, reader)
+    }
+
+    #[test]
+    fn lexical_normalization_rejects_escapes() {
+        for bad in [
+            "../etc/passwd",
+            "src/../../x",
+            "/etc/passwd",
+            "C:/Windows/win.ini",
+            "\\\\server\\share\\x",
+            "src\\..\\x",
+            "a\0b",
+            "",
+            ".",
+        ] {
+            assert!(normalize_rel_path(bad).is_err(), "{bad:?} must be denied");
+        }
+        assert_eq!(
+            normalize_rel_path("./src//webhook.rs").unwrap(),
+            "src/webhook.rs"
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_only_tracked_shared_non_denied_files() {
+        let (_repo, reader) = sample_repo();
+        let listed = reader.list().await.unwrap();
+        assert_eq!(
+            listed,
+            vec!["docs/api.md".to_string(), "src/webhook.rs".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn denies_env_ssh_untracked_and_outside_roots() {
+        let (_repo, reader) = sample_repo();
+        for denied in [
+            ".env.production",
+            "config/.ssh/id_ed25519",
+            "untracked.txt",
+            "private/notes.md",
+            "src/../.env.production",
+            "../outside.txt",
+        ] {
+            let res = reader.read(denied, None, None).await;
+            assert!(
+                matches!(res, Err(AnswerError::PathDenied(_))),
+                "{denied} must be denied, got {res:?}"
+            );
+        }
+        let ok = reader
+            .read("src/webhook.rs", Some(2), Some(3))
+            .await
+            .unwrap();
+        assert!(ok.content.contains("event_id"));
+        assert!(!ok.content.contains("Webhook payload"));
+    }
+
+    #[tokio::test]
+    async fn grep_never_surfaces_denied_files() {
+        let (_repo, reader) = sample_repo();
+        let hits = reader.grep("webhook", 50).await.unwrap();
+        assert!(!hits.is_empty());
+        assert!(
+            hits.iter()
+                .all(|h| h.rel_path == "src/webhook.rs" || h.rel_path == "docs/api.md")
+        );
+        let secret_hits = reader.grep("sk_live", 50).await.unwrap();
+        assert!(secret_hits.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_escaping_root_is_denied() {
+        let outside = TempRepo::new("outside");
+        outside.write("secret.txt", "TOP SECRET\n");
+        let repo = TempRepo::new("symlink");
+        repo.write("src/ok.rs", "fn ok() {}\n");
+        std::fs::create_dir_all(repo.root.join("src")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.root.join("secret.txt"),
+            repo.root.join("src/link.rs"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside.root, repo.root.join("src/dir")).unwrap();
+        let reader = FsRepoReader::open(
+            &repo.root,
+            &[],
+            &[],
+            TrackedFiles::Listed(vec![
+                "src/ok.rs".into(),
+                "src/link.rs".into(),
+                "src/dir/secret.txt".into(),
+            ]),
+        )
+        .unwrap();
+        assert!(matches!(
+            reader.read("src/link.rs", None, None).await,
+            Err(AnswerError::PathDenied(_))
+        ));
+        assert!(matches!(
+            reader.read("src/dir/secret.txt", None, None).await,
+            Err(AnswerError::PathDenied(_))
+        ));
+        assert_eq!(reader.list().await.unwrap(), vec!["src/ok.rs".to_string()]);
+    }
+
+    #[test]
+    fn repo_policy_parser_handles_subset_and_fails_closed() {
+        let policy = parse_repo_policy(
+            "# comment\nmax_mode = \"shared_context_only\"\nextra_denied_globs = [\n  \"**/billing/**\",\n  \"*.sql\"\n]\n",
+        );
+        assert_eq!(policy.max_mode, Some(AnsweringMode::SharedContextOnly));
+        assert_eq!(policy.extra_denied_globs, vec!["**/billing/**", "*.sql"]);
+        assert!(!policy.disable_auto_answer);
+        let closed = parse_repo_policy("disable_auto_answer = yes\nmax_mode = \"bogus\"");
+        assert!(closed.disable_auto_answer);
+        assert_eq!(closed.max_mode, Some(AnsweringMode::AskMeFirst));
+    }
+
+    #[tokio::test]
+    async fn extra_denied_globs_from_policy_apply() {
+        let repo = TempRepo::new("policy");
+        repo.write("src/billing/rates.rs", "rates\n");
+        repo.write("src/lib.rs", "lib\n");
+        repo.write(
+            ".agentchat/policy.toml",
+            "extra_denied_globs = [\"**/billing/**\"]\nmax_mode = \"shared_context_only\"\n",
+        );
+        let (reader, policy) = FsRepoReader::open_with_policy(
+            &repo.root,
+            &[],
+            TrackedFiles::Listed(vec!["src/billing/rates.rs".into(), "src/lib.rs".into()]),
+        )
+        .unwrap();
+        assert_eq!(
+            policy.and_then(|p| p.max_mode),
+            Some(AnsweringMode::SharedContextOnly)
+        );
+        assert_eq!(reader.list().await.unwrap(), vec!["src/lib.rs".to_string()]);
+    }
+}

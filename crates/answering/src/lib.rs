@@ -1,22 +1,47 @@
 #![forbid(unsafe_code)]
 
-//! WP-3 dual automatic answering engine (`SharedContextOnly` Mode 1 + `ReadOnlySideHelper`
-//! Mode 2 with built-in 3-tool `RepoReader` `ApiWorker` and optional sandboxed workers).
+//! WP-3 dual automatic answering engine behind `ports::Answerer`:
+//!
+//! - **Mode 1 `SharedContextOnly`** ([`SharedContextAnswerer`]): zero tools, zero transcript
+//!   access; a single model turn over a BM25-ranked pack of git-tracked shared excerpts and
+//!   owner-published notes. Insufficient context escalates with `NeedsPrivateContext`.
+//! - **Mode 2 `ReadOnlySideHelper`** ([`SideHelperAnswerer`]): Mode 1 context plus a bounded,
+//!   sanitized, pre-scanned live-session snapshot and the built-in 3-tool [`ApiWorker`]
+//!   (`list_files`, `read_file`, `grep`) — zero shell/write/network by construction. Optional
+//!   [`SandboxedWorker`] (`CliWorker`/`AcpWorker`) hard-refuses below `SandboxStrength::Filesystem`.
+//!   Successful drafts request a quiet next-turn `Cleared<QuietNote>` (`emit_quiet_note`).
+//!
+//! Both modes only ever return `AnswerOutcome::Draft`/`AskOwner`; the engine routes every draft
+//! through `policy::evaluate_outbound` before anything is sealed.
+
+pub mod api_worker;
+pub mod bm25;
+pub mod model;
+pub mod modes;
+pub mod pack;
+pub mod repo;
+pub mod sandboxed;
+pub mod sensitivity;
 
 use std::sync::Arc;
 
 use agentchat_platform_api::Sandbox;
-use agentchat_policy::{Cleared, InboundDelivery};
-use agentchat_ports::{
-    AnswerError, AnswerOutcome, AnswerScope, Answerer, Readiness, WorkerRuntime,
-};
-use agentchat_protocol::AnsweringMode;
-use async_trait::async_trait;
+use agentchat_ports::{Answerer, WorkerRuntime};
+use agentchat_scanner::{PathPolicy, Scanner};
+
+pub use api_worker::{ApiWorker, READ_ONLY_TOOL_NAMES};
+pub use model::{HttpModelClient, ModelClient, ModelEndpoint, ModelFlavor};
+pub use modes::{AnswerRouter, SharedContextAnswerer, SideHelperAnswerer};
+pub use repo::{EmptyRepoReader, FsRepoReader, HARD_DENIED_GLOBS, TrackedFiles};
+pub use sandboxed::{SandboxedWorker, SandboxedWorkerKind, SandboxedWorkerSpec};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnsweringConfig {
+    /// Mode 1 context budget (`MODE1_CONTEXT_TOKENS`).
     pub max_context_tokens: usize,
+    /// Mode 2 tool-call ceiling (also clamped by `Limits::side_helper_max_tool_calls`).
     pub max_tool_calls: u16,
+    /// Permit `cli:`/`acp:` runtimes for Mode 2 (still requires a filesystem sandbox).
     pub allow_sandboxed_cli_worker: bool,
 }
 
@@ -30,44 +55,45 @@ impl Default for AnsweringConfig {
     }
 }
 
-#[derive(Debug)]
-struct StubAnswerer {
-    mode: AnsweringMode,
-}
-
-#[async_trait]
-impl Answerer for StubAnswerer {
-    fn mode(&self) -> AnsweringMode {
-        self.mode
-    }
-
-    async fn readiness(&self) -> Readiness {
-        Readiness::Unavailable {
-            reason: "WP-3 stub".to_string(),
-        }
-    }
-
-    async fn answer(
-        &self,
-        _delivery: &Cleared<InboundDelivery>,
-        _scope: AnswerScope<'_>,
-    ) -> Result<AnswerOutcome, AnswerError> {
-        Err(AnswerError::NotImplemented("WP-3"))
+/// Baseline Outbound Scanner used to pre-scan excerpts before they enter a model prompt.
+#[must_use]
+pub fn default_scanner() -> Arc<Scanner> {
+    let deny_globs = HARD_DENIED_GLOBS.iter().map(|g| (*g).to_string()).collect();
+    match Scanner::new(
+        Scanner::default_rules_toml(),
+        &[],
+        PathPolicy {
+            shared_roots: Vec::new(),
+            deny_globs,
+        },
+        *b"agentchat/answer",
+    ) {
+        Ok(scanner) => Arc::new(scanner),
+        // Hard-coded globs are valid; fall back to a glob-free scanner rather than panicking.
+        Err(_) => Arc::new(
+            Scanner::new("", &[], PathPolicy::default(), [0; 16])
+                .unwrap_or_else(|_| unreachable!("an empty path policy always builds")),
+        ),
     }
 }
 
+/// Frozen WP-0 factory: `[Mode 1, Mode 2]` answerers sharing one worker runtime.
 #[must_use]
 pub fn default_answerers(
-    _cfg: AnsweringConfig,
-    _runtime: Arc<dyn WorkerRuntime>,
-    _sandbox: Arc<dyn Sandbox>,
+    cfg: AnsweringConfig,
+    runtime: Arc<dyn WorkerRuntime>,
+    sandbox: Arc<dyn Sandbox>,
 ) -> Vec<Arc<dyn Answerer>> {
+    let scanner = default_scanner();
     vec![
-        Arc::new(StubAnswerer {
-            mode: AnsweringMode::SharedContextOnly,
-        }),
-        Arc::new(StubAnswerer {
-            mode: AnsweringMode::ReadOnlySideHelper,
-        }),
+        Arc::new(SharedContextAnswerer::new(
+            Arc::clone(&runtime),
+            Arc::clone(&scanner),
+            cfg.clone(),
+        )),
+        Arc::new(SideHelperAnswerer::new(runtime, scanner, sandbox, cfg)),
     ]
 }
+
+#[cfg(test)]
+mod tests;

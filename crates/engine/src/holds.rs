@@ -1,0 +1,572 @@
+//! Hold state machine: MAC-persisted `Cleared<HeldRequest>` records, approval cards, owner
+//! decisions (`ApproveLive` with user-presence + `TaintedTurnLease`, `ApproveSharedFiles`,
+//! `ApproveSideHelper`, `SendEditedReply`, `Decline`), mute, and restart restoration.
+
+use agentchat_crypto::Opened;
+use agentchat_ipc_contract::{ClientKind, InboxItem};
+use agentchat_policy::{
+    Cleared, HeldRequest, HoldReason, InboundDelivery, InboundVerdict, OwnerDecision,
+    build_doorbell, frame_for_model, release, restore, to_record,
+};
+use agentchat_protocol::{
+    AnsweredBy, AnsweringMode, BodyKind, EnvelopeBody, HoldId, Intent, Provenance, ReasonCode,
+    Reply, TaskState,
+};
+use agentchat_server_contract::ActivityEventKind;
+use agentchat_viewmodel::{ApprovalCard, DomainEvent, RiskChip};
+use serde::{Deserialize, Serialize};
+
+use crate::engine::{
+    Caller, Engine, EngineError, HoldEntry, InboxEntry, TAINTED_LEASE_S, TaintedTurnLease,
+};
+use crate::pipeline::outbound::SendOutcome;
+
+/// What an owner decision did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum DecideOutcome {
+    /// Live session rung with a `Cleared<Doorbell>`; a tainted-turn lease is active.
+    RangLive {
+        delivered: bool,
+        uncertain: bool,
+    },
+    /// Re-dispatched to an automatic answerer in the approved mode.
+    Answering {
+        mode: AnsweringMode,
+    },
+    /// Owner-written reply sent.
+    ReplySent {
+        redactions: u32,
+    },
+    Declined,
+}
+
+impl Engine {
+    /// Re-evaluates an already-cleared request with the owner-pause stage tripped so it becomes
+    /// a MAC-persisted `Cleared<HeldRequest>` (see ICR WP3-001 for a direct `policy::escalate`).
+    pub(crate) async fn escalate_or_hold(
+        &self,
+        opened: Option<&Opened>,
+        delivery: &Cleared<InboundDelivery>,
+        reason: HoldReason,
+        chips: Vec<String>,
+        draft: Option<String>,
+    ) {
+        let Some(opened) = opened else {
+            // Restored after restart without the original envelope: keep the peer informed.
+            let d = delivery.get();
+            self.send_status(
+                &d.from,
+                &d.grant,
+                &d.body,
+                TaskState::InputRequired,
+                Some(ReasonCode::HeldForOwner),
+            )
+            .await;
+            self.set_ticket_state(
+                &d.body.task,
+                TaskState::InputRequired,
+                Some(ReasonCode::HeldForOwner),
+            );
+            return;
+        };
+        self.escalate(opened, delivery, reason, chips, draft).await;
+    }
+
+    pub(crate) async fn escalate(
+        &self,
+        opened: &Opened,
+        delivery: &Cleared<InboundDelivery>,
+        reason: HoldReason,
+        chips: Vec<String>,
+        draft: Option<String>,
+    ) {
+        match self.evaluate(opened, &delivery.get().body, true).await {
+            InboundVerdict::Hold(held) => {
+                self.register_hold(held, Some(reason), chips, draft, Some(opened.clone()))
+                    .await;
+            }
+            InboundVerdict::Reject { code, .. } => self.reject_request(delivery, code).await,
+            InboundVerdict::Drop { .. } => {
+                self.set_ticket_state(&delivery.get().body.task, TaskState::Canceled, None);
+            }
+            InboundVerdict::Deliver(_) => {
+                self.reject_request(delivery, ReasonCode::PolicyDenied)
+                    .await;
+            }
+        }
+    }
+
+    pub(crate) async fn register_hold(
+        &self,
+        held: Cleared<HeldRequest>,
+        display_reason: Option<HoldReason>,
+        extra_chips: Vec<String>,
+        draft: Option<String>,
+        opened: Option<Opened>,
+    ) -> HoldId {
+        let id = self.inner.ids.hold();
+        let record = to_record(&held, &self.inner.identity.clearance);
+        let _ = self.inner.store.hold_put(&id, &record).await;
+        let entry = self
+            .build_hold_entry(&id, held, display_reason, extra_chips, draft, opened)
+            .await;
+        let h = entry.held.get();
+        let (from, grant, body) = (h.from.clone(), h.grant.clone(), h.body.clone());
+        let reason = entry.display_reason;
+        let session = entry.session.clone();
+        self.inner
+            .views
+            .emit(&DomainEvent::HoldAdded(entry.card.clone()));
+        self.state().holds.insert(id.clone(), entry);
+        let _ = self
+            .inner
+            .store
+            .task_set(
+                &body.task,
+                TaskState::InputRequired,
+                Some(ReasonCode::HeldForOwner),
+                None,
+            )
+            .await;
+        self.set_ticket_state(
+            &body.task,
+            TaskState::InputRequired,
+            Some(ReasonCode::HeldForOwner),
+        );
+        self.send_status(
+            &from,
+            &grant,
+            &body,
+            TaskState::InputRequired,
+            Some(ReasonCode::HeldForOwner),
+        )
+        .await;
+        self.record_activity(
+            ActivityEventKind::HeldForOwner,
+            format!("Held a request for your review ({reason:?})."),
+            None,
+            0,
+            Some(&from),
+            session.as_ref(),
+        );
+        self.bump();
+        id
+    }
+
+    async fn build_hold_entry(
+        &self,
+        id: &HoldId,
+        held: Cleared<HeldRequest>,
+        display_reason: Option<HoldReason>,
+        extra_chips: Vec<String>,
+        draft: Option<String>,
+        opened: Option<Opened>,
+    ) -> HoldEntry {
+        let h = held.get();
+        let reason = display_reason.unwrap_or(h.reason);
+        let session = h.body.target.clone();
+        let session_title = match &session {
+            Some(s) => self
+                .session_record(s)
+                .await
+                .map_or_else(|_| "a shared session".to_string(), |r| r.title),
+            None => "a shared session".to_string(),
+        };
+        let (from_display, from_verified) = self.peer_display(&h.from).await;
+        let intent = match &h.body.kind {
+            BodyKind::Request(r) => r.intent,
+            _ => Intent::Ask,
+        };
+        let confirm_code = format!("{:06}", self.inner.ids.u64() % 1_000_000);
+        let mut risk_chips: Vec<RiskChip> = h
+            .risk_chips
+            .iter()
+            .chain(extra_chips.iter())
+            .map(|label| RiskChip {
+                label: label.clone(),
+                severe: true,
+            })
+            .collect();
+        risk_chips.push(RiskChip {
+            label: format!("confirm code {confirm_code}"),
+            severe: false,
+        });
+        let draft_display = draft.as_ref().map(|text| {
+            let report = self.inner.scanner.scan(text);
+            self.inner.scanner.redact(text, &report).0
+        });
+        let card = ApprovalCard {
+            hold: id.clone(),
+            from_display,
+            from_verified,
+            session_title,
+            intent,
+            why_held: reason,
+            text: h.sanitized_text.clone(),
+            risk_chips,
+            draft: draft_display,
+            choices: Vec::new(),
+            received_at: h.received_at,
+        };
+        HoldEntry {
+            held,
+            display_reason: reason,
+            draft,
+            session,
+            confirm_code,
+            card,
+            opened,
+        }
+    }
+
+    /// Restores MAC-verified holds after a restart (tampered records are discarded).
+    pub(crate) async fn restore_holds(&self) -> u32 {
+        let Ok(records) = self.inner.store.hold_list().await else {
+            return 0;
+        };
+        let mut tampered = 0u32;
+        for (id, record) in records {
+            if self.state().holds.contains_key(&id) {
+                continue;
+            }
+            match restore(&record, &self.inner.identity.clearance) {
+                Some(held) => {
+                    let entry = self
+                        .build_hold_entry(&id, held, None, Vec::new(), None, None)
+                        .await;
+                    self.inner
+                        .views
+                        .emit(&DomainEvent::HoldAdded(entry.card.clone()));
+                    self.state().holds.insert(id, entry);
+                }
+                None => {
+                    tampered += 1;
+                    let _ = self.inner.store.hold_take(&id).await;
+                    tracing::warn!(target: "agentchat::holds", %id, "discarded tampered hold record");
+                }
+            }
+        }
+        self.state().tampered_holds += tampered;
+        tampered
+    }
+
+    /// `approval.decide` — local human authority only (Law L9).
+    pub async fn decide(
+        &self,
+        caller: &Caller,
+        hold: &HoldId,
+        decision: OwnerDecision,
+        edited_reply: Option<String>,
+        confirm_code: Option<&str>,
+    ) -> Result<DecideOutcome, EngineError> {
+        if !caller.is_local_human() {
+            return Err(EngineError::Forbidden(
+                "only a local human surface can decide a hold".to_string(),
+            ));
+        }
+        let entry = self
+            .state()
+            .holds
+            .remove(hold)
+            .ok_or_else(|| EngineError::NotFound(format!("hold {hold}")))?;
+        let reinsert = |engine: &Self, entry: HoldEntry, err: EngineError| {
+            engine.state().holds.insert(hold.clone(), entry);
+            Err(err)
+        };
+        if caller.kind == ClientKind::Cli && confirm_code != Some(entry.confirm_code.as_str()) {
+            return reinsert(
+                self,
+                entry,
+                EngineError::Forbidden("confirm code mismatch".to_string()),
+            );
+        }
+        if decision == OwnerDecision::ApproveLive {
+            let presence = &self.inner.platform.presence;
+            if presence.available().await {
+                match presence
+                    .verify("Approve a teammate's request in your live session")
+                    .await
+                {
+                    Ok(proof) if proof.verified => {}
+                    _ => {
+                        return reinsert(
+                            self,
+                            entry,
+                            EngineError::Forbidden("user presence was not verified".to_string()),
+                        );
+                    }
+                }
+            } else if !caller.kind.is_human_surface() {
+                return reinsert(
+                    self,
+                    entry,
+                    EngineError::Forbidden(
+                        "live approval needs a desktop surface when presence is unavailable"
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+        if decision == OwnerDecision::SendEditedReply {
+            return self.send_edited_reply(hold, entry, edited_reply).await;
+        }
+        let _ = self.inner.store.hold_take(hold).await;
+        self.inner
+            .views
+            .emit(&DomainEvent::HoldResolved { hold: hold.clone() });
+        let HoldEntry {
+            held,
+            opened,
+            session,
+            ..
+        } = entry;
+        let (from, grant, body) = {
+            let h = held.get();
+            (h.from.clone(), h.grant.clone(), h.body.clone())
+        };
+        let now = self.now();
+        let outcome = match decision {
+            OwnerDecision::Decline | OwnerDecision::SendEditedReply => {
+                self.send_status(
+                    &from,
+                    &grant,
+                    &body,
+                    TaskState::Rejected,
+                    Some(ReasonCode::PolicyDenied),
+                )
+                .await;
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(
+                        &body.task,
+                        TaskState::Rejected,
+                        Some(ReasonCode::PolicyDenied),
+                        None,
+                    )
+                    .await;
+                self.set_ticket_state(
+                    &body.task,
+                    TaskState::Rejected,
+                    Some(ReasonCode::PolicyDenied),
+                );
+                self.record_activity(
+                    ActivityEventKind::OwnerDeclined,
+                    "Declined a request.",
+                    None,
+                    0,
+                    Some(&from),
+                    session.as_ref(),
+                );
+                DecideOutcome::Declined
+            }
+            OwnerDecision::ApproveSharedFiles | OwnerDecision::ApproveSideHelper => {
+                let mode = if decision == OwnerDecision::ApproveSideHelper {
+                    AnsweringMode::ReadOnlySideHelper
+                } else {
+                    AnsweringMode::SharedContextOnly
+                };
+                let Some(delivery) = release(held, decision, now) else {
+                    return Err(EngineError::Internal("release refused".to_string()));
+                };
+                self.record_activity(
+                    ActivityEventKind::OwnerApproved,
+                    format!("Approved an automatic answer ({mode:?})."),
+                    Some(mode),
+                    0,
+                    Some(&from),
+                    session.as_ref(),
+                );
+                self.set_ticket_state(&body.task, TaskState::Working, None);
+                self.dispatch_answer(delivery, opened, mode).await;
+                DecideOutcome::Answering { mode }
+            }
+            OwnerDecision::ApproveLive => {
+                let Some(delivery) = release(held, OwnerDecision::ApproveLive, now) else {
+                    return Err(EngineError::Internal("release refused".to_string()));
+                };
+                self.approve_live(delivery, session.as_ref()).await?
+            }
+        };
+        self.bump();
+        Ok(outcome)
+    }
+
+    async fn approve_live(
+        &self,
+        delivery: Cleared<InboundDelivery>,
+        session: Option<&agentchat_protocol::SharedSessionId>,
+    ) -> Result<DecideOutcome, EngineError> {
+        let d = delivery.get();
+        let session_id = session
+            .cloned()
+            .ok_or_else(|| EngineError::Invalid("request has no target session".to_string()))?;
+        let record = self.session_record(&session_id).await?;
+        let task = d.body.task.clone();
+        let now = self.now();
+        let (from_display, _) = self.peer_display(&d.from).await;
+        {
+            let mut st = self.state();
+            st.leases.insert(
+                record.endpoint.clone(),
+                TaintedTurnLease {
+                    endpoint: record.endpoint.clone(),
+                    ticket: task.clone(),
+                    expires_at: now.saturating_add_secs(TAINTED_LEASE_S),
+                    turns_left: 1,
+                },
+            );
+            if let Some(t) = st.tickets.get_mut(&task) {
+                t.live_approved = true;
+                t.endpoint = Some(record.endpoint.clone());
+                t.state = TaskState::Working;
+                t.reason = None;
+            }
+            st.inbox.push(InboxEntry {
+                endpoint: Some(record.endpoint.clone()),
+                item: InboxItem {
+                    ticket: task.clone(),
+                    thread: d.body.thread.clone(),
+                    from_display: from_display.clone(),
+                    intent: match &d.body.kind {
+                        BodyKind::Request(r) => r.intent,
+                        _ => Intent::Ask,
+                    },
+                    framed_text: frame_for_model(d, &from_display, "verified_by_link"),
+                    received_at: now,
+                },
+            });
+        }
+        self.record_activity(
+            ActivityEventKind::OwnerApproved,
+            "Approved a request for your live session.",
+            None,
+            0,
+            Some(&d.from),
+            Some(&session_id),
+        );
+        let Some(bell) = build_doorbell(&delivery, &from_display, &record.title) else {
+            return Err(EngineError::Internal("doorbell refused".to_string()));
+        };
+        let outcome = self.ring_with_ledger(&task, &record.endpoint, bell).await?;
+        Ok(DecideOutcome::RangLive {
+            delivered: matches!(
+                outcome,
+                agentchat_connector_api::DeliveryOutcome::Delivered { .. }
+                    | agentchat_connector_api::DeliveryOutcome::Queued
+            ),
+            uncertain: outcome == agentchat_connector_api::DeliveryOutcome::Uncertain,
+        })
+    }
+
+    async fn send_edited_reply(
+        &self,
+        hold: &HoldId,
+        entry: HoldEntry,
+        edited_reply: Option<String>,
+    ) -> Result<DecideOutcome, EngineError> {
+        let Some(text) = edited_reply.or_else(|| entry.draft.clone()) else {
+            self.state().holds.insert(hold.clone(), entry);
+            return Err(EngineError::Invalid("no reply text provided".to_string()));
+        };
+        let (from, grant, body) = {
+            let h = entry.held.get();
+            (h.from.clone(), h.grant.clone(), h.body.clone())
+        };
+        let reply = EnvelopeBody {
+            thread: body.thread.clone(),
+            task: body.task.clone(),
+            seq: body.seq.saturating_add(1),
+            hops: 0,
+            target: body.target.clone(),
+            binding_generation: body.binding_generation,
+            kind: BodyKind::Reply(Reply {
+                text,
+                refs: Vec::new(),
+                provenance: Provenance {
+                    answered_by: AnsweredBy::Human,
+                    mode: None,
+                    as_of: self.now(),
+                    needs_owner: false,
+                    redactions: 0,
+                    binding_generation: body.binding_generation,
+                    sources: Vec::new(),
+                },
+            }),
+        };
+        match self.send_body(&from, &grant, reply, false).await {
+            Ok(SendOutcome::Sent { redactions, .. }) => {
+                let _ = self.inner.store.hold_take(hold).await;
+                self.inner
+                    .views
+                    .emit(&DomainEvent::HoldResolved { hold: hold.clone() });
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(&body.task, TaskState::Completed, None, None)
+                    .await;
+                self.set_ticket_state(&body.task, TaskState::Completed, None);
+                self.record_activity(
+                    ActivityEventKind::OwnerApproved,
+                    "Sent your reply.",
+                    None,
+                    redactions,
+                    Some(&from),
+                    entry.session.as_ref(),
+                );
+                Ok(DecideOutcome::ReplySent { redactions })
+            }
+            Ok(SendOutcome::Held { worst }) => {
+                self.state().holds.insert(hold.clone(), entry);
+                Err(EngineError::HeldForOwner(format!(
+                    "the reply still contains a secret ({worst:?}); edit it before sending"
+                )))
+            }
+            Ok(SendOutcome::Blocked(code)) => {
+                self.state().holds.insert(hold.clone(), entry);
+                Err(EngineError::Policy(code))
+            }
+            Err(e) => {
+                self.state().holds.insert(hold.clone(), entry);
+                Err(e)
+            }
+        }
+    }
+
+    /// Mutes the sender of a hold (grant muted ⇒ future messages silently dropped, G5) and
+    /// declines the held request.
+    pub async fn mute_sender(&self, caller: &Caller, hold: &HoldId) -> Result<(), EngineError> {
+        if !caller.is_local_human() {
+            return Err(EngineError::Forbidden(
+                "only a local human can mute".to_string(),
+            ));
+        }
+        let grant_id = self
+            .state()
+            .holds
+            .get(hold)
+            .map(|h| h.held.get().grant.clone())
+            .ok_or_else(|| EngineError::NotFound(format!("hold {hold}")))?;
+        if let Some(mut grant) = self.inner.store.grant(&grant_id).await? {
+            grant.muted = true;
+            self.inner.store.put_grant(&grant).await?;
+        }
+        let code = self.state().holds.get(hold).map(|h| h.confirm_code.clone());
+        self.decide(caller, hold, OwnerDecision::Decline, None, code.as_deref())
+            .await
+            .map(|_| ())
+    }
+
+    /// Confirm code shown on a hold's approval card (required for CLI decisions).
+    #[must_use]
+    pub fn hold_confirm_code(&self, hold: &HoldId) -> Option<String> {
+        self.state().holds.get(hold).map(|h| h.confirm_code.clone())
+    }
+
+    /// Approval card for a pending hold.
+    #[must_use]
+    pub fn hold_card(&self, hold: &HoldId) -> Option<ApprovalCard> {
+        self.state().holds.get(hold).map(|h| h.card.clone())
+    }
+}
