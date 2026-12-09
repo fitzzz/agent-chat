@@ -27,6 +27,7 @@ install -m 0644 "$repo"/assets/icons/*.svg "$data_home/icons/hicolor/scalable/st
 systemctl --user daemon-reload
 systemctl --user enable --now agentchatd.service agentchat-tray.service
 command -v xdg-mime >/dev/null && xdg-mime default agentchat-url-handler.desktop x-scheme-handler/agentchat
+command -v update-desktop-database >/dev/null && update-desktop-database "$data_home/applications" || true
 
 linger=$(loginctl show-user "$USER" -p Linger 2>/dev/null || true)
 [ "$linger" = "Linger=yes" ] || echo "note: run 'loginctl enable-linger $USER' so agentchatd keeps answering after logout"

@@ -236,6 +236,17 @@ impl Lifecycle for SystemdLifecycle {
                 )));
             }
         }
+        if self.runner.find("update-desktop-database").is_some()
+            && let Some(dir) = file.parent()
+        {
+            let _ = self
+                .runner
+                .run(
+                    "update-desktop-database",
+                    &[dir.to_string_lossy().into_owned()],
+                )
+                .await;
+        }
         Ok(())
     }
 

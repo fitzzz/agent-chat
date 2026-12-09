@@ -845,7 +845,11 @@ impl ConnectorHost {
     }
 
     fn baseline_endpoint(&self, peer: Option<Pid>, shim: &ShimContext) -> EndpointId {
-        let anchor = match peer.and_then(|p| self.env.processes.info(p)) {
+        let peer_info = peer.and_then(|p| self.env.processes.info(p));
+        let ancestry = peer
+            .map(|p| self.env.processes.ancestry(p))
+            .unwrap_or_default();
+        let anchor = match &peer_info {
             Some(info) => format!("{}-{}", info.pid.0, info.started_at_ms),
             None => {
                 let mut n = lock(&self.anon_counter);
@@ -854,16 +858,20 @@ impl ConnectorHost {
             }
         };
         let id = endpoint_id(MCP_BASELINE_ID, &anchor);
-        let cwd = shim.cwd.as_ref().map(std::path::PathBuf::from);
-        let title = cwd
+        let cwd = shim
+            .cwd
             .as_ref()
-            .and_then(|c| c.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "MCP session".to_string());
+            .map(std::path::PathBuf::from)
+            .or_else(|| ancestry.iter().find_map(|p| p.cwd.clone()));
+        let runs_in = detect_mcp_client_name(&ancestry);
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from);
+        let title = baseline_title(cwd.as_deref(), home.as_deref(), &runs_in);
         let summary = EndpointSummary {
             id: id.clone(),
             title,
-            runs_in: "MCP client".to_string(),
+            runs_in,
             connector_id: MCP_BASELINE_ID.to_string(),
             wakes_by_itself: false,
             cwd,
@@ -1067,5 +1075,138 @@ impl Endpoints for ConnectorHost {
                 }
             }
         }))
+    }
+}
+
+fn known_agent_label(token: &str) -> Option<&'static str> {
+    let lower = token.trim().trim_end_matches(".exe").to_ascii_lowercase();
+    match lower.as_str() {
+        "agy" | "antigravity" | "antigravity-cli" | "language_server_linux_x64" => {
+            Some("Antigravity")
+        }
+        "claude" | "claude-code" => Some("Claude Code"),
+        "codex" => Some("Codex"),
+        "opencode" => Some("OpenCode"),
+        "cursor" | "cursor-agent" => Some("Cursor"),
+        "gemini" | "gemini-cli" => Some("Gemini CLI"),
+        "pi" => Some("Pi"),
+        "amp" => Some("Amp"),
+        "goose" => Some("Goose"),
+        "crush" => Some("Crush"),
+        "zed" => Some("Zed"),
+        "windsurf" => Some("Windsurf"),
+        _ => None,
+    }
+}
+
+fn detect_mcp_client_name(ancestry: &[agentchat_platform_api::ProcessInfo]) -> String {
+    for proc in ancestry {
+        if let Some(label) = known_agent_label(&proc.name) {
+            return label.to_string();
+        }
+        if let Some(exe_name) = proc
+            .exe
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            && let Some(label) = known_agent_label(exe_name)
+        {
+            return label.to_string();
+        }
+        for arg in proc.cmdline.iter().take(3) {
+            let base = std::path::Path::new(arg)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(arg);
+            if let Some(label) = known_agent_label(base) {
+                return label.to_string();
+            }
+        }
+    }
+    "MCP client".to_string()
+}
+
+fn baseline_title(
+    cwd: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+    runs_in: &str,
+) -> String {
+    if let Some(dir) = cwd {
+        let is_home = home.is_some_and(|h| h == dir);
+        if !is_home
+            && let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned())
+            && !name.is_empty()
+        {
+            return name;
+        }
+    }
+    if runs_in == "MCP client" {
+        "MCP session".to_string()
+    } else {
+        format!("{runs_in} session")
+    }
+}
+
+#[cfg(test)]
+mod baseline_naming_tests {
+    use std::path::{Path, PathBuf};
+
+    use agentchat_platform_api::{Pid, ProcessInfo};
+
+    use super::{baseline_title, detect_mcp_client_name};
+
+    #[test]
+    fn detects_antigravity_from_ancestry_and_avoids_home_username_title() {
+        let ancestry = vec![
+            ProcessInfo {
+                pid: Pid(10),
+                parent: Some(Pid(9)),
+                started_at_ms: 1,
+                name: "agentchat-mcp".into(),
+                exe: Some(PathBuf::from("/home/alice/.local/bin/agentchat-mcp")),
+                cwd: Some(PathBuf::from("/home/alice")),
+                cmdline: vec!["agentchat-mcp".into()],
+            },
+            ProcessInfo {
+                pid: Pid(9),
+                parent: Some(Pid(1)),
+                started_at_ms: 1,
+                name: "agy".into(),
+                exe: Some(PathBuf::from("/usr/local/bin/agy")),
+                cwd: Some(PathBuf::from("/home/alice")),
+                cmdline: vec!["agy".into()],
+            },
+        ];
+        let runs_in = detect_mcp_client_name(&ancestry);
+        assert_eq!(runs_in, "Antigravity");
+        assert_eq!(
+            baseline_title(
+                Some(Path::new("/home/alice")),
+                Some(Path::new("/home/alice")),
+                &runs_in,
+            ),
+            "Antigravity session"
+        );
+        assert_eq!(
+            baseline_title(
+                Some(Path::new("/home/alice/Work/Repos/nexus")),
+                Some(Path::new("/home/alice")),
+                &runs_in,
+            ),
+            "nexus"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_mcp_client_when_unknown() {
+        assert_eq!(detect_mcp_client_name(&[]), "MCP client");
+        assert_eq!(
+            baseline_title(
+                Some(Path::new("/home/alice")),
+                Some(Path::new("/home/alice")),
+                "MCP client",
+            ),
+            "MCP session"
+        );
     }
 }
