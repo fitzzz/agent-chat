@@ -1,0 +1,76 @@
+# expected-rule<TAB>text. `<<>>` is removed before scanning (keeps literal
+# token shapes out of git history); `\n` is unescaped to a newline. Values are random.
+aws-access-key-id	const k = "AK<<>>IASX2RVBPMMOPKQL3C";
+aws-access-key-id	AWS_ACCESS_KEY_ID=AK<<>>IARZ3Q2RP3J4HGNYTC
+aws-access-key-id	id: AK<<>>IADLAGMVMXFSZIK7RG in config
+aws-access-key-id	temp creds ASIAMQY<<>>KCJWW5ITMR5UV
+aws-secret-access-key	aws_secret_access_key = gIiG<<>>puECA6nz2iXXAkICRWdVH06/Eg1oQn5WZIho
+aws-secret-access-key	export AWS_SECRET_ACCESS_KEY="Conq<<>>vHRvAb3o6ahfo/+GUGyVQeXuDtpKz6l0UV3a"
+github-pat	token: gh<<>>p_e0IiNV16JaxAtXhz9MNpzpDOZd7gy33qECQD
+github-pat	git clone https://gh<<>>p_4rfSSkyWcGvMTxqkTdgg2owWQYMM08FX3wqF@github.com/org/repo
+github-pat	GITHUB_TOKEN=gh<<>>p_s8PavqHRu4GuGQUKtotmzdgJrvmGqeJm7ygF
+github-oauth	oauth gh<<>>o_yaqYe0KUWFvCi216wjBV6kKna0SCufWyOylz
+github-app-token	server token gh<<>>s_LK9Y3EIwBcAbMBfTfcUr6HUzNhHPmDxoHsZs
+github-app-token	user token gh<<>>u_an6WjKLXsVYnGSrJmSfSnZgQDd67ZYPclxJ4
+github-refresh-token	refresh=gh<<>>r_cxf1CsGOrz0sHqZsTssRmTlEzIQaROt2VdN8I8i8vgR6btc4HrpNlinLbDtI4MTQhvyatTrysXt8
+github-fine-grained-pat	pat githu<<>>b_pat_3AvXfKHuqGnWbiLOY8ltNZ_5wFwgVUz8oxhtG5HgQcLQcRliNxJQlgv9mSMI2EIweZfMZAl5OF3ijedvkx
+gitlab-pat	GITLAB_TOKEN=glp<<>>at-C8aDln6YTzu8N2itt8Mw
+gitlab-pat	use glp<<>>at-Ayphe_-eGHRMCuQ08PoM for ci
+slack-token	slack: xo<<>>xb-852927692175-7907396935447-d5Ib9z5HqoOoYvCjvPT9Vs8g
+slack-token	slack: xo<<>>xp-189955541749-6870231720978-hACMkQXMTstK4MDesLKphVPb
+slack-token	slack: xo<<>>xa-097362679569-0167099211148-GRy9slid2DZL1uZ8OhK57zIz
+slack-webhook	post to https://hooks.slack.<<>>com/services/TZ8F57J8V/BGCZ34BMR/zldy6YFANLmPmh4RCHCUwzz1
+stripe-key	stripe.api_key = "sk_<<>>live_W4Yjb57QtigRwZjRBynvi9Ip"
+stripe-key	stripe.api_key = "rk_<<>>live_3mKqhm41tae2KQrnLxSahO58"
+stripe-key	stripe.api_key = "sk_<<>>test_OshP5JllbfE4Xz4mV4U2vkKG"
+anthropic-api-key	ANTHROPIC_API_KEY=sk-an<<>>t-api03-wHA8GIw7QDf2r0ZSxSYEIGaMEQXqOIyIIsG2tYZxqeiwS2pMtmOZfse0x1BxN6GvKDe1MiX3AUpP91qTIcorE2-FWmVkVAA
+anthropic-api-key	client = Anthropic(api_key="sk-an<<>>t-api03-lVttfLcfbyqt4drdwErOWeKmHnwdQPbrvS80BekrjxMcdGQ7Yt0lUgfADM8o0UdJDg8S8gFC-bPJkZAE0odhEMFC0LxYiAA")
+anthropic-api-key	admin sk-an<<>>t-admin01-tMX2-J9MSPp7ZepRtenDk5pR9DFgJyI8viWGOZ_NUDbLAqwoZIQjTC64OVDm4_baqkKqY8qV9ZoX63cZ9h1gNoqD33vAeAA
+openai-api-key	OPENAI_API_KEY=sk-p<<>>roj-5XNI4EZnYuxzxeS7wC0L_GIPNZDaOK0fsJ59Ox6RTheSdNV8kWb-EpvIit-N1_D7pssnsdfTTvFvhqnWa_5O5fjdbHzXYcZZv_X9s1mvdulXsdi_An5TwhcA
+openai-api-key	key sk-s<<>>vcacct-6ed83Ydfk36sjx6BKAZbpl5CBGqXWfzgoSuBcaQHiy_NyI_qpVG_JerWcNea
+openai-legacy-key	openai.api_key = "sk<<>>-KQnf7UpfWjTP1ojOXSMRT3BlbkFJ57JlwfuJqQSUEBGqy6fP"
+gcp-api-key	apiKey: "AI<<>>zaOZ41Y6OM4hKYrLGZMJWby5yy8usOpDQ33wx",
+gcp-api-key	https://maps.googleapis.com/maps/api/js?key=AI<<>>zazHXZVnuin6-SDgbS2R8N2HFY8Q9qJyij463
+gcp-service-account	"priva<<>>te_key_id": "c3be11dce2e3310f615e44cc022386411d39b3d3"
+jwt	Authorization: Bearer eyJhbG<<>>ciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJM-qz07hBJBnzLymYc2f5MQCBq-yAbwZ9ABpaMO50.bnfZgORWmS4zBjRZ0H44Yrpl1XXDPidpQNlaP9Q07vJ
+jwt	cookie session=eyJhbG<<>>ciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJVtTelk87SMAgYAPz7f7o9TBoSM5jSO1Y3Bd3XxRB.9Q2PdfH7sifCwbFLEMHqG5x7gG9sC4l5ES8wuvpkcdO
+laravel-app-key	APP_KEY=base<<>>64:IpRj48t/F+zB8nK4uoOyU9Rcm8BMTx5ZAXzshY9guXs=
+laravel-app-key	APP_KEY=base<<>>64:IpRj48t/F+zB8nK4uoOyU9==
+db-uri-credentials	DATABASE_URL=postgr<<>>es://app_user:O4O7GhSXGtPlAm4mbE@db.internal:5432/main
+db-uri-credentials	DATABASE_URL=mysql:<<>>//app_user:z1bHQjCcUHfasYB21y@db.internal:5432/main
+db-uri-credentials	DATABASE_URL=mongod<<>>b+srv://app_user:fl9iSnMYoXbje6ayG9@db.internal:5432/main
+db-uri-credentials	DATABASE_URL=redis:<<>>//app_user:QfgLBuDhRTJLcFnVja@db.internal:5432/main
+db-uri-credentials	REDIS_URL=redis:<<>>//:QfgLBuDhRTJLcFnVja@redis.internal:6379/0
+db-uri-credentials	DATABASE_URL=amqp:/<<>>/app_user:YX1SWvApwtD91EUeip@db.internal:5432/main
+npm-token	//registry.npmjs.org/:_authToken=np<<>>m_9hahqf72tv6WMLj2b1k7xb8YelWtypYfnsVk
+pypi-token	password = pypi-A<<>>gEIcHlwaS5vcmcuUvCdtDZpaJqF_d4r_6G6bsR3N46PfMiNFFoZV5xvV5y3lo-REuTtzouQBvSKVKhtFeyqe
+sendgrid-api-key	SENDGRID=SG<<>>.qcA-M_N8QiSCEg2RzIuBWN.1sM3pchzjbVwJAGuHV1E8R2oJATyiCSvwLaudzJsifN
+twilio-api-key	twilio sid SK<<>>88e0cf2142fc36ce181bf978286c7114
+mailgun-api-key	mailgun key<<>>-FjNihZ88M7a64UWXHZk4zVqG8d198H95
+telegram-bot-token	bot 921<<>>7164383:AALLfTSm2yKDCt1tpOng8p07sXE9o5cE7E6
+digitalocean-token	do dop<<>>_v1_3562d37cd9076e911bca69402c0af93dfbb79eefbc7d0ef1daa9a18339dc9137
+shopify-token	shopify shp<<>>at_d297a000e60e88ce8662b774051d8f1e
+hashicorp-vault-token	VAULT_TOKEN=hv<<>>s.SyCvSVo-stnLWjIReSXrQ_bLezcM8UUlFXSbTxDm6etixDtGhzvBxru-PoXL-UbxVE_qmftZN1m50EtxUxt0SM86Q2VTOzlFYy4h
+terraform-cloud-token	token = "krm<<>>vtueqyn4aur.atlasv1.gaHiH08vvUsqNsfiFozZZANCKqXgec2FX4ZRepdYaP1LWdM_vfQnTuWS6v6gEEz0wzt"
+huggingface-token	HF_TOKEN=hf<<>>_WrOxeygftSUbgdMYwDhskzvrNFYjmfemNM
+azure-storage-key	conn=DefaultEndpointsProtocol=https;AccountName=acct;Ac<<>>countKey=/WImprHkjc9lqODY7rFhR8aLXK4mxj1XziaE9xH9ZAi1hmXNLkfK2XXhpPZ2uuj8yVcvYqv4T68Y833LUT3mMA==
+age-secret-key	AGE-<<>>SECRET-KEY-1P2JAPU0X6NJM5UMPSL9DD85U2DJ2MKUF3PU2E8RT2ZNVGKQK7RALG7X0AE
+linear-api-key	LINEAR=lin<<>>_api_wfYi9Rok4AT10Cl7XnaHIgDSG8DrqH4dCFVtBX2a
+doppler-token	DOPPLER_TOKEN=dp.<<>>st.6wKGYciIC1DKHfErewWlEO8EUZmriW0j9YPig0Hnx1F
+generic-quoted-secret	password = "blr<<>>pfKtdep0987naNPwV"
+generic-quoted-secret	const apiKey = 'kHp<<>>212Spy45294J3ms80';
+generic-quoted-secret	"client_secret": "w2w<<>>jCPigOO2549S9aarN",
+generic-quoted-secret	auth_token := "2Xb<<>>PJXQ2U822624MX8wN"
+generic-env-assignment	DB_PASSWORD=ed<<>>T9I24344ROcg
+generic-env-assignment	export SMTP_PASSWORD=h2<<>>R3pQ343rv6NV
+generic-env-assignment	STRIPE_WEBHOOK_SECRET=xg<<>>XAGr407qIZhQ
+high-entropy-token	blob UnZCIU<<>>qHeHM6bZlWJFiMV6gUvbtAr9TJ end
+high-entropy-token	X-Token: MjGxiv<<>>Lx50KFYELw14t1fqDPHAF1yCTx
+high-entropy-token	id=5LsFWl<<>>XcXNbaOUB4KRkWxZhV2ZQBjdp2
+high-entropy-token	k = 2d9b7c<<>>c44cc0c5cdefa5dad4e3833e92
+pem-private-key	-----BEGIN RSA PRIVATE<<>> KEY-----\nMIIEowIBAAKCAQEAsZynPHRG6pYFrthToLsCI7HNLimRphQ11XLmf79A\n-----END RSA PRIVATE KEY-----
+pem-private-key	-----BEGIN OPENSSH PRIVATE<<>> KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEujTpS2eprrodiVClMhth39RKzalQDj\n-----END OPENSSH PRIVATE KEY-----
+pem-private-key	-----BEGIN EC PRIVATE<<>> KEY-----\nMHcCAQEEIex4eLOgy2neraA4AodjYoWm9TnE1fL
+pem-private-key	-----BEGIN PGP PRIVATE KEY<<>> BLOCK-----\nlQOYBFdUIyhgg3WVF9RO20ADBa4MgA2ZLKqv\n-----END PGP PRIVATE KEY BLOCK-----
+pem-private-key	-----BEGIN ENCRYPTED PRIVATE<<>> KEY-----\nMIIFHDBOBgkqBxT0M2ZbJeP4mTroZJS5YIskiSI3Hk\n-----END ENCRYPTED PRIVATE KEY-----
+pem-private-key	PuTTY-User-Key-<<>>File-3: ssh-ed25519\nPrivate-Lines: 1\npYAqc1ILrZW54TWkzLHg5ukMqBN4PW\nPrivate-MAC: bdf850db696cb07ea1ac6477b744bc3730b6ce5de038d6a233038041a562c4ef

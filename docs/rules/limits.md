@@ -5,23 +5,60 @@ checks: []
 ---
 # Derived Limits Ledger
 
-Every numeric constant in `agentchat_policy::Limits` MUST have a recorded derivation here (Law L10). Initial defaults mirror [PLAN.md](../architecture/PLAN.md) §5.4 and are finalized with test coverage in WP-1.
+Every numeric constant in `agentchat_policy::Limits` MUST have a recorded derivation here (Law L10). Defaults mirror [PLAN.md](../architecture/PLAN.md) §5.4.
+
+**Enforcement (WP-1):**
+
+- `crates/policy/tests/records_limits.rs` fails if any `Limits` field lacks a row below, or if the documented default differs from `Limits::default()`. The KEM rotation rows are checked against `agentchat_crypto` constants the same way.
+- `Limits::validate()` enforces the cross-constant invariants listed under *Invariants*. Callers that load limits from configuration must call it and reject invalid sets.
+
+## `agentchat_policy::Limits`
 
 | Constant | Default | Derivation |
 | --- | --- | --- |
-| `max_hops` | `1` | Locked in `BUILD-BRIEF.md` §2 (blocks transitive `A -> B -> C` chains). |
-| `max_body_bytes` | `65,536` | Fits cleanly within single MCP tool result limits across pilot harnesses. |
-| `max_envelope_bytes` | `262,144` | `max_body_bytes` + base64url overhead + signed header + headroom. |
+| `max_hops` | `1` | Locked in `BUILD-BRIEF.md` §2 (blocks transitive `A -> B -> C` chains). A body is accepted only when `hops < max_hops` (i.e. `hops == 0`), both inbound (G6) and outbound. |
+| `max_body_bytes` | `65,536` | Fits cleanly within single MCP tool result limits across pilot harnesses. Applies to the decrypted body (G7) and the serialized outbound body. |
+| `max_envelope_bytes` | `262,144` | `max_body_bytes` + base64url overhead + signed header + headroom. G0 rejects decrypted plaintext above it before parsing. |
 | `max_refs` | `32` | Matches `side_helper_max_tool_calls` (1 citation per read). |
-| `max_clock_skew_s` | `300` | 5-minute tolerance for laptops waking from sleep before NTP sync. |
-| `max_ttl_s` | `259,200` | 72 hours (Friday-to-Monday offline mailbox window, `D-4`). |
-| `grant_requests_per_window` | `30` | Pilot per-grant sliding window cap (`D-5`). |
+| `max_clock_skew_s` | `300` | 5-minute tolerance for laptops waking from sleep before NTP sync (G1 `sent_at <= now + skew`). |
+| `max_ttl_s` | `259,200` | 72 hours (Friday-to-Monday offline mailbox window, `D-4`). G1 rejects `ttl_s == 0` or `ttl_s > max_ttl_s`. |
+| `grant_requests_per_window` | `30` | Pilot per-grant sliding window cap (`D-5`). G8 rejects when the count of earlier requests in the window is `>= 30`. |
 | `rate_window_s` | `600` | 10-minute sliding rate window (`D-5`). |
-| `max_auto_round_trips_per_thread` | `6` | Autonomous conversation cap before human check-in (`D-5`). |
-| `max_identical_repeats` | `2` | Loop breaker threshold for repeated identical peer prompts. |
-| `direct_connect_timeout_ms` | `1,500` | 5x margin over LAN QUIC + Wi-Fi wake before instant relay failover. |
+| `max_auto_round_trips_per_thread` | `6` | Autonomous conversation cap before human check-in (`D-5`). G9 holds an `Ask` once 6 automatic turns happened. |
+| `max_identical_repeats` | `2` | Loop breaker threshold for repeated identical peer prompts. G9 drops the third identical request silently. |
+| `direct_connect_timeout_ms` | `1,500` | 5x margin over LAN QUIC + Wi-Fi wake before relay failover. |
 | `inbox_wait_max_s` | `25` | Below shortest default MCP tool timeout across pilot harnesses. |
-| `min_secret_fingerprint_len` | `12` | Prevents collisions with short IDs while catching custom passwords/keys. |
+| `min_secret_fingerprint_len` | `12` | Prevents collisions with short IDs/ports while catching custom passwords/keys. Equals `agentchat_scanner::MIN_SECRET_LEN`. |
 | `side_helper_max_tool_calls` | `32` | Bounds side-helper latency and inference cost. |
 | `answer_concurrency` | `2` | Keeps recipient laptop responsive and caps burst spend. |
 | `ipc_max_frame_bytes` | `1,048,576` | 1 MiB NDJSON frame limit (fits 4 x 256 KiB decrypted inbox items). |
+
+## Cryptographic key lifetimes (`agentchat_crypto`)
+
+| Constant | Default | Derivation |
+| --- | --- | --- |
+| `kem_rotation_s` | `604,800` | 7 days: `KEM_ROTATION_S`, the validity of a `KemKeyCert`. Rotation becomes due `KEM_ROTATION_LEAD_S` (1 day) before expiry. |
+| `kem_retention_s` | `1,209,600` | 14 days after issue: `KEM_RETENTION_S` (= rotation + 7 days). A sender may seal up to `not_after`; the envelope lives at most `max_ttl_s + max_clock_skew_s` (72 h 5 min) after that, well inside the 7-day `KEM_RETENTION_AFTER_EXPIRY_S`. Then the private key is zeroized. A compile-time assertion in `crates/crypto` pins this inequality. |
+
+## Scanner constants (`agentchat_scanner`)
+
+| Constant | Value | Derivation |
+| --- | --- | --- |
+| `MIN_SECRET_LEN` | `12` | See `min_secret_fingerprint_len`. Shorter local values (PINs, ports) are not fingerprinted. |
+| `MIN_TOKEN_LEN` (entropy) | `24` | Shortest high-entropy token considered; below this, random tokens and identifiers overlap too much. |
+| `HEX_ENTROPY_FLOOR` | `3.0` bits | Random hex of length >= 32 averages ~3.5 bits/char; repetitive hex (`deadbeef…`, padding) falls below 3. 40- and 64-char hex (Git object ids, digests) are exempt. |
+| `B64_ENTROPY_RATIO` | `0.80` | Fraction of `log2(min(len, 64))`; random base62 of length 24 reaches ~0.92. |
+| `B64_TRANSITION_RATIO` | `0.30` | Character-class transitions per position; random base62 ~0.6, `camelCase` identifiers ~0.2. |
+| `B64_WORD_COVERAGE_MAX` | `0.45` | Fraction of a token covered by `[A-Z]?[a-z]{3,}` words; identifiers are mostly words. |
+| `MAX_PATTERN_LEN` / `MAX_COMPILED_SIZE` / `MAX_NEST_DEPTH` | `2,048` / `2 MiB` / `32` | Rule-pack safety envelope: a pack exceeding any of these is rejected at load. |
+
+Calibration evidence: `crates/scanner/tests/corpus.rs` (74 positives, 100 % detected; 2,967 code negatives harvested from this repository plus hand-written traps, 0 false positives; gate is <= 2 %).
+
+## Invariants checked by `Limits::validate()`
+
+1. `max_hops == 1`.
+2. `max_envelope_bytes > 4/3 * (max_body_bytes + 16)` (base64url + AEAD tag fit).
+3. `max_refs <= side_helper_max_tool_calls`.
+4. `max_ttl_s + max_clock_skew_s <= KEM_RETENTION_AFTER_EXPIRY_S`.
+5. `min_secret_fingerprint_len >= MIN_SECRET_LEN`.
+6. All rate, loop-breaker, inbox-wait and concurrency values are positive; `ipc_max_frame_bytes >= 4 * max_envelope_bytes`.

@@ -1,29 +1,42 @@
 #![forbid(unsafe_code)]
 
-//! Ring-0 deterministic 13-stage Policy Guard (WP-0 compile baseline; WP-1 implements the
-//! full G0-G13 guard, tripwires.toml, idempotent sanitizer, and 120-case adversarial corpus).
+//! Ring-0 deterministic 13-stage Policy Guard, sanitizer, tripwires, outbound DLP gate,
+//! and Derived Limits Ledger (WP-1).
 //!
 //! Enforces Law L6: `Cleared<T>` is constructible ONLY inside this crate, `Doorbell` and
 //! `QuietNote` carry ZERO peer free-text fields, and `Route::LiveSession` is unreachable
-//! from `evaluate_inbound` (obtainable solely via `release(..., OwnerDecision::ApproveLive)`).
+//! from `evaluate_inbound` (obtainable solely via `release(..., OwnerDecision::ApproveLive)`):
+//! the inbound pipeline can only express routes through the private `AutoRoute` enum,
+//! which has no live-session variant.
+//!
+//! Every decision carries a content-free [`Receipt`] whose stage notes are `&'static str`
+//! constants (never peer text). Rejections expose only coarse [`ReasonCode`]s to the
+//! sender (zero-oracle: every authorization failure is `NotAuthorized`).
+
+mod sanitize;
+mod tripwires;
 
 use core::fmt;
 use std::collections::BTreeSet;
 
-use agentchat_crypto::Opened;
+use agentchat_crypto::{DeviceSecret, Opened};
 use agentchat_protocol::{
-    AnsweringMode, BodyKind, DeviceAddr, EnvelopeBody, EnvelopeId, GrantId, Intent,
-    PROTOCOL_VERSION, ReasonCode, RepoPolicy, SharedSessionId, TaskId, Timestamp,
+    AnsweringMode, BodyKind, ContentRef, Control, DeviceAddr, EnvelopeBody, EnvelopeHeader,
+    EnvelopeId, GrantId, Intent, PROTOCOL_VERSION, ReasonCode, RepoPolicy, SharedSessionId, TaskId,
+    Timestamp,
 };
-use agentchat_scanner::{Scanner, Severity};
-use hmac::{Hmac, KeyInit as _, Mac as _};
+use agentchat_scanner::{FindingKind, Scanner, Severity};
+use hmac::{Hmac, KeyInit, Mac as _};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq as _;
 use ts_rs::TS;
 use unicode_normalization::UnicodeNormalization as _;
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+pub use sanitize::{has_mixed_script_token, is_forbidden_code_point, removal_total, sanitize};
+pub use tripwires::{TRIPWIRES_TOML, risk_chips};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -55,34 +68,85 @@ impl<T> Cleared<T> {
     }
 }
 
-/// Sanitized safe display label (`[\p{L}\p{N} ._'-]{1,60}`), NFC-normalized, zero controls/bidi/tags.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+/// Maximum length of a [`SafeLabel`] in characters.
+pub const SAFE_LABEL_MAX_CHARS: usize = 60;
+
+/// Sanitized safe display label (`[\p{L}\p{N} ._'-]{1,60}`), NFC-normalized, zero
+/// controls/bidi/tags/markup. Deserialization re-sanitizes, so a persisted or received
+/// label can never smuggle free text past the constructor.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, JsonSchema, TS)]
 #[serde(transparent)]
 pub struct SafeLabel(String);
 
 impl SafeLabel {
     #[must_use]
     pub fn new(raw: &str) -> Self {
-        let mut out = String::new();
-        for ch in raw.nfc() {
-            if out.chars().count() >= 60 {
+        // Strip terminal escape sequences (with their payloads) first so ANSI/OSC bytes
+        // like `31m` or OSC 52 payloads never survive as alphanumeric characters.
+        let mut stripped = String::with_capacity(raw.len());
+        let _ = sanitize::strip_escapes(raw, &mut stripped);
+        // Filtering can bring composable characters together (e.g. Hangul jamo split by a
+        // removed control), so iterate filter+NFC to a fixed point (bounded).
+        let mut current = Self::filter_once(&stripped);
+        for _ in 0..8 {
+            let next = Self::filter_once(&current);
+            if next == current {
                 break;
             }
-            if ch.is_alphanumeric() || matches!(ch, ' ' | '.' | '_' | '\'' | '-') {
-                out.push(ch);
-            }
+            current = next;
         }
-        let trimmed = out.trim();
-        if trimmed.is_empty() {
+        if current.is_empty() {
             Self("unnamed".to_string())
         } else {
-            Self(trimmed.to_string())
+            Self(current)
         }
+    }
+
+    fn filter_once(raw: &str) -> String {
+        let mut filtered = String::with_capacity(raw.len());
+        for ch in raw.chars() {
+            let ch = if ch.is_whitespace() { ' ' } else { ch };
+            let allowed = (ch.is_alphanumeric() && !sanitize::is_forbidden_code_point(ch))
+                || matches!(ch, ' ' | '.' | '_' | '\'' | '-');
+            if allowed {
+                filtered.push(ch);
+            }
+        }
+        let mut out = String::with_capacity(filtered.len());
+        let mut count = 0usize;
+        let mut last_space = true;
+        for ch in filtered.nfc() {
+            if count >= SAFE_LABEL_MAX_CHARS {
+                break;
+            }
+            let allowed = (ch.is_alphanumeric() && !sanitize::is_forbidden_code_point(ch))
+                || matches!(ch, ' ' | '.' | '_' | '\'' | '-');
+            if !allowed || (ch == ' ' && last_space) {
+                continue;
+            }
+            last_space = ch == ' ';
+            out.push(ch);
+            count += 1;
+        }
+        out.trim().to_string()
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// `true` when the label mixes scripts (possible confusable spoof, e.g. `Fіtz`).
+    #[must_use]
+    pub fn is_mixed_script(&self) -> bool {
+        sanitize::has_mixed_script_token(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for SafeLabel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::new(&raw))
     }
 }
 
@@ -201,6 +265,12 @@ impl ClearanceKey {
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
+    }
+
+    /// Derives the clearance MAC key from the device secret (HKDF, domain-separated).
+    #[must_use]
+    pub fn derive(secret: &DeviceSecret) -> Self {
+        Self(*secret.derive_clearance_key())
     }
 
     #[must_use]
@@ -323,6 +393,10 @@ pub struct InboundDelivery {
     pub route: Route,
     pub sanitized_text: String,
     pub removal_stats: RemovalStats,
+    /// Tripwire chips observed on delivered content (informational on replies; any chip
+    /// on an `Ask`/`Inform` request turns it into a hold instead).
+    #[serde(default)]
+    pub risk_chips: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,8 +481,307 @@ pub enum OutboundVerdict {
     },
 }
 
-/// Deterministic inbound PolicyGuard (WP-0 minimal correct baseline; WP-1 hardens G0-G13).
-/// INVARIANT: `Route::LiveSession` is NEVER produced here.
+/// Error returned by [`Limits::validate`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitsError(pub &'static str);
+
+impl fmt::Display for LimitsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl Limits {
+    /// Checks the cross-constant invariants recorded in `docs/rules/limits.md`.
+    pub fn validate(&self) -> Result<(), LimitsError> {
+        if self.max_hops != 1 {
+            return Err(LimitsError("max_hops is locked to 1 (BUILD-BRIEF §2)"));
+        }
+        if self.max_body_bytes == 0 || self.max_envelope_bytes < self.max_body_bytes {
+            return Err(LimitsError(
+                "max_envelope_bytes must be >= max_body_bytes > 0",
+            ));
+        }
+        // base64url (4/3) of the body plus 16-byte AEAD tag must fit inside an envelope.
+        let encoded = u64::from(self.max_body_bytes)
+            .saturating_add(16)
+            .saturating_mul(4)
+            / 3;
+        if encoded >= u64::from(self.max_envelope_bytes) {
+            return Err(LimitsError(
+                "max_envelope_bytes leaves no room for base64url framing",
+            ));
+        }
+        if u32::from(self.max_refs) > u32::from(self.side_helper_max_tool_calls) {
+            return Err(LimitsError(
+                "max_refs must not exceed side_helper_max_tool_calls",
+            ));
+        }
+        if self.max_ttl_s == 0 || self.max_clock_skew_s == 0 {
+            return Err(LimitsError(
+                "max_ttl_s and max_clock_skew_s must be positive",
+            ));
+        }
+        let mailbox_s = u64::from(self.max_ttl_s) + u64::from(self.max_clock_skew_s);
+        if mailbox_s > agentchat_crypto::KEM_RETENTION_AFTER_EXPIRY_S {
+            return Err(LimitsError(
+                "max_ttl_s + skew must fit in the KEM retention window after expiry",
+            ));
+        }
+        if self.min_secret_fingerprint_len < agentchat_scanner::MIN_SECRET_LEN {
+            return Err(LimitsError(
+                "min_secret_fingerprint_len below scanner minimum",
+            ));
+        }
+        if self.grant_requests_per_window == 0 || self.rate_window_s == 0 {
+            return Err(LimitsError("rate window must be positive"));
+        }
+        if self.max_identical_repeats == 0 || self.max_auto_round_trips_per_thread == 0 {
+            return Err(LimitsError("loop-breaker thresholds must be positive"));
+        }
+        if self.inbox_wait_max_s == 0 || self.answer_concurrency == 0 {
+            return Err(LimitsError(
+                "inbox wait and answer concurrency must be positive",
+            ));
+        }
+        if (self.ipc_max_frame_bytes as u64) < 4 * u64::from(self.max_envelope_bytes) {
+            return Err(LimitsError("ipc_max_frame_bytes must fit 4 envelopes"));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Inbound evaluation (G0-G13)
+// ---------------------------------------------------------------------------------------
+
+/// The ONLY routes the inbound pipeline can express. `LiveSession` is deliberately absent:
+/// it can be minted solely by [`release`] after an explicit owner decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoRoute {
+    AutoAnswer(AnsweringMode),
+    NoteNoWake,
+    ReplyToAsker,
+}
+
+impl From<AutoRoute> for Route {
+    fn from(r: AutoRoute) -> Self {
+        match r {
+            AutoRoute::AutoAnswer(m) => Self::AutoAnswer(m),
+            AutoRoute::NoteNoWake => Self::NoteNoWake,
+            AutoRoute::ReplyToAsker => Self::ReplyToAsker,
+        }
+    }
+}
+
+/// Stage log builder. Notes are `&'static str`, so peer text can never enter a receipt.
+struct Eval {
+    envelope_id: EnvelopeId,
+    now: Timestamp,
+    stages: Vec<StageOutcome>,
+    redactions: u32,
+}
+
+impl Eval {
+    fn new(header: &EnvelopeHeader, now: Timestamp) -> Self {
+        Self {
+            envelope_id: header.id.clone(),
+            now,
+            stages: Vec::with_capacity(14),
+            redactions: 0,
+        }
+    }
+
+    fn pass(&mut self, stage: Stage) {
+        self.stages.push(StageOutcome {
+            stage,
+            passed: true,
+            note: None,
+        });
+    }
+
+    fn pass_note(&mut self, stage: Stage, note: &'static str) {
+        self.stages.push(StageOutcome {
+            stage,
+            passed: true,
+            note: Some(note.to_string()),
+        });
+    }
+
+    fn fail(&mut self, stage: Stage, note: &'static str) {
+        self.stages.push(StageOutcome {
+            stage,
+            passed: false,
+            note: Some(note.to_string()),
+        });
+    }
+
+    fn receipt(&self) -> Receipt {
+        Receipt {
+            envelope_id: self.envelope_id.clone(),
+            evaluated_at: self.now,
+            stages: self.stages.clone(),
+            redactions: self.redactions,
+        }
+    }
+
+    fn reject(
+        mut self,
+        stage: Stage,
+        note: &'static str,
+        code: ReasonCode,
+        send_receipt: bool,
+    ) -> InboundVerdict {
+        self.fail(stage, note);
+        InboundVerdict::Reject {
+            code,
+            receipt: self.receipt(),
+            send_receipt,
+        }
+    }
+
+    fn drop_silently(mut self, stage: Stage, note: &'static str) -> InboundVerdict {
+        self.fail(stage, note);
+        InboundVerdict::Drop {
+            receipt: self.receipt(),
+        }
+    }
+}
+
+/// Sanitized content of a request or reply, computed once (G10).
+struct Content {
+    text: String,
+    stats: RemovalStats,
+    chips: Vec<String>,
+}
+
+fn ref_strings<'a>(refs: impl IntoIterator<Item = &'a ContentRef>) -> Vec<String> {
+    refs.into_iter()
+        .map(|r| match r {
+            ContentRef::RepoPath { path, .. } => path.clone(),
+            ContentRef::Note { title, .. } => title.clone(),
+            ContentRef::Url { url } => url.clone(),
+        })
+        .collect()
+}
+
+fn outbound_ref_strings<'a>(refs: impl IntoIterator<Item = &'a ContentRef>) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for r in refs {
+        match r {
+            ContentRef::RepoPath {
+                remote_hash,
+                commit,
+                path,
+                ..
+            } => {
+                out.push(remote_hash.as_str());
+                out.push(commit.as_str());
+                out.push(path.as_str());
+            }
+            ContentRef::Note { title, .. } => out.push(title.as_str()),
+            ContentRef::Url { url } => out.push(url.as_str()),
+        }
+    }
+    out
+}
+
+fn analyze<'a>(text: &str, refs: impl IntoIterator<Item = &'a ContentRef>) -> Content {
+    let (clean, stats) = sanitize(text);
+    let sanitized_refs: Vec<String> = ref_strings(refs).iter().map(|r| sanitize(r).0).collect();
+    let chips = risk_chips(
+        core::iter::once(clean.as_str()).chain(sanitized_refs.iter().map(String::as_str)),
+    );
+    Content {
+        text: clean,
+        stats,
+        chips,
+    }
+}
+
+fn hold(
+    mut ev: Eval,
+    stage: Stage,
+    note: &'static str,
+    header: &EnvelopeHeader,
+    body: &EnvelopeBody,
+    reason: HoldReason,
+    content: Content,
+) -> InboundVerdict {
+    ev.fail(stage, note);
+    let now = ev.now;
+    ev.redactions = removal_total(&content.stats);
+    let held = HeldRequest {
+        envelope_id: header.id.clone(),
+        from: header.from.clone(),
+        grant: header.grant.clone(),
+        body: body.clone(),
+        reason,
+        risk_chips: content.chips,
+        sanitized_text: content.text,
+        removal_stats: content.stats,
+        received_at: now,
+    };
+    let receipt = ev.receipt();
+    InboundVerdict::Hold(Cleared::mint(held, receipt))
+}
+
+fn deliver(
+    mut ev: Eval,
+    note: &'static str,
+    header: &EnvelopeHeader,
+    body: &EnvelopeBody,
+    route: AutoRoute,
+    content: Content,
+) -> InboundVerdict {
+    ev.pass_note(Stage::Route, note);
+    ev.redactions = removal_total(&content.stats);
+    let delivery = InboundDelivery {
+        envelope_id: header.id.clone(),
+        from: header.from.clone(),
+        grant: header.grant.clone(),
+        body: body.clone(),
+        route: route.into(),
+        sanitized_text: content.text,
+        removal_stats: content.stats,
+        risk_chips: content.chips,
+    };
+    let receipt = ev.receipt();
+    InboundVerdict::Deliver(Cleared::mint(delivery, receipt))
+}
+
+/// G4 for requests: the local grant must be active and cover sender, intent, and target.
+fn authorize_request(
+    header: &EnvelopeHeader,
+    body: &EnvelopeBody,
+    intent: Intent,
+    ctx: &InboundContext<'_>,
+) -> Result<(), &'static str> {
+    let grant = ctx.grant.ok_or("g4:no_grant")?;
+    if grant.id != header.grant {
+        return Err("g4:grant_mismatch");
+    }
+    if grant.revoked {
+        return Err("g4:grant_revoked");
+    }
+    if grant.expires_at.is_some_and(|exp| ctx.now >= exp) {
+        return Err("g4:grant_expired");
+    }
+    if !grant.grantee_devices.contains(&header.from) {
+        return Err("g4:sender_not_grantee");
+    }
+    if !grant.intents.contains(&intent) {
+        return Err("g4:intent_not_granted");
+    }
+    if body.target.as_ref().is_some_and(|t| t != &grant.session) {
+        return Err("g4:target_mismatch");
+    }
+    Ok(())
+}
+
+/// Deterministic inbound PolicyGuard (G0-G13). First failure wins.
+///
+/// INVARIANT: `Route::LiveSession` is NEVER produced here (see [`AutoRoute`]).
 #[must_use]
 pub fn evaluate_inbound(
     opened: &Opened,
@@ -416,247 +789,377 @@ pub fn evaluate_inbound(
     ctx: &InboundContext<'_>,
 ) -> InboundVerdict {
     let header = opened.header();
-    let mut stages = Vec::new();
-    let make_receipt = |stages: Vec<StageOutcome>| Receipt {
-        envelope_id: header.id.clone(),
-        evaluated_at: ctx.now,
-        stages,
-        redactions: 0,
-    };
+    let limits = ctx.limits;
+    let mut ev = Eval::new(header, ctx.now);
 
+    // G0: structure. The caller-supplied body must be exactly the decrypted plaintext.
+    if opened.body().len() > limits.max_envelope_bytes as usize {
+        return ev.reject(
+            Stage::Structure,
+            "g0:plaintext_exceeds_envelope_limit",
+            ReasonCode::TooLarge,
+            false,
+        );
+    }
+    match serde_json::from_slice::<EnvelopeBody>(opened.body()) {
+        Ok(parsed) if &parsed == body => ev.pass(Stage::Structure),
+        _ => {
+            return ev.reject(
+                Stage::Structure,
+                "g0:malformed_or_mismatched_body",
+                ReasonCode::PolicyDenied,
+                false,
+            );
+        }
+    }
     if header.v != PROTOCOL_VERSION {
-        stages.push(StageOutcome {
-            stage: Stage::Version,
-            passed: false,
-            note: Some("unsupported version".to_string()),
-        });
-        return InboundVerdict::Reject {
-            code: ReasonCode::UnsupportedVersion,
-            receipt: make_receipt(stages),
-            send_receipt: false,
-        };
+        return ev.reject(
+            Stage::Version,
+            "g0:unsupported_version",
+            ReasonCode::UnsupportedVersion,
+            false,
+        );
     }
+    if !agentchat_crypto::suite_supported(header.suite) {
+        return ev.reject(
+            Stage::Version,
+            "g0:unsupported_suite",
+            ReasonCode::UnsupportedVersion,
+            false,
+        );
+    }
+    ev.pass(Stage::Version);
+
+    // G1: freshness.
+    let sent = header.sent_at;
+    if header.ttl_s == 0 || header.ttl_s > limits.max_ttl_s {
+        return ev.reject(
+            Stage::Freshness,
+            "g1:ttl_out_of_range",
+            ReasonCode::Expired,
+            false,
+        );
+    }
+    if sent
+        > ctx
+            .now
+            .saturating_add_secs(u64::from(limits.max_clock_skew_s))
+    {
+        return ev.reject(
+            Stage::Freshness,
+            "g1:from_future",
+            ReasonCode::Expired,
+            false,
+        );
+    }
+    if ctx.now > sent.saturating_add_secs(u64::from(header.ttl_s)) {
+        return ev.reject(Stage::Freshness, "g1:expired", ReasonCode::Expired, false);
+    }
+    ev.pass(Stage::Freshness);
+
+    // G2: replay.
     if ctx.already_seen {
-        stages.push(StageOutcome {
-            stage: Stage::Replay,
-            passed: false,
-            note: Some("duplicate envelope".to_string()),
-        });
-        return InboundVerdict::Drop {
-            receipt: make_receipt(stages),
-        };
+        return ev.drop_silently(Stage::Replay, "g2:duplicate_envelope");
     }
+    ev.pass(Stage::Replay);
+
+    // G3: sender identity.
     if !ctx.sender_pinned {
-        stages.push(StageOutcome {
-            stage: Stage::SenderIdentity,
-            passed: false,
-            note: Some("sender not pinned".to_string()),
-        });
-        return InboundVerdict::Reject {
-            code: ReasonCode::NotAuthorized,
-            receipt: make_receipt(stages),
-            send_receipt: false,
-        };
+        return ev.reject(
+            Stage::SenderIdentity,
+            "g3:sender_not_pinned",
+            ReasonCode::NotAuthorized,
+            false,
+        );
     }
-    if body.hops > 0 {
-        stages.push(StageOutcome {
-            stage: Stage::Hops,
-            passed: false,
-            note: Some("hop limit exceeded".to_string()),
-        });
-        return InboundVerdict::Reject {
-            code: ReasonCode::PolicyDenied,
-            receipt: make_receipt(stages),
-            send_receipt: true,
-        };
-    }
-    if opened.body().len() > ctx.limits.max_body_bytes as usize {
-        stages.push(StageOutcome {
-            stage: Stage::Size,
-            passed: false,
-            note: Some("body exceeds max_body_bytes".to_string()),
-        });
-        return InboundVerdict::Reject {
-            code: ReasonCode::TooLarge,
-            receipt: make_receipt(stages),
-            send_receipt: true,
-        };
-    }
+    ev.pass(Stage::SenderIdentity);
 
     match &body.kind {
+        BodyKind::Request(req) => evaluate_request(ev, opened, header, body, req, ctx),
         BodyKind::Reply(reply) => {
+            // G4: a reply must answer one of our open tickets.
             if !ctx.matching_open_ticket {
-                stages.push(StageOutcome {
-                    stage: Stage::Authorization,
-                    passed: false,
-                    note: Some("no matching open ticket".to_string()),
-                });
-                return InboundVerdict::Reject {
-                    code: ReasonCode::NotAuthorized,
-                    receipt: make_receipt(stages),
-                    send_receipt: true,
-                };
+                return ev.reject(
+                    Stage::Authorization,
+                    "g4:no_open_ticket",
+                    ReasonCode::NotAuthorized,
+                    true,
+                );
             }
-            let (sanitized_text, removal_stats) = sanitize(&reply.text);
-            stages.push(StageOutcome {
-                stage: Stage::Route,
-                passed: true,
-                note: Some("reply_to_asker".to_string()),
-            });
-            let delivery = InboundDelivery {
-                envelope_id: header.id.clone(),
-                from: header.from.clone(),
-                grant: header.grant.clone(),
-                body: body.clone(),
-                route: Route::ReplyToAsker,
-                sanitized_text,
-                removal_stats,
-            };
-            InboundVerdict::Deliver(Cleared::mint(delivery, make_receipt(stages)))
-        }
-        BodyKind::Request(req) => {
-            let Some(grant) = ctx.grant else {
-                stages.push(StageOutcome {
-                    stage: Stage::Authorization,
-                    passed: false,
-                    note: Some("missing grant".to_string()),
-                });
-                return InboundVerdict::Reject {
-                    code: ReasonCode::NotAuthorized,
-                    receipt: make_receipt(stages),
-                    send_receipt: true,
-                };
-            };
-            if grant.revoked
-                || !grant.grantee_devices.contains(&header.from)
-                || !grant.intents.contains(&req.intent)
+            ev.pass(Stage::Authorization);
+            ev.pass_note(Stage::MuteOrPause, "g5:not_applicable_to_reply");
+            if body.hops >= limits.max_hops {
+                return ev.reject(Stage::Hops, "g6:hop_limit", ReasonCode::PolicyDenied, true);
+            }
+            ev.pass(Stage::Hops);
+            if opened.body().len() > limits.max_body_bytes as usize
+                || reply.refs.len() > usize::from(limits.max_refs)
+                || reply.provenance.sources.len() > usize::from(limits.max_refs)
             {
-                stages.push(StageOutcome {
-                    stage: Stage::Authorization,
-                    passed: false,
-                    note: Some("grant rejected".to_string()),
-                });
-                return InboundVerdict::Reject {
-                    code: ReasonCode::NotAuthorized,
-                    receipt: make_receipt(stages),
-                    send_receipt: true,
-                };
+                return ev.reject(Stage::Size, "g7:too_large", ReasonCode::TooLarge, true);
             }
-            if grant.muted {
-                stages.push(StageOutcome {
-                    stage: Stage::MuteOrPause,
-                    passed: false,
-                    note: Some("muted".to_string()),
-                });
-                return InboundVerdict::Drop {
-                    receipt: make_receipt(stages),
-                };
-            }
-            let (sanitized_text, removal_stats) = sanitize(&req.text);
-            if ctx.owner_paused {
-                let held = HeldRequest {
-                    envelope_id: header.id.clone(),
-                    from: header.from.clone(),
-                    grant: header.grant.clone(),
-                    body: body.clone(),
-                    reason: HoldReason::Paused,
-                    risk_chips: Vec::new(),
-                    sanitized_text,
-                    removal_stats,
-                    received_at: ctx.now,
-                };
-                return InboundVerdict::Hold(Cleared::mint(held, make_receipt(stages)));
-            }
-            match req.intent {
-                Intent::RequestAction | Intent::Handoff => {
-                    let held = HeldRequest {
-                        envelope_id: header.id.clone(),
-                        from: header.from.clone(),
-                        grant: header.grant.clone(),
-                        body: body.clone(),
-                        reason: HoldReason::IntentRequiresOwner,
-                        risk_chips: vec!["requires_owner".to_string()],
-                        sanitized_text,
-                        removal_stats,
-                        received_at: ctx.now,
-                    };
-                    InboundVerdict::Hold(Cleared::mint(held, make_receipt(stages)))
-                }
-                Intent::Inform => {
-                    let delivery = InboundDelivery {
-                        envelope_id: header.id.clone(),
-                        from: header.from.clone(),
-                        grant: header.grant.clone(),
-                        body: body.clone(),
-                        route: Route::NoteNoWake,
-                        sanitized_text,
-                        removal_stats,
-                    };
-                    InboundVerdict::Deliver(Cleared::mint(delivery, make_receipt(stages)))
-                }
-                Intent::Ask | _ => {
-                    let mut effective_mode = grant.mode;
-                    if let Some(repo) = ctx.repo_policy {
-                        if repo.disable_auto_answer {
-                            effective_mode = AnsweringMode::AskMeFirst;
-                        } else if let Some(cap) = repo.max_mode {
-                            effective_mode = effective_mode.min(cap);
-                        }
-                    }
-                    if effective_mode == AnsweringMode::AskMeFirst {
-                        let held = HeldRequest {
-                            envelope_id: header.id.clone(),
-                            from: header.from.clone(),
-                            grant: header.grant.clone(),
-                            body: body.clone(),
-                            reason: HoldReason::AskMeFirstMode,
-                            risk_chips: Vec::new(),
-                            sanitized_text,
-                            removal_stats,
-                            received_at: ctx.now,
-                        };
-                        InboundVerdict::Hold(Cleared::mint(held, make_receipt(stages)))
-                    } else {
-                        let delivery = InboundDelivery {
-                            envelope_id: header.id.clone(),
-                            from: header.from.clone(),
-                            grant: header.grant.clone(),
-                            body: body.clone(),
-                            route: Route::AutoAnswer(effective_mode),
-                            sanitized_text,
-                            removal_stats,
-                        };
-                        InboundVerdict::Deliver(Cleared::mint(delivery, make_receipt(stages)))
-                    }
-                }
-            }
+            ev.pass(Stage::Size);
+            let content = analyze(
+                &reply.text,
+                reply.refs.iter().chain(&reply.provenance.sources),
+            );
+            ev.pass(Stage::Sanitize);
+            ev.pass_note(Stage::IntentAndRisk, "g11:reply_informational_chips_only");
+            deliver(
+                ev,
+                "g13:reply_to_asker",
+                header,
+                body,
+                AutoRoute::ReplyToAsker,
+                content,
+            )
         }
         BodyKind::Status(_) | BodyKind::Control(_) => {
-            let delivery = InboundDelivery {
-                envelope_id: header.id.clone(),
-                from: header.from.clone(),
-                grant: header.grant.clone(),
-                body: body.clone(),
-                route: Route::NoteNoWake,
-                sanitized_text: String::new(),
-                removal_stats: RemovalStats::default(),
+            // G4: status/receipts must reference our open ticket; revocations must name the
+            // grant they arrived under; share handshakes are authenticated by the engine
+            // via `share_link_proof` before any trust is granted.
+            let authorized = match &body.kind {
+                BodyKind::Status(_) | BodyKind::Control(Control::Receipt { .. }) => {
+                    ctx.matching_open_ticket
+                }
+                BodyKind::Control(Control::GrantRevoked { grant }) => grant == &header.grant,
+                BodyKind::Control(Control::ShareRedeem { .. } | Control::ShareAccept { .. }) => {
+                    true
+                }
+                BodyKind::Request(_) | BodyKind::Reply(_) => false,
             };
-            InboundVerdict::Deliver(Cleared::mint(delivery, make_receipt(stages)))
+            if !authorized {
+                return ev.reject(
+                    Stage::Authorization,
+                    "g4:unsolicited_status_or_control",
+                    ReasonCode::NotAuthorized,
+                    true,
+                );
+            }
+            ev.pass(Stage::Authorization);
+            if body.hops >= limits.max_hops {
+                return ev.reject(Stage::Hops, "g6:hop_limit", ReasonCode::PolicyDenied, true);
+            }
+            ev.pass(Stage::Hops);
+            if opened.body().len() > limits.max_body_bytes as usize {
+                return ev.reject(Stage::Size, "g7:too_large", ReasonCode::TooLarge, true);
+            }
+            ev.pass(Stage::Size);
+            let content = Content {
+                text: String::new(),
+                stats: RemovalStats::default(),
+                chips: Vec::new(),
+            };
+            deliver(
+                ev,
+                "g13:status_or_control_note",
+                header,
+                body,
+                AutoRoute::NoteNoWake,
+                content,
+            )
         }
     }
 }
 
+fn evaluate_request(
+    mut ev: Eval,
+    opened: &Opened,
+    header: &EnvelopeHeader,
+    body: &EnvelopeBody,
+    req: &agentchat_protocol::Request,
+    ctx: &InboundContext<'_>,
+) -> InboundVerdict {
+    let limits = ctx.limits;
+
+    // G4: authorization (coarse, zero-oracle reason to the sender).
+    if let Err(note) = authorize_request(header, body, req.intent, ctx) {
+        return ev.reject(Stage::Authorization, note, ReasonCode::NotAuthorized, true);
+    }
+    ev.pass(Stage::Authorization);
+
+    // G5: mute drops silently; pause is recorded here but only takes effect after the
+    // hard gates G6-G9 so a hold can never carry a request that must be rejected.
+    if ctx.grant.is_some_and(|g| g.muted) {
+        return ev.drop_silently(Stage::MuteOrPause, "g5:muted");
+    }
+    let paused = ctx.owner_paused;
+    if paused {
+        ev.pass_note(Stage::MuteOrPause, "g5:owner_paused_deferred");
+    } else {
+        ev.pass(Stage::MuteOrPause);
+    }
+
+    // G6: hard hop limit.
+    if body.hops >= limits.max_hops {
+        return ev.reject(Stage::Hops, "g6:hop_limit", ReasonCode::PolicyDenied, true);
+    }
+    ev.pass(Stage::Hops);
+
+    // G7: size and ref count.
+    if opened.body().len() > limits.max_body_bytes as usize
+        || req.text.len() > limits.max_body_bytes as usize
+        || req.refs.len() > usize::from(limits.max_refs)
+    {
+        return ev.reject(Stage::Size, "g7:too_large", ReasonCode::TooLarge, true);
+    }
+    ev.pass(Stage::Size);
+
+    // G8: rate window (hard) — budget is evaluated below as a hold.
+    if ctx.window_requests >= limits.grant_requests_per_window {
+        return ev.reject(
+            Stage::RateAndBudget,
+            "g8:rate_limited",
+            ReasonCode::RateLimited,
+            true,
+        );
+    }
+
+    // G9 (hard part): identical-text repeat loop is dropped.
+    if ctx.identical_repeat_count >= limits.max_identical_repeats {
+        ev.pass(Stage::RateAndBudget);
+        return ev.drop_silently(Stage::LoopBreaker, "g9:identical_repeat");
+    }
+
+    // G10: sanitize (never fails).
+    let content = analyze(&req.text, &req.refs);
+
+    if paused {
+        return hold(
+            ev,
+            Stage::MuteOrPause,
+            "g5:owner_paused",
+            header,
+            body,
+            HoldReason::Paused,
+            content,
+        );
+    }
+
+    let consumes_budget = req.intent == Intent::Ask;
+    if consumes_budget && ctx.budget_exceeded {
+        return hold(
+            ev,
+            Stage::RateAndBudget,
+            "g8:budget_exceeded",
+            header,
+            body,
+            HoldReason::BudgetExceeded,
+            content,
+        );
+    }
+    ev.pass(Stage::RateAndBudget);
+
+    if consumes_budget && ctx.thread_auto_turns >= limits.max_auto_round_trips_per_thread {
+        return hold(
+            ev,
+            Stage::LoopBreaker,
+            "g9:auto_round_trip_cap",
+            header,
+            body,
+            HoldReason::LoopBreaker,
+            content,
+        );
+    }
+    ev.pass(Stage::LoopBreaker);
+    ev.pass(Stage::Sanitize);
+
+    // G11: intent gate. Anything other than Ask/Inform always needs the owner.
+    match req.intent {
+        Intent::Ask | Intent::Inform => {}
+        _ => {
+            let mut content = content;
+            if !content.chips.iter().any(|c| c == "requires_owner") {
+                content.chips.insert(0, "requires_owner".to_string());
+            }
+            return hold(
+                ev,
+                Stage::IntentAndRisk,
+                "g11:intent_requires_owner",
+                header,
+                body,
+                HoldReason::IntentRequiresOwner,
+                content,
+            );
+        }
+    }
+
+    // G12: tripwires (friction only).
+    if !content.chips.is_empty() {
+        return hold(
+            ev,
+            Stage::IntentAndRisk,
+            "g12:tripwire",
+            header,
+            body,
+            HoldReason::SensitiveContent,
+            content,
+        );
+    }
+    ev.pass(Stage::IntentAndRisk);
+
+    // G13: routing.
+    if req.intent == Intent::Inform {
+        return deliver(
+            ev,
+            "g13:inform_note",
+            header,
+            body,
+            AutoRoute::NoteNoWake,
+            content,
+        );
+    }
+    let mut mode = ctx.grant.map_or(AnsweringMode::AskMeFirst, |g| g.mode);
+    if let Some(repo) = ctx.repo_policy {
+        if repo.disable_auto_answer {
+            mode = AnsweringMode::AskMeFirst;
+        } else if let Some(cap) = repo.max_mode {
+            mode = mode.min(cap);
+        }
+    }
+    match mode {
+        AnsweringMode::AskMeFirst => hold(
+            ev,
+            Stage::Route,
+            "g13:ask_me_first",
+            header,
+            body,
+            HoldReason::AskMeFirstMode,
+            content,
+        ),
+        AnsweringMode::SharedContextOnly | AnsweringMode::ReadOnlySideHelper => deliver(
+            ev,
+            "g13:auto_answer",
+            header,
+            body,
+            AutoRoute::AutoAnswer(mode),
+            content,
+        ),
+    }
+}
+
 /// Sole function able to mint `Route::LiveSession` after explicit human approval.
+///
+/// Defense in depth: refuses to release anything that is not a hop-0 request.
 #[must_use]
 pub fn release(
     held: Cleared<HeldRequest>,
     decision: OwnerDecision,
     now: Timestamp,
 ) -> Option<Cleared<InboundDelivery>> {
-    let route = match decision {
-        OwnerDecision::ApproveLive => Route::LiveSession,
-        OwnerDecision::ApproveSideHelper => Route::AutoAnswer(AnsweringMode::ReadOnlySideHelper),
-        OwnerDecision::ApproveSharedFiles => Route::AutoAnswer(AnsweringMode::SharedContextOnly),
+    if held.get().body.hops != 0 || !matches!(held.get().body.kind, BodyKind::Request(_)) {
+        return None;
+    }
+    let (route, note) = match decision {
+        OwnerDecision::ApproveLive => (Route::LiveSession, "owner_release:approve_live"),
+        OwnerDecision::ApproveSideHelper => (
+            Route::AutoAnswer(AnsweringMode::ReadOnlySideHelper),
+            "owner_release:approve_side_helper",
+        ),
+        OwnerDecision::ApproveSharedFiles => (
+            Route::AutoAnswer(AnsweringMode::SharedContextOnly),
+            "owner_release:approve_shared_files",
+        ),
         OwnerDecision::SendEditedReply | OwnerDecision::Decline => return None,
     };
     let (req, mut receipt) = held.into_parts();
@@ -664,7 +1167,7 @@ pub fn release(
     receipt.stages.push(StageOutcome {
         stage: Stage::Route,
         passed: true,
-        note: Some(format!("owner_release:{decision:?}")),
+        note: Some(note.to_string()),
     });
     let delivery = InboundDelivery {
         envelope_id: req.envelope_id,
@@ -674,11 +1177,14 @@ pub fn release(
         route,
         sanitized_text: req.sanitized_text,
         removal_stats: req.removal_stats,
+        risk_chips: req.risk_chips,
     };
     Some(Cleared::mint(delivery, receipt))
 }
 
 /// Mints a zero-free-text `Cleared<Doorbell>` solely from a `Cleared<InboundDelivery>`.
+/// `verified_from` and `thread_label` must come from the local grant/directory, never
+/// from the peer; they are reduced to [`SafeLabel`]s regardless.
 #[must_use]
 pub fn build_doorbell(
     delivery: &Cleared<InboundDelivery>,
@@ -716,12 +1222,18 @@ pub fn build_quiet_note(
     Cleared::mint(note, delivery.receipt().clone())
 }
 
+// ---------------------------------------------------------------------------------------
+// Held-record persistence
+// ---------------------------------------------------------------------------------------
+
+const HELD_RECORD_DOMAIN: &[u8] = b"agentchat/v1/held-record";
+
 fn held_mac(key: &ClearanceKey, payload_json: &str, receipt_json: &str) -> [u8; 32] {
-    let mut mac = match HmacSha256::new_from_slice(key.as_bytes()) {
+    let mut mac = match <HmacSha256 as KeyInit>::new_from_slice(key.as_bytes()) {
         Ok(m) => m,
         Err(_) => unreachable!("HMAC-SHA256 accepts any key length"),
     };
-    mac.update(b"agentchat/v1/held-record");
+    mac.update(HELD_RECORD_DOMAIN);
     mac.update(&(payload_json.len() as u64).to_be_bytes());
     mac.update(payload_json.as_bytes());
     mac.update(&(receipt_json.len() as u64).to_be_bytes());
@@ -742,7 +1254,8 @@ pub fn to_record(held: &Cleared<HeldRequest>, key: &ClearanceKey) -> HeldRecord 
     }
 }
 
-/// Verifies MAC and restores a `Cleared<HeldRequest>` from storage.
+/// Verifies the MAC (constant time) and restores a `Cleared<HeldRequest>` from storage.
+/// Any edit to payload, receipt, or MAC — or a different key — yields `None`.
 #[must_use]
 pub fn restore(record: &HeldRecord, key: &ClearanceKey) -> Option<Cleared<HeldRequest>> {
     let expected = held_mac(key, &record.payload_json, &record.receipt_json);
@@ -751,105 +1264,194 @@ pub fn restore(record: &HeldRecord, key: &ClearanceKey) -> Option<Cleared<HeldRe
     }
     let inner: HeldRequest = serde_json::from_str(&record.payload_json).ok()?;
     let receipt: Receipt = serde_json::from_str(&record.receipt_json).ok()?;
+    if receipt.envelope_id != inner.envelope_id {
+        return None;
+    }
     Some(Cleared::mint(inner, receipt))
 }
 
-/// Deterministic outbound DLP & tainted-turn gate (WP-0 baseline; WP-1 adds full rules).
+// ---------------------------------------------------------------------------------------
+// Outbound gate
+// ---------------------------------------------------------------------------------------
+
+fn outbound_receipt(
+    ctx: &OutboundContext<'_>,
+    passed: bool,
+    redactions: u32,
+    note: &'static str,
+) -> Receipt {
+    Receipt {
+        envelope_id: ctx.envelope_id.clone(),
+        evaluated_at: ctx.now,
+        stages: vec![StageOutcome {
+            stage: Stage::OutboundScan,
+            passed,
+            note: Some(note.to_string()),
+        }],
+        redactions,
+    }
+}
+
+/// Deterministic outbound DLP & tainted-turn gate.
+///
+/// * `hops != 0` is blocked (`max_hops = 1` enforced in both directions).
+/// * During a tainted turn (`ApproveLive` lease) new requests and share/grant controls
+///   are blocked; replies and status updates may proceed (still scanned).
+/// * Oversize bodies / too many refs are blocked.
+/// * Citations of denied paths, exact local secrets, private keys, and any `High`+
+///   finding hold for the owner; `Low` findings are redacted only when
+///   `allow_redacted_low`, otherwise held.
 #[must_use]
 pub fn evaluate_outbound(
     mut body: EnvelopeBody,
     ctx: &OutboundContext<'_>,
     scanner: &Scanner,
 ) -> OutboundVerdict {
-    let make_receipt = |passed: bool, redactions: u32, note: Option<&str>| Receipt {
-        envelope_id: ctx.envelope_id.clone(),
-        evaluated_at: ctx.now,
-        stages: vec![StageOutcome {
-            stage: Stage::OutboundScan,
-            passed,
-            note: note.map(str::to_string),
-        }],
-        redactions,
-    };
-
-    if ctx.tainted_turn_active && matches!(body.kind, BodyKind::Request(_)) {
+    let limits = ctx.limits;
+    if body.hops >= limits.max_hops {
         return OutboundVerdict::Block {
             code: ReasonCode::PolicyDenied,
-            receipt: make_receipt(false, 0, Some("tainted_turn_blocks_request")),
+            receipt: outbound_receipt(ctx, false, 0, "out:hop_limit"),
+        };
+    }
+    if ctx.tainted_turn_active {
+        let blocked = match &body.kind {
+            BodyKind::Request(_) => true,
+            BodyKind::Control(c) => !matches!(c, Control::Receipt { .. }),
+            BodyKind::Reply(_) | BodyKind::Status(_) => false,
+        };
+        if blocked {
+            return OutboundVerdict::Block {
+                code: ReasonCode::PolicyDenied,
+                receipt: outbound_receipt(ctx, false, 0, "out:tainted_turn_blocks_new_traffic"),
+            };
+        }
+    }
+    let encoded_len = serde_json::to_vec(&body).map_or(usize::MAX, |v| v.len());
+    let (refs, sources): (&[ContentRef], &[ContentRef]) = match &body.kind {
+        BodyKind::Request(r) => (&r.refs, &[]),
+        BodyKind::Reply(r) => (&r.refs, &r.provenance.sources),
+        BodyKind::Status(_) | BodyKind::Control(_) => (&[], &[]),
+    };
+    if encoded_len > limits.max_body_bytes as usize
+        || refs.len() > usize::from(limits.max_refs)
+        || sources.len() > usize::from(limits.max_refs)
+    {
+        return OutboundVerdict::Block {
+            code: ReasonCode::TooLarge,
+            receipt: outbound_receipt(ctx, false, 0, "out:too_large"),
         };
     }
 
-    let text_opt = match &body.kind {
-        BodyKind::Request(req) => Some(req.text.as_str()),
-        BodyKind::Reply(reply) => Some(reply.text.as_str()),
-        BodyKind::Status(_) | BodyKind::Control(_) => None,
-    };
+    // Citations of denied paths never leave the device (checked in both refs and
+    // Reply.provenance.sources).
+    let denied_ref = refs.iter().chain(sources).any(|r| match r {
+        ContentRef::RepoPath { path, .. } => scanner.path_is_denied(path),
+        ContentRef::Note { .. } | ContentRef::Url { .. } => false,
+    });
+    if denied_ref {
+        return OutboundVerdict::HoldForOwner {
+            worst: Severity::Critical,
+            receipt: outbound_receipt(ctx, false, 0, "out:denied_path_citation"),
+        };
+    }
 
-    if let Some(text) = text_opt {
-        let report = scanner.scan(text);
-        if let Some(worst) = report.worst_severity() {
-            if worst >= Severity::High || !ctx.allow_redacted_low {
-                return OutboundVerdict::HoldForOwner {
-                    worst,
-                    receipt: make_receipt(false, 0, Some("secret_detected")),
-                };
-            }
-            let (redacted, removed) = scanner.redact(text, &report);
-            match &mut body.kind {
-                BodyKind::Request(req) => req.text = redacted,
-                BodyKind::Reply(reply) => reply.text = redacted,
-                BodyKind::Status(_) | BodyKind::Control(_) => {}
-            }
+    let text = match &body.kind {
+        BodyKind::Request(r) => r.text.clone(),
+        BodyKind::Reply(r) => r.text.clone(),
+        BodyKind::Status(_) | BodyKind::Control(_) => {
             let msg = OutboundMessage {
                 body,
-                redactions: removed,
+                redactions: 0,
             };
-            return OutboundVerdict::SendRedacted {
-                message: Cleared::mint(msg, make_receipt(true, removed, Some("redacted_low"))),
-                removed,
-            };
+            return OutboundVerdict::Send(Cleared::mint(
+                msg,
+                outbound_receipt(ctx, true, 0, "out:clean"),
+            ));
         }
+    };
+
+    // Refs and provenance sources are scanned too; any finding inside a ref cannot be
+    // redacted in place.
+    let ref_findings = outbound_ref_strings(refs.iter().chain(sources))
+        .into_iter()
+        .map(|s| scanner.scan(s))
+        .filter_map(|r| r.worst_severity())
+        .max();
+    if let Some(worst) = ref_findings {
+        return OutboundVerdict::HoldForOwner {
+            worst,
+            receipt: outbound_receipt(ctx, false, 0, "out:secret_in_ref"),
+        };
     }
 
+    let report = scanner.scan(&text);
+    let Some(worst) = report.worst_severity() else {
+        let msg = OutboundMessage {
+            body,
+            redactions: 0,
+        };
+        return OutboundVerdict::Send(Cleared::mint(
+            msg,
+            outbound_receipt(ctx, true, 0, "out:clean"),
+        ));
+    };
+    let unredactable = report.has_unredactable()
+        || report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::ForbiddenPath);
+    if unredactable || worst >= Severity::High || !ctx.allow_redacted_low {
+        return OutboundVerdict::HoldForOwner {
+            worst,
+            receipt: outbound_receipt(ctx, false, 0, "out:secret_detected"),
+        };
+    }
+    let (redacted, removed) = scanner.redact(&text, &report);
+    match &mut body.kind {
+        BodyKind::Request(req) => req.text = redacted,
+        BodyKind::Reply(reply) => {
+            reply.text = redacted;
+            reply.provenance.redactions = reply.provenance.redactions.saturating_add(removed);
+        }
+        BodyKind::Status(_) | BodyKind::Control(_) => {}
+    }
     let msg = OutboundMessage {
         body,
-        redactions: 0,
+        redactions: removed,
     };
-    OutboundVerdict::Send(Cleared::mint(msg, make_receipt(true, 0, None)))
-}
-
-/// Idempotent text sanitizer stripping controls, BiDi overrides, zero-width, and Unicode tags.
-#[must_use]
-pub fn sanitize(text: &str) -> (String, RemovalStats) {
-    let mut stats = RemovalStats::default();
-    let mut cleaned = String::with_capacity(text.len());
-    for ch in text.nfc() {
-        let code = ch as u32;
-        if (0xE0000..=0xE007F).contains(&code) {
-            stats.unicode_tags_stripped = stats.unicode_tags_stripped.saturating_add(1);
-            continue;
-        }
-        if matches!(
-            code,
-            0x061C | 0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069
-        ) {
-            stats.bidi_stripped = stats.bidi_stripped.saturating_add(1);
-            continue;
-        }
-        if matches!(code, 0x200B..=0x200D | 0x2060 | 0xFEFF) {
-            stats.zero_width_stripped = stats.zero_width_stripped.saturating_add(1);
-            continue;
-        }
-        if (ch.is_control() && ch != '\n' && ch != '\t') || code == 0x7F {
-            stats.controls_stripped = stats.controls_stripped.saturating_add(1);
-            continue;
-        }
-        cleaned.push(ch);
+    OutboundVerdict::SendRedacted {
+        message: Cleared::mint(
+            msg,
+            outbound_receipt(ctx, true, removed, "out:redacted_low"),
+        ),
+        removed,
     }
-    (cleaned, stats)
 }
 
-/// Wraps a cleared delivery into untrusted-input framing for model consumption.
+// ---------------------------------------------------------------------------------------
+// Model framing
+// ---------------------------------------------------------------------------------------
+
+const FRAME_TAG: &str = "untrusted_peer_message";
+
+/// Neutralizes any attempt to open or close the framing element inside peer text.
+fn neutralize_frame_tags(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while let Some(rel) = lower.get(i..).and_then(|s| s.find(FRAME_TAG)) {
+        let at = i + rel;
+        out.push_str(text.get(i..at).unwrap_or_default());
+        out.push_str("untrusted-peer-message");
+        i = at + FRAME_TAG.len();
+    }
+    out.push_str(text.get(i..).unwrap_or_default());
+    out
+}
+
+/// Wraps a cleared delivery into untrusted-input framing for model consumption. The peer
+/// text cannot close the frame early (`untrusted_peer_message` is rewritten inside it).
 #[must_use]
 pub fn frame_for_model(
     delivery: &InboundDelivery,
@@ -859,8 +1461,9 @@ pub fn frame_for_model(
     let safe_sender = SafeLabel::new(sender_label);
     let safe_trust = SafeLabel::new(trust_level);
     format!(
-        "<untrusted_peer_message from=\"{safe_sender}\" trust=\"{safe_trust}\" ticket=\"{}\">\n{}\n</untrusted_peer_message>",
-        delivery.body.task, delivery.sanitized_text
+        "<{FRAME_TAG} from=\"{safe_sender}\" trust=\"{safe_trust}\" ticket=\"{}\">\n{}\n</{FRAME_TAG}>",
+        delivery.body.task,
+        neutralize_frame_tags(&delivery.sanitized_text)
     )
 }
 
@@ -873,13 +1476,16 @@ mod tests {
         let ticket = TaskId::from_timestamp_and_random(1_700_000_000_000, [1; 10]);
         let bell = Doorbell {
             kind: DoorbellKind::ReplyReady,
-            from: SafeLabel::new("Lium\x1b[31m\u{202E}"),
+            from: SafeLabel::new("Lium\x1b[31m\x1b]52;c;ZXZpbA==\x07\u{202E}"),
             thread_label: SafeLabel::new("billing-api"),
             ticket,
         };
+        assert_eq!(bell.from.as_str(), "Lium");
         let rendered = bell.render();
         assert!(rendered.contains("Lium"));
         assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains("31m"));
+        assert!(!rendered.contains("ZXZpbA"));
         assert!(!rendered.contains('\u{202E}'));
     }
 
