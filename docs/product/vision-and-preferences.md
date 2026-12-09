@@ -38,12 +38,21 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
     - Phase 4 (Plan-compliance review & self-fix + integration): Gemini 4 Neon High.
     - Phase 5 (Adversarial review — bugs, inconsistencies, `code-smell` skill, GStack `plan-eng-review` skill): Fable High, Astra XHigh, Sol 6.2 Max, Opus 5.5 High, Gemini 4 Carbon High.
     - Phase 6 (Triage real vs. obscure issues & spawn parallel fixers): Gemini 4 Neon High triager + spawned Gemini 4 Neon High fixer agents.
+23. **Office Pilot Friction & Guardrail Defaults (Stated by Fitz via Ops Hub, 2026-12-09):**
+    - **Local approval prompts (`p-17-ipc-human-approval-authority-v2` -> Option C):** Skip OS password/fingerprint prompts for fast tray clicks during the private office pilot; harden local approval attestation before public release.
+    - **Daily AI answer budget (`p-17-daily-model-budget-cap-v2` -> Option C):** Track daily automatic answer counts in Activity without blocking replies during the office pilot; enforce spend caps before public release.
 
 ## Agent / Reviewer / Console Operational Decisions
 
 - **Repo Scaffolding (Agent Operational Decision, 2026-12-08):** Initialized `agent-chat` with standard-library Node `tools/docs.mjs` and `mise.toml` tasks (`docs:build`, `docs:check`, `verify`), enforcing the 8,000-byte / 200-line `AGENTS.md` cap and zero `CLAUDE.md`.
 - **Durable Research Workspace (Agent Operational Decision, 2026-12-08):** Staged raw Fleet exploration proposals, workflow script, and synthesis draft in `~/.local/share/agent-work/agent-chat-architecture-research/` per G43 so raw exploration artifacts do not pollute Git history.
-- **Voice-Dictation Mapping (Inferred — flagged for Fitz confirmation, 2026-12-08):** Mapped voice-dictated "Herder app" to Herdr (`herdr-app`/`herdr-core`), "Passeo" to Paseo (`paseo.sh`), and "Google XHI" to `gemini-4-neon-xhigh`.
+- **Voice-Dictation Mapping (Inferred — confirmed via Fitz video review, 2026-12-09):** Mapped "Herder app" to Herdr (`herdr-app`/`herdr-core`), "Passeo" to Paseo (`paseo.sh`), "Google XHI" to `gemini-4-neon-xhigh`, and corrected teammate spellings to **Lum** and **Kris**.
+- **Standard Internal Security Engineering Defaults (Agent Operational Decision, 2026-12-09 — NOT Fitz's decisions):** Adopted obvious safe engineering standards for five internal hardening items (withdrawing their obscure Inbox cards so Fitz is not spammed with low-level plumbing):
+  - Approved live teammate turns default to read-only file/search + reply tools, with an explicit override toggle when the owner wants build/test runs (`SEC-FUT-02`).
+  - Owner's agent sets initial shared paths on first share; widening shared folders later requires one local tray click (`SEC-FUT-01` / path-widening guard).
+  - Unexpected peer device identity key changes pause traffic and prompt for safety-code confirmation (`SEC-FUT-03`).
+  - Mode 2 side-helper subprocesses run zero-network and route pre-scanned model inference through the daemon broker (`SEC-FUT-04`).
+  - Official public releases and signed connector step-down feeds use offline human-held signing keys (target 2 offline keys, 1-of-2) once public release begins; the private office pilot runs from local builds (`SEC-FUT-05`, `SEC-FUT-06`).
 
 ## Exploratory Ideas
 

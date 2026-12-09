@@ -87,19 +87,12 @@ All nine larger architectural security items are tracked in [human-in-the-loop.m
 - **`SEC-FUT-08` (P1):** Device-signed LAN presence advertisements via a Ring-0 wire contract ICR.
 - **`SEC-FUT-09` (P1):** Native macOS `LOCAL_PEERCRED` and Windows Named Pipe DACL/SID peer authentication (post-v1 native platforms).
 
-### Security Items Requiring an Oracle Decision from Fitz
+### Security Pilot Decisions and Adopted Engineering Defaults
 
-Seven product/security trade-offs are reserved for Fitz in [human-in-the-loop.md](../operations/human-in-the-loop.md) (`H-004` through `H-010`):
+Two office-pilot product choices were answered by Fitz via Ops Hub (2026-12-09), and the five remaining low-level security plumbing choices use standard safe engineering defaults recorded in [human-in-the-loop.md](../operations/human-in-the-loop.md) and [vision-and-preferences.md](../product/vision-and-preferences.md):
 
-| Topic Slug | Loop ID | Question for Fitz | Recommended Option |
-| --- | --- | --- | --- |
-| `ipc-human-approval-authority` | `H-005` | Require OS password or biometric prompt for local approvals? | **B:** OS presence for live runs, attested tray for the rest |
-| `tainted-turn-tool-policy` | `H-006` | Limit agent tools to read-only during approved live teammate turns? | **B:** Read-only by default, override per click in tray |
-| `agent-shared-paths-widening` | `H-007` | Require a local tray click when an agent widens shared files? | **A:** Click required to widen paths after initial share |
-| `peer-key-change-policy` | `H-008` | Pause and confirm when a teammate's device key changes? | **A:** Stop and require safety-number confirmation |
-| `side-helper-model-network-policy` | `H-009` | Allow Mode 2 side-helpers to call cloud models via a broker? | **A:** Zero-network sandbox plus daemon model broker |
-| `signing-key-custody-and-releases` | `H-004` | How should we sign connector hot-patches and app releases? | **A:** Two offline keys, 1-of-2, shared across feeds and releases |
-| `daily-model-budget-cap` | `H-010` | What daily spending guard should cap automatic answers? | **A:** Per-device daily cap, hold extra questions over limit |
+- **Stated by Fitz (Ops Hub, 2026-12-09):** Skip OS password/fingerprint prompts for fast tray clicks during the office pilot (`H-005`, harden before public release); track daily automatic answer counts in Activity without blocking during the office pilot (`H-010`, add spend caps before public release).
+- **Adopted Safe Engineering Defaults (Agent Operational Decisions, 2026-12-09):** Read-only tool default with per-click test override during live turns (`SEC-FUT-02`); local tray confirmation to widen shared folders after initial share; standard E2EE safety-code check on unexpected peer key changes (`SEC-FUT-03`); zero-network sandboxed side-helpers using a daemon model broker (`SEC-FUT-04`); offline human-held signing keys deferred to public release (`SEC-FUT-05`, `SEC-FUT-06`).
 
 ### Dismissed Findings
 
