@@ -22,6 +22,9 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
 9. **Autonomous Agent-Managed Repository (Stated by Fitz, 2026-12-08):** New repo structured using the `agent-managed-repo` playbook.
 10. **Multi-Model Creative Exploration Before Locking Architecture (Stated by Fitz, 2026-12-08):** Run 6 frontier models independently via Fleet (`gemini-4-neon-xhigh`, `claude-fable-5-2` xhigh, `claude-opus-5-5` max, `gpt-6.2-astra` max, `gpt-6.2-sol` max, `gemini-4-carbon-high`), then have `gemini-4-neon-xhigh` synthesize an executive summary plus per-pipeline-stage recommendations and 1–2 top alternatives without force-picking when multiple options are equally strong.
 11. **Local Windows 11 VM Available for Pilot Testing (Stated by Fitz, 2026-12-09):** A local Omarchy Windows 11 VM is installed on this machine (`http://127.0.0.1:8006` noVNC on Hyprland workspace 1) so agents can take full control for Windows Claude and cross-platform pilot testing when ready.
+12. **Build Dedicated App Directly — No Incumbent Trial First (Stated by Fitz, 2026-12-09):** Skip trialing Agent Relay / Paseo Hub and build our own dedicated local-first agent-chat system directly.
+13. **Never Replace Teammates' Existing Launchers (Stated by Fitz, 2026-12-09):** A shared-launcher wrapper (forcing teammates to open our app to launch Paseo/Claude/etc.) is rejected; colleagues must keep using Paseo, Herdr, Claude Code, T3 Code, and their existing workflows unchanged.
+14. **Runtime & Hosting Direction (Stated by Fitz, 2026-12-09):** Leaning toward a single-binary Rust local desktop daemon paired with **Laravel Cloud** to deploy and host the central web app/backend (with a logged-in Laravel Cloud MCP given to this repo for agent-managed deployments).
 
 ## Agent / Reviewer / Console Operational Decisions
 
