@@ -198,7 +198,16 @@ pub async fn redeem(
             grant_id: grant.grant_id()?,
         }));
     }
-    if !share.is_usable(now_ms()) {
+    let session = shares::find_session(share.shared_session_id)
+        .await?
+        .ok_or_else(|| laravel::abort_with(410, "this share was revoked or has expired"))?;
+    let owner_device = devices::find(share.owner_device_id)
+        .await?
+        .ok_or_else(|| laravel::abort_with(410, "this share was revoked or has expired"))?;
+    if !share.is_usable(now_ms())
+        || session.stopped_at.is_some()
+        || owner_device.revoked_at.is_some()
+    {
         return Err(laravel::abort_with(
             410,
             "this share was revoked or has expired",
@@ -261,8 +270,13 @@ pub async fn descriptor(Params(id): Params<String>, request: Request) -> laravel
         .await?
         .filter(|share| share.is_usable(now_ms()))
         .ok_or_else(|| laravel::abort(404))?;
+    let _session = shares::find_session(share.shared_session_id)
+        .await?
+        .filter(|session| session.stopped_at.is_none())
+        .ok_or_else(|| laravel::abort(404))?;
     let owner = devices::find(share.owner_device_id)
         .await?
+        .filter(|device| device.revoked_at.is_none())
         .ok_or_else(|| laravel::abort(404))?;
     let owner = users::find(owner.user_id)
         .await?

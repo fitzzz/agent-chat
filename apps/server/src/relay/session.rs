@@ -235,6 +235,13 @@ async fn serve(
                 },
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let revoked = devices::find(device)
+                        .await
+                        .map_err(|_| abort(1011, "device lookup unavailable"))?
+                        .is_none_or(|row| row.revoked_at.is_some());
+                    if revoked {
+                        return Err(abort(CLOSE_POLICY, "device revoked"));
+                    }
                     cursor = drain(device, cursor, tx).await?;
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),

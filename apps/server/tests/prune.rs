@@ -56,6 +56,10 @@ async fn expired_rows_are_never_served_before_pruning(app: Application) {
         .token(&p.alice.token)
         .await
         .assert_json_count_at("items", 0);
+    assert_eq!(
+        app::store::mailbox::head(p.alice.device_pk).await.unwrap(),
+        0
+    );
 }
 
 #[laravel::test]

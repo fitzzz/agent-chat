@@ -69,7 +69,16 @@ async fn landing_props(share_id: &str) -> laravel::Result<Option<ShareLandingPag
     else {
         return Ok(None);
     };
-    let Some(device) = devices::find(share.owner_device_id).await? else {
+    let Some(_session) = shares::find_session(share.shared_session_id)
+        .await?
+        .filter(|session| session.stopped_at.is_none())
+    else {
+        return Ok(None);
+    };
+    let Some(device) = devices::find(share.owner_device_id)
+        .await?
+        .filter(|device| device.revoked_at.is_none())
+    else {
         return Ok(None);
     };
     let Some(owner) = users::find(device.user_id).await? else {

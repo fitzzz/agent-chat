@@ -76,6 +76,7 @@ pub async fn stop_session(
         .filter(|session| session.device_id == me.device_pk())
         .ok_or_else(|| laravel::abort(404))?;
     shares::stop_session(session.id).await?;
+    settings::expire_pending_for_session(session.id).await?;
     Ok(NoContent)
 }
 
@@ -144,6 +145,14 @@ pub async fn post_activity(
             let row = shares::find_session_by_public_id(session.as_str())
                 .await?
                 .ok_or_else(|| laravel::abort_with(422, "unknown shared session"))?;
+            let owner_user = devices::find(row.device_id)
+                .await?
+                .map(|device| device.user_id);
+            let allowed = owner_user == Some(me.user_pk())
+                || shares::user_has_grant_for_session(row.id, me.user_pk()).await?;
+            if !allowed {
+                return Err(laravel::abort_with(422, "unknown shared session"));
+            }
             Some(row.id)
         }
         None => None,

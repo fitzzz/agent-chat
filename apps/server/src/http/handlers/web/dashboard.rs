@@ -148,6 +148,9 @@ pub async fn change_mode(
         .await?
         .filter(|device| device.user_id == user_id)
         .ok_or_else(|| laravel::abort(404))?;
+    if session.stopped_at.is_some() {
+        return Err(laravel::abort_with(409, "that session is no longer shared"));
+    }
     let current = session.mode()?;
     match classify_mode_change(current, requested) {
         ModeChange::Unchanged => Ok(ModeOutcome::Unchanged),
@@ -208,6 +211,7 @@ pub async fn stop_session(
         .filter(|device| device.user_id == user.id)
         .ok_or_else(|| laravel::abort(404))?;
     shares::stop_session(session.id).await?;
+    settings::expire_pending_for_session(session.id).await?;
     notify_device(&hub, device.id, "sessions").await;
     Ok(Redirect::back().with("status", "Sharing stopped."))
 }
@@ -242,6 +246,7 @@ pub async fn revoke_device(
         .filter(|device| device.user_id == user.id)
         .ok_or_else(|| laravel::abort(404))?;
     if devices::revoke(device.id, user.id).await? {
+        settings::expire_pending_for_device(device.id).await?;
         hub.notify(HubEvent {
             device: device.id,
             signal: Signal::Revoked,

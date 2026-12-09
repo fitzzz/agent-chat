@@ -205,9 +205,11 @@ pub async fn upsert_session(
 
 pub async fn set_session_mode(id: i64, mode: AnsweringMode) -> laravel::Result<()> {
     let mode = mode_str(mode);
-    db::query!("UPDATE shared_sessions SET answering_mode = {mode} WHERE id = {id}")
-        .update()
-        .await?;
+    db::query!(
+        "UPDATE shared_sessions SET answering_mode = {mode} WHERE id = {id} AND stopped_at IS NULL"
+    )
+    .update()
+    .await?;
     Ok(())
 }
 
@@ -415,6 +417,18 @@ pub async fn active_grant_count(session_id: i64) -> laravel::Result<i64> {
     .scalar::<i64>()
     .await?
     .unwrap_or(0))
+}
+
+/// Whether `user_id` holds (or held) a grant for `session_id`.
+pub async fn user_has_grant_for_session(session_id: i64, user_id: i64) -> laravel::Result<bool> {
+    let count = db::query!(
+        "SELECT COUNT(*) FROM grants WHERE shared_session_id = {session_id} \
+         AND grantee_user_id = {user_id}"
+    )
+    .scalar::<i64>()
+    .await?
+    .unwrap_or(0);
+    Ok(count > 0)
 }
 
 /// Participants related to `user_id` through any active grant, in either direction.

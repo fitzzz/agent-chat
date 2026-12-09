@@ -21,7 +21,7 @@ use super::submit::submit;
 use crate::domain::limits::{LONG_POLL_MAX_S, SSE_MAX_STREAM_S};
 use crate::http::extract::{ApiJson, QueryParams};
 use crate::http::guards::DeviceUser;
-use crate::store::mailbox;
+use crate::store::{devices, mailbox};
 
 /// `POST /api/v1/mailbox`
 pub async fn post(
@@ -41,28 +41,43 @@ pub async fn ack(
     Ok(NoContent)
 }
 
-/// Waits until the hub signals new mail for `device`, or `timeout` passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitOutcome {
+    Mail,
+    Revoked,
+    Timeout,
+}
+
+/// Waits until the hub signals new mail or revocation for `device`, or `timeout` passes.
 async fn wait_for_mail(
     events: &mut broadcast::Receiver<super::hub::HubEvent>,
     device: i64,
     timeout: Duration,
-) {
+) -> WaitOutcome {
     let wait = async {
         loop {
             match events.recv().await {
-                Ok(event)
-                    if event.device == device && matches!(event.signal, Signal::Mailbox { .. }) =>
-                {
-                    return;
-                }
+                Ok(event) if event.device == device => match event.signal {
+                    Signal::Mailbox { .. } => return WaitOutcome::Mail,
+                    Signal::Revoked => return WaitOutcome::Revoked,
+                    Signal::Changed { .. } => {}
+                },
                 Ok(_) => {}
                 Err(
                     broadcast::error::RecvError::Lagged(_) | broadcast::error::RecvError::Closed,
-                ) => return,
+                ) => return WaitOutcome::Mail,
             }
         }
     };
-    let _ = tokio::time::timeout(timeout, wait).await;
+    tokio::time::timeout(timeout, wait)
+        .await
+        .unwrap_or(WaitOutcome::Timeout)
+}
+
+async fn is_revoked(device: i64) -> laravel::Result<bool> {
+    Ok(devices::find(device)
+        .await?
+        .is_none_or(|row| row.revoked_at.is_some()))
 }
 
 /// `GET /api/v1/mailbox?after=<cursor>&wait=<seconds>` (long-poll, `wait` capped at 25 s).
@@ -80,7 +95,11 @@ pub async fn long_poll(
     if !page.items.is_empty() || wait == 0 {
         return Ok(Json(page));
     }
-    wait_for_mail(&mut events, device, Duration::from_secs(wait)).await;
+    if wait_for_mail(&mut events, device, Duration::from_secs(wait)).await == WaitOutcome::Revoked
+        || is_revoked(device).await?
+    {
+        return Err(laravel::abort_with(401, "device revoked"));
+    }
     Ok(Json(mailbox::page(device, after).await?))
 }
 
@@ -104,27 +123,29 @@ pub async fn stream(
     let stream = EventStream::channel(async move |sender| {
         let _connection = hub.connect(device);
         let mut events = hub.subscribe();
-        let mut cursor = after;
 
-        let deliver_page = async |cursor: u64| -> laravel::Result<(u64, Vec<MailboxEvent>)> {
-            let page = mailbox::page(device, cursor).await?;
-            let next = cursor.max(page.head);
-            let events = page
-                .items
-                .into_iter()
-                .map(|item| MailboxEvent::Deliver {
-                    cursor: item.cursor,
-                    envelope: item.envelope,
-                })
-                .collect();
-            Ok((next, events))
+        let drain = async |mut cursor: u64| -> laravel::Result<u64> {
+            loop {
+                let page = mailbox::page(device, cursor).await?;
+                for item in page.items {
+                    sender
+                        .send(Event::new(
+                            "deliver",
+                            Json(MailboxEvent::Deliver {
+                                cursor: item.cursor,
+                                envelope: item.envelope,
+                            }),
+                        ))
+                        .await?;
+                }
+                cursor = cursor.max(page.head);
+                if !page.has_more {
+                    return Ok(cursor);
+                }
+            }
         };
 
-        let (next, backlog) = deliver_page(cursor).await?;
-        cursor = next;
-        for event in backlog {
-            sender.send(Event::new("deliver", Json(event))).await?;
-        }
+        let mut cursor = drain(after).await?;
         sender
             .send(Event::new(
                 "available",
@@ -140,11 +161,7 @@ pub async fn stream(
                 event = events.recv() => match event {
                     Ok(event) if event.device == device => match event.signal {
                         Signal::Mailbox { .. } => {
-                            let (next, items) = deliver_page(cursor).await?;
-                            cursor = next;
-                            for item in items {
-                                sender.send(Event::new("deliver", Json(item))).await?;
-                            }
+                            cursor = drain(cursor).await?;
                         }
                         Signal::Changed { what } => {
                             sender
@@ -155,11 +172,10 @@ pub async fn stream(
                     },
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let (next, items) = deliver_page(cursor).await?;
-                        cursor = next;
-                        for item in items {
-                            sender.send(Event::new("deliver", Json(item))).await?;
+                        if is_revoked(device).await? {
+                            break;
                         }
+                        cursor = drain(cursor).await?;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },

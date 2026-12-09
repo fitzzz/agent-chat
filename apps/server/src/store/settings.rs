@@ -66,13 +66,23 @@ pub async fn queue(
     let pending = enum_str(SettingRequestStatus::Pending);
     let expired = enum_str(SettingRequestStatus::Expired);
     let now = now_ms();
-    db::query!(
-        "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
-         WHERE device_id = {device_id} AND kind = {kind} AND status = {pending} \
-         AND shared_session_id = {shared_session_id}"
-    )
-    .update()
-    .await?;
+    if let Some(session_id) = shared_session_id {
+        db::query!(
+            "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
+             WHERE device_id = {device_id} AND kind = {kind} AND status = {pending} \
+             AND shared_session_id = {session_id}"
+        )
+        .update()
+        .await?;
+    } else {
+        db::query!(
+            "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
+             WHERE device_id = {device_id} AND kind = {kind} AND status = {pending} \
+             AND shared_session_id IS NULL"
+        )
+        .update()
+        .await?;
+    }
     let public_id = new_setting_request_id()?;
     let payload = serde_json::to_string(payload)?;
     db::query!(
@@ -150,7 +160,7 @@ pub async fn decide(id: i64, accepted: bool) -> laravel::Result<bool> {
     Ok(changed == 1)
 }
 
-/// Supersedes a pending widening request because the user tightened the same setting.
+/// Supersedes a pending widening request because the user tightened or stopped the same session.
 pub async fn expire_pending_for_session(shared_session_id: i64) -> laravel::Result<()> {
     let pending = enum_str(SettingRequestStatus::Pending);
     let expired = enum_str(SettingRequestStatus::Expired);
@@ -158,6 +168,20 @@ pub async fn expire_pending_for_session(shared_session_id: i64) -> laravel::Resu
     db::query!(
         "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
          WHERE shared_session_id = {shared_session_id} AND status = {pending}"
+    )
+    .update()
+    .await?;
+    Ok(())
+}
+
+/// Expires any pending widening requests addressed to a revoked device.
+pub async fn expire_pending_for_device(device_id: i64) -> laravel::Result<()> {
+    let pending = enum_str(SettingRequestStatus::Pending);
+    let expired = enum_str(SettingRequestStatus::Expired);
+    let now = now_ms();
+    db::query!(
+        "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
+         WHERE device_id = {device_id} AND status = {pending}"
     )
     .update()
     .await?;

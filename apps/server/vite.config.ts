@@ -11,6 +11,7 @@ const pages = readdirSync('resources/js/pages')
 export default defineConfig({
   plugins: [react()],
   base: '/build/',
+  publicDir: false,
   build: {
     outDir: 'public/build',
     emptyOutDir: true,

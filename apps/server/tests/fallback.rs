@@ -155,3 +155,63 @@ async fn sse_streams_the_backlog_then_live_mail(app: Application) {
         "{text}"
     );
 }
+
+#[laravel::test]
+async fn long_poll_aborts_when_device_is_revoked_mid_wait(app: Application) {
+    let p = pair(&app).await;
+    let alice_user = app::store::users::find(p.alice.user_pk)
+        .await
+        .unwrap()
+        .unwrap();
+    let poll = app
+        .get("/api/v1/mailbox?after=0&wait=10")
+        .token(&p.alice.token);
+    let revoke = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        app.post(format!("/devices/{}/revoke", p.alice.id))
+            .acting_as(&alice_user)
+            .await
+            .assert_redirect();
+    };
+    let (response, _) = tokio::join!(poll, revoke);
+    response.assert_unauthorized();
+}
+
+#[laravel::test]
+async fn sse_drains_multi_page_backlog(app: Application) {
+    let p = pair(&app).await;
+    let grant = app::store::shares::find_grant_by_public_id(p.grant.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, template) = seal(&p.bob, &p.alice, &p.grant, b"page", 3_600, 96);
+    let expires_at = i64::try_from(support::now_ms()).unwrap() + 3_600_000;
+    let total = usize::try_from(app::domain::limits::MAILBOX_PAGE_LIMIT).unwrap() + 5;
+    for i in 0..total {
+        let env_id = format!("ev_{i:026}");
+        app::store::mailbox::insert(app::store::mailbox::NewItem {
+            envelope_id: &env_id,
+            to_device_id: p.alice.device_pk,
+            from_device_id: p.bob.device_pk,
+            grant_id: grant.id,
+            sealed: &template,
+            size_bytes: 512,
+            expires_at,
+        })
+        .await
+        .unwrap();
+    }
+
+    let response = app
+        .get("/api/v1/mailbox/stream?after=0&max_s=0")
+        .token(&p.alice.token)
+        .await;
+    response.assert_ok();
+    let delivered = response
+        .text()
+        .lines()
+        .filter(|line| *line == "event: deliver")
+        .count();
+    assert_eq!(delivered, total);
+    assert!(response.text().contains("event: available"));
+}

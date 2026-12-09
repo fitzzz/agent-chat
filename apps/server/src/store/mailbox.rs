@@ -135,13 +135,16 @@ pub async fn mark_delivered(to_device_id: i64, id: i64) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Highest pending cursor for a device (0 when empty).
+/// Highest unexpired pending cursor for a device (0 when empty).
 pub async fn head(to_device_id: i64) -> laravel::Result<u64> {
-    let max = db::query!("SELECT MAX(id) FROM mailbox WHERE to_device_id = {to_device_id}")
-        .scalar::<Option<i64>>()
-        .await?
-        .flatten()
-        .unwrap_or(0);
+    let now = now_ms();
+    let max = db::query!(
+        "SELECT MAX(id) FROM mailbox WHERE to_device_id = {to_device_id} AND expires_at > {now}"
+    )
+    .scalar::<Option<i64>>()
+    .await?
+    .flatten()
+    .unwrap_or(0);
     Ok(to_u64(max))
 }
 

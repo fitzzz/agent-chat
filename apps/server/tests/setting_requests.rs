@@ -219,3 +219,84 @@ async fn only_the_owner_can_change_or_acknowledge(app: Application) {
         "shared_context_only"
     );
 }
+
+#[laravel::test]
+async fn stopping_a_session_or_revoking_a_device_supersedes_pending_widenings(app: Application) {
+    let alice_user = user("alice").await;
+    let alice = enroll(&app, &alice_user, "laptop", 1).await;
+    let share = create_share(
+        &app,
+        &alice,
+        ShareOptions {
+            mode: agentchat_protocol::AnsweringMode::AskMeFirst,
+            ..ShareOptions::default()
+        },
+        10,
+    )
+    .await;
+    let mode_path = format!("/sessions/{}/mode", share.session);
+    app.post(&mode_path)
+        .acting_as(&alice_user)
+        .form([("mode", "read_only_side_helper")])
+        .await
+        .assert_redirect();
+    let req_id = app
+        .get("/api/v1/setting-requests")
+        .token(&alice.token)
+        .await
+        .json()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Stop sharing supersedes the pending widening and blocks further mode mutations.
+    app.post(format!("/sessions/{}/stop", share.session))
+        .acting_as(&alice_user)
+        .await
+        .assert_redirect();
+    app.get("/api/v1/setting-requests")
+        .token(&alice.token)
+        .await
+        .assert_json_count(0);
+    app.post(format!("/api/v1/setting-requests/{req_id}/ack"))
+        .token(&alice.token)
+        .json(json!({ "accepted": true }))
+        .await
+        .assert_status(409);
+    app.post(&mode_path)
+        .acting_as(&alice_user)
+        .form([("mode", "read_only_side_helper")])
+        .await
+        .assert_status(409);
+
+    // Revoking a device also clears its pending setting requests from the dashboard count.
+    let second = create_share(
+        &app,
+        &alice,
+        ShareOptions {
+            mode: agentchat_protocol::AnsweringMode::AskMeFirst,
+            ..ShareOptions::default()
+        },
+        11,
+    )
+    .await;
+    app.post(format!("/sessions/{}/mode", second.session))
+        .acting_as(&alice_user)
+        .form([("mode", "read_only_side_helper")])
+        .await
+        .assert_redirect();
+    app.get("/")
+        .acting_as(&alice_user)
+        .await
+        .assert_inertia()
+        .equals("pending_setting_requests", 1);
+    app.post(format!("/devices/{}/revoke", alice.id))
+        .acting_as(&alice_user)
+        .await
+        .assert_redirect();
+    app.get("/")
+        .acting_as(&alice_user)
+        .await
+        .assert_inertia()
+        .equals("pending_setting_requests", 0);
+}

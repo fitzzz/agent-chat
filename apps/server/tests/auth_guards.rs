@@ -81,6 +81,7 @@ async fn bearer_tokens_are_refused_over_plain_http(app: Application) {
         .token(&device.token)
         .await
         .assert_forbidden();
+    app.get("/relay/v1/ws").await.assert_forbidden();
 }
 
 #[laravel::test]
@@ -119,6 +120,21 @@ async fn malformed_bodies_are_unprocessable(app: Application) {
     app.put("/api/v1/devices/keys")
         .token(&p.alice.token)
         .json(json!({ "keys": p.bob.public_keys() }))
+        .await
+        .assert_unprocessable();
+    // Unrelated participants cannot post activity referencing another user's shared session.
+    let carol_user = user("carol").await;
+    let carol = enroll(&app, &carol_user, "carol-laptop", 8).await;
+    app.post("/api/v1/activity")
+        .token(&carol.token)
+        .json(json!({
+            "kind": "auto_answered",
+            "shared_session": p.share.session,
+            "outcome": "answered",
+            "redactions": 0,
+            "duration_ms": 10,
+            "at": 1,
+        }))
         .await
         .assert_unprocessable();
 }

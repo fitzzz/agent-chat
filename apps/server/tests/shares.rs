@@ -213,3 +213,45 @@ async fn the_public_descriptor_is_ciphertext_only_and_not_cacheable(app: Applica
     assert_eq!(descriptor.session_label, "billing-api");
     assert!(!response.text().contains("billing-api"));
 }
+
+#[laravel::test]
+async fn stopped_session_or_revoked_owner_closes_share_links(app: Application) {
+    let alice_user = user("alice").await;
+    let bob_user = user("bob").await;
+    let alice = enroll(&app, &alice_user, "laptop", 1).await;
+    let bob = enroll(&app, &bob_user, "laptop", 2).await;
+
+    let stopped = create_share(&app, &alice, ShareOptions::default(), 10).await;
+    app.delete(format!("/api/v1/sessions/{}", stopped.session))
+        .token(&alice.token)
+        .await
+        .assert_no_content();
+    app.get(format!("/s/{}", stopped.id))
+        .await
+        .assert_not_found();
+    app.get(format!("/api/v1/s/{}/descriptor", stopped.id))
+        .await
+        .assert_not_found();
+    app.post(format!("/api/v1/shares/{}/redeem", stopped.id))
+        .token(&bob.token)
+        .json(json!({ "redeem_token": B64(stopped.derived.redeem_token.to_vec()) }))
+        .await
+        .assert_status(410);
+
+    let revoked = create_share(&app, &alice, ShareOptions::default(), 11).await;
+    app.post(format!("/devices/{}/revoke", alice.id))
+        .acting_as(&alice_user)
+        .await
+        .assert_redirect();
+    app.get(format!("/s/{}", revoked.id))
+        .await
+        .assert_not_found();
+    app.get(format!("/api/v1/s/{}/descriptor", revoked.id))
+        .await
+        .assert_not_found();
+    app.post(format!("/api/v1/shares/{}/redeem", revoked.id))
+        .token(&bob.token)
+        .json(json!({ "redeem_token": B64(revoked.derived.redeem_token.to_vec()) }))
+        .await
+        .assert_status(410);
+}
