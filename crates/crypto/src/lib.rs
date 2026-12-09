@@ -11,8 +11,9 @@
 //! * **Share links:** three HKDF keys from the `#fragment` secret (`k_desc` AES-256-GCM
 //!   descriptor key for WebCrypto, `t_redeem` + `SHA-256` verifier, `k_auth` HMAC key for
 //!   role-bound mutual key authentication).
-//! * **Local:** 18-digit safety numbers, XChaCha20-Poly1305 at-rest AEAD, SHA-256 audit
-//!   hash chain, and HKDF sub-keys for the store and the clearance MAC.
+//! * **Local:** 18-digit safety numbers, XChaCha20-Poly1305 at-rest AEAD, SHA-256 and
+//!   keyed HMAC-SHA256 audit hash chains, and HKDF sub-keys for the store, clearance MAC,
+//!   and audit MAC.
 //!
 //! Enforces Law L3 (zero I/O, zero async, no ambient clock or RNG: every random value
 //! comes from a caller-supplied `CryptoRng`, every time from a caller-supplied
@@ -60,6 +61,8 @@ const SHARE_AUTH_INFO: &[u8] = b"agentchat/v1/share/key-auth";
 const SHARE_PROOF_DOMAIN: &[u8] = b"agentchat/v1/share/proof";
 const SHARE_DESC_AAD_PREFIX: &[u8] = b"agentchat/v1/share-descriptor/";
 const AUDIT_CHAIN_DOMAIN: &[u8] = b"agentchat/v1/audit-chain";
+const AUDIT_CHAIN_KEYED_DOMAIN: &[u8] = b"agentchat/v1/audit-chain-mac";
+const AUDIT_HEAD_MAC_DOMAIN: &[u8] = b"agentchat/v1/audit-head-mac";
 const SAFETY_NUMBER_DOMAIN: &[u8] = b"agentchat/v1/safety-number";
 
 /// KEM certificate validity: a fresh KEM key is published every 7 days.
@@ -1048,6 +1051,67 @@ pub fn audit_chain_verify<'a>(
         .into_iter()
         .fold(*genesis, |prev, rec| audit_chain_next(&prev, rec));
     head.ct_eq(expected_head).into()
+}
+
+/// Computes the next keyed HMAC-SHA256 audit-chain link over an audit record using a key
+/// derived via [`DeviceSecret::derive_audit_key`].
+#[must_use]
+pub fn audit_chain_next_keyed(
+    audit_key: &[u8; 32],
+    previous: &[u8; 32],
+    record: &[u8],
+) -> [u8; 32] {
+    let mut mac = match <HmacSha256 as hmac::KeyInit>::new_from_slice(audit_key) {
+        Ok(m) => m,
+        Err(_) => unreachable!("HMAC-SHA256 accepts any key length"),
+    };
+    mac.update(AUDIT_CHAIN_KEYED_DOMAIN);
+    mac.update(previous);
+    mac.update(&(record.len() as u64).to_be_bytes());
+    mac.update(record);
+    mac.finalize().into_bytes().into()
+}
+
+/// Folds `records` from `genesis` with [`audit_chain_next_keyed`] and checks the result
+/// against `expected_head` in constant time. Any edit, reorder, deletion, insertion, or
+/// wrong audit key fails verification.
+#[must_use]
+pub fn audit_chain_verify_keyed<'a>(
+    audit_key: &[u8; 32],
+    genesis: &[u8; 32],
+    records: impl IntoIterator<Item = &'a [u8]>,
+    expected_head: &[u8; 32],
+) -> bool {
+    let head = records.into_iter().fold(*genesis, |prev, rec| {
+        audit_chain_next_keyed(audit_key, &prev, rec)
+    });
+    head.ct_eq(expected_head).into()
+}
+
+/// Computes a keyed HMAC-SHA256 authenticator over an audit chain head `(count, head_hash)`
+/// using a key derived via [`DeviceSecret::derive_audit_key`].
+#[must_use]
+pub fn audit_head_mac(audit_key: &[u8; 32], count: u64, head_hash: &[u8; 32]) -> [u8; 32] {
+    let mut mac = match <HmacSha256 as hmac::KeyInit>::new_from_slice(audit_key) {
+        Ok(m) => m,
+        Err(_) => unreachable!("HMAC-SHA256 accepts any key length"),
+    };
+    mac.update(AUDIT_HEAD_MAC_DOMAIN);
+    mac.update(&count.to_be_bytes());
+    mac.update(head_hash);
+    mac.finalize().into_bytes().into()
+}
+
+/// Constant-time verification of an [`audit_head_mac`] tag.
+#[must_use]
+pub fn verify_audit_head_mac(
+    audit_key: &[u8; 32],
+    count: u64,
+    head_hash: &[u8; 32],
+    tag: &[u8],
+) -> bool {
+    let expected = audit_head_mac(audit_key, count, head_hash);
+    proofs_match(&expected, tag)
 }
 
 /// Encrypts local data at rest with XChaCha20-Poly1305 (random 192-bit nonce).

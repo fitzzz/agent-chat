@@ -78,14 +78,15 @@ pub fn default_scanner() -> Arc<Scanner> {
     }
 }
 
-/// Frozen WP-0 factory: `[Mode 1, Mode 2]` answerers sharing one worker runtime.
+/// Builds `[Mode 1, Mode 2]` answerers sharing one worker runtime and a caller-supplied
+/// device-scoped [`Scanner`] (with exact local-secret fingerprints) for prompt pre-scanning.
 #[must_use]
-pub fn default_answerers(
+pub fn default_answerers_with_scanner(
     cfg: AnsweringConfig,
     runtime: Arc<dyn WorkerRuntime>,
     sandbox: Arc<dyn Sandbox>,
+    scanner: Arc<Scanner>,
 ) -> Vec<Arc<dyn Answerer>> {
-    let scanner = default_scanner();
     vec![
         Arc::new(SharedContextAnswerer::new(
             Arc::clone(&runtime),
@@ -94,6 +95,18 @@ pub fn default_answerers(
         )),
         Arc::new(SideHelperAnswerer::new(runtime, scanner, sandbox, cfg)),
     ]
+}
+
+/// Frozen WP-0 factory: `[Mode 1, Mode 2]` answerers sharing one worker runtime and the
+/// baseline [`default_scanner`]. Prefer [`default_answerers_with_scanner`] when a device-scoped
+/// scanner with exact local secrets is available.
+#[must_use]
+pub fn default_answerers(
+    cfg: AnsweringConfig,
+    runtime: Arc<dyn WorkerRuntime>,
+    sandbox: Arc<dyn Sandbox>,
+) -> Vec<Arc<dyn Answerer>> {
+    default_answerers_with_scanner(cfg, runtime, sandbox, default_scanner())
 }
 
 #[cfg(test)]

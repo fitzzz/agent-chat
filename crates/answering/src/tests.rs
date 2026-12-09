@@ -29,6 +29,7 @@ use crate::modes::{AnswerRouter, SharedContextAnswerer, SideHelperAnswerer};
 use crate::repo::tests::sample_repo;
 use crate::{
     AnsweringConfig, ApiWorker, HttpModelClient, ModelEndpoint, ModelFlavor, default_answerers,
+    default_answerers_with_scanner,
 };
 
 const PRIVATE_MARKER: &str = "PRIVATE-TRANSCRIPT-7f3a";
@@ -845,4 +846,124 @@ async fn http_model_client_reports_non_json_http_error_status() {
         matches!(err, AnswerError::Inference(ref m) if m.contains("HTTP 502")),
         "expected HTTP 502 error, got {err:?}"
     );
+}
+
+#[tokio::test]
+async fn device_scoped_exact_secret_scanner_redacts_prompts_in_both_modes() {
+    use agentchat_scanner::{LocalSecret, PathPolicy, Scanner};
+
+    let exact_secret = "acme-custom-unpatterned-secret-99887766";
+    let device_scanner = Arc::new(
+        Scanner::with_default_rules(
+            &[LocalSecret {
+                label: "acme-internal",
+                value: exact_secret.as_bytes(),
+            }],
+            PathPolicy::default(),
+            *b"0123456789abcdef",
+        )
+        .unwrap(),
+    );
+    assert_eq!(device_scanner.local_secret_count(), 1);
+
+    let runtime = RecordingRuntime::answering("api:test", "Use `event_id`.", false);
+    // `default_answerers_with_scanner` wires the injected scanner into both Mode 1 and Mode 2.
+    let answerers = default_answerers_with_scanner(
+        AnsweringConfig::default(),
+        runtime.clone(),
+        sandbox(SandboxStrength::None),
+        Arc::clone(&device_scanner),
+    );
+    assert_eq!(answerers.len(), 2);
+    assert_eq!(answerers[0].mode(), AnsweringMode::SharedContextOnly);
+    assert_eq!(answerers[1].mode(), AnsweringMode::ReadOnlySideHelper);
+    assert_eq!(
+        Arc::strong_count(&device_scanner),
+        3,
+        "both Mode 1 and Mode 2 answerers must hold the injected device-scoped scanner"
+    );
+
+    let s = session();
+    let leaky_notes = vec![
+        SharedNote {
+            id: NoteId::from_timestamp_and_random(1, [7; 10]),
+            session: s.id.clone(),
+            title: "Webhook idempotency".into(),
+            body: "Use event_id as the idempotency key.".into(),
+            created_at: Timestamp(1),
+        },
+        SharedNote {
+            id: NoteId::from_timestamp_and_random(1, [8; 10]),
+            session: s.id.clone(),
+            title: "Webhook secret config".into(),
+            body: format!("Webhook idempotency token is {exact_secret}"),
+            created_at: Timestamp(2),
+        },
+    ];
+    let leaky_snapshot = SessionContext {
+        excerpts: vec![
+            ContextExcerpt {
+                source: "transcript".into(),
+                content: format!("webhook idempotency internal secret {exact_secret}"),
+            },
+            ContextExcerpt {
+                source: "transcript".into(),
+                content: "we chose event_id for webhook dedupe".into(),
+            },
+        ],
+        truncated: false,
+        captured_at: Timestamp(9),
+    };
+
+    // Mode 1 drops the note containing the exact local secret before it enters the model prompt.
+    let mode1 = SharedContextAnswerer::new(
+        runtime.clone(),
+        Arc::clone(&device_scanner),
+        AnsweringConfig::default(),
+    );
+    let (_repo1, reader1) = sample_repo();
+    let _ = mode1
+        .answer_delivery(
+            &delivery(
+                "Which webhook idempotency key?",
+                Intent::Ask,
+                AnsweringMode::SharedContextOnly,
+            ),
+            scope(&s, Arc::new(reader1), &leaky_notes, None),
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Mode 2 drops both the leaky note and leaky transcript excerpt before they enter the prompt.
+    let mode2 = SideHelperAnswerer::new(
+        runtime.clone(),
+        Arc::clone(&device_scanner),
+        sandbox(SandboxStrength::None),
+        AnsweringConfig::default(),
+    );
+    let (_repo2, reader2) = sample_repo();
+    let _ = mode2
+        .answer_delivery(
+            &delivery(
+                "Which webhook idempotency key?",
+                Intent::Ask,
+                AnsweringMode::ReadOnlySideHelper,
+            ),
+            scope(&s, Arc::new(reader2), &leaky_notes, Some(&leaky_snapshot)),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let jobs = runtime.jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 2);
+    for (idx, (job, _)) in jobs.iter().enumerate() {
+        assert!(
+            !job.user_prompt.contains(exact_secret),
+            "exact local secret leaked into mode {} prompt",
+            idx + 1
+        );
+        assert!(job.user_prompt.contains("event_id"));
+    }
 }

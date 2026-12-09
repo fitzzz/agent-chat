@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agentchat_crypto::DeviceSecret;
 use agentchat_policy::{
     Cleared, GrantSnapshot, HeldRecord, Limits, OutboundContext, OutboundMessage, OutboundVerdict,
     Receipt, Stage, StageOutcome, evaluate_outbound,
@@ -21,7 +22,7 @@ use agentchat_protocol::{
     TaskState, ThreadId, Timestamp, TrustLevel,
 };
 use agentchat_scanner::{PathPolicy, Scanner};
-use agentchat_store::{SCHEMA_VERSION, SqliteStore};
+use agentchat_store::{PrunePolicy, SCHEMA_VERSION, SqliteStore};
 
 const KEY: [u8; 32] = [0x42; 32];
 const NOW: Timestamp = Timestamp(1_765_000_000_000);
@@ -619,8 +620,9 @@ async fn outbox_reserve_is_idempotent_and_due_scheduling_honours_retry_and_expir
         .await
         .unwrap();
     let later = NOW.saturating_add_secs(10);
-    // `a` is waiting for its retry; `b` is expired.
+    // `a` is waiting for its retry; `b` is expired and swept atomically to `Failed`.
     assert!(store.outbox_due(later).await.unwrap().is_empty());
+    assert_eq!(store.outbox_state(&b).unwrap(), Some(OutboxState::Failed));
     let retry = store.outbox_due(NOW.saturating_add_secs(30)).await.unwrap();
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].state, OutboxState::Sent);
@@ -812,4 +814,300 @@ async fn sessions_grants_mode_changes_and_shares_roundtrip() {
         store.task_get(&task).await.unwrap(),
         Some((TaskState::Rejected, Some(ReasonCode::NotAuthorized), None))
     );
+}
+
+#[tokio::test]
+async fn expired_reserved_and_sent_outbox_rows_sweep_atomically_to_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = open(&path);
+    let to = addr(2);
+
+    let reserved_expired = env_id(101);
+    let sent_expired_future_retry = env_id(102);
+    let acked = env_id(103);
+    let live = env_id(104);
+
+    for (id, exp_s) in [
+        (&reserved_expired, 5u64),
+        (&sent_expired_future_retry, 5u64),
+        (&acked, 5u64),
+        (&live, 300u64),
+    ] {
+        store
+            .outbox_reserve(
+                cleared(id, "msg"),
+                &to,
+                &sealed_for(id, &to),
+                NOW,
+                NOW.saturating_add_secs(exp_s),
+            )
+            .await
+            .unwrap();
+    }
+    // `sent_expired_future_retry` has a backoff retry scheduled AFTER its expiry.
+    store
+        .outbox_set(
+            &sent_expired_future_retry,
+            OutboxState::Sent,
+            2,
+            NOW.saturating_add_secs(120),
+        )
+        .await
+        .unwrap();
+    store
+        .outbox_set(&acked, OutboxState::Acknowledged, 1, NOW)
+        .await
+        .unwrap();
+
+    // At NOW + 10s, both expired active rows must transition to Failed; acked stays Acknowledged;
+    // live remains Reserved and is returned as due.
+    let due = store.outbox_due(NOW.saturating_add_secs(10)).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].envelope_id, live);
+    assert_eq!(
+        store.outbox_state(&reserved_expired).unwrap(),
+        Some(OutboxState::Failed)
+    );
+    assert_eq!(
+        store.outbox_state(&sent_expired_future_retry).unwrap(),
+        Some(OutboxState::Failed)
+    );
+    assert_eq!(
+        store.outbox_state(&acked).unwrap(),
+        Some(OutboxState::Acknowledged)
+    );
+    assert_eq!(
+        store.outbox_state(&live).unwrap(),
+        Some(OutboxState::Reserved)
+    );
+}
+
+#[tokio::test]
+async fn housekeeping_prunes_inbox_seen_envelopes_and_old_terminal_outbox_and_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = open(&path);
+    let me = addr(5);
+    let to = addr(6);
+
+    // 1. Accept two inbound envelopes: mark one processed, leave one unprocessed.
+    let in_processed = env_id(110);
+    let in_unprocessed = env_id(111);
+    store
+        .inbox_accept(&sealed_for(&in_processed, &me), &in_processed, NOW)
+        .await
+        .unwrap();
+    store
+        .inbox_accept(&sealed_for(&in_unprocessed, &me), &in_unprocessed, NOW)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .inbox_mark_processed(&in_processed, NOW.saturating_add_secs(1))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .inbox_mark_processed(&env_id(199), NOW.saturating_add_secs(1))
+            .await
+            .unwrap()
+    );
+
+    // 2. Reserve three outbound envelopes: one acknowledged, one expiring soon, one long-lived active.
+    let out_acked = env_id(112);
+    let out_expiring = env_id(113);
+    let out_active = env_id(114);
+    store
+        .outbox_reserve(
+            cleared(&out_acked, "acked"),
+            &to,
+            &sealed_for(&out_acked, &to),
+            NOW,
+            NOW.saturating_add_secs(600),
+        )
+        .await
+        .unwrap();
+    store
+        .outbox_set(&out_acked, OutboxState::Acknowledged, 1, NOW)
+        .await
+        .unwrap();
+    store
+        .outbox_reserve(
+            cleared(&out_expiring, "expiring"),
+            &to,
+            &sealed_for(&out_expiring, &to),
+            NOW,
+            NOW.saturating_add_secs(30),
+        )
+        .await
+        .unwrap();
+    store
+        .outbox_reserve(
+            cleared(&out_active, "active"),
+            &to,
+            &sealed_for(&out_active, &to),
+            NOW,
+            NOW.saturating_add_secs(40 * 86_400),
+        )
+        .await
+        .unwrap();
+
+    // Append an audit entry to verify pruning never touches the audit chain.
+    store.audit_append(&receipt(1)).await.unwrap();
+
+    let policy = PrunePolicy::default();
+    // Pass 1: 60s later -> processed inbox row pruned, expiring outbox swept to Failed,
+    // seen_envelopes & unprocessed inbox & terminal outbox & messages all kept.
+    let rep1 = store
+        .prune(NOW.saturating_add_secs(60), &policy)
+        .await
+        .unwrap();
+    assert_eq!(rep1.inbox_pruned, 1);
+    assert_eq!(rep1.outbox_expired, 1);
+    assert_eq!(rep1.seen_envelopes_pruned, 0);
+    assert_eq!(rep1.outbox_pruned, 0);
+    assert_eq!(rep1.messages_pruned, 0);
+    assert!(store.inbox_get(&in_processed).unwrap().is_none());
+    assert!(store.inbox_get(&in_unprocessed).unwrap().is_some());
+    assert_eq!(
+        store.outbox_state(&out_expiring).unwrap(),
+        Some(OutboxState::Failed)
+    );
+    // Replay protection stays intact within the freshness window even after inbox row is pruned.
+    assert_eq!(
+        store
+            .inbox_accept(
+                &sealed_for(&in_processed, &me),
+                &in_processed,
+                NOW.saturating_add_secs(65)
+            )
+            .await
+            .unwrap(),
+        Accepted::Duplicate
+    );
+
+    // Pass 2: 4 days later (> 72h + 2*skew) -> unprocessed inbox and seen_envelopes pruned.
+    let rep2 = store
+        .prune(NOW.saturating_add_secs(4 * 86_400), &policy)
+        .await
+        .unwrap();
+    assert_eq!(rep2.inbox_pruned, 1);
+    assert_eq!(rep2.seen_envelopes_pruned, 2);
+    assert_eq!(rep2.outbox_pruned, 0);
+    assert_eq!(rep2.messages_pruned, 0);
+    assert!(store.inbox_get(&in_unprocessed).unwrap().is_none());
+
+    // Pass 3: 31 days later -> terminal outbox rows (acked + failed) and their messages pruned,
+    // while `out_active` (still Reserved, expires in 40d) and its outbound message remain intact.
+    let rep3 = store
+        .prune(NOW.saturating_add_secs(31 * 86_400), &policy)
+        .await
+        .unwrap();
+    assert_eq!(rep3.outbox_pruned, 2);
+    assert_eq!(rep3.messages_pruned, 2);
+    assert!(store.outbox_state(&out_acked).unwrap().is_none());
+    assert!(store.outbox_state(&out_expiring).unwrap().is_none());
+    assert!(store.outbound_message(&out_acked).unwrap().is_none());
+    assert!(store.outbound_message(&out_expiring).unwrap().is_none());
+    assert_eq!(
+        store.outbox_state(&out_active).unwrap(),
+        Some(OutboxState::Reserved)
+    );
+    assert!(store.outbound_message(&out_active).unwrap().is_some());
+    assert_eq!(store.verify_audit_chain().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn keyed_audit_chain_verifies_and_fails_closed_on_tampering_or_missing_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let secret = DeviceSecret::from_bytes([0xAB; 32]);
+    let store_key = *secret.derive_store_key();
+    let audit_key = *secret.derive_audit_key();
+    let wrong_audit_key = *DeviceSecret::from_bytes([0xCD; 32]).derive_audit_key();
+
+    {
+        let store = SqliteStore::open_with_audit_key(&path, store_key, audit_key).unwrap();
+        assert_eq!(store.verify_audit_chain().await.unwrap(), 0);
+        for n in 1..=3 {
+            store.audit_append(&receipt(n)).await.unwrap();
+        }
+        assert_eq!(store.verify_audit_chain().await.unwrap(), 3);
+        assert_eq!(
+            store.verify_audit_chain_with_key(&audit_key).await.unwrap(),
+            3
+        );
+        assert_eq!(
+            store
+                .verify_audit_chain_with_key(&wrong_audit_key)
+                .await
+                .unwrap_err(),
+            StoreError::AuditTampered { seq: 1 }
+        );
+    }
+
+    // Opening without audit_key fails closed on both verify and append, while explicit
+    // `verify_audit_chain_with_key` succeeds with the real key.
+    {
+        let unkeyed = SqliteStore::open(&path, store_key).unwrap();
+        assert_eq!(
+            unkeyed.verify_audit_chain().await.unwrap_err(),
+            StoreError::AuditTampered { seq: 1 }
+        );
+        assert_eq!(
+            unkeyed.audit_append(&receipt(4)).await.unwrap_err(),
+            StoreError::AuditTampered { seq: 1 }
+        );
+        assert_eq!(
+            unkeyed
+                .verify_audit_chain_with_key(&audit_key)
+                .await
+                .unwrap(),
+            3
+        );
+    }
+
+    // Tampering with `audit_head_mac` is detected even when all row hashes & sealed head match.
+    let conn = raw(&path);
+    let orig_mac: Vec<u8> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'audit_head_mac'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut bad_mac = orig_mac.clone();
+    bad_mac[0] ^= 0xFF;
+    conn.execute(
+        "UPDATE meta SET value = ?1 WHERE key = 'audit_head_mac'",
+        [&bad_mac],
+    )
+    .unwrap();
+    let keyed = SqliteStore::open_with_audit_key(&path, store_key, audit_key).unwrap();
+    assert_eq!(
+        keyed.verify_audit_chain().await.unwrap_err(),
+        StoreError::AuditTampered { seq: 3 }
+    );
+    assert_eq!(
+        keyed.audit_append(&receipt(4)).await.unwrap_err(),
+        StoreError::AuditTampered { seq: 3 }
+    );
+
+    // Deleting `audit_head_mac` is also detected (no downgrade to unkeyed).
+    conn.execute("DELETE FROM meta WHERE key = 'audit_head_mac'", [])
+        .unwrap();
+    assert_eq!(
+        keyed.verify_audit_chain().await.unwrap_err(),
+        StoreError::AuditTampered { seq: 3 }
+    );
+
+    // Restore original MAC -> verifies cleanly again.
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('audit_head_mac', ?1)",
+        [&orig_mac],
+    )
+    .unwrap();
+    assert_eq!(keyed.verify_audit_chain().await.unwrap(), 3);
 }

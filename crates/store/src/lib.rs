@@ -6,23 +6,36 @@
 //! * WAL journal, `synchronous = FULL` (an `inbox_accept` commit is durable before the
 //!   transport ACK leaves the process), `foreign_keys = ON`, `busy_timeout = 5000`,
 //!   `secure_delete = ON` (deleted ciphertext pages are zeroed).
+//! * Every async [`Store`] trait method and housekeeping operation executes inside
+//!   `tokio::task::spawn_blocking` so SQLite disk I/O and at-rest AEAD work never block
+//!   Tokio runtime worker threads.
 //! * Every prose-bearing value (outbound bodies, notes, reply texts, holds, session and peer
 //!   labels, grants) is sealed with XChaCha20-Poly1305 (`crypto::seal_at_rest`) under the
 //!   32-byte `StoreKey` with row-bound AAD, so swapping ciphertext between rows fails closed.
 //! * `inbox_accept` deduplicates atomically on `EnvelopeId` inside one immediate transaction.
+//! * `outbox_due` atomically sweeps expired `reserved`/`sent` rows (`expires_at <= now`) to
+//!   [`OutboxState::Failed`] before returning due unexpired rows.
+//! * [`SqliteStore::prune`] performs transactional housekeeping for processed/aged `inbox`
+//!   rows, expired `seen_envelopes`, terminal `outbox` rows, and old `messages` rows (never
+//!   touching active outbox messages or the append-only `audit` table).
 //! * `ring_attempts` is the crash ledger used to surface `TaskState::DeliveryUncertain`.
-//! * `audit` is a SHA-256 hash chain (`crypto::audit_chain_next`) whose head (count + hash) is
-//!   additionally sealed under the `StoreKey`, so truncation or re-chaining is detected too.
+//! * `audit` is a hash chain (`crypto::audit_chain_next` or keyed HMAC-SHA256
+//!   `crypto::audit_chain_next_keyed` via [`SqliteStore::open_with_audit_key`]) whose head
+//!   `(count, hash)` is sealed under `StoreKey` and, in keyed mode, additionally authenticated
+//!   with `crypto::audit_head_mac` under `DeviceSecret::derive_audit_key`.
 
 mod schema;
 
 use core::fmt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use agentchat_crypto::{audit_chain_next, open_at_rest, seal_at_rest};
-use agentchat_policy::{Cleared, GrantSnapshot, HeldRecord, OutboundMessage, Receipt};
+use agentchat_crypto::{
+    audit_chain_next, audit_chain_next_keyed, audit_head_mac, open_at_rest, seal_at_rest,
+    verify_audit_head_mac,
+};
+use agentchat_policy::{Cleared, GrantSnapshot, HeldRecord, Limits, OutboundMessage, Receipt};
 use agentchat_ports::{
     Accepted, EndpointId, OutboxRecord, OutboxState, PinnedPeerDevice, ReceivedShareRecord,
     RingAttemptId, RingAttemptRecord, RingAttemptStatus, SharedNote, SharedSessionRecord, Store,
@@ -46,7 +59,56 @@ const AAD_DOMAIN: &[u8] = b"agentchat/v1/store";
 const KEY_CHECK_PLAINTEXT: &[u8] = b"agentchat/v1/store-key-check";
 const META_KEY_CHECK: &str = "key_check";
 const META_AUDIT_HEAD: &str = "audit_head";
+const META_AUDIT_HEAD_MAC: &str = "audit_head_mac";
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+const MS_PER_DAY: u64 = 86_400 * 1_000;
+
+type TaskStateRecord = (TaskState, Option<ReasonCode>, Option<String>);
+
+/// Retention windows used by [`SqliteStore::prune`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrunePolicy {
+    /// Retain processed `inbox` rows for this long after `processed_at` (default: `0` ms).
+    pub processed_inbox_retention_ms: u64,
+    /// Retain unprocessed `inbox` rows for this long after `received_at`
+    /// (default: `max_ttl_s + 2 * max_clock_skew_s` = 259,800 s).
+    pub unprocessed_inbox_retention_ms: u64,
+    /// Retain `seen_envelopes` deduplication markers for at least the envelope freshness window
+    /// so pruned IDs are guaranteed expired at policy stage G1
+    /// (default: `max_ttl_s + 2 * max_clock_skew_s` = 259,800 s).
+    pub seen_envelopes_retention_ms: u64,
+    /// Retain terminal (`acknowledged`/`failed`) `outbox` rows for this long (default: 7 days).
+    pub terminal_outbox_retention_ms: u64,
+    /// Retain `messages` rows not referenced by an active `outbox` row for this long
+    /// (default: 30 days).
+    pub messages_retention_ms: u64,
+}
+
+impl Default for PrunePolicy {
+    fn default() -> Self {
+        let limits = Limits::default();
+        let freshness_window_ms = u64::from(limits.max_ttl_s)
+            .saturating_add(u64::from(limits.max_clock_skew_s).saturating_mul(2))
+            .saturating_mul(1_000);
+        Self {
+            processed_inbox_retention_ms: 0,
+            unprocessed_inbox_retention_ms: freshness_window_ms,
+            seen_envelopes_retention_ms: freshness_window_ms,
+            terminal_outbox_retention_ms: 7 * MS_PER_DAY,
+            messages_retention_ms: 30 * MS_PER_DAY,
+        }
+    }
+}
+
+/// Counts of rows updated or deleted during a single [`SqliteStore::prune`] pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub outbox_expired: u64,
+    pub inbox_pruned: u64,
+    pub seen_envelopes_pruned: u64,
+    pub outbox_pruned: u64,
+    pub messages_pruned: u64,
+}
 
 pub(crate) fn sql_err(err: rusqlite::Error) -> StoreError {
     StoreError::Io(err.to_string())
@@ -64,6 +126,10 @@ fn ts_from_sql(raw: i64) -> Result<Timestamp, StoreError> {
     u64::try_from(raw)
         .map(Timestamp)
         .map_err(|_| StoreError::Integrity("negative timestamp".into()))
+}
+
+fn cutoff_sql(now: Timestamp, retention_ms: u64) -> Result<i64, StoreError> {
+    ts_to_sql(Timestamp(now.as_millis().saturating_sub(retention_ms)))
 }
 
 /// Serializes a unit-like serde enum (`snake_case`) into its bare tag string.
@@ -197,10 +263,15 @@ impl AtRest {
     }
 }
 
-/// Durable local SQLite store implementing [`agentchat_ports::Store`].
-pub struct SqliteStore {
+struct SqliteInner {
     conn: Mutex<Connection>,
     at_rest: AtRest,
+    audit_key: Option<Zeroizing<[u8; 32]>>,
+}
+
+/// Durable local SQLite store implementing [`agentchat_ports::Store`].
+pub struct SqliteStore {
+    inner: Arc<SqliteInner>,
 }
 
 impl fmt::Debug for SqliteStore {
@@ -208,6 +279,7 @@ impl fmt::Debug for SqliteStore {
         f.debug_struct("SqliteStore")
             .field("schema_version", &SCHEMA_VERSION)
             .field("store_key", &"[REDACTED]")
+            .field("keyed_audit", &self.inner.audit_key.is_some())
             .finish()
     }
 }
@@ -218,6 +290,25 @@ impl SqliteStore {
     /// Fails with [`StoreError::Integrity`] when `store_key` does not match the key the database
     /// was created with, and with [`StoreError::Io`] when the OS RNG is unavailable.
     pub fn open(path: &Path, store_key: [u8; 32]) -> Result<Self, StoreError> {
+        Self::open_internal(path, store_key, None)
+    }
+
+    /// Opens the encrypted WAL database with an additional 32-byte `audit_key` (derived via
+    /// `DeviceSecret::derive_audit_key`) so audit chain links use keyed HMAC-SHA256 and the
+    /// audit head is verified with a keyed MAC in addition to `StoreKey` sealing.
+    pub fn open_with_audit_key(
+        path: &Path,
+        store_key: [u8; 32],
+        audit_key: [u8; 32],
+    ) -> Result<Self, StoreError> {
+        Self::open_internal(path, store_key, Some(Zeroizing::new(audit_key)))
+    }
+
+    fn open_internal(
+        path: &Path,
+        store_key: [u8; 32],
+        audit_key: Option<Zeroizing<[u8; 32]>>,
+    ) -> Result<Self, StoreError> {
         // Fail fast (instead of at the first seal) when the OS RNG is unusable.
         let mut probe = [0u8; 8];
         getrandom::fill(&mut probe)
@@ -241,19 +332,32 @@ impl SqliteStore {
             .map_err(sql_err)?;
         schema::migrate(&mut conn)?;
 
-        let store = Self {
+        let inner = Arc::new(SqliteInner {
             conn: Mutex::new(conn),
             at_rest: AtRest {
                 key: Zeroizing::new(store_key),
             },
-        };
-        store.check_or_init_key()?;
-        Ok(store)
+            audit_key,
+        });
+        inner.check_or_init_key()?;
+        Ok(Self { inner })
+    }
+
+    async fn run_blocking<T, F>(&self, op: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&SqliteInner) -> Result<T, StoreError> + Send + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || op(&inner))
+            .await
+            .map_err(|e| StoreError::Io(format!("sqlite blocking worker failed: {e}")))?
     }
 
     /// Current schema version recorded in `PRAGMA user_version`.
     pub fn schema_version(&self) -> Result<u32, StoreError> {
-        self.lock()
+        self.inner
+            .lock()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(sql_err)
     }
@@ -261,6 +365,7 @@ impl SqliteStore {
     /// Returns the sealed envelope accepted into the inbox for `id`, if any.
     pub fn inbox_get(&self, id: &EnvelopeId) -> Result<Option<SealedEnvelope>, StoreError> {
         let raw: Option<String> = self
+            .inner
             .lock()
             .query_row(
                 "SELECT sealed_json FROM inbox WHERE envelope_id = ?1",
@@ -273,9 +378,22 @@ impl SqliteStore {
             .transpose()
     }
 
+    /// Marks an accepted inbox envelope as processed so the next housekeeping [`Self::prune`]
+    /// pass can remove it while keeping its `seen_envelopes` replay marker intact.
+    pub async fn inbox_mark_processed(
+        &self,
+        id: &EnvelopeId,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        let id = id.clone();
+        self.run_blocking(move |inner| inner.inbox_mark_processed(&id, now))
+            .await
+    }
+
     /// Decrypts the policy-cleared outbound message persisted by `outbox_reserve`.
     pub fn outbound_message(&self, id: &EnvelopeId) -> Result<Option<OutboundMessage>, StoreError> {
         let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .inner
             .lock()
             .query_row(
                 "SELECT body_ct, body_nonce FROM messages WHERE envelope_id = ?1 AND direction = 'out'",
@@ -285,19 +403,91 @@ impl SqliteStore {
             .optional()
             .map_err(sql_err)?;
         row.map(|(ct, nonce)| {
-            self.at_rest
+            self.inner
+                .at_rest
                 .open_json(&aad("messages", "body", id.as_str()), &ct, &nonce)
         })
         .transpose()
     }
 
+    /// Returns the current [`OutboxState`] of an outbox row, if present.
+    pub fn outbox_state(&self, id: &EnvelopeId) -> Result<Option<OutboxState>, StoreError> {
+        let raw: Option<String> = self
+            .inner
+            .lock()
+            .query_row(
+                "SELECT state FROM outbox WHERE envelope_id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        raw.as_deref().map(outbox_state_from_sql).transpose()
+    }
+
     /// Forces a WAL checkpoint (used by `doctor` and by tests inspecting raw file bytes).
     pub fn checkpoint(&self) -> Result<(), StoreError> {
-        self.lock()
+        self.inner
+            .lock()
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .map_err(sql_err)
     }
 
+    /// Runs transactional housekeeping pruning off the Tokio runtime thread.
+    pub async fn prune(
+        &self,
+        now: Timestamp,
+        policy: &PrunePolicy,
+    ) -> Result<PruneReport, StoreError> {
+        let policy = *policy;
+        self.run_blocking(move |inner| inner.prune(now, &policy))
+            .await
+    }
+
+    /// Synchronous housekeeping pruning (for CLI/doctor tools or tests).
+    pub fn prune_sync(
+        &self,
+        now: Timestamp,
+        policy: &PrunePolicy,
+    ) -> Result<PruneReport, StoreError> {
+        self.inner.prune(now, policy)
+    }
+
+    /// Verifies a keyed audit chain and its keyed head MAC using an explicit `audit_key`
+    /// derived from `DeviceSecret::derive_audit_key`.
+    pub async fn verify_audit_chain_with_key(
+        &self,
+        audit_key: &[u8; 32],
+    ) -> Result<u64, StoreError> {
+        let key = Zeroizing::new(*audit_key);
+        self.run_blocking(move |inner| inner.verify_audit_chain(Some(&key)))
+            .await
+    }
+
+    /// Synchronous variant of [`SqliteStore::verify_audit_chain_with_key`].
+    pub fn verify_audit_chain_with_key_sync(
+        &self,
+        audit_key: &[u8; 32],
+    ) -> Result<u64, StoreError> {
+        self.inner.verify_audit_chain(Some(audit_key))
+    }
+
+    fn random_id(prefix: &str) -> Result<String, StoreError> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| StoreError::Io(format!("OS RNG unavailable: {e}")))?;
+        let mut out = String::with_capacity(prefix.len() + 33);
+        out.push_str(prefix);
+        out.push('_');
+        for b in bytes {
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+        Ok(out)
+    }
+}
+
+impl SqliteInner {
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -387,6 +577,35 @@ impl SqliteStore {
         Ok(())
     }
 
+    fn read_audit_head_mac(&self, conn: &Connection) -> Result<Option<[u8; 32]>, StoreError> {
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![META_AUDIT_HEAD_MAC],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+        let tag: [u8; 32] = blob
+            .as_slice()
+            .try_into()
+            .map_err(|_| StoreError::Integrity("audit head MAC has wrong length".into()))?;
+        Ok(Some(tag))
+    }
+
+    fn write_audit_head_mac(&self, conn: &Connection, tag: &[u8; 32]) -> Result<(), StoreError> {
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![META_AUDIT_HEAD_MAC, tag.as_slice()],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
     fn load_session(
         &self,
         conn: &Connection,
@@ -457,22 +676,7 @@ impl SqliteStore {
         .transpose()
     }
 
-    fn random_id(prefix: &str) -> Result<String, StoreError> {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes)
-            .map_err(|e| StoreError::Io(format!("OS RNG unavailable: {e}")))?;
-        let mut out = String::with_capacity(prefix.len() + 33);
-        out.push_str(prefix);
-        out.push('_');
-        for b in bytes {
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 0x0f)]));
-        }
-        Ok(out)
-    }
-
-    /// Sync core of [`Store::outbox_reserve`].
-    fn outbox_reserve_sync(
+    fn outbox_reserve(
         &self,
         message: &Cleared<OutboundMessage>,
         to: &DeviceAddr,
@@ -536,7 +740,101 @@ impl SqliteStore {
         tx.commit().map_err(sql_err)
     }
 
-    fn inbox_accept_sync(
+    fn outbox_set(
+        &self,
+        id: &EnvelopeId,
+        state: OutboxState,
+        attempts: u32,
+        next_retry_at: Timestamp,
+    ) -> Result<(), StoreError> {
+        // `Acknowledged` is terminal: an in-flight pump pass that finishes after the peer's
+        // `Control::Receipt` already landed must never regress the row back to `Sent`/`Reserved`.
+        let changed = self
+            .lock()
+            .execute(
+                "UPDATE outbox
+                 SET state = CASE WHEN state = 'acknowledged' THEN state ELSE ?2 END,
+                     attempts = CASE WHEN state = 'acknowledged' THEN attempts ELSE ?3 END,
+                     next_retry_at = CASE WHEN state = 'acknowledged' THEN next_retry_at ELSE ?4 END
+                 WHERE envelope_id = ?1",
+                params![
+                    id.as_str(),
+                    outbox_state_to_sql(state),
+                    i64::from(attempts),
+                    ts_to_sql(next_retry_at)?
+                ],
+            )
+            .map_err(sql_err)?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(id.to_string()));
+        }
+        Ok(())
+    }
+
+    fn outbox_due(&self, now: Timestamp) -> Result<Vec<OutboxRecord>, StoreError> {
+        let now_sql = ts_to_sql(now)?;
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        // Atomically transition expired `reserved`/`sent` rows to `failed` so they never
+        // linger permanently filtered out by `expires_at > ?1`.
+        tx.execute(
+            "UPDATE outbox
+             SET state = 'failed', next_retry_at = ?1
+             WHERE state IN ('reserved', 'sent') AND expires_at <= ?1",
+            params![now_sql],
+        )
+        .map_err(sql_err)?;
+        let out = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT envelope_id, to_participant, to_device, sealed_json, state, attempts,
+                            next_retry_at, expires_at
+                     FROM outbox
+                     WHERE state IN ('reserved', 'sent') AND next_retry_at <= ?1 AND expires_at > ?1
+                     ORDER BY next_retry_at, created_at, envelope_id",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![now_sql], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                })
+                .map_err(sql_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, participant, device, sealed_json, state, attempts, next, expires) =
+                    row.map_err(sql_err)?;
+                out.push(OutboxRecord {
+                    envelope_id: parse_id(&id, EnvelopeId::parse)?,
+                    to: DeviceAddr {
+                        participant: parse_id(&participant, ParticipantId::parse)?,
+                        device: parse_id(&device, DeviceId::parse)?,
+                    },
+                    sealed: serde_json::from_str(&sealed_json).map_err(json_err)?,
+                    state: outbox_state_from_sql(&state)?,
+                    attempts: u32::try_from(attempts)
+                        .map_err(|_| StoreError::Integrity("attempt counter overflow".into()))?,
+                    next_retry_at: ts_from_sql(next)?,
+                    expires_at: ts_from_sql(expires)?,
+                });
+            }
+            out
+        };
+        tx.commit().map_err(sql_err)?;
+        Ok(out)
+    }
+
+    fn inbox_accept(
         &self,
         sealed: &SealedEnvelope,
         envelope_id: &EnvelopeId,
@@ -573,54 +871,537 @@ impl SqliteStore {
         Ok(Accepted::New)
     }
 
-    fn outbox_due_sync(&self, now: Timestamp) -> Result<Vec<OutboxRecord>, StoreError> {
+    fn inbox_mark_processed(&self, id: &EnvelopeId, now: Timestamp) -> Result<bool, StoreError> {
+        let changed = self
+            .lock()
+            .execute(
+                "UPDATE inbox SET processed_at = ?2 WHERE envelope_id = ?1",
+                params![id.as_str(), ts_to_sql(now)?],
+            )
+            .map_err(sql_err)?;
+        Ok(changed > 0)
+    }
+
+    fn prune(&self, now: Timestamp, policy: &PrunePolicy) -> Result<PruneReport, StoreError> {
         let now_sql = ts_to_sql(now)?;
+        let processed_inbox_cutoff = cutoff_sql(now, policy.processed_inbox_retention_ms)?;
+        let unprocessed_inbox_cutoff = cutoff_sql(now, policy.unprocessed_inbox_retention_ms)?;
+        let seen_cutoff = cutoff_sql(now, policy.seen_envelopes_retention_ms)?;
+        let outbox_cutoff = cutoff_sql(now, policy.terminal_outbox_retention_ms)?;
+        let messages_cutoff = cutoff_sql(now, policy.messages_retention_ms)?;
+
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+
+        let outbox_expired = tx
+            .execute(
+                "UPDATE outbox
+                 SET state = 'failed', next_retry_at = ?1
+                 WHERE state IN ('reserved', 'sent') AND expires_at <= ?1",
+                params![now_sql],
+            )
+            .map_err(sql_err)? as u64;
+
+        let inbox_pruned = tx
+            .execute(
+                "DELETE FROM inbox
+                 WHERE (processed_at IS NOT NULL AND processed_at <= ?1)
+                    OR received_at <= ?2",
+                params![processed_inbox_cutoff, unprocessed_inbox_cutoff],
+            )
+            .map_err(sql_err)? as u64;
+
+        let seen_envelopes_pruned = tx
+            .execute(
+                "DELETE FROM seen_envelopes WHERE first_seen_at <= ?1",
+                params![seen_cutoff],
+            )
+            .map_err(sql_err)? as u64;
+
+        let outbox_pruned = tx
+            .execute(
+                "DELETE FROM outbox
+                 WHERE state IN ('acknowledged', 'failed')
+                   AND created_at <= ?1
+                   AND next_retry_at <= ?1",
+                params![outbox_cutoff],
+            )
+            .map_err(sql_err)? as u64;
+
+        // Never delete a message that is still referenced by an active (`reserved`/`sent`) outbox row.
+        let messages_pruned = tx
+            .execute(
+                "DELETE FROM messages
+                 WHERE created_at <= ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM outbox o
+                       WHERE o.envelope_id = messages.envelope_id
+                         AND o.state IN ('reserved', 'sent')
+                   )",
+                params![messages_cutoff],
+            )
+            .map_err(sql_err)? as u64;
+
+        tx.commit().map_err(sql_err)?;
+        Ok(PruneReport {
+            outbox_expired,
+            inbox_pruned,
+            seen_envelopes_pruned,
+            outbox_pruned,
+            messages_pruned,
+        })
+    }
+
+    fn begin_ring_attempt(
+        &self,
+        task: &TaskId,
+        endpoint: &EndpointId,
+        now: Timestamp,
+    ) -> Result<RingAttemptId, StoreError> {
+        let id = SqliteStore::random_id("ra")?;
+        self.lock()
+            .execute(
+                "INSERT INTO ring_attempts (id, task, endpoint, status, started_at)
+                 VALUES (?1, ?2, ?3, 'dispatching', ?4)",
+                params![id, task.as_str(), endpoint.0, ts_to_sql(now)?],
+            )
+            .map_err(sql_err)?;
+        Ok(RingAttemptId(id))
+    }
+
+    fn finish_ring_attempt(
+        &self,
+        attempt: &RingAttemptId,
+        status: RingAttemptStatus,
+    ) -> Result<(), StoreError> {
+        let changed = self
+            .lock()
+            .execute(
+                "UPDATE ring_attempts SET status = ?2 WHERE id = ?1",
+                params![attempt.0, ring_status_to_sql(status)],
+            )
+            .map_err(sql_err)?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(attempt.0.clone()));
+        }
+        Ok(())
+    }
+
+    fn incomplete_ring_attempts(&self) -> Result<Vec<RingAttemptRecord>, StoreError> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT envelope_id, to_participant, to_device, sealed_json, state, attempts,
-                        next_retry_at, expires_at
-                 FROM outbox
-                 WHERE state IN ('reserved', 'sent') AND next_retry_at <= ?1 AND expires_at > ?1
-                 ORDER BY next_retry_at, created_at, envelope_id",
+                "SELECT id, task, endpoint, status, started_at FROM ring_attempts
+                 WHERE status = 'dispatching' ORDER BY started_at, id",
             )
             .map_err(sql_err)?;
         let rows = stmt
-            .query_map(params![now_sql], |row| {
+            .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })
             .map_err(sql_err)?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, participant, device, sealed_json, state, attempts, next, expires) =
-                row.map_err(sql_err)?;
-            out.push(OutboxRecord {
-                envelope_id: parse_id(&id, EnvelopeId::parse)?,
-                to: DeviceAddr {
-                    participant: parse_id(&participant, ParticipantId::parse)?,
-                    device: parse_id(&device, DeviceId::parse)?,
-                },
-                sealed: serde_json::from_str(&sealed_json).map_err(json_err)?,
-                state: outbox_state_from_sql(&state)?,
-                attempts: u32::try_from(attempts)
-                    .map_err(|_| StoreError::Integrity("attempt counter overflow".into()))?,
-                next_retry_at: ts_from_sql(next)?,
-                expires_at: ts_from_sql(expires)?,
+            let (id, task, endpoint, status, started) = row.map_err(sql_err)?;
+            out.push(RingAttemptRecord {
+                id: RingAttemptId(id),
+                task: parse_id(&task, TaskId::parse)?,
+                endpoint: EndpointId(endpoint),
+                status: ring_status_from_sql(&status)?,
+                started_at: ts_from_sql(started)?,
             });
         }
         Ok(out)
     }
 
-    fn audit_append_sync(&self, receipt: &Receipt) -> Result<[u8; 32], StoreError> {
+    fn put_pinned_device(&self, peer: &PinnedPeerDevice) -> Result<(), StoreError> {
+        let row = format!("{}/{}", peer.addr.participant, peer.addr.device);
+        let (ct, nonce) = self
+            .at_rest
+            .seal_json(&aad("pinned_devices", "record", &row), peer)?;
+        self.lock()
+            .execute(
+                "INSERT INTO pinned_devices (participant, device, record_ct, record_nonce)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(participant, device) DO UPDATE SET record_ct = excluded.record_ct,
+                                                                record_nonce = excluded.record_nonce",
+                params![
+                    peer.addr.participant.as_str(),
+                    peer.addr.device.as_str(),
+                    ct,
+                    nonce
+                ],
+            )
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    fn get_pinned_device(&self, addr: &DeviceAddr) -> Result<Option<PinnedPeerDevice>, StoreError> {
+        let row_id = format!("{}/{}", addr.participant, addr.device);
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .lock()
+            .query_row(
+                "SELECT record_ct, record_nonce FROM pinned_devices
+                 WHERE participant = ?1 AND device = ?2",
+                params![addr.participant.as_str(), addr.device.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        row.map(|(ct, nonce)| {
+            self.at_rest
+                .open_json(&aad("pinned_devices", "record", &row_id), &ct, &nonce)
+        })
+        .transpose()
+    }
+
+    fn put_shared_session(&self, session: &SharedSessionRecord) -> Result<(), StoreError> {
+        let conn = self.lock();
+        self.save_session(&conn, session)
+    }
+
+    fn get_shared_session(
+        &self,
+        id: &SharedSessionId,
+    ) -> Result<Option<SharedSessionRecord>, StoreError> {
+        let conn = self.lock();
+        self.load_session(&conn, id)
+    }
+
+    fn list_shared_sessions(&self) -> Result<Vec<SharedSessionRecord>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT id, record_ct, record_nonce FROM shared_sessions ORDER BY id")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, ct, nonce) = row.map_err(sql_err)?;
+            out.push(self.at_rest.open_json(
+                &aad("shared_sessions", "record", &id),
+                &ct,
+                &nonce,
+            )?);
+        }
+        Ok(out)
+    }
+
+    fn grant(&self, id: &GrantId) -> Result<Option<GrantSnapshot>, StoreError> {
+        let conn = self.lock();
+        self.load_grant(&conn, id.as_str())
+    }
+
+    fn put_grant(&self, grant: &GrantSnapshot) -> Result<(), StoreError> {
+        let conn = self.lock();
+        self.save_grant(&conn, grant)
+    }
+
+    fn revoke_grant(&self, id: &GrantId) -> Result<(), StoreError> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        if let Some(mut grant) = self.load_grant(&tx, id.as_str())? {
+            grant.revoked = true;
+            self.save_grant(&tx, &grant)?;
+        }
+        tx.commit().map_err(sql_err)
+    }
+
+    fn set_mode(&self, session: &SharedSessionId, mode: AnsweringMode) -> Result<u32, StoreError> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let mut record = self
+            .load_session(&tx, session)?
+            .ok_or_else(|| StoreError::NotFound(session.to_string()))?;
+        record.mode = mode;
+        record.binding_generation = record.binding_generation.saturating_add(1);
+        let generation = record.binding_generation;
+        self.save_session(&tx, &record)?;
+
+        for gid in grant_ids_for(&tx, session)? {
+            if let Some(mut grant) = self.load_grant(&tx, &gid)? {
+                grant.mode = mode;
+                self.save_grant(&tx, &grant)?;
+            }
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(generation)
+    }
+
+    fn put_received_share(&self, share: &ReceivedShareRecord) -> Result<(), StoreError> {
+        let (ct, nonce) = self.at_rest.seal_json(
+            &aad("received_shares", "record", share.share.as_str()),
+            share,
+        )?;
+        self.lock()
+            .execute(
+                "INSERT INTO received_shares (share, created_at, record_ct, record_nonce)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(share) DO UPDATE SET created_at = excluded.created_at,
+                                                  record_ct = excluded.record_ct,
+                                                  record_nonce = excluded.record_nonce",
+                params![
+                    share.share.as_str(),
+                    ts_to_sql(share.created_at)?,
+                    ct,
+                    nonce
+                ],
+            )
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    fn list_received_shares(&self) -> Result<Vec<ReceivedShareRecord>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT share, record_ct, record_nonce FROM received_shares ORDER BY created_at, share",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, ct, nonce) = row.map_err(sql_err)?;
+            out.push(self.at_rest.open_json(
+                &aad("received_shares", "record", &id),
+                &ct,
+                &nonce,
+            )?);
+        }
+        Ok(out)
+    }
+
+    fn hold_put(&self, id: &HoldId, record: &HeldRecord) -> Result<(), StoreError> {
+        let (ct, nonce) = self
+            .at_rest
+            .seal_json(&aad("holds", "record", id.as_str()), record)?;
+        self.lock()
+            .execute(
+                "INSERT INTO holds (id, record_ct, record_nonce) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET record_ct = excluded.record_ct,
+                                               record_nonce = excluded.record_nonce",
+                params![id.as_str(), ct, nonce],
+            )
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    fn hold_take(&self, id: &HoldId) -> Result<Option<HeldRecord>, StoreError> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let row: Option<(Vec<u8>, Vec<u8>)> = tx
+            .query_row(
+                "SELECT record_ct, record_nonce FROM holds WHERE id = ?1",
+                params![id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let Some((ct, nonce)) = row else {
+            return Ok(None);
+        };
+        // Authenticate BEFORE deleting so a tampered row is never silently consumed.
+        let record: HeldRecord =
+            self.at_rest
+                .open_json(&aad("holds", "record", id.as_str()), &ct, &nonce)?;
+        tx.execute("DELETE FROM holds WHERE id = ?1", params![id.as_str()])
+            .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(Some(record))
+    }
+
+    fn hold_list(&self) -> Result<Vec<(HoldId, HeldRecord)>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT id, record_ct, record_nonce FROM holds ORDER BY rowid")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, ct, nonce) = row.map_err(sql_err)?;
+            let record = self
+                .at_rest
+                .open_json(&aad("holds", "record", &id), &ct, &nonce)?;
+            out.push((parse_id(&id, HoldId::parse)?, record));
+        }
+        Ok(out)
+    }
+
+    fn task_set(
+        &self,
+        task: &TaskId,
+        state: TaskState,
+        reason: Option<ReasonCode>,
+        reply_text: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let state_sql = enum_to_sql(&state)?;
+        let reason_sql = reason.map(|r| enum_to_sql(&r)).transpose()?;
+        let (reply_ct, reply_nonce) = match reply_text {
+            Some(text) => {
+                let (ct, nonce) = self
+                    .at_rest
+                    .seal(&aad("tasks", "reply", task.as_str()), text.as_bytes())?;
+                (Some(ct), Some(nonce))
+            }
+            None => (None, None),
+        };
+        self.lock()
+            .execute(
+                "INSERT INTO tasks (id, state, reason, reply_ct, reply_nonce) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET state = excluded.state, reason = excluded.reason,
+                                               reply_ct = excluded.reply_ct,
+                                               reply_nonce = excluded.reply_nonce",
+                params![task.as_str(), state_sql, reason_sql, reply_ct, reply_nonce],
+            )
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    fn task_get(&self, task: &TaskId) -> Result<Option<TaskStateRecord>, StoreError> {
+        type TaskRow = (String, Option<String>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let row: Option<TaskRow> = self
+            .lock()
+            .query_row(
+                "SELECT state, reason, reply_ct, reply_nonce FROM tasks WHERE id = ?1",
+                params![task.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let Some((state, reason, reply_ct, reply_nonce)) = row else {
+            return Ok(None);
+        };
+        let reply = match (reply_ct, reply_nonce) {
+            (Some(ct), Some(nonce)) => Some(self.at_rest.open_string(
+                &aad("tasks", "reply", task.as_str()),
+                &ct,
+                &nonce,
+            )?),
+            (None, None) => None,
+            _ => {
+                return Err(StoreError::Integrity(
+                    "task reply row is half-written".into(),
+                ));
+            }
+        };
+        Ok(Some((
+            enum_from_sql(&state)?,
+            reason.map(|r| enum_from_sql(&r)).transpose()?,
+            reply,
+        )))
+    }
+
+    fn publish_note(&self, note: &SharedNote) -> Result<(), StoreError> {
+        let (title_ct, title_nonce) = self.at_rest.seal(
+            &aad("notes", "title", note.id.as_str()),
+            note.title.as_bytes(),
+        )?;
+        let (body_ct, body_nonce) = self.at_rest.seal(
+            &aad("notes", "body", note.id.as_str()),
+            note.body.as_bytes(),
+        )?;
+        self.lock()
+            .execute(
+                "INSERT INTO notes (id, session, created_at, title_ct, title_nonce, body_ct, body_nonce)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET session = excluded.session,
+                     created_at = excluded.created_at, title_ct = excluded.title_ct,
+                     title_nonce = excluded.title_nonce, body_ct = excluded.body_ct,
+                     body_nonce = excluded.body_nonce",
+                params![
+                    note.id.as_str(),
+                    note.session.as_str(),
+                    ts_to_sql(note.created_at)?,
+                    title_ct,
+                    title_nonce,
+                    body_ct,
+                    body_nonce
+                ],
+            )
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    fn notes_for_share(&self, session: &SharedSessionId) -> Result<Vec<SharedNote>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, created_at, title_ct, title_nonce, body_ct, body_nonce FROM notes
+                 WHERE session = ?1 ORDER BY created_at, id",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![session.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                ))
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, created, title_ct, title_nonce, body_ct, body_nonce) = row.map_err(sql_err)?;
+            out.push(SharedNote {
+                title: self.at_rest.open_string(
+                    &aad("notes", "title", &id),
+                    &title_ct,
+                    &title_nonce,
+                )?,
+                body: self.at_rest.open_string(
+                    &aad("notes", "body", &id),
+                    &body_ct,
+                    &body_nonce,
+                )?,
+                id: parse_id(&id, NoteId::parse)?,
+                session: session.clone(),
+                created_at: ts_from_sql(created)?,
+            });
+        }
+        Ok(out)
+    }
+
+    fn audit_append(&self, receipt: &Receipt) -> Result<[u8; 32], StoreError> {
         let record = serde_json::to_vec(receipt).map_err(json_err)?;
         let mut conn = self.lock();
         let tx = conn
@@ -664,7 +1445,34 @@ impl SqliteStore {
                 }
             }
         }
-        let next = audit_chain_next(&prev_hash, &record);
+        let head_mac = self
+            .read_audit_head_mac(&tx)
+            .map_err(|_| StoreError::AuditTampered {
+                seq: prev_seq.max(1),
+            })?;
+        let next = match self.audit_key.as_deref() {
+            Some(audit_key) => {
+                match head_mac {
+                    None if prev_seq == 0 => {}
+                    Some(tag)
+                        if prev_seq > 0
+                            && verify_audit_head_mac(audit_key, prev_seq, &prev_hash, &tag) => {}
+                    _ => {
+                        return Err(StoreError::AuditTampered {
+                            seq: prev_seq.max(1),
+                        });
+                    }
+                }
+                audit_chain_next_keyed(audit_key, &prev_hash, &record)
+            }
+            None => {
+                // Fail closed if this database uses a keyed audit chain.
+                if head_mac.is_some() {
+                    return Err(StoreError::AuditTampered { seq: 1 });
+                }
+                audit_chain_next(&prev_hash, &record)
+            }
+        };
         let seq = prev_seq.saturating_add(1);
         let seq_sql =
             i64::try_from(seq).map_err(|_| StoreError::Integrity("audit seq overflow".into()))?;
@@ -674,11 +1482,15 @@ impl SqliteStore {
         )
         .map_err(sql_err)?;
         self.write_audit_head(&tx, seq, &next)?;
+        if let Some(audit_key) = self.audit_key.as_deref() {
+            let tag = audit_head_mac(audit_key, seq, &next);
+            self.write_audit_head_mac(&tx, &tag)?;
+        }
         tx.commit().map_err(sql_err)?;
         Ok(next)
     }
 
-    fn verify_audit_chain_sync(&self) -> Result<u64, StoreError> {
+    fn verify_audit_chain(&self, audit_key: Option<&[u8; 32]>) -> Result<u64, StoreError> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare("SELECT seq, record, hash FROM audit ORDER BY seq")
@@ -700,7 +1512,10 @@ impl SqliteStore {
             if seq.unsigned_abs() != expected_seq || seq <= 0 {
                 return Err(StoreError::AuditTampered { seq: expected_seq });
             }
-            let expected = audit_chain_next(&prev, &record);
+            let expected = match audit_key {
+                Some(key) => audit_chain_next_keyed(key, &prev, &record),
+                None => audit_chain_next(&prev, &record),
+            };
             if hash.as_slice() != expected.as_slice() {
                 return Err(StoreError::AuditTampered { seq: expected_seq });
             }
@@ -714,14 +1529,31 @@ impl SqliteStore {
                 seq: count.saturating_add(1),
             })?;
         match head {
-            None if count == 0 => Ok(0),
-            None => Err(StoreError::AuditTampered { seq: 1 }),
+            None if count == 0 => {}
+            None => return Err(StoreError::AuditTampered { seq: 1 }),
             Some((head_count, head_hash)) => {
                 if head_count != count || head_hash != prev {
                     // Truncated (rows missing) or re-chained (rows appended without the key).
-                    Err(StoreError::AuditTampered {
+                    return Err(StoreError::AuditTampered {
                         seq: count.min(head_count).saturating_add(1),
-                    })
+                    });
+                }
+            }
+        }
+        let head_mac = self
+            .read_audit_head_mac(&conn)
+            .map_err(|_| StoreError::AuditTampered { seq: count.max(1) })?;
+        match audit_key {
+            Some(key) => match head_mac {
+                None if count == 0 => Ok(0),
+                Some(tag) if count > 0 && verify_audit_head_mac(key, count, &prev, &tag) => {
+                    Ok(count)
+                }
+                _ => Err(StoreError::AuditTampered { seq: count.max(1) }),
+            },
+            None => {
+                if head_mac.is_some() {
+                    Err(StoreError::AuditTampered { seq: 1 })
                 } else {
                     Ok(count)
                 }
@@ -768,7 +1600,12 @@ impl Store for SqliteStore {
         now: Timestamp,
         expires_at: Timestamp,
     ) -> Result<(), StoreError> {
-        self.outbox_reserve_sync(&message, to, sealed, now, expires_at)
+        let to = to.clone();
+        let sealed = sealed.clone();
+        self.run_blocking(move |inner| {
+            inner.outbox_reserve(&message, &to, &sealed, now, expires_at)
+        })
+        .await
     }
 
     async fn outbox_set(
@@ -778,32 +1615,13 @@ impl Store for SqliteStore {
         attempts: u32,
         next_retry_at: Timestamp,
     ) -> Result<(), StoreError> {
-        // `Acknowledged` is terminal: an in-flight pump pass that finishes after the peer's
-        // `Control::Receipt` already landed must never regress the row back to `Sent`/`Reserved`.
-        let changed = self
-            .lock()
-            .execute(
-                "UPDATE outbox
-                 SET state = CASE WHEN state = 'acknowledged' THEN state ELSE ?2 END,
-                     attempts = CASE WHEN state = 'acknowledged' THEN attempts ELSE ?3 END,
-                     next_retry_at = CASE WHEN state = 'acknowledged' THEN next_retry_at ELSE ?4 END
-                 WHERE envelope_id = ?1",
-                params![
-                    id.as_str(),
-                    outbox_state_to_sql(state),
-                    i64::from(attempts),
-                    ts_to_sql(next_retry_at)?
-                ],
-            )
-            .map_err(sql_err)?;
-        if changed == 0 {
-            return Err(StoreError::NotFound(id.to_string()));
-        }
-        Ok(())
+        let id = id.clone();
+        self.run_blocking(move |inner| inner.outbox_set(&id, state, attempts, next_retry_at))
+            .await
     }
 
     async fn outbox_due(&self, now: Timestamp) -> Result<Vec<OutboxRecord>, StoreError> {
-        self.outbox_due_sync(now)
+        self.run_blocking(move |inner| inner.outbox_due(now)).await
     }
 
     async fn inbox_accept(
@@ -812,7 +1630,10 @@ impl Store for SqliteStore {
         envelope_id: &EnvelopeId,
         now: Timestamp,
     ) -> Result<Accepted, StoreError> {
-        self.inbox_accept_sync(sealed, envelope_id, now)
+        let sealed = sealed.clone();
+        let envelope_id = envelope_id.clone();
+        self.run_blocking(move |inner| inner.inbox_accept(&sealed, &envelope_id, now))
+            .await
     }
 
     async fn begin_ring_attempt(
@@ -821,15 +1642,10 @@ impl Store for SqliteStore {
         endpoint: &EndpointId,
         now: Timestamp,
     ) -> Result<RingAttemptId, StoreError> {
-        let id = Self::random_id("ra")?;
-        self.lock()
-            .execute(
-                "INSERT INTO ring_attempts (id, task, endpoint, status, started_at)
-                 VALUES (?1, ?2, ?3, 'dispatching', ?4)",
-                params![id, task.as_str(), endpoint.0, ts_to_sql(now)?],
-            )
-            .map_err(sql_err)?;
-        Ok(RingAttemptId(id))
+        let task = task.clone();
+        let endpoint = endpoint.clone();
+        self.run_blocking(move |inner| inner.begin_ring_attempt(&task, &endpoint, now))
+            .await
     }
 
     async fn finish_ring_attempt(
@@ -837,155 +1653,65 @@ impl Store for SqliteStore {
         attempt: &RingAttemptId,
         status: RingAttemptStatus,
     ) -> Result<(), StoreError> {
-        let changed = self
-            .lock()
-            .execute(
-                "UPDATE ring_attempts SET status = ?2 WHERE id = ?1",
-                params![attempt.0, ring_status_to_sql(status)],
-            )
-            .map_err(sql_err)?;
-        if changed == 0 {
-            return Err(StoreError::NotFound(attempt.0.clone()));
-        }
-        Ok(())
+        let attempt = attempt.clone();
+        self.run_blocking(move |inner| inner.finish_ring_attempt(&attempt, status))
+            .await
     }
 
     async fn incomplete_ring_attempts(&self) -> Result<Vec<RingAttemptRecord>, StoreError> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, task, endpoint, status, started_at FROM ring_attempts
-                 WHERE status = 'dispatching' ORDER BY started_at, id",
-            )
-            .map_err(sql_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })
-            .map_err(sql_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, task, endpoint, status, started) = row.map_err(sql_err)?;
-            out.push(RingAttemptRecord {
-                id: RingAttemptId(id),
-                task: parse_id(&task, TaskId::parse)?,
-                endpoint: EndpointId(endpoint),
-                status: ring_status_from_sql(&status)?,
-                started_at: ts_from_sql(started)?,
-            });
-        }
-        Ok(out)
+        self.run_blocking(SqliteInner::incomplete_ring_attempts)
+            .await
     }
 
     async fn put_pinned_device(&self, peer: &PinnedPeerDevice) -> Result<(), StoreError> {
-        let row = format!("{}/{}", peer.addr.participant, peer.addr.device);
-        let (ct, nonce) = self
-            .at_rest
-            .seal_json(&aad("pinned_devices", "record", &row), peer)?;
-        self.lock()
-            .execute(
-                "INSERT INTO pinned_devices (participant, device, record_ct, record_nonce)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(participant, device) DO UPDATE SET record_ct = excluded.record_ct,
-                                                                record_nonce = excluded.record_nonce",
-                params![
-                    peer.addr.participant.as_str(),
-                    peer.addr.device.as_str(),
-                    ct,
-                    nonce
-                ],
-            )
-            .map_err(sql_err)?;
-        Ok(())
+        let peer = peer.clone();
+        self.run_blocking(move |inner| inner.put_pinned_device(&peer))
+            .await
     }
 
     async fn get_pinned_device(
         &self,
         addr: &DeviceAddr,
     ) -> Result<Option<PinnedPeerDevice>, StoreError> {
-        let row_id = format!("{}/{}", addr.participant, addr.device);
-        let row: Option<(Vec<u8>, Vec<u8>)> = self
-            .lock()
-            .query_row(
-                "SELECT record_ct, record_nonce FROM pinned_devices
-                 WHERE participant = ?1 AND device = ?2",
-                params![addr.participant.as_str(), addr.device.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        row.map(|(ct, nonce)| {
-            self.at_rest
-                .open_json(&aad("pinned_devices", "record", &row_id), &ct, &nonce)
-        })
-        .transpose()
+        let addr = addr.clone();
+        self.run_blocking(move |inner| inner.get_pinned_device(&addr))
+            .await
     }
 
     async fn put_shared_session(&self, session: &SharedSessionRecord) -> Result<(), StoreError> {
-        let conn = self.lock();
-        self.save_session(&conn, session)
+        let session = session.clone();
+        self.run_blocking(move |inner| inner.put_shared_session(&session))
+            .await
     }
 
     async fn get_shared_session(
         &self,
         id: &SharedSessionId,
     ) -> Result<Option<SharedSessionRecord>, StoreError> {
-        let conn = self.lock();
-        self.load_session(&conn, id)
+        let id = id.clone();
+        self.run_blocking(move |inner| inner.get_shared_session(&id))
+            .await
     }
 
     async fn list_shared_sessions(&self) -> Result<Vec<SharedSessionRecord>, StoreError> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare("SELECT id, record_ct, record_nonce FROM shared_sessions ORDER BY id")
-            .map_err(sql_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .map_err(sql_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, ct, nonce) = row.map_err(sql_err)?;
-            out.push(self.at_rest.open_json(
-                &aad("shared_sessions", "record", &id),
-                &ct,
-                &nonce,
-            )?);
-        }
-        Ok(out)
+        self.run_blocking(SqliteInner::list_shared_sessions).await
     }
 
     async fn grant(&self, id: &GrantId) -> Result<Option<GrantSnapshot>, StoreError> {
-        let conn = self.lock();
-        self.load_grant(&conn, id.as_str())
+        let id = id.clone();
+        self.run_blocking(move |inner| inner.grant(&id)).await
     }
 
     async fn put_grant(&self, grant: &GrantSnapshot) -> Result<(), StoreError> {
-        let conn = self.lock();
-        self.save_grant(&conn, grant)
+        let grant = grant.clone();
+        self.run_blocking(move |inner| inner.put_grant(&grant))
+            .await
     }
 
     async fn revoke_grant(&self, id: &GrantId) -> Result<(), StoreError> {
-        let mut conn = self.lock();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_err)?;
-        if let Some(mut grant) = self.load_grant(&tx, id.as_str())? {
-            grant.revoked = true;
-            self.save_grant(&tx, &grant)?;
-        }
-        tx.commit().map_err(sql_err)
+        let id = id.clone();
+        self.run_blocking(move |inner| inner.revoke_grant(&id))
+            .await
     }
 
     async fn set_mode(
@@ -993,143 +1719,35 @@ impl Store for SqliteStore {
         session: &SharedSessionId,
         mode: AnsweringMode,
     ) -> Result<u32, StoreError> {
-        let mut conn = self.lock();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_err)?;
-        let mut record = self
-            .load_session(&tx, session)?
-            .ok_or_else(|| StoreError::NotFound(session.to_string()))?;
-        record.mode = mode;
-        record.binding_generation = record.binding_generation.saturating_add(1);
-        let generation = record.binding_generation;
-        self.save_session(&tx, &record)?;
-
-        for gid in grant_ids_for(&tx, session)? {
-            if let Some(mut grant) = self.load_grant(&tx, &gid)? {
-                grant.mode = mode;
-                self.save_grant(&tx, &grant)?;
-            }
-        }
-        tx.commit().map_err(sql_err)?;
-        Ok(generation)
+        let session = session.clone();
+        self.run_blocking(move |inner| inner.set_mode(&session, mode))
+            .await
     }
 
     async fn put_received_share(&self, share: &ReceivedShareRecord) -> Result<(), StoreError> {
-        let (ct, nonce) = self.at_rest.seal_json(
-            &aad("received_shares", "record", share.share.as_str()),
-            share,
-        )?;
-        self.lock()
-            .execute(
-                "INSERT INTO received_shares (share, created_at, record_ct, record_nonce)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(share) DO UPDATE SET created_at = excluded.created_at,
-                                                  record_ct = excluded.record_ct,
-                                                  record_nonce = excluded.record_nonce",
-                params![
-                    share.share.as_str(),
-                    ts_to_sql(share.created_at)?,
-                    ct,
-                    nonce
-                ],
-            )
-            .map_err(sql_err)?;
-        Ok(())
+        let share = share.clone();
+        self.run_blocking(move |inner| inner.put_received_share(&share))
+            .await
     }
 
     async fn list_received_shares(&self) -> Result<Vec<ReceivedShareRecord>, StoreError> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT share, record_ct, record_nonce FROM received_shares ORDER BY created_at, share",
-            )
-            .map_err(sql_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .map_err(sql_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, ct, nonce) = row.map_err(sql_err)?;
-            out.push(self.at_rest.open_json(
-                &aad("received_shares", "record", &id),
-                &ct,
-                &nonce,
-            )?);
-        }
-        Ok(out)
+        self.run_blocking(SqliteInner::list_received_shares).await
     }
 
     async fn hold_put(&self, id: &HoldId, record: &HeldRecord) -> Result<(), StoreError> {
-        let (ct, nonce) = self
-            .at_rest
-            .seal_json(&aad("holds", "record", id.as_str()), record)?;
-        self.lock()
-            .execute(
-                "INSERT INTO holds (id, record_ct, record_nonce) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET record_ct = excluded.record_ct,
-                                               record_nonce = excluded.record_nonce",
-                params![id.as_str(), ct, nonce],
-            )
-            .map_err(sql_err)?;
-        Ok(())
+        let id = id.clone();
+        let record = record.clone();
+        self.run_blocking(move |inner| inner.hold_put(&id, &record))
+            .await
     }
 
     async fn hold_take(&self, id: &HoldId) -> Result<Option<HeldRecord>, StoreError> {
-        let mut conn = self.lock();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_err)?;
-        let row: Option<(Vec<u8>, Vec<u8>)> = tx
-            .query_row(
-                "SELECT record_ct, record_nonce FROM holds WHERE id = ?1",
-                params![id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        let Some((ct, nonce)) = row else {
-            return Ok(None);
-        };
-        // Authenticate BEFORE deleting so a tampered row is never silently consumed.
-        let record: HeldRecord =
-            self.at_rest
-                .open_json(&aad("holds", "record", id.as_str()), &ct, &nonce)?;
-        tx.execute("DELETE FROM holds WHERE id = ?1", params![id.as_str()])
-            .map_err(sql_err)?;
-        tx.commit().map_err(sql_err)?;
-        Ok(Some(record))
+        let id = id.clone();
+        self.run_blocking(move |inner| inner.hold_take(&id)).await
     }
 
     async fn hold_list(&self) -> Result<Vec<(HoldId, HeldRecord)>, StoreError> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare("SELECT id, record_ct, record_nonce FROM holds ORDER BY rowid")
-            .map_err(sql_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .map_err(sql_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, ct, nonce) = row.map_err(sql_err)?;
-            let record = self
-                .at_rest
-                .open_json(&aad("holds", "record", &id), &ct, &nonce)?;
-            out.push((parse_id(&id, HoldId::parse)?, record));
-        }
-        Ok(out)
+        self.run_blocking(SqliteInner::hold_list).await
     }
 
     async fn task_set(
@@ -1139,148 +1757,44 @@ impl Store for SqliteStore {
         reason: Option<ReasonCode>,
         reply_text: Option<&str>,
     ) -> Result<(), StoreError> {
-        let state_sql = enum_to_sql(&state)?;
-        let reason_sql = reason.map(|r| enum_to_sql(&r)).transpose()?;
-        let (reply_ct, reply_nonce) = match reply_text {
-            Some(text) => {
-                let (ct, nonce) = self
-                    .at_rest
-                    .seal(&aad("tasks", "reply", task.as_str()), text.as_bytes())?;
-                (Some(ct), Some(nonce))
-            }
-            None => (None, None),
-        };
-        self.lock()
-            .execute(
-                "INSERT INTO tasks (id, state, reason, reply_ct, reply_nonce) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET state = excluded.state, reason = excluded.reason,
-                                               reply_ct = excluded.reply_ct,
-                                               reply_nonce = excluded.reply_nonce",
-                params![task.as_str(), state_sql, reason_sql, reply_ct, reply_nonce],
-            )
-            .map_err(sql_err)?;
-        Ok(())
+        let task = task.clone();
+        let reply_text = reply_text.map(str::to_owned);
+        self.run_blocking(move |inner| inner.task_set(&task, state, reason, reply_text.as_deref()))
+            .await
     }
 
     async fn task_get(
         &self,
         task: &TaskId,
     ) -> Result<Option<(TaskState, Option<ReasonCode>, Option<String>)>, StoreError> {
-        type TaskRow = (String, Option<String>, Option<Vec<u8>>, Option<Vec<u8>>);
-        let row: Option<TaskRow> = self
-            .lock()
-            .query_row(
-                "SELECT state, reason, reply_ct, reply_nonce FROM tasks WHERE id = ?1",
-                params![task.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        let Some((state, reason, reply_ct, reply_nonce)) = row else {
-            return Ok(None);
-        };
-        let reply = match (reply_ct, reply_nonce) {
-            (Some(ct), Some(nonce)) => Some(self.at_rest.open_string(
-                &aad("tasks", "reply", task.as_str()),
-                &ct,
-                &nonce,
-            )?),
-            (None, None) => None,
-            _ => {
-                return Err(StoreError::Integrity(
-                    "task reply row is half-written".into(),
-                ));
-            }
-        };
-        Ok(Some((
-            enum_from_sql(&state)?,
-            reason.map(|r| enum_from_sql(&r)).transpose()?,
-            reply,
-        )))
+        let task = task.clone();
+        self.run_blocking(move |inner| inner.task_get(&task)).await
     }
 
     async fn publish_note(&self, note: &SharedNote) -> Result<(), StoreError> {
-        let (title_ct, title_nonce) = self.at_rest.seal(
-            &aad("notes", "title", note.id.as_str()),
-            note.title.as_bytes(),
-        )?;
-        let (body_ct, body_nonce) = self.at_rest.seal(
-            &aad("notes", "body", note.id.as_str()),
-            note.body.as_bytes(),
-        )?;
-        self.lock()
-            .execute(
-                "INSERT INTO notes (id, session, created_at, title_ct, title_nonce, body_ct, body_nonce)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(id) DO UPDATE SET session = excluded.session,
-                     created_at = excluded.created_at, title_ct = excluded.title_ct,
-                     title_nonce = excluded.title_nonce, body_ct = excluded.body_ct,
-                     body_nonce = excluded.body_nonce",
-                params![
-                    note.id.as_str(),
-                    note.session.as_str(),
-                    ts_to_sql(note.created_at)?,
-                    title_ct,
-                    title_nonce,
-                    body_ct,
-                    body_nonce
-                ],
-            )
-            .map_err(sql_err)?;
-        Ok(())
+        let note = note.clone();
+        self.run_blocking(move |inner| inner.publish_note(&note))
+            .await
     }
 
     async fn notes_for_share(
         &self,
         session: &SharedSessionId,
     ) -> Result<Vec<SharedNote>, StoreError> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, created_at, title_ct, title_nonce, body_ct, body_nonce FROM notes
-                 WHERE session = ?1 ORDER BY created_at, id",
-            )
-            .map_err(sql_err)?;
-        let rows = stmt
-            .query_map(params![session.as_str()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                    row.get::<_, Vec<u8>>(4)?,
-                    row.get::<_, Vec<u8>>(5)?,
-                ))
-            })
-            .map_err(sql_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, created, title_ct, title_nonce, body_ct, body_nonce) = row.map_err(sql_err)?;
-            out.push(SharedNote {
-                title: self.at_rest.open_string(
-                    &aad("notes", "title", &id),
-                    &title_ct,
-                    &title_nonce,
-                )?,
-                body: self.at_rest.open_string(
-                    &aad("notes", "body", &id),
-                    &body_ct,
-                    &body_nonce,
-                )?,
-                id: parse_id(&id, NoteId::parse)?,
-                session: session.clone(),
-                created_at: ts_from_sql(created)?,
-            });
-        }
-        Ok(out)
+        let session = session.clone();
+        self.run_blocking(move |inner| inner.notes_for_share(&session))
+            .await
     }
 
     async fn audit_append(&self, receipt: &Receipt) -> Result<[u8; 32], StoreError> {
-        self.audit_append_sync(receipt)
+        let receipt = receipt.clone();
+        self.run_blocking(move |inner| inner.audit_append(&receipt))
+            .await
     }
 
     async fn verify_audit_chain(&self) -> Result<u64, StoreError> {
-        self.verify_audit_chain_sync()
+        self.run_blocking(|inner| inner.verify_audit_chain(inner.audit_key.as_deref()))
+            .await
     }
 }
 
@@ -1334,5 +1848,20 @@ mod tests {
         let b = SqliteStore::random_id("ra").unwrap();
         assert!(a.starts_with("ra_") && a.len() == 35);
         assert_ne!(a, b);
+    }
+
+    #[tokio::test]
+    async fn run_blocking_executes_off_tokio_runtime_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("offload.db"), [0x55; 32]).unwrap();
+        let caller_tid = std::thread::current().id();
+        let worker_tid = store
+            .run_blocking(|_| Ok(std::thread::current().id()))
+            .await
+            .unwrap();
+        assert_ne!(
+            worker_tid, caller_tid,
+            "SQLite work must run on a blocking pool thread, not the Tokio runtime thread"
+        );
     }
 }
