@@ -12,34 +12,64 @@ kind = "builtin"
 
 [params]
 rpc_timeout_ms = 10000
+env_passthrough = [
+  "XDG_RUNTIME_DIR",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "AGENTCHAT_ENDPOINT",
+]
+
+[[params.agents]]
+name = "antigravity"
+display_name = "Antigravity"
+command = "agy"
+args = ["acp", "--stdio"]
+auth_method = "oauth-personal"
+process_names = ["agy"]
+discover_existing = true
 
 [[params.agents]]
 name = "gemini"
+display_name = "Gemini CLI"
 command = "gemini"
 args = ["--experimental-acp"]
 
 [[params.agents]]
 name = "claude-code-acp"
+display_name = "Claude Code"
 command = "claude-code-acp"
 args = []
 
 [[params.agents]]
 name = "goose"
+display_name = "Goose"
 command = "goose"
 args = ["acp"]
 
 [[params.agents]]
 name = "pi"
+display_name = "Pi"
 command = "pi"
 args = ["--acp"]
 
 [[params.agents]]
 name = "crush"
+display_name = "Crush"
 command = "crush"
 args = ["acp"]
 
 [used_surface]
-rpc_methods = ["initialize", "session/new", "session/prompt"]
+rpc_methods = [
+  "initialize",
+  "authenticate",
+  "session/new",
+  "session/list",
+  "session/resume",
+  "session/load",
+  "session/prompt",
+]
 commands = ["agentchat acp-proxy -- <cmd>"]
 
 [[rungs]]

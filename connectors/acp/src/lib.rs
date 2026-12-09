@@ -3,13 +3,20 @@
 //! WP-4 shared ACP connector — the ONLY crate allowed to depend on the quarantined
 //! `agent-client-protocol = "5.7.0"` (Rule A7).
 //!
-//! - **Spawn-owned sessions only**: [`AcpConnector::spawn_session`] starts an agent from a
+//! - **Spawn-owned sessions**: [`AcpConnector::spawn_session`] starts an agent from a
 //!   `params.agents` descriptor (Gemini CLI, Claude Code ACP, Goose, ...), performs
-//!   `initialize` + `session/new`, and rings only sessions it owns. It REFUSES to spawn a second
+//!   `initialize` + `session/new`, and rings sessions it owns. It REFUSES to spawn a second
 //!   stdio process over an agent TUI already running in the same directory — those are reached
-//!   through the transparent `agentchat acp-proxy -- <cmd>` wrapper (see [`proxy::ProxyTap`]).
+//!   through `agentchat acp-proxy -- <cmd>` (see [`proxy::ProxyTap`]) or via resumable ACP
+//!   session discovery below.
+//! - **Resumable ACP sessions** (`discover_existing = true`, e.g. Antigravity `agy acp --stdio`):
+//!   discovers live interactive sessions via ACP `session/list` matched to running processes by
+//!   explicit session flag or `(cwd, updatedAt)` and wakes idle sessions via a dedicated per-turn
+//!   ACP child (`initialize` -> optional `authenticate` -> `session/resume` / `session/load` ->
+//!   `session/prompt`) whose child PID is published as `wake_pid` so its MCP shim binds to the
+//!   same kernel-attested `EndpointId`.
 //! - Doorbells are ACP `session/prompt` text blocks carrying ONLY the daemon-authored rendering.
-//! - Agent permission requests on owned sessions are answered `cancelled`; never approved.
+//! - Agent permission requests on daemon-spawned ACP sessions are answered `cancelled`; never approved.
 
 mod door;
 pub mod proxy;
@@ -25,19 +32,24 @@ use agent_client_protocol::v1::schema::{
 use agentchat_connector_api::{
     BoxStream, Capability, Connector, ConnectorEnv, ConnectorError, ConnectorEvent,
     ConnectorFactory, ConnectorManifest, ConnectorRole, DeliveryOutcome, DetectedSession,
-    IntegrationPlan, NativeSessionId, ProbeReport, RingOptions, RungProbe, SessionContext,
-    SessionState,
+    IntegrationPlan, NativeSessionId, ProbeReport, ProcessRef, RingOptions, RungProbe,
+    SessionContext, SessionState,
 };
 use agentchat_policy::{Cleared, Doorbell, QuietNote};
 use async_trait::async_trait;
 use futures_util::stream;
 use serde_json::{Map, Value, json};
 
-use crate::door::{AcpProcessDoor, Door, DoorError};
+use crate::door::{AcpProcessDoor, Door, DoorError, OnPromptDone};
 
 pub const CONNECTOR_ID: &str = "acp";
 pub const RUNG_ID: &str = "acp-stdio";
 const MANIFEST_TOML: &str = include_str!("../connector.toml");
+/// Small grace window (5 s) when matching a bare interactive process's start time against an
+/// ACP session's `updatedAt` timestamp so newly opened sessions never steal stale conversations.
+const FRESH_SESSION_GRACE_MS: u64 = 5_000;
+/// Threshold distinguishing real Unix-epoch milliseconds (> year 2001) from synthetic test clocks.
+const REAL_EPOCH_MS_FLOOR: u64 = 1_000_000_000_000;
 
 /// Compiled capability ceiling (Law L8).
 pub const CEILING: [Capability; 4] = [
@@ -51,9 +63,29 @@ pub const CEILING: [Capability; 4] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentDescriptor {
     pub name: String,
+    pub display_name: Option<String>,
     pub command: String,
     pub args: Vec<String>,
     pub env_passthrough: Vec<String>,
+    pub auth_method: Option<String>,
+    pub process_names: Vec<String>,
+    pub discover_existing: bool,
+}
+
+impl AgentDescriptor {
+    fn display_label(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.name)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AcpCapabilities {
+    supports_list: bool,
+    supports_resume: bool,
+    supports_load: bool,
 }
 
 struct Owned {
@@ -63,10 +95,56 @@ struct Owned {
     door: Arc<dyn Door>,
 }
 
+struct DiscoveryClient {
+    door: Arc<AcpProcessDoor>,
+    caps: AcpCapabilities,
+}
+
+#[derive(Clone, Debug)]
+struct DiscoveredSession {
+    agent: String,
+    display_name: String,
+    raw_session_id: String,
+    cwd: PathBuf,
+    title: String,
+    supports_resume: bool,
+    supports_load: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ListedSession {
+    session_id: String,
+    cwd: PathBuf,
+    title: Option<String>,
+    updated_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct LiveProc {
+    process: ProcessRef,
+    name: String,
+    cwd: Option<PathBuf>,
+    cmdline: Vec<String>,
+}
+
+struct DiscoverSnapshot<'a> {
+    all_procs: &'a [LiveProc],
+    active_ring_pids: &'a BTreeMap<String, Option<u32>>,
+    home: Option<&'a Path>,
+}
+
+struct ActiveRing {
+    child_pid: Option<u32>,
+    door: Arc<AcpProcessDoor>,
+}
+
 pub struct AcpConnector {
     manifest: ConnectorManifest,
     env: ConnectorEnv,
     owned: Mutex<BTreeMap<String, Owned>>,
+    discovery_doors: tokio::sync::Mutex<BTreeMap<String, DiscoveryClient>>,
+    discovered: Mutex<BTreeMap<String, DiscoveredSession>>,
+    active_rings: Arc<Mutex<BTreeMap<String, ActiveRing>>>,
 }
 
 impl core::fmt::Debug for AcpConnector {
@@ -90,12 +168,244 @@ fn json_err(e: serde_json::Error) -> ConnectorError {
     ConnectorError::Io(e.to_string())
 }
 
+fn native_key(agent: &str, raw_session_id: &str) -> String {
+    format!("{agent}:{raw_session_id}")
+}
+
+fn cmdline_is_acp_server(cmdline: &[String]) -> bool {
+    cmdline.iter().skip(1).any(|arg| {
+        matches!(
+            arg.as_str(),
+            "acp" | "--acp" | "--experimental-acp" | "acp-proxy"
+        )
+    })
+}
+
+fn extract_session_id_from_cmdline(cmdline: &[String]) -> Option<String> {
+    let mut iter = cmdline.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        for prefix in ["--conversation=", "--resume=", "--session="] {
+            if let Some(rest) = arg.strip_prefix(prefix)
+                && !rest.is_empty()
+            {
+                return Some(rest.to_string());
+            }
+        }
+        if matches!(
+            arg.as_str(),
+            "--conversation" | "--resume" | "-r" | "--session"
+        ) && let Some(val) = iter.next()
+            && !val.is_empty()
+            && !val.starts_with('-')
+        {
+            return Some(val.clone());
+        }
+    }
+    None
+}
+
+fn proc_matches_descriptor(proc_name: &str, desc: &AgentDescriptor) -> bool {
+    let norm = proc_name
+        .trim()
+        .trim_end_matches(".exe")
+        .to_ascii_lowercase();
+    if desc.process_names.is_empty() {
+        let cmd_base = Path::new(&desc.command)
+            .file_name()
+            .map(|n| {
+                n.to_string_lossy()
+                    .trim_end_matches(".exe")
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        !cmd_base.is_empty() && norm == cmd_base
+    } else {
+        desc.process_names
+            .iter()
+            .any(|p| norm == p.trim_end_matches(".exe").to_ascii_lowercase())
+    }
+}
+
+/// Parses an RFC 3339 timestamp (e.g. `2026-12-09T21:45:51Z`, optional fractional seconds and
+/// `±HH:MM` offset) into Unix epoch milliseconds without extra dependencies.
+fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: i64 = s.get(5..7)?.parse().ok()?;
+    let day: i64 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let minute: i64 = s.get(14..16)?.parse().ok()?;
+    let second: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let rest = s.get(19..)?;
+    let (millis, tz) = if let Some(after_dot) = rest.strip_prefix('.') {
+        let digit_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        let frac = after_dot.get(..digit_len)?;
+        let mut ms = 0u64;
+        for (i, b) in frac.bytes().take(3).enumerate() {
+            let mult = match i {
+                0 => 100,
+                1 => 10,
+                _ => 1,
+            };
+            ms += u64::from(b - b'0') * mult;
+        }
+        (ms, after_dot.get(digit_len..)?)
+    } else {
+        (0u64, rest)
+    };
+    let tz_offset_secs: i64 = if tz.eq_ignore_ascii_case("z") {
+        0
+    } else if tz.len() == 6 && tz.as_bytes()[3] == b':' {
+        let sign = match tz.as_bytes()[0] {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let tzh: i64 = tz.get(1..3)?.parse().ok()?;
+        let tzm: i64 = tz.get(4..6)?.parse().ok()?;
+        sign * (tzh * 3600 + tzm * 60)
+    } else {
+        return None;
+    };
+    // Howard Hinnant's civil-from-days inverse (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second - tz_offset_secs;
+    u64::try_from(secs)
+        .ok()?
+        .checked_mul(1_000)?
+        .checked_add(millis)
+}
+
+fn nice_session_title(
+    raw_title: Option<&str>,
+    cwd: &Path,
+    home: Option<&Path>,
+    display_name: &str,
+) -> String {
+    if let Some(title) = raw_title.map(str::trim).filter(|t| !t.is_empty()) {
+        return title.to_string();
+    }
+    if home != Some(cwd)
+        && let Some(name) = cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+    {
+        return name;
+    }
+    display_name.to_string()
+}
+
+fn parse_listed_sessions(val: &Value) -> Vec<ListedSession> {
+    let Some(items) = val.get("sessions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let session_id = item.get("sessionId")?.as_str()?.trim();
+            if session_id.is_empty() {
+                return None;
+            }
+            let cwd = item
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            let updated_at_ms = item
+                .get("updatedAt")
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339_ms);
+            Some(ListedSession {
+                session_id: session_id.to_string(),
+                cwd,
+                title,
+                updated_at_ms,
+            })
+        })
+        .collect()
+}
+
+async fn init_and_auth(
+    door: &dyn Door,
+    auth_method: Option<&str>,
+) -> Result<AcpCapabilities, ConnectorError> {
+    let init = door
+        .call(
+            AGENT_METHOD_NAMES.initialize,
+            serde_json::to_value(InitializeRequest::new(ProtocolVersion::V1)).map_err(json_err)?,
+        )
+        .await
+        .map_err(map_err)?;
+    if init.get("protocolVersion").is_none() {
+        return Err(ConnectorError::Drift(
+            "initialize result lacks protocolVersion".to_string(),
+        ));
+    }
+    if let Some(method) = auth_method.filter(|m| !m.is_empty()) {
+        let _ = door
+            .call("authenticate", json!({ "methodId": method }))
+            .await
+            .map_err(map_err)?;
+    }
+    let agent_caps = init.get("agentCapabilities");
+    let session_caps = agent_caps.and_then(|c| c.get("sessionCapabilities"));
+    let supports_list = session_caps.and_then(|c| c.get("list")).is_some();
+    let supports_resume = session_caps.and_then(|c| c.get("resume")).is_some();
+    let supports_load = agent_caps
+        .and_then(|c| c.get("loadSession"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || session_caps.and_then(|c| c.get("load")).is_some();
+    Ok(AcpCapabilities {
+        supports_list,
+        supports_resume,
+        supports_load,
+    })
+}
+
 impl AcpConnector {
     fn new(manifest: ConnectorManifest, env: ConnectorEnv) -> Self {
         Self {
             manifest,
             env,
             owned: Mutex::new(BTreeMap::new()),
+            discovery_doors: tokio::sync::Mutex::new(BTreeMap::new()),
+            discovered: Mutex::new(BTreeMap::new()),
+            active_rings: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -103,6 +413,26 @@ impl AcpConnector {
         self.owned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_discovered(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, DiscoveredSession>> {
+        self.discovered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_active_rings(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, ActiveRing>> {
+        self.active_rings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn rpc_timeout_ms(&self) -> u64 {
+        self.manifest
+            .params
+            .get("rpc_timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(10_000)
     }
 
     fn require_rung(&self) -> Result<(), ConnectorError> {
@@ -128,6 +458,7 @@ impl AcpConnector {
                 })
                 .unwrap_or_default()
         };
+        let shared_passthrough = strings(self.manifest.params.get("env_passthrough"));
         self.manifest
             .params
             .get("agents")
@@ -135,11 +466,26 @@ impl AcpConnector {
             .map(|list| {
                 list.iter()
                     .filter_map(|a| {
+                        let mut passthrough = shared_passthrough.clone();
+                        passthrough.extend(strings(a.get("env_passthrough")));
                         Some(AgentDescriptor {
                             name: a.get("name")?.as_str()?.to_string(),
+                            display_name: a
+                                .get("display_name")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
                             command: a.get("command")?.as_str()?.to_string(),
                             args: strings(a.get("args")),
-                            env_passthrough: strings(a.get("env_passthrough")),
+                            env_passthrough: passthrough,
+                            auth_method: a
+                                .get("auth_method")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            process_names: strings(a.get("process_names")),
+                            discover_existing: a
+                                .get("discover_existing")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                         })
                     })
                     .collect()
@@ -171,11 +517,9 @@ impl AcpConnector {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.env
-            .processes
-            .list_processes()
-            .iter()
-            .any(|p| p.name == base && p.cwd.as_deref() == Some(cwd))
+        self.env.processes.list_processes().iter().any(|p| {
+            p.name == base && p.cwd.as_deref() == Some(cwd) && !cmdline_is_acp_server(&p.cmdline)
+        })
     }
 
     /// Registers an owned session over an already-initialized door.
@@ -185,19 +529,7 @@ impl AcpConnector {
         cwd: &Path,
         door: Arc<dyn Door>,
     ) -> Result<NativeSessionId, ConnectorError> {
-        let init = door
-            .call(
-                AGENT_METHOD_NAMES.initialize,
-                serde_json::to_value(InitializeRequest::new(ProtocolVersion::V1))
-                    .map_err(json_err)?,
-            )
-            .await
-            .map_err(map_err)?;
-        if init.get("protocolVersion").is_none() {
-            return Err(ConnectorError::Drift(
-                "initialize result lacks protocolVersion".to_string(),
-            ));
-        }
+        let _ = init_and_auth(&*door, None).await?;
         let created = door
             .call(
                 AGENT_METHOD_NAMES.session_new,
@@ -245,21 +577,284 @@ impl AcpConnector {
                 desc.command
             )));
         }
-        let timeout = self
-            .manifest
-            .params
-            .get("rpc_timeout_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(10_000);
         let door = AcpProcessDoor::spawn(
             &desc.command,
             &desc.args,
             cwd,
             &desc.env_passthrough,
-            timeout,
+            self.rpc_timeout_ms(),
         )
         .map_err(map_err)?;
         self.adopt(&desc.name, cwd, Arc::new(door)).await
+    }
+
+    async fn query_discovered_sessions(
+        &self,
+        desc: &AgentDescriptor,
+        spawn_cwd: &Path,
+    ) -> Option<(AcpCapabilities, Vec<ListedSession>)> {
+        let mut doors = self.discovery_doors.lock().await;
+        let needs_spawn = doors.get(&desc.name).is_none_or(|c| c.door.is_closed());
+        if needs_spawn {
+            doors.remove(&desc.name);
+            let door = AcpProcessDoor::spawn(
+                &desc.command,
+                &desc.args,
+                spawn_cwd,
+                &desc.env_passthrough,
+                self.rpc_timeout_ms(),
+            )
+            .ok()?;
+            let door = Arc::new(door);
+            let caps = init_and_auth(&*door, desc.auth_method.as_deref())
+                .await
+                .ok()?;
+            doors.insert(desc.name.clone(), DiscoveryClient { door, caps });
+        }
+        let (door, caps) = {
+            let client = doors.get(&desc.name)?;
+            if !client.caps.supports_list
+                || (!client.caps.supports_resume && !client.caps.supports_load)
+            {
+                return None;
+            }
+            (Arc::clone(&client.door), client.caps)
+        };
+        drop(doors);
+        match door.call("session/list", json!({})).await {
+            Ok(val) => Some((caps, parse_listed_sessions(&val))),
+            Err(_) => {
+                // Drop a broken discovery door so the next refresh starts cleanly.
+                let mut doors = self.discovery_doors.lock().await;
+                if let Some(old) = doors.remove(&desc.name) {
+                    tokio::spawn(async move {
+                        old.door.close_gracefully().await;
+                    });
+                }
+                None
+            }
+        }
+    }
+
+    fn match_listed_to_processes(
+        &self,
+        desc: &AgentDescriptor,
+        caps: AcpCapabilities,
+        listed: &[ListedSession],
+        matching_procs: &[&LiveProc],
+        snap: &DiscoverSnapshot<'_>,
+    ) -> Vec<DetectedSession> {
+        let mut claimed_ids: BTreeSet<String> = BTreeSet::new();
+        let mut matched: Vec<(Option<ProcessRef>, &ListedSession)> = Vec::new();
+        let mut unmatched_procs: Vec<&LiveProc> = Vec::new();
+
+        // Pass 1: exact session ID passed on the command line (e.g. `--conversation <uuid>`).
+        for &proc in matching_procs {
+            if let Some(explicit_id) = extract_session_id_from_cmdline(&proc.cmdline)
+                && let Some(item) = listed.iter().find(|s| s.session_id == explicit_id)
+                && claimed_ids.insert(item.session_id.clone())
+            {
+                matched.push((Some(proc.process), item));
+            } else {
+                unmatched_procs.push(proc);
+            }
+        }
+
+        // Pass 2: bare interactive processes (no explicit `--conversation` flag). Sort newest
+        // processes first and match the newest unclaimed session in the same `cwd` updated at or
+        // after the process started so a fresh bare process never steals yesterday's thread.
+        unmatched_procs.sort_by_key(|a| std::cmp::Reverse(a.process.started_at_ms));
+        for proc in unmatched_procs {
+            let Some(proc_cwd) = proc.cwd.as_deref() else {
+                continue;
+            };
+            let found = listed.iter().find(|s| {
+                if claimed_ids.contains(&s.session_id) || s.cwd.as_path() != proc_cwd {
+                    return false;
+                }
+                match s.updated_at_ms {
+                    Some(updated_ms) if proc.process.started_at_ms >= REAL_EPOCH_MS_FLOOR => {
+                        updated_ms.saturating_add(FRESH_SESSION_GRACE_MS)
+                            >= proc.process.started_at_ms
+                    }
+                    _ => true,
+                }
+            });
+            if let Some(item) = found
+                && claimed_ids.insert(item.session_id.clone())
+            {
+                matched.push((Some(proc.process), item));
+            }
+        }
+
+        let display_name = desc.display_label().to_string();
+        let mut emitted = Vec::new();
+        let mut emitted_keys = BTreeSet::new();
+        {
+            let mut store = self.lock_discovered();
+            for (proc_ref, item) in matched {
+                let key = native_key(&desc.name, &item.session_id);
+                let title =
+                    nice_session_title(item.title.as_deref(), &item.cwd, snap.home, &display_name);
+                let disc = DiscoveredSession {
+                    agent: desc.name.clone(),
+                    display_name: display_name.clone(),
+                    raw_session_id: item.session_id.clone(),
+                    cwd: item.cwd.clone(),
+                    title: title.clone(),
+                    supports_resume: caps.supports_resume,
+                    supports_load: caps.supports_load,
+                };
+                store.insert(key.clone(), disc);
+
+                let wake_pid = snap.active_ring_pids.get(&key).copied().flatten();
+                let is_ringing = snap.active_ring_pids.contains_key(&key);
+                let mut metadata = Map::new();
+                metadata.insert("agent".to_string(), json!(desc.name));
+                metadata.insert("agent_display".to_string(), json!(display_name));
+                metadata.insert("acp_resumable".to_string(), json!(true));
+                metadata.insert("acp_session_id".to_string(), json!(item.session_id));
+                if let Some(pid) = wake_pid {
+                    metadata.insert("wake_pid".to_string(), json!(pid));
+                }
+                emitted_keys.insert(key.clone());
+                emitted.push(DetectedSession {
+                    native_id: NativeSessionId(key),
+                    title,
+                    connector_id: CONNECTOR_ID.to_string(),
+                    role: ConnectorRole::Agent,
+                    state: if is_ringing {
+                        SessionState::Busy
+                    } else {
+                        SessionState::Idle
+                    },
+                    process: proc_ref,
+                    cwd: Some(item.cwd.clone()),
+                    repo_root: None,
+                    harness_version: None,
+                    metadata,
+                });
+            }
+
+            // Keep any currently-waking session visible even if its interactive TUI exited
+            // mid-turn so the waking ACP child's MCP shim still binds to the same endpoint.
+            for (key, wake_pid_opt) in snap.active_ring_pids {
+                if emitted_keys.contains(key) {
+                    continue;
+                }
+                let Some(disc) = store.get(key) else {
+                    continue;
+                };
+                if disc.agent != desc.name {
+                    continue;
+                }
+                let wake_ref = wake_pid_opt.and_then(|wp| {
+                    snap.all_procs
+                        .iter()
+                        .find(|p| p.process.pid.0 == wp)
+                        .map(|p| p.process)
+                });
+                let mut metadata = Map::new();
+                metadata.insert("agent".to_string(), json!(disc.agent));
+                metadata.insert("agent_display".to_string(), json!(disc.display_name));
+                metadata.insert("acp_resumable".to_string(), json!(true));
+                metadata.insert("acp_session_id".to_string(), json!(disc.raw_session_id));
+                if let Some(pid) = wake_pid_opt {
+                    metadata.insert("wake_pid".to_string(), json!(pid));
+                }
+                emitted.push(DetectedSession {
+                    native_id: NativeSessionId(key.clone()),
+                    title: disc.title.clone(),
+                    connector_id: CONNECTOR_ID.to_string(),
+                    role: ConnectorRole::Agent,
+                    state: SessionState::Busy,
+                    process: wake_ref,
+                    cwd: Some(disc.cwd.clone()),
+                    repo_root: None,
+                    harness_version: None,
+                    metadata,
+                });
+            }
+        }
+        emitted
+    }
+
+    async fn ring_discovered_on_door(
+        &self,
+        key: &str,
+        disc: &DiscoveredSession,
+        auth_method: Option<&str>,
+        door: Arc<AcpProcessDoor>,
+        doorbell: &Doorbell,
+    ) -> Result<DeliveryOutcome, ConnectorError> {
+        let caps = match init_and_auth(&*door, auth_method).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.cleanup_active_ring(key).await;
+                return Err(e);
+            }
+        };
+        let resume_method = if caps.supports_resume || disc.supports_resume {
+            "session/resume"
+        } else if caps.supports_load || disc.supports_load {
+            "session/load"
+        } else {
+            self.cleanup_active_ring(key).await;
+            return Err(ConnectorError::Unavailable(
+                "ACP agent supports neither session/resume nor session/load".to_string(),
+            ));
+        };
+        let resume_params = json!({
+            "sessionId": disc.raw_session_id,
+            "cwd": disc.cwd,
+            "mcpServers": [],
+        });
+        if let Err(e) = door.call(resume_method, resume_params).await {
+            self.cleanup_active_ring(key).await;
+            return Err(map_err(e));
+        }
+        let req = PromptRequest::new(
+            disc.raw_session_id.clone(),
+            vec![ContentBlock::from(doorbell.render())],
+        );
+        let params = serde_json::to_value(&req).map_err(json_err)?;
+        match door.call(AGENT_METHOD_NAMES.session_prompt, params).await {
+            Ok(v) if v.get("stopReason").is_some() => {
+                self.cleanup_active_ring(key).await;
+                Ok(DeliveryOutcome::Delivered { native_turn: None })
+            }
+            Ok(v) if v.get("dispatched").is_some() => {
+                Ok(DeliveryOutcome::Delivered { native_turn: None })
+            }
+            Ok(_) => Ok(DeliveryOutcome::Uncertain),
+            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+            Err(e) => {
+                self.cleanup_active_ring(key).await;
+                Err(map_err(e))
+            }
+        }
+    }
+
+    async fn cleanup_active_ring(&self, key: &str) {
+        let removed = self.lock_active_rings().remove(key);
+        if let Some(ring) = removed {
+            ring.door.close_gracefully().await;
+        }
+    }
+
+    fn make_ring_done_hook(&self, key: String) -> OnPromptDone {
+        let active_rings = Arc::clone(&self.active_rings);
+        Arc::new(move || {
+            let removed = active_rings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+            if let Some(ring) = removed {
+                tokio::spawn(async move {
+                    ring.door.close_gracefully().await;
+                });
+            }
+        })
     }
 
     pub(crate) async fn ring_doorbell(
@@ -269,32 +864,90 @@ impl AcpConnector {
         _options: RingOptions,
     ) -> Result<DeliveryOutcome, ConnectorError> {
         self.require_rung()?;
-        let (door, state) = self.door_of(session)?;
-        if state != SessionState::Idle {
-            // ACP has no queue-behind-turn: busy/blocked/drafting sessions are never prompted.
-            return Ok(DeliveryOutcome::Refused { state });
+        if let Ok((door, state)) = self.door_of(session) {
+            if state != SessionState::Idle {
+                // ACP has no queue-behind-turn: busy/blocked/drafting sessions are never prompted.
+                return Ok(DeliveryOutcome::Refused { state });
+            }
+            let req = PromptRequest::new(
+                session.0.clone(),
+                vec![ContentBlock::from(doorbell.render())],
+            );
+            self.set_state(session, SessionState::Busy);
+            let params = serde_json::to_value(&req).map_err(json_err)?;
+            return match door.call(AGENT_METHOD_NAMES.session_prompt, params).await {
+                Ok(v) if v.get("stopReason").is_some() => {
+                    self.set_state(session, SessionState::Idle);
+                    Ok(DeliveryOutcome::Delivered { native_turn: None })
+                }
+                Ok(v) if v.get("dispatched").is_some() => {
+                    Ok(DeliveryOutcome::Delivered { native_turn: None })
+                }
+                Ok(_) => Ok(DeliveryOutcome::Uncertain),
+                Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+                Err(e) => {
+                    self.set_state(session, SessionState::Idle);
+                    Err(map_err(e))
+                }
+            };
         }
-        let req = PromptRequest::new(
-            session.0.clone(),
-            vec![ContentBlock::from(doorbell.render())],
+
+        // Resumable discovered ACP session (`<agent>:<raw_session_id>`).
+        let mut disc = self.lock_discovered().get(&session.0).cloned();
+        if disc.is_none() && session.0.contains(':') {
+            let _ = self.discover().await;
+            disc = self.lock_discovered().get(&session.0).cloned();
+        }
+        let Some(disc) = disc else {
+            return Err(ConnectorError::SessionNotFound(format!(
+                "{} is not spawn-owned or discovered via ACP",
+                session.0
+            )));
+        };
+        if self.lock_active_rings().contains_key(&session.0) {
+            return Ok(DeliveryOutcome::Refused {
+                state: SessionState::Busy,
+            });
+        }
+        let desc = self
+            .agents()
+            .into_iter()
+            .find(|a| a.name == disc.agent)
+            .ok_or_else(|| {
+                ConnectorError::Unavailable(format!("no ACP descriptor for `{}`", disc.agent))
+            })?;
+        let spawn_cwd = if disc.cwd.is_dir() {
+            disc.cwd.clone()
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        };
+        let on_done = self.make_ring_done_hook(session.0.clone());
+        let door = Arc::new(
+            AcpProcessDoor::spawn_with_hook(
+                &desc.command,
+                &desc.args,
+                &spawn_cwd,
+                &desc.env_passthrough,
+                self.rpc_timeout_ms(),
+                Some(on_done),
+            )
+            .map_err(map_err)?,
         );
-        self.set_state(session, SessionState::Busy);
-        let params = serde_json::to_value(&req).map_err(json_err)?;
-        match door.call(AGENT_METHOD_NAMES.session_prompt, params).await {
-            Ok(v) if v.get("stopReason").is_some() => {
-                self.set_state(session, SessionState::Idle);
-                Ok(DeliveryOutcome::Delivered { native_turn: None })
-            }
-            Ok(v) if v.get("dispatched").is_some() => {
-                Ok(DeliveryOutcome::Delivered { native_turn: None })
-            }
-            Ok(_) => Ok(DeliveryOutcome::Uncertain),
-            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
-            Err(e) => {
-                self.set_state(session, SessionState::Idle);
-                Err(map_err(e))
-            }
-        }
+        self.lock_active_rings().insert(
+            session.0.clone(),
+            ActiveRing {
+                child_pid: door.child_pid(),
+                door: Arc::clone(&door),
+            },
+        );
+        self.ring_discovered_on_door(
+            &session.0,
+            &disc,
+            desc.auth_method.as_deref(),
+            door,
+            doorbell,
+        )
+        .await
     }
 
     pub(crate) async fn note_plain(
@@ -354,7 +1007,7 @@ impl Connector for AcpConnector {
     }
 
     async fn discover(&self) -> Result<Vec<DetectedSession>, ConnectorError> {
-        Ok(self
+        let mut sessions: Vec<DetectedSession> = self
             .lock()
             .iter()
             .map(|(id, o)| {
@@ -374,11 +1027,108 @@ impl Connector for AcpConnector {
                     metadata,
                 }
             })
-            .collect())
+            .collect();
+
+        let discoverable: Vec<AgentDescriptor> = self
+            .agents()
+            .into_iter()
+            .filter(|a| a.discover_existing)
+            .collect();
+        if discoverable.is_empty() {
+            return Ok(sessions);
+        }
+
+        let all_procs: Vec<LiveProc> = self
+            .env
+            .processes
+            .list_processes()
+            .into_iter()
+            .map(|p| LiveProc {
+                process: ProcessRef {
+                    pid: p.pid,
+                    started_at_ms: p.started_at_ms,
+                },
+                name: p.name,
+                cwd: p.cwd,
+                cmdline: p.cmdline,
+            })
+            .collect();
+        let active_ring_pids: BTreeMap<String, Option<u32>> = self
+            .lock_active_rings()
+            .iter()
+            .map(|(k, r)| (k.clone(), r.child_pid))
+            .collect();
+        let own_ring_pid_set: BTreeSet<u32> =
+            active_ring_pids.values().flatten().copied().collect();
+        let own_discovery_pids: BTreeSet<u32> = self
+            .discovery_doors
+            .lock()
+            .await
+            .values()
+            .filter_map(|c| c.door.child_pid())
+            .collect();
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+
+        for desc in &discoverable {
+            let matching_procs: Vec<&LiveProc> = all_procs
+                .iter()
+                .filter(|p| {
+                    proc_matches_descriptor(&p.name, desc)
+                        && !own_discovery_pids.contains(&p.process.pid.0)
+                        && !own_ring_pid_set.contains(&p.process.pid.0)
+                        && !cmdline_is_acp_server(&p.cmdline)
+                })
+                .collect();
+            let prefix = format!("{}:", desc.name);
+            let has_active_ring = active_ring_pids.keys().any(|k| k.starts_with(&prefix));
+            if matching_procs.is_empty() && !has_active_ring {
+                // No live processes for this agent: release any idle discovery child.
+                if let Some(old) = self.discovery_doors.lock().await.remove(&desc.name) {
+                    tokio::spawn(async move {
+                        old.door.close_gracefully().await;
+                    });
+                }
+                continue;
+            }
+            let spawn_cwd = matching_procs
+                .iter()
+                .find_map(|p| p.cwd.clone().filter(|d| d.is_dir()))
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            if let Some((caps, listed)) = self.query_discovered_sessions(desc, &spawn_cwd).await {
+                let snap = DiscoverSnapshot {
+                    all_procs: &all_procs,
+                    active_ring_pids: &active_ring_pids,
+                    home: home.as_deref(),
+                };
+                sessions.extend(self.match_listed_to_processes(
+                    desc,
+                    caps,
+                    &listed,
+                    &matching_procs,
+                    &snap,
+                ));
+            }
+        }
+        Ok(sessions)
     }
 
     async fn state(&self, session: &NativeSessionId) -> Result<SessionState, ConnectorError> {
-        Ok(self.door_of(session)?.1)
+        if let Ok((_, st)) = self.door_of(session) {
+            return Ok(st);
+        }
+        if self.lock_active_rings().contains_key(&session.0) {
+            return Ok(SessionState::Busy);
+        }
+        if self.lock_discovered().contains_key(&session.0) {
+            return Ok(SessionState::Idle);
+        }
+        Err(ConnectorError::SessionNotFound(format!(
+            "{} is not spawn-owned or discovered via ACP",
+            session.0
+        )))
     }
 
     async fn ring(
@@ -783,6 +1533,336 @@ mod tests {
             Connector::state(&c, &sid).await.unwrap(),
             SessionState::Idle,
             "spawn-owned ACP session must return to Idle once the prompt response arrives"
+        );
+    }
+
+    #[test]
+    fn rfc3339_parser_and_cmdline_helpers() {
+        // 2026-12-09T21:45:51Z
+        let utc = parse_rfc3339_ms("2026-12-09T21:45:51Z").unwrap();
+        let offset = parse_rfc3339_ms("2026-12-09T16:45:51-05:00").unwrap();
+        assert_eq!(utc, offset);
+        let frac = parse_rfc3339_ms("2026-12-09T21:45:51.250Z").unwrap();
+        assert_eq!(frac, utc + 250);
+        assert!(parse_rfc3339_ms("not-a-timestamp").is_none());
+
+        assert_eq!(
+            extract_session_id_from_cmdline(&[
+                "agy".into(),
+                "--conversation".into(),
+                "uuid-123".into()
+            ]),
+            Some("uuid-123".into())
+        );
+        assert_eq!(
+            extract_session_id_from_cmdline(&["agy".into(), "--conversation=uuid-456".into()]),
+            Some("uuid-456".into())
+        );
+        assert_eq!(extract_session_id_from_cmdline(&["agy".into()]), None);
+        assert!(cmdline_is_acp_server(&[
+            "agy".into(),
+            "acp".into(),
+            "--stdio".into()
+        ]));
+        assert!(!cmdline_is_acp_server(&["agy".into()]));
+        assert_eq!(
+            nice_session_title(
+                None,
+                Path::new("/home/fitz"),
+                Some(Path::new("/home/fitz")),
+                "Antigravity"
+            ),
+            "Antigravity"
+        );
+        assert_eq!(
+            nice_session_title(
+                None,
+                Path::new("/work/agent-chat"),
+                Some(Path::new("/home/fitz")),
+                "Antigravity"
+            ),
+            "agent-chat"
+        );
+        assert_eq!(
+            nice_session_title(
+                Some("API v2 Webhook Update"),
+                Path::new("/home/fitz"),
+                Some(Path::new("/home/fitz")),
+                "Antigravity"
+            ),
+            "API v2 Webhook Update"
+        );
+    }
+
+    #[tokio::test]
+    async fn resumable_acp_discovery_and_per_turn_wake_flow() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let fresh_ts = "2026-12-09T21:46:00Z";
+        let fresh_ms = parse_rfc3339_ms(fresh_ts).unwrap();
+        let old_ts = "2026-12-08T10:00:00Z";
+
+        let (env, _) = crate::harness::env(
+            &json!({
+                "processes": [
+                    {
+                        "pid": 100,
+                        "started_at_ms": fresh_ms - 60_000,
+                        "name": "agy",
+                        "cwd": "/work/app",
+                        "cmdline": ["agy", "--conversation", "conv-explicit"]
+                    },
+                    {
+                        "pid": 200,
+                        "started_at_ms": fresh_ms - 1_000,
+                        "name": "agy",
+                        "cwd": "/home/fitz",
+                        "cmdline": ["agy"]
+                    },
+                    {
+                        "pid": 300,
+                        "started_at_ms": fresh_ms + 60_000,
+                        "name": "agy",
+                        "cwd": "/work/empty",
+                        "cmdline": ["agy"]
+                    },
+                    {
+                        "pid": 400,
+                        "started_at_ms": fresh_ms,
+                        "name": "agy",
+                        "cwd": "/home/fitz",
+                        "cmdline": ["agy", "acp", "--stdio"]
+                    }
+                ]
+            }),
+            Arc::new(FakeSpawner::default()),
+        );
+        let c = AcpConnector::new(bundled_manifest().unwrap(), env);
+        let desc = c
+            .agents()
+            .into_iter()
+            .find(|a| a.name == "antigravity")
+            .expect("bundled manifest must include antigravity descriptor");
+        assert!(desc.discover_existing);
+        assert_eq!(desc.auth_method.as_deref(), Some("oauth-personal"));
+        assert!(
+            desc.env_passthrough.iter().any(|k| k == "XDG_RUNTIME_DIR"),
+            "shared env_passthrough should include XDG_RUNTIME_DIR"
+        );
+
+        let listed = parse_listed_sessions(&json!({
+            "sessions": [
+                {"sessionId": "conv-fresh", "cwd": "/home/fitz", "title": "Office Ping", "updatedAt": fresh_ts},
+                {"sessionId": "conv-stale-empty", "cwd": "/work/empty", "title": "Yesterday", "updatedAt": old_ts},
+                {"sessionId": "conv-explicit", "cwd": "/work/app", "title": "Billing Refactor", "updatedAt": old_ts}
+            ]
+        }));
+        let all_procs: Vec<LiveProc> = c
+            .env
+            .processes
+            .list_processes()
+            .into_iter()
+            .map(|p| LiveProc {
+                process: ProcessRef {
+                    pid: p.pid,
+                    started_at_ms: p.started_at_ms,
+                },
+                name: p.name,
+                cwd: p.cwd,
+                cmdline: p.cmdline,
+            })
+            .collect();
+        let matching: Vec<&LiveProc> = all_procs
+            .iter()
+            .filter(|p| {
+                proc_matches_descriptor(&p.name, &desc) && !cmdline_is_acp_server(&p.cmdline)
+            })
+            .collect();
+        // pid 400 (`agy acp --stdio`) must never be treated as a user TUI.
+        assert_eq!(matching.len(), 3);
+
+        let caps = AcpCapabilities {
+            supports_list: true,
+            supports_resume: true,
+            supports_load: true,
+        };
+        let empty_rings = BTreeMap::new();
+        let snap = DiscoverSnapshot {
+            all_procs: &all_procs,
+            active_ring_pids: &empty_rings,
+            home: Some(Path::new("/home/fitz")),
+        };
+        let detected = c.match_listed_to_processes(&desc, caps, &listed, &matching, &snap);
+        // pid 100 matched conv-explicit via --conversation even though old_ts;
+        // pid 200 matched conv-fresh via cwd + updatedAt >= started_at_ms;
+        // pid 300 did NOT steal yesterday's conv-stale-empty!
+        assert_eq!(detected.len(), 2, "detected={detected:?}");
+        let by_id: BTreeMap<&str, &DetectedSession> = detected
+            .iter()
+            .map(|s| (s.native_id.0.as_str(), s))
+            .collect();
+        let exp = by_id["antigravity:conv-explicit"];
+        assert_eq!(exp.title, "Billing Refactor");
+        assert_eq!(exp.process.unwrap().pid.0, 100);
+        assert_eq!(exp.metadata["agent_display"], "Antigravity");
+
+        let bare = by_id["antigravity:conv-fresh"];
+        assert_eq!(bare.title, "Office Ping");
+        assert_eq!(bare.process.unwrap().pid.0, 200);
+
+        // Now drive a real per-turn `initialize -> authenticate -> session/resume -> session/prompt`
+        // wake over duplex streams, verifying doorbell-only text and automatic active_ring cleanup!
+        let (c2a_w, c2a_r) = tokio::io::duplex(8192);
+        let (a2c_w, a2c_r) = tokio::io::duplex(8192);
+        let key = "antigravity:conv-fresh".to_string();
+        let on_done = c.make_ring_done_hook(key.clone());
+        let door = Arc::new(AcpProcessDoor::from_io_with_hook(
+            a2c_r,
+            c2a_w,
+            2_000,
+            Some(on_done),
+        ));
+        let bell = hostile_doorbell();
+        let expected_bell = bell.render();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let fake_agy = tokio::spawn(async move {
+            let mut lines = BufReader::new(c2a_r).lines();
+            let mut w = a2c_w;
+            // 1. initialize
+            let req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(req["method"], "initialize");
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": {"sessionCapabilities": {"list": {}, "resume": {}}}
+                        }
+                    })
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            // 2. authenticate
+            let req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(req["method"], "authenticate");
+            assert_eq!(req["params"]["methodId"], "oauth-personal");
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc": "2.0", "id": req["id"], "result": {}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            // 3. session/resume
+            let req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(req["method"], "session/resume");
+            assert_eq!(req["params"]["sessionId"], "conv-fresh");
+            assert_eq!(req["params"]["cwd"], "/home/fitz");
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc": "2.0", "id": req["id"], "result": {"sessionId": "conv-fresh"}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            // 4. session/prompt
+            let req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(req["method"], "session/prompt");
+            assert_eq!(req["params"]["sessionId"], "conv-fresh");
+            assert_eq!(req["params"]["prompt"][0]["text"], expected_bell);
+            let prompt_id = req["id"].clone();
+            let _ = release_rx.await;
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            w.flush().await.unwrap();
+        });
+
+        let disc = c.lock_discovered().get(&key).cloned().unwrap();
+        c.lock_active_rings().insert(
+            key.clone(),
+            ActiveRing {
+                child_pid: Some(400),
+                door: Arc::clone(&door),
+            },
+        );
+        let outcome = c
+            .ring_discovered_on_door(
+                &key,
+                &disc,
+                desc.auth_method.as_deref(),
+                Arc::clone(&door),
+                &bell,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Delivered { native_turn: None });
+        // While prompt is in flight, session is Busy and advertises wake_pid = 400!
+        assert_eq!(
+            Connector::state(&c, &NativeSessionId(key.clone()))
+                .await
+                .unwrap(),
+            SessionState::Busy
+        );
+        let mut ring_map = BTreeMap::new();
+        ring_map.insert(key.clone(), Some(400));
+        let ring_snap = DiscoverSnapshot {
+            all_procs: &all_procs,
+            active_ring_pids: &ring_map,
+            home: Some(Path::new("/home/fitz")),
+        };
+        let during = c.match_listed_to_processes(&desc, caps, &listed, &matching, &ring_snap);
+        let waking = during.iter().find(|s| s.native_id.0 == key).unwrap();
+        assert_eq!(waking.state, SessionState::Busy);
+        assert_eq!(waking.metadata["wake_pid"], 400);
+
+        // Concurrent ring while busy must refuse cleanly.
+        assert_eq!(
+            c.ring_doorbell(&NativeSessionId(key.clone()), &bell, RingOptions::default())
+                .await
+                .unwrap(),
+            DeliveryOutcome::Refused {
+                state: SessionState::Busy
+            }
+        );
+
+        // Finish turn -> active_ring clears automatically -> Idle again.
+        let _ = release_tx.send(());
+        fake_agy.await.unwrap();
+        for _ in 0..30 {
+            if Connector::state(&c, &NativeSessionId(key.clone()))
+                .await
+                .unwrap()
+                == SessionState::Idle
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            Connector::state(&c, &NativeSessionId(key)).await.unwrap(),
+            SessionState::Idle
         );
     }
 }

@@ -14,6 +14,12 @@ use crate::markers::{HostMarker, host_marker, read_markers};
 
 /// Metadata key a host connector sets to the pid of the program in its foreground.
 pub const META_FOREGROUND_PID: &str = "foreground_pid";
+/// Metadata key an agent connector sets to the pid of an active daemon-spawned per-turn wake
+/// process (e.g. an ACP `session/resume` turn) so its child MCP shim binds to the same endpoint.
+pub const META_WAKE_PID: &str = "wake_pid";
+/// Metadata key an agent connector may set to a specific human-readable agent name (e.g.
+/// `"Antigravity"` instead of generic `"ACP Agents"`).
+pub const META_AGENT_DISPLAY: &str = "agent_display";
 /// Metadata key an agent connector sets when its own wake door is suppressed
 /// (for example Codex `--no-daemon`, or a platform without a Codex control socket).
 pub const META_WAKE_SUPPRESSED: &str = "wake_suppressed";
@@ -89,6 +95,8 @@ pub struct SessionGraph {
     endpoints: BTreeMap<EndpointId, GraphEndpoint>,
     /// Live host-reported foreground process anchor per endpoint (confirmed at graph build time).
     host_foreground: BTreeMap<EndpointId, ProcessRef>,
+    /// Live agent-reported per-turn wake child anchor per endpoint (confirmed at graph build time).
+    agent_wake: BTreeMap<EndpointId, ProcessRef>,
     /// Sessions dropped because their PID was recycled or the process is gone.
     stale: Vec<Member>,
 }
@@ -257,9 +265,10 @@ impl SessionGraph {
 
         let mut endpoints = BTreeMap::new();
         let mut host_foreground = BTreeMap::new();
+        let mut agent_wake = BTreeMap::new();
         let mut merged_hosts = BTreeSet::new();
-        let foreground_anchor = |host: &Candidate| -> Option<ProcessRef> {
-            let raw_pid = meta_u64(&host.session, META_FOREGROUND_PID)?;
+        let pid_anchor = |session: &DetectedSession, key: &str| -> Option<ProcessRef> {
+            let raw_pid = meta_u64(session, key)?;
             let pid = Pid(u32::try_from(raw_pid).ok()?);
             let info = inspector.info(pid)?;
             Some(ProcessRef {
@@ -274,16 +283,19 @@ impl SessionGraph {
             }
             let ep = merge(host, Some(agent));
             if let Some(h) = host
-                && let Some(fg) = foreground_anchor(h)
+                && let Some(fg) = pid_anchor(&h.session, META_FOREGROUND_PID)
             {
                 host_foreground.insert(ep.id.clone(), fg);
+            }
+            if let Some(wake) = pid_anchor(&agent.session, META_WAKE_PID) {
+                agent_wake.insert(ep.id.clone(), wake);
             }
             endpoints.insert(ep.id.clone(), ep);
         }
         for (hi, host) in hosts.iter().enumerate() {
             if !merged_hosts.contains(&hi) {
                 let ep = merge(Some(host), None);
-                if let Some(fg) = foreground_anchor(host) {
+                if let Some(fg) = pid_anchor(&host.session, META_FOREGROUND_PID) {
                     host_foreground.insert(ep.id.clone(), fg);
                 }
                 endpoints.insert(ep.id.clone(), ep);
@@ -292,6 +304,7 @@ impl SessionGraph {
         Self {
             endpoints,
             host_foreground,
+            agent_wake,
             stale,
         }
     }
@@ -338,12 +351,20 @@ impl SessionGraph {
             })
             .collect();
 
-        // 1. Direct containment inside a detected agent process or host-reported foreground PID.
+        // 1. Direct containment inside a detected agent process, active wake child, or
+        //    host-reported foreground PID.
         for &anchor in &anchors {
             if let Some(ep) = self
                 .endpoints
                 .values()
                 .find(|ep| ep.agent_process == Some(anchor))
+            {
+                return Some(ep.id.clone());
+            }
+            if let Some(ep) = self
+                .endpoints
+                .values()
+                .find(|ep| self.agent_wake.get(&ep.id) == Some(&anchor))
             {
                 return Some(ep.id.clone());
             }
@@ -487,10 +508,18 @@ fn merge(host: Option<&Candidate>, agent: Option<&&Candidate>) -> GraphEndpoint 
         .filter(|t| !t.is_empty())
         .or_else(|| host.map(|h| h.session.title.clone()))
         .unwrap_or_else(|| "session".to_string());
-    let runs_in = match (host, agent) {
-        (Some(h), Some(a)) => format!("{} in {}", a.connector_name, h.connector_name),
+    let agent_label = agent.map(|a| {
+        a.session
+            .metadata
+            .get(META_AGENT_DISPLAY)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&a.connector_name)
+    });
+    let runs_in = match (host, agent_label) {
+        (Some(h), Some(name)) => format!("{name} in {}", h.connector_name),
         (Some(h), None) => h.connector_name.clone(),
-        (None, Some(a)) => a.connector_name.clone(),
+        (None, Some(name)) => name.to_string(),
         (None, None) => String::new(),
     };
     GraphEndpoint {

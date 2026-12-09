@@ -995,10 +995,17 @@ impl Endpoints for ConnectorHost {
         if lock(&self.baseline).contains_key(endpoint) {
             return Ok(DeliveryOutcome::Queued);
         }
-        let ep = read(&self.graph)
-            .get(endpoint)
-            .cloned()
-            .ok_or_else(|| ConnectorError::SessionNotFound(endpoint.0.clone()))?;
+        let cached = read(&self.graph).get(endpoint).cloned();
+        let ep = match cached {
+            Some(ep) => ep,
+            None => {
+                self.refresh().await;
+                read(&self.graph)
+                    .get(endpoint)
+                    .cloned()
+                    .ok_or_else(|| ConnectorError::SessionNotFound(endpoint.0.clone()))?
+            }
+        };
         Ok(self.ring_ladder(&ep, &doorbell, mode).await)
     }
 

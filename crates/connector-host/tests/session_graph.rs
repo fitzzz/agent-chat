@@ -712,3 +712,69 @@ async fn distinct_punctuation_and_unicode_native_ids_do_not_collide_in_graph() {
         "all 5 distinct native ids must remain distinct endpoints: {listed:?}"
     );
 }
+
+#[tokio::test]
+async fn wake_pid_binds_per_turn_acp_child_to_same_endpoint_and_preserves_display_name() {
+    let t = test_env();
+    // Interactive `agy` (pid 300) and its MCP shim (pid 301).
+    proc(&t.processes, 300, None, 3_000, "agy", &["agy"], &[]);
+    proc(
+        &t.processes,
+        301,
+        Some(300),
+        3_100,
+        "agentchat-mcp",
+        &["agentchat-mcp"],
+        &[],
+    );
+    // Daemon-spawned per-turn `agy acp --stdio` child (pid 400) and its MCP shim (pid 401).
+    proc(
+        &t.processes,
+        400,
+        None,
+        4_000,
+        "agy",
+        &["agy", "acp", "--stdio"],
+        &[],
+    );
+    proc(
+        &t.processes,
+        401,
+        Some(400),
+        4_100,
+        "agentchat-mcp",
+        &["agentchat-mcp"],
+        &[],
+    );
+
+    let (acp, acp_s) = fake("acp", ConnectorRole::Agent, DoorKind::AcpStdio, false);
+    script(&acp_s).sessions = vec![session(
+        "antigravity:conv-1",
+        Some((300, 3_000)),
+        &[
+            ("agent_display", json!("Antigravity")),
+            ("wake_pid", json!(400)),
+        ],
+    )];
+
+    let host = ConnectorHost::new(t.env.clone(), vec![acp], Vec::new());
+    let listed = host.list().await;
+    assert_eq!(listed.len(), 1);
+    let expected_id = endpoint_id("acp", "antigravity:conv-1");
+    assert_eq!(listed[0].id, expected_id);
+    assert_eq!(listed[0].runs_in, "Antigravity");
+    assert!(listed[0].wakes_by_itself);
+
+    // Interactive TUI's MCP shim binds to the ACP endpoint.
+    assert_eq!(
+        host.bind_client(Some(Pid(301)), &ShimContext::default())
+            .await,
+        Some(expected_id.clone())
+    );
+    // Per-turn wake child's MCP shim binds to the EXACT SAME ACP endpoint.
+    assert_eq!(
+        host.bind_client(Some(Pid(401)), &ShimContext::default())
+            .await,
+        Some(expected_id)
+    );
+}

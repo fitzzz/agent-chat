@@ -151,7 +151,7 @@ impl Shell {
         }
         for note in changes.show {
             if let Err(e) = self.platform.notifier.show(note).await {
-                tracing::debug!(error = %e, "notification failed");
+                tracing::warn!(error = %e, "notification failed");
             }
         }
         self.tray_view = Some(view);
