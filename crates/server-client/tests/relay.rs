@@ -475,3 +475,141 @@ async fn failed_http_ack_carries_over_and_deletes_row_on_next_session() {
     .await;
     bob.stop_relay();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_share_with_id_public_descriptor_and_list_sessions() {
+    let server = FakeServer::start().await;
+    let (owner, owner_addr) = enrolled(&server, 21, 21);
+    let anon = client(&server);
+
+    let minted = agentchat_protocol::ShareId::from_timestamp_and_random(NOW, [99; 10]);
+    let session_id = SharedSessionId::from_timestamp_and_random(NOW, [42; 10]);
+    let created = owner
+        .create_share_with_id(
+            Some(&minted),
+            &CreateShareRequest {
+                shared_session: session_id.clone(),
+                title: "billing-api".into(),
+                runs_in: "Claude Code".into(),
+                answering_mode: AnsweringMode::SharedContextOnly,
+                grantee: None,
+                sealed_descriptor: B64(vec![1; 40]),
+                redeem_verifier: B64(vec![2; 32]),
+                max_redemptions: 100,
+                expires_at: Timestamp(NOW + 3_600_000),
+                public_meta: SharePublicMeta::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.id, minted);
+
+    // Public descriptor endpoint works WITHOUT bearer auth!
+    let desc = anon.get_share_descriptor(&minted).await.unwrap();
+    assert_eq!(desc.share, minted);
+    assert_eq!(desc.sealed_descriptor, B64(vec![1; 40]));
+
+    // list_sessions hits GET /api/v1/sessions.
+    server
+        .state
+        .lock()
+        .unwrap()
+        .sessions
+        .push(agentchat_server_contract::web::ManagedSessionDto {
+            id: session_id.clone(),
+            device_id: owner_addr.device.clone(),
+            device_name: "laptop".into(),
+            title: "billing-api".into(),
+            runs_in: "Claude Code".into(),
+            answering_mode: AnsweringMode::AskMeFirst,
+            wakes_by_itself: false,
+            active_grants: 1,
+            pending_widening_request: None,
+        });
+    let sessions = owner.list_sessions().await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, session_id);
+    assert_eq!(sessions[0].answering_mode, AnsweringMode::AskMeFirst);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contiguous_ack_watermark_nack_retry_changed_notices_and_sign_out_liveness() {
+    let server = FakeServer::start().await;
+    let (alice, alice_addr) = enrolled(&server, 31, 31);
+    let (bob, bob_addr) = enrolled(&server, 32, 32);
+    let bob_link = bob.relay_link();
+    let mut bob_in = bob_link.incoming();
+    let mut bob_changes = bob_link.change_notices().expect("change notices stream");
+    let mut bob_liveness = bob_link.liveness().expect("liveness stream");
+
+    eventually("bob connected on WS", || {
+        bob.relay_mode() == RelayMode::WebSocket
+    })
+    .await;
+    assert!(bob_link.is_connected().await);
+    // Drain liveness until Online is observed.
+    let mut saw_online = false;
+    for _ in 0..4 {
+        if let Ok(Some(r)) =
+            tokio::time::timeout(Duration::from_millis(200), bob_liveness.next()).await
+            && r == Reachability::Online
+        {
+            saw_online = true;
+            break;
+        }
+    }
+    assert!(saw_online, "expected Reachability::Online from liveness()");
+
+    // ServerFrame::Changed is forwarded through Link::change_notices().
+    server.push_changed(&bob_addr.device, "sessions");
+    let notice = tokio::time::timeout(Duration::from_secs(2), bob_changes.next())
+        .await
+        .expect("change notice")
+        .expect("stream open");
+    assert_eq!(notice, "sessions");
+
+    // Deliver two envelopes: cursors 1 and 2.
+    let e1 = envelope(61, &alice_addr, &bob_addr);
+    let e2 = envelope(62, &alice_addr, &bob_addr);
+    alice.relay_link().send(&bob_addr, &e1).await.unwrap();
+    alice.relay_link().send(&bob_addr, &e2).await.unwrap();
+    let got1 = next(&mut bob_in).await;
+    let got2 = next(&mut bob_in).await;
+    assert_eq!(server.mailbox_len(), 2);
+
+    // Out-of-order ACK of cursor 2 MUST NOT advance server watermark past unacked cursor 1.
+    bob_link.ack(got2.ack.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        server.mailbox_len(),
+        2,
+        "server must not delete cursor 1 when only cursor 2 was acked"
+    );
+
+    // Nacking cursor 1 releases it for redelivery without deleting it on the server.
+    bob_link.nack(got1.ack.clone()).await.unwrap();
+    let redelivered = next(&mut bob_in).await;
+    assert_eq!(redelivered.ack.cursor, got1.ack.cursor);
+    assert_eq!(redelivered.envelope, e1);
+
+    // Once cursor 1 is acked, contiguous watermark advances to 2 and clears both server rows!
+    bob_link.ack(redelivered.ack).await.unwrap();
+    eventually("contiguous watermark deleted both rows", || {
+        server.mailbox_len() == 0
+    })
+    .await;
+
+    // Sign-out clears credentials and disconnects the live relay immediately.
+    bob.clear_credentials().await.unwrap();
+    eventually("relay disconnected on sign-out", || {
+        bob.relay_mode() == RelayMode::Disconnected
+    })
+    .await;
+    assert!(!bob_link.is_connected().await);
+    assert!(bob.bearer_token().is_none());
+    assert_eq!(
+        bob.find_participants("a").await.unwrap_err(),
+        DirectoryError::Unauthorized
+    );
+    bob.stop_relay();
+}

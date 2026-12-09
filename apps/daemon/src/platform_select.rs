@@ -1,6 +1,8 @@
 //! The ONLY place `agentchatd` chooses an operating system (`daemon` feature crates; zero tray or
 //! notification crates are linked into the daemon).
 
+use std::path::Path;
+
 use agentchat_brand::Brand;
 use agentchat_platform_api::{DaemonPlatform, PlatformError};
 
@@ -19,8 +21,63 @@ pub fn fill_random(buf: &mut [u8]) -> Result<(), PlatformError> {
     os::fill_random(buf)
 }
 
-pub fn write_private_file(path: &std::path::Path, contents: &[u8]) -> Result<(), PlatformError> {
+pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), PlatformError> {
     os::write_private_file(path, contents)
+}
+
+/// Creates `dir` (and parents) with owner-only (`0700` on Unix) permissions.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), PlatformError> {
+    #[cfg(unix)]
+    {
+        use std::fs::{DirBuilder, Permissions};
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| PlatformError::Io(format!("create private dir {}: {e}", dir.display())))?;
+        let meta = std::fs::metadata(dir)
+            .map_err(|e| PlatformError::Io(format!("stat {}: {e}", dir.display())))?;
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(dir, Permissions::from_mode(0o700))
+                .map_err(|e| PlatformError::Io(format!("chmod {}: {e}", dir.display())))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| PlatformError::Io(format!("create private dir {}: {e}", dir.display())))
+    }
+}
+
+/// Enforces owner-only (`0600` on Unix) permissions on `path` and any SQLite `-wal`/`-shm`
+/// sidecar files alongside it.
+pub fn restrict_private_file(path: &Path) -> Result<(), PlatformError> {
+    #[cfg(unix)]
+    {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut targets = vec![path.to_path_buf()];
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            targets.push(path.with_file_name(format!("{name}-wal")));
+            targets.push(path.with_file_name(format!("{name}-shm")));
+        }
+        for target in targets {
+            if target.exists() {
+                std::fs::set_permissions(&target, Permissions::from_mode(0o600))
+                    .map_err(|e| PlatformError::Io(format!("chmod {}: {e}", target.display())))?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// Hyprland window rules for review popups (Linux desktops only).
@@ -61,5 +118,32 @@ mod tests {
     fn hyprland_rules_are_linux_only() {
         let rules = hyprland_rules(&Brand::CURRENT);
         assert_eq!(rules.is_some(), cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn private_dir_and_file_restrict_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentchatd-priv-test-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("main")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure_private_dir(&dir).unwrap();
+        let file = dir.join("agentchat.db");
+        std::fs::write(&file, b"db").unwrap();
+        restrict_private_file(&file).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

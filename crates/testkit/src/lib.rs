@@ -44,7 +44,8 @@ use agentchat_server_contract::{
     ActivityEventDto, CreateShareRequest, DeviceLoginPollRequest, DeviceLoginPollResponse,
     DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord, DirectoryParticipant,
     PeerPresence, PresenceUpdate, RedeemShareRequest, RedeemShareResponse, ServerInfo,
-    SettingRequestDto, ShareRecord, SignedConnectorFeedDto, UpdateDeviceKeysRequest,
+    SettingRequestDto, ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto,
+    UpdateDeviceKeysRequest,
 };
 use async_trait::async_trait;
 use futures_util::stream;
@@ -351,6 +352,11 @@ impl Store for InMemoryStore {
         Ok(guard.grants.get(id).cloned())
     }
 
+    async fn list_grants(&self) -> Result<Vec<GrantSnapshot>, StoreError> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.grants.values().cloned().collect())
+    }
+
     async fn put_grant(&self, grant: &GrantSnapshot) -> Result<(), StoreError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.grants.insert(grant.id.clone(), grant.clone());
@@ -492,6 +498,7 @@ struct SimNetInner {
     offline: BTreeSet<DeviceAddr>,
     queued: BTreeMap<DeviceAddr, Vec<Incoming>>,
     acked: Vec<AckToken>,
+    nacked: Vec<AckToken>,
     cursor: u64,
 }
 
@@ -546,6 +553,12 @@ impl SimNet {
     pub fn acked_tokens(&self) -> Vec<AckToken> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.acked.clone()
+    }
+
+    #[must_use]
+    pub fn nacked_tokens(&self) -> Vec<AckToken> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.nacked.clone()
     }
 }
 
@@ -636,6 +649,12 @@ impl Link for SimLink {
     async fn ack(&self, token: AckToken) -> Result<(), LinkError> {
         let mut guard = self.net.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.acked.push(token);
+        Ok(())
+    }
+
+    async fn nack(&self, token: AckToken) -> Result<(), LinkError> {
+        let mut guard = self.net.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.nacked.push(token);
         Ok(())
     }
 
@@ -753,11 +772,29 @@ impl Directory for FakeDirectory {
     }
 
     async fn create_share(&self, req: &CreateShareRequest) -> Result<ShareRecord, DirectoryError> {
+        self.create_share_with_id(None, req).await
+    }
+
+    async fn create_share_with_id(
+        &self,
+        client_id: Option<&ShareId>,
+        req: &CreateShareRequest,
+    ) -> Result<ShareRecord, DirectoryError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let id = ShareId::from_timestamp_and_random(
-            req.expires_at.as_millis(),
-            [guard.shares.len() as u8; 10],
-        );
+        let id = match client_id {
+            Some(id) => {
+                if guard.shares.contains_key(id) {
+                    return Err(DirectoryError::Validation(
+                        "that share id is already in use".to_string(),
+                    ));
+                }
+                id.clone()
+            }
+            None => ShareId::from_timestamp_and_random(
+                req.expires_at.as_millis(),
+                [guard.shares.len() as u8; 10],
+            ),
+        };
         let owner_p = guard
             .participants
             .first()
@@ -806,6 +843,24 @@ impl Directory for FakeDirectory {
             .get(share)
             .cloned()
             .ok_or_else(|| DirectoryError::NotFound(share.to_string()))
+    }
+
+    async fn get_share_descriptor(
+        &self,
+        share: &ShareId,
+    ) -> Result<ShareDescriptorResponse, DirectoryError> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = guard
+            .shares
+            .get(share)
+            .filter(|r| !r.revoked)
+            .ok_or_else(|| DirectoryError::NotFound(share.to_string()))?;
+        Ok(ShareDescriptorResponse {
+            share: rec.id.clone(),
+            owner_display: rec.owner_display.clone(),
+            sealed_descriptor: rec.sealed_descriptor.clone(),
+            expires_at: rec.expires_at,
+        })
     }
 
     async fn redeem_share(

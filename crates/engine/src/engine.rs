@@ -1,11 +1,12 @@
 //! Engine core: shared state, ports, typed errors, caller identity, and cross-cutting helpers
 //! (progress notification, activity log, ring ledger, session view rows).
 
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use agentchat_connector_api::{DeliveryOutcome, RingMode};
-use agentchat_crypto::{CryptoError, Opened};
+use agentchat_crypto::{CryptoError, DeviceKeys, Opened, open_at_rest, seal_at_rest};
 use agentchat_ipc_contract::{ClientKind, DaemonStatusResult, InboxItem};
 use agentchat_platform_api::DaemonPlatform;
 use agentchat_policy::{Cleared, Doorbell, HeldRequest, HoldReason, Limits};
@@ -23,13 +24,15 @@ use agentchat_server_contract::ActivityEventKind;
 use agentchat_viewmodel::{
     ActivityItem, ApprovalCard, ConnectionState, DomainEvent, SessionRow, SharedState,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use zeroize::Zeroizing;
 
 use crate::identity::LocalIdentity;
-use crate::rng::IdGen;
+use crate::rng::{EntropyRng, IdGen};
 use crate::view::ViewHost;
 use crate::{DaemonConfig, DaemonParts};
 
@@ -41,6 +44,87 @@ pub const RETRY_BASE_S: u64 = 5;
 pub const RETRY_MAX_S: u64 = 600;
 /// Maximum activity records kept in memory for doctor/status.
 const MAX_ACTIVITY: usize = 500;
+/// Maximum number of grants tracked simultaneously in per-grant rate/repeat/auto-turn maps.
+pub const MAX_TRACKED_GRANTS: usize = 1_024;
+/// Maximum label length for peer-supplied display names / titles in doorbells & cards.
+pub const MAX_LABEL_CHARS: usize = 80;
+
+const LEASES_SECRET_KEY: &str = "agentchat/tainted-leases";
+const RATE_STATE_SECRET_KEY: &str = "agentchat/rate-state";
+const OUTBOX_META_SECRET_KEY: &str = "agentchat/outbox-meta";
+const OUTBOUND_TICKETS_SECRET_KEY: &str = "agentchat/outbound-tickets";
+
+/// Maps `ActivityEventKind` to the canonical snake_case token expected by `POST /api/v1/activity`.
+#[must_use]
+pub const fn activity_outcome_token(kind: ActivityEventKind) -> &'static str {
+    match kind {
+        ActivityEventKind::AutoAnswered => "auto_answered",
+        ActivityEventKind::HeldForOwner => "held_for_owner",
+        ActivityEventKind::OwnerApproved => "owner_approved",
+        ActivityEventKind::OwnerDeclined => "owner_declined",
+        ActivityEventKind::BlockedByPolicy => "blocked_by_policy",
+        ActivityEventKind::RedactedOutbound => "redacted_outbound",
+    }
+}
+
+/// Strips ANSI escapes, ASCII/Unicode control chars, and BiDi override characters from untrusted
+/// peer labels (display names, session titles) before showing them in doorbells or cards.
+#[must_use]
+pub fn sanitize_label(raw: &str, max_chars: usize, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut chars = raw.chars().peekable();
+    let mut prev_space = true;
+    while let Some(c) = chars.next() {
+        // Strip ANSI CSI / OSC escape sequences starting with ESC (0x1B).
+        if c == '\u{001B}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for esc in chars.by_ref() {
+                    if ('@'..='~').contains(&esc) {
+                        break;
+                    }
+                }
+            } else if chars.peek() == Some(&']') {
+                chars.next();
+                for esc in chars.by_ref() {
+                    if esc == '\u{0007}' || esc == '\u{001B}' {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // Strip BiDi overrides, isolates, direction marks, and zero-width formatters.
+        if matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        ) {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = false;
+        out.push(c);
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 /// Typed engine error mapped onto JSON-RPC error codes by the IPC server.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -212,7 +296,7 @@ pub struct InboxEntry {
 }
 
 /// Time- and turn-bounded lease after an owner approves a live turn on a tainted request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaintedTurnLease {
     pub endpoint: EndpointId,
     pub ticket: TaskId,
@@ -221,28 +305,81 @@ pub struct TaintedTurnLease {
 }
 
 /// Owner-side open share link (k-derived key-auth key kept for ShareRedeem verification).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` ALWAYS redacts `key_auth`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct OwnerShare {
     pub share: ShareId,
     pub session: SharedSessionId,
-    pub key_auth: [u8; 32],
+    pub key_auth: Zeroizing<[u8; 32]>,
     pub mode: AnsweringMode,
     pub expires_at: Timestamp,
     pub single_use: bool,
     pub for_participant: Option<ParticipantId>,
 }
 
+impl fmt::Debug for OwnerShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnerShare")
+            .field("share", &self.share)
+            .field("session", &self.session)
+            .field("key_auth", &"[REDACTED]")
+            .field("mode", &self.mode)
+            .field("expires_at", &self.expires_at)
+            .field("single_use", &self.single_use)
+            .field("for_participant", &self.for_participant)
+            .finish()
+    }
+}
+
 /// Grantee-side redemption awaiting the owner's `ShareAccept`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` ALWAYS redacts `key_auth`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PendingRedeem {
     pub share: ShareId,
-    pub key_auth: [u8; 32],
+    pub key_auth: Zeroizing<[u8; 32]>,
     pub grant: GrantId,
     pub session: SharedSessionId,
     pub owner: DeviceAddr,
     pub owner_keys: DevicePublicKeys,
     pub owner_display: String,
     pub title: String,
+    pub expires_at: Timestamp,
+}
+
+impl fmt::Debug for PendingRedeem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingRedeem")
+            .field("share", &self.share)
+            .field("key_auth", &"[REDACTED]")
+            .field("grant", &self.grant)
+            .field("session", &self.session)
+            .field("owner", &self.owner)
+            .field("owner_display", &self.owner_display)
+            .field("title", &self.title)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Durable metadata for an outbox entry (recipient for receipt ownership checks + receipt flag).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxMeta {
+    pub to: DeviceAddr,
+    pub requires_receipt: bool,
+    pub expires_at: Timestamp,
+}
+
+/// Durable outbound ticket metadata persisted across daemon restarts so asynchronous replies
+/// still ring and populate the asker's original session endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredOutboundTicket {
+    pub thread: ThreadId,
+    pub peer: DeviceAddr,
+    pub grant: GrantId,
+    pub session: Option<SharedSessionId>,
+    pub endpoint: Option<EndpointId>,
+    pub intent: Intent,
+    pub created_at: Timestamp,
 }
 
 /// Web-originated widening request awaiting a local human click (Law L8).
@@ -291,12 +428,14 @@ pub struct State {
     pub revoked_received: BTreeSet<GrantId>,
     pub jobs: BTreeMap<TaskId, AnswerJob>,
     pub rate: BTreeMap<GrantId, VecDeque<Timestamp>>,
-    pub thread_turns: BTreeMap<ThreadId, u32>,
-    pub repeats: BTreeMap<GrantId, (String, u32)>,
+    pub grant_auto_turns: BTreeMap<GrantId, VecDeque<Timestamp>>,
+    pub repeats: BTreeMap<GrantId, ([u8; 32], u32)>,
     pub settings: BTreeMap<String, PendingSetting>,
     pub activity: VecDeque<ActivityRecord>,
     pub popup_tokens: BTreeSet<String>,
-    pub fire_and_forget: BTreeSet<EnvelopeId>,
+    pub outbox_meta: BTreeMap<EnvelopeId, OutboxMeta>,
+    pub outbound_tickets: BTreeMap<TaskId, StoredOutboundTicket>,
+    pub login_poll_cancel: Option<CancellationToken>,
     pub quiet_notes: u32,
     pub tampered_holds: u32,
     pub server_url: Option<String>,
@@ -318,6 +457,7 @@ pub struct Inner {
     pub scanner: Scanner,
     pub ids: IdGen,
     pub state: Mutex<State>,
+    pub secrets_lock: AsyncMutex<()>,
     pub views: ViewHost,
     pub answer_slots: Arc<Semaphore>,
     pub progress: Notify,
@@ -389,6 +529,7 @@ impl Engine {
                 scanner,
                 ids,
                 state: Mutex::new(state),
+                secrets_lock: AsyncMutex::new(()),
                 views,
                 answer_slots: Arc::new(Semaphore::new(slots)),
                 progress: Notify::new(),
@@ -411,16 +552,34 @@ impl Engine {
         &self.inner.cfg.limits
     }
 
-    /// This device's address.
+    /// This device's address (live-updated on enrollment without restart).
     #[must_use]
-    pub fn me(&self) -> &DeviceAddr {
-        &self.inner.identity.me
+    pub fn me(&self) -> DeviceAddr {
+        self.inner.identity.me()
+    }
+
+    /// This device's display name (live-updated on enrollment without restart).
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        self.inner.identity.display_name()
+    }
+
+    /// Whether this device is currently enrolled with a team server.
+    #[must_use]
+    pub fn is_enrolled(&self) -> bool {
+        self.inner.identity.is_enrolled()
+    }
+
+    /// Snapshot of this device's active + retained KEM key bundle.
+    #[must_use]
+    pub fn keys_snapshot(&self) -> DeviceKeys {
+        self.inner.identity.keys_snapshot()
     }
 
     /// This device's public keys (published to the directory and pinned by peers).
     #[must_use]
     pub fn public_keys(&self) -> DevicePublicKeys {
-        self.inner.identity.keys.public_keys()
+        self.inner.identity.public_keys()
     }
 
     /// The presenter-backed view host (snapshots + revision broadcast).
@@ -491,7 +650,7 @@ impl Engine {
             peer: peer.map(|p| p.participant.clone()),
             shared_session: session.cloned(),
             answering_mode: mode,
-            outcome: format!("{kind:?}"),
+            outcome: activity_outcome_token(kind).to_string(),
             redactions,
             duration_ms: 0,
             at,
@@ -561,10 +720,16 @@ impl Engine {
             .list_shared_sessions()
             .await
             .unwrap_or_default();
+        let link_online = self.inner.link.is_connected().await;
         let st = self.state();
+        let connected = match st.connection {
+            Some(ConnectionState::Disconnected) => false,
+            Some(_) => true,
+            None => link_online,
+        };
         DaemonStatusResult {
             running: !self.inner.shutdown.is_cancelled(),
-            connected: !matches!(st.connection, None | Some(ConnectionState::Disconnected)),
+            connected,
             server_url: st.server_url.clone(),
             active_sessions: u32::try_from(sessions.iter().filter(|s| !s.stopped).count())
                 .unwrap_or(u32::MAX),
@@ -602,7 +767,7 @@ impl Engine {
             .list_shared_sessions()
             .await
             .unwrap_or_default();
-        let grants = self.state().session_grants.clone();
+        let grants = self.active_grants_by_session().await;
         let rows = endpoints
             .iter()
             .map(|ep| {
@@ -732,7 +897,11 @@ impl Engine {
                     TrustLevel::DirectoryObserved => "directory_observed",
                     TrustLevel::Unverified => "unverified",
                 };
-                (p.display_name, p.trust >= TrustLevel::VerifiedByLink, label)
+                (
+                    sanitize_label(&p.display_name, MAX_LABEL_CHARS, "Unknown sender"),
+                    p.trust >= TrustLevel::VerifiedByLink,
+                    label,
+                )
             }
             _ => ("Unknown sender".to_string(), false, "unverified"),
         }
@@ -821,5 +990,234 @@ impl Engine {
     #[must_use]
     pub fn tickets(&self) -> Vec<Ticket> {
         self.state().tickets.values().cloned().collect()
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Encrypted SecretStore persistence helpers for crash-safe engine state
+    // -----------------------------------------------------------------------------------------
+
+    pub(crate) async fn put_encrypted_secret<T: Serialize>(
+        &self,
+        key: &str,
+        aad: &[u8],
+        value: &T,
+    ) -> Result<(), EngineError> {
+        let pt = serde_json::to_vec(value)
+            .map_err(|e| EngineError::Internal(format!("encode {key}: {e}")))?;
+        let (ct, nonce) = seal_at_rest(
+            &self.inner.identity.view_key,
+            aad,
+            &pt,
+            &mut EntropyRng(self.inner.entropy.as_ref()),
+        )?;
+        let mut blob = Vec::with_capacity(24 + ct.len());
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ct);
+        self.inner
+            .platform
+            .secrets
+            .put(key, &blob)
+            .await
+            .map_err(|e| EngineError::Unavailable(format!("secret store put {key}: {e}")))
+    }
+
+    pub(crate) async fn get_encrypted_secret<T: for<'de> Deserialize<'de>>(
+        &self,
+        key: &str,
+        aad: &[u8],
+    ) -> Option<T> {
+        let raw = self.inner.platform.secrets.get(key).await.ok()??;
+        if raw.len() <= 24 {
+            return None;
+        }
+        let nonce: [u8; 24] = raw[..24].try_into().ok()?;
+        let pt = open_at_rest(&self.inner.identity.view_key, aad, &raw[24..], &nonce).ok()?;
+        serde_json::from_slice(&pt).ok()
+    }
+
+    pub(crate) async fn persist_leases(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let now = self.now();
+        let leases: Vec<TaintedTurnLease> = {
+            let mut st = self.state();
+            st.leases
+                .retain(|_, l| l.expires_at > now && l.turns_left > 0);
+            st.leases.values().cloned().collect()
+        };
+        let _ = self
+            .put_encrypted_secret(LEASES_SECRET_KEY, b"agentchat/v1/tainted-leases", &leases)
+            .await;
+    }
+
+    pub(crate) async fn load_leases(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let Some(leases) = self
+            .get_encrypted_secret::<Vec<TaintedTurnLease>>(
+                LEASES_SECRET_KEY,
+                b"agentchat/v1/tainted-leases",
+            )
+            .await
+        else {
+            return;
+        };
+        let now = self.now();
+        let mut st = self.state();
+        for lease in leases {
+            if lease.expires_at > now && lease.turns_left > 0 {
+                st.leases.insert(lease.endpoint.clone(), lease);
+            }
+        }
+    }
+
+    pub(crate) async fn persist_rate_state(&self) {
+        #[derive(Serialize)]
+        struct PersistedRate {
+            rate: BTreeMap<GrantId, Vec<Timestamp>>,
+            grant_auto_turns: BTreeMap<GrantId, Vec<Timestamp>>,
+            repeats: BTreeMap<GrantId, (String, u32)>,
+        }
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot = {
+            let st = self.state();
+            PersistedRate {
+                rate: st
+                    .rate
+                    .iter()
+                    .map(|(g, q)| (g.clone(), q.iter().copied().collect()))
+                    .collect(),
+                grant_auto_turns: st
+                    .grant_auto_turns
+                    .iter()
+                    .map(|(g, q)| (g.clone(), q.iter().copied().collect()))
+                    .collect(),
+                repeats: st
+                    .repeats
+                    .iter()
+                    .map(|(g, (d, n))| (g.clone(), (crate::rng::to_hex(d), *n)))
+                    .collect(),
+            }
+        };
+        let _ = self
+            .put_encrypted_secret(RATE_STATE_SECRET_KEY, b"agentchat/v1/rate-state", &snapshot)
+            .await;
+    }
+
+    pub(crate) async fn load_rate_state(&self) {
+        #[derive(Deserialize)]
+        struct PersistedRate {
+            #[serde(default)]
+            rate: BTreeMap<GrantId, Vec<Timestamp>>,
+            #[serde(default)]
+            grant_auto_turns: BTreeMap<GrantId, Vec<Timestamp>>,
+            #[serde(default)]
+            repeats: BTreeMap<GrantId, (String, u32)>,
+        }
+        let _guard = self.inner.secrets_lock.lock().await;
+        let Some(loaded) = self
+            .get_encrypted_secret::<PersistedRate>(
+                RATE_STATE_SECRET_KEY,
+                b"agentchat/v1/rate-state",
+            )
+            .await
+        else {
+            return;
+        };
+        let now = self.now();
+        let window_start = now.saturating_sub_secs(u64::from(self.limits().rate_window_s));
+        let mut st = self.state();
+        for (grant, ts) in loaded.rate {
+            if st.rate.len() >= MAX_TRACKED_GRANTS {
+                break;
+            }
+            let kept: VecDeque<Timestamp> = ts.into_iter().filter(|t| *t >= window_start).collect();
+            if !kept.is_empty() {
+                st.rate.insert(grant, kept);
+            }
+        }
+        for (grant, ts) in loaded.grant_auto_turns {
+            if st.grant_auto_turns.len() >= MAX_TRACKED_GRANTS {
+                break;
+            }
+            let kept: VecDeque<Timestamp> = ts.into_iter().filter(|t| *t >= window_start).collect();
+            if !kept.is_empty() {
+                st.grant_auto_turns.insert(grant, kept);
+            }
+        }
+        for (grant, (hex_digest, count)) in loaded.repeats {
+            if st.repeats.len() >= MAX_TRACKED_GRANTS {
+                break;
+            }
+            if let Some(bytes) = crate::rng::from_hex(&hex_digest)
+                && let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
+            {
+                st.repeats.insert(grant, (arr, count));
+            }
+        }
+    }
+
+    pub(crate) async fn persist_outbox_meta(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let now = self.now();
+        let snapshot: BTreeMap<EnvelopeId, OutboxMeta> = {
+            let mut st = self.state();
+            st.outbox_meta.retain(|_, m| m.expires_at > now);
+            st.outbox_meta.clone()
+        };
+        let _ = self
+            .put_encrypted_secret(
+                OUTBOX_META_SECRET_KEY,
+                b"agentchat/v1/outbox-meta",
+                &snapshot,
+            )
+            .await;
+    }
+
+    pub(crate) async fn load_outbox_meta(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let Some(loaded) = self
+            .get_encrypted_secret::<BTreeMap<EnvelopeId, OutboxMeta>>(
+                OUTBOX_META_SECRET_KEY,
+                b"agentchat/v1/outbox-meta",
+            )
+            .await
+        else {
+            return;
+        };
+        let now = self.now();
+        let mut st = self.state();
+        for (id, meta) in loaded {
+            if meta.expires_at > now {
+                st.outbox_meta.insert(id, meta);
+            }
+        }
+    }
+
+    pub(crate) async fn persist_outbound_tickets(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot = self.state().outbound_tickets.clone();
+        let _ = self
+            .put_encrypted_secret(
+                OUTBOUND_TICKETS_SECRET_KEY,
+                b"agentchat/v1/outbound-tickets",
+                &snapshot,
+            )
+            .await;
+    }
+
+    pub(crate) async fn load_outbound_tickets(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let Some(loaded) = self
+            .get_encrypted_secret::<BTreeMap<TaskId, StoredOutboundTicket>>(
+                OUTBOUND_TICKETS_SECRET_KEY,
+                b"agentchat/v1/outbound-tickets",
+            )
+            .await
+        else {
+            return;
+        };
+        let mut st = self.state();
+        for (task, rec) in loaded {
+            st.outbound_tickets.insert(task, rec);
+        }
     }
 }

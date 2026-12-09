@@ -183,18 +183,64 @@ impl WorkerRuntime for UnconfiguredRuntime {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
+
     use super::*;
 
-    fn request(program: &str, args: &[&str]) -> SpawnRequest {
+    fn child_request(mode: &str) -> SpawnRequest {
+        let exe = std::env::current_exe().expect("test binary path");
         SpawnRequest {
-            program: program.into(),
-            args: args.iter().map(ToString::to_string).collect(),
+            program: exe,
+            args: vec![
+                "--exact".into(),
+                "adapters::tests::spawner_child_helper".into(),
+                "--nocapture".into(),
+            ],
             cwd: None,
             env_allowlist: vec![],
-            extra_env: vec![("AGENTCHAT_TEST_EXTRA".into(), "1".into())],
+            extra_env: vec![
+                ("AGENTCHAT_TEST_EXTRA".into(), "1".into()),
+                ("AGENTCHAT_SPAWNER_CHILD_MODE".into(), mode.into()),
+            ],
             stdin: None,
             timeout_ms: 5_000,
             max_stdout_bytes: 1_024,
+        }
+    }
+
+    /// Portable in-binary child helper invoked by `spawner_clears_env_bounds_output_and_times_out`
+    /// so daemon tests run identically on Linux, macOS, and Windows with zero `sh`/`head`/`cat`.
+    #[test]
+    fn spawner_child_helper() {
+        let Ok(mode) = std::env::var("AGENTCHAT_SPAWNER_CHILD_MODE") else {
+            return;
+        };
+        let mut stdout = std::io::stdout().lock();
+        match mode.as_str() {
+            "env_and_flood" => {
+                let extra = std::env::var("AGENTCHAT_TEST_EXTRA").unwrap_or_default();
+                let leaked = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
+                let _ = writeln!(stdout, "AGENTCHAT_TEST_EXTRA={extra}");
+                let _ = writeln!(stdout, "CARGO_PKG_NAME={leaked}");
+                // 200 KB of output exceeds any pipe buffer: parent must keep draining past its cap.
+                let chunk = [b'x'; 4_096];
+                for _ in 0..50 {
+                    let _ = stdout.write_all(&chunk);
+                }
+                let _ = stdout.flush();
+            }
+            "sleep" => {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            "echo_stdin" => {
+                let mut input = Vec::new();
+                let _ = std::io::stdin().read_to_end(&mut input);
+                let _ = stdout.write_all(b"STDIN:");
+                let _ = stdout.write_all(&input);
+                let _ = stdout.write_all(b":END\n");
+                let _ = stdout.flush();
+            }
+            _ => {}
         }
     }
 
@@ -210,28 +256,31 @@ mod tests {
 
     #[tokio::test]
     async fn spawner_clears_env_bounds_output_and_times_out() {
-        // 200 KB of output exceeds any pipe buffer: the spawner must keep draining past the cap.
         let out = ScrubbedSpawner
-            .run(request(
-                "sh",
-                &["-c", "env; head -c 200000 /dev/zero | tr '\\0' x"],
-            ))
+            .run(child_request("env_and_flood"))
             .await
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.stdout.len(), 1_024);
-        assert!(text.contains("AGENTCHAT_TEST_EXTRA=1"));
+        assert!(text.contains("AGENTCHAT_TEST_EXTRA=1"), "{text}");
         assert!(
-            !text.contains("CARGO_PKG_NAME"),
-            "parent env leaked into child"
+            !text.contains("CARGO_PKG_NAME=agentchat-daemon"),
+            "parent env leaked into child: {text}"
         );
-        let mut slow = request("sh", &["-c", "sleep 5"]);
-        slow.timeout_ms = 50;
+
+        let mut slow = child_request("sleep");
+        slow.timeout_ms = 80;
         slow.stdin = Some(vec![b'a'; 256 * 1024]);
         assert!(ScrubbedSpawner.run(slow).await.unwrap().timed_out);
-        let mut input = request("cat", &[]);
+
+        let mut input = child_request("echo_stdin");
         input.stdin = Some(b"hello".to_vec());
-        assert_eq!(ScrubbedSpawner.run(input).await.unwrap().stdout, b"hello");
+        let echoed = ScrubbedSpawner.run(input).await.unwrap();
+        let echoed_text = String::from_utf8_lossy(&echoed.stdout);
+        assert!(
+            echoed_text.contains("STDIN:hello:END"),
+            "stdin was not delivered: {echoed_text}"
+        );
     }
 
     #[tokio::test]

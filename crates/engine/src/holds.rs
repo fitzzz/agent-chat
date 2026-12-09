@@ -17,8 +17,8 @@ use agentchat_viewmodel::{ApprovalCard, DomainEvent, RiskChip};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
-    Caller, Direction, Engine, EngineError, HoldEntry, InboxEntry, TAINTED_LEASE_S,
-    TaintedTurnLease, Ticket,
+    Caller, Direction, Engine, EngineError, HoldEntry, InboxEntry, MAX_LABEL_CHARS,
+    TAINTED_LEASE_S, TaintedTurnLease, Ticket, sanitize_label,
 };
 use crate::pipeline::outbound::SendOutcome;
 
@@ -168,10 +168,10 @@ impl Engine {
         let reason = display_reason.unwrap_or(h.reason);
         let session = h.body.target.clone();
         let session_title = match &session {
-            Some(s) => self
-                .session_record(s)
-                .await
-                .map_or_else(|_| "a shared session".to_string(), |r| r.title),
+            Some(s) => self.session_record(s).await.map_or_else(
+                |_| "a shared session".to_string(),
+                |r| sanitize_label(&r.title, MAX_LABEL_CHARS, "a shared session"),
+            ),
             None => "a shared session".to_string(),
         };
         let (from_display, from_verified) = self.peer_display(&h.from).await;
@@ -313,6 +313,21 @@ impl Engine {
             );
         }
         if decision == OwnerDecision::ApproveLive {
+            // Serialize overlapping live approvals per endpoint BEFORE verifying presence or
+            // taking the hold so the hold stays intact if another tainted turn is still active.
+            if let Some(session_id) = &entry.session
+                && let Ok(record) = self.session_record(session_id).await
+                && self.active_lease(&record.endpoint).is_some()
+            {
+                return reinsert(
+                    self,
+                    entry,
+                    EngineError::Unavailable(
+                        "another live request is already active in this session; wait for it to finish before approving another"
+                            .to_string(),
+                    ),
+                );
+            }
             let presence = &self.inner.platform.presence;
             if presence.available().await {
                 match presence
@@ -338,6 +353,21 @@ impl Engine {
                     entry,
                     EngineError::Forbidden(
                         "live approval needs a desktop surface or TTY confirm code when presence is unavailable"
+                            .to_string(),
+                    ),
+                );
+            }
+            // Re-check atomically right after async presence verification in case a concurrent
+            // approval claimed the endpoint while the user was confirming.
+            if let Some(session_id) = &entry.session
+                && let Ok(record) = self.session_record(session_id).await
+                && self.active_lease(&record.endpoint).is_some()
+            {
+                return reinsert(
+                    self,
+                    entry,
+                    EngineError::Unavailable(
+                        "another live request is already active in this session; wait for it to finish before approving another"
                             .to_string(),
                     ),
                 );
@@ -454,6 +484,15 @@ impl Engine {
         };
         {
             let mut st = self.state();
+            if let Some(existing) = st.leases.get(&record.endpoint)
+                && existing.expires_at > now
+                && existing.turns_left > 0
+                && existing.ticket != task
+            {
+                return Err(EngineError::Unavailable(
+                    "another live request is already active in this session".to_string(),
+                ));
+            }
             st.leases.insert(
                 record.endpoint.clone(),
                 TaintedTurnLease {
@@ -498,6 +537,7 @@ impl Engine {
                 is_note: false,
             });
         }
+        self.persist_leases().await;
         self.record_activity(
             ActivityEventKind::OwnerApproved,
             "Approved a request for your live session.",
@@ -506,7 +546,8 @@ impl Engine {
             Some(&d.from),
             Some(&session_id),
         );
-        let Some(bell) = build_doorbell(&delivery, &from_display, &record.title) else {
+        let safe_title = sanitize_label(&record.title, MAX_LABEL_CHARS, "a shared session");
+        let Some(bell) = build_doorbell(&delivery, &from_display, &safe_title) else {
             return Err(EngineError::Internal("doorbell refused".to_string()));
         };
         let outcome = self.ring_with_ledger(&task, &record.endpoint, bell).await?;

@@ -1,26 +1,29 @@
 //! Local device identity: Ed25519 signing key (derived from the `DeviceSecret`), rotatable X25519
-//! KEM keys (7-day rotation, 14-day retention, re-derived from persisted seeds), the
-//! `ClearanceKey` that MACs persisted holds, and the presenter `view_key`. All key material lives
-//! in the platform `SecretStore` (OS keyring); nothing secret touches the SQLite store.
+//! KEM keys (7-day validity, 7-day post-expiry retention = 14 days total, re-derived from
+//! persisted seeds), the `ClearanceKey` that MACs persisted holds, and the presenter `view_key`.
+//! All key material lives in the platform `SecretStore` (OS keyring); nothing secret touches the
+//! SQLite store.
 
 use core::fmt;
+use std::sync::RwLock;
 
 use agentchat_crypto::{DeviceKeys, DeviceSecret};
+pub use agentchat_crypto::{
+    KEM_RETENTION_AFTER_EXPIRY_S, KEM_RETENTION_S, KEM_ROTATION_LEAD_S, KEM_ROTATION_S,
+};
 use agentchat_platform_api::SecretStore;
 use agentchat_policy::ClearanceKey;
-use agentchat_protocol::{DeviceAddr, DeviceId, KemKeyId, ParticipantId, Timestamp};
+use agentchat_protocol::{
+    DeviceAddr, DeviceId, DevicePublicKeys, KemKeyId, ParticipantId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::DaemonError;
 use crate::rng::{IdGen, SeedRng, from_hex, to_hex};
 
-/// KEM rotation period (`kem_rotation_s`, limits.md).
-pub const KEM_ROTATION_S: u64 = 7 * 86_400;
-/// KEM private-key retention (`kem_retention_s`, limits.md).
-pub const KEM_RETENTION_S: u64 = 14 * 86_400;
 /// Rotate when the active KEM certificate expires within this window.
-pub const KEM_ROTATE_AHEAD_S: u64 = 86_400;
+pub const KEM_ROTATE_AHEAD_S: u64 = KEM_ROTATION_LEAD_S;
 
 const KEY_IDENTITY: &str = "agentchat/identity";
 const KEY_DEVICE_SECRET: &str = "agentchat/device-secret";
@@ -40,29 +43,40 @@ struct StoredIdentity {
     device: DeviceId,
     display_name: String,
     enrolled: bool,
+    #[serde(default)]
+    keys_unpublished: bool,
     kems: Vec<StoredKem>,
 }
 
-/// The daemon's own cryptographic identity.
+struct MutableIdentity {
+    me: DeviceAddr,
+    display_name: String,
+    enrolled: bool,
+    keys: DeviceKeys,
+    keys_unpublished: bool,
+}
+
+/// The daemon's own cryptographic identity (live-updatable for enrollment, sign-out, and runtime
+/// KEM rotation without restarting the daemon).
 pub struct LocalIdentity {
-    pub me: DeviceAddr,
-    pub display_name: String,
-    pub keys: DeviceKeys,
+    inner: RwLock<MutableIdentity>,
+    device_secret: Zeroizing<[u8; 32]>,
     pub clearance: ClearanceKey,
     pub view_key: Zeroizing<[u8; 32]>,
     pub scanner_salt: [u8; 16],
-    pub enrolled: bool,
-    /// True when `load_or_create` rotated the KEM key (caller should publish new public keys).
+    /// True when `load_or_create` rotated the KEM key or persisted keys are still unpublished.
     pub rotated: bool,
 }
 
 impl fmt::Debug for LocalIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         f.debug_struct("LocalIdentity")
-            .field("me", &self.me)
-            .field("display_name", &self.display_name)
-            .field("keys", &self.keys)
-            .field("enrolled", &self.enrolled)
+            .field("me", &guard.me)
+            .field("display_name", &guard.display_name)
+            .field("keys", &guard.keys)
+            .field("enrolled", &guard.enrolled)
+            .field("keys_unpublished", &guard.keys_unpublished)
             .finish_non_exhaustive()
     }
 }
@@ -74,12 +88,17 @@ fn salt_from(view_key: &[u8; 32]) -> [u8; 16] {
     salt
 }
 
+fn retention_after_expiry_ms() -> u64 {
+    KEM_RETENTION_AFTER_EXPIRY_S.saturating_mul(1_000)
+}
+
 impl LocalIdentity {
     /// Fresh in-memory identity (tests and first run).
     #[must_use]
     pub fn generate(me: DeviceAddr, display_name: &str, ids: &IdGen) -> Self {
         let now = ids.now();
-        let secret = DeviceSecret::from_bytes(ids.bytes32());
+        let secret_bytes = ids.bytes32();
+        let secret = DeviceSecret::from_bytes(secret_bytes);
         let mut seed_rng = SeedRng::new(ids.bytes32());
         let keys = DeviceKeys::from_secret(
             &secret,
@@ -89,15 +108,88 @@ impl LocalIdentity {
         );
         let view_key = ids.bytes32();
         Self {
-            me,
-            display_name: display_name.to_string(),
-            keys,
+            inner: RwLock::new(MutableIdentity {
+                me,
+                display_name: display_name.to_string(),
+                enrolled: false,
+                keys,
+                keys_unpublished: false,
+            }),
+            device_secret: Zeroizing::new(secret_bytes),
             clearance: ClearanceKey::from_bytes(ids.bytes32()),
             scanner_salt: salt_from(&view_key),
             view_key: Zeroizing::new(view_key),
-            enrolled: false,
             rotated: false,
         }
+    }
+
+    #[must_use]
+    pub fn me(&self) -> DeviceAddr {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .me
+            .clone()
+    }
+
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .display_name
+            .clone()
+    }
+
+    #[must_use]
+    pub fn is_enrolled(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .enrolled
+    }
+
+    #[must_use]
+    pub fn keys_unpublished(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys_unpublished
+    }
+
+    #[must_use]
+    pub fn public_keys(&self) -> DevicePublicKeys {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys
+            .public_keys()
+    }
+
+    /// Snapshot of the current key bundle (active + retained KEMs) for sealing/opening envelopes.
+    #[must_use]
+    pub fn keys_snapshot(&self) -> DeviceKeys {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys
+            .clone()
+    }
+
+    /// Reads the enrolled `DeviceId` from `SecretStore` (if this device was previously enrolled).
+    pub async fn load_enrolled_device(
+        secrets: &dyn SecretStore,
+    ) -> Result<Option<DeviceId>, DaemonError> {
+        let Some(raw) = secrets
+            .get(KEY_IDENTITY)
+            .await
+            .map_err(|e| DaemonError::Config(format!("secret store: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let stored: StoredIdentity = serde_json::from_slice(&raw)
+            .map_err(|e| DaemonError::Config(format!("corrupt identity record: {e}")))?;
+        Ok(stored.enrolled.then_some(stored.device))
     }
 
     /// Loads the persisted identity from the `SecretStore`, creating it on first run and
@@ -154,6 +246,7 @@ impl LocalIdentity {
                     device: DeviceId::from_timestamp_and_random(now.as_millis(), ids.random10()),
                     display_name: default_display_name.to_string(),
                     enrolled: false,
+                    keys_unpublished: false,
                     kems: Vec::new(),
                 },
             };
@@ -161,36 +254,175 @@ impl LocalIdentity {
         let needs_rotation = stored
             .kems
             .last()
-            .is_none_or(|k| k.not_after <= now.saturating_add_secs(KEM_ROTATE_AHEAD_S));
+            .is_none_or(|k| now >= k.not_after.saturating_sub_secs(KEM_ROTATION_LEAD_S));
         if needs_rotation {
             stored.kems.push(StoredKem {
                 id: ids.kem(),
                 not_after: now.saturating_add_secs(KEM_ROTATION_S),
                 seed_hex: to_hex(&ids.bytes32()),
             });
+            stored.keys_unpublished = true;
             rotated = true;
         }
-        // Drop KEMs whose retention window has fully elapsed (secure deletion of old seeds).
-        stored.kems.retain(|k| {
-            now.as_millis().saturating_sub(k.not_after.as_millis()) <= KEM_RETENTION_S * 1_000
-        });
+        // Drop KEMs whose post-expiry retention window has fully elapsed.
+        let retention_ms = retention_after_expiry_ms();
+        stored
+            .kems
+            .retain(|k| now.as_millis().saturating_sub(k.not_after.as_millis()) <= retention_ms);
         let keys = rebuild_keys(&device_secret, &stored.kems, now)?;
         let json = serde_json::to_vec(&stored)
             .map_err(|e| DaemonError::Config(format!("identity encode: {e}")))?;
         secrets.put(KEY_IDENTITY, &json).await.map_err(secret_err)?;
         Ok(Self {
-            me: DeviceAddr {
-                participant: stored.participant,
-                device: stored.device,
-            },
-            display_name: stored.display_name,
-            keys,
+            inner: RwLock::new(MutableIdentity {
+                me: DeviceAddr {
+                    participant: stored.participant,
+                    device: stored.device,
+                },
+                display_name: stored.display_name,
+                enrolled: stored.enrolled,
+                keys,
+                keys_unpublished: stored.keys_unpublished,
+            }),
+            device_secret: Zeroizing::new(device_secret),
             clearance: ClearanceKey::from_bytes(clearance),
             scanner_salt: salt_from(&view_key),
             view_key: Zeroizing::new(view_key),
-            enrolled: stored.enrolled,
             rotated,
         })
+    }
+
+    /// Rotates the active KEM key at runtime if within [`KEM_ROTATION_LEAD_S`] of expiry,
+    /// persisting the new seed and marking `keys_unpublished = true` until published.
+    pub async fn rotate_kem_if_due(
+        &self,
+        secrets: &dyn SecretStore,
+        ids: &IdGen,
+    ) -> Result<bool, DaemonError> {
+        let now = ids.now();
+        let due = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys
+            .rotation_due(now);
+        if !due {
+            return Ok(false);
+        }
+        let secret_err = |e: agentchat_platform_api::PlatformError| {
+            DaemonError::Config(format!("secret store: {e}"))
+        };
+        let new_kem_id = ids.kem();
+        let new_not_after = now.saturating_add_secs(KEM_ROTATION_S);
+        let new_seed = ids.bytes32();
+        let retention_ms = retention_after_expiry_ms();
+
+        // Update persisted record if initialized in SecretStore.
+        if let Some(raw) = secrets.get(KEY_IDENTITY).await.map_err(secret_err)? {
+            let mut stored: StoredIdentity = serde_json::from_slice(&raw)
+                .map_err(|e| DaemonError::Config(format!("corrupt identity record: {e}")))?;
+            stored.kems.push(StoredKem {
+                id: new_kem_id.clone(),
+                not_after: new_not_after,
+                seed_hex: to_hex(&new_seed),
+            });
+            stored.keys_unpublished = true;
+            stored.kems.retain(|k| {
+                now.as_millis().saturating_sub(k.not_after.as_millis()) <= retention_ms
+            });
+            let json = serde_json::to_vec(&stored)
+                .map_err(|e| DaemonError::Config(format!("identity encode: {e}")))?;
+            secrets.put(KEY_IDENTITY, &json).await.map_err(secret_err)?;
+            let rebuilt = rebuild_keys(&self.device_secret, &stored.kems, now)?;
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard.keys = rebuilt;
+            guard.keys_unpublished = true;
+        } else {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard.keys.rotate_kem(
+                new_kem_id,
+                new_not_after,
+                now,
+                retention_ms,
+                &mut SeedRng::new(new_seed),
+            );
+            guard.keys_unpublished = true;
+        }
+        Ok(true)
+    }
+
+    /// Clears the persisted `keys_unpublished` retry flag once `Directory::update_device_keys`
+    /// succeeds.
+    pub async fn mark_keys_published(&self, secrets: &dyn SecretStore) -> Result<(), DaemonError> {
+        {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard.keys_unpublished = false;
+        }
+        if let Some(raw) = secrets
+            .get(KEY_IDENTITY)
+            .await
+            .map_err(|e| DaemonError::Config(e.to_string()))?
+        {
+            let mut stored: StoredIdentity = serde_json::from_slice(&raw)
+                .map_err(|e| DaemonError::Config(format!("corrupt identity record: {e}")))?;
+            if stored.keys_unpublished {
+                stored.keys_unpublished = false;
+                let json =
+                    serde_json::to_vec(&stored).map_err(|e| DaemonError::Config(e.to_string()))?;
+                secrets
+                    .put(KEY_IDENTITY, &json)
+                    .await
+                    .map_err(|e| DaemonError::Config(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists server-assigned participant/device ids after RFC 8628 device login approval
+    /// and updates the live in-memory identity immediately (no restart required).
+    pub async fn apply_enrollment(
+        &self,
+        secrets: &dyn SecretStore,
+        participant: ParticipantId,
+        device: DeviceId,
+        display_name: &str,
+    ) -> Result<(), DaemonError> {
+        Self::persist_enrollment(secrets, participant.clone(), device.clone(), display_name)
+            .await?;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.me = DeviceAddr {
+            participant,
+            device,
+        };
+        guard.display_name = display_name.to_string();
+        guard.enrolled = true;
+        Ok(())
+    }
+
+    /// Clears enrolled state on sign-out both in `SecretStore` and in memory.
+    pub async fn clear_enrollment(&self, secrets: &dyn SecretStore) -> Result<(), DaemonError> {
+        if let Some(raw) = secrets
+            .get(KEY_IDENTITY)
+            .await
+            .map_err(|e| DaemonError::Config(e.to_string()))?
+        {
+            let mut stored: StoredIdentity = serde_json::from_slice(&raw)
+                .map_err(|e| DaemonError::Config(format!("corrupt identity record: {e}")))?;
+            if stored.enrolled {
+                stored.enrolled = false;
+                let json =
+                    serde_json::to_vec(&stored).map_err(|e| DaemonError::Config(e.to_string()))?;
+                secrets
+                    .put(KEY_IDENTITY, &json)
+                    .await
+                    .map_err(|e| DaemonError::Config(e.to_string()))?;
+            }
+        }
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .enrolled = false;
+        Ok(())
     }
 
     /// Persists server-assigned participant/device ids after RFC 8628 device login approval.
@@ -239,12 +471,13 @@ fn rebuild_keys(
         first.not_after,
         &mut SeedRng::new(seed_of(first)?),
     );
+    let retention_ms = retention_after_expiry_ms();
     for kem in rest {
         keys.rotate_kem(
             kem.id.clone(),
             kem.not_after,
             now,
-            KEM_RETENTION_S * 1_000,
+            retention_ms,
             &mut SeedRng::new(seed_of(kem)?),
         );
     }
@@ -268,32 +501,76 @@ mod tests {
             .await
             .unwrap();
         assert!(first.rotated);
+        assert!(first.keys_unpublished());
+        first.mark_keys_published(&secrets).await.unwrap();
+        assert!(!first.keys_unpublished());
+
         let again = LocalIdentity::load_or_create(&secrets, &ids, "Fitz")
             .await
             .unwrap();
         assert!(!again.rotated);
-        assert_eq!(first.me, again.me);
-        assert_eq!(first.keys.public_keys(), again.keys.public_keys());
+        assert!(!again.keys_unpublished());
+        assert_eq!(first.me(), again.me());
+        assert_eq!(first.public_keys(), again.public_keys());
         assert_eq!(first.clearance.as_bytes(), again.clearance.as_bytes());
 
+        // Runtime rotation triggers when within KEM_ROTATION_LEAD_S of expiry.
         clock.advance_ms((KEM_ROTATION_S - 3_600) * 1_000);
-        let rotated = LocalIdentity::load_or_create(&secrets, &ids, "Fitz")
-            .await
-            .unwrap();
-        assert!(rotated.rotated);
+        assert!(again.rotate_kem_if_due(&secrets, &ids).await.unwrap());
+        assert!(again.keys_unpublished());
         assert_ne!(
-            rotated.keys.public_keys().kem_key_id,
-            first.keys.public_keys().kem_key_id
+            again.public_keys().kem_key_id,
+            first.public_keys().kem_key_id
         );
+        assert_eq!(again.public_keys().sign, first.public_keys().sign);
         assert_eq!(
-            rotated.keys.public_keys().sign,
-            first.keys.public_keys().sign
-        );
-        assert_eq!(
-            rotated.keys.retained_kems().len(),
+            again.keys_snapshot().retained_kems().len(),
             1,
             "old KEM retained for mailbox drain"
         );
-        assert!(!format!("{rotated:?}").contains("clearance"));
+
+        // Reloading preserves the runtime-rotated key and unpublished retry flag.
+        let reloaded = LocalIdentity::load_or_create(&secrets, &ids, "Fitz")
+            .await
+            .unwrap();
+        assert!(!reloaded.rotated);
+        assert!(reloaded.keys_unpublished());
+        assert_eq!(reloaded.public_keys(), again.public_keys());
+        assert!(!format!("{reloaded:?}").contains("clearance"));
+    }
+
+    #[tokio::test]
+    async fn enrollment_and_sign_out_update_live_identity_and_secret_store() {
+        let clock = Arc::new(FakeClock::new(1_700_000_000_000));
+        let ids = IdGen::new(clock, Arc::new(SeededEntropy::new(11)));
+        let secrets = FakeSecretStore::default();
+        let ident = LocalIdentity::load_or_create(&secrets, &ids, "Initial")
+            .await
+            .unwrap();
+        assert!(!ident.is_enrolled());
+        assert_eq!(
+            LocalIdentity::load_enrolled_device(&secrets).await.unwrap(),
+            None
+        );
+        let p = ParticipantId::from_timestamp_and_random(1_700_000_000_000, [1; 10]);
+        let d = DeviceId::from_timestamp_and_random(1_700_000_000_000, [2; 10]);
+        ident
+            .apply_enrollment(&secrets, p.clone(), d.clone(), "Alice")
+            .await
+            .unwrap();
+        assert!(ident.is_enrolled());
+        assert_eq!(ident.me().participant, p);
+        assert_eq!(ident.me().device, d);
+        assert_eq!(ident.display_name(), "Alice");
+        assert_eq!(
+            LocalIdentity::load_enrolled_device(&secrets).await.unwrap(),
+            Some(d)
+        );
+        ident.clear_enrollment(&secrets).await.unwrap();
+        assert!(!ident.is_enrolled());
+        assert_eq!(
+            LocalIdentity::load_enrolled_device(&secrets).await.unwrap(),
+            None
+        );
     }
 }

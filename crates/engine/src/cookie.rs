@@ -54,8 +54,33 @@ impl IpcCookie {
         decoded.len() == 32 && proofs_match(decoded.as_slice(), self.0.as_slice())
     }
 
-    /// Reads an existing valid cookie or writes a fresh one (rotated on every daemon start is
-    /// unnecessary; a corrupt cookie is replaced).
+    /// Generates a fresh 32-byte cookie and writes it using `write_fn` (for atomic `0600`
+    /// persistence via the composition root's OS platform helper). Rotated on every daemon start.
+    pub fn rotate_file_with<F>(
+        path: &Path,
+        entropy: &dyn Entropy,
+        write_fn: F,
+    ) -> Result<Self, DaemonError>
+    where
+        F: FnOnce(&Path, &[u8]) -> Result<(), String>,
+    {
+        let cookie = Self::generate(entropy);
+        write_fn(path, cookie.to_hex().as_bytes())
+            .map_err(|e| DaemonError::Ipc(format!("write ipc.cookie: {e}")))?;
+        Ok(cookie)
+    }
+
+    /// Generates a fresh 32-byte cookie and writes it to `path` (rotated on every daemon start).
+    pub fn rotate_file(path: &Path, entropy: &dyn Entropy) -> Result<Self, DaemonError> {
+        Self::rotate_file_with(path, entropy, |p, bytes| {
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("create state dir: {e}"))?;
+            }
+            std::fs::write(p, bytes).map_err(|e| e.to_string())
+        })
+    }
+
+    /// Reads an existing valid cookie or writes a fresh one (a corrupt cookie is replaced).
     pub fn ensure_file(path: &Path, entropy: &dyn Entropy) -> Result<Self, DaemonError> {
         if let Ok(text) = std::fs::read_to_string(path)
             && let Some(bytes) = from_hex(&text)

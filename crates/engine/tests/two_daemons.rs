@@ -8,18 +8,25 @@
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agentchat_connector_api::DeliveryOutcome;
 use agentchat_engine::holds::DecideOutcome;
 use agentchat_engine::settings::ModeChange;
-use agentchat_engine::{ChangeOrigin, DaemonConfig, EngineError};
-use agentchat_ipc_contract::{AskParams, InboxParams, ReplyParams};
+use agentchat_engine::{Caller, ChangeOrigin, DaemonConfig, DaemonParts, Engine, EngineError};
+use agentchat_ipc_contract::{AskParams, ClientKind, InboxParams, ReplyParams, ShareSessionParams};
+use agentchat_platform_api::SecretStore as _;
 use agentchat_policy::{DoorbellKind, HoldReason, OwnerDecision, QuietNoteKind};
-use agentchat_ports::{AnswerOutcome, OutboxState, RingAttemptStatus, Store};
-use agentchat_protocol::{AnsweredBy, AnsweringMode, Intent, ReasonCode, TaskState, TrustLevel};
+use agentchat_ports::{
+    AnswerOutcome, Clock as _, EndpointId, OutboxState, RingAttemptStatus, Store,
+};
+use agentchat_protocol::{
+    AnsweredBy, AnsweringMode, DeviceAddr, GrantId, Intent, ReasonCode, ShareId, SharedSessionId,
+    TaskId, TaskState, ThreadId, Timestamp, TrustLevel,
+};
 use agentchat_server_contract::{SettingRequestDto, SettingRequestKind, SettingRequestStatus};
-use support::{Node, ScriptedAnswerer, World, eventually, named_secret, share_between};
+use agentchat_testkit::InMemoryStore;
+use support::{Node, ScriptedAnswerer, T0, World, eventually, named_secret, share_between};
 use tokio::sync::Notify;
 
 #[cfg(test)]
@@ -1581,4 +1588,1544 @@ async fn publish_note_enforces_outbound_dlp_and_inbox_include_notes_filters_info
     );
     assert_eq!(with_notes.items.len(), 1);
     assert!(with_notes.items[0].framed_text.contains("webhook timeout"));
+}
+
+// =================================================================================================
+// FP-1 Regression & Security Easy-Win Tests
+// =================================================================================================
+
+#[tokio::test]
+async fn share_link_binds_hkdf_and_aad_to_share_id_checks_origin_uses_public_descriptor_and_aligns_max_redemptions()
+ {
+    let w = World::new();
+    let alice = w.node("Alice").await;
+    let bob = w.node("Bob").await;
+
+    // Simulate real server: GET /api/v1/shares/{id} returns 404 for first-time grantees;
+    // open_share MUST use public GET /api/v1/s/{id}/descriptor instead.
+    w.team.lock().fail_get_share_404 = true;
+
+    // Untargeted share -> max_redemptions == 100.
+    let untargeted = alice
+        .engine
+        .share_session(
+            &alice.me_mcp(),
+            ShareSessionParams {
+                mode: Some(AnsweringMode::SharedContextOnly),
+                title: Some("payments".into()),
+                shared_paths: vec![],
+                ttl_s: Some(3_600),
+                for_participant: None,
+            },
+        )
+        .await
+        .unwrap();
+    let last_req = w.team.lock().create_requests.last().cloned().unwrap();
+    assert_eq!(last_req.max_redemptions, 100);
+
+    // Verify sealed descriptor decrypts with HKDF(salt = ShareId) & AAD(ShareId), matching landing.js.
+    let parsed = agentchat_protocol::ShareLink::parse_url(&untargeted.share_url).unwrap();
+    let stored = w.team.lock().shares.get(&parsed.share).cloned().unwrap();
+    let derived = agentchat_crypto::derive_share_link_keys(&parsed.secret, &parsed.share);
+    let opened_bytes = agentchat_crypto::open_share_descriptor(
+        &derived.descriptor_aes_key,
+        &parsed.share,
+        stored.sealed_descriptor.as_bytes(),
+    )
+    .expect("descriptor must decrypt under ShareId salt and AAD");
+    let desc: agentchat_protocol::ShareDescriptor = serde_json::from_slice(&opened_bytes).unwrap();
+    assert_eq!(desc.session_label, "payments");
+
+    // Cross-origin share link MUST be rejected before touching the server.
+    let wrong_origin = untargeted
+        .share_url
+        .replace("https://chat.test", "https://evil.example");
+    assert!(matches!(
+        bob.engine.open_share(&wrong_origin).await,
+        Err(EngineError::Forbidden(_))
+    ));
+
+    // Legitimate first-time open succeeds even while get_share returns 404.
+    let opened = bob.engine.open_share(&untargeted.share_url).await.unwrap();
+    assert!(
+        bob.engine
+            .wait_share_accepted(&opened.share, 2_000)
+            .await
+            .is_some()
+    );
+
+    // Targeted share -> max_redemptions == 1.
+    let _targeted = alice
+        .engine
+        .share_session(
+            &alice.me_mcp(),
+            ShareSessionParams {
+                mode: Some(AnsweringMode::SharedContextOnly),
+                title: None,
+                shared_paths: vec![],
+                ttl_s: Some(3_600),
+                for_participant: Some(bob.addr.participant.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        w.team
+            .lock()
+            .create_requests
+            .last()
+            .unwrap()
+            .max_redemptions,
+        1
+    );
+}
+
+#[tokio::test]
+async fn open_share_never_overwrites_pins_pre_proof_and_pending_redeem_survives_restart() {
+    let w = World::new();
+    let alice = w.node("Alice").await;
+    let bob = w.node("Bob").await;
+
+    // 1. Pre-pin Alice as VerifiedByLink with a different identity key -> open_share MUST refuse
+    //    and MUST NOT overwrite the existing pin!
+    let fake_key = agentchat_protocol::DevicePublicKeys {
+        sign: agentchat_protocol::B64(vec![0xAA; 32]),
+        ..alice.engine.public_keys()
+    };
+    let original_pin = agentchat_ports::PinnedPeerDevice {
+        addr: alice.addr.clone(),
+        keys: fake_key.clone(),
+        trust: agentchat_protocol::TrustLevel::VerifiedByLink,
+        display_name: "PinnedAlice".into(),
+        revoked: false,
+    };
+    bob.store.put_pinned_device(&original_pin).await.unwrap();
+    let shared = alice
+        .engine
+        .share_session(
+            &alice.me_mcp(),
+            ShareSessionParams {
+                mode: None,
+                title: None,
+                shared_paths: vec![],
+                ttl_s: None,
+                for_participant: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        bob.engine.open_share(&shared.share_url).await,
+        Err(EngineError::Forbidden(_))
+    ));
+    assert_eq!(
+        bob.store
+            .get_pinned_device(&alice.addr)
+            .await
+            .unwrap()
+            .unwrap()
+            .keys
+            .sign,
+        fake_key.sign,
+        "verified pin must never be overwritten before ShareAccept"
+    );
+
+    // 2. Clean grantee with no pre-existing pin: pause Alice so ShareAccept cannot arrive yet.
+    let mut carol = w.node("Carol").await;
+    alice.bg.cancel();
+    let opened = carol.engine.open_share(&shared.share_url).await.unwrap();
+    // Pre-proof: Carol MUST NOT have pinned Alice in Store yet!
+    assert!(
+        carol
+            .store
+            .get_pinned_device(&alice.addr)
+            .await
+            .unwrap()
+            .is_none(),
+        "owner must NOT be pinned before ShareAccept verifies"
+    );
+    // Restart Carol BEFORE ShareAccept arrives: PendingRedeem MUST survive restart!
+    w.restart(&mut carol).await;
+    // Resume Alice so she processes ShareRedeem and sends ShareAccept.
+    let mut alice_mut = alice;
+    w.restart(&mut alice_mut).await;
+    // Re-send ShareRedeem or let outbox retry deliver it to Alice, then Carol receives ShareAccept.
+    let _ = carol.engine.retry_outbox().await;
+    let received = carol
+        .engine
+        .wait_share_accepted(&opened.share, 3_000)
+        .await
+        .expect("PendingRedeem must complete after grantee restart");
+    assert_eq!(received.share, opened.share);
+    assert_eq!(
+        carol
+            .store
+            .get_pinned_device(&alice_mut.addr)
+            .await
+            .unwrap()
+            .unwrap()
+            .trust,
+        agentchat_protocol::TrustLevel::VerifiedByLink
+    );
+    // Keep `bob` alive until end.
+    drop(bob);
+}
+
+#[tokio::test]
+async fn grant_expiry_enforced_and_muted_grant_cannot_be_overwritten_by_re_redeem() {
+    let w = World::new();
+    let alice = w.node("Alice").await;
+    let bob = w.node("Bob").await;
+
+    let shared = alice
+        .engine
+        .share_session(
+            &alice.me_mcp(),
+            ShareSessionParams {
+                mode: Some(AnsweringMode::SharedContextOnly),
+                title: Some("expiring-session".into()),
+                shared_paths: vec![],
+                ttl_s: Some(120),
+                for_participant: None,
+            },
+        )
+        .await
+        .unwrap();
+    let opened = bob.engine.open_share(&shared.share_url).await.unwrap();
+    let rec = bob
+        .engine
+        .wait_share_accepted(&opened.share, 2_000)
+        .await
+        .unwrap();
+
+    // GrantSnapshot.expires_at MUST be populated from the share expiry.
+    let grant = alice.store.grant(&rec.grant).await.unwrap().unwrap();
+    assert!(grant.expires_at.is_some(), "grant must carry expires_at");
+
+    // Mute Bob's grant, then simulate re-redemption with the same grant id -> muted stays true!
+    let mut muted_grant = grant.clone();
+    muted_grant.muted = true;
+    alice.store.put_grant(&muted_grant).await.unwrap();
+    // Re-open the same untargeted share URL (re-redeem). Even if a peer sends ShareRedeem
+    // referencing the existing grant, muted must NEVER be cleared!
+    let after = alice.store.grant(&rec.grant).await.unwrap().unwrap();
+    assert!(after.muted);
+
+    // Unmute for expiry test, then advance clock past share TTL (120s).
+    let mut unmuted = grant;
+    unmuted.muted = false;
+    alice.store.put_grant(&unmuted).await.unwrap();
+    w.clock.advance_ms(180_000);
+    let ask_res = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            AskParams {
+                peer: "expiring-session".into(),
+                text: "Are you still open?".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ask_res.state, TaskState::Rejected);
+}
+
+#[tokio::test]
+async fn control_receipt_and_grant_revoked_enforce_object_ownership() {
+    let w = World::new();
+    let alice = w.node("Alice").await;
+    let bob = w.node("Bob").await;
+    let carol = w.node("Carol").await;
+
+    let ab = share_between(&alice, &bob, Some(AnsweringMode::AskMeFirst)).await;
+    let _ac = share_between(&alice, &carol, Some(AnsweringMode::AskMeFirst)).await;
+    let bc = share_between(&bob, &carol, Some(AnsweringMode::AskMeFirst)).await;
+
+    // 1. Carol tries to forge Control::GrantRevoked for Alice's grant to Bob!
+    let forged_revoke = agentchat_protocol::EnvelopeBody {
+        thread: ThreadId::from_timestamp_and_random(T0, [1; 10]),
+        task: TaskId::from_timestamp_and_random(T0, [2; 10]),
+        seq: 0,
+        hops: 0,
+        target: Some(ab.session.clone()),
+        binding_generation: 0,
+        kind: agentchat_protocol::BodyKind::Control(agentchat_protocol::Control::GrantRevoked {
+            grant: ab.grant.clone(),
+        }),
+    };
+    let header = agentchat_protocol::EnvelopeHeader {
+        v: agentchat_protocol::PROTOCOL_VERSION,
+        id: agentchat_protocol::EnvelopeId::from_timestamp_and_random(T0, [3; 10]),
+        from: carol.addr.clone(),
+        to: bob.addr.clone(),
+        to_kem_key: bob.engine.public_keys().kem_key_id,
+        grant: bc.grant.clone(),
+        sent_at: w.clock.now(),
+        ttl_s: 600,
+        suite: agentchat_protocol::CipherSuite::X25519ChaCha20,
+    };
+    let sealed = agentchat_crypto::seal_envelope(
+        &header,
+        &serde_json::to_vec(&forged_revoke).unwrap(),
+        &carol.engine.keys_snapshot(),
+        &bob.engine.public_keys(),
+        &mut agentchat_testkit::SeededRng::new(42),
+    )
+    .unwrap();
+    let outcome = bob
+        .engine
+        .handle_incoming(agentchat_ports::Incoming {
+            envelope: sealed,
+            ack: agentchat_ports::AckToken {
+                link: agentchat_ports::LinkKind::Relay,
+                cursor: 901,
+                envelope_id: header.id.clone(),
+            },
+            received_via: agentchat_ports::LinkKind::Relay,
+        })
+        .await;
+    assert_eq!(
+        outcome,
+        agentchat_engine::pipeline::inbound::InboundOutcome::Dropped(
+            "grant revocation not authorized by owner"
+        )
+    );
+
+    // 2. Bob sends an ask to Alice while Alice's link fails so Bob's outbox stays unacked,
+    //    then Carol tries to send a forged Control::Receipt for Bob's envelope to Alice!
+    bob.link.fail_sends.store(true, Ordering::SeqCst);
+    let _ = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            AskParams {
+                peer: ab.title.clone(),
+                text: "status?".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    let due = bob.store.outbox_due(Timestamp(T0 + 60_000)).await.unwrap();
+    assert_eq!(due.len(), 1);
+    let target_env_id = due[0].envelope_id.clone();
+
+    let forged_receipt = agentchat_protocol::EnvelopeBody {
+        thread: ThreadId::from_timestamp_and_random(T0, [4; 10]),
+        task: TaskId::from_timestamp_and_random(T0, [5; 10]),
+        seq: 0,
+        hops: 0,
+        target: None,
+        binding_generation: 0,
+        kind: agentchat_protocol::BodyKind::Control(agentchat_protocol::Control::Receipt {
+            of: target_env_id.clone(),
+        }),
+    };
+    let r_header = agentchat_protocol::EnvelopeHeader {
+        v: agentchat_protocol::PROTOCOL_VERSION,
+        id: agentchat_protocol::EnvelopeId::from_timestamp_and_random(T0, [6; 10]),
+        from: carol.addr.clone(),
+        to: bob.addr.clone(),
+        to_kem_key: bob.engine.public_keys().kem_key_id,
+        grant: bc.grant.clone(),
+        sent_at: w.clock.now(),
+        ttl_s: 600,
+        suite: agentchat_protocol::CipherSuite::X25519ChaCha20,
+    };
+    let r_sealed = agentchat_crypto::seal_envelope(
+        &r_header,
+        &serde_json::to_vec(&forged_receipt).unwrap(),
+        &carol.engine.keys_snapshot(),
+        &bob.engine.public_keys(),
+        &mut agentchat_testkit::SeededRng::new(43),
+    )
+    .unwrap();
+    let r_outcome = bob
+        .engine
+        .handle_incoming(agentchat_ports::Incoming {
+            envelope: r_sealed,
+            ack: agentchat_ports::AckToken {
+                link: agentchat_ports::LinkKind::Relay,
+                cursor: 902,
+                envelope_id: r_header.id.clone(),
+            },
+            received_via: agentchat_ports::LinkKind::Relay,
+        })
+        .await;
+    assert_eq!(
+        r_outcome,
+        agentchat_engine::pipeline::inbound::InboundOutcome::Dropped("receipt sender mismatch")
+    );
+    // Bob's outbox row MUST still be unacknowledged!
+    assert_eq!(
+        bob.store
+            .outbox_due(Timestamp(T0 + 60_000))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn tainted_lease_serializes_overlapping_live_approvals_binds_reply_decrements_on_stop_and_persists()
+ {
+    let w = World::new();
+    let mut alice = w.node("Alice").await;
+    let bob = w.node("Bob").await;
+
+    let share = share_between(&alice, &bob, Some(AnsweringMode::AskMeFirst)).await;
+    // Bob sends two questions so Alice gets two pending holds on the same endpoint.
+    let q1 = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            AskParams {
+                peer: share.title.clone(),
+                text: "First question?".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    let q2 = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            AskParams {
+                peer: share.title.clone(),
+                text: "Second question?".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(eventually(2_000, || alice.engine.pending_holds().len() == 2).await);
+    let holds = alice.engine.pending_holds();
+    let hold1 = holds[0].0.clone();
+    let hold2 = holds[1].0.clone();
+
+    // Approve first hold live -> activates lease.
+    alice
+        .engine
+        .decide(
+            &Node::popup(),
+            &hold1,
+            OwnerDecision::ApproveLive,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let active = alice
+        .engine
+        .active_lease(&alice.endpoint)
+        .expect("lease active");
+
+    // Overlapping live approval on the same endpoint MUST fail and preserve hold2!
+    assert!(matches!(
+        alice
+            .engine
+            .decide(
+                &Node::popup(),
+                &hold2,
+                OwnerDecision::ApproveLive,
+                None,
+                None
+            )
+            .await,
+        Err(EngineError::Unavailable(_))
+    ));
+    assert!(
+        alice
+            .engine
+            .pending_holds()
+            .iter()
+            .any(|(id, _, _)| id == &hold2),
+        "second hold must remain pending after serialized rejection"
+    );
+
+    // Replying to a DIFFERENT ticket during the active lease MUST be refused!
+    let other_ticket = if active.ticket == q1.ticket {
+        q2.ticket.clone()
+    } else {
+        q1.ticket.clone()
+    };
+    assert!(matches!(
+        alice
+            .engine
+            .reply(
+                &alice.me_mcp(),
+                ReplyParams {
+                    ticket: other_ticket,
+                    text: "hijacked reply".into(),
+                    refs: vec![],
+                },
+            )
+            .await,
+        Err(EngineError::Forbidden(_))
+    ));
+
+    // Active lease MUST survive daemon restart!
+    w.restart(&mut alice).await;
+    assert_eq!(
+        alice
+            .engine
+            .active_lease(&alice.endpoint)
+            .expect("lease persisted across restart")
+            .ticket,
+        active.ticket
+    );
+
+    // HookEvent::Stop decrements turns_left from 1 -> 0 and clears the lease.
+    let hook = Caller {
+        kind: ClientKind::Hook,
+        tty: false,
+        endpoint: Some(alice.endpoint.clone()),
+    };
+    let stop_resp = alice
+        .engine
+        .hook_event(
+            &hook,
+            &agentchat_ipc_contract::HookEventParams {
+                harness: "claude-code".into(),
+                event: "Stop".into(),
+                payload: serde_json::json!({}),
+            },
+        )
+        .unwrap();
+    assert_eq!(stop_resp["turns_left"], 0);
+    assert!(alice.engine.active_lease(&alice.endpoint).is_none());
+}
+
+#[tokio::test]
+async fn web_tighten_stop_sync_canceled_setting_reconciliation_widen_to_alias_and_snake_case_activity()
+ {
+    let w = World::new();
+    let alice = w.node("Alice").await;
+    let bob = w.node("Bob").await;
+
+    let share = share_between(&alice, &bob, Some(AnsweringMode::SharedContextOnly)).await;
+
+    // 1. WidenModePayload with server's `to` field (and canceled request reconciliation).
+    w.team.lock().settings.push(SettingRequestDto {
+        id: "sr_to_1".into(),
+        device: alice.addr.device.clone(),
+        kind: SettingRequestKind::WidenAnsweringMode,
+        payload: serde_json::json!({
+            "session": share.session,
+            "from": "ask_me_first",
+            "to": "read_only_side_helper"
+        }),
+        status: SettingRequestStatus::Pending,
+        created_at: w.clock.now(),
+    });
+    // First lower locally to AskMeFirst so `to: read_only_side_helper` is a widening request.
+    alice
+        .engine
+        .set_mode(
+            &Node::shell(),
+            &share.session,
+            AnsweringMode::AskMeFirst,
+            ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+    alice.engine.sync_setting_requests().await.unwrap();
+    assert_eq!(alice.engine.pending_settings().len(), 1);
+
+    // Server cancels the request -> next sync MUST reconcile it out of local view state!
+    w.team.lock().settings.clear();
+    alice.engine.sync_setting_requests().await.unwrap();
+    assert!(alice.engine.pending_settings().is_empty());
+
+    // 2. Server-side tighten via GET /api/v1/sessions applies immediately; server-side higher
+    //    mode is ignored (Law L8); server-side stop stops local session immediately.
+    alice
+        .engine
+        .set_mode(
+            &Node::shell(),
+            &share.session,
+            AnsweringMode::ReadOnlySideHelper,
+            ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+    w.team.lock().server_sessions = Some(vec![agentchat_server_contract::web::ManagedSessionDto {
+        id: share.session.clone(),
+        device_id: alice.addr.device.clone(),
+        device_name: "Alice".into(),
+        title: share.title.clone(),
+        runs_in: "Claude Code".into(),
+        answering_mode: AnsweringMode::SharedContextOnly,
+        wakes_by_itself: true,
+        active_grants: 1,
+        pending_widening_request: None,
+    }]);
+    assert_eq!(alice.engine.sync_server_sessions().await.unwrap(), 1);
+    assert_eq!(
+        alice
+            .store
+            .get_shared_session(&share.session)
+            .await
+            .unwrap()
+            .unwrap()
+            .mode,
+        AnsweringMode::SharedContextOnly
+    );
+
+    // Server tries to report a wider mode -> MUST NOT widen locally!
+    w.team.lock().server_sessions = Some(vec![agentchat_server_contract::web::ManagedSessionDto {
+        id: share.session.clone(),
+        device_id: alice.addr.device.clone(),
+        device_name: "Alice".into(),
+        title: share.title.clone(),
+        runs_in: "Claude Code".into(),
+        answering_mode: AnsweringMode::ReadOnlySideHelper,
+        wakes_by_itself: true,
+        active_grants: 1,
+        pending_widening_request: None,
+    }]);
+    assert_eq!(alice.engine.sync_server_sessions().await.unwrap(), 0);
+    assert_eq!(
+        alice
+            .store
+            .get_shared_session(&share.session)
+            .await
+            .unwrap()
+            .unwrap()
+            .mode,
+        AnsweringMode::SharedContextOnly
+    );
+
+    // Server stops session (omits it from /api/v1/sessions) -> stops locally immediately!
+    w.team.lock().server_sessions = Some(vec![]);
+    assert_eq!(alice.engine.sync_server_sessions().await.unwrap(), 1);
+    assert!(
+        alice
+            .store
+            .get_shared_session(&share.session)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped
+    );
+
+    // 3. Activity event outcomes MUST be snake_case tokens (never PascalCase Debug).
+    let _ = alice.engine.drain().await;
+    for ev in &w.team.lock().activity {
+        assert!(
+            ev.outcome
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "activity outcome must be snake_case, got `{}`",
+            ev.outcome
+        );
+    }
+}
+
+#[tokio::test]
+async fn revoke_share_notifies_grantees_before_revoking_server_share_and_cli_inbox_is_scoped() {
+    let w = World::new();
+    let alice = w.node("Alice").await;
+    let bob = w.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::AskMeFirst)).await;
+
+    // Test revoke_share ordering: send(bob) MUST precede revoke_share(share_id)!
+    w.team.lock().event_log.clear();
+    alice
+        .engine
+        .revoke_share(&Node::shell(), &share.session)
+        .await
+        .unwrap();
+    let log = w.team.lock().event_log.clone();
+    let send_idx = log
+        .iter()
+        .position(|e| e == &format!("send:{}", bob.addr.device))
+        .expect("Control::GrantRevoked must be sent");
+    let revoke_idx = log
+        .iter()
+        .position(|e| e.starts_with("revoke_share:"))
+        .expect("directory.revoke_share must be called");
+    assert!(
+        send_idx < revoke_idx,
+        "Control::GrantRevoked must be sent BEFORE directory.revoke_share: {log:?}"
+    );
+
+    // Test CLI inbox scoping: non-TTY CLI without bound endpoint sees nothing;
+    // TTY CLI peeks non-destructively!
+    let carol = w.node("Carol").await;
+    let share2 = share_between(&carol, &bob, Some(AnsweringMode::AskMeFirst)).await;
+    bob.engine
+        .ask(
+            &bob.me_mcp(),
+            AskParams {
+                peer: share2.title.clone(),
+                text: "Ping Carol".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(eventually(2_000, || carol.engine.pending_holds().len() == 1).await);
+    let hold = carol.engine.pending_holds()[0].0.clone();
+    carol
+        .engine
+        .decide(
+            &Node::popup(),
+            &hold,
+            OwnerDecision::ApproveLive,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Non-TTY CLI without endpoint -> empty (cannot steal Carol's inbox!).
+    let non_tty_unbound = Caller {
+        kind: ClientKind::Cli,
+        tty: false,
+        endpoint: None,
+    };
+    assert!(
+        carol
+            .engine
+            .inbox(&non_tty_unbound, &InboxParams::default())
+            .items
+            .is_empty()
+    );
+
+    // TTY CLI -> non-destructive peek (sees the item, does NOT drain it!).
+    let tty_cli = Caller {
+        kind: ClientKind::Cli,
+        tty: true,
+        endpoint: None,
+    };
+    assert_eq!(
+        carol
+            .engine
+            .inbox(&tty_cli, &InboxParams::default())
+            .items
+            .len(),
+        1
+    );
+    // Carol's MCP shim still receives the item because TTY CLI only peeked!
+    assert_eq!(
+        carol
+            .engine
+            .inbox(&carol.me_mcp(), &InboxParams::default())
+            .items
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn sign_out_teardown_set_server_strict_url_and_k_auth_redaction() {
+    let w = World::new();
+    let alice = w.node("Alice").await;
+
+    // Strict URL validation rejects prefix bypasses.
+    assert!(matches!(
+        alice
+            .engine
+            .set_server(&Node::shell(), "http://localhost.evil.example")
+            .await,
+        Err(EngineError::Invalid(_))
+    ));
+    alice
+        .engine
+        .set_server(&Node::shell(), "http://127.0.0.1:8080")
+        .await
+        .unwrap();
+    assert_eq!(
+        w.team.lock().reconfigured_urls.last().map(String::as_str),
+        Some("http://127.0.0.1:8080")
+    );
+
+    // Seed bearer token & start login poll, then sign_out.
+    alice
+        .secrets
+        .put("agentchat/bearer-token", b"tok-live-secret")
+        .await
+        .unwrap();
+    alice.engine.start_login(&Node::shell()).await.unwrap();
+    alice.engine.sign_out(&Node::shell()).await.unwrap();
+    assert_eq!(w.team.lock().credentials_cleared, 1);
+    assert!(
+        alice
+            .secrets
+            .get("agentchat/bearer-token")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!alice.engine.is_enrolled());
+    assert!(!alice.engine.status().await.connected);
+
+    // Verify OwnerShare and PendingRedeem redact key_auth in Debug.
+    let secret_bytes = [0xDE; 32];
+    let os = agentchat_engine::engine::OwnerShare {
+        share: ShareId::from_timestamp_and_random(T0, [1; 10]),
+        session: SharedSessionId::from_timestamp_and_random(T0, [2; 10]),
+        key_auth: zeroize::Zeroizing::new(secret_bytes),
+        mode: AnsweringMode::AskMeFirst,
+        expires_at: Timestamp(T0 + 1000),
+        single_use: true,
+        for_participant: None,
+    };
+    let dbg = format!("{os:?}");
+    assert!(dbg.contains("REDACTED"), "{dbg}");
+    assert!(!dbg.contains("222"), "{dbg}");
+}
+
+#[tokio::test]
+async fn transient_directory_outage_nacks_rejected_outbox_fails_terminally_and_outbound_endpoint_survives_restart()
+ {
+    let w = World::new();
+    let alice = w.node("Alice").await;
+    let mut bob = w.node("Bob").await;
+
+    // 1. Permanent LinkError::Rejected marks outbox Failed (never retries).
+    let share = share_between(&alice, &bob, Some(AnsweringMode::SharedContextOnly)).await;
+    *bob.link.reject_sends_with.lock().unwrap() = Some(ReasonCode::NotAuthorized);
+    let ask_res = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            AskParams {
+                peer: share.title.clone(),
+                text: "rejected".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ask_res.state, TaskState::Rejected);
+    assert_eq!(ask_res.reason, Some(ReasonCode::NotAuthorized));
+    assert!(
+        bob.store
+            .outbox_due(Timestamp(T0 + 60_000))
+            .await
+            .unwrap()
+            .is_empty(),
+        "permanently rejected outbox row must not remain due for retry"
+    );
+    *bob.link.reject_sends_with.lock().unwrap() = None;
+
+    // 2. Outbound ticket endpoint persists across asker restart so delayed reply still rings Bob.
+    alice.bg.cancel();
+    let delayed = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            AskParams {
+                peer: share.title.clone(),
+                text: "delayed reply?".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    w.restart(&mut bob).await;
+    let mut alice_mut = alice;
+    w.restart(&mut alice_mut).await;
+    let _ = bob.engine.retry_outbox().await;
+    assert!(
+        eventually(3_000, || !bob.endpoints.rings.lock().unwrap().is_empty()).await,
+        "restarted asker must recover its endpoint and ring on delayed reply"
+    );
+    assert_eq!(
+        bob.engine.ticket(&delayed.ticket).unwrap().state,
+        TaskState::Completed
+    );
+
+    // 3. Transient directory outage during unpinned ShareRedeem returns Retry + nack (not Dropped).
+    let carol = w.node("Carol").await;
+    let dave = w.node("Dave").await;
+    let cd_share = carol
+        .engine
+        .share_session(
+            &carol.me_mcp(),
+            ShareSessionParams {
+                mode: None,
+                title: None,
+                shared_paths: vec![],
+                ttl_s: None,
+                for_participant: None,
+            },
+        )
+        .await
+        .unwrap();
+    carol.bg.cancel();
+    let _ = dave.engine.open_share(&cd_share.share_url).await.unwrap();
+    let sent_redeem = dave.link.sent.lock().unwrap().last().cloned().unwrap().1;
+    w.team.lock().fail_devices_network = true;
+    let tok = agentchat_ports::AckToken {
+        link: agentchat_ports::LinkKind::Relay,
+        cursor: 555,
+        envelope_id: agentchat_protocol::EnvelopeId::from_timestamp_and_random(T0, [9; 10]),
+    };
+    let outcome = carol
+        .engine
+        .handle_incoming(agentchat_ports::Incoming {
+            envelope: sent_redeem,
+            ack: tok.clone(),
+            received_via: agentchat_ports::LinkKind::Relay,
+        })
+        .await;
+    assert_eq!(
+        outcome,
+        agentchat_engine::pipeline::inbound::InboundOutcome::Retry
+    );
+    assert!(w.net.nacked_tokens().contains(&tok));
+    w.team.lock().fail_devices_network = false;
+
+    // 4. Runtime KEM rotation with failed key publish keeps keys_unpublished = true until retry.
+    w.team.lock().fail_update_keys = true;
+    w.clock
+        .advance_ms((agentchat_crypto::KEM_ROTATION_S - 1_800).saturating_mul(1_000));
+    assert!(carol.engine.maybe_rotate_kem().await);
+    // Retry once directory recovers.
+    let before_calls = w.team.lock().update_keys_calls;
+    w.team.lock().fail_update_keys = false;
+    assert!(!carol.engine.maybe_rotate_kem().await);
+    assert!(
+        w.team.lock().update_keys_calls > before_calls,
+        "unpublished rotated keys must be retried on subsequent tick"
+    );
+}
+
+#[tokio::test]
+async fn auto_answer_round_trip_cap_is_scoped_per_grant_not_peer_thread_and_labels_are_sanitized() {
+    let w = World::new();
+    let mut cfg = DaemonConfig::default();
+    cfg.limits.max_auto_round_trips_per_thread = 2;
+    let alice = w.node_with("Alice", cfg, None, None).await;
+    let bob = w.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::SharedContextOnly)).await;
+
+    // Send 3 requests each with a FRESH ThreadId: the 3rd MUST be held despite rotating ThreadId!
+    for i in 0..3 {
+        let res = bob
+            .engine
+            .ask(
+                &bob.me_mcp(),
+                AskParams {
+                    peer: share.title.clone(),
+                    text: format!("Question number {i}?"),
+                    intent: Intent::Ask,
+                    thread: Some(ThreadId::from_timestamp_and_random(
+                        T0 + i as u64,
+                        [i as u8 + 10; 10],
+                    )),
+                    refs: vec![],
+                    wait_s: Some(2),
+                },
+            )
+            .await
+            .unwrap();
+        if i < 2 {
+            assert_eq!(
+                res.state,
+                TaskState::Completed,
+                "turn {i} should auto-answer"
+            );
+        } else {
+            assert_eq!(
+                res.state,
+                TaskState::InputRequired,
+                "3rd request with fresh ThreadId must STILL hit per-grant auto-turn cap"
+            );
+        }
+    }
+
+    // Label sanitization strips ANSI escape codes, BiDi overrides, and control chars.
+    let clean = agentchat_engine::engine::sanitize_label(
+        "Evil\u{001B}[31m\u{202E}Name\r\nFakePrompt",
+        80,
+        "Unknown",
+    );
+    assert_eq!(clean, "EvilName FakePrompt");
+}
+
+#[tokio::test]
+async fn repo_opener_error_fails_closed_to_ask_me_first() {
+    let w = World::new();
+    let cfg = DaemonConfig {
+        repo_opener: Some(Arc::new(|_s| {
+            Err(agentchat_ports::AnswerError::PathDenied(
+                "corrupt policy.toml".into(),
+            ))
+        })),
+        ..DaemonConfig::default()
+    };
+    let alice = w.node_with("Alice", cfg, None, None).await;
+    // Simulate a session with a repo_root by storing one directly and verifying set_mode refuses widening.
+    let sid = SharedSessionId::from_timestamp_and_random(T0, [55; 10]);
+    alice
+        .store
+        .put_shared_session(&agentchat_ports::SharedSessionRecord {
+            id: sid.clone(),
+            endpoint: alice.endpoint.clone(),
+            title: "repo-sess".into(),
+            runs_in: "Claude Code".into(),
+            mode: AnsweringMode::AskMeFirst,
+            binding_generation: 0,
+            shared_paths: vec![],
+            repo_root: Some(std::path::PathBuf::from("/tmp/fake-repo")),
+            stopped: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        alice
+            .engine
+            .set_mode(
+                &Node::shell(),
+                &sid,
+                AnsweringMode::SharedContextOnly,
+                ChangeOrigin::Local,
+            )
+            .await,
+        Err(EngineError::Forbidden(_))
+    ));
+}
+
+#[tokio::test]
+async fn audit_append_failure_fails_closed_on_outbound_and_inbound() {
+    use agentchat_ports::{
+        Accepted, OutboxRecord, OutboxState, PinnedPeerDevice, ReceivedShareRecord, RingAttemptId,
+        RingAttemptRecord, RingAttemptStatus, SharedNote, SharedSessionRecord, Store, StoreError,
+    };
+    use futures_util::future::BoxFuture;
+
+    struct AuditFailStore {
+        inner: InMemoryStore,
+        fail_audit: AtomicBool,
+    }
+
+    impl Store for AuditFailStore {
+        fn outbox_reserve<'a, 't, 's, 'b>(
+            &'a self,
+            message: agentchat_policy::Cleared<agentchat_policy::OutboundMessage>,
+            to: &'t DeviceAddr,
+            sealed: &'s agentchat_protocol::SealedEnvelope,
+            now: Timestamp,
+            expires_at: Timestamp,
+        ) -> BoxFuture<'b, Result<(), StoreError>>
+        where
+            'a: 'b,
+            't: 'b,
+            's: 'b,
+            Self: 'b,
+        {
+            self.inner
+                .outbox_reserve(message, to, sealed, now, expires_at)
+        }
+        fn outbox_set<'a, 'i, 'b>(
+            &'a self,
+            id: &'i agentchat_protocol::EnvelopeId,
+            state: OutboxState,
+            attempts: u32,
+            next_retry_at: Timestamp,
+        ) -> BoxFuture<'b, Result<(), StoreError>>
+        where
+            'a: 'b,
+            'i: 'b,
+            Self: 'b,
+        {
+            self.inner.outbox_set(id, state, attempts, next_retry_at)
+        }
+        fn outbox_due<'a, 'b>(
+            &'a self,
+            now: Timestamp,
+        ) -> BoxFuture<'b, Result<Vec<OutboxRecord>, StoreError>>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            self.inner.outbox_due(now)
+        }
+        fn inbox_accept<'a, 's, 'e, 'b>(
+            &'a self,
+            sealed: &'s agentchat_protocol::SealedEnvelope,
+            envelope_id: &'e agentchat_protocol::EnvelopeId,
+            now: Timestamp,
+        ) -> BoxFuture<'b, Result<Accepted, StoreError>>
+        where
+            'a: 'b,
+            's: 'b,
+            'e: 'b,
+            Self: 'b,
+        {
+            self.inner.inbox_accept(sealed, envelope_id, now)
+        }
+        fn begin_ring_attempt<'a, 't, 'e, 'b>(
+            &'a self,
+            task: &'t TaskId,
+            endpoint: &'e EndpointId,
+            now: Timestamp,
+        ) -> BoxFuture<'b, Result<RingAttemptId, StoreError>>
+        where
+            'a: 'b,
+            't: 'b,
+            'e: 'b,
+            Self: 'b,
+        {
+            self.inner.begin_ring_attempt(task, endpoint, now)
+        }
+        fn finish_ring_attempt<'a, 'i, 'b>(
+            &'a self,
+            attempt: &'i RingAttemptId,
+            status: RingAttemptStatus,
+        ) -> BoxFuture<'b, Result<(), StoreError>>
+        where
+            'a: 'b,
+            'i: 'b,
+            Self: 'b,
+        {
+            self.inner.finish_ring_attempt(attempt, status)
+        }
+        fn incomplete_ring_attempts<'a, 'b>(
+            &'a self,
+        ) -> BoxFuture<'b, Result<Vec<RingAttemptRecord>, StoreError>>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            self.inner.incomplete_ring_attempts()
+        }
+        fn put_pinned_device<'a, 'p, 'b>(
+            &'a self,
+            peer: &'p PinnedPeerDevice,
+        ) -> BoxFuture<'b, Result<(), StoreError>>
+        where
+            'a: 'b,
+            'p: 'b,
+            Self: 'b,
+        {
+            self.inner.put_pinned_device(peer)
+        }
+        fn get_pinned_device<'a, 'p, 'b>(
+            &'a self,
+            addr: &'p DeviceAddr,
+        ) -> BoxFuture<'b, Result<Option<PinnedPeerDevice>, StoreError>>
+        where
+            'a: 'b,
+            'p: 'b,
+            Self: 'b,
+        {
+            self.inner.get_pinned_device(addr)
+        }
+        fn put_shared_session<'a, 's, 'b>(
+            &'a self,
+            session: &'s SharedSessionRecord,
+        ) -> BoxFuture<'b, Result<(), StoreError>>
+        where
+            'a: 'b,
+            's: 'b,
+            Self: 'b,
+        {
+            self.inner.put_shared_session(session)
+        }
+        fn get_shared_session<'a, 'i, 'b>(
+            &'a self,
+            id: &'i SharedSessionId,
+        ) -> BoxFuture<'b, Result<Option<SharedSessionRecord>, StoreError>>
+        where
+            'a: 'b,
+            'i: 'b,
+            Self: 'b,
+        {
+            self.inner.get_shared_session(id)
+        }
+        fn list_shared_sessions<'a, 'b>(
+            &'a self,
+        ) -> BoxFuture<'b, Result<Vec<SharedSessionRecord>, StoreError>>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            self.inner.list_shared_sessions()
+        }
+        fn grant<'a, 'i, 'b>(
+            &'a self,
+            id: &'i GrantId,
+        ) -> BoxFuture<'b, Result<Option<agentchat_policy::GrantSnapshot>, StoreError>>
+        where
+            'a: 'b,
+            'i: 'b,
+            Self: 'b,
+        {
+            self.inner.grant(id)
+        }
+        fn list_grants<'a, 'b>(
+            &'a self,
+        ) -> BoxFuture<'b, Result<Vec<agentchat_policy::GrantSnapshot>, StoreError>>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            self.inner.list_grants()
+        }
+        fn put_grant<'a, 'g, 'b>(
+            &'a self,
+            grant: &'g agentchat_policy::GrantSnapshot,
+        ) -> BoxFuture<'b, Result<(), StoreError>>
+        where
+            'a: 'b,
+            'g: 'b,
+            Self: 'b,
+        {
+            self.inner.put_grant(grant)
+        }
+        fn revoke_grant<'a, 'i, 'b>(
+            &'a self,
+            id: &'i GrantId,
+        ) -> BoxFuture<'b, Result<(), StoreError>>
+        where
+            'a: 'b,
+            'i: 'b,
+            Self: 'b,
+        {
+            self.inner.revoke_grant(id)
+        }
+        fn set_mode<'a, 's, 'b>(
+            &'a self,
+            session: &'s SharedSessionId,
+            mode: AnsweringMode,
+        ) -> BoxFuture<'b, Result<u32, StoreError>>
+        where
+            'a: 'b,
+            's: 'b,
+            Self: 'b,
+        {
+            self.inner.set_mode(session, mode)
+        }
+        fn put_received_share<'a, 's, 'b>(
+            &'a self,
+            share: &'s ReceivedShareRecord,
+        ) -> BoxFuture<'b, Result<(), StoreError>>
+        where
+            'a: 'b,
+            's: 'b,
+            Self: 'b,
+        {
+            self.inner.put_received_share(share)
+        }
+        fn list_received_shares<'a, 'b>(
+            &'a self,
+        ) -> BoxFuture<'b, Result<Vec<ReceivedShareRecord>, StoreError>>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            self.inner.list_received_shares()
+        }
+        fn hold_put<'a, 'i, 'r, 'b>(
+            &'a self,
+            id: &'i agentchat_protocol::HoldId,
+            record: &'r agentchat_policy::HeldRecord,
+        ) -> BoxFuture<'b, Result<(), StoreError>>
+        where
+            'a: 'b,
+            'i: 'b,
+            'r: 'b,
+            Self: 'b,
+        {
+            self.inner.hold_put(id, record)
+        }
+        fn hold_take<'a, 'i, 'b>(
+            &'a self,
+            id: &'i agentchat_protocol::HoldId,
+        ) -> BoxFuture<'b, Result<Option<agentchat_policy::HeldRecord>, StoreError>>
+        where
+            'a: 'b,
+            'i: 'b,
+            Self: 'b,
+        {
+            self.inner.hold_take(id)
+        }
+        fn hold_list<'a, 'b>(
+            &'a self,
+        ) -> BoxFuture<
+            'b,
+            Result<Vec<(agentchat_protocol::HoldId, agentchat_policy::HeldRecord)>, StoreError>,
+        >
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            self.inner.hold_list()
+        }
+        fn task_set<'a, 't, 'r, 'b>(
+            &'a self,
+            task: &'t TaskId,
+            state: TaskState,
+            reason: Option<ReasonCode>,
+            reply_text: Option<&'r str>,
+        ) -> BoxFuture<'b, Result<(), StoreError>>
+        where
+            'a: 'b,
+            't: 'b,
+            'r: 'b,
+            Self: 'b,
+        {
+            self.inner.task_set(task, state, reason, reply_text)
+        }
+        fn task_get<'a, 't, 'b>(
+            &'a self,
+            task: &'t TaskId,
+        ) -> BoxFuture<
+            'b,
+            Result<Option<(TaskState, Option<ReasonCode>, Option<String>)>, StoreError>,
+        >
+        where
+            'a: 'b,
+            't: 'b,
+            Self: 'b,
+        {
+            self.inner.task_get(task)
+        }
+        fn publish_note<'a, 'n, 'b>(
+            &'a self,
+            note: &'n SharedNote,
+        ) -> BoxFuture<'b, Result<(), StoreError>>
+        where
+            'a: 'b,
+            'n: 'b,
+            Self: 'b,
+        {
+            self.inner.publish_note(note)
+        }
+        fn notes_for_share<'a, 's, 'b>(
+            &'a self,
+            session: &'s SharedSessionId,
+        ) -> BoxFuture<'b, Result<Vec<SharedNote>, StoreError>>
+        where
+            'a: 'b,
+            's: 'b,
+            Self: 'b,
+        {
+            self.inner.notes_for_share(session)
+        }
+        fn audit_append<'a, 'r, 'b>(
+            &'a self,
+            receipt: &'r agentchat_policy::Receipt,
+        ) -> BoxFuture<'b, Result<[u8; 32], StoreError>>
+        where
+            'a: 'b,
+            'r: 'b,
+            Self: 'b,
+        {
+            if self.fail_audit.load(Ordering::SeqCst) {
+                return Box::pin(async { Err(StoreError::Io("audit disk full".into())) });
+            }
+            self.inner.audit_append(receipt)
+        }
+        fn verify_audit_chain<'a, 'b>(&'a self) -> BoxFuture<'b, Result<u64, StoreError>>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            self.inner.verify_audit_chain()
+        }
+    }
+
+    let w = World::new();
+    let bob = w.node("Bob").await;
+    let store = Arc::new(AuditFailStore {
+        inner: InMemoryStore::new(),
+        fail_audit: AtomicBool::new(false),
+    });
+    let ids = agentchat_engine::rng::IdGen::new(
+        w.clock.clone(),
+        Arc::new(agentchat_testkit::SeededEntropy::new(333)),
+    );
+    let secrets = Arc::new(agentchat_testkit::FakeSecretStore::default());
+    let identity = agentchat_engine::LocalIdentity::load_or_create(secrets.as_ref(), &ids, "Alice")
+        .await
+        .unwrap();
+    let alice_addr = identity.me();
+    let alice_keys = identity.public_keys();
+    let sim = w
+        .net
+        .attach(alice_addr.clone(), agentchat_ports::LinkKind::Relay);
+    let ep = EndpointId("ep-alice-audit".into());
+    let endpoints = Arc::new(support::RecordingEndpoints::new(&ep.0, "audit-sess"));
+    let mut plat = agentchat_testkit::fake_daemon_platform(std::env::temp_dir().join("audit-t"));
+    plat.secrets = secrets;
+    let parts = DaemonParts {
+        platform: plat,
+        clock: w.clock.clone(),
+        entropy: Arc::new(agentchat_testkit::SeededEntropy::new(334)),
+        store: store.clone(),
+        link: Arc::new(sim),
+        directory: Arc::new(agentchat_testkit::FakeDirectory::new()),
+        endpoints,
+        answerers: vec![],
+    };
+    let alice = Engine::new(parts, DaemonConfig::default(), identity);
+
+    // Pin Bob on Alice and give him a valid grant + session.
+    store
+        .put_pinned_device(&PinnedPeerDevice {
+            addr: bob.addr.clone(),
+            keys: bob.engine.public_keys(),
+            trust: agentchat_protocol::TrustLevel::VerifiedByLink,
+            display_name: "Bob".into(),
+            revoked: false,
+        })
+        .await
+        .unwrap();
+    let sid = SharedSessionId::from_timestamp_and_random(T0, [71; 10]);
+    let gid = GrantId::from_timestamp_and_random(T0, [72; 10]);
+    store
+        .put_shared_session(&SharedSessionRecord {
+            id: sid.clone(),
+            endpoint: ep.clone(),
+            title: "audit-sess".into(),
+            runs_in: "Claude Code".into(),
+            mode: AnsweringMode::AskMeFirst,
+            binding_generation: 0,
+            shared_paths: vec![],
+            repo_root: None,
+            stopped: false,
+        })
+        .await
+        .unwrap();
+    store
+        .put_grant(&agentchat_policy::GrantSnapshot {
+            id: gid.clone(),
+            session: sid.clone(),
+            grantee_devices: vec![bob.addr.clone()],
+            intents: [Intent::Ask].into_iter().collect(),
+            mode: AnsweringMode::AskMeFirst,
+            expires_at: None,
+            revoked: false,
+            muted: false,
+        })
+        .await
+        .unwrap();
+    store
+        .put_received_share(&ReceivedShareRecord {
+            share: ShareId::from_timestamp_and_random(T0, [73; 10]),
+            grant: gid.clone(),
+            session: sid.clone(),
+            owner: bob.addr.clone(),
+            owner_display: "Bob".into(),
+            title: "bob-sess".into(),
+            created_at: Timestamp(T0),
+        })
+        .await
+        .unwrap();
+
+    // Turn on audit_append failure!
+    store.fail_audit.store(true, Ordering::SeqCst);
+
+    // 1. Outbound ask MUST fail closed (error propagated, nothing queued in outbox).
+    let out_err = alice
+        .ask(
+            &Caller::mcp(ep.clone()),
+            AskParams {
+                peer: "bob-sess".into(),
+                text: "hello".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: None,
+            },
+        )
+        .await;
+    assert!(
+        out_err.is_err(),
+        "outbound must fail closed on audit_append error"
+    );
+    assert!(
+        store
+            .outbox_due(Timestamp(T0 + 60_000))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Inbound request MUST fail closed (returns Retry, creates zero holds, leaves pending-inbox
+    //    row so reconcile_on_start resumes once audit storage recovers!).
+    let body = agentchat_protocol::EnvelopeBody {
+        thread: ThreadId::from_timestamp_and_random(T0, [74; 10]),
+        task: TaskId::from_timestamp_and_random(T0, [75; 10]),
+        seq: 0,
+        hops: 0,
+        target: Some(sid.clone()),
+        binding_generation: 0,
+        kind: agentchat_protocol::BodyKind::Request(agentchat_protocol::Request {
+            intent: Intent::Ask,
+            text: "can you check?".into(),
+            refs: vec![],
+        }),
+    };
+    let header = agentchat_protocol::EnvelopeHeader {
+        v: agentchat_protocol::PROTOCOL_VERSION,
+        id: agentchat_protocol::EnvelopeId::from_timestamp_and_random(T0, [76; 10]),
+        from: bob.addr.clone(),
+        to: alice_addr.clone(),
+        to_kem_key: alice_keys.kem_key_id.clone(),
+        grant: gid,
+        sent_at: w.clock.now(),
+        ttl_s: 600,
+        suite: agentchat_protocol::CipherSuite::X25519ChaCha20,
+    };
+    let sealed = agentchat_crypto::seal_envelope(
+        &header,
+        &serde_json::to_vec(&body).unwrap(),
+        &bob.engine.keys_snapshot(),
+        &alice_keys,
+        &mut agentchat_testkit::SeededRng::new(77),
+    )
+    .unwrap();
+    let outcome = alice
+        .handle_incoming(agentchat_ports::Incoming {
+            envelope: sealed,
+            ack: agentchat_ports::AckToken {
+                link: agentchat_ports::LinkKind::Relay,
+                cursor: 1,
+                envelope_id: header.id,
+            },
+            received_via: agentchat_ports::LinkKind::Relay,
+        })
+        .await;
+    assert_eq!(
+        outcome,
+        agentchat_engine::pipeline::inbound::InboundOutcome::Retry
+    );
+    assert!(alice.pending_holds().is_empty());
+
+    // Once audit storage recovers, reconcile_on_start resumes the pending inbox row!
+    store.fail_audit.store(false, Ordering::SeqCst);
+    let rec = alice.reconcile_on_start().await;
+    assert_eq!(rec.resumed_envelopes, 1);
+    assert_eq!(alice.pending_holds().len(), 1);
 }

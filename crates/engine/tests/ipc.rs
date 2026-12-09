@@ -683,3 +683,184 @@ async fn daemon_run_serves_ipc_with_cookie_file_and_shuts_down() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn ipc_framing_is_cancellation_safe_when_view_push_interleaves_mid_frame() {
+    let f = fixture().await;
+    let mut shell = authed(&f, ClientKind::Shell, false).await;
+    let resp = shell
+        .call("view.subscribe", json!({"screens": ["tray"]}))
+        .await
+        .unwrap();
+    assert!(resp.error.is_none());
+
+    // Send ONLY the first half of a JSON-RPC request (no trailing newline yet).
+    let full =
+        json!({"jsonrpc": "2.0", "id": 99, "method": "daemon.status", "params": {}}).to_string();
+    let (head, tail) = full.split_at(full.len() / 2);
+    shell.writer.write_all(head.as_bytes()).await.unwrap();
+    shell.writer.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Trigger several view notifications so `revs.recv()` wins `tokio::select!` while the
+    // server is mid-way through reading the frame!
+    f.alice.engine.set_paused(true);
+    f.alice.engine.set_paused(false);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Now send the remaining bytes + newline.
+    shell
+        .writer
+        .write_all(format!("{tail}\n").as_bytes())
+        .await
+        .unwrap();
+    shell.writer.flush().await.unwrap();
+
+    let resp = tokio::time::timeout(Duration::from_secs(2), shell.read_response())
+        .await
+        .expect("server must assemble split frame without corruption")
+        .unwrap();
+    assert_eq!(resp.id, 99);
+    assert!(resp.error.is_none(), "{resp:?}");
+    assert_eq!(resp.result.unwrap()["running"], true);
+}
+
+#[tokio::test]
+async fn ipc_handshake_times_out_idle_unauthenticated_peer() {
+    let f = fixture().await;
+    let server = IpcServer::new(
+        f.alice.engine.clone(),
+        IpcCookie::generate(&SeededEntropy::new(101)),
+    )
+    .with_handshake_timeout(Duration::from_millis(60));
+    let (client_stream, server_stream) = tokio::io::duplex(4096);
+    let conn = agentchat_platform_api::IpcConnection {
+        stream: Box::new(server_stream),
+        peer: agentchat_platform_api::PeerProcess {
+            pid: Some(agentchat_platform_api::Pid(1234)),
+            same_user: true,
+        },
+    };
+    let handle = tokio::spawn(async move {
+        server.serve_connection(conn).await;
+    });
+    let mut reader = BufReader::new(client_stream);
+    let mut line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .expect("handshake timeout must respond promptly")
+        .unwrap();
+    assert!(n > 0);
+    assert!(line.contains("handshake timed out"), "{line}");
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn daemon_run_rotates_cookie_and_second_instance_fails_before_clobbering_cookie() {
+    let root = std::env::temp_dir().join(format!(
+        "agentchat-engine-lock-order-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let cookie_path = root.join("state").join("ipc.cookie");
+
+    // Pre-seed a stale cookie so we verify daemon start rotates it.
+    std::fs::create_dir_all(cookie_path.parent().unwrap()).unwrap();
+    let stale_cookie = "00".repeat(32);
+    std::fs::write(&cookie_path, &stale_cookie).unwrap();
+
+    // Custom LocalIpc that fails on bind to simulate a second daemon hitting an already-held lock.
+    struct BusyIpc;
+    impl agentchat_platform_api::LocalIpc for BusyIpc {
+        fn bind<'a, 'e, 'b>(
+            &'a self,
+            endpoint: &'e str,
+        ) -> futures_util::future::BoxFuture<
+            'b,
+            Result<
+                Box<dyn agentchat_platform_api::IpcListener>,
+                agentchat_platform_api::PlatformError,
+            >,
+        >
+        where
+            'a: 'b,
+            'e: 'b,
+            Self: 'b,
+        {
+            Box::pin(async move {
+                Err(agentchat_platform_api::PlatformError::Io(format!(
+                    "{endpoint}: address in use"
+                )))
+            })
+        }
+        fn connect<'a, 'e, 'b>(
+            &'a self,
+            _endpoint: &'e str,
+        ) -> futures_util::future::BoxFuture<
+            'b,
+            Result<
+                Box<dyn agentchat_platform_api::IpcStream>,
+                agentchat_platform_api::PlatformError,
+            >,
+        >
+        where
+            'a: 'b,
+            'e: 'b,
+            Self: 'b,
+        {
+            Box::pin(async {
+                Err(agentchat_platform_api::PlatformError::NotFound(
+                    "unused".into(),
+                ))
+            })
+        }
+    }
+
+    let mut busy_platform = fake_daemon_platform(root.clone());
+    busy_platform.ipc = Arc::new(BusyIpc);
+    let net = SimNet::new();
+    let parts = DaemonParts {
+        platform: busy_platform,
+        clock: Arc::new(FakeClock::new(support::T0)),
+        entropy: Arc::new(SeededEntropy::new(88)),
+        store: Arc::new(InMemoryStore::new()),
+        link: Arc::new(net.attach(support::device(9), agentchat_ports::LinkKind::Relay)),
+        directory: Arc::new(FakeDirectory::new()),
+        endpoints: Arc::new(FakeEndpoints::new(Vec::new())),
+        answerers: vec![],
+    };
+    let err = Daemon::run(parts, DaemonConfig::default(), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, agentchat_engine::DaemonError::Ipc(_)));
+    // Because bind ran FIRST, the existing cookie MUST NOT have been clobbered!
+    assert_eq!(std::fs::read_to_string(&cookie_path).unwrap(), stale_cookie);
+
+    // Now start a legitimate daemon: it MUST rotate the stale cookie.
+    let platform = fake_daemon_platform(root.clone());
+    let parts = DaemonParts {
+        platform,
+        clock: Arc::new(FakeClock::new(support::T0)),
+        entropy: Arc::new(SeededEntropy::new(89)),
+        store: Arc::new(InMemoryStore::new()),
+        link: Arc::new(net.attach(support::device(10), agentchat_ports::LinkKind::Relay)),
+        directory: Arc::new(FakeDirectory::new()),
+        endpoints: Arc::new(FakeEndpoints::new(Vec::new())),
+        answerers: vec![],
+    };
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(Daemon::run(
+        parts,
+        DaemonConfig::default(),
+        shutdown.clone(),
+    ));
+    assert!(
+        eventually(2_000, || {
+            std::fs::read_to_string(&cookie_path).ok().as_deref() != Some(stale_cookie.as_str())
+        })
+        .await
+    );
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

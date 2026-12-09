@@ -325,3 +325,46 @@ async fn claimed_sender_transport_key_mismatch_is_rejected() {
     alice.close().await;
     carol.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_trait_allow_peer_revoke_peer_local_presence_and_nack() {
+    let (alice_addr, bob_addr) = (addr(21), addr(22));
+    let alice = bind(121, PeerAllowlist::new()).await;
+    let bob = bind(122, PeerAllowlist::new()).await;
+
+    let (alice_pk, _alice_cands) = alice.local_presence().expect("local presence");
+    let (bob_pk, _bob_cands) = bob.local_presence().expect("local presence");
+    assert_eq!(alice_pk.as_slice(), alice.transport_public_key().as_slice());
+    assert_eq!(bob_pk.as_slice(), bob.transport_public_key().as_slice());
+
+    alice.allow_peer(&bob_addr, &bob_pk).await.unwrap();
+    bob.allow_peer(&alice_addr, &alice_pk).await.unwrap();
+    alice
+        .update_peer_candidates(&bob_addr, Some(&bob_pk), &[loopback_candidate(&bob)])
+        .await
+        .unwrap();
+    bob.update_peer_candidates(&alice_addr, Some(&alice_pk), &[loopback_candidate(&alice)])
+        .await
+        .unwrap();
+    assert_eq!(alice.reachability(&bob_addr).await, Reachability::Online);
+
+    // Nack immediately resets the stream instead of waiting for ack_timeout (5s).
+    let mut bob_in = bob.incoming();
+    let env = envelope(125, &alice_addr, &bob_addr);
+    let started = tokio::time::Instant::now();
+    let (sent, _) = tokio::join!(alice.send(&bob_addr, &env), async {
+        let item = bob_in.next().await.unwrap();
+        bob.nack(item.ack).await.unwrap();
+    });
+    assert!(sent.is_err(), "nacked direct send must fail");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "nack must reset promptly without waiting for ack_timeout"
+    );
+
+    // Revoking peer via Link::revoke_peer removes route and allowlist entry.
+    alice.revoke_peer(&bob_addr).await.unwrap();
+    assert_eq!(alice.reachability(&bob_addr).await, Reachability::Offline);
+    alice.close().await;
+    bob.close().await;
+}

@@ -9,7 +9,8 @@
 //!   `allow_insecure_http` is set (loopback dev / tests).
 //! * Enrollment: RFC 8628 device authorization (`POST /api/v1/device-login`, then poll
 //!   `POST /api/v1/device-login/token`); an approved poll stores the bearer token in memory.
-//! * Relay: see [`relay`] — challenge-prove handshake, cursor resume, delete-on-ack.
+//! * Relay: see [`relay`] — challenge-prove handshake, cursor resume, contiguous watermark
+//!   delete-on-ack, backpressure, and nack retry.
 
 mod relay;
 mod sse;
@@ -27,12 +28,13 @@ use agentchat_protocol::{
     DeviceAddr, DeviceId, EnvelopeHeader, ParticipantId, ReasonCode, SealedEnvelope, ShareId,
 };
 use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
+use agentchat_server_contract::web::ManagedSessionDto;
 use agentchat_server_contract::{
     ActivityEventDto, CreateShareRequest, DeviceLoginPollRequest, DeviceLoginPollResponse,
     DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord, DirectoryParticipant,
     MailboxPostOutcome, MailboxPostRequest, PeerPresence, PresenceUpdate, RedeemShareRequest,
-    RedeemShareResponse, ServerInfo, SettingRequestAckRequest, SettingRequestDto, ShareRecord,
-    SignedConnectorFeedDto, UpdateDeviceKeysRequest,
+    RedeemShareResponse, ServerInfo, SettingRequestAckRequest, SettingRequestDto,
+    ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto, UpdateDeviceKeysRequest,
 };
 use async_trait::async_trait;
 use futures_util::stream;
@@ -40,10 +42,10 @@ use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::task::JoinHandle;
-use url::Url;
+use url::{Host, Url};
 use zeroize::Zeroizing;
 
-pub use relay::{RELAY_HELLO_DOMAIN, RelayMode, RelayTuning};
+pub use relay::{INCOMING_CHANNEL_CAPACITY, RELAY_HELLO_DOMAIN, RelayMode, RelayTuning};
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ERROR_BODY: usize = 200;
@@ -74,18 +76,33 @@ impl RelayProver for agentchat_crypto::DeviceSecret {
     }
 }
 
+/// Private wire shim matching the server's `CreateShareBody`: sends the client-minted `ShareId`
+/// alongside the frozen `CreateShareRequest` without altering the frozen Ring-0 schema.
+#[derive(Serialize)]
+struct CreateShareWire<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a ShareId>,
+    #[serde(flatten)]
+    request: &'a CreateShareRequest,
+}
+
 #[derive(Default)]
 struct Auth {
     device: Option<DeviceId>,
     token: Option<Zeroizing<String>>,
 }
 
-/// Shared state reachable from the background relay task.
-pub(crate) struct Core {
+struct EndpointConfig {
+    raw_base_url: String,
     base: Url,
     origin: String,
     http: reqwest::Client,
     tls: Option<Arc<rustls::ClientConfig>>,
+}
+
+/// Shared state reachable from the background relay task.
+pub(crate) struct Core {
+    endpoint: RwLock<EndpointConfig>,
     auth: RwLock<Auth>,
     prover: RwLock<Option<Arc<dyn RelayProver>>>,
     tuning: RelayTuning,
@@ -113,14 +130,13 @@ impl Drop for Inner {
 /// Control-plane client implementing [`Directory`] and the relay [`Link`].
 #[derive(Clone)]
 pub struct ServerClient {
-    cfg: ServerClientConfig,
     inner: Arc<Inner>,
 }
 
 impl fmt::Debug for ServerClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerClient")
-            .field("base_url", &self.cfg.base_url)
+            .field("base_url", &self.base_url())
             .field("relay_mode", &self.relay_mode())
             .field("bearer_token", &"[REDACTED]")
             .finish()
@@ -155,6 +171,17 @@ fn status_err(status: StatusCode, body: String) -> DirectoryError {
     }
 }
 
+/// Returns `true` when `url` targets an exact loopback host (`localhost`, `127.0.0.1`, or `::1`).
+#[must_use]
+pub fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
 /// One `rustls` client config (platform verifier) shared by reqwest and the WebSocket.
 ///
 /// Uses the process-default `CryptoProvider`: the workspace compiles `rustls` with the `ring`
@@ -166,6 +193,70 @@ fn tls_config() -> Result<rustls::ClientConfig, DirectoryError> {
         .with_platform_verifier()
         .map_err(net_err)
         .map(|builder| builder.with_no_client_auth())
+}
+
+fn build_endpoint_config(
+    raw_url: &str,
+    allow_insecure_http: bool,
+) -> Result<EndpointConfig, DirectoryError> {
+    let trimmed = raw_url.trim();
+    let mut base = Url::parse(trimmed)
+        .map_err(|e| DirectoryError::Validation(format!("invalid server URL: {e}")))?;
+    if !base.username().is_empty() || base.password().is_some() {
+        return Err(DirectoryError::Validation(
+            "server URL must not contain credentials".into(),
+        ));
+    }
+    match base.scheme() {
+        "https" => {}
+        "http" if allow_insecure_http => {}
+        "http" => {
+            return Err(DirectoryError::Validation(
+                "refusing plain http:// server URL (enable allow_insecure_http only for loopback development)".into(),
+            ));
+        }
+        other => {
+            return Err(DirectoryError::Validation(format!(
+                "unsupported server URL scheme `{other}`"
+            )));
+        }
+    }
+    if base.cannot_be_a_base() || base.host().is_none() {
+        return Err(DirectoryError::Validation("server URL needs a host".into()));
+    }
+    base.set_query(None);
+    base.set_fragment(None);
+    if !base.path().ends_with('/') {
+        let path = format!("{}/", base.path());
+        base.set_path(&path);
+    }
+    let origin = base.origin().ascii_serialization();
+
+    let tls = match tls_config() {
+        Ok(cfg) => Some(Arc::new(cfg)),
+        Err(err) if base.scheme() == "http" => {
+            tracing::debug!(error = %err, "TLS verifier unavailable; plain http only");
+            None
+        }
+        Err(err) => return Err(err),
+    };
+    let mut builder = reqwest::Client::builder()
+        .user_agent(concat!(
+            "agentchat-server-client/",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .https_only(base.scheme() == "https" && !allow_insecure_http);
+    if let Some(tls) = &tls {
+        builder = builder.tls_backend_preconfigured(rustls::ClientConfig::clone(tls));
+    }
+    let http = builder.build().map_err(net_err)?;
+    Ok(EndpointConfig {
+        raw_base_url: trimmed.to_string(),
+        base,
+        origin,
+        http,
+        tls,
+    })
 }
 
 impl Core {
@@ -190,6 +281,14 @@ impl Core {
             .clone()
     }
 
+    pub(crate) fn http_client(&self) -> reqwest::Client {
+        self.endpoint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .http
+            .clone()
+    }
+
     fn endpoint(&self, segments: &[&str]) -> Result<Url, DirectoryError> {
         for seg in segments {
             if seg.is_empty() || *seg == "." || *seg == ".." {
@@ -198,7 +297,12 @@ impl Core {
                 )));
             }
         }
-        let mut url = self.base.clone();
+        let mut url = self
+            .endpoint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .base
+            .clone();
         url.path_segments_mut()
             .map_err(|()| DirectoryError::Validation("base URL cannot be a base".into()))?
             .pop_if_empty()
@@ -206,16 +310,32 @@ impl Core {
         Ok(url)
     }
 
+    #[cfg(test)]
     fn ws_url(&self) -> Result<Url, DirectoryError> {
         let mut url = self.endpoint(&["relay", "v1", "ws"])?;
-        let scheme = if self.base.scheme() == "https" {
+        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+        url.set_scheme(scheme)
+            .map_err(|()| DirectoryError::Validation("cannot derive websocket URL".into()))?;
+        Ok(url)
+    }
+
+    pub(crate) fn ws_connect_parts(
+        &self,
+    ) -> Result<(Url, String, Option<Arc<rustls::ClientConfig>>), DirectoryError> {
+        let guard = self.endpoint.read().unwrap_or_else(|e| e.into_inner());
+        let mut url = guard.base.clone();
+        url.path_segments_mut()
+            .map_err(|()| DirectoryError::Validation("base URL cannot be a base".into()))?
+            .pop_if_empty()
+            .extend(["relay", "v1", "ws"]);
+        let scheme = if guard.base.scheme() == "https" {
             "wss"
         } else {
             "ws"
         };
         url.set_scheme(scheme)
             .map_err(|()| DirectoryError::Validation("cannot derive websocket URL".into()))?;
-        Ok(url)
+        Ok((url, guard.origin.clone(), guard.tls.clone()))
     }
 
     async fn execute<B: Serialize + ?Sized>(
@@ -226,7 +346,8 @@ impl Core {
         authed: bool,
         timeout: Duration,
     ) -> Result<reqwest::Response, DirectoryError> {
-        let mut req = self.http.request(method, url).timeout(timeout);
+        let http = self.http_client();
+        let mut req = http.request(method, url).timeout(timeout);
         if authed {
             req = req.bearer_auth(self.token()?.as_str());
         }
@@ -294,57 +415,9 @@ impl ServerClient {
         cfg: ServerClientConfig,
         tuning: RelayTuning,
     ) -> Result<Self, DirectoryError> {
-        let mut base = Url::parse(cfg.base_url.trim())
-            .map_err(|e| DirectoryError::Validation(format!("invalid server URL: {e}")))?;
-        match base.scheme() {
-            "https" => {}
-            "http" if cfg.allow_insecure_http => {}
-            "http" => {
-                return Err(DirectoryError::Validation(
-                    "refusing plain http:// server URL (enable allow_insecure_http only for loopback development)".into(),
-                ));
-            }
-            other => {
-                return Err(DirectoryError::Validation(format!(
-                    "unsupported server URL scheme `{other}`"
-                )));
-            }
-        }
-        if base.cannot_be_a_base() || base.host().is_none() {
-            return Err(DirectoryError::Validation("server URL needs a host".into()));
-        }
-        base.set_query(None);
-        base.set_fragment(None);
-        if !base.path().ends_with('/') {
-            let path = format!("{}/", base.path());
-            base.set_path(&path);
-        }
-        let origin = base.origin().ascii_serialization();
-
-        let tls = match tls_config() {
-            Ok(cfg) => Some(Arc::new(cfg)),
-            Err(err) if base.scheme() == "http" => {
-                tracing::debug!(error = %err, "TLS verifier unavailable; plain http only");
-                None
-            }
-            Err(err) => return Err(err),
-        };
-        let mut builder = reqwest::Client::builder()
-            .user_agent(concat!(
-                "agentchat-server-client/",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .https_only(!cfg.allow_insecure_http);
-        if let Some(tls) = &tls {
-            builder = builder.tls_backend_preconfigured(rustls::ClientConfig::clone(tls));
-        }
-        let http = builder.build().map_err(net_err)?;
-
+        let endpoint = build_endpoint_config(&cfg.base_url, cfg.allow_insecure_http)?;
         let core = Arc::new(Core {
-            base,
-            origin,
-            http,
-            tls,
+            endpoint: RwLock::new(endpoint),
             auth: RwLock::new(Auth {
                 device: cfg.device_id.clone(),
                 token: cfg.bearer_token.clone(),
@@ -354,7 +427,6 @@ impl ServerClient {
             relay: relay::RelayState::default(),
         });
         Ok(Self {
-            cfg,
             inner: Arc::new(Inner {
                 core,
                 task: Mutex::new(None),
@@ -363,14 +435,26 @@ impl ServerClient {
     }
 
     #[must_use]
-    pub fn base_url(&self) -> &str {
-        &self.cfg.base_url
+    pub fn base_url(&self) -> String {
+        self.inner
+            .core
+            .endpoint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .raw_base_url
+            .clone()
     }
 
     /// Server origin bound into the relay challenge signature (`scheme://host[:port]`).
     #[must_use]
-    pub fn origin(&self) -> &str {
-        &self.inner.core.origin
+    pub fn origin(&self) -> String {
+        self.inner
+            .core
+            .endpoint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .origin
+            .clone()
     }
 
     #[must_use]
@@ -390,18 +474,79 @@ impl ServerClient {
         self.inner.core.relay.wake();
     }
 
-    /// Replaces the device credentials (e.g. loaded from the OS keyring at startup).
+    /// Replaces the target server URL live without restarting the daemon, resetting any active
+    /// relay session so it reconnects to the new server.
+    pub fn reconfigure_url(
+        &self,
+        base_url: &str,
+        allow_insecure_http: bool,
+    ) -> Result<(), DirectoryError> {
+        let parsed = Url::parse(base_url.trim())
+            .map_err(|e| DirectoryError::Validation(format!("invalid server URL: {e}")))?;
+        let allow_http =
+            allow_insecure_http || (parsed.scheme() == "http" && is_loopback_url(&parsed));
+        let endpoint = build_endpoint_config(base_url, allow_http)?;
+        let changed = {
+            let mut guard = self
+                .inner
+                .core
+                .endpoint
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let changed = guard.base != endpoint.base;
+            *guard = endpoint;
+            changed
+        };
+        if changed {
+            let has_creds = self.inner.core.credentials().is_some();
+            self.inner.core.relay.reset_session(true, has_creds);
+        }
+        Ok(())
+    }
+
+    /// Replaces the device credentials (e.g. loaded from the OS keyring at startup or after
+    /// RFC 8628 approval) and wakes/reconnects the relay session.
     pub fn set_credentials(&self, device: DeviceId, bearer_token: Zeroizing<String>) {
-        let mut auth = self
-            .inner
-            .core
-            .auth
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        auth.device = Some(device);
-        auth.token = Some(bearer_token);
-        drop(auth);
-        self.inner.core.relay.wake();
+        let changed = {
+            let mut auth = self
+                .inner
+                .core
+                .auth
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let changed = auth.device.as_ref() != Some(&device)
+                || auth.token.as_deref().map(String::as_str) != Some(bearer_token.as_str());
+            auth.device = Some(device);
+            auth.token = Some(bearer_token);
+            changed
+        };
+        if changed {
+            self.inner.core.relay.reset_session(false, true);
+        } else {
+            self.inner.core.relay.wake();
+        }
+    }
+
+    /// Convenience wrapper accepting a plain `String` bearer token (immediately wrapped in
+    /// `Zeroizing`).
+    pub fn set_credentials_str(&self, device: DeviceId, bearer_token: String) {
+        self.set_credentials(device, Zeroizing::new(bearer_token));
+    }
+
+    /// Clears in-memory device/bearer credentials and disconnects the live relay session
+    /// immediately (sign-out teardown).
+    pub fn clear_credentials_sync(&self) {
+        {
+            let mut auth = self
+                .inner
+                .core
+                .auth
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            auth.device = None;
+            auth.token = None;
+        }
+        self.inner.core.relay.reset_session(true, false);
     }
 
     /// The bearer token currently held (to persist in the OS `SecretStore` after enrollment).
@@ -617,9 +762,18 @@ impl Directory for ServerClient {
     }
 
     async fn create_share(&self, req: &CreateShareRequest) -> Result<ShareRecord, DirectoryError> {
+        self.create_share_with_id(None, req).await
+    }
+
+    async fn create_share_with_id(
+        &self,
+        id: Option<&ShareId>,
+        req: &CreateShareRequest,
+    ) -> Result<ShareRecord, DirectoryError> {
+        let wire = CreateShareWire { id, request: req };
         self.inner
             .core
-            .send_json(Method::POST, &["api", "v1", "shares"], Some(req), true)
+            .send_json(Method::POST, &["api", "v1", "shares"], Some(&wire), true)
             .await
     }
 
@@ -631,6 +785,21 @@ impl Directory for ServerClient {
                 &["api", "v1", "shares", share.as_str()],
                 None,
                 true,
+            )
+            .await
+    }
+
+    async fn get_share_descriptor(
+        &self,
+        share: &ShareId,
+    ) -> Result<ShareDescriptorResponse, DirectoryError> {
+        self.inner
+            .core
+            .send_json::<(), _>(
+                Method::GET,
+                &["api", "v1", "s", share.as_str(), "descriptor"],
+                None,
+                false,
             )
             .await
     }
@@ -721,6 +890,35 @@ impl Directory for ServerClient {
         }
         resp.json().await.map(Some).map_err(net_err)
     }
+
+    async fn list_sessions(&self) -> Result<Vec<ManagedSessionDto>, DirectoryError> {
+        self.inner
+            .core
+            .send_json::<(), _>(Method::GET, &["api", "v1", "sessions"], None, true)
+            .await
+    }
+
+    async fn reconfigure_server(
+        &self,
+        base_url: &str,
+        allow_insecure_http: bool,
+    ) -> Result<(), DirectoryError> {
+        self.reconfigure_url(base_url, allow_insecure_http)
+    }
+
+    async fn set_credentials(
+        &self,
+        device: DeviceId,
+        bearer_token: &str,
+    ) -> Result<(), DirectoryError> {
+        ServerClient::set_credentials(self, device, Zeroizing::new(bearer_token.to_string()));
+        Ok(())
+    }
+
+    async fn clear_credentials(&self) -> Result<(), DirectoryError> {
+        self.clear_credentials_sync();
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -791,16 +989,64 @@ impl Link for ServerClient {
             return Err(LinkError::Io("ack token belongs to another link".into()));
         }
         let core = &self.inner.core;
-        if core.relay.ack_cursor(token.cursor) {
+        let (watermark, sent_over_ws) = core.relay.ack_cursor(token.cursor);
+        let Some(watermark) = watermark else {
+            // A lower cursor is still outstanding/retrying; wait before deleting on server.
+            return Ok(());
+        };
+        if sent_over_ws {
             return Ok(());
         }
-        if let Err(err) = core.post_ack(token.cursor).await {
+        if let Err(err) = core.post_ack(watermark).await {
             // The daemon already committed `inbox_accept`, so carry the server-side deletion
-            // ACK over to the next session even though this HTTP call failed.
-            core.relay.record_carry_over(token.cursor);
+            // watermark over to the next session even though this HTTP call failed.
+            core.relay.record_carry_over(watermark);
             return Err(LinkError::Unreachable(err.to_string()));
         }
         Ok(())
+    }
+
+    async fn nack(&self, token: AckToken) -> Result<(), LinkError> {
+        if token.link != LinkKind::Relay {
+            return Err(LinkError::Io("nack token belongs to another link".into()));
+        }
+        self.inner.core.relay.nack_cursor(token.cursor);
+        Ok(())
+    }
+
+    fn change_notices(&self) -> Option<BoxStream<'static, String>> {
+        let rx = self.inner.core.relay.subscribe_changes();
+        Some(Box::pin(stream::unfold(rx, |mut rx| async move {
+            match rx.recv().await {
+                Ok(what) => Some((what, rx)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    Some(("resync".to_string(), rx))
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+            }
+        })))
+    }
+
+    fn liveness(&self) -> Option<BoxStream<'static, Reachability>> {
+        let rx = self.inner.core.relay.subscribe_liveness();
+        Some(Box::pin(stream::unfold(
+            (rx, true),
+            |(mut rx, first)| async move {
+                if first {
+                    let current = *rx.borrow_and_update();
+                    return Some((current, (rx, false)));
+                }
+                if rx.changed().await.is_err() {
+                    return None;
+                }
+                let next = *rx.borrow_and_update();
+                Some((next, (rx, false)))
+            },
+        )))
+    }
+
+    async fn is_connected(&self) -> bool {
+        !matches!(self.relay_mode(), RelayMode::Disconnected)
     }
 
     async fn update_peer_candidates(
@@ -837,6 +1083,10 @@ mod tests {
             ServerClient::new(cfg("ftp://chat.example.com", true)),
             Err(DirectoryError::Validation(_))
         ));
+        assert!(matches!(
+            ServerClient::new(cfg("https://user:pass@chat.example.com", false)),
+            Err(DirectoryError::Validation(_))
+        ));
         assert!(ServerClient::new(cfg("not a url", true)).is_err());
 
         let client =
@@ -866,6 +1116,21 @@ mod tests {
         );
         let dbg = format!("{client:?}");
         assert!(dbg.contains("REDACTED"));
+
+        // Dynamic reconfiguration updates origin and rejects non-loopback plain http.
+        assert!(
+            client
+                .reconfigure_url("http://localhost.evil.example", false)
+                .is_err()
+        );
+        client
+            .reconfigure_url("http://localhost:8080", false)
+            .unwrap();
+        assert_eq!(client.origin(), "http://localhost:8080");
+        client
+            .reconfigure_url("https://team.example.org", false)
+            .unwrap();
+        assert_eq!(client.origin(), "https://team.example.org");
     }
 
     #[test]
