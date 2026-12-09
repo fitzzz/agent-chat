@@ -758,3 +758,103 @@ async fn activity_toasts_fire_for_new_replies_and_answers_without_replaying_hist
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn tray_sessions_and_activity_actions_open_web_routes() {
+    let h = harness();
+    let listener = h.ipc.bind(ENDPOINT).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let shell = tokio::spawn(run_shell(h.platform.clone(), config(), shutdown.clone()));
+
+    let mut daemon = FakeDaemon::new(listener.accept().await.unwrap());
+    let tray_snap = fixture("tray-idle");
+    let sessions_snap = fixture("sessions-shared");
+    let activity_snap = fixture("activity-recent");
+    daemon
+        .handshake_with(2, json!({ "snapshots": [&tray_snap] }))
+        .await;
+
+    eventually("tray model populated", || {
+        h.tray.models.lock().unwrap().len() >= 2
+    })
+    .await;
+    let model = h.tray.models.lock().unwrap().last().unwrap().clone();
+    let find_id = |label: &str| -> String {
+        model
+            .items
+            .iter()
+            .find_map(|item| match item {
+                TrayMenuItem::Action { id, label: l, .. } if l == label => Some(id.clone()),
+                _ => None,
+            })
+            .expect(label)
+    };
+    let sessions_id = find_id("Sessions");
+    let activity_id = find_id("Activity");
+    let tx = h.tray.events.lock().unwrap().clone().unwrap();
+
+    tx.send(TrayEvent::MenuAction { id: sessions_id })
+        .await
+        .unwrap();
+    let req = daemon.next_request().await;
+    assert_eq!(req.method, "view.dispatch");
+    daemon
+        .reply(req.id, serde_json::to_value(&sessions_snap).unwrap())
+        .await;
+    let open_req = daemon.next_request().await;
+    assert_eq!(open_req.method, "view.dispatch");
+    assert_eq!(
+        open_req.params["intent"],
+        json!({ "intent": "open_web", "path": "/sessions" })
+    );
+    daemon
+        .reply(
+            open_req.id,
+            json!({ "url": "https://chat.example.com/sessions" }),
+        )
+        .await;
+
+    tx.send(TrayEvent::MenuAction { id: activity_id })
+        .await
+        .unwrap();
+    let req = daemon.next_request().await;
+    assert_eq!(req.method, "view.dispatch");
+    daemon
+        .reply(req.id, serde_json::to_value(&activity_snap).unwrap())
+        .await;
+    let open_req = daemon.next_request().await;
+    assert_eq!(open_req.method, "view.dispatch");
+    assert_eq!(
+        open_req.params["intent"],
+        json!({ "intent": "open_web", "path": "/activity" })
+    );
+    daemon
+        .reply(
+            open_req.id,
+            json!({ "url": "https://chat.example.com/activity" }),
+        )
+        .await;
+
+    eventually("two web surfaces opened", || {
+        h.surfaces.opened.lock().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(
+        *h.surfaces.opened.lock().unwrap(),
+        vec![
+            SurfaceRequest::Web {
+                url: "https://chat.example.com/sessions".to_string(),
+            },
+            SurfaceRequest::Web {
+                url: "https://chat.example.com/activity".to_string(),
+            },
+        ]
+    );
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), shell)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

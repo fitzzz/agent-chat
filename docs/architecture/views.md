@@ -71,7 +71,10 @@ reconnect. Tray hosts honor `ItemIsMenu` / `MENU_ON_ACTIVATE` so plain left-clic
 tray menu; hosts that still emit `TrayEvent::Activated` dispatch `ViewIntent::OpenWeb { path: "/" }`
 and open the web portal (or setup if unconfigured) instead of dumping terminal sessions. Dispatching
 `ViewIntent::OpenWeb` (including the presenter's `"Open web dashboard"` token) opens the returned
-`http(s)` URL in the browser. Clicking `Review…` (or a hold notification body) first dispatches
+`http(s)` URL in the browser. Dispatching `ViewIntent::Open` from presenter tray buttons
+(`Sessions`, `Activity`, `Finish setup`, `Review requests`) opens the matching surface (`Sessions` →
+`/sessions` in the web portal or local sessions fallback, `Activity` → `/activity`, `Setup` → local
+setup, `Approvals` → review popup for the next waiting request). Clicking `Review…` (or a hold notification body) first dispatches
 `ViewIntent::Open { screen: Approvals }` so the daemon refreshes the single-use `0600` popup token at
 `runtime_dir/popups/<hold>.token` before launching `agentchat review` without a 6-digit code prompt;
 without that file the CLI still falls back to TTY + confirmation code.

@@ -186,6 +186,50 @@ impl Shell {
         }
     }
 
+    async fn open_web_or(
+        &self,
+        path: &str,
+        client: Option<&DaemonClient>,
+        fallback: Option<SurfaceRequest>,
+    ) {
+        if let Some(resp) = dispatch(
+            client,
+            ViewIntent::OpenWeb {
+                path: path.to_string(),
+            },
+        )
+        .await
+            && let Some(url) = openable_web_url(&resp)
+        {
+            self.open(SurfaceRequest::Web { url }).await;
+            return;
+        }
+        if let Some(req) = fallback {
+            self.open(req).await;
+        }
+    }
+
+    async fn open_screen_surface(&self, state: ScreenState, client: Option<&DaemonClient>) {
+        match state {
+            ScreenState::Sessions(_) => {
+                self.open_web_or("/sessions", client, Some(SurfaceRequest::Sessions))
+                    .await;
+            }
+            ScreenState::Activity(_) => {
+                self.open_web_or("/activity", client, None).await;
+            }
+            ScreenState::Setup(_) => {
+                self.open(SurfaceRequest::Setup).await;
+            }
+            ScreenState::Approvals(view) => {
+                if let Some(card) = view.waiting.first() {
+                    self.open(self.review_request(card)).await;
+                }
+            }
+            ScreenState::Tray(_) => {}
+        }
+    }
+
     /// Returns `true` when the user asked to quit.
     async fn act(&self, target: MenuTarget, client: Option<&DaemonClient>) -> bool {
         match target {
@@ -203,10 +247,12 @@ impl Shell {
                 self.open(self.review_request(&card)).await;
             }
             MenuTarget::Dispatch(intent) => {
-                if let Some(resp) = dispatch(client, intent).await
-                    && let Some(url) = openable_web_url(&resp)
-                {
-                    self.open(SurfaceRequest::Web { url }).await;
+                if let Some(resp) = dispatch(client, intent).await {
+                    if let Some(url) = openable_web_url(&resp) {
+                        self.open(SurfaceRequest::Web { url }).await;
+                    } else if let Ok(snapshot) = serde_json::from_value::<ViewSnapshot>(resp) {
+                        self.open_screen_surface(snapshot.state, client).await;
+                    }
                 }
             }
         }
@@ -227,20 +273,8 @@ impl Shell {
                 // menu directly. For hosts that still emit a plain left-click `Activated` event,
                 // open the web portal (or setup if no server is configured) rather than launching
                 // a raw terminal session dump or unauthenticated confirmation-code prompt.
-                if let Some(resp) = dispatch(
-                    client,
-                    ViewIntent::OpenWeb {
-                        path: "/".to_string(),
-                    },
-                )
-                .await
-                {
-                    if let Some(url) = openable_web_url(&resp) {
-                        self.open(SurfaceRequest::Web { url }).await;
-                    } else {
-                        self.open(SurfaceRequest::Setup).await;
-                    }
-                }
+                self.open_web_or("/", client, Some(SurfaceRequest::Setup))
+                    .await;
                 false
             }
             TrayEvent::HostChanged => {
