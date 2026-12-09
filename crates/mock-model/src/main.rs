@@ -92,6 +92,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                     (true, Some(false)) => {
                         format!("SURFACE DRIFT: missing {}", r.missing.join(", "))
                     }
+                    (true, _) if !r.notes.is_empty() => {
+                        format!("NOT VERIFIED: {}", r.notes.join("; "))
+                    }
                     (true, _) => "ok".to_string(),
                 };
                 println!(
