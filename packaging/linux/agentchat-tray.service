@@ -1,0 +1,14 @@
+[Unit]
+Description=Agent Chat tray
+PartOf=graphical-session.target
+After=graphical-session.target agentchatd.service
+Wants=agentchatd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/agentchat-tray
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

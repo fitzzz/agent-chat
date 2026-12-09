@@ -1,12 +1,168 @@
 #![forbid(unsafe_code)]
 
+//! `agentchatd`: the headless per-user daemon. This crate only composes: the OS is chosen in
+//! `platform_select.rs` (the `daemon` feature of the platform crate, zero tray crates), concrete
+//! adapters come from the frozen WP-0 factories, and `agentchat-engine` does the work.
+
+mod adapters;
+mod compose;
 mod platform_select;
 
 use std::process::ExitCode;
 
 use agentchat_brand::Brand;
+use agentchat_platform_api::conformance::{Expectations, daemon_platform_conforms};
+use clap::{Parser, Subcommand};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Parser)]
+#[command(name = "agentchatd", version, about = "Agent Chat daemon")]
+struct Args {
+    /// Team server URL (overrides the configured one).
+    #[arg(long, env = "AGENTCHAT_SERVER")]
+    server: Option<String>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the daemon (default).
+    Run,
+    /// Check this machine's platform layer against the platform conformance suite.
+    Conformance {
+        /// Also check the desktop tray and notifications (runs `agentchat-tray --conformance`).
+        #[arg(long)]
+        desktop: bool,
+    },
+    /// Print Hyprland window rules for review popups (never edits your config).
+    PrintHyprlandRules,
+    /// Print the directories and endpoint this daemon uses.
+    Paths,
+}
+
+async fn conformance(brand: Brand, desktop: bool) -> Result<String, String> {
+    let platform = platform_select::select_daemon_platform(&brand).map_err(|e| e.to_string())?;
+    let probe = platform
+        .paths
+        .runtime_dir()
+        .join(format!("conformance-{}.sock", std::process::id()));
+    let exp = Expectations::headless(probe.to_string_lossy().into_owned());
+    daemon_platform_conforms(&platform, &exp).await?;
+    let mut report = format!(
+        "daemon conformance OK: {:?}, sandbox {:?}",
+        platform.caps.os,
+        platform.sandbox.strength()
+    );
+    if desktop {
+        let tray = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name(format!(
+                "{}{}",
+                brand.bin_tray,
+                std::env::consts::EXE_SUFFIX
+            ));
+        let out = tokio::process::Command::new(&tray)
+            .arg("--conformance")
+            .output()
+            .await
+            .map_err(|e| format!("run {} (build it first): {e}", tray.display()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "desktop conformance failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        report.push('\n');
+        report.push_str(String::from_utf8_lossy(&out.stdout).trim());
+    }
+    Ok(report)
+}
+
+async fn run(args: Args) -> Result<(), String> {
+    let brand = Brand::CURRENT;
+    match args.command.unwrap_or(Command::Run) {
+        Command::Run => {
+            let shutdown = CancellationToken::new();
+            let stop = shutdown.clone();
+            tokio::spawn(async move {
+                platform_select::terminate_requested().await;
+                stop.cancel();
+            });
+            compose::run(brand, args.server, shutdown).await
+        }
+        Command::Conformance { desktop } => {
+            println!("{}", conformance(brand, desktop).await?);
+            Ok(())
+        }
+        Command::PrintHyprlandRules => match platform_select::hyprland_rules(&brand) {
+            Some(rules) => {
+                print!("{rules}");
+                Ok(())
+            }
+            None => Err("Hyprland rules only apply to Linux desktops".to_string()),
+        },
+        Command::Paths => {
+            let p = platform_select::select_daemon_platform(&brand).map_err(|e| e.to_string())?;
+            println!("config   {}", p.paths.config_dir().display());
+            println!("data     {}", p.paths.data_dir().display());
+            println!("state    {}", p.paths.state_dir().display());
+            println!("cache    {}", p.paths.cache_dir().display());
+            println!("runtime  {}", p.paths.runtime_dir().display());
+            println!("endpoint {}", p.paths.daemon_socket_name());
+            Ok(())
+        }
+    }
+}
 
 fn main() -> ExitCode {
-    let _ = platform_select::select_daemon_platform(&Brand::CURRENT);
-    ExitCode::SUCCESS
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env(Brand::CURRENT.env_var("LOG"))
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let args = Args::parse();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("agentchatd: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(args)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("agentchatd: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    use super::*;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Args::command().debug_assert();
+        assert!(
+            Args::try_parse_from(["agentchatd"])
+                .unwrap()
+                .command
+                .is_none()
+        );
+        assert!(matches!(
+            Args::try_parse_from(["agentchatd", "conformance", "--desktop"])
+                .unwrap()
+                .command,
+            Some(Command::Conformance { desktop: true })
+        ));
+    }
 }

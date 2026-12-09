@@ -1,0 +1,322 @@
+//! A small `zbus 5` client for `org.freedesktop.Notifications` (spec 1.2).
+//!
+//! Replaces `notify-rust` (which pulls a second `zbus` major and loses notification handles on
+//! Wayland). One long-lived task listens for `ActionInvoked` / `NotificationClosed`, forwarding
+//! only signals for notifications this process created. `replaces_id` is tracked per
+//! notification key so updates replace instead of stacking, and resolved items are withdrawn
+//! with `CloseNotification`. Untrusted text is Pango-escaped when the server renders markup.
+
+use std::collections::HashMap;
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use agentchat_brand::Brand;
+use agentchat_platform_api::{
+    Notification, NotificationEvent, Notifier, NotifierCapabilities, PlatformError,
+};
+use async_trait::async_trait;
+use tokio::sync::{OnceCell, mpsc};
+use zbus::export::futures_core::Stream;
+use zbus::zvariant::Value;
+
+use crate::markup::pango_escape;
+
+#[zbus::proxy(
+    interface = "org.freedesktop.Notifications",
+    default_service = "org.freedesktop.Notifications",
+    default_path = "/org/freedesktop/Notifications"
+)]
+pub trait Notifications {
+    fn get_capabilities(&self) -> zbus::Result<Vec<String>>;
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the 8-argument freedesktop Notify method"
+    )]
+    fn notify(
+        &self,
+        app_name: &str,
+        replaces_id: u32,
+        app_icon: &str,
+        summary: &str,
+        body: &str,
+        actions: &[&str],
+        hints: HashMap<&str, Value<'_>>,
+        expire_timeout: i32,
+    ) -> zbus::Result<u32>;
+
+    fn close_notification(&self, id: u32) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn action_invoked(&self, id: u32, action_key: String) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn notification_closed(&self, id: u32, reason: u32) -> zbus::Result<()>;
+}
+
+fn dbus_err(context: &str, e: &zbus::Error) -> PlatformError {
+    PlatformError::Io(format!("{context}: {e}"))
+}
+
+async fn next_item<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
+    poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+}
+
+/// Maps notification keys to server ids (and back) for `replaces_id` and signal filtering.
+#[derive(Debug, Default)]
+struct Ids {
+    by_key: HashMap<String, u32>,
+    by_id: HashMap<u32, String>,
+}
+
+impl Ids {
+    fn insert(&mut self, key: &str, id: u32) {
+        if let Some(old) = self.by_key.insert(key.to_string(), id) {
+            self.by_id.remove(&old);
+        }
+        self.by_id.insert(id, key.to_string());
+    }
+
+    fn remove_id(&mut self, id: u32) -> Option<String> {
+        let key = self.by_id.remove(&id)?;
+        self.by_key.remove(&key);
+        Some(key)
+    }
+}
+
+pub struct FreedesktopNotifier {
+    brand: Brand,
+    conn: OnceCell<zbus::Connection>,
+    caps: OnceCell<NotifierCapabilities>,
+    ids: Arc<Mutex<Ids>>,
+    listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for FreedesktopNotifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreedesktopNotifier")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for FreedesktopNotifier {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.listener.lock()
+            && let Some(task) = guard.take()
+        {
+            task.abort();
+        }
+    }
+}
+
+impl FreedesktopNotifier {
+    /// Connects lazily to the session bus on first use.
+    #[must_use]
+    pub fn new(brand: Brand) -> Self {
+        Self {
+            brand,
+            conn: OnceCell::new(),
+            caps: OnceCell::new(),
+            ids: Arc::new(Mutex::new(Ids::default())),
+            listener: Mutex::new(None),
+        }
+    }
+
+    /// Uses an existing connection (tests, or a shared session connection).
+    #[must_use]
+    pub fn with_connection(brand: Brand, conn: zbus::Connection) -> Self {
+        let n = Self::new(brand);
+        let _ = n.conn.set(conn);
+        n
+    }
+
+    async fn proxy(&self) -> Result<NotificationsProxy<'static>, PlatformError> {
+        let conn = self
+            .conn
+            .get_or_try_init(|| async { zbus::Connection::session().await })
+            .await
+            .map_err(|e| dbus_err("connect session bus", &e))?
+            .clone();
+        NotificationsProxy::new(&conn)
+            .await
+            .map_err(|e| dbus_err("notifications proxy", &e))
+    }
+
+    fn ids(&self) -> std::sync::MutexGuard<'_, Ids> {
+        match self.ids.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+/// Parses `GetCapabilities` strings.
+#[must_use]
+pub fn parse_capabilities(caps: &[String]) -> NotifierCapabilities {
+    let has = |c: &str| caps.iter().any(|x| x == c);
+    NotifierCapabilities {
+        actions: has("actions"),
+        persistence: has("persistence"),
+        markup: has("body-markup"),
+    }
+}
+
+fn plain(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect()
+}
+
+#[async_trait]
+impl Notifier for FreedesktopNotifier {
+    async fn capabilities(&self) -> NotifierCapabilities {
+        let fetched = self
+            .caps
+            .get_or_try_init(|| async {
+                let proxy = self.proxy().await?;
+                let caps = proxy
+                    .get_capabilities()
+                    .await
+                    .map_err(|e| dbus_err("GetCapabilities", &e))?;
+                Ok::<_, PlatformError>(parse_capabilities(&caps))
+            })
+            .await;
+        fetched.copied().unwrap_or_default()
+    }
+
+    async fn start(&self, events: mpsc::Sender<NotificationEvent>) -> Result<(), PlatformError> {
+        let proxy = self.proxy().await?;
+        let mut invoked = proxy
+            .receive_action_invoked()
+            .await
+            .map_err(|e| dbus_err("subscribe ActionInvoked", &e))?;
+        let mut closed = proxy
+            .receive_notification_closed()
+            .await
+            .map_err(|e| dbus_err("subscribe NotificationClosed", &e))?;
+        let ids = Arc::clone(&self.ids);
+        let task = tokio::spawn(async move {
+            loop {
+                let event = tokio::select! {
+                    signal = next_item(&mut invoked) => {
+                        let Some(signal) = signal else { break };
+                        let Ok(args) = signal.args() else { continue };
+                        let key = ids.lock().ok().and_then(|g| g.by_id.get(&args.id).cloned());
+                        key.map(|key| NotificationEvent::ActionInvoked {
+                            key,
+                            action_id: args.action_key.clone(),
+                        })
+                    }
+                    signal = next_item(&mut closed) => {
+                        let Some(signal) = signal else { break };
+                        let Ok(args) = signal.args() else { continue };
+                        let key = ids.lock().ok().and_then(|mut g| g.remove_id(args.id));
+                        key.map(|key| NotificationEvent::Closed { key })
+                    }
+                };
+                if let Some(event) = event
+                    && events.send(event).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        if let Ok(mut guard) = self.listener.lock()
+            && let Some(old) = guard.replace(task)
+        {
+            old.abort();
+        }
+        Ok(())
+    }
+
+    async fn show(&self, notification: Notification) -> Result<(), PlatformError> {
+        let caps = self.capabilities().await;
+        let proxy = self.proxy().await?;
+        let body = if caps.markup {
+            pango_escape(&notification.body)
+        } else {
+            plain(&notification.body)
+        };
+        let summary = plain(&notification.title);
+        let mut flat: Vec<&str> = Vec::new();
+        if caps.actions {
+            for a in &notification.actions {
+                flat.push(&a.id);
+                flat.push(&a.label);
+            }
+        }
+        let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+        hints.insert(
+            "urgency",
+            Value::U8(if notification.urgent { 2 } else { 1 }),
+        );
+        hints.insert("desktop-entry", Value::from(self.brand.slug));
+        hints.insert("category", Value::from("im.received"));
+        if caps.persistence && notification.urgent {
+            hints.insert("resident", Value::Bool(true));
+        }
+        let replaces = self
+            .ids()
+            .by_key
+            .get(&notification.key)
+            .copied()
+            .unwrap_or(0);
+        let icon = format!("{}-needs-you-symbolic", self.brand.slug);
+        let id = proxy
+            .notify(
+                self.brand.display_name,
+                replaces,
+                &icon,
+                &summary,
+                &body,
+                &flat,
+                hints,
+                if notification.urgent { 0 } else { -1 },
+            )
+            .await
+            .map_err(|e| dbus_err("Notify", &e))?;
+        self.ids().insert(&notification.key, id);
+        Ok(())
+    }
+
+    async fn dismiss(&self, key: &str) -> Result<(), PlatformError> {
+        let id = self.ids().by_key.get(key).copied();
+        let Some(id) = id else { return Ok(()) };
+        self.ids().remove_id(id);
+        self.proxy()
+            .await?
+            .close_notification(id)
+            .await
+            .map_err(|e| dbus_err("CloseNotification", &e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_parsing() {
+        let caps = parse_capabilities(&[
+            "actions".into(),
+            "persistence".into(),
+            "body".into(),
+            "body-markup".into(),
+        ]);
+        assert!(caps.actions && caps.persistence && caps.markup);
+        assert_eq!(parse_capabilities(&[]), NotifierCapabilities::default());
+    }
+
+    #[test]
+    fn id_map_replaces_and_forgets() {
+        let mut ids = Ids::default();
+        ids.insert("hold-a", 4);
+        ids.insert("hold-a", 9);
+        assert_eq!(ids.by_key.get("hold-a"), Some(&9));
+        assert!(!ids.by_id.contains_key(&4));
+        assert_eq!(ids.remove_id(9).as_deref(), Some("hold-a"));
+        assert!(ids.by_key.is_empty());
+        assert_eq!(ids.remove_id(77), None);
+    }
+}

@@ -1,16 +1,136 @@
 #![forbid(unsafe_code)]
 
-//! WP-5 first-class Windows peer platform crate (compile-checked, headless-functional in v1,
-//! exposing `requires_daemon_claude_hold = true` and `supports_codex_control_socket = false`
-//! with zero uncompiled `#[cfg(target_os)]` stubs).
+//! First-class Windows peer platform crate.
+//!
+//! v1 is compile-checked and headless-functional: it composes `platform-portable` (named pipes
+//! through `interprocess`) and contains zero target-OS conditionals. What makes it Windows-specific
+//! is data:
+//! - the daemon endpoint is the per-user named pipe `\\.\pipe\agent-chat-<user>`;
+//! - `requires_daemon_claude_hold = true`: Claude Code's messaging pipe needs a token the daemon
+//!   holds, so connectors never ring it tokenless;
+//! - `supports_codex_control_socket = false`: native Windows Codex has no control socket.
+//!
+//! Post-v1 native hooks (see `packaging/windows/README.md`): user-SID DACL +
+//! `PIPE_REJECT_REMOTE_CLIENTS`, DPAPI keyring store, per-user logon task (never a Session 0
+//! service), `Shell_NotifyIcon`, WinRT toasts, WSL2 subordinate bridge.
 
 use agentchat_brand::Brand;
-use agentchat_platform_api::{DaemonPlatform, PlatformError, ShellPlatform};
+use agentchat_platform_api::{
+    DaemonPlatform, Os, PlatformCapabilities, PlatformError, ShellPlatform,
+};
+use agentchat_platform_portable::{HeadlessPlatform, PortablePaths, headless_capabilities};
 
-pub fn daemon_platform(_brand: &Brand) -> Result<DaemonPlatform, PlatformError> {
-    Err(PlatformError::NotImplemented("WP-5"))
+/// Named-pipe namespace prefix.
+pub const PIPE_PREFIX: &str = r"\\.\pipe\";
+/// Windows named pipe names are limited to 256 characters.
+pub const MAX_PIPE_NAME: usize = 256;
+
+/// Windows capability flags.
+#[must_use]
+pub fn capabilities() -> PlatformCapabilities {
+    headless_capabilities(Os::Windows)
 }
 
-pub fn shell_platform(_brand: &Brand) -> Result<ShellPlatform, PlatformError> {
-    Err(PlatformError::NotImplemented("WP-5"))
+/// `\\.\pipe\<product>-<user>`, with the user name reduced to `[A-Za-z0-9_-]` (max 64 chars).
+#[must_use]
+pub fn pipe_name(brand: &Brand, user: Option<&str>) -> String {
+    let clean: String = user
+        .unwrap_or("user")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let clean = if clean.is_empty() {
+        "user".to_string()
+    } else {
+        clean
+    };
+    format!("{PIPE_PREFIX}{}-{clean}", brand.product_name)
+}
+
+/// The composed Windows platform (portable parts plus Windows naming and flags).
+///
+/// # Errors
+/// Fails when the user profile directory cannot be determined.
+pub fn platform(brand: &Brand) -> Result<HeadlessPlatform, PlatformError> {
+    let user = std::env::var("USERNAME").ok();
+    let paths =
+        PortablePaths::for_brand(brand)?.with_socket_name(pipe_name(brand, user.as_deref()));
+    Ok(HeadlessPlatform::from_parts(capabilities(), paths))
+}
+
+/// # Errors
+/// Fails when the user profile directory cannot be determined.
+pub fn daemon_platform(brand: &Brand) -> Result<DaemonPlatform, PlatformError> {
+    Ok(platform(brand)?.daemon())
+}
+
+/// # Errors
+/// Fails when the user profile directory cannot be determined.
+pub fn shell_platform(brand: &Brand) -> Result<ShellPlatform, PlatformError> {
+    Ok(platform(brand)?.shell())
+}
+
+/// Fills `buf` from the OS CSPRNG (`ProcessPrng` via `getrandom`).
+///
+/// # Errors
+/// Returns `Unsupported` if the OS source is unavailable.
+pub fn fill_random(buf: &mut [u8]) -> Result<(), PlatformError> {
+    agentchat_platform_portable::fill_random(buf)
+}
+
+/// Writes a runtime file inside the per-user profile (inherits the profile's user-only ACL).
+///
+/// # Errors
+/// Propagates I/O failures.
+pub fn write_private_file(path: &std::path::Path, contents: &[u8]) -> Result<(), PlatformError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| PlatformError::Io(e.to_string()))?;
+    }
+    std::fs::write(path, contents).map_err(|e| PlatformError::Io(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use agentchat_platform_api::AppPaths as _;
+
+    use super::*;
+
+    #[test]
+    fn windows_capability_contract() {
+        let caps = capabilities();
+        assert_eq!(caps.os, Os::Windows);
+        assert!(caps.requires_daemon_claude_hold);
+        assert!(!caps.supports_codex_control_socket);
+        assert_eq!(caps.max_local_socket_path_bytes, MAX_PIPE_NAME);
+    }
+
+    #[test]
+    fn pipe_names_are_per_user_and_sanitized() {
+        let name = pipe_name(&Brand::CURRENT, Some("Alice Smith\\evil"));
+        assert_eq!(name, r"\\.\pipe\agent-chat-Alice_Smith_evil");
+        assert_eq!(
+            pipe_name(&Brand::CURRENT, None),
+            r"\\.\pipe\agent-chat-user"
+        );
+        assert_eq!(
+            pipe_name(&Brand::CURRENT, Some("")),
+            r"\\.\pipe\agent-chat-user"
+        );
+        assert!(pipe_name(&Brand::CURRENT, Some(&"x".repeat(500))).len() <= MAX_PIPE_NAME);
+    }
+
+    #[test]
+    fn real_platform_uses_pipe_endpoint() {
+        let p = platform(&Brand::CURRENT).unwrap();
+        assert!(p.paths().daemon_socket_name().starts_with(PIPE_PREFIX));
+        assert!(daemon_platform(&Brand::CURRENT).is_ok());
+        assert!(shell_platform(&Brand::CURRENT).is_ok());
+    }
 }

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Agent Chat
+Comment=Open Agent Chat share links
+Exec=/usr/bin/agentchat open-url %u
+Icon=agentchat-idle-symbolic
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/agentchat;
+Categories=Network;Chat;

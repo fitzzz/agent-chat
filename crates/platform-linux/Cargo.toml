@@ -24,7 +24,7 @@ agentchat-platform-portable.workspace = true
 async-trait.workspace = true
 keyring-core.workspace = true
 ksni = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing.workspace = true
 zbus = { workspace = true, optional = true }
 zbus-secret-service-keyring-store = { workspace = true, optional = true }

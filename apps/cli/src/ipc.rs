@@ -1,0 +1,101 @@
+//! Connecting to `agentchatd` as an interactive CLI (or as a one-time review popup).
+
+use std::io::IsTerminal as _;
+
+use agentchat_brand::Brand;
+use agentchat_ipc_contract::{ClientKind, HelloParams, IPC_VERSION};
+use agentchat_platform_api::AppPaths as _;
+use agentchat_platform_portable::{PortableIpc, PortablePaths, discover_endpoint};
+use agentchat_shell::client::{DaemonClient, read_cookie};
+use agentchat_viewmodel::VIEW_CONTRACT_VERSION;
+
+use crate::CliError;
+
+/// Where and how to reach the daemon.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub paths: PortablePaths,
+    pub endpoint: String,
+    pub cookie: Option<String>,
+}
+
+impl Target {
+    /// # Errors
+    /// The home directory cannot be determined.
+    pub fn resolve(endpoint: Option<&str>) -> Result<Self, CliError> {
+        let brand = Brand::CURRENT;
+        let paths = PortablePaths::for_brand(&brand).map_err(|e| CliError::Usage(e.to_string()))?;
+        let endpoint = discover_endpoint(&paths, endpoint);
+        let cookie = std::env::var(brand.env_var("IPC_COOKIE")).ok();
+        Ok(Self {
+            paths,
+            endpoint,
+            cookie,
+        })
+    }
+}
+
+/// Both stdin and stdout are a terminal (a human is at the keyboard).
+#[must_use]
+pub fn is_tty() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Refuses to continue unless a human is at an interactive terminal.
+///
+/// # Errors
+/// `NeedsTty` when stdin or stdout is redirected.
+pub fn require_tty(what: &str) -> Result<(), CliError> {
+    if is_tty() {
+        Ok(())
+    } else {
+        Err(CliError::NeedsTty(what.to_string()))
+    }
+}
+
+/// Connects and handshakes. A popup token switches the client kind to `Popup`.
+///
+/// # Errors
+/// Daemon unreachable or handshake refused.
+pub async fn connect(
+    target: &Target,
+    popup_token: Option<String>,
+) -> Result<DaemonClient, CliError> {
+    let client = DaemonClient::connect(&PortableIpc, &target.endpoint)
+        .await
+        .map_err(|e| CliError::Daemon(format!("{e} (is agentchatd running?)")))?;
+    let cookie = match &target.cookie {
+        Some(c) => c.clone(),
+        None => {
+            read_cookie(&target.paths.state_dir()).map_err(|e| CliError::Daemon(e.to_string()))?
+        }
+    };
+    let client_kind = if popup_token.is_some() {
+        ClientKind::Popup
+    } else {
+        ClientKind::Cli
+    };
+    client
+        .hello_with(&HelloParams {
+            client: client_kind,
+            ipc_version: IPC_VERSION,
+            view_contract: Some(VIEW_CONTRACT_VERSION),
+            cookie,
+            popup_token,
+            tty: is_tty(),
+            shim: None,
+        })
+        .await
+        .map_err(|e| CliError::Daemon(e.to_string()))?;
+    Ok(client)
+}
+
+/// Reads and deletes a one-time popup token file (absent file = no token).
+#[must_use]
+pub fn take_popup_token(path: Option<&std::path::Path>) -> Option<String> {
+    let path = path?;
+    let token = std::fs::read_to_string(path).ok()?;
+    let _ = std::fs::remove_file(path);
+    let token = token.trim().to_string();
+    (!token.is_empty()).then_some(token)
+}

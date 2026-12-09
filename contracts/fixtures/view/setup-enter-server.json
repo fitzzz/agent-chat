@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "rev": 2,
+  "screen": "setup",
+  "state": {
+    "step": "enter_server",
+    "default_url": "https://chat.example.com",
+    "error": null
+  }
+}

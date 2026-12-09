@@ -1,0 +1,36 @@
+{
+  "v": 1,
+  "rev": 9,
+  "screen": "activity",
+  "state": {
+    "items": [
+      {
+        "summary": "You declined a request to run a deploy script",
+        "peer_display": "Dana Ortiz",
+        "redactions": 0,
+        "at": 1796807460000
+      },
+      {
+        "summary": "Blocked an outgoing reply that contained an API key",
+        "peer_display": "Bob Tanaka",
+        "redactions": 1,
+        "at": 1796807340000
+      },
+      {
+        "summary": "A read-only helper explained the Terraform state layout",
+        "peer_display": "Chen Wei",
+        "mode": "read_only_side_helper",
+        "redactions": 1,
+        "at": 1796807100000
+      },
+      {
+        "summary": "Answered a question about payout retries from shared files",
+        "peer_display": "Bob Tanaka",
+        "mode": "shared_context_only",
+        "redactions": 0,
+        "at": 1796806920000
+      }
+    ],
+    "paused": true
+  }
+}

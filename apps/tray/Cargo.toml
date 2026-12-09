@@ -18,7 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 agentchat-brand.workspace = true
-agentchat-platform-api.workspace = true
+agentchat-platform-api = { workspace = true, features = ["conformance"] }
 agentchat-shell.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 tokio-util.workspace = true

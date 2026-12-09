@@ -1,0 +1,73 @@
+{
+  "v": 1,
+  "rev": 5,
+  "screen": "tray",
+  "state": {
+    "headline": "Ready · 2 sessions shared",
+    "tone": "idle",
+    "waiting": [],
+    "sessions": [
+      {
+        "key": "claude-code:payments-api",
+        "title": "payments-api",
+        "runs_in": "Claude Code in Herdr",
+        "shared": {
+          "session": "ss_01M9D0FWM0040G2081040G2081",
+          "mode": "shared_context_only",
+          "share_url": "https://chat.example.com/s/demo-payments#v=1&k=DEMO-FIXTURE-KEY",
+          "active_grants": 2
+        },
+        "wakes_by_itself": true
+      },
+      {
+        "key": "codex:infra-terraform",
+        "title": "infra-terraform",
+        "runs_in": "Codex",
+        "shared": {
+          "session": "ss_01M9D0FWM0081040G2081040G2",
+          "mode": "read_only_side_helper",
+          "active_grants": 1
+        },
+        "wakes_by_itself": false
+      },
+      {
+        "key": "opencode:design-docs",
+        "title": "design-docs",
+        "runs_in": "OpenCode",
+        "wakes_by_itself": true
+      }
+    ],
+    "paused": false,
+    "connection": "direct_lan",
+    "setting_requests": [
+      {
+        "request_id": "setreq-ops-17",
+        "summary": "Turn on read-only helpers for infra-terraform",
+        "accept_token": "v1.5.c66346739aff7ca0a46ff6d7740d7f4f",
+        "decline_token": "v1.5.acffb2894ccdc56ce2b6549bcfdc4bf9"
+      }
+    ],
+    "actions": [
+      {
+        "label": "Pause sharing",
+        "style": "secondary",
+        "token": "v1.5.947328e11a04da280f90a2630db0fde7"
+      },
+      {
+        "label": "Sessions",
+        "style": "subtle",
+        "token": "v1.5.770fa851fb7ea2f75c50f97a5bd081f9"
+      },
+      {
+        "label": "Activity",
+        "style": "subtle",
+        "token": "v1.5.4919bf881f641c2a620e60f5b8a9d65c"
+      },
+      {
+        "label": "Open web dashboard",
+        "style": "subtle",
+        "token": "v1.5.7118fa4b0461ce60c3c1b935e74fac35"
+      }
+    ]
+  }
+}

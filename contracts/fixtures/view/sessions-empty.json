@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "rev": 3,
+  "screen": "sessions",
+  "state": {
+    "headline": "No agent sessions found yet",
+    "sessions": []
+  }
+}

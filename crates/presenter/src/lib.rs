@@ -1,26 +1,55 @@
 #![forbid(unsafe_code)]
 
-//! Ring-0 pure Presenter reducing `DomainEvent`s into `ViewSnapshot`s with HMAC `ActionToken`s
-//! (WP-0 frozen API baseline; WP-5 completes full copy catalog and 15 golden fixtures).
+//! Ring-0 pure Presenter: reduces `DomainEvent`s into plain-language `ViewSnapshot`s for all five
+//! screens and mints HMAC-bound `ActionToken`s (Law L5).
+//!
+//! The presenter owns every word a view shows. Views (tray, notifications, review TUI, Round-2
+//! UI competition entries) only render snapshots and send back tokens or typed intents.
+//! No I/O, no async, no clock or randomness: time arrives inside events and the token key is
+//! injected by the host, so the same events always produce byte-identical snapshots.
 
-use std::collections::BTreeMap;
+pub mod copy;
+pub mod fixtures;
+mod tokens;
 
 use agentchat_brand::Brand;
+use agentchat_policy::OwnerDecision;
+use agentchat_protocol::Intent;
 use agentchat_viewmodel::{
-    ActionToken, ActivityItem, ActivityView, ApprovalCard, ApprovalsView, ConnectionState,
-    DomainEvent, Screen, ScreenState, SessionRow, SessionsView, SettingRequestBanner, SetupView,
-    Tone, TrayView, VIEW_CONTRACT_VERSION, ViewIntent, ViewSnapshot,
+    ActionButton, ActionStyle, ActionToken, ActivityItem, ActivityView, ApprovalCard,
+    ApprovalsView, ConnectionState, DomainEvent, RiskChip, Screen, ScreenState, SessionRow,
+    SessionsView, SettingRequestBanner, SetupView, Tone, TrayView, VIEW_CONTRACT_VERSION,
+    ViewIntent, ViewSnapshot,
 };
-use hmac::{Hmac, KeyInit as _, Mac as _};
-use sha2::Sha256;
-use zeroize::Zeroizing;
 
-type HmacSha256 = Hmac<Sha256>;
+use crate::copy::{
+    UNKNOWN_HOST, UNKNOWN_TEAMMATE, UNTITLED_SESSION, card_text, connection_phrase,
+    derived_risk_chips, humane_label, plural,
+};
+use crate::tokens::{TokenMint, TokenTable};
+
+/// Most recent activity items kept for the Activity screen.
+pub const MAX_ACTIVITY_ITEMS: usize = 100;
+
+/// A pending server setting request (tighten-freely / widen-locally confirmation banner).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SettingRequest {
+    id: String,
+    summary: String,
+}
+
+/// One action the presenter offers at the current revision: its canonical token label, the
+/// intent it resolves to, and how a view should show it.
+#[derive(Clone, Debug)]
+struct Binding {
+    label: String,
+    intent: ViewIntent,
+}
 
 #[derive(Debug)]
 pub struct Presenter {
     brand: Brand,
-    view_key: Zeroizing<[u8; 32]>,
+    mint: TokenMint,
     rev: u64,
     paused: bool,
     connection: ConnectionState,
@@ -28,16 +57,16 @@ pub struct Presenter {
     sessions: Vec<SessionRow>,
     waiting: Vec<ApprovalCard>,
     activity: Vec<ActivityItem>,
-    setting_requests: Vec<(String, String)>,
-    tokens: BTreeMap<String, ViewIntent>,
+    setting_requests: Vec<SettingRequest>,
+    tokens: TokenTable,
 }
 
 impl Presenter {
     #[must_use]
     pub fn new(brand: Brand, view_key: [u8; 32]) -> Self {
-        Self {
+        let mut presenter = Self {
             brand,
-            view_key: Zeroizing::new(view_key),
+            mint: TokenMint::new(view_key),
             rev: 1,
             paused: false,
             connection: ConnectionState::Disconnected,
@@ -49,10 +78,13 @@ impl Presenter {
             waiting: Vec::new(),
             activity: Vec::new(),
             setting_requests: Vec::new(),
-            tokens: BTreeMap::new(),
-        }
+            tokens: TokenTable::default(),
+        };
+        presenter.rebuild_tokens();
+        presenter
     }
 
+    /// Current revision; every reduced event advances it and invalidates older tokens.
     #[must_use]
     pub const fn rev(&self) -> u64 {
         self.rev
@@ -64,28 +96,35 @@ impl Presenter {
             DomainEvent::ConnectionChanged { state } => self.connection = *state,
             DomainEvent::PausedChanged { paused } => self.paused = *paused,
             DomainEvent::SetupUpdated(setup) => self.setup = setup.clone(),
-            DomainEvent::SessionsUpdated(sessions) => self.sessions = sessions.clone(),
+            DomainEvent::SessionsUpdated(sessions) => {
+                self.sessions = sessions.iter().map(humane_session).collect();
+            }
             DomainEvent::HoldAdded(card) => {
                 self.waiting.retain(|c| c.hold != card.hold);
                 self.waiting.push(card.clone());
+                self.waiting.sort_by(|a, b| {
+                    a.received_at
+                        .cmp(&b.received_at)
+                        .then_with(|| a.hold.cmp(&b.hold))
+                });
             }
-            DomainEvent::HoldResolved { hold } => {
-                self.waiting.retain(|c| &c.hold != hold);
-            }
+            DomainEvent::HoldResolved { hold } => self.waiting.retain(|c| &c.hold != hold),
             DomainEvent::ActivityRecorded(item) => {
-                self.activity.insert(0, item.clone());
-                self.activity.truncate(100);
+                self.activity.insert(0, humane_activity(item));
+                self.activity.truncate(MAX_ACTIVITY_ITEMS);
             }
             DomainEvent::SettingRequestAdded {
                 request_id,
                 summary,
             } => {
-                self.setting_requests.retain(|(id, _)| id != request_id);
-                self.setting_requests
-                    .push((request_id.clone(), summary.clone()));
+                self.setting_requests.retain(|r| &r.id != request_id);
+                self.setting_requests.push(SettingRequest {
+                    id: request_id.clone(),
+                    summary: humane_label(summary, "Your team server asked to change a setting"),
+                });
             }
             DomainEvent::SettingRequestResolved { request_id } => {
-                self.setting_requests.retain(|(id, _)| id != request_id);
+                self.setting_requests.retain(|r| &r.id != request_id);
             }
         }
         self.rebuild_tokens();
@@ -94,52 +133,12 @@ impl Presenter {
     #[must_use]
     pub fn snapshot(&self, screen: Screen) -> ViewSnapshot {
         let state = match screen {
-            Screen::Tray => {
-                let tone = if !self.waiting.is_empty() {
-                    Tone::NeedsAttention
-                } else if self.paused {
-                    Tone::Paused
-                } else if self.connection == ConnectionState::Disconnected {
-                    Tone::Offline
-                } else {
-                    Tone::Idle
-                };
-                let headline = if !self.waiting.is_empty() {
-                    format!("{} waiting for your approval", self.waiting.len())
-                } else if self.paused {
-                    format!("{} is paused", self.brand.display_name)
-                } else {
-                    format!("{} is ready", self.brand.display_name)
-                };
-                let setting_requests = self
-                    .setting_requests
-                    .iter()
-                    .map(|(id, summary)| SettingRequestBanner {
-                        request_id: id.clone(),
-                        summary: summary.clone(),
-                        accept_token: self.mint_token_tag(&format!("sr:{id}:accept")),
-                        decline_token: self.mint_token_tag(&format!("sr:{id}:decline")),
-                    })
-                    .collect();
-                ScreenState::Tray(TrayView {
-                    headline,
-                    tone,
-                    waiting: self.waiting.clone(),
-                    sessions: self.sessions.clone(),
-                    paused: self.paused,
-                    connection: self.connection,
-                    setting_requests,
-                    actions: Vec::new(),
-                })
-            }
-            Screen::Setup => ScreenState::Setup(self.setup.clone()),
-            Screen::Sessions => ScreenState::Sessions(SessionsView {
-                headline: format!("{} active sessions", self.sessions.len()),
-                sessions: self.sessions.clone(),
-            }),
+            Screen::Tray => ScreenState::Tray(self.tray_view()),
+            Screen::Setup => ScreenState::Setup(self.setup_view()),
+            Screen::Sessions => ScreenState::Sessions(self.sessions_view()),
             Screen::Approvals => ScreenState::Approvals(ApprovalsView {
-                waiting: self.waiting.clone(),
-                empty_message: "Nothing waiting for approval.".to_string(),
+                waiting: self.cards(),
+                empty_message: "Nothing needs you right now.".to_string(),
             }),
             Screen::Activity => ScreenState::Activity(ActivityView {
                 items: self.activity.clone(),
@@ -153,64 +152,648 @@ impl Presenter {
         }
     }
 
+    /// Resolves a token minted at the current revision; stale, forged, or foreign tokens yield
+    /// `None` (constant-time comparison).
     #[must_use]
     pub fn resolve_token(&self, token: &ActionToken) -> Option<ViewIntent> {
-        self.tokens.get(&token.0).cloned()
+        self.tokens.resolve(token)
     }
 
-    fn mint_token_tag(&self, label: &str) -> ActionToken {
-        let mut mac = match HmacSha256::new_from_slice(self.view_key.as_slice()) {
-            Ok(m) => m,
-            Err(_) => unreachable!("HMAC-SHA256 accepts any key length"),
+    // --- Screens ---
+
+    fn setup_ready(&self) -> bool {
+        matches!(self.setup, SetupView::Ready { .. })
+    }
+
+    fn setup_error(&self) -> bool {
+        matches!(self.setup, SetupView::EnterServer { error: Some(_), .. })
+    }
+
+    fn tone(&self) -> Tone {
+        if !self.waiting.is_empty() {
+            Tone::NeedsAttention
+        } else if self.setup_error() {
+            Tone::Problem
+        } else if self.paused {
+            Tone::Paused
+        } else if self.setup_ready()
+            && matches!(
+                self.connection,
+                ConnectionState::Disconnected | ConnectionState::Reconnecting
+            )
+        {
+            Tone::Offline
+        } else {
+            Tone::Idle
+        }
+    }
+
+    fn headline(&self) -> String {
+        let name = self.brand.display_name;
+        let waiting = self.waiting.len();
+        if waiting > 0 {
+            let verb = if waiting == 1 { "needs" } else { "need" };
+            return format!("{} {verb} you", plural(waiting, "request", "requests"));
+        }
+        if self.setup_error() {
+            return "Couldn't reach your team server".to_string();
+        }
+        if !self.setup_ready() {
+            return format!("Finish setting up {name}");
+        }
+        if self.paused {
+            return "Paused — teammates' agents will wait".to_string();
+        }
+        match self.connection {
+            ConnectionState::Disconnected => {
+                "Offline — messages will wait until you're back".to_string()
+            }
+            ConnectionState::Reconnecting => "Reconnecting…".to_string(),
+            ConnectionState::Connected
+            | ConnectionState::DirectLan
+            | ConnectionState::RelayOnly => {
+                let shared = self.sessions.iter().filter(|s| s.shared.is_some()).count();
+                if shared == 0 {
+                    format!("{name} is ready")
+                } else {
+                    format!("Ready · {} shared", plural(shared, "session", "sessions"))
+                }
+            }
+        }
+    }
+
+    fn tray_view(&self) -> TrayView {
+        TrayView {
+            headline: self.headline(),
+            tone: self.tone(),
+            waiting: self.cards(),
+            sessions: self.sessions.clone(),
+            paused: self.paused,
+            connection: self.connection,
+            setting_requests: self
+                .setting_requests
+                .iter()
+                .map(|r| SettingRequestBanner {
+                    request_id: r.id.clone(),
+                    summary: r.summary.clone(),
+                    accept_token: self.mint.mint(self.rev, &setting_label(&r.id, true)),
+                    decline_token: self.mint.mint(self.rev, &setting_label(&r.id, false)),
+                })
+                .collect(),
+            actions: self
+                .tray_actions()
+                .into_iter()
+                .map(|(button_label, style, binding)| ActionButton {
+                    label: button_label.to_string(),
+                    style,
+                    token: self.mint.mint(self.rev, &binding.label),
+                })
+                .collect(),
+        }
+    }
+
+    fn setup_view(&self) -> SetupView {
+        match &self.setup {
+            SetupView::EnterServer { default_url, error } => SetupView::EnterServer {
+                default_url: default_url.clone(),
+                error: error.as_deref().map(|e| {
+                    humane_label(e, "Something went wrong. Check the address and try again.")
+                }),
+            },
+            SetupView::ConfirmInBrowser { url, code } => SetupView::ConfirmInBrowser {
+                url: url.clone(),
+                code: code.clone(),
+            },
+            SetupView::Ready {
+                account,
+                server,
+                device_fp,
+            } => SetupView::Ready {
+                account: humane_label(account, UNKNOWN_TEAMMATE),
+                server: server.clone(),
+                device_fp: device_fp.clone(),
+            },
+        }
+    }
+
+    fn sessions_view(&self) -> SessionsView {
+        let total = self.sessions.len();
+        let shared = self.sessions.iter().filter(|s| s.shared.is_some()).count();
+        let headline = if total == 0 {
+            "No agent sessions found yet".to_string()
+        } else if shared == 0 {
+            format!("{} · none shared", plural(total, "session", "sessions"))
+        } else {
+            format!("{} · {shared} shared", plural(total, "session", "sessions"))
         };
-        mac.update(&self.rev.to_be_bytes());
-        mac.update(label.as_bytes());
-        let tag = hex::encode(&mac.finalize().into_bytes()[..16]);
-        ActionToken(format!("r{}:{tag}", self.rev))
+        SessionsView {
+            headline,
+            sessions: self.sessions.clone(),
+        }
+    }
+
+    /// Cards with presenter-owned copy, risk chips, and freshly minted choices.
+    fn cards(&self) -> Vec<ApprovalCard> {
+        self.waiting
+            .iter()
+            .map(|card| {
+                let mut out = card.clone();
+                out.from_display = humane_label(&card.from_display, UNKNOWN_TEAMMATE);
+                out.session_title = humane_label(&card.session_title, UNTITLED_SESSION);
+                out.text = card_text(&card.text);
+                out.draft = card.draft.as_deref().map(card_text);
+                out.risk_chips = merge_chips(
+                    &card.risk_chips,
+                    derived_risk_chips(card.why_held, card.intent, card.from_verified),
+                );
+                out.choices = card_choices(card)
+                    .into_iter()
+                    .map(|(button_label, style, binding)| ActionButton {
+                        label: button_label.to_string(),
+                        style,
+                        token: self.mint.mint(self.rev, &binding.label),
+                    })
+                    .collect();
+                out
+            })
+            .collect()
+    }
+
+    fn tray_actions(&self) -> Vec<(&'static str, ActionStyle, Binding)> {
+        let mut actions = Vec::new();
+        if !self.waiting.is_empty() {
+            actions.push((
+                "Review requests",
+                ActionStyle::Primary,
+                open_binding(Screen::Approvals),
+            ));
+        }
+        if !self.setup_ready() {
+            actions.push((
+                "Finish setup",
+                ActionStyle::Primary,
+                open_binding(Screen::Setup),
+            ));
+        }
+        let (pause_label, next) = if self.paused {
+            ("Resume sharing", false)
+        } else {
+            ("Pause sharing", true)
+        };
+        actions.push((
+            pause_label,
+            ActionStyle::Secondary,
+            Binding {
+                label: format!("pause|{next}"),
+                intent: ViewIntent::SetPaused { paused: next },
+            },
+        ));
+        actions.push((
+            "Sessions",
+            ActionStyle::Subtle,
+            open_binding(Screen::Sessions),
+        ));
+        actions.push((
+            "Activity",
+            ActionStyle::Subtle,
+            open_binding(Screen::Activity),
+        ));
+        if self.setup_ready() {
+            actions.push((
+                "Open web dashboard",
+                ActionStyle::Subtle,
+                Binding {
+                    label: "web|/".to_string(),
+                    intent: ViewIntent::OpenWeb {
+                        path: "/".to_string(),
+                    },
+                },
+            ));
+        }
+        actions
+    }
+
+    fn bindings(&self) -> Vec<Binding> {
+        let mut out: Vec<Binding> = self
+            .tray_actions()
+            .into_iter()
+            .map(|(_, _, binding)| binding)
+            .collect();
+        for card in &self.waiting {
+            out.extend(card_choices(card).into_iter().map(|(_, _, b)| b));
+        }
+        for request in &self.setting_requests {
+            for accept in [true, false] {
+                out.push(Binding {
+                    label: setting_label(&request.id, accept),
+                    intent: ViewIntent::ConfirmServerRequest {
+                        request_id: request.id.clone(),
+                        accept,
+                    },
+                });
+            }
+        }
+        out
     }
 
     fn rebuild_tokens(&mut self) {
-        self.tokens.clear();
-        for (id, _) in &self.setting_requests {
-            let accept = self.mint_token_tag(&format!("sr:{id}:accept"));
-            let decline = self.mint_token_tag(&format!("sr:{id}:decline"));
-            self.tokens.insert(
-                accept.0,
-                ViewIntent::ConfirmServerRequest {
-                    request_id: id.clone(),
-                    accept: true,
-                },
-            );
-            self.tokens.insert(
-                decline.0,
-                ViewIntent::ConfirmServerRequest {
-                    request_id: id.clone(),
-                    accept: false,
-                },
-            );
+        let entries = self
+            .bindings()
+            .into_iter()
+            .map(|b| (self.mint.mint(self.rev, &b.label), b.intent))
+            .collect();
+        self.tokens = TokenTable::new(self.rev, entries);
+    }
+}
+
+fn open_binding(screen: Screen) -> Binding {
+    let name = match screen {
+        Screen::Tray => "tray",
+        Screen::Setup => "setup",
+        Screen::Sessions => "sessions",
+        Screen::Approvals => "approvals",
+        Screen::Activity => "activity",
+    };
+    Binding {
+        label: format!("open|{name}"),
+        intent: ViewIntent::Open { screen },
+    }
+}
+
+fn setting_label(request_id: &str, accept: bool) -> String {
+    format!(
+        "setting|{request_id}|{}",
+        if accept { "accept" } else { "decline" }
+    )
+}
+
+fn decision_slug(decision: OwnerDecision) -> &'static str {
+    match decision {
+        OwnerDecision::ApproveLive => "approve_live",
+        OwnerDecision::ApproveSideHelper => "approve_side_helper",
+        OwnerDecision::ApproveSharedFiles => "approve_shared_files",
+        OwnerDecision::SendEditedReply => "send_edited_reply",
+        OwnerDecision::Decline => "decline",
+    }
+}
+
+fn decide(card: &ApprovalCard, decision: OwnerDecision, edited_reply: Option<String>) -> Binding {
+    Binding {
+        label: format!("decide|{}|{}", card.hold, decision_slug(decision)),
+        intent: ViewIntent::Decide {
+            hold: card.hold.clone(),
+            decision,
+            edited_reply,
+        },
+    }
+}
+
+/// The decisions a human can take on a held request, most useful first.
+fn card_choices(card: &ApprovalCard) -> Vec<(&'static str, ActionStyle, Binding)> {
+    let risky = !card.from_verified
+        || derived_risk_chips(card.why_held, card.intent, card.from_verified)
+            .iter()
+            .chain(card.risk_chips.iter())
+            .any(|c| c.severe);
+    let approve_style = if risky {
+        ActionStyle::Secondary
+    } else {
+        ActionStyle::Primary
+    };
+    let mut choices = Vec::new();
+    if let Some(draft) = &card.draft {
+        choices.push((
+            copy::CHOICE_SEND_DRAFT,
+            approve_style,
+            decide(card, OwnerDecision::SendEditedReply, Some(card_text(draft))),
+        ));
+    }
+    let first_style = if card.draft.is_some() {
+        ActionStyle::Secondary
+    } else {
+        approve_style
+    };
+    match card.intent {
+        Intent::Ask => {
+            choices.push((
+                copy::CHOICE_SHARED_FILES,
+                first_style,
+                decide(card, OwnerDecision::ApproveSharedFiles, None),
+            ));
+            choices.push((
+                copy::CHOICE_SIDE_HELPER,
+                ActionStyle::Secondary,
+                decide(card, OwnerDecision::ApproveSideHelper, None),
+            ));
+            choices.push((
+                copy::CHOICE_PASS_TO_SESSION,
+                ActionStyle::Secondary,
+                decide(card, OwnerDecision::ApproveLive, None),
+            ));
+        }
+        Intent::Inform => choices.push((
+            copy::CHOICE_PASS_TO_SESSION,
+            first_style,
+            decide(card, OwnerDecision::ApproveLive, None),
+        )),
+        _ => choices.push((
+            copy::CHOICE_LET_SESSION_ACT,
+            first_style,
+            decide(card, OwnerDecision::ApproveLive, None),
+        )),
+    }
+    choices.push((
+        copy::CHOICE_DECLINE,
+        ActionStyle::Danger,
+        decide(card, OwnerDecision::Decline, None),
+    ));
+    choices.push((
+        copy::CHOICE_MUTE,
+        ActionStyle::Subtle,
+        Binding {
+            label: format!("mute|{}", card.hold),
+            intent: ViewIntent::MuteSender {
+                hold: card.hold.clone(),
+            },
+        },
+    ));
+    choices
+}
+
+fn merge_chips(engine: &[RiskChip], derived: Vec<RiskChip>) -> Vec<RiskChip> {
+    let mut out: Vec<RiskChip> = Vec::new();
+    for chip in engine.iter().cloned().chain(derived) {
+        let label = humane_label(&chip.label, "Needs a careful look");
+        if let Some(existing) = out.iter_mut().find(|c| c.label == label) {
+            existing.severe |= chip.severe;
+        } else {
+            out.push(RiskChip {
+                label,
+                severe: chip.severe,
+            });
         }
     }
+    out
+}
+
+fn humane_session(row: &SessionRow) -> SessionRow {
+    SessionRow {
+        key: row.key.clone(),
+        title: humane_label(&row.title, UNTITLED_SESSION),
+        runs_in: humane_label(&row.runs_in, UNKNOWN_HOST),
+        shared: row.shared.clone(),
+        wakes_by_itself: row.wakes_by_itself,
+    }
+}
+
+fn humane_activity(item: &ActivityItem) -> ActivityItem {
+    ActivityItem {
+        summary: humane_label(&item.summary, "Something happened"),
+        peer_display: item
+            .peer_display
+            .as_deref()
+            .map(|p| humane_label(p, UNKNOWN_TEAMMATE)),
+        mode: item.mode,
+        redactions: item.redactions,
+        at: item.at,
+    }
+}
+
+/// Plain-language connection status for views that show it as text.
+#[must_use]
+pub fn connection_text(state: ConnectionState) -> &'static str {
+    connection_phrase(state)
 }
 
 #[cfg(test)]
 mod tests {
+    use agentchat_policy::HoldReason;
+    use agentchat_protocol::{HoldId, Timestamp};
+
     use super::*;
 
+    fn card(n: u8, intent: Intent, reason: HoldReason) -> ApprovalCard {
+        ApprovalCard {
+            hold: HoldId::from_timestamp_and_random(1_765_000_000_000, [n; 10]),
+            from_display: "Bob".to_string(),
+            from_verified: true,
+            session_title: "payments-api".to_string(),
+            intent,
+            why_held: reason,
+            text: "Can you check the retry logic?".to_string(),
+            risk_chips: Vec::new(),
+            draft: None,
+            choices: Vec::new(),
+            received_at: Timestamp(1_765_000_000_000 + u64::from(n)),
+        }
+    }
+
+    fn tray(p: &Presenter) -> TrayView {
+        match p.snapshot(Screen::Tray).state {
+            ScreenState::Tray(t) => t,
+            other => panic!("expected tray, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn presenter_snapshot_and_stale_token_rejection() {
+    fn setting_request_tokens_resolve_then_go_stale() {
         let mut presenter = Presenter::new(Brand::CURRENT, [7u8; 32]);
         presenter.reduce(&DomainEvent::SettingRequestAdded {
             request_id: "req-1".to_string(),
             summary: "Enable side-helper".to_string(),
         });
-        let snap = presenter.snapshot(Screen::Tray);
-        let ScreenState::Tray(tray) = snap.state else {
-            panic!("expected tray view");
-        };
-        let token = tray.setting_requests[0].accept_token.clone();
-        assert!(presenter.resolve_token(&token).is_some());
-
+        let token = tray(&presenter).setting_requests[0].accept_token.clone();
+        assert_eq!(
+            presenter.resolve_token(&token),
+            Some(ViewIntent::ConfirmServerRequest {
+                request_id: "req-1".to_string(),
+                accept: true
+            })
+        );
         presenter.reduce(&DomainEvent::PausedChanged { paused: true });
         assert!(presenter.resolve_token(&token).is_none());
+    }
+
+    #[test]
+    fn decision_tokens_bind_to_their_card() {
+        let mut p = Presenter::new(Brand::CURRENT, [9u8; 32]);
+        let a = card(1, Intent::Ask, HoldReason::AskMeFirstMode);
+        let b = card(2, Intent::RequestAction, HoldReason::IntentRequiresOwner);
+        p.reduce(&DomainEvent::HoldAdded(a.clone()));
+        p.reduce(&DomainEvent::HoldAdded(b.clone()));
+        let view = tray(&p);
+        assert_eq!(view.tone, Tone::NeedsAttention);
+        assert_eq!(view.headline, "2 requests need you");
+        let decline_b = view.waiting[1]
+            .choices
+            .iter()
+            .find(|c| c.label == "Decline")
+            .map(|c| c.token.clone())
+            .expect("decline choice");
+        assert_eq!(
+            p.resolve_token(&decline_b),
+            Some(ViewIntent::Decide {
+                hold: b.hold.clone(),
+                decision: OwnerDecision::Decline,
+                edited_reply: None
+            })
+        );
+        // An action request never offers shared-files/side-helper answers.
+        assert!(
+            view.waiting[1]
+                .choices
+                .iter()
+                .all(|c| c.label != "Answer from shared files")
+        );
+        p.reduce(&DomainEvent::HoldResolved { hold: b.hold });
+        assert!(p.resolve_token(&decline_b).is_none());
+        assert_eq!(tray(&p).headline, "1 request needs you");
+    }
+
+    #[test]
+    fn forged_and_foreign_tokens_are_rejected() {
+        let mut p = Presenter::new(Brand::CURRENT, [9u8; 32]);
+        p.reduce(&DomainEvent::HoldAdded(card(
+            1,
+            Intent::Ask,
+            HoldReason::Paused,
+        )));
+        let other = {
+            let mut q = Presenter::new(Brand::CURRENT, [8u8; 32]);
+            q.reduce(&DomainEvent::HoldAdded(card(
+                1,
+                Intent::Ask,
+                HoldReason::Paused,
+            )));
+            tray(&q).waiting[0].choices[0].token.clone()
+        };
+        assert!(p.resolve_token(&other).is_none());
+        let mut forged = tray(&p).waiting[0].choices[0].token.0.clone();
+        forged.pop();
+        forged.push('0');
+        assert!(p.resolve_token(&ActionToken(forged)).is_none());
+        assert!(p.resolve_token(&ActionToken("garbage".into())).is_none());
+    }
+
+    #[test]
+    fn raw_ids_never_reach_copy() {
+        let mut p = Presenter::new(Brand::CURRENT, [1u8; 32]);
+        let mut c = card(3, Intent::Ask, HoldReason::SensitiveContent);
+        c.from_display = "pt_01JF3Z8Q7W5V9X2K4M6N8P0R1S".to_string();
+        c.session_title = "ss_01JF3Z8Q7W5V9X2K4M6N8P0R1S".to_string();
+        c.from_verified = false;
+        p.reduce(&DomainEvent::HoldAdded(c));
+        let view = tray(&p);
+        let shown = &view.waiting[0];
+        assert_eq!(shown.from_display, UNKNOWN_TEAMMATE);
+        assert_eq!(shown.session_title, UNTITLED_SESSION);
+        assert!(shown.risk_chips.iter().any(|c| c.severe));
+        // Risky requests never get a primary approve button.
+        assert!(
+            shown
+                .choices
+                .iter()
+                .filter(|c| c.label != "Decline")
+                .all(|c| c.style != ActionStyle::Primary)
+        );
+    }
+
+    #[test]
+    fn draft_offers_send_edited_reply() {
+        let mut p = Presenter::new(Brand::CURRENT, [1u8; 32]);
+        let mut c = card(4, Intent::Ask, HoldReason::DraftNeedsReview);
+        c.draft = Some("Retries back off at 2s, 4s, 8s.".to_string());
+        p.reduce(&DomainEvent::HoldAdded(c.clone()));
+        let first = tray(&p).waiting[0].choices[0].clone();
+        assert_eq!(first.label, "Send this draft");
+        assert_eq!(
+            p.resolve_token(&first.token),
+            Some(ViewIntent::Decide {
+                hold: c.hold,
+                decision: OwnerDecision::SendEditedReply,
+                edited_reply: c.draft
+            })
+        );
+    }
+
+    #[test]
+    fn tray_actions_follow_state() {
+        let mut p = Presenter::new(Brand::CURRENT, [1u8; 32]);
+        let labels = |p: &Presenter| -> Vec<String> {
+            tray(p).actions.into_iter().map(|a| a.label).collect()
+        };
+        assert!(labels(&p).contains(&"Finish setup".to_string()));
+        assert_eq!(tray(&p).headline, "Finish setting up Agent Chat");
+        p.reduce(&DomainEvent::SetupUpdated(SetupView::Ready {
+            account: "Alice".into(),
+            server: "https://chat.example.com".into(),
+            device_fp: "4821 0937 5512".into(),
+        }));
+        p.reduce(&DomainEvent::ConnectionChanged {
+            state: ConnectionState::Connected,
+        });
+        assert_eq!(tray(&p).headline, "Agent Chat is ready");
+        assert!(labels(&p).contains(&"Open web dashboard".to_string()));
+        let pause = tray(&p)
+            .actions
+            .into_iter()
+            .find(|a| a.label == "Pause sharing")
+            .expect("pause action");
+        assert_eq!(
+            p.resolve_token(&pause.token),
+            Some(ViewIntent::SetPaused { paused: true })
+        );
+        p.reduce(&DomainEvent::PausedChanged { paused: true });
+        assert_eq!(tray(&p).tone, Tone::Paused);
+        assert!(labels(&p).contains(&"Resume sharing".to_string()));
+        p.reduce(&DomainEvent::PausedChanged { paused: false });
+        p.reduce(&DomainEvent::ConnectionChanged {
+            state: ConnectionState::Disconnected,
+        });
+        assert_eq!(tray(&p).tone, Tone::Offline);
+    }
+
+    #[test]
+    fn activity_is_bounded_and_newest_first() {
+        let mut p = Presenter::new(Brand::CURRENT, [1u8; 32]);
+        for i in 0..(MAX_ACTIVITY_ITEMS as u64 + 5) {
+            p.reduce(&DomainEvent::ActivityRecorded(ActivityItem {
+                summary: format!("Answered question {i}"),
+                peer_display: Some("Bob".into()),
+                mode: None,
+                redactions: 0,
+                at: Timestamp(i),
+            }));
+        }
+        let ScreenState::Activity(view) = p.snapshot(Screen::Activity).state else {
+            panic!("expected activity");
+        };
+        assert_eq!(view.items.len(), MAX_ACTIVITY_ITEMS);
+        assert_eq!(view.items[0].at, Timestamp(MAX_ACTIVITY_ITEMS as u64 + 4));
+    }
+
+    #[test]
+    fn token_table_covers_every_rendered_token() {
+        let mut p = Presenter::new(Brand::CURRENT, [3u8; 32]);
+        p.reduce(&DomainEvent::HoldAdded(card(
+            1,
+            Intent::Ask,
+            HoldReason::Paused,
+        )));
+        p.reduce(&DomainEvent::SettingRequestAdded {
+            request_id: "r".into(),
+            summary: "Lower answering mode".into(),
+        });
+        let view = tray(&p);
+        let mut rendered: Vec<ActionToken> = view.actions.iter().map(|a| a.token.clone()).collect();
+        for c in &view.waiting {
+            rendered.extend(c.choices.iter().map(|b| b.token.clone()));
+        }
+        for s in &view.setting_requests {
+            rendered.push(s.accept_token.clone());
+            rendered.push(s.decline_token.clone());
+        }
+        assert_eq!(rendered.len(), p.tokens.len());
+        assert!(rendered.iter().all(|t| p.resolve_token(t).is_some()));
     }
 }

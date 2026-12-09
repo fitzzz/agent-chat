@@ -14,9 +14,14 @@ workspace = true
 
 [dependencies]
 agentchat-brand.workspace = true
+agentchat-policy.workspace = true
+agentchat-protocol.workspace = true
 agentchat-viewmodel.workspace = true
 hex.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
