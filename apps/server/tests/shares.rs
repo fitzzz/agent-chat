@@ -157,7 +157,6 @@ async fn share_creation_validates_every_field(app: Application) {
         ("expires_at", json!(1)),
         ("expires_at", json!(support::now_ms() + 31 * 86_400_000)),
         ("max_redemptions", json!(101)),
-        ("grantee", json!(alice.participant)),
     ] {
         let mut body = base.clone();
         body[field] = value;
@@ -188,6 +187,46 @@ async fn share_creation_validates_every_field(app: Application) {
         .json(duplicate)
         .await
         .assert_status(409);
+}
+
+#[laravel::test]
+async fn same_user_second_device_can_redeem_and_relay_while_same_device_is_rejected(
+    app: Application,
+) {
+    let alice_user = user("alice").await;
+    let desktop = enroll(&app, &alice_user, "workstation", 1).await;
+    let office = enroll(&app, &alice_user, "office-pc", 2).await;
+
+    let share = create_share(
+        &app,
+        &desktop,
+        ShareOptions {
+            grantee: Some(&desktop.participant),
+            ..ShareOptions::default()
+        },
+        10,
+    )
+    .await;
+
+    // Same device cannot redeem its own share.
+    app.post(format!("/api/v1/shares/{}/redeem", share.id))
+        .token(&desktop.token)
+        .json(json!({ "redeem_token": B64(share.derived.redeem_token.to_vec()) }))
+        .await
+        .assert_unprocessable();
+
+    // Another computer owned by the same person CAN redeem and exchange envelopes both ways.
+    let grant = redeem(&app, &office, &share).await;
+    let (_, req) = support::seal(&office, &desktop, &grant, b"ping-office", 60, 11);
+    assert_eq!(
+        support::post_envelope(&app, &office, &req).await["outcome"],
+        "accepted"
+    );
+    let (_, reply) = support::seal(&desktop, &office, &grant, b"pong-desktop", 60, 12);
+    assert_eq!(
+        support::post_envelope(&app, &desktop, &reply).await["outcome"],
+        "accepted"
+    );
 }
 
 #[laravel::test]

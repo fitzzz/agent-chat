@@ -56,14 +56,17 @@ pub fn check_relation(
     if sender.device_revoked || recipient.device_revoked || sender.device == recipient.device {
         return Err(ReasonCode::NotAuthorized);
     }
+    // Same-user cross-device grants are allowed (e.g. one person's desktop <-> laptop): the
+    // sharing device (`owner_device`) is the owner side, and any other device of `grantee_user`
+    // (`device != owner_device`) is the grantee side. Same-device self-loops are blocked above.
     let grantee_to_owner = sender.user == grant.grantee_user
-        && sender.user != grant.owner_user
+        && sender.device != grant.owner_device
         && recipient.device == grant.owner_device
         && recipient.user == grant.owner_user;
     let owner_to_grantee = sender.device == grant.owner_device
         && sender.user == grant.owner_user
         && recipient.user == grant.grantee_user
-        && recipient.user != grant.owner_user;
+        && recipient.device != grant.owner_device;
 
     if grantee_to_owner {
         if grant.revoked {
@@ -310,8 +313,28 @@ mod tests {
                 Ok(Direction::OwnerToGrantee),
             ),
             (
-                "owner granted to themselves",
+                "same-user second device -> owner device under self grant",
                 owner_other,
+                owner,
+                Some(GrantFacts {
+                    grantee_user: OWNER_USER,
+                    ..g
+                }),
+                Ok(Direction::GranteeToOwner),
+            ),
+            (
+                "owner device -> same-user second device under self grant",
+                owner,
+                owner_other,
+                Some(GrantFacts {
+                    grantee_user: OWNER_USER,
+                    ..g
+                }),
+                Ok(Direction::OwnerToGrantee),
+            ),
+            (
+                "same-device self loop even under self grant",
+                owner,
                 owner,
                 Some(GrantFacts {
                     grantee_user: OWNER_USER,

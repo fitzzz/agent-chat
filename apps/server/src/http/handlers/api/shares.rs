@@ -95,9 +95,6 @@ pub async fn create(
             let user = users::find_by_public_id(grantee.as_str())
                 .await?
                 .ok_or_else(|| laravel::abort_with(422, "unknown grantee"))?;
-            if user.id == me.user_pk() {
-                return Err(laravel::abort_with(422, "you cannot share with yourself"));
-            }
             Some(user.id)
         }
         None => None,
@@ -179,9 +176,11 @@ pub async fn redeem(
     if !secrets::redeem_token_matches(body.redeem_token.as_bytes(), &share.redeem_verifier_hex) {
         return Err(laravel::abort_with(403, "invalid redeem token"));
     }
-    let owner_user = owner_user_of(&share).await?;
-    if owner_user == me.user_pk() {
-        return Err(laravel::abort_with(422, "you cannot redeem your own share"));
+    if share.owner_device_id == me.device_pk() {
+        return Err(laravel::abort_with(
+            422,
+            "you cannot redeem a share on the same device that created it",
+        ));
     }
     if share
         .grantee_user_id

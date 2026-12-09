@@ -56,13 +56,18 @@ fn matches_peer(share: &ReceivedShareRecord, query: &str) -> bool {
 }
 
 impl Engine {
-    /// `mcp.find_peer`: directory search (display data only).
+    /// `mcp.find_peer`: directory search (display data only). Includes self when the participant
+    /// has at least one other active device linked so one person's machines can find each other.
     pub async fn find_peer(&self, query: &str) -> Result<FindPeerResult, EngineError> {
+        let me = self.me();
         let found = self.inner.directory.find_participants(query).await?;
         Ok(FindPeerResult {
             peers: found
                 .into_iter()
-                .filter(|p| p.id != self.me().participant)
+                .filter(|p| {
+                    p.id != me.participant
+                        || p.devices.iter().any(|d| d.id != me.device && !d.revoked)
+                })
                 .map(|p| PeerSummary {
                     participant: p.id,
                     handle: p.handle,

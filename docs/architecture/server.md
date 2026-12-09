@@ -73,9 +73,9 @@ The WebSocket `Send` frame and `POST /api/v1/mailbox` share one pipeline. Every 
 
 | Sender → recipient (grant active) | Result |
 | --- | --- |
-| grantee (any device) → owner's sharing device | allowed (`muted` ⇒ `policy_denied`, stopped session ⇒ `unavailable`) |
-| owner's sharing device → grantee (any device) | allowed, even when muted or stopped (replies and `GrantRevoked` notices still flow) |
-| owner's other device, strangers, self-loops, grantee ↔ grantee, owner = grantee | `not_authorized` |
+| grantee (any other device, including a same-user second device under a self-grant) → owner's sharing device | allowed (`muted` ⇒ `policy_denied`, stopped session ⇒ `unavailable`) |
+| owner's sharing device → grantee (any other device) | allowed, even when muted or stopped (replies and `GrantRevoked` notices still flow) |
+| owner's other device under another user's grant, strangers, same-device self-loops, grantee ↔ grantee | `not_authorized` |
 | revoked device or grant | `not_authorized` |
 | expired grant | `expired` (both directions) |
 
@@ -110,8 +110,8 @@ Frames are capped at `max_envelope_bytes + 16 KiB`; binary frames close with `10
 
 ## Shares and the `#fragment` Landing Page
 
-- `POST /shares` validates labels, descriptor size (28 B – 8 KiB), a 32-byte verifier, lifetime ≤ 30 days, redemptions ≤ 100, and an optional grantee (never yourself); it upserts the device-owned shared session (`403` if the id belongs to another device). The client may mint the share id itself (ICR WP6-002).
-- `POST /shares/{id}/redeem` first checks `SHA-256(redeem_token)` against the stored verifier in constant time (`403`), then rejects the owner (`422`) and non-designated grantees (`403`), returns an existing grant idempotently, and otherwise atomically consumes a redemption (`410` when revoked, expired, or exhausted) and creates the grant.
+- `POST /shares` validates labels, descriptor size (28 B – 8 KiB), a 32-byte verifier, lifetime ≤ 30 days, redemptions ≤ 100, and an optional grantee (including yourself for your other computers); it upserts the device-owned shared session (`403` if the id belongs to another device). The client may mint the share id itself (ICR WP6-002).
+- `POST /shares/{id}/redeem` first checks `SHA-256(redeem_token)` against the stored verifier in constant time (`403`), then rejects the same device that created the share (`422`) and non-designated grantees (`403`), returns an existing grant idempotently, and otherwise atomically consumes a redemption (`410` when revoked, expired, or exhausted) and creates the grant.
 - `DELETE /shares/{id}` (owner only, else `404`) revokes the link and every grant redeemed through it and pushes `Changed { what: "grants" }`.
 - `GET /s/{share}` renders a standalone page with `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `X-Frame-Options: DENY`, `nosniff`, `COOP same-origin`, and `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. It sets no cookies, embeds only `ShareLandingPage` props in a non-executable JSON block, and loads the first-party `resources/js/share/landing.js`, which:
   1. reads `#v=1&k=…`, stores it in `sessionStorage` (survives an install/sign-in detour), and strips it from the address bar;
