@@ -462,8 +462,11 @@ impl AgentChatMcp {
             Tool::new(
                 "share_session",
                 "Share THIS session with a teammate so their agent can ask it questions. Returns \
-                 a share link to send them. Read-only side-helper answers can only be turned on \
-                 by the human (tray, CLI, or web), not from here.",
+                 a share link to send them. Always pass a clear human-readable `title` naming the \
+                 session/topic (stored on the server and shown to the recipient); if the user has \
+                 not named it yet, ask them what to call it before calling this tool. Read-only \
+                 side-helper answers can only be turned on by the human (tray, CLI, or web), not \
+                 from here.",
                 schema_object::<ShareSessionParams>(),
             ),
             Tool::new(
@@ -505,12 +508,28 @@ impl AgentChatMcp {
         }
     }
 
-    async fn call_share_session(&self, p: ShareSessionParams, park: ParkMode) -> CallToolResult {
+    async fn call_share_session(
+        &self,
+        mut p: ShareSessionParams,
+        park: ParkMode,
+    ) -> CallToolResult {
         if p.mode == Some(AnsweringMode::ReadOnlySideHelper) {
             return tool_error(
                 "Only the human can enable read-only side-helper answers. Share with the default mode, then ask your user to raise it in Agent Chat.",
             );
         }
+        let Some(title) = p
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+        else {
+            return tool_error(
+                "Missing required session `title`: ask your user what they want to name this shared session/topic (for example, 'API v2 Webhook Update'), then call `share_session` again with `title` set so the server and recipient know what this session is about.",
+            );
+        };
+        p.title = Some(title);
         let value = match self.forward("mcp.share_session", &p).await {
             Ok(v) => v,
             Err(e) => return tool_error(e),
@@ -1883,5 +1902,18 @@ mod tests {
             })
             .await;
         assert_eq!(offline.is_error, Some(true));
+        let missing_title = server
+            .call_share_session(
+                ShareSessionParams {
+                    for_participant: None,
+                    title: Some("   ".to_string()),
+                    mode: None,
+                    shared_paths: vec![],
+                    ttl_s: None,
+                },
+                ParkMode::Inline,
+            )
+            .await;
+        assert_eq!(missing_title.is_error, Some(true));
     }
 }
