@@ -14,11 +14,19 @@
 //! `PIPE_REJECT_REMOTE_CLIENTS`, DPAPI keyring store, per-user logon task (never a Session 0
 //! service), `Shell_NotifyIcon`, WinRT toasts, WSL2 subordinate bridge.
 
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use agentchat_brand::Brand;
 use agentchat_platform_api::{
     DaemonPlatform, Os, PlatformCapabilities, PlatformError, ShellPlatform,
 };
 use agentchat_platform_portable::{HeadlessPlatform, PortablePaths, headless_capabilities};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Named-pipe namespace prefix.
 pub const PIPE_PREFIX: &str = r"\\.\pipe\";
@@ -62,7 +70,8 @@ pub fn platform(brand: &Brand) -> Result<HeadlessPlatform, PlatformError> {
     let user = std::env::var("USERNAME").ok();
     let paths =
         PortablePaths::for_brand(brand)?.with_socket_name(pipe_name(brand, user.as_deref()));
-    Ok(HeadlessPlatform::from_parts(capabilities(), paths))
+    Ok(HeadlessPlatform::from_parts(capabilities(), paths)
+        .with_secret_writer(Arc::new(write_private_file)))
 }
 
 /// # Errors
@@ -85,15 +94,63 @@ pub fn fill_random(buf: &mut [u8]) -> Result<(), PlatformError> {
     agentchat_platform_portable::fill_random(buf)
 }
 
-/// Writes a runtime file inside the per-user profile (inherits the profile's user-only ACL).
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .map_or_else(|| "file".to_string(), |n| n.to_string_lossy().into_owned());
+    let name = format!(".{stem}.tmp.{}.{seq}", std::process::id());
+    match path.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+/// Atomically writes a runtime or secret file inside the per-user profile (inherits the profile's
+/// user-only ACL on Windows, and enforces `0700`/`0600` when exercised on Unix).
 ///
 /// # Errors
 /// Propagates I/O failures.
-pub fn write_private_file(path: &std::path::Path, contents: &[u8]) -> Result<(), PlatformError> {
+pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), PlatformError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| PlatformError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::fs::{DirBuilder, Permissions};
+            use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| PlatformError::Io(e.to_string()))?;
+            std::fs::set_permissions(parent, Permissions::from_mode(0o700))
+                .map_err(|e| PlatformError::Io(e.to_string()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent).map_err(|e| PlatformError::Io(e.to_string()))?;
+        }
     }
-    std::fs::write(path, contents).map_err(|e| PlatformError::Io(e.to_string()))
+    let tmp = unique_tmp_path(path);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| PlatformError::Io(e.to_string()))?;
+    if let Err(e) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PlatformError::Io(e.to_string()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PlatformError::Io(e.to_string()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -58,8 +58,11 @@ const OWNED_PATHS = {
 function parseArgs(argv) {
   let wp = null;
   let base = 'main';
+  let selfTest = false;
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--wp' && argv[i + 1]) {
+    if (argv[i] === '--self-test') {
+      selfTest = true;
+    } else if (argv[i] === '--wp' && argv[i + 1]) {
       wp = argv[i + 1];
       i += 1;
     } else if (argv[i] === '--base' && argv[i + 1]) {
@@ -67,7 +70,7 @@ function parseArgs(argv) {
       i += 1;
     }
   }
-  return { wp, base };
+  return { wp, base, selfTest };
 }
 
 function matchesGlob(filePath, pattern) {
@@ -77,16 +80,53 @@ function matchesGlob(filePath, pattern) {
   }
   if (pattern.includes('*')) {
     const escaped = pattern
-      .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       .replaceAll('\\*', '[^/]*');
     return new RegExp(`^${escaped}$`).test(filePath);
   }
   return filePath === pattern;
 }
 
-const { wp, base } = parseArgs(process.argv.slice(2));
+function runSelfTests() {
+  const cases = [
+    // Exact path matches
+    ['docs/architecture/security.md', 'docs/architecture/security.md', true],
+    ['docs/architecture/security.mdx', 'docs/architecture/security.md', false],
+    // Recursive directory globs
+    ['crates/crypto/src/lib.rs', 'crates/crypto/**', true],
+    ['crates/crypto', 'crates/crypto/**', true],
+    ['crates/crypto-extra/src/lib.rs', 'crates/crypto/**', false],
+    // Single-segment wildcard ICR filenames (Sol-F25 regression)
+    ['docs/architecture/icr/WP1-001-protocol.md', 'docs/architecture/icr/WP1-*.md', true],
+    ['docs/architecture/icr/WP5-platform-api.md', 'docs/architecture/icr/WP5-*.md', true],
+    ['docs/architecture/icr/WP1-.md', 'docs/architecture/icr/WP1-*.md', true],
+    ['docs/architecture/icr/WP1.md', 'docs/architecture/icr/WP1-*.md', false],
+    ['docs/architecture/icr/WP2-001-protocol.md', 'docs/architecture/icr/WP1-*.md', false],
+    ['docs/architecture/icr/WP1-sub/nested.md', 'docs/architecture/icr/WP1-*.md', false],
+    ['docs/architecture/icr/WP1-001Xmd', 'docs/architecture/icr/WP1-*.md', false],
+    ['docs/architecture/icr/WP1-001.txt', 'docs/architecture/icr/WP1-*.md', false],
+  ];
+  for (const [filePath, pattern, expected] of cases) {
+    const actual = matchesGlob(filePath, pattern);
+    if (actual !== expected) {
+      console.error(
+        `FAIL [check-ownership --self-test]: matchesGlob(${JSON.stringify(filePath)}, ${JSON.stringify(pattern)}) = ${actual}, expected ${expected}`
+      );
+      process.exit(1);
+    }
+  }
+  console.log(`check-ownership --self-test OK (${cases.length} glob cases verified).`);
+}
+
+const { wp, base, selfTest } = parseArgs(process.argv.slice(2));
+if (selfTest) {
+  runSelfTests();
+  process.exit(0);
+}
 if (!wp || !OWNED_PATHS[wp]) {
-  console.error(`Usage: node tools/check-ownership.mjs --wp <${Object.keys(OWNED_PATHS).join('|')}> [--base main]`);
+  console.error(
+    `Usage: node tools/check-ownership.mjs --wp <${Object.keys(OWNED_PATHS).join('|')}> [--base main] | --self-test`
+  );
   process.exit(1);
 }
 

@@ -17,12 +17,13 @@ pub mod paths;
 pub mod sandbox;
 pub mod secrets;
 
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
 use agentchat_brand::Brand;
 use agentchat_platform_api::{
-    AppPaths as _, DaemonPlatform, Os, PlatformCapabilities, PlatformError, ShellPlatform,
+    AppPaths as _, DaemonPlatform, LocalIpc, Os, PlatformCapabilities, PlatformError, ShellPlatform,
 };
 
 pub use crate::caps::headless_capabilities;
@@ -31,16 +32,31 @@ pub use crate::desktop::{
 };
 pub use crate::entropy::{fill_random, random_32, to_hex};
 pub use crate::inspector::SysinfoInspector;
-pub use crate::ipc::PortableIpc;
+pub use crate::ipc::{HardenedPortableIpc, PathHook, PortableIpc, current_user_id};
 pub use crate::paths::{ENDPOINT_FILE, PortablePaths, discover_endpoint};
 pub use crate::sandbox::NoSandbox;
-pub use crate::secrets::FileSecretStore;
+pub use crate::secrets::{FileSecretStore, PrivateFileWriter};
 
-/// A complete, headless-functional platform built only from portable parts.
-#[derive(Clone, Debug)]
+/// A complete, headless-functional platform built only from portable parts (with optional
+/// OS-injected filesystem permission hooks).
+#[derive(Clone)]
 pub struct HeadlessPlatform {
     caps: PlatformCapabilities,
     paths: PortablePaths,
+    secret_writer: Option<PrivateFileWriter>,
+    ipc_prepare_dir: Option<PathHook>,
+    ipc_harden_socket: Option<PathHook>,
+}
+
+impl fmt::Debug for HeadlessPlatform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeadlessPlatform")
+            .field("caps", &self.caps)
+            .field("paths", &self.paths)
+            .field("has_secret_writer", &self.secret_writer.is_some())
+            .field("has_ipc_hooks", &self.ipc_prepare_dir.is_some())
+            .finish()
+    }
 }
 
 impl HeadlessPlatform {
@@ -63,7 +79,28 @@ impl HeadlessPlatform {
 
     #[must_use]
     pub fn from_parts(caps: PlatformCapabilities, paths: PortablePaths) -> Self {
-        Self { caps, paths }
+        Self {
+            caps,
+            paths,
+            secret_writer: None,
+            ipc_prepare_dir: None,
+            ipc_harden_socket: None,
+        }
+    }
+
+    /// Configures an OS-specific owner-only writer for [`FileSecretStore`].
+    #[must_use]
+    pub fn with_secret_writer(mut self, writer: PrivateFileWriter) -> Self {
+        self.secret_writer = Some(writer);
+        self
+    }
+
+    /// Configures OS-specific directory/socket permission hooks for local IPC.
+    #[must_use]
+    pub fn with_ipc_hooks(mut self, prepare_dir: PathHook, harden_socket: PathHook) -> Self {
+        self.ipc_prepare_dir = Some(prepare_dir);
+        self.ipc_harden_socket = Some(harden_socket);
+        self
     }
 
     #[must_use]
@@ -76,13 +113,35 @@ impl HeadlessPlatform {
         &self.paths
     }
 
+    fn ipc(&self) -> Arc<dyn LocalIpc> {
+        if self.ipc_prepare_dir.is_some() || self.ipc_harden_socket.is_some() {
+            Arc::new(HardenedPortableIpc::new(
+                self.ipc_prepare_dir.clone(),
+                self.ipc_harden_socket.clone(),
+            ))
+        } else {
+            Arc::new(PortableIpc)
+        }
+    }
+
+    fn secret_store(&self) -> Arc<FileSecretStore> {
+        let dir = self.paths.state_dir().join("secrets");
+        match &self.secret_writer {
+            Some(writer) => Arc::new(FileSecretStore::with_private_writer(
+                dir,
+                Arc::clone(writer),
+            )),
+            None => Arc::new(FileSecretStore::new(dir)),
+        }
+    }
+
     #[must_use]
     pub fn daemon(&self) -> DaemonPlatform {
         DaemonPlatform {
             caps: self.caps.clone(),
             paths: Arc::new(self.paths.clone()),
-            ipc: Arc::new(PortableIpc),
-            secrets: Arc::new(FileSecretStore::new(self.paths.state_dir().join("secrets"))),
+            ipc: self.ipc(),
+            secrets: self.secret_store(),
             processes: Arc::new(SysinfoInspector::new()),
             sandbox: Arc::new(NoSandbox),
             lifecycle: Arc::new(HeadlessLifecycle),
@@ -95,7 +154,7 @@ impl HeadlessPlatform {
         ShellPlatform {
             caps: self.caps.clone(),
             paths: Arc::new(self.paths.clone()),
-            ipc: Arc::new(PortableIpc),
+            ipc: self.ipc(),
             tray: Arc::new(UnsupportedTray),
             notifier: Arc::new(UnsupportedNotifier),
             surfaces: Arc::new(BrowserSurfaceLauncher),

@@ -157,6 +157,7 @@ struct Notifs {
     next_id: Arc<Mutex<u32>>,
     calls: Arc<Mutex<Vec<NotifyCall>>>,
     closed: Arc<Mutex<Vec<u32>>>,
+    fail_next_close: Arc<Mutex<Option<zbus::fdo::Error>>>,
 }
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -207,6 +208,9 @@ impl Notifs {
         id: u32,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
+        if let Some(err) = self.fail_next_close.lock().unwrap().take() {
+            return Err(err);
+        }
         self.closed.lock().unwrap().push(id);
         Self::notification_closed(&emitter, id, 3).await?;
         Ok(())
@@ -471,6 +475,61 @@ async fn mock_bus_session() {
         notifs.closed.lock().unwrap().len(),
         2,
         "conformance + one dismissal"
+    );
+
+    // 4. Transient D-Bus error keeps the stored notification ID so dismiss can be retried;
+    //    an unknown-notification error clears the stale ID idempotently.
+    shell
+        .notifier
+        .show(Notification {
+            key: "hold-retry".into(),
+            title: "Retry test".into(),
+            body: "transient close failure".into(),
+            urgent: false,
+            actions: vec![],
+        })
+        .await
+        .unwrap();
+    let retry_id = *notifs.next_id.lock().unwrap();
+    *notifs.fail_next_close.lock().unwrap() =
+        Some(zbus::fdo::Error::Failed("transient bus hiccup".into()));
+    assert!(
+        shell.notifier.dismiss("hold-retry").await.is_err(),
+        "transient D-Bus failure must be surfaced"
+    );
+    assert_ne!(
+        notifs.closed.lock().unwrap().last(),
+        Some(&retry_id),
+        "failed CloseNotification must not have closed the notification"
+    );
+    shell.notifier.dismiss("hold-retry").await.unwrap();
+    assert_eq!(
+        notifs.closed.lock().unwrap().last(),
+        Some(&retry_id),
+        "retry must still have the stored ID and close the notification"
+    );
+
+    shell
+        .notifier
+        .show(Notification {
+            key: "hold-gone".into(),
+            title: "Gone test".into(),
+            body: "already closed server-side".into(),
+            urgent: false,
+            actions: vec![],
+        })
+        .await
+        .unwrap();
+    *notifs.fail_next_close.lock().unwrap() = Some(zbus::fdo::Error::InvalidArgs(
+        "unknown notification id".into(),
+    ));
+    shell.notifier.dismiss("hold-gone").await.unwrap();
+    let closed_before = notifs.closed.lock().unwrap().len();
+    shell.notifier.dismiss("hold-gone").await.unwrap();
+    assert_eq!(
+        notifs.closed.lock().unwrap().len(),
+        closed_before,
+        "unknown-notification error must remove the stale ID so follow-up dismiss is a no-op"
     );
 
     shell.tray.stop().await.unwrap();

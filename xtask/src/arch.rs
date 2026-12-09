@@ -215,6 +215,262 @@ fn strip_cfg_test_tail(src: &str) -> &str {
     }
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Replaces Rust comments, string literals (normal/byte/raw), and char/byte literals with spaces
+/// while preserving code tokens and newlines so call-site scanners never trip on docs or strings.
+fn strip_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        // Line comment: //...\n
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment: /* ... */
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            out.push_str("  ");
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                    out.push_str("  ");
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    out.push_str("  ");
+                } else {
+                    out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal: r"...", r#"..."#, br"...", br#"..."#
+        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+        if !prev_is_ident && (b == b'r' || (b == b'b' && bytes.get(i + 1) == Some(&b'r'))) {
+            let start_hashes = if b == b'b' { i + 2 } else { i + 1 };
+            let mut j = start_hashes;
+            while j < len && bytes[j] == b'#' {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'"') {
+                let hashes = j - start_hashes;
+                i = j + 1;
+                out.push(' ');
+                while i < len {
+                    if bytes[i] == b'"' {
+                        let mut k = 0usize;
+                        while k < hashes && bytes.get(i + 1 + k) == Some(&b'#') {
+                            k += 1;
+                        }
+                        if k == hashes {
+                            i += 1 + hashes;
+                            out.push(' ');
+                            break;
+                        }
+                    }
+                    out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        // Normal or byte string literal: "..." / b"..."
+        if b == b'"' || (!prev_is_ident && b == b'b' && bytes.get(i + 1) == Some(&b'"')) {
+            i += if b == b'b' { 2 } else { 1 };
+            out.push(' ');
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    out.push(' ');
+                    continue;
+                }
+                let ch = bytes[i];
+                i += 1;
+                if ch == b'"' {
+                    out.push(' ');
+                    break;
+                }
+                out.push(if ch == b'\n' { '\n' } else { ' ' });
+            }
+            continue;
+        }
+        // Char literal (distinguished from lifetimes like `'a` or `'static`):
+        if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                // Escaped char literal such as `'\n'`, `'\''`, `'\u{...}'`
+                let mut j = i + 2;
+                while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'\'') {
+                    out.push(' ');
+                    i = j + 1;
+                    continue;
+                }
+            } else if let Some(rest) = src.get(i + 1..) {
+                let mut chars = rest.chars();
+                if let Some(first) = chars.next()
+                    && first != '\''
+                    && first != '\n'
+                    && chars.next() == Some('\'')
+                {
+                    out.push(' ');
+                    i += 1 + first.len_utf8() + 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = src.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Detects UFCS `Link::send(` or `<T as Link>::send(` calls in comment/string-stripped Rust code.
+fn has_ufcs_link_send(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        if &bytes[i..i + 4] == b"Link" {
+            let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+            let after_ok = bytes.get(i + 4).is_none_or(|&b| !is_ident_byte(b));
+            if before_ok && after_ok {
+                let mut j = skip_ws(bytes, i + 4);
+                if bytes.get(j) == Some(&b'>') {
+                    j = skip_ws(bytes, j + 1);
+                }
+                if bytes.get(j..j + 2) == Some(b"::") {
+                    j = skip_ws(bytes, j + 2);
+                    if bytes.get(j..j + 4) == Some(b"send")
+                        && bytes.get(j + 4).is_none_or(|&b| !is_ident_byte(b))
+                    {
+                        let k = skip_ws(bytes, j + 4);
+                        if bytes.get(k) == Some(&b'(') {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Detects method-syntax `Link::send` calls (`.send(to, envelope)` with 2 top-level arguments)
+/// in comment/string-stripped Rust code. Single-argument channel/WebSocket `.send(msg)` and
+/// zero-argument HTTP `.send()` calls are not flagged.
+fn has_method_link_send(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'.' && (i == 0 || bytes[i - 1] != b'.') && bytes.get(i + 1) != Some(&b'.') {
+            let j = skip_ws(bytes, i + 1);
+            if bytes.get(j..j + 4) == Some(b"send")
+                && bytes.get(j + 4).is_none_or(|&b| !is_ident_byte(b))
+            {
+                let open = skip_ws(bytes, j + 4);
+                if bytes.get(open) == Some(&b'(') {
+                    let mut depth = 0usize;
+                    let mut saw_token = false;
+                    let mut arg_count = 0usize;
+                    let mut k = open + 1;
+                    while k < len {
+                        let c = bytes[k];
+                        if depth == 0 {
+                            match c {
+                                b')' => {
+                                    if saw_token {
+                                        arg_count += 1;
+                                    }
+                                    break;
+                                }
+                                b',' => {
+                                    if saw_token {
+                                        arg_count += 1;
+                                    }
+                                    saw_token = false;
+                                }
+                                b'(' | b'[' | b'{' => {
+                                    depth += 1;
+                                    saw_token = true;
+                                }
+                                b if b.is_ascii_whitespace() => {}
+                                _ => {
+                                    saw_token = true;
+                                }
+                            }
+                        } else {
+                            match c {
+                                b'(' | b'[' | b'{' => depth += 1,
+                                b')' | b']' | b'}' => depth -= 1,
+                                _ => {}
+                            }
+                        }
+                        k += 1;
+                    }
+                    if arg_count == 2 {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Checks Rule A12 for `Link::send` call sites (both UFCS and 2-arg method syntax).
+/// `crates/transport/src/router.rs` is the sole authorized concrete `Link::send` site;
+/// `crates/engine/src/pipeline/outbound.rs` (Rule A8 ports-only engine) is allowed only the
+/// injected `Arc<dyn Link>` port method call after `seal_envelope` + `outbox_reserve`.
+fn link_send_violation(
+    prod: &str,
+    rel: &str,
+    link_send_file: &str,
+    seal_envelope_file: &str,
+) -> Option<&'static str> {
+    if rel == link_send_file {
+        return None;
+    }
+    let code = strip_comments_and_strings(prod);
+    if has_ufcs_link_send(&code) {
+        return Some("Link::send(");
+    }
+    if rel != seal_envelope_file && has_method_link_send(&code) {
+        return Some("method-syntax Link::send (`.send(to, envelope)`)");
+    }
+    None
+}
+
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -521,11 +777,15 @@ pub fn run_arch_check(root: &Path) -> Result<()> {
                 ));
             }
             if pkg.name != "agentchat-xtask"
-                && rel != policy.call_sites.link_send_file
-                && prod.contains("Link::send(")
+                && let Some(kind) = link_send_violation(
+                    prod,
+                    &rel,
+                    &policy.call_sites.link_send_file,
+                    &policy.call_sites.seal_envelope_file,
+                )
             {
                 violations.push(format!(
-                    "[A12] `Link::send(` called outside `{}` in `{rel}`",
+                    "[A12] `{kind}` called outside `{}` in `{rel}`",
                     policy.call_sites.link_send_file
                 ));
             }
@@ -814,8 +1074,41 @@ pub fn run_self_tests() -> Result<()> {
         bail!("self-test failed: A6 production scan missed cfg(target_os)");
     }
 
+    // Rule A12 negative & positive fixtures (Sol-F15): catch both UFCS and method-syntax Link::send
+    let router_file = "crates/transport/src/router.rs";
+    let outbound_file = "crates/engine/src/pipeline/outbound.rs";
+    let rogue_file = "crates/transport/src/pump.rs";
+    for bad_fixture in [
+        "async fn f(l: &dyn Link, to: &DeviceAddr, e: &SealedEnvelope) { Link::send(l, to, e).await; }",
+        "async fn f(l: &dyn Link, to: &DeviceAddr, e: &SealedEnvelope) { agentchat_ports::Link::send(l, to, e).await; }",
+        "async fn f(l: &IrohLink, to: &DeviceAddr, e: &SealedEnvelope) { <IrohLink as Link>::send(l, to, e).await; }",
+        "async fn f(l: &dyn Link, to: &DeviceAddr, e: &SealedEnvelope) { l.send(to, e).await; }",
+        "async fn f(s: &S, to: &DeviceAddr, e: &SealedEnvelope) { s.relay\n    .send(\n        to,\n        e,\n    )\n    .await; }",
+    ] {
+        if link_send_violation(bad_fixture, rogue_file, router_file, outbound_file).is_none() {
+            bail!("self-test failed: A12 missed Link::send violation in `{bad_fixture}`");
+        }
+    }
+    for ok_fixture in [
+        "async fn f(req: RequestBuilder) { req.send().await; }",
+        "async fn f(tx: Sender<u32>) { tx.send(42).await; }",
+        "async fn f(tx: Sender<Event>) { tx.send(Event::new(\"deliver\", payload)).await; }",
+        "async fn f() { // link.send(to, env)\n let _ = \"link.send(to, env)\"; }",
+        "#[async_trait] impl Link for Dummy { async fn send(&self, to: &DeviceAddr, env: &SealedEnvelope) -> Result<Disposition, LinkError> { Ok(Disposition::DeliveredLive) } }",
+    ] {
+        if let Some(hit) = link_send_violation(ok_fixture, rogue_file, router_file, outbound_file) {
+            bail!("self-test failed: A12 false positive `{hit}` on `{ok_fixture}`");
+        }
+    }
+    let test_only = strip_cfg_test_tail(
+        "fn prod_ok() {}\n#[cfg(test)]\nmod tests { async fn t() { link.send(to, env).await; } }",
+    );
+    if link_send_violation(test_only, rogue_file, router_file, outbound_file).is_some() {
+        bail!("self-test failed: A12 should ignore #[cfg(test)] tail");
+    }
+
     println!(
-        "arch-check --self-test OK (license evaluator, banned prefix matcher, A6 source scanner verified)"
+        "arch-check --self-test OK (license evaluator, banned prefix matcher, A6 source scanner, A12 Link::send detector verified)"
     );
     Ok(())
 }
