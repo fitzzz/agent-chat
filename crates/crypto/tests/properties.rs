@@ -10,8 +10,9 @@
 mod common;
 
 use agentchat_crypto::{
-    AUDIT_CHAIN_GENESIS, audit_chain_next, audit_chain_verify, open_at_rest, open_envelope,
-    seal_at_rest, seal_envelope,
+    AUDIT_CHAIN_GENESIS, DeviceSecret, audit_chain_next, audit_chain_next_keyed,
+    audit_chain_verify, audit_chain_verify_keyed, audit_head_mac, open_at_rest, open_envelope,
+    seal_at_rest, seal_envelope, verify_audit_head_mac,
 };
 use agentchat_protocol::CipherSuite;
 use common::{DeterministicRng, header, party};
@@ -183,5 +184,69 @@ fn audit_chain_detects_any_edit() {
             audit_chain_next(&audit_chain_next(&AUDIT_CHAIN_GENESIS, b"ab"), b"c"),
             audit_chain_next(&audit_chain_next(&AUDIT_CHAIN_GENESIS, b"a"), b"bc")
         );
+    }
+}
+
+#[test]
+fn keyed_audit_chain_and_head_mac_detect_edits_and_wrong_key() {
+    let mut rng = DeterministicRng(0xA0D17);
+    for case in 0..CASES {
+        let secret = DeviceSecret::generate(&mut rng);
+        let key = secret.derive_audit_key();
+        let other_key = DeviceSecret::generate(&mut rng).derive_audit_key();
+        let n = 1 + rng.below(12);
+        let records: Vec<Vec<u8>> = (0..n)
+            .map(|_| {
+                let l = rng.below(40);
+                rng.bytes(l)
+            })
+            .collect();
+        let head = records.iter().fold(AUDIT_CHAIN_GENESIS, |h, r| {
+            audit_chain_next_keyed(&key, &h, r)
+        });
+        assert!(
+            audit_chain_verify_keyed(
+                &key,
+                &AUDIT_CHAIN_GENESIS,
+                records.iter().map(Vec::as_slice),
+                &head
+            ),
+            "case {case}"
+        );
+        // Distinct from unkeyed SHA-256 chain.
+        let unkeyed_head = records
+            .iter()
+            .fold(AUDIT_CHAIN_GENESIS, |h, r| audit_chain_next(&h, r));
+        assert_ne!(head, unkeyed_head);
+        // Wrong audit key fails verification.
+        assert!(!audit_chain_verify_keyed(
+            &other_key,
+            &AUDIT_CHAIN_GENESIS,
+            records.iter().map(Vec::as_slice),
+            &head
+        ));
+        // Dropping or modifying a record fails verification.
+        let mut modified = records.clone();
+        let i = rng.below(n);
+        modified[i].push(0xAA);
+        assert!(!audit_chain_verify_keyed(
+            &key,
+            &AUDIT_CHAIN_GENESIS,
+            modified.iter().map(Vec::as_slice),
+            &head
+        ));
+        // Head MAC binds both count and head hash to the audit key.
+        let count = n as u64;
+        let tag = audit_head_mac(&key, count, &head);
+        assert!(verify_audit_head_mac(&key, count, &head, &tag));
+        assert!(!verify_audit_head_mac(&other_key, count, &head, &tag));
+        assert!(!verify_audit_head_mac(&key, count + 1, &head, &tag));
+        let mut flipped_head = head;
+        flipped_head[0] ^= 1;
+        assert!(!verify_audit_head_mac(&key, count, &flipped_head, &tag));
+        let mut flipped_tag = tag;
+        flipped_tag[31] ^= 1;
+        assert!(!verify_audit_head_mac(&key, count, &head, &flipped_tag));
+        assert!(!verify_audit_head_mac(&key, count, &head, &tag[..31]));
     }
 }

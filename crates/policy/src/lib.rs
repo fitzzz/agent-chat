@@ -1182,6 +1182,72 @@ pub fn release(
     Some(Cleared::mint(delivery, receipt))
 }
 
+/// Converts an already-cleared hop-0 inbound request back into a MAC-persistable
+/// `Cleared<HeldRequest>` without needing the original `Opened` envelope (ICR WP3-001).
+///
+/// Used when an automatic answerer or outbound DLP gate escalates a request, including a
+/// delivery restored across a daemon restart via `release(restore(...), ...)`.
+///
+/// Defense in depth:
+/// * Refuses non-request deliveries and any delivery with `body.hops != 0` (mirroring [`release`]).
+/// * Sanitizes caller-supplied `extra_chips` (stripping controls, escapes, bidi, zero-width, and
+///   Unicode tag characters) and deduplicates them against existing `risk_chips`.
+/// * Appends a content-free [`Stage::Route`] outcome with a static note so the audit receipt
+///   records the escalation without ever embedding peer text.
+#[must_use]
+pub fn escalate_cleared(
+    delivery: &Cleared<InboundDelivery>,
+    reason: HoldReason,
+    extra_chips: &[String],
+    now: Timestamp,
+) -> Option<Cleared<HeldRequest>> {
+    let d = delivery.get();
+    if d.body.hops != 0 || !matches!(d.body.kind, BodyKind::Request(_)) {
+        return None;
+    }
+    let note = match reason {
+        HoldReason::IntentRequiresOwner => "escalate:intent_requires_owner",
+        HoldReason::SensitiveContent => "escalate:sensitive_content",
+        HoldReason::NeedsPrivateContext => "escalate:needs_private_context",
+        HoldReason::LoopBreaker => "escalate:loop_breaker",
+        HoldReason::DraftNeedsReview => "escalate:draft_needs_review",
+        HoldReason::AskMeFirstMode => "escalate:ask_me_first",
+        HoldReason::Paused => "escalate:paused",
+        HoldReason::BudgetExceeded => "escalate:budget_exceeded",
+    };
+    let mut receipt = delivery.receipt().clone();
+    receipt.evaluated_at = now;
+    receipt.stages.push(StageOutcome {
+        stage: Stage::Route,
+        passed: false,
+        note: Some(note.to_string()),
+    });
+    let mut risk_chips = d.risk_chips.clone();
+    for raw in extra_chips {
+        let (clean, _) = sanitize(raw.trim());
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let chip = trimmed.to_string();
+        if !risk_chips.contains(&chip) {
+            risk_chips.push(chip);
+        }
+    }
+    let held = HeldRequest {
+        envelope_id: d.envelope_id.clone(),
+        from: d.from.clone(),
+        grant: d.grant.clone(),
+        body: d.body.clone(),
+        reason,
+        risk_chips,
+        sanitized_text: d.sanitized_text.clone(),
+        removal_stats: d.removal_stats.clone(),
+        received_at: now,
+    };
+    Some(Cleared::mint(held, receipt))
+}
+
 /// Mints a zero-free-text `Cleared<Doorbell>` solely from a `Cleared<InboundDelivery>`.
 /// `verified_from` and `thread_label` must come from the local grant/directory, never
 /// from the peer; they are reduced to [`SafeLabel`]s regardless.

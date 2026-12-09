@@ -3,8 +3,10 @@
 //! globs) AND canonical containment inside the repository root before a single byte is read.
 
 use std::collections::BTreeSet;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentchat_ports::{AnswerError, GrepMatch, RepoFile, RepoReader};
 use agentchat_protocol::{AnsweringMode, RepoPolicy};
@@ -29,6 +31,8 @@ pub const HARD_DENIED_GLOBS: &[&str] = &[
 
 /// Largest single file the reader will open (bytes).
 pub const MAX_FILE_BYTES: u64 = 512 * 1024;
+/// Default shared per-job byte budget across all `read` and `grep` operations on one reader.
+pub const DEFAULT_MAX_JOB_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// Largest `list_files` result.
 pub const MAX_LISTED_FILES: usize = 2_000;
 /// Hard ceiling on `grep` matches regardless of the caller's request.
@@ -167,96 +171,24 @@ pub fn load_repo_policy(repo_root: &Path) -> Option<RepoPolicy> {
         .map(|t| parse_repo_policy(&t))
 }
 
-/// Filesystem `RepoReader` jailed to one repository root.
 #[derive(Debug)]
-pub struct FsRepoReader {
+struct FsRepoInner {
     root: PathBuf,
     tracked: BTreeSet<String>,
     fence: Scanner,
     commit: String,
+    max_job_bytes: u64,
+    bytes_read: AtomicU64,
 }
 
-impl FsRepoReader {
-    /// Opens a jailed reader. `shared_paths` limits visibility (empty = whole repository).
-    pub fn open(
-        root: &Path,
-        shared_paths: &[String],
-        extra_denied_globs: &[String],
-        tracked: TrackedFiles,
-    ) -> Result<Self, AnswerError> {
-        let root = root
-            .canonicalize()
-            .map_err(|e| AnswerError::PathDenied(format!("repository root unavailable: {e}")))?;
-        let tracked: BTreeSet<String> = match tracked {
-            TrackedFiles::Listed(list) => list
-                .iter()
-                .filter_map(|p| normalize_rel_path(p).ok())
-                .collect(),
-            TrackedFiles::Git => git_ls_files(&root)?,
-        };
-        let shared_roots = if shared_paths.is_empty() {
-            vec![".".to_string()]
-        } else {
-            shared_paths
-                .iter()
-                .filter_map(|p| {
-                    let trimmed = p.trim_end_matches('/');
-                    if trimmed == "." {
-                        Some(".".to_string())
-                    } else {
-                        normalize_rel_path(trimmed).ok()
-                    }
-                })
-                .collect()
-        };
-        let deny_globs = HARD_DENIED_GLOBS
-            .iter()
-            .map(|g| (*g).to_string())
-            .chain(extra_denied_globs.iter().cloned())
-            .collect();
-        let fence = Scanner::new(
-            Scanner::default_rules_toml(),
-            &[],
-            PathPolicy {
-                shared_roots,
-                deny_globs,
-            },
-            [0u8; 16],
-        )
-        .map_err(|e| AnswerError::PathDenied(format!("invalid path policy: {e}")))?;
-        let commit = git_head(&root).unwrap_or_else(|| "worktree".to_string());
-        Ok(Self {
-            root,
-            tracked,
-            fence,
-            commit,
-        })
-    }
-
-    /// Opens a reader for a repository, applying `.agentchat/policy.toml` deny globs, and returns
-    /// the parsed `RepoPolicy` (so the engine can clamp the answering mode).
-    pub fn open_with_policy(
-        root: &Path,
-        shared_paths: &[String],
-        tracked: TrackedFiles,
-    ) -> Result<(Arc<dyn RepoReader>, Option<RepoPolicy>), AnswerError> {
-        let policy = load_repo_policy(root);
-        let extra = policy
-            .as_ref()
-            .map(|p| p.extra_denied_globs.clone())
-            .unwrap_or_default();
-        let reader = Self::open(root, shared_paths, &extra, tracked)?;
-        Ok((Arc::new(reader), policy))
-    }
-
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    /// Full gate: lexical normalization, git-tracked + shared-root + deny-glob fence, then
-    /// canonical containment (rejects symlinks escaping the root) and regular-file check.
-    pub fn resolve(&self, raw: &str) -> Result<(String, PathBuf), AnswerError> {
+impl FsRepoInner {
+    /// Full gate: lexical normalization, git-tracked + shared-root + deny-glob fence, canonical
+    /// containment (rejects symlinks escaping the root or bypassing the fence), direct handle
+    /// open, and handle metadata check (regular file `<= MAX_FILE_BYTES`).
+    fn open_checked(
+        &self,
+        raw: &str,
+    ) -> Result<(String, PathBuf, std::fs::File, u64), AnswerError> {
         let rel = normalize_rel_path(raw)?;
         let tracked = self.tracked.contains(&rel);
         self.fence
@@ -302,7 +234,11 @@ impl FsRepoReader {
                     ))
                 })?;
         }
-        let meta = std::fs::metadata(&canonical)
+        // Open the handle directly and verify handle metadata to prevent path-based TOCTOU swaps.
+        let file = std::fs::File::open(&canonical)
+            .map_err(|_| AnswerError::PathDenied(format!("unreadable path: {rel}")))?;
+        let meta = file
+            .metadata()
             .map_err(|_| AnswerError::PathDenied(format!("unreadable path: {rel}")))?;
         if !meta.is_file() {
             return Err(AnswerError::PathDenied(format!(
@@ -312,36 +248,66 @@ impl FsRepoReader {
         if meta.len() > MAX_FILE_BYTES {
             return Err(AnswerError::PathDenied(format!("file too large: {rel}")));
         }
-        Ok((rel, canonical))
+        Ok((rel, canonical, file, meta.len()))
+    }
+
+    fn remaining_budget(&self) -> u64 {
+        self.max_job_bytes
+            .saturating_sub(self.bytes_read.load(Ordering::Acquire))
+    }
+
+    fn try_consume_budget(&self, amount: u64) -> bool {
+        let mut current = self.bytes_read.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(amount) else {
+                return false;
+            };
+            if next > self.max_job_bytes {
+                return false;
+            }
+            match self.bytes_read.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     fn read_text(&self, raw: &str) -> Result<(String, String), AnswerError> {
-        let (rel, path) = self.resolve(raw)?;
-        let bytes = std::fs::read(&path)
+        let (rel, _canonical, file, meta_len) = self.open_checked(raw)?;
+        let remaining = self.remaining_budget();
+        if remaining == 0 || meta_len > remaining {
+            return Err(AnswerError::PathDenied(format!(
+                "repository read budget exceeded: {rel}"
+            )));
+        }
+        let max_for_call = MAX_FILE_BYTES.min(remaining);
+        let read_limit = max_for_call.saturating_add(1);
+        let mut bytes =
+            Vec::with_capacity(usize::try_from(meta_len.min(max_for_call)).unwrap_or(0));
+        file.take(read_limit)
+            .read_to_end(&mut bytes)
             .map_err(|_| AnswerError::PathDenied(format!("unreadable path: {rel}")))?;
+        let read_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if read_len > MAX_FILE_BYTES {
+            return Err(AnswerError::PathDenied(format!("file too large: {rel}")));
+        }
+        if !self.try_consume_budget(read_len) {
+            return Err(AnswerError::PathDenied(format!(
+                "repository read budget exceeded: {rel}"
+            )));
+        }
         if bytes.contains(&0) {
             return Err(AnswerError::PathDenied(format!("binary file: {rel}")));
         }
         Ok((rel, String::from_utf8_lossy(&bytes).into_owned()))
     }
 
-    fn visible(&self) -> Vec<String> {
-        self.tracked
-            .iter()
-            .filter(|rel| self.resolve(rel).is_ok())
-            .take(MAX_LISTED_FILES)
-            .cloned()
-            .collect()
-    }
-}
-
-#[async_trait]
-impl RepoReader for FsRepoReader {
-    async fn list(&self) -> Result<Vec<String>, AnswerError> {
-        Ok(self.visible())
-    }
-
-    async fn read(
+    fn read_file_sync(
         &self,
         rel_path: &str,
         start_line: Option<u32>,
@@ -368,31 +334,184 @@ impl RepoReader for FsRepoReader {
         })
     }
 
-    async fn grep(&self, query: &str, max_matches: usize) -> Result<Vec<GrepMatch>, AnswerError> {
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
-            return Ok(Vec::new());
-        }
-        let cap = max_matches.clamp(1, MAX_GREP_MATCHES);
+    fn visible(&self) -> Vec<String> {
+        self.tracked
+            .iter()
+            .filter(|rel| self.open_checked(rel).is_ok())
+            .take(MAX_LISTED_FILES)
+            .cloned()
+            .collect()
+    }
+
+    fn grep_sync(&self, needle: &str, cap: usize) -> Vec<GrepMatch> {
         let mut out = Vec::new();
         for rel in self.visible() {
+            if self.remaining_budget() == 0 {
+                break;
+            }
             let Ok((rel, text)) = self.read_text(&rel) else {
+                if self.remaining_budget() == 0 {
+                    break;
+                }
                 continue;
             };
             for (idx, line) in text.lines().enumerate() {
-                if line.to_lowercase().contains(&needle) {
+                if line.to_lowercase().contains(needle) {
                     out.push(GrepMatch {
                         rel_path: rel.clone(),
                         line: u32::try_from(idx + 1).unwrap_or(u32::MAX),
                         excerpt: line.trim().chars().take(MAX_EXCERPT_CHARS).collect(),
                     });
                     if out.len() >= cap {
-                        return Ok(out);
+                        return out;
                     }
                 }
             }
         }
-        Ok(out)
+        out
+    }
+}
+
+/// Filesystem `RepoReader` jailed to one repository root.
+#[derive(Debug)]
+pub struct FsRepoReader {
+    inner: Arc<FsRepoInner>,
+}
+
+impl FsRepoReader {
+    /// Opens a jailed reader. `shared_paths` limits visibility: an empty slice shares zero
+    /// repository files (notes-only share); pass `"."` explicitly to share the whole repository.
+    pub fn open(
+        root: &Path,
+        shared_paths: &[String],
+        extra_denied_globs: &[String],
+        tracked: TrackedFiles,
+    ) -> Result<Self, AnswerError> {
+        let root = root
+            .canonicalize()
+            .map_err(|e| AnswerError::PathDenied(format!("repository root unavailable: {e}")))?;
+        let tracked: BTreeSet<String> = match tracked {
+            TrackedFiles::Listed(list) => list
+                .iter()
+                .filter_map(|p| normalize_rel_path(p).ok())
+                .collect(),
+            TrackedFiles::Git => git_ls_files(&root)?,
+        };
+        let shared_roots: Vec<String> = shared_paths
+            .iter()
+            .filter_map(|p| {
+                let trimmed = p.trim().trim_end_matches('/');
+                if trimmed == "." {
+                    Some(".".to_string())
+                } else {
+                    normalize_rel_path(trimmed).ok()
+                }
+            })
+            .collect();
+        let deny_globs = HARD_DENIED_GLOBS
+            .iter()
+            .map(|g| (*g).to_string())
+            .chain(extra_denied_globs.iter().cloned())
+            .collect();
+        let fence = Scanner::new(
+            Scanner::default_rules_toml(),
+            &[],
+            PathPolicy {
+                shared_roots,
+                deny_globs,
+            },
+            [0u8; 16],
+        )
+        .map_err(|e| AnswerError::PathDenied(format!("invalid path policy: {e}")))?;
+        let commit = git_head(&root).unwrap_or_else(|| "worktree".to_string());
+        Ok(Self {
+            inner: Arc::new(FsRepoInner {
+                root,
+                tracked,
+                fence,
+                commit,
+                max_job_bytes: DEFAULT_MAX_JOB_READ_BYTES,
+                bytes_read: AtomicU64::new(0),
+            }),
+        })
+    }
+
+    /// Overrides the shared per-job byte budget (default [`DEFAULT_MAX_JOB_READ_BYTES`]).
+    #[must_use]
+    pub fn with_max_job_bytes(mut self, max_bytes: u64) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.max_job_bytes = max_bytes;
+        }
+        self
+    }
+
+    /// Total bytes read across all `read` and `grep` calls on this reader so far.
+    #[must_use]
+    pub fn bytes_read(&self) -> u64 {
+        self.inner.bytes_read.load(Ordering::Acquire)
+    }
+
+    /// Opens a reader for a repository, applying `.agentchat/policy.toml` deny globs, and returns
+    /// the parsed `RepoPolicy` (so the engine can clamp the answering mode).
+    pub fn open_with_policy(
+        root: &Path,
+        shared_paths: &[String],
+        tracked: TrackedFiles,
+    ) -> Result<(Arc<dyn RepoReader>, Option<RepoPolicy>), AnswerError> {
+        let policy = load_repo_policy(root);
+        let extra = policy
+            .as_ref()
+            .map(|p| p.extra_denied_globs.clone())
+            .unwrap_or_default();
+        let reader = Self::open(root, shared_paths, &extra, tracked)?;
+        Ok((Arc::new(reader), policy))
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.inner.root
+    }
+
+    /// Full gate: lexical normalization, git-tracked + shared-root + deny-glob fence, then
+    /// canonical containment (rejects symlinks escaping the root) and handle regular-file check.
+    pub fn resolve(&self, raw: &str) -> Result<(String, PathBuf), AnswerError> {
+        let (rel, canonical, _file, _len) = self.inner.open_checked(raw)?;
+        Ok((rel, canonical))
+    }
+}
+
+#[async_trait]
+impl RepoReader for FsRepoReader {
+    async fn list(&self) -> Result<Vec<String>, AnswerError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.visible())
+            .await
+            .map_err(|e| AnswerError::Unavailable(format!("repo worker failed: {e}")))
+    }
+
+    async fn read(
+        &self,
+        rel_path: &str,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+    ) -> Result<RepoFile, AnswerError> {
+        let inner = Arc::clone(&self.inner);
+        let rel_path = rel_path.to_owned();
+        tokio::task::spawn_blocking(move || inner.read_file_sync(&rel_path, start_line, end_line))
+            .await
+            .map_err(|e| AnswerError::Unavailable(format!("repo worker failed: {e}")))?
+    }
+
+    async fn grep(&self, query: &str, max_matches: usize) -> Result<Vec<GrepMatch>, AnswerError> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cap = max_matches.clamp(1, MAX_GREP_MATCHES);
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.grep_sync(&needle, cap))
+            .await
+            .map_err(|e| AnswerError::Unavailable(format!("repo worker failed: {e}")))
     }
 }
 
@@ -614,7 +733,7 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(&outside.root, repo.root.join("src/dir")).unwrap();
         let reader = FsRepoReader::open(
             &repo.root,
-            &[],
+            &[".".to_string()],
             &[],
             TrackedFiles::Listed(vec![
                 "src/ok.rs".into(),
@@ -710,7 +829,7 @@ pub(crate) mod tests {
         );
         let (reader, policy) = FsRepoReader::open_with_policy(
             &repo.root,
-            &[],
+            &[".".to_string()],
             TrackedFiles::Listed(vec!["src/billing/rates.rs".into(), "src/lib.rs".into()]),
         )
         .unwrap();
@@ -719,5 +838,135 @@ pub(crate) mod tests {
             Some(AnsweringMode::SharedContextOnly)
         );
         assert_eq!(reader.list().await.unwrap(), vec!["src/lib.rs".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn empty_shared_paths_expose_zero_files_and_explicit_dot_shares_whole_repo() {
+        let repo = TempRepo::new("empty-shared");
+        repo.write("src/lib.rs", "pub fn webhook() {}\n");
+        repo.write("docs/api.md", "webhook docs\n");
+        repo.write(".env.production", "STRIPE_SECRET=sk_live_secret\n");
+        let tracked = vec![
+            "src/lib.rs".to_string(),
+            "docs/api.md".to_string(),
+            ".env.production".to_string(),
+        ];
+
+        // Empty shared_paths (notes-only share): zero files visible, read denied, grep empty.
+        let notes_only =
+            FsRepoReader::open(&repo.root, &[], &[], TrackedFiles::Listed(tracked.clone()))
+                .unwrap();
+        assert!(notes_only.list().await.unwrap().is_empty());
+        assert!(matches!(
+            notes_only.read("src/lib.rs", None, None).await,
+            Err(AnswerError::PathDenied(_))
+        ));
+        assert!(notes_only.grep("webhook", 10).await.unwrap().is_empty());
+
+        // Blank / escaping entries alone also fail closed to zero accessible files.
+        let invalid_only = FsRepoReader::open(
+            &repo.root,
+            &[String::new(), "   ".into(), "../outside".into()],
+            &[],
+            TrackedFiles::Listed(tracked.clone()),
+        )
+        .unwrap();
+        assert!(invalid_only.list().await.unwrap().is_empty());
+        assert!(matches!(
+            invalid_only.read("src/lib.rs", None, None).await,
+            Err(AnswerError::PathDenied(_))
+        ));
+
+        // Explicit "." shares the whole repo while still enforcing hard-denied globs.
+        let whole_repo = FsRepoReader::open(
+            &repo.root,
+            &[".".to_string()],
+            &[],
+            TrackedFiles::Listed(tracked),
+        )
+        .unwrap();
+        assert_eq!(
+            whole_repo.list().await.unwrap(),
+            vec!["docs/api.md".to_string(), "src/lib.rs".to_string()]
+        );
+        assert!(matches!(
+            whole_repo.read(".env.production", None, None).await,
+            Err(AnswerError::PathDenied(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_binary_and_directory_targets_are_rejected() {
+        let repo = TempRepo::new("oversized");
+        let oversized = "a".repeat((MAX_FILE_BYTES as usize) + 1);
+        repo.write("src/huge.txt", &oversized);
+        repo.write("src/ok.txt", "small\n");
+        std::fs::write(repo.root.join("src/bin.dat"), [0u8, 1, 2, 3]).unwrap();
+        std::fs::create_dir_all(repo.root.join("src/subdir")).unwrap();
+        let reader = FsRepoReader::open(
+            &repo.root,
+            &["src".to_string()],
+            &[],
+            TrackedFiles::Listed(vec![
+                "src/huge.txt".into(),
+                "src/ok.txt".into(),
+                "src/bin.dat".into(),
+                "src/subdir".into(),
+            ]),
+        )
+        .unwrap();
+        assert!(matches!(
+            reader.read("src/huge.txt", None, None).await,
+            Err(AnswerError::PathDenied(_))
+        ));
+        assert!(matches!(
+            reader.read("src/bin.dat", None, None).await,
+            Err(AnswerError::PathDenied(_))
+        ));
+        assert!(matches!(
+            reader.read("src/subdir", None, None).await,
+            Err(AnswerError::PathDenied(_))
+        ));
+        assert_eq!(
+            reader.read("src/ok.txt", None, None).await.unwrap().content,
+            "small\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_job_byte_budget_caps_reads_and_grep_across_calls() {
+        let repo = TempRepo::new("budget");
+        // Three 100-byte tracked files matching "needle".
+        let payload = format!("needle {}\n", "x".repeat(92));
+        assert_eq!(payload.len(), 100);
+        repo.write("src/a.txt", &payload);
+        repo.write("src/b.txt", &payload);
+        repo.write("src/c.txt", &payload);
+        let reader = FsRepoReader::open(
+            &repo.root,
+            &["src".to_string()],
+            &[],
+            TrackedFiles::Listed(vec![
+                "src/a.txt".into(),
+                "src/b.txt".into(),
+                "src/c.txt".into(),
+            ]),
+        )
+        .unwrap()
+        .with_max_job_bytes(220);
+
+        // First read consumes 100 bytes (120 remaining).
+        assert!(reader.read("src/a.txt", None, None).await.is_ok());
+        assert_eq!(reader.bytes_read(), 100);
+        // Grep shares the same budget: can read at most 1 more 100-byte file (total 200 <= 220).
+        let hits = reader.grep("needle", 50).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(reader.bytes_read(), 200);
+        // Subsequent read exceeding remaining 20 bytes is rejected without exceeding budget.
+        assert!(matches!(
+            reader.read("src/b.txt", None, None).await,
+            Err(AnswerError::PathDenied(_))
+        ));
+        assert_eq!(reader.bytes_read(), 200);
     }
 }

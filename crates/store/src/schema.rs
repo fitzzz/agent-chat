@@ -146,6 +146,15 @@ const MIGRATIONS: &[&str] = &[
         fetched_at INTEGER NOT NULL
     );
     ",
+    // v2 — housekeeping pruning support: track processed inbox timestamps and index prune predicates.
+    r"
+    ALTER TABLE inbox ADD COLUMN processed_at INTEGER;
+    CREATE INDEX IF NOT EXISTS inbox_received_at ON inbox(received_at);
+    CREATE INDEX IF NOT EXISTS inbox_processed_at ON inbox(processed_at);
+    CREATE INDEX IF NOT EXISTS seen_envelopes_first_seen ON seen_envelopes(first_seen_at);
+    CREATE INDEX IF NOT EXISTS outbox_state_expires ON outbox(state, expires_at);
+    CREATE INDEX IF NOT EXISTS messages_created_at ON messages(created_at);
+    ",
 ];
 
 /// Latest schema version produced by [`migrate`].
