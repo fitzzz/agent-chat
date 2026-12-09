@@ -37,6 +37,17 @@ impl Engine {
     /// Processes one envelope from any link (direct LAN or relay; identical bytes).
     pub async fn handle_incoming(&self, incoming: Incoming) -> InboundOutcome {
         let sealed = &incoming.envelope;
+        let sealed_bytes = sealed
+            .hdr
+            .as_bytes()
+            .len()
+            .saturating_add(sealed.enc.as_bytes().len())
+            .saturating_add(sealed.ct.as_bytes().len())
+            .saturating_add(sealed.sig.as_bytes().len());
+        if sealed_bytes > self.limits().max_envelope_bytes as usize {
+            let _ = self.inner.link.ack(incoming.ack).await;
+            return InboundOutcome::Dropped("envelope too large");
+        }
         let Ok(header) = serde_json::from_slice::<EnvelopeHeader>(sealed.hdr.as_bytes()) else {
             let _ = self.inner.link.ack(incoming.ack).await;
             return InboundOutcome::Dropped("malformed header");
@@ -235,7 +246,7 @@ impl Engine {
                 }
             }
             Control::GrantRevoked { grant } if sender_pinned => {
-                self.state().revoked_received.insert(grant);
+                self.mark_received_revoked(grant).await;
                 self.refresh_sessions_view().await;
                 self.bump();
                 InboundOutcome::Processed
@@ -559,7 +570,7 @@ impl Engine {
             // An `ask(wait_s)` call returns the reply inline; no wake needed.
             return;
         }
-        let (from_display, _) = self.peer_display(&d.from).await;
+        let (from_display, _, trust_label) = self.peer_trust_label(&d.from).await;
         let label = self.received_title(thread_label.as_ref()).await;
         self.state().inbox.push(InboxEntry {
             endpoint: endpoint.clone(),
@@ -568,9 +579,10 @@ impl Engine {
                 thread: d.body.thread.clone(),
                 from_display: from_display.clone(),
                 intent: Intent::Inform,
-                framed_text: frame_for_model(d, &from_display, "verified_by_link"),
+                framed_text: frame_for_model(d, &from_display, trust_label),
                 received_at: self.now(),
             },
+            is_note: false,
         });
         if let Some(endpoint) = endpoint
             && let Some(bell) = build_doorbell(delivery, &from_display, &label)
@@ -630,7 +642,7 @@ impl Engine {
         let Ok(session) = self.session_record(&session_id).await else {
             return;
         };
-        let (from_display, _) = self.peer_display(&header.from).await;
+        let (from_display, _, trust_label) = self.peer_trust_label(&header.from).await;
         self.state().inbox.push(InboxEntry {
             endpoint: Some(session.endpoint.clone()),
             item: InboxItem {
@@ -638,9 +650,10 @@ impl Engine {
                 thread: d.body.thread.clone(),
                 from_display: from_display.clone(),
                 intent: Intent::Inform,
-                framed_text: frame_for_model(d, &from_display, "verified_by_link"),
+                framed_text: frame_for_model(d, &from_display, trust_label),
                 received_at: self.now(),
             },
+            is_note: true,
         });
         let note = build_quiet_note(
             delivery,

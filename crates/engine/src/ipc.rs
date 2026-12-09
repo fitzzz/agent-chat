@@ -140,7 +140,10 @@ impl IpcServer {
                 conn = listener.accept() => match conn {
                     Ok(conn) => {
                         let server = Arc::clone(&this);
-                        tokio::spawn(async move { server.serve_connection(conn).await });
+                        let conn_shutdown = shutdown.clone();
+                        tokio::spawn(async move {
+                            server.serve_connection_until(conn, conn_shutdown).await;
+                        });
                     }
                     Err(err) => {
                         tracing::warn!(target: "agentchat::ipc", %err, "accept failed");
@@ -153,6 +156,12 @@ impl IpcServer {
 
     /// Serves one authenticated connection (handshake, dispatch loop, view pushes).
     pub async fn serve_connection(&self, conn: IpcConnection) {
+        self.serve_connection_until(conn, CancellationToken::new())
+            .await;
+    }
+
+    /// Serves one authenticated connection until EOF, error, or `shutdown`.
+    pub async fn serve_connection_until(&self, conn: IpcConnection, shutdown: CancellationToken) {
         let max = self.engine.limits().ipc_max_frame_bytes;
         let peer = conn.peer;
         let (read_half, mut writer) = tokio::io::split(conn.stream);
@@ -165,17 +174,20 @@ impl IpcServer {
             .await;
             return;
         }
-        let first = match read_frame(&mut reader, max).await {
-            Ok(Some(frame)) => frame,
-            Ok(None) | Err(FrameError::Io) => return,
-            Err(FrameError::TooLarge) => {
-                let _ = write_json(
-                    &mut writer,
-                    &err_response(0, codes::INVALID_REQUEST, "frame too large"),
-                )
-                .await;
-                return;
-            }
+        let first = tokio::select! {
+            () = shutdown.cancelled() => return,
+            f = read_frame(&mut reader, max) => match f {
+                Ok(Some(frame)) => frame,
+                Ok(None) | Err(FrameError::Io) => return,
+                Err(FrameError::TooLarge) => {
+                    let _ = write_json(
+                        &mut writer,
+                        &err_response(0, codes::INVALID_REQUEST, "frame too large"),
+                    )
+                    .await;
+                    return;
+                }
+            },
         };
         let mut session = match self.handshake(&first, peer.pid).await {
             Ok((session, resp)) => {
@@ -192,6 +204,7 @@ impl IpcServer {
         let mut revs = self.engine.views().subscribe();
         loop {
             tokio::select! {
+                () = shutdown.cancelled() => return,
                 frame = read_frame(&mut reader, max) => {
                     let frame = match frame {
                         Ok(Some(f)) => f,
@@ -237,6 +250,13 @@ impl IpcServer {
                 "invalid JSON-RPC request",
             ))
         })?;
+        if req.jsonrpc != "2.0" {
+            return Err(Box::new(err_response(
+                req.id,
+                codes::INVALID_REQUEST,
+                "jsonrpc must be 2.0",
+            )));
+        }
         if req.method != "daemon.hello" {
             return Err(Box::new(err_response(
                 req.id,
@@ -313,6 +333,9 @@ impl IpcServer {
             return err_response(0, codes::PARSE_ERROR, "invalid JSON-RPC request");
         };
         let id = req.id;
+        if req.jsonrpc != "2.0" {
+            return err_response(id, codes::INVALID_REQUEST, "jsonrpc must be 2.0");
+        }
         let Ok(method) = serde_json::from_value::<IpcMethod>(Value::String(req.method.clone()))
         else {
             return err_response(

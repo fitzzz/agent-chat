@@ -83,15 +83,39 @@ pub fn normalize_rel_path(raw: &str) -> Result<String, AnswerError> {
     Ok(parts.join("/"))
 }
 
+/// Strips an unquoted `# ...` inline comment from a single TOML line.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return line[..idx].trim(),
+            _ => {}
+        }
+    }
+    line.trim()
+}
+
 /// Minimal, lenient parser for `.agentchat/policy.toml` (`max_mode`, `disable_auto_answer`,
 /// `extra_denied_globs`). Unknown keys are ignored; malformed values fail *closed* where it
 /// matters (`disable_auto_answer = <garbage>` disables auto-answer).
 #[must_use]
 pub fn parse_repo_policy(text: &str) -> RepoPolicy {
     let mut policy = RepoPolicy::default();
-    let mut lines = text.lines().map(str::trim).peekable();
+    let mut lines = text.lines().map(strip_toml_comment).peekable();
     while let Some(line) = lines.next() {
-        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+        if line.is_empty() || line.starts_with('[') {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -231,10 +255,41 @@ impl FsRepoReader {
         let canonical = joined
             .canonicalize()
             .map_err(|_| AnswerError::PathDenied(format!("unreadable path: {rel}")))?;
-        if !canonical.starts_with(&self.root) {
+        let Ok(stripped) = canonical.strip_prefix(&self.root) else {
             return Err(AnswerError::PathDenied(format!(
                 "path escapes repository root via symlink: {rel}"
             )));
+        };
+        // Re-check the canonical target against git-tracked + shared_roots + deny_globs so an
+        // intra-repo symlink cannot point to `.env*`, untracked files, or outside `shared_roots`.
+        let mut target_parts = Vec::new();
+        for comp in stripped.components() {
+            match comp {
+                Component::Normal(part) => {
+                    let Some(s) = part.to_str() else {
+                        return Err(AnswerError::PathDenied(format!(
+                            "non UTF-8 canonical path: {rel}"
+                        )));
+                    };
+                    target_parts.push(s);
+                }
+                _ => {
+                    return Err(AnswerError::PathDenied(format!(
+                        "invalid canonical path: {rel}"
+                    )));
+                }
+            }
+        }
+        let target_rel = normalize_rel_path(&target_parts.join("/"))?;
+        if target_rel != rel {
+            let target_tracked = self.tracked.contains(&target_rel);
+            self.fence
+                .scan_path(&target_rel, target_tracked)
+                .map_err(|why| {
+                    AnswerError::PathDenied(format!(
+                        "symlink target denied ({rel} -> {target_rel}): {why}"
+                    ))
+                })?;
         }
         let meta = std::fs::metadata(&canonical)
             .map_err(|_| AnswerError::PathDenied(format!("unreadable path: {rel}")))?;
@@ -568,10 +623,62 @@ pub(crate) mod tests {
         assert_eq!(reader.list().await.unwrap(), vec!["src/ok.rs".to_string()]);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn intra_repo_symlink_cannot_bypass_deny_globs_shared_roots_or_tracked() {
+        let repo = TempRepo::new("intra-symlink");
+        repo.write("src/ok.rs", "fn ok() {}\n");
+        repo.write(".env.production", "STRIPE_SECRET=sk_live_intra_secret\n");
+        repo.write("untracked.txt", "untracked secret\n");
+        repo.write("private/notes.md", "private notes\n");
+        std::os::unix::fs::symlink(
+            repo.root.join(".env.production"),
+            repo.root.join("src/env_link.rs"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            repo.root.join("untracked.txt"),
+            repo.root.join("src/untracked_link.rs"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            repo.root.join("private/notes.md"),
+            repo.root.join("src/private_link.rs"),
+        )
+        .unwrap();
+        let reader = FsRepoReader::open(
+            &repo.root,
+            &["src".to_string()],
+            &[],
+            TrackedFiles::Listed(vec![
+                "src/ok.rs".into(),
+                "src/env_link.rs".into(),
+                "src/untracked_link.rs".into(),
+                "src/private_link.rs".into(),
+                ".env.production".into(),
+                "private/notes.md".into(),
+            ]),
+        )
+        .unwrap();
+        for link in [
+            "src/env_link.rs",
+            "src/untracked_link.rs",
+            "src/private_link.rs",
+        ] {
+            let res = reader.read(link, None, None).await;
+            assert!(
+                matches!(res, Err(AnswerError::PathDenied(_))),
+                "{link} must be denied, got {res:?}"
+            );
+        }
+        assert_eq!(reader.list().await.unwrap(), vec!["src/ok.rs".to_string()]);
+        assert!(reader.grep("sk_live", 10).await.unwrap().is_empty());
+    }
+
     #[test]
     fn repo_policy_parser_handles_subset_and_fails_closed() {
         let policy = parse_repo_policy(
-            "# comment\nmax_mode = \"shared_context_only\"\nextra_denied_globs = [\n  \"**/billing/**\",\n  \"*.sql\"\n]\n",
+            "# comment\nmax_mode = \"shared_context_only\" # cap mode\ndisable_auto_answer = false # allow mode 1\nextra_denied_globs = [\n  \"**/billing/**\", # billing\n  \"*.sql\"\n] # trailing comment\n",
         );
         assert_eq!(policy.max_mode, Some(AnsweringMode::SharedContextOnly));
         assert_eq!(policy.extra_denied_globs, vec!["**/billing/**", "*.sql"]);

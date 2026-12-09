@@ -17,7 +17,8 @@ use agentchat_viewmodel::{ApprovalCard, DomainEvent, RiskChip};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
-    Caller, Engine, EngineError, HoldEntry, InboxEntry, TAINTED_LEASE_S, TaintedTurnLease,
+    Caller, Direction, Engine, EngineError, HoldEntry, InboxEntry, TAINTED_LEASE_S,
+    TaintedTurnLease, Ticket,
 };
 use crate::pipeline::outbound::SendOutcome;
 
@@ -235,10 +236,40 @@ impl Engine {
                     let entry = self
                         .build_hold_entry(&id, held, None, Vec::new(), None, None)
                         .await;
+                    let endpoint = match &entry.session {
+                        Some(s) => self.session_record(s).await.ok().map(|r| r.endpoint),
+                        None => None,
+                    };
+                    let h = entry.held.get();
+                    let restored_ticket = Ticket {
+                        task: h.body.task.clone(),
+                        thread: h.body.thread.clone(),
+                        direction: Direction::Inbound,
+                        peer: h.from.clone(),
+                        grant: h.grant.clone(),
+                        session: entry.session.clone(),
+                        endpoint,
+                        intent: match &h.body.kind {
+                            BodyKind::Request(r) => r.intent,
+                            _ => Intent::Ask,
+                        },
+                        state: TaskState::InputRequired,
+                        reason: Some(ReasonCode::HeldForOwner),
+                        reply_text: None,
+                        provenance: None,
+                        seq: h.body.seq,
+                        created_at: h.received_at,
+                        waiting: 0,
+                        live_approved: false,
+                    };
                     self.inner
                         .views
                         .emit(&DomainEvent::HoldAdded(entry.card.clone()));
-                    self.state().holds.insert(id, entry);
+                    let mut st = self.state();
+                    st.tickets
+                        .entry(restored_ticket.task.clone())
+                        .or_insert(restored_ticket);
+                    st.holds.insert(id, entry);
                 }
                 None => {
                     tampered += 1;
@@ -297,12 +328,16 @@ impl Engine {
                         );
                     }
                 }
-            } else if !caller.kind.is_human_surface() {
+            } else if !(caller.kind.is_human_surface()
+                || (caller.kind == ClientKind::Cli
+                    && caller.tty
+                    && confirm_code == Some(entry.confirm_code.as_str())))
+            {
                 return reinsert(
                     self,
                     entry,
                     EngineError::Forbidden(
-                        "live approval needs a desktop surface when presence is unavailable"
+                        "live approval needs a desktop surface or TTY confirm code when presence is unavailable"
                             .to_string(),
                     ),
                 );
@@ -403,9 +438,20 @@ impl Engine {
             .cloned()
             .ok_or_else(|| EngineError::Invalid("request has no target session".to_string()))?;
         let record = self.session_record(&session_id).await?;
+        if record.stopped {
+            self.reject_request(&delivery, ReasonCode::NotAuthorized)
+                .await;
+            return Err(EngineError::Invalid(
+                "session is no longer shared".to_string(),
+            ));
+        }
         let task = d.body.task.clone();
         let now = self.now();
-        let (from_display, _) = self.peer_display(&d.from).await;
+        let (from_display, _, trust_label) = self.peer_trust_label(&d.from).await;
+        let intent = match &d.body.kind {
+            BodyKind::Request(r) => r.intent,
+            _ => Intent::Ask,
+        };
         {
             let mut st = self.state();
             st.leases.insert(
@@ -417,25 +463,39 @@ impl Engine {
                     turns_left: 1,
                 },
             );
-            if let Some(t) = st.tickets.get_mut(&task) {
-                t.live_approved = true;
-                t.endpoint = Some(record.endpoint.clone());
-                t.state = TaskState::Working;
-                t.reason = None;
-            }
+            let ticket = st.tickets.entry(task.clone()).or_insert_with(|| Ticket {
+                task: task.clone(),
+                thread: d.body.thread.clone(),
+                direction: Direction::Inbound,
+                peer: d.from.clone(),
+                grant: d.grant.clone(),
+                session: Some(session_id.clone()),
+                endpoint: Some(record.endpoint.clone()),
+                intent,
+                state: TaskState::Working,
+                reason: None,
+                reply_text: None,
+                provenance: None,
+                seq: d.body.seq,
+                created_at: now,
+                waiting: 0,
+                live_approved: true,
+            });
+            ticket.live_approved = true;
+            ticket.endpoint = Some(record.endpoint.clone());
+            ticket.state = TaskState::Working;
+            ticket.reason = None;
             st.inbox.push(InboxEntry {
                 endpoint: Some(record.endpoint.clone()),
                 item: InboxItem {
                     ticket: task.clone(),
                     thread: d.body.thread.clone(),
                     from_display: from_display.clone(),
-                    intent: match &d.body.kind {
-                        BodyKind::Request(r) => r.intent,
-                        _ => Intent::Ask,
-                    },
-                    framed_text: frame_for_model(d, &from_display, "verified_by_link"),
+                    intent,
+                    framed_text: frame_for_model(d, &from_display, trust_label),
                     received_at: now,
                 },
+                is_note: false,
             });
         }
         self.record_activity(

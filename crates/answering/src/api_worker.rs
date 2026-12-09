@@ -67,13 +67,20 @@ pub fn parse_worker_answer(text: &str) -> (String, bool) {
         && start < end
         && let Some(slice) = text.get(start..=end)
         && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(slice)
-        && let Some(answer) = obj.get("answer").and_then(Value::as_str)
+        && (obj.contains_key("answer") || obj.contains_key("needs_owner"))
     {
+        let answer = obj
+            .get("answer")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let needs_owner = obj
             .get("needs_owner")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
-        return (answer.trim().to_string(), needs_owner);
+            .unwrap_or(false)
+            || answer.is_empty();
+        return (answer, needs_owner);
     }
     let needs_owner = text.contains("NEEDS_OWNER");
     (
@@ -86,14 +93,23 @@ pub fn parse_worker_answer(text: &str) -> (String, bool) {
 /// result; lower severities are redacted in place.
 #[must_use]
 pub fn prescan_for_prompt(scanner: &Scanner, text: &str) -> (String, u32) {
+    let (out, count, _) = prescan_for_prompt_detailed(scanner, text);
+    (out, count)
+}
+
+fn prescan_for_prompt_detailed(scanner: &Scanner, text: &str) -> (String, u32, bool) {
     let report = scanner.scan(text);
     match report.worst_severity() {
-        None => (text.to_string(), 0),
+        None => (text.to_string(), 0, false),
         Some(Severity::Critical) => (
             "[withheld: content matched the secret detector]".to_string(),
             u32::try_from(report.findings.len()).unwrap_or(u32::MAX),
+            true,
         ),
-        Some(_) => scanner.redact(text, &report),
+        Some(_) => {
+            let (redacted, n) = scanner.redact(text, &report);
+            (redacted, n, false)
+        }
     }
 }
 
@@ -128,16 +144,18 @@ impl ApiWorker {
         repo: &dyn RepoReader,
         name: &str,
         input: &Value,
-        sources: &mut Vec<ContentRef>,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<ContentRef>), String> {
         match name {
             "list_files" => {
                 let files = repo.list().await.map_err(|e| e.to_string())?;
-                Ok(files
-                    .into_iter()
-                    .take(MAX_LIST_IN_RESULT)
-                    .collect::<Vec<_>>()
-                    .join("\n"))
+                Ok((
+                    files
+                        .into_iter()
+                        .take(MAX_LIST_IN_RESULT)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    None,
+                ))
             }
             "read_file" => {
                 let path = input
@@ -159,13 +177,13 @@ impl ApiWorker {
                     (None, None) => None,
                     (s, e) => Some((s.unwrap_or(1), e.unwrap_or(u32::MAX))),
                 };
-                sources.push(ContentRef::RepoPath {
+                let citation = ContentRef::RepoPath {
                     remote_hash: String::new(),
                     commit: file.commit.clone(),
                     path: file.rel_path.clone(),
                     lines,
-                });
-                Ok(file.content)
+                };
+                Ok((file.content, Some(citation)))
             }
             "grep" => {
                 let query = input
@@ -180,11 +198,13 @@ impl ApiWorker {
                     })
                     .clamp(1, MAX_GREP_PER_CALL);
                 let hits = repo.grep(query, max).await.map_err(|e| e.to_string())?;
-                Ok(hits
-                    .iter()
-                    .map(|h| format!("{}:{}: {}", h.rel_path, h.line, h.excerpt))
-                    .collect::<Vec<_>>()
-                    .join("\n"))
+                Ok((
+                    hits.iter()
+                        .map(|h| format!("{}:{}: {}", h.rel_path, h.line, h.excerpt))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    None,
+                ))
             }
             other => Err(format!(
                 "unknown tool `{other}`; only list_files, read_file and grep exist (read-only)"
@@ -241,14 +261,17 @@ impl WorkerRuntime for ApiWorker {
                 let outcome = match (&repo, budget_left && used < job.max_tool_calls) {
                     (Some(repo), true) => {
                         used = used.saturating_add(1);
-                        self.dispatch(repo.as_ref(), &name, &input, &mut sources)
-                            .await
+                        self.dispatch(repo.as_ref(), &name, &input).await
                     }
                     _ => Err("tool budget exhausted or tools disabled; answer now".to_string()),
                 };
                 let (content, is_error) = match outcome {
-                    Ok(text) => {
-                        let (scanned, _) = prescan_for_prompt(&self.scanner, &text);
+                    Ok((text, citation)) => {
+                        let (scanned, _, withheld) =
+                            prescan_for_prompt_detailed(&self.scanner, &text);
+                        if !withheld && let Some(c) = citation {
+                            sources.push(c);
+                        }
                         (scanned.chars().take(MAX_TOOL_OUTPUT_CHARS).collect(), false)
                     }
                     Err(err) => (err, true),
@@ -449,5 +472,21 @@ pub(crate) mod tests {
         assert!(out.starts_with("[withheld"));
         assert_eq!(n, 1);
         assert_eq!(prescan_for_prompt(&s, "clean").0, "clean");
+    }
+
+    #[test]
+    fn parse_worker_answer_handles_missing_or_null_answer_on_escalation() {
+        assert_eq!(
+            parse_worker_answer("{\"needs_owner\": true}"),
+            (String::new(), true)
+        );
+        assert_eq!(
+            parse_worker_answer("{\"answer\": null, \"needs_owner\": true}"),
+            (String::new(), true)
+        );
+        assert_eq!(
+            parse_worker_answer("{\"answer\": \"Use event_id.\", \"needs_owner\": false}"),
+            ("Use event_id.".to_string(), false)
+        );
     }
 }

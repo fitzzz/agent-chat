@@ -64,6 +64,14 @@ impl Engine {
     ) -> Result<SendOutcome, EngineError> {
         let now = self.now();
         let envelope_id = self.inner.ids.envelope();
+        let ref_count = match &body.kind {
+            BodyKind::Request(r) => r.refs.len(),
+            BodyKind::Reply(r) => r.refs.len(),
+            BodyKind::Status(_) | BodyKind::Control(_) => 0,
+        };
+        if ref_count > usize::from(self.limits().max_refs) {
+            return Ok(SendOutcome::Blocked(ReasonCode::TooLarge));
+        }
         let needs_receipt = !matches!(body.kind, BodyKind::Control(Control::Receipt { .. }));
         let verdict = evaluate_outbound(
             body,
@@ -88,6 +96,12 @@ impl Engine {
                 return Ok(SendOutcome::Blocked(code));
             }
         };
+        let serialized_len = serde_json::to_vec(&cleared.get().body)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+        if serialized_len > self.limits().max_body_bytes as usize {
+            return Ok(SendOutcome::Blocked(ReasonCode::TooLarge));
+        }
         let _ = self.inner.store.audit_append(cleared.receipt()).await;
         let pinned = self
             .inner
@@ -155,6 +169,7 @@ impl Engine {
                 let state = if needs_receipt {
                     OutboxState::Sent
                 } else {
+                    self.state().fire_and_forget.remove(id);
                     OutboxState::Acknowledged
                 };
                 let _ = self.inner.store.outbox_set(id, state, attempts, next).await;
@@ -173,7 +188,8 @@ impl Engine {
     }
 
     /// Re-sends every due `Reserved`/`Sent` outbox record with its IDENTICAL sealed envelope
-    /// (crash boundaries 1 and 2; the receiver deduplicates on `EnvelopeId`).
+    /// (crash boundaries 1 and 2; the receiver deduplicates on `EnvelopeId`). Expired records
+    /// (`expires_at <= now`) transition to `OutboxState::Failed` and stop retrying.
     pub async fn retry_outbox(&self) -> usize {
         let now = self.now();
         let Ok(due) = self.inner.store.outbox_due(now).await else {
@@ -181,6 +197,15 @@ impl Engine {
         };
         let mut sent = 0;
         for rec in due {
+            if rec.expires_at <= now {
+                self.state().fire_and_forget.remove(&rec.envelope_id);
+                let _ = self
+                    .inner
+                    .store
+                    .outbox_set(&rec.envelope_id, OutboxState::Failed, rec.attempts, now)
+                    .await;
+                continue;
+            }
             let attempts = rec.attempts.saturating_add(1);
             let needs_receipt = !self.state().fire_and_forget.contains(&rec.envelope_id);
             self.transmit(

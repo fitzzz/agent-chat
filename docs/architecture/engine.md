@@ -59,11 +59,11 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
 
 ## Sharing and `#fragment` key pinning (`share.rs`)
 
-1. **Owner.** `share_session` always shares the calling session, bound by kernel PID. MCP shims cannot select `ReadOnlySideHelper`, and the repository policy can only clamp the mode down. The owner:
+1. **Owner.** `share_session` always shares the calling session, bound by kernel PID. MCP shims cannot select `ReadOnlySideHelper` or widen an already-shared session's mode, and the repository policy can only clamp the mode down. The owner:
    - generates a random `k`;
    - seals the `ShareDescriptor` with `k_desc` (AES-256-GCM, WebCrypto compatible);
    - sends only `redeem_verifier = SHA-256(t_redeem)` to the directory;
-   - persists `k_auth` in the `SecretStore` so pending redemptions survive a restart.
+   - persists `k_auth` (and any `for_participant` restriction) in the `SecretStore` so pending redemptions survive a restart.
 
    The returned URL is `https://<server>/s/<share>#v=1&k=…`.
 2. **Grantee.** `open_share`:
@@ -71,13 +71,13 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
    - redeems with `t_redeem`;
    - pins the directory-observed owner keys (`DirectoryObserved`);
    - sends E2EE `Control::ShareRedeem { proof = HMAC(k_auth, "redeem" ‖ owner ‖ grantee) }`.
-3. **Owner.** The owner fetches the grantee's keys from the directory and requires them to equal the keys in the envelope. It then recomputes the proof with its **true** keys, so a server that substituted keys fails here. On success the owner:
+3. **Owner.** The owner enforces any `for_participant` restriction locally, fetches the grantee's keys from the directory, and requires them to equal the keys in the envelope. It then recomputes the proof with its **true** keys, so a server that substituted keys fails here. On success the owner:
    - pins the grantee at `VerifiedByLink`;
-   - creates the `Grant` (default intents `{ask, inform}`; `request_action`/`handoff` need a local `allow_intent`);
+   - creates the `Grant` (default intents `{ask, inform}`; `request_action`/`handoff` need a local `allow_intent`) and persists the session-grant index in the `SecretStore`;
    - replies `Control::ShareAccept`.
 
    The grantee verifies the accept proof and upgrades the owner to `VerifiedByLink`.
-4. **Revoke.** `revoke_share` stops the session, bumps its binding generation, cancels in-flight jobs, revokes server links and grants, and sends `Control::GrantRevoked` to grantees.
+4. **Revoke.** `revoke_share` stops the session, bumps its binding generation, cancels in-flight jobs, rejects pending holds for that session, revokes server links and grants, and sends `Control::GrantRevoked` to grantees (persisting received revocations across restarts).
 
 ## State machines
 
@@ -86,13 +86,14 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
   - Inbound: `Working → InputRequired → Completed | Rejected | Canceled | DeliveryUncertain`.
   - `ask(wait_s)` waits at most `Limits::inbox_wait_max_s`.
 - **Holds** (`holds.rs`):
-  - Every hold is a `Cleared<HeldRequest>` persisted with `policy::to_record` (MAC under the `ClearanceKey`). Holds are restored with `policy::restore` on start; tampered records are discarded and reported by `doctor`.
+  - Every hold is a `Cleared<HeldRequest>` persisted with `policy::to_record` (MAC under the `ClearanceKey`). Holds and their inbound tickets are restored with `policy::restore` on start; tampered records are discarded and reported by `doctor`.
   - Approval cards carry risk chips, a redacted draft, and a 6-digit confirm code. A TTY CLI must echo the code.
   - Only local human surfaces can call `decide`:
-    - `ApproveLive` requires `UserPresence::verify` when presence is available (a desktop surface otherwise).
-    - `ApproveSharedFiles` and `ApproveSideHelper` re-dispatch the request to an answerer.
+    - `ApproveLive` requires `UserPresence::verify` when presence is available (a desktop surface or a TTY CLI with the confirm code otherwise).
+    - `ApproveSharedFiles` and `ApproveSideHelper` re-dispatch the request to an answerer (the unforgeable `owner_release:*` receipt allows the answerer to answer safely from shared files without re-escalating the pre-approval sensitivity gate).
     - `SendEditedReply` goes back through `evaluate_outbound` and is refused while a secret remains.
     - `Decline` rejects the request.
+- **Published notes (`Engine::publish_note`).** Scans title and body through the Outbound Scanner before persisting to `Store::publish_note` (refuses High/Critical secrets, redacts Low, blocked during tainted turns).
 - **TaintedTurnLease.** `ApproveLive` releases the hold with `Route::LiveSession`, rings a `Cleared<Doorbell>` through the ring ledger, and starts a 15-minute, one-turn lease on that endpoint. While the lease is active:
   - `mcp.reply` is allowed for that ticket only, and it ends the lease;
   - `ask`, `share_session`, and `set_mode` are refused, which enforces `max_hops = 1` in both directions;
@@ -170,7 +171,7 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
 1. Lexical normalization rejects `..`, absolute, drive-letter, backslash/UNC, and NUL paths.
 2. The file must be git-tracked (`git ls-files -z` via argv, or an explicit list).
 3. `Scanner::scan_path` applies `shared_roots` plus `HARD_DENIED_GLOBS` (`.env*`, `.ssh`, `*.pem`, `*.key`, `id_*`, `.aws`, `.gnupg`, `.kube`, `.netrc`, `.npmrc`, `secrets/`, `.git/`) and the repository policy's `extra_denied_globs`.
-4. The canonical path must stay inside the root, so symlink escapes are denied.
+4. The canonical path must stay inside the root, AND if the path traversed an intra-repo symlink, the canonical target is re-checked against git-tracked status, `shared_roots`, and all deny globs so symlinks cannot bypass the path fence.
 5. The file must be a regular file of at most 512 KiB, and not binary.
 
 `parse_repo_policy` reads the `.agentchat/policy.toml` subset (`max_mode`, `disable_auto_answer`, `extra_denied_globs`) and fails closed.

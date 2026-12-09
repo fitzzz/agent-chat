@@ -191,16 +191,16 @@ impl HttpModelClient {
             .await
             .map_err(|e| AnswerError::Inference(format!("request failed: {e}")))?;
         let status = resp.status();
-        let value: Value = resp
-            .json()
-            .await
-            .map_err(|e| AnswerError::Inference(format!("invalid JSON response: {e}")))?;
         if !status.is_success() {
             return Err(AnswerError::Inference(format!(
                 "model endpoint returned HTTP {}",
                 status.as_u16()
             )));
         }
+        let value: Value = resp
+            .json()
+            .await
+            .map_err(|e| AnswerError::Inference(format!("invalid JSON response: {e}")))?;
         Ok(value)
     }
 }

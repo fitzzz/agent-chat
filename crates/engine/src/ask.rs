@@ -18,6 +18,33 @@ use crate::pipeline::outbound::SendOutcome;
 /// Default number of inbox items returned.
 pub const DEFAULT_INBOX_LIMIT: usize = 20;
 
+/// RAII waiter registration ensuring `Ticket::waiting` is always decremented even on early return
+/// or future cancellation.
+struct WaitGuard<'a> {
+    engine: &'a Engine,
+    task: agentchat_protocol::TaskId,
+}
+
+impl<'a> WaitGuard<'a> {
+    fn enter(engine: &'a Engine, task: &agentchat_protocol::TaskId) -> Self {
+        if let Some(t) = engine.state().tickets.get_mut(task) {
+            t.waiting = t.waiting.saturating_add(1);
+        }
+        Self {
+            engine,
+            task: task.clone(),
+        }
+    }
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(t) = self.engine.state().tickets.get_mut(&self.task) {
+            t.waiting = t.waiting.saturating_sub(1);
+        }
+    }
+}
+
 fn matches_peer(share: &ReceivedShareRecord, query: &str) -> bool {
     let q = query.trim().to_lowercase();
     !q.is_empty()
@@ -95,6 +122,10 @@ impl Engine {
                 refs: params.refs.clone(),
             }),
         };
+        let wait_s = params
+            .wait_s
+            .unwrap_or(0)
+            .min(self.limits().inbox_wait_max_s);
         self.state().tickets.insert(
             task.clone(),
             Ticket {
@@ -116,43 +147,74 @@ impl Engine {
                 live_approved: false,
             },
         );
-        let outcome = self
-            .send_body(&share.owner, &share.grant, body, tainted)
-            .await;
-        let fail = |engine: &Self, state: TaskState, code: ReasonCode| {
-            engine.set_ticket_state(&task, state, Some(code));
-            AskResult {
-                ticket: task.clone(),
-                thread: thread.clone(),
-                state,
-                reply_text: None,
-                provenance: None,
-                reason: Some(code),
-            }
-        };
-        match outcome {
-            Ok(SendOutcome::Sent { .. }) => {}
-            Ok(SendOutcome::Held { .. }) => {
-                // Our own outgoing text tripped the DLP scanner: never sent.
-                return Ok(fail(self, TaskState::Rejected, ReasonCode::HeldForOwner));
-            }
-            Ok(SendOutcome::Blocked(code)) => return Ok(fail(self, TaskState::Rejected, code)),
-            Err(e) => {
-                self.set_ticket_state(&task, TaskState::Failed, Some(ReasonCode::Unavailable));
-                return Err(e);
-            }
-        }
+        // Register the inline waiter and persist `Submitted` BEFORE transmitting so a fast
+        // concurrent reply neither rings a spurious doorbell nor gets overwritten by `Submitted`.
+        let _wait_guard = (wait_s > 0).then(|| WaitGuard::enter(self, &task));
         let _ = self
             .inner
             .store
             .task_set(&task, TaskState::Submitted, None, None)
             .await;
-        let wait_s = params
-            .wait_s
-            .unwrap_or(0)
-            .min(self.limits().inbox_wait_max_s);
+        let outcome = self
+            .send_body(&share.owner, &share.grant, body, tainted)
+            .await;
+        match outcome {
+            Ok(SendOutcome::Sent { .. }) => {}
+            Ok(SendOutcome::Held { .. }) => {
+                // Our own outgoing text tripped the DLP scanner: never sent.
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(
+                        &task,
+                        TaskState::Rejected,
+                        Some(ReasonCode::HeldForOwner),
+                        None,
+                    )
+                    .await;
+                self.set_ticket_state(&task, TaskState::Rejected, Some(ReasonCode::HeldForOwner));
+                return Ok(AskResult {
+                    ticket: task,
+                    thread,
+                    state: TaskState::Rejected,
+                    reply_text: None,
+                    provenance: None,
+                    reason: Some(ReasonCode::HeldForOwner),
+                });
+            }
+            Ok(SendOutcome::Blocked(code)) => {
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(&task, TaskState::Rejected, Some(code), None)
+                    .await;
+                self.set_ticket_state(&task, TaskState::Rejected, Some(code));
+                return Ok(AskResult {
+                    ticket: task,
+                    thread,
+                    state: TaskState::Rejected,
+                    reply_text: None,
+                    provenance: None,
+                    reason: Some(code),
+                });
+            }
+            Err(e) => {
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(
+                        &task,
+                        TaskState::Failed,
+                        Some(ReasonCode::Unavailable),
+                        None,
+                    )
+                    .await;
+                self.set_ticket_state(&task, TaskState::Failed, Some(ReasonCode::Unavailable));
+                return Err(e);
+            }
+        }
         let ticket = if wait_s > 0 {
-            self.wait_ticket(&task, u64::from(wait_s) * 1_000).await
+            self.wait_settled(&task, u64::from(wait_s) * 1_000).await
         } else {
             self.ticket(&task)
         }
@@ -167,15 +229,11 @@ impl Engine {
         })
     }
 
-    /// Waits until the ticket leaves `Submitted`/`Working`, up to `timeout_ms`.
-    pub async fn wait_ticket(
+    async fn wait_settled(
         &self,
         task: &agentchat_protocol::TaskId,
         timeout_ms: u64,
     ) -> Option<Ticket> {
-        if let Some(t) = self.state().tickets.get_mut(task) {
-            t.waiting = t.waiting.saturating_add(1);
-        }
         let settled = |e: &Self| {
             e.state()
                 .tickets
@@ -183,11 +241,19 @@ impl Engine {
                 .cloned()
                 .filter(|t| !matches!(t.state, TaskState::Submitted | TaskState::Working))
         };
-        let result = self.wait_until(timeout_ms, settled).await;
-        if let Some(t) = self.state().tickets.get_mut(task) {
-            t.waiting = t.waiting.saturating_sub(1);
-        }
-        result.or_else(|| self.ticket(task))
+        self.wait_until(timeout_ms, settled)
+            .await
+            .or_else(|| self.ticket(task))
+    }
+
+    /// Waits until the ticket leaves `Submitted`/`Working`, up to `timeout_ms`.
+    pub async fn wait_ticket(
+        &self,
+        task: &agentchat_protocol::TaskId,
+        timeout_ms: u64,
+    ) -> Option<Ticket> {
+        let _guard = WaitGuard::enter(self, task);
+        self.wait_settled(task, timeout_ms).await
     }
 
     /// `mcp.reply`: the owner's live session answers a ticket it was explicitly given.
@@ -217,13 +283,24 @@ impl Engine {
             _ if caller.is_local_human() => {}
             _ => return Err(EngineError::Forbidden("reply not permitted".to_string())),
         }
+        let binding_generation = match &ticket.session {
+            Some(s) => self
+                .session_record(s)
+                .await
+                .map_or(0, |r| r.binding_generation),
+            None => 0,
+        };
+        let tainted = caller
+            .endpoint
+            .as_ref()
+            .is_some_and(|ep| self.active_lease(ep).is_some());
         let body = EnvelopeBody {
             thread: ticket.thread.clone(),
             task: ticket.task.clone(),
             seq: ticket.seq.saturating_add(1),
             hops: 0,
             target: ticket.session.clone(),
-            binding_generation: 0,
+            binding_generation,
             kind: BodyKind::Reply(Reply {
                 text: params.text,
                 refs: params.refs,
@@ -237,13 +314,13 @@ impl Engine {
                     as_of: self.now(),
                     needs_owner: false,
                     redactions: 0,
-                    binding_generation: 0,
+                    binding_generation,
                     sources: Vec::new(),
                 },
             }),
         };
         match self
-            .send_body(&ticket.peer, &ticket.grant, body, false)
+            .send_body(&ticket.peer, &ticket.grant, body, tainted)
             .await?
         {
             SendOutcome::Sent { redactions, .. } => {
@@ -284,12 +361,14 @@ impl Engine {
         let mut items = Vec::new();
         let mut keep = Vec::new();
         for entry in st.inbox.drain(..) {
-            let visible = match caller.kind {
-                ClientKind::McpShim => {
-                    caller.endpoint.is_some() && entry.endpoint == caller.endpoint
-                }
-                _ => true,
-            };
+            let note_ok = params.include_notes || !entry.is_note;
+            let visible = note_ok
+                && match caller.kind {
+                    ClientKind::McpShim => {
+                        caller.endpoint.is_some() && entry.endpoint == caller.endpoint
+                    }
+                    _ => true,
+                };
             if visible && items.len() < limit {
                 items.push(entry.item);
             } else {

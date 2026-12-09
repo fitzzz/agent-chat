@@ -5,7 +5,6 @@
 use std::time::Duration;
 
 use agentchat_ports::RingAttemptStatus;
-use agentchat_protocol::TaskState;
 use agentchat_server_contract::UpdateDeviceKeysRequest;
 use futures_util::StreamExt as _;
 use tokio_util::sync::CancellationToken;
@@ -39,11 +38,6 @@ impl Engine {
                     .store
                     .finish_ring_attempt(&attempt.id, RingAttemptStatus::Uncertain)
                     .await;
-                let _ = self
-                    .inner
-                    .store
-                    .task_set(&attempt.task, TaskState::DeliveryUncertain, None, None)
-                    .await;
                 self.mark_delivery_uncertain(&attempt.task).await;
                 report.uncertain_rings += 1;
             }
@@ -52,6 +46,8 @@ impl Engine {
         report.tampered_holds = self.restore_holds().await;
         report.restored_holds = self.state().holds.len().saturating_sub(before);
         self.load_owner_shares().await;
+        self.load_session_grants().await;
+        self.load_revoked_received().await;
         if let Ok(Some(url)) = self
             .inner
             .platform
@@ -89,6 +85,7 @@ impl Engine {
     pub async fn run_background_every(self, shutdown: CancellationToken, period: Duration) {
         let mut incoming = self.inner.link.incoming();
         let mut changes = self.inner.endpoints.changes();
+        let mut changes_open = true;
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         let mut n: u64 = 0;
         loop {
@@ -99,7 +96,10 @@ impl Engine {
                     Some(env) => { let _ = self.handle_incoming(env).await; }
                     None => break,
                 },
-                Some(_) = changes.next() => self.refresh_sessions_view().await,
+                item = changes.next(), if changes_open => match item {
+                    Some(_) => self.refresh_sessions_view().await,
+                    None => changes_open = false,
+                },
                 _ = tick.tick() => {
                     n = n.wrapping_add(1);
                     self.retry_outbox().await;

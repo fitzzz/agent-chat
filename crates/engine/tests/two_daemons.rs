@@ -1309,3 +1309,276 @@ async fn holds_survive_restart_via_mac_and_tampering_is_discarded() {
         .unwrap();
     assert!(alice.engine.pending_holds().is_empty());
 }
+
+#[tokio::test]
+async fn restored_hold_can_be_approved_live_and_replied_after_restart() {
+    let world = World::new();
+    let mut alice = world.node("Alice").await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, None).await;
+    alice
+        .engine
+        .allow_intent(&Node::shell(), &share.session, Intent::RequestAction)
+        .await
+        .unwrap();
+    let res = bob
+        .engine
+        .ask(&bob.me_mcp(), act(&share.title, "run billing check"))
+        .await
+        .unwrap();
+    assert!(eventually(2_000, || alice.engine.pending_holds().len() == 1).await);
+
+    // Restart Alice before she approves the hold.
+    let report = world.restart(&mut alice).await;
+    assert_eq!(report.restored_holds, 1);
+    let (hold, _, _) = alice.engine.pending_holds()[0].clone();
+    let out = alice
+        .engine
+        .decide(
+            &Node::popup(),
+            &hold,
+            OwnerDecision::ApproveLive,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        out,
+        DecideOutcome::RangLive {
+            delivered: true,
+            ..
+        }
+    ));
+    let reply = alice
+        .engine
+        .reply(
+            &alice.me_mcp(),
+            ReplyParams {
+                ticket: res.ticket.clone(),
+                text: "Billing check passed.".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.state, TaskState::Completed);
+    assert!(
+        eventually(2_000, || bob.engine.ticket(&res.ticket).unwrap().state
+            == TaskState::Completed)
+        .await
+    );
+    assert_eq!(
+        bob.engine
+            .ticket(&res.ticket)
+            .unwrap()
+            .reply_text
+            .as_deref(),
+        Some("Billing check passed.")
+    );
+}
+
+#[tokio::test]
+async fn revoke_share_after_restart_revokes_grants_and_persists_on_grantee() {
+    let world = World::new();
+    let mut alice = world.node("Alice").await;
+    let mut bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, None).await;
+    // Restart Alice so in-memory session_grants must come from durable storage.
+    world.restart(&mut alice).await;
+    alice
+        .engine
+        .revoke_share(&alice.me_mcp(), &share.session)
+        .await
+        .unwrap();
+    let grant = alice.store.grant(&share.grant).await.unwrap().unwrap();
+    assert!(grant.revoked, "grant must be revoked even after restart");
+    assert!(
+        eventually(2_000, || {
+            matches!(
+                futures_util::FutureExt::now_or_never(
+                    bob.engine
+                        .ask(&bob.me_mcp(), ask(&share.title, "still open?", 0))
+                ),
+                Some(Err(EngineError::NotFound(_)))
+            )
+        })
+        .await
+    );
+    // Restart Bob too: revocation must persist across Bob's restart.
+    world.restart(&mut bob).await;
+    assert!(matches!(
+        bob.engine
+            .ask(&bob.me_mcp(), ask(&share.title, "after restart?", 0))
+            .await,
+        Err(EngineError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn mcp_shim_cannot_widen_mode_via_share_session_and_for_participant_is_enforced_locally() {
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    let bob = world.node("Bob").await;
+    let eve = world.node("Eve").await;
+
+    // Restricted share link for Bob only; Eve tries to redeem it.
+    let shared = alice
+        .engine
+        .share_session(
+            &alice.me_mcp(),
+            agentchat_ipc_contract::ShareSessionParams {
+                for_participant: Some(bob.addr.participant.clone()),
+                title: Some("bob-only".into()),
+                mode: Some(AnsweringMode::AskMeFirst),
+                shared_paths: vec!["src".into()],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(shared.mode, AnsweringMode::AskMeFirst);
+
+    // Calling share_session again as an MCP shim MUST NOT widen AskMeFirst -> SharedContextOnly.
+    assert!(matches!(
+        alice
+            .engine
+            .share_session(
+                &alice.me_mcp(),
+                agentchat_ipc_contract::ShareSessionParams {
+                    for_participant: None,
+                    title: None,
+                    mode: Some(AnsweringMode::SharedContextOnly),
+                    shared_paths: vec![],
+                    ttl_s: None,
+                },
+            )
+            .await,
+        Err(EngineError::Forbidden(_))
+    ));
+    // Calling share_session with mode: None keeps existing AskMeFirst mode (never widens).
+    let kept = alice
+        .engine
+        .share_session(
+            &alice.me_mcp(),
+            agentchat_ipc_contract::ShareSessionParams {
+                for_participant: None,
+                title: None,
+                mode: None,
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept.mode, AnsweringMode::AskMeFirst);
+
+    // Eve attempts to redeem Bob's link: Alice rejects locally (Law L7).
+    let eve_open = eve.engine.open_share(&shared.share_url).await.unwrap();
+    assert!(
+        eve.engine
+            .wait_share_accepted(&eve_open.share, 300)
+            .await
+            .is_none()
+    );
+    assert!(
+        alice
+            .store
+            .get_pinned_device(&eve.addr)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Bob redeems cleanly.
+    let bob_open = bob.engine.open_share(&shared.share_url).await.unwrap();
+    assert!(
+        bob.engine
+            .wait_share_accepted(&bob_open.share, 3_000)
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn publish_note_enforces_outbound_dlp_and_inbox_include_notes_filters_informs() {
+    let world = World::new();
+    let cfg = DaemonConfig {
+        local_secrets: vec![named_secret("API_TOKEN", "tok-live-secret-99887766")],
+        ..DaemonConfig::default()
+    };
+    let alice = world.node_with("Alice", cfg, None, None).await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, None).await;
+
+    // Publishing a note with an exact local secret is refused (never persisted).
+    let err = alice
+        .engine
+        .publish_note(
+            &alice.me_mcp(),
+            &share.session,
+            "Auth".into(),
+            "Use tok-live-secret-99887766 in prod".into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EngineError::HeldForOwner(_)));
+    assert!(
+        alice
+            .store
+            .notes_for_share(&share.session)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Clean note succeeds.
+    let note = alice
+        .engine
+        .publish_note(
+            &alice.me_mcp(),
+            &share.session,
+            "Webhook".into(),
+            "Use event_id for idempotency.".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(note.title, "Webhook");
+    assert_eq!(
+        alice
+            .store
+            .notes_for_share(&share.session)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Inform messages stay filtered out of inbox unless `include_notes: true`.
+    bob.engine
+        .ask(
+            &bob.me_mcp(),
+            AskParams {
+                peer: share.title.clone(),
+                text: "FYI we bumped the webhook timeout to 10s.".into(),
+                intent: Intent::Inform,
+                thread: None,
+                refs: vec![],
+                wait_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(eventually(2_000, || alice.endpoints.note_count() == 1).await);
+    let without_notes = alice.engine.inbox(&alice.me_mcp(), &InboxParams::default());
+    assert!(without_notes.items.is_empty());
+    let with_notes = alice.engine.inbox(
+        &alice.me_mcp(),
+        &InboxParams {
+            limit: None,
+            include_notes: true,
+        },
+    );
+    assert_eq!(with_notes.items.len(), 1);
+    assert!(with_notes.items[0].framed_text.contains("webhook timeout"));
+}

@@ -6,22 +6,24 @@
 
 use std::sync::Arc;
 
+use agentchat_connector_api::DeliveryOutcome;
 use agentchat_crypto::Opened;
+use agentchat_ipc_contract::InboxItem;
 use agentchat_policy::{Cleared, HoldReason, InboundDelivery, QuietNoteKind, build_quiet_note};
 use agentchat_ports::{
     AnswerError, AnswerOutcome, AnswerScope, Answerer, EndpointId, GrepMatch, RepoFile, RepoReader,
     SharedSessionRecord,
 };
 use agentchat_protocol::{
-    AnsweredBy, AnsweringMode, BodyKind, ContentRef, EnvelopeBody, Provenance, ReasonCode, Reply,
-    SharedSessionId, TaskState,
+    AnsweredBy, AnsweringMode, BodyKind, ContentRef, EnvelopeBody, Intent, Provenance, ReasonCode,
+    Reply, SharedSessionId, TaskState,
 };
 use agentchat_server_contract::ActivityEventKind;
 use futures_util::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
 use crate::RepoAccess;
-use crate::engine::{AnswerJob, Engine};
+use crate::engine::{AnswerJob, Engine, InboxEntry};
 use crate::pipeline::outbound::SendOutcome;
 
 /// Mode 2 live-session snapshot budget requested from `Endpoints::context`.
@@ -122,6 +124,11 @@ impl Engine {
                 .await;
             return;
         };
+        if session.stopped {
+            self.reject_request(&delivery, ReasonCode::NotAuthorized)
+                .await;
+            return;
+        }
         let answerer: Option<Arc<dyn Answerer>> = self
             .inner
             .answerers
@@ -180,34 +187,50 @@ impl Engine {
         let result = match permit {
             None => None,
             Some(_permit) => {
-                let access = self.repo_access(&session);
-                let notes = self
+                // Re-check session generation before spending model tokens (closes brief race).
+                let pre_current = self
                     .inner
                     .store
-                    .notes_for_share(&session.id)
+                    .get_shared_session(&session.id)
                     .await
-                    .unwrap_or_default();
-                let context = if mode == AnsweringMode::ReadOnlySideHelper {
-                    self.inner
-                        .endpoints
-                        .context(&session.endpoint, SESSION_CONTEXT_MAX_BYTES)
-                        .await
-                        .ok()
-                } else {
+                    .ok()
+                    .flatten();
+                let pre_narrowed = pre_current.as_ref().is_none_or(|c| {
+                    c.stopped
+                        || (c.binding_generation != session.binding_generation && c.mode < mode)
+                });
+                if pre_narrowed || token.is_cancelled() {
                     None
-                };
-                let scope = AnswerScope {
-                    session: &session,
-                    repo: access.reader,
-                    notes: &notes,
-                    session_context: context.as_ref(),
-                    max_tool_calls: self.limits().side_helper_max_tool_calls,
-                    now: started,
-                };
-                tokio::select! {
-                    biased;
-                    () = token.cancelled() => None,
-                    r = answerer.answer(&delivery, scope) => Some(r),
+                } else {
+                    let access = self.repo_access(&session);
+                    let notes = self
+                        .inner
+                        .store
+                        .notes_for_share(&session.id)
+                        .await
+                        .unwrap_or_default();
+                    let context = if mode == AnsweringMode::ReadOnlySideHelper {
+                        self.inner
+                            .endpoints
+                            .context(&session.endpoint, SESSION_CONTEXT_MAX_BYTES)
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+                    let scope = AnswerScope {
+                        session: &session,
+                        repo: access.reader,
+                        notes: &notes,
+                        session_context: context.as_ref(),
+                        max_tool_calls: self.limits().side_helper_max_tool_calls,
+                        now: started,
+                    };
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => None,
+                        r = answerer.answer(&delivery, scope) => Some(r),
+                    }
                 }
             }
         };
@@ -378,7 +401,8 @@ impl Engine {
                         &from_display,
                         &session.title,
                     );
-                    self.emit_quiet_note(&session.endpoint, note).await;
+                    self.emit_quiet_note(&session.endpoint, delivery, &from_display, note)
+                        .await;
                 }
             }
             Ok(SendOutcome::Held { worst }) => {
@@ -406,10 +430,32 @@ impl Engine {
     async fn emit_quiet_note(
         &self,
         endpoint: &EndpointId,
+        delivery: &Cleared<InboundDelivery>,
+        from_display: &str,
         note: Cleared<agentchat_policy::QuietNote>,
     ) {
-        // Zero live interruption: a next-turn note, never a ring.
-        let _ = self.inner.endpoints.note(endpoint, note).await;
+        // Zero live interruption: a next-turn note, never a ring. If the harness cannot inject
+        // quiet notes natively, fall back to an inbox digest note (PLAN.md §8).
+        let rendered = note.get().render();
+        let outcome = self.inner.endpoints.note(endpoint, note).await;
+        if !matches!(
+            outcome,
+            Ok(DeliveryOutcome::Delivered { .. } | DeliveryOutcome::Queued)
+        ) {
+            let d = delivery.get();
+            self.state().inbox.push(InboxEntry {
+                endpoint: Some(endpoint.clone()),
+                item: InboxItem {
+                    ticket: d.body.task.clone(),
+                    thread: d.body.thread.clone(),
+                    from_display: from_display.to_string(),
+                    intent: Intent::Inform,
+                    framed_text: rendered,
+                    received_at: self.now(),
+                },
+                is_note: true,
+            });
+        }
         self.state().quiet_notes += 1;
         self.bump();
     }

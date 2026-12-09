@@ -11,13 +11,14 @@ use agentchat_platform_api::DaemonPlatform;
 use agentchat_policy::{Cleared, Doorbell, HeldRequest, HoldReason, Limits};
 use agentchat_ports::{
     Answerer, Clock, Directory, DirectoryError, EndpointId, Endpoints, Entropy, Link, LinkError,
-    RingAttemptStatus, SharedSessionRecord, Store, StoreError,
+    RingAttemptStatus, SharedNote, SharedSessionRecord, Store, StoreError,
 };
 use agentchat_protocol::{
-    AnsweringMode, DeviceAddr, DevicePublicKeys, EnvelopeId, GrantId, HoldId, Intent, Provenance,
-    ReasonCode, ShareId, SharedSessionId, TaskId, TaskState, ThreadId, Timestamp,
+    AnsweringMode, DeviceAddr, DevicePublicKeys, EnvelopeId, GrantId, HoldId, Intent,
+    ParticipantId, Provenance, ReasonCode, ShareId, SharedSessionId, TaskId, TaskState, ThreadId,
+    Timestamp, TrustLevel,
 };
-use agentchat_scanner::{PathPolicy, Scanner};
+use agentchat_scanner::{PathPolicy, Scanner, Severity};
 use agentchat_server_contract::ActivityEventKind;
 use agentchat_viewmodel::{
     ActivityItem, ApprovalCard, ConnectionState, DomainEvent, SessionRow, SharedState,
@@ -207,6 +208,7 @@ pub struct HoldEntry {
 pub struct InboxEntry {
     pub endpoint: Option<EndpointId>,
     pub item: InboxItem,
+    pub is_note: bool,
 }
 
 /// Time- and turn-bounded lease after an owner approves a live turn on a tainted request.
@@ -227,6 +229,7 @@ pub struct OwnerShare {
     pub mode: AnsweringMode,
     pub expires_at: Timestamp,
     pub single_use: bool,
+    pub for_participant: Option<ParticipantId>,
 }
 
 /// Grantee-side redemption awaiting the owner's `ShareAccept`.
@@ -714,13 +717,89 @@ impl Engine {
     }
 
     pub(crate) async fn peer_display(&self, addr: &DeviceAddr) -> (String, bool) {
+        let (display, verified, _) = self.peer_trust_label(addr).await;
+        (display, verified)
+    }
+
+    pub(crate) async fn peer_trust_label(&self, addr: &DeviceAddr) -> (String, bool, &'static str) {
         match self.inner.store.get_pinned_device(addr).await {
-            Ok(Some(p)) => (
-                p.display_name,
-                p.trust >= agentchat_protocol::TrustLevel::VerifiedByLink,
-            ),
-            _ => ("Unknown sender".to_string(), false),
+            Ok(Some(p)) => {
+                let label = match p.trust {
+                    TrustLevel::VerifiedInPerson => "verified_in_person",
+                    TrustLevel::VerifiedByLink => "verified_by_link",
+                    TrustLevel::DirectoryObserved => "directory_observed",
+                    TrustLevel::Unverified => "unverified",
+                };
+                (p.display_name, p.trust >= TrustLevel::VerifiedByLink, label)
+            }
+            _ => ("Unknown sender".to_string(), false, "unverified"),
         }
+    }
+
+    /// Publishes an owner note into a shared session's Mode 1/Mode 2 context. Always scanned by
+    /// the Outbound DLP Scanner first (PLAN.md §5.3): High/Critical findings are refused; Low
+    /// findings are redacted in place.
+    pub async fn publish_note(
+        &self,
+        caller: &Caller,
+        session_id: &SharedSessionId,
+        title: String,
+        body: String,
+    ) -> Result<SharedNote, EngineError> {
+        let session = self.session_record(session_id).await?;
+        if session.stopped {
+            return Err(EngineError::Invalid(
+                "session is no longer shared".to_string(),
+            ));
+        }
+        if caller.kind == ClientKind::McpShim {
+            if caller.endpoint.as_ref() != Some(&session.endpoint) {
+                return Err(EngineError::Forbidden(
+                    "agents may only publish notes to their own session".to_string(),
+                ));
+            }
+            if self.active_lease(&session.endpoint).is_some() {
+                return Err(EngineError::Forbidden(
+                    "publish_note is blocked during a tainted turn".to_string(),
+                ));
+            }
+        } else if !caller.is_local_human() {
+            return Err(EngineError::Forbidden(
+                "publish_note requires a local human or the session's agent".to_string(),
+            ));
+        }
+        let scan_field = |text: String| -> Result<(String, u32), EngineError> {
+            let report = self.inner.scanner.scan(&text);
+            match report.worst_severity() {
+                None => Ok((text, 0)),
+                Some(worst) if worst >= Severity::High => Err(EngineError::HeldForOwner(format!(
+                    "note contains a secret ({worst:?}) and was not published"
+                ))),
+                Some(_) => Ok(self.inner.scanner.redact(&text, &report)),
+            }
+        };
+        let (clean_title, r1) = scan_field(title)?;
+        let (clean_body, r2) = scan_field(body)?;
+        let redactions = r1.saturating_add(r2);
+        let note = SharedNote {
+            id: self.inner.ids.note(),
+            session: session.id.clone(),
+            title: clean_title,
+            body: clean_body,
+            created_at: self.now(),
+        };
+        self.inner.store.publish_note(&note).await?;
+        if redactions > 0 {
+            self.record_activity(
+                ActivityEventKind::RedactedOutbound,
+                "Redacted a note before publishing it to shared context.",
+                None,
+                redactions,
+                None,
+                Some(&session.id),
+            );
+        }
+        Ok(note)
     }
 
     /// Requests the engine to stop background work.

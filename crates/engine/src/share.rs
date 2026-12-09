@@ -14,7 +14,7 @@
 //! HKDF salt: the owner must seal the descriptor before the server assigns a `ShareId`, so both
 //! sides derive with `ShareId::from_ulid(shared_session.ulid())` (see ICR `WP3-002`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use agentchat_crypto::{
     derive_share_link_keys, open_share_descriptor, proofs_match, seal_share_descriptor,
@@ -25,9 +25,11 @@ use agentchat_policy::GrantSnapshot;
 use agentchat_ports::{PinnedPeerDevice, ReceivedShareRecord, SharedSessionRecord};
 use agentchat_protocol::{
     AnsweringMode, B64, BodyKind, Control, DevicePublicKeys, EnvelopeBody, EnvelopeHeader, GrantId,
-    Intent, ShareDescriptor, ShareId, ShareLink, ShareRole, SharedSessionId, Timestamp, TrustLevel,
+    Intent, ParticipantId, ReasonCode, ShareDescriptor, ShareId, ShareLink, ShareRole,
+    SharedSessionId, TaskState, Timestamp, TrustLevel,
 };
 use agentchat_server_contract::{CreateShareRequest, RedeemShareRequest, SharePublicMeta};
+use agentchat_viewmodel::DomainEvent;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{Caller, Engine, EngineError, OwnerShare, PendingRedeem};
@@ -36,6 +38,8 @@ use crate::rng::{EntropyRng, from_hex, to_hex};
 /// Default share-link lifetime.
 pub const DEFAULT_SHARE_TTL_S: u32 = 7 * 86_400;
 const SHARE_INDEX_KEY: &str = "agentchat/share-index";
+const SESSION_GRANTS_KEY: &str = "agentchat/session-grants";
+const REVOKED_RECEIVED_KEY: &str = "agentchat/revoked-received";
 
 /// Result of opening a `#fragment` share link on the grantee device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +61,8 @@ struct StoredOwnerShare {
     mode: AnsweringMode,
     expires_at: Timestamp,
     single_use: bool,
+    #[serde(default)]
+    for_participant: Option<ParticipantId>,
 }
 
 /// HKDF salt shared by owner and grantee (see module docs / ICR WP3-002).
@@ -81,13 +87,6 @@ impl Engine {
         let endpoint_id = caller.endpoint.clone().ok_or_else(|| {
             EngineError::Forbidden("no calling session is bound to this connection".to_string())
         })?;
-        let requested = params.mode.unwrap_or(AnsweringMode::SharedContextOnly);
-        if requested == AnsweringMode::ReadOnlySideHelper && !caller.is_local_human() {
-            return Err(EngineError::Forbidden(
-                "agents cannot select ReadOnlySideHelper; widen from the tray or a local prompt"
-                    .to_string(),
-            ));
-        }
         if self.active_lease(&endpoint_id).is_some() {
             return Err(EngineError::Forbidden(
                 "share_session is blocked during a tainted turn".to_string(),
@@ -109,6 +108,22 @@ impl Engine {
             .await?
             .into_iter()
             .find(|s| s.endpoint == endpoint_id && !s.stopped);
+        let prev_mode = existing.as_ref().map(|s| s.mode);
+        let requested = match (params.mode, prev_mode) {
+            (Some(m), _) => m,
+            (None, Some(cur)) => cur,
+            (None, None) => AnsweringMode::SharedContextOnly,
+        };
+        if !caller.is_local_human()
+            && ((requested == AnsweringMode::ReadOnlySideHelper
+                && prev_mode != Some(AnsweringMode::ReadOnlySideHelper))
+                || prev_mode.is_some_and(|cur| requested > cur))
+        {
+            return Err(EngineError::Forbidden(
+                "agents cannot select ReadOnlySideHelper or widen the answering mode; widen from the tray or a local prompt"
+                    .to_string(),
+            ));
+        }
         let mut session = existing.unwrap_or_else(|| SharedSessionRecord {
             id: self.inner.ids.session(),
             endpoint: endpoint_id.clone(),
@@ -141,8 +156,13 @@ impl Engine {
                 mode = mode.min(cap);
             }
         }
+        let narrowed = prev_mode.is_some_and(|cur| mode < cur);
         session.mode = mode;
         self.inner.store.put_shared_session(&session).await?;
+        if narrowed {
+            let _ = self.inner.store.set_mode(&session.id, mode).await;
+            self.cancel_jobs(&session.id, Some(mode));
+        }
 
         let mut k = [0u8; 32];
         self.inner.entropy.fill(&mut k);
@@ -192,6 +212,7 @@ impl Engine {
             mode,
             expires_at,
             single_use,
+            for_participant: params.for_participant.clone(),
         };
         self.persist_owner_share(&owner_share).await;
         {
@@ -231,6 +252,7 @@ impl Engine {
             mode: share.mode,
             expires_at: share.expires_at,
             single_use: share.single_use,
+            for_participant: share.for_participant.clone(),
         };
         if let Ok(json) = serde_json::to_vec(&stored) {
             let _ = secrets
@@ -286,8 +308,72 @@ impl Engine {
                     mode: stored.mode,
                     expires_at: stored.expires_at,
                     single_use: stored.single_use,
+                    for_participant: stored.for_participant,
                 },
             );
+        }
+    }
+
+    pub(crate) async fn persist_session_grants(&self) {
+        let map: BTreeMap<SharedSessionId, Vec<GrantId>> = self
+            .state()
+            .session_grants
+            .iter()
+            .map(|(s, gs)| (s.clone(), gs.iter().cloned().collect()))
+            .collect();
+        if let Ok(json) = serde_json::to_vec(&map) {
+            let _ = self
+                .inner
+                .platform
+                .secrets
+                .put(SESSION_GRANTS_KEY, &json)
+                .await;
+        }
+    }
+
+    pub(crate) async fn load_session_grants(&self) {
+        let Ok(Some(raw)) = self.inner.platform.secrets.get(SESSION_GRANTS_KEY).await else {
+            return;
+        };
+        let Ok(map) = serde_json::from_slice::<BTreeMap<SharedSessionId, Vec<GrantId>>>(&raw)
+        else {
+            return;
+        };
+        let mut st = self.state();
+        for (session, grants) in map {
+            let entry = st.session_grants.entry(session).or_default();
+            for g in grants {
+                entry.insert(g);
+            }
+        }
+    }
+
+    pub(crate) async fn mark_received_revoked(&self, grant: GrantId) {
+        let list: Vec<GrantId> = {
+            let mut st = self.state();
+            st.revoked_received.insert(grant);
+            st.revoked_received.iter().cloned().collect()
+        };
+        if let Ok(json) = serde_json::to_vec(&list) {
+            let _ = self
+                .inner
+                .platform
+                .secrets
+                .put(REVOKED_RECEIVED_KEY, &json)
+                .await;
+        }
+    }
+
+    pub(crate) async fn load_revoked_received(&self) {
+        let Ok(Some(raw)) = self.inner.platform.secrets.get(REVOKED_RECEIVED_KEY).await else {
+            return;
+        };
+        let Ok(list) = serde_json::from_slice::<Vec<GrantId>>(&raw) else {
+            return;
+        };
+        let mut st = self.state();
+        for g in list {
+            st.revoked_received.insert(g);
         }
     }
 
@@ -453,6 +539,15 @@ impl Engine {
         if body.target.as_ref() != Some(&owner_share.session) {
             return Err(EngineError::Invalid("share/session mismatch".to_string()));
         }
+        if owner_share
+            .for_participant
+            .as_ref()
+            .is_some_and(|expected| expected != &header.from.participant)
+        {
+            return Err(EngineError::Forbidden(
+                "share link is restricted to a different participant".to_string(),
+            ));
+        }
         let devices = self
             .inner
             .directory
@@ -503,6 +598,7 @@ impl Engine {
             .entry(owner_share.session.clone())
             .or_default()
             .insert(grant.id.clone());
+        self.persist_session_grants().await;
         if owner_share.single_use {
             self.forget_owner_share(share).await;
         }
@@ -612,6 +708,48 @@ impl Engine {
                 .set_mode(session_id, AnsweringMode::AskMeFirst)
                 .await;
             self.cancel_jobs(session_id, None);
+            let stale_holds: Vec<_> = {
+                let mut st = self.state();
+                let ids: Vec<_> = st
+                    .holds
+                    .iter()
+                    .filter(|(_, h)| h.session.as_ref() == Some(session_id))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                ids.into_iter()
+                    .filter_map(|id| st.holds.remove(&id).map(|entry| (id, entry)))
+                    .collect()
+            };
+            for (hold_id, entry) in stale_holds {
+                let _ = self.inner.store.hold_take(&hold_id).await;
+                self.inner
+                    .views
+                    .emit(&DomainEvent::HoldResolved { hold: hold_id });
+                let h = entry.held.get();
+                self.send_status(
+                    &h.from,
+                    &h.grant,
+                    &h.body,
+                    TaskState::Rejected,
+                    Some(ReasonCode::NotAuthorized),
+                )
+                .await;
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(
+                        &h.body.task,
+                        TaskState::Rejected,
+                        Some(ReasonCode::NotAuthorized),
+                        None,
+                    )
+                    .await;
+                self.set_ticket_state(
+                    &h.body.task,
+                    TaskState::Rejected,
+                    Some(ReasonCode::NotAuthorized),
+                );
+            }
             let (grants, shares) = {
                 let mut st = self.state();
                 (
@@ -619,6 +757,7 @@ impl Engine {
                     st.session_shares.remove(session_id).unwrap_or_default(),
                 )
             };
+            self.persist_session_grants().await;
             for share in shares {
                 let _ = self.inner.directory.revoke_share(&share).await;
                 self.forget_owner_share(&share).await;
@@ -655,7 +794,7 @@ impl Engine {
             .into_iter()
             .find(|r| &r.session == session_id)
             .ok_or_else(|| EngineError::NotFound(format!("session {session_id}")))?;
-        self.state().revoked_received.insert(received.grant);
+        self.mark_received_revoked(received.grant).await;
         self.bump();
         Ok(())
     }

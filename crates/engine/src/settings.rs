@@ -165,7 +165,12 @@ impl Engine {
                             .await;
                         continue;
                     };
-                    let Ok(session) = self.session_record(&payload.session).await else {
+                    let Some(session) = self
+                        .session_record(&payload.session)
+                        .await
+                        .ok()
+                        .filter(|s| !s.stopped)
+                    else {
                         let _ = self
                             .inner
                             .directory
@@ -205,13 +210,29 @@ impl Engine {
                             .await;
                         continue;
                     };
+                    let Some(session) = self
+                        .session_record(&payload.session)
+                        .await
+                        .ok()
+                        .filter(|s| !s.stopped)
+                    else {
+                        let _ = self
+                            .inner
+                            .directory
+                            .ack_setting_request(&req.id, false)
+                            .await;
+                        continue;
+                    };
                     self.queue_setting(
                         &req.id,
                         PendingSetting::AllowIntent {
                             session: payload.session,
                             intent: payload.intent,
                         },
-                        format!("Web request: allow {:?} requests", payload.intent),
+                        format!(
+                            "Web request: allow {:?} requests on {}",
+                            payload.intent, session.title
+                        ),
                     );
                 }
             }
@@ -246,28 +267,30 @@ impl Engine {
             .settings
             .remove(request_id)
             .ok_or_else(|| EngineError::NotFound(format!("setting request {request_id}")))?;
-        let mut applied = false;
-        if accept {
-            applied = match pending {
+        let apply_result = if accept {
+            match pending {
                 PendingSetting::WidenMode { session, mode } => self
                     .set_mode(caller, &session, mode, ChangeOrigin::Local)
                     .await
-                    .is_ok(),
-                PendingSetting::AllowIntent { session, intent } => {
-                    self.allow_intent(caller, &session, intent).await.is_ok()
-                }
-            };
-        }
+                    .map(|_| ()),
+                PendingSetting::AllowIntent { session, intent } => self
+                    .allow_intent(caller, &session, intent)
+                    .await
+                    .map(|_| ()),
+            }
+        } else {
+            Ok(())
+        };
         let _ = self
             .inner
             .directory
-            .ack_setting_request(request_id, accept && applied)
+            .ack_setting_request(request_id, accept && apply_result.is_ok())
             .await;
         self.inner.views.emit(&DomainEvent::SettingRequestResolved {
             request_id: request_id.to_string(),
         });
         self.bump();
-        Ok(())
+        apply_result
     }
 
     /// `view.dispatch`: typed intents from interchangeable views (zero business logic in views).
