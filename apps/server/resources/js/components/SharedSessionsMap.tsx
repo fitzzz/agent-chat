@@ -1,4 +1,4 @@
-import { router } from '@inertiajs/react';
+import { Link, router } from '@inertiajs/react';
 import { useEffect, useState } from 'react';
 import { MODE_DESCRIPTIONS, MODE_LABELS, MODE_ORDER } from '../shared';
 import type { AnsweringMode, ManagedSessionDto, SessionWebMetaDto } from '../types/contracts';
@@ -32,6 +32,13 @@ export function SharedSessionsMap({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const selectedSession = sessions.find((s) => s.id === selectedId) ?? null;
   const selectedMeta = selectedSession ? sessionMeta[selectedSession.id] : undefined;
+  const selectedPendingHolds = selectedSession
+    ? Math.max(
+        0,
+        (selectedMeta?.needs_you_count ?? 0) -
+          (selectedSession.pending_widening_request ? 1 : 0),
+      )
+    : 0;
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -185,6 +192,25 @@ export function SharedSessionsMap({
               <span>{selectedSession.device_name}</span>
               <span>{selectedSession.wakes_by_itself ? 'Wakes automatically' : 'Manual wake'}</span>
             </div>
+
+            {selectedPendingHolds > 0 && (
+              <section className="drawer-section">
+                <span className="micro">Waiting for you</span>
+                <div className="flash-banner" style={{ margin: 0 }}>
+                  <span>
+                    {selectedPendingHolds === 1
+                      ? `1 request is waiting on ${selectedSession.device_name}.`
+                      : `${selectedPendingHolds} requests are waiting on ${selectedSession.device_name}.`}{' '}
+                    Approve or decline from the Agent Chat tray on {selectedSession.device_name} (this web server never sees message text).
+                  </span>
+                </div>
+                <div className="btn-row">
+                  <Link href="/activity" className="btn secondary">
+                    View Activity
+                  </Link>
+                </div>
+              </section>
+            )}
 
             <section className="drawer-section">
               <span className="micro">Teammates with access</span>

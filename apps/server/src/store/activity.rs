@@ -120,6 +120,44 @@ struct SessionActivityCountRow {
     cnt: i64,
 }
 
+fn accumulate_counts(rows: &[SessionActivityCountRow]) -> HashMap<i64, SessionActivityCounts> {
+    let mut held_by_session: HashMap<i64, u32> = HashMap::new();
+    let mut resolved_by_session: HashMap<i64, u32> = HashMap::new();
+    let mut out: HashMap<i64, SessionActivityCounts> = HashMap::new();
+    for row in rows {
+        let entry = out.entry(row.shared_session_id).or_default();
+        let count = u32::try_from(row.cnt).unwrap_or(u32::MAX);
+        match row.kind.as_str() {
+            "auto_answered" => {
+                entry.answered = entry.answered.saturating_add(count);
+            }
+            "owner_approved" => {
+                entry.answered = entry.answered.saturating_add(count);
+                let r = resolved_by_session
+                    .entry(row.shared_session_id)
+                    .or_default();
+                *r = r.saturating_add(count);
+            }
+            "owner_declined" => {
+                let r = resolved_by_session
+                    .entry(row.shared_session_id)
+                    .or_default();
+                *r = r.saturating_add(count);
+            }
+            "held_for_owner" => {
+                let h = held_by_session.entry(row.shared_session_id).or_default();
+                *h = h.saturating_add(count);
+            }
+            _ => {}
+        }
+    }
+    for (sid, held) in held_by_session {
+        let resolved = resolved_by_session.get(&sid).copied().unwrap_or(0);
+        out.entry(sid).or_default().needs_you = held.saturating_sub(resolved);
+    }
+    out
+}
+
 /// Batched answered and held counts per session in one query (zero N+1).
 pub async fn counts_for_sessions(
     session_ids: &[i64],
@@ -134,21 +172,7 @@ pub async fn counts_for_sessions(
     )
     .select_as::<SessionActivityCountRow>()
     .await?;
-    let mut out: HashMap<i64, SessionActivityCounts> = HashMap::new();
-    for row in rows {
-        let entry = out.entry(row.shared_session_id).or_default();
-        let count = u32::try_from(row.cnt).unwrap_or(u32::MAX);
-        match row.kind.as_str() {
-            "auto_answered" | "owner_approved" => {
-                entry.answered = entry.answered.saturating_add(count);
-            }
-            "held_for_owner" => {
-                entry.needs_you = entry.needs_you.saturating_add(count);
-            }
-            _ => {}
-        }
-    }
-    Ok(out)
+    Ok(accumulate_counts(&rows))
 }
 
 #[cfg(test)]
@@ -163,5 +187,41 @@ mod tests {
         assert!(!is_outcome_token("Answered"));
         assert!(!is_outcome_token("the secret plan is"));
         assert!(!is_outcome_token(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn needs_you_clears_once_holds_are_approved_or_declined() {
+        let rows = vec![
+            SessionActivityCountRow {
+                shared_session_id: 1,
+                kind: "held_for_owner".to_string(),
+                cnt: 2,
+            },
+            SessionActivityCountRow {
+                shared_session_id: 1,
+                kind: "owner_approved".to_string(),
+                cnt: 2,
+            },
+            SessionActivityCountRow {
+                shared_session_id: 2,
+                kind: "held_for_owner".to_string(),
+                cnt: 3,
+            },
+            SessionActivityCountRow {
+                shared_session_id: 2,
+                kind: "owner_approved".to_string(),
+                cnt: 1,
+            },
+            SessionActivityCountRow {
+                shared_session_id: 2,
+                kind: "owner_declined".to_string(),
+                cnt: 1,
+            },
+        ];
+        let counts = accumulate_counts(&rows);
+        assert_eq!(counts[&1].answered, 2);
+        assert_eq!(counts[&1].needs_you, 0);
+        assert_eq!(counts[&2].answered, 1);
+        assert_eq!(counts[&2].needs_you, 1);
     }
 }
