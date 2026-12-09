@@ -15,6 +15,10 @@ pub mod spawn;
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use agentchat_connector_api::{
@@ -41,6 +45,10 @@ pub use crate::spawn::ScrubbedSpawner;
 
 /// Connector id of the honest pull-only floor endpoint bound to unknown MCP clients.
 pub const MCP_BASELINE_ID: &str = "mcp-baseline";
+/// File under `state_dir` persisting the compat-feed high-water mark and active step-downs.
+pub const COMPAT_FEED_STATE_FILE: &str = "compat-feed.json";
+const COMPAT_FEED_STATE_SCHEMA: u16 = 1;
+static COMPAT_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Capabilities a declarative descriptor connector may ever claim (no context, no forks).
 pub const DESCRIPTOR_CEILING: [Capability; 5] = [
@@ -80,7 +88,10 @@ impl Clock for SystemClock {
 
 enum Origin {
     Factory(Arc<dyn ConnectorFactory>),
-    Plugin(PluginTrust),
+    Plugin {
+        trust: PluginTrust,
+        staged_program: PathBuf,
+    },
 }
 
 struct Slot {
@@ -126,6 +137,85 @@ impl Slot {
 struct FeedState {
     last_sequence: Option<u64>,
     entries: Vec<agentchat_connector_api::CompatEntry>,
+    step_downs: BTreeMap<String, StepDown>,
+    harness_versions: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PersistedCompatFeed {
+    schema: u16,
+    last_sequence: Option<u64>,
+    #[serde(default)]
+    entries: Vec<agentchat_connector_api::CompatEntry>,
+    #[serde(default)]
+    step_downs: BTreeMap<String, StepDown>,
+    #[serde(default)]
+    harness_versions: BTreeMap<String, String>,
+}
+
+fn load_persisted_compat_feed(state_dir: &Path) -> PersistedCompatFeed {
+    let path = state_dir.join(COMPAT_FEED_STATE_FILE);
+    let raw = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return PersistedCompatFeed::default();
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "failed reading persisted compat feed state");
+            return PersistedCompatFeed::default();
+        }
+    };
+    match serde_json::from_slice::<PersistedCompatFeed>(&raw) {
+        Ok(state) if state.schema == COMPAT_FEED_STATE_SCHEMA => state,
+        Ok(state) => {
+            tracing::warn!(
+                path = %path.display(),
+                schema = state.schema,
+                "unsupported persisted compat feed schema; ignoring"
+            );
+            PersistedCompatFeed::default()
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "corrupt persisted compat feed state; ignoring");
+            PersistedCompatFeed::default()
+        }
+    }
+}
+
+fn save_persisted_compat_feed(
+    state_dir: &Path,
+    state: &PersistedCompatFeed,
+) -> Result<(), ConnectorError> {
+    std::fs::create_dir_all(state_dir)
+        .map_err(|e| ConnectorError::Io(format!("create state dir for compat feed: {e}")))?;
+    let payload = serde_json::to_vec_pretty(state)
+        .map_err(|e| ConnectorError::Io(format!("serialize compat feed state: {e}")))?;
+    let target = state_dir.join(COMPAT_FEED_STATE_FILE);
+    let nonce = COMPAT_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = state_dir.join(format!(".compat-feed-{}-{nonce}.tmp", std::process::id()));
+    let write_res = (|| -> Result<(), ConnectorError> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| ConnectorError::Io(format!("create compat feed temp file: {e}")))?;
+        file.write_all(&payload)
+            .map_err(|e| ConnectorError::Io(format!("write compat feed state: {e}")))?;
+        file.sync_all()
+            .map_err(|e| ConnectorError::Io(format!("sync compat feed state: {e}")))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ConnectorError::Io(format!(
+            "commit compat feed state: {err}"
+        )));
+    }
+    Ok(())
 }
 
 /// The connector host behind `ports::Endpoints`.
@@ -137,6 +227,7 @@ pub struct ConnectorHost {
     graph: RwLock<SessionGraph>,
     baseline: Mutex<BTreeMap<EndpointId, EndpointSummary>>,
     feed: Mutex<FeedState>,
+    feed_apply_lock: tokio::sync::Mutex<()>,
     changes: broadcast::Sender<EndpointId>,
     anon_counter: Mutex<u64>,
 }
@@ -175,14 +266,29 @@ impl ConnectorHost {
         feed_keys: Vec<[u8; 32]>,
     ) -> Self {
         let os = env.platform.os;
+        let persisted = load_persisted_compat_feed(&env.state_dir);
         let mut slots = Vec::new();
         for factory in factories {
             let factory: Arc<dyn ConnectorFactory> = Arc::from(factory);
             let base = factory.default_manifest();
+            let harness_version = persisted.harness_versions.get(&base.id).cloned();
+            let step_down = persisted
+                .step_downs
+                .get(&base.id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    compat::step_down_for(
+                        &persisted.entries,
+                        &base.id,
+                        harness_version.as_deref(),
+                        os,
+                    )
+                });
             let mut effective = base.clone();
-            effective
-                .rungs
-                .retain(|r| r.supported_oses.is_empty() || r.supported_oses.contains(&os));
+            effective.rungs.retain(|r| {
+                !step_down.disabled_rungs.contains(&r.id)
+                    && (r.supported_oses.is_empty() || r.supported_oses.contains(&os))
+            });
             match factory.create(effective, env.clone()) {
                 Ok(instance) => {
                     let ceiling = instance.capability_ceiling();
@@ -193,8 +299,8 @@ impl ConnectorHost {
                         base,
                         ceiling,
                         instance,
-                        harness_version: None,
-                        step_down: StepDown::default(),
+                        harness_version,
+                        step_down,
                     });
                 }
                 Err(e) => {
@@ -210,7 +316,13 @@ impl ConnectorHost {
             slots: RwLock::new(slots),
             graph: RwLock::new(SessionGraph::default()),
             baseline: Mutex::new(BTreeMap::new()),
-            feed: Mutex::new(FeedState::default()),
+            feed: Mutex::new(FeedState {
+                last_sequence: persisted.last_sequence,
+                entries: persisted.entries,
+                step_downs: persisted.step_downs,
+                harness_versions: persisted.harness_versions,
+            }),
+            feed_apply_lock: tokio::sync::Mutex::new(()),
             changes,
             anon_counter: Mutex::new(0),
         }
@@ -261,10 +373,15 @@ impl ConnectorHost {
     ) -> Result<Arc<dyn Connector>, ConnectorError> {
         match &slot.origin {
             Origin::Factory(f) => f.create(manifest, self.env.clone()),
-            Origin::Plugin(trust) => Ok(Arc::new(ProcessPluginConnector::new(
+            Origin::Plugin {
+                trust,
+                staged_program,
+            } => Ok(Arc::new(ProcessPluginConnector::with_verified_program(
                 manifest,
                 trust.ceiling.clone(),
                 self.env.spawner.clone(),
+                staged_program.clone(),
+                trust.exe_fingerprint,
             )?)),
         }
     }
@@ -380,11 +497,15 @@ impl ConnectorHost {
     }
 
     /// Verifies a signed `index.json` + `index.sig` pair, then applies it (channel 1).
+    ///
+    /// Serialized end-to-end with `apply_compat_feed` so concurrent callers cannot race on
+    /// sequence validation, harness probing, or disk commit.
     pub async fn apply_signed_compat_feed(
         &self,
         index_json: &[u8],
         signature: &[u8],
     ) -> Result<VerifiedCompatFeed, ConnectorError> {
+        let guard = self.feed_apply_lock.lock().await;
         let last = lock(&self.feed).last_sequence;
         let feed = verify_feed(
             index_json,
@@ -394,8 +515,117 @@ impl ConnectorHost {
             last,
         )
         .map_err(|e| ConnectorError::InvalidManifest(format!("compat feed rejected: {e}")))?;
-        self.apply_compat_feed(&feed).await?;
+        self.apply_compat_feed_locked(&guard, &feed).await?;
         Ok(feed)
+    }
+
+    async fn apply_compat_feed_locked(
+        &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        feed: &VerifiedCompatFeed,
+    ) -> Result<(), ConnectorError> {
+        {
+            let state = lock(&self.feed);
+            compat::check_freshness(feed, self.clock.now(), state.last_sequence).map_err(|e| {
+                ConnectorError::InvalidManifest(format!("compat feed rejected: {e}"))
+            })?;
+        }
+        // Learn harness versions where unknown (needed for precise range matching).
+        let unknown: Vec<(String, Arc<dyn Connector>)> = read(&self.slots)
+            .iter()
+            .filter(|s| s.harness_version.is_none())
+            .map(|s| (s.id.clone(), s.instance.clone()))
+            .collect();
+        let mut learned = BTreeMap::new();
+        for (id, inst) in unknown {
+            if let Ok(report) = inst.probe().await
+                && let Some(v) = report.harness_version
+            {
+                learned.insert(id, v);
+            }
+        }
+
+        // Compute the new step-downs and build the persisted state before mutating live slots.
+        let mut persisted = {
+            let state = lock(&self.feed);
+            PersistedCompatFeed {
+                schema: COMPAT_FEED_STATE_SCHEMA,
+                last_sequence: Some(feed.sequence),
+                entries: feed.entries.clone(),
+                step_downs: state.step_downs.clone(),
+                harness_versions: state.harness_versions.clone(),
+            }
+        };
+        let planned: Vec<(String, Option<String>, StepDown)> = {
+            let slots = read(&self.slots);
+            slots
+                .iter()
+                .map(|slot| {
+                    let version = slot
+                        .harness_version
+                        .clone()
+                        .or_else(|| learned.get(&slot.id).cloned());
+                    let step = compat::step_down_for(
+                        &feed.entries,
+                        &slot.id,
+                        version.as_deref(),
+                        self.env.platform.os,
+                    );
+                    (slot.id.clone(), version, step)
+                })
+                .collect()
+        };
+        for (id, version, step) in &planned {
+            if let Some(v) = version {
+                persisted.harness_versions.insert(id.clone(), v.clone());
+            }
+            if *step == StepDown::default() {
+                persisted.step_downs.remove(id);
+            } else {
+                persisted.step_downs.insert(id.clone(), step.clone());
+            }
+        }
+        save_persisted_compat_feed(&self.env.state_dir, &persisted)?;
+
+        let mut rebuild_disabled = false;
+        {
+            let mut slots = write(&self.slots);
+            for (id, version, step) in planned {
+                let Some(slot) = slots.iter_mut().find(|s| s.id == id) else {
+                    continue;
+                };
+                if version.is_some() {
+                    slot.harness_version = version;
+                }
+                if step != slot.step_down {
+                    slot.step_down = step;
+                    let effective = slot.effective_manifest(self.env.platform.os);
+                    match self.instantiate(slot, effective) {
+                        Ok(inst) => slot.instance = inst,
+                        Err(e) => {
+                            tracing::warn!(connector = %slot.id, error = %e, "step-down rebuild failed; disabling connector");
+                            slot.step_down.disable_connector = true;
+                            persisted
+                                .step_downs
+                                .insert(slot.id.clone(), slot.step_down.clone());
+                            rebuild_disabled = true;
+                        }
+                    }
+                }
+            }
+        }
+        if rebuild_disabled {
+            let _ = save_persisted_compat_feed(&self.env.state_dir, &persisted);
+        }
+        {
+            let mut state = lock(&self.feed);
+            state.last_sequence = persisted.last_sequence;
+            state.entries = persisted.entries;
+            state.step_downs = persisted.step_downs;
+            state.harness_versions = persisted.harness_versions;
+        }
+        self.refresh().await;
+        Ok(())
     }
 
     /// Channel 2: verifies, ceiling-checks, swaps in, probes, and auto-rolls-back a signed
@@ -496,7 +726,9 @@ impl ConnectorHost {
     /// Channel 3: registers a locally trusted out-of-process `connector-rpc` plugin.
     ///
     /// Requires the publisher's signature over the manifest TOML and the exact executable
-    /// fingerprint the human pinned; capabilities are clamped to the human-confirmed ceiling.
+    /// fingerprint the human pinned; stages `exe_bytes` into an immutable content-addressed path
+    /// under `state_dir/plugins/` and executes ONLY that verified binary (never resolving via
+    /// `PATH`); capabilities are clamped to the human-confirmed ceiling.
     pub fn add_process_plugin(
         &self,
         manifest_toml: &str,
@@ -513,11 +745,6 @@ impl ConnectorHost {
         .map_err(|_| {
             ConnectorError::InvalidManifest("plugin publisher signature invalid".to_string())
         })?;
-        if exe_fingerprint(exe_bytes) != trust.exe_fingerprint {
-            return Err(ConnectorError::InvalidManifest(
-                "plugin executable does not match the pinned fingerprint".to_string(),
-            ));
-        }
         let m = manifest::parse_manifest(manifest_toml)?;
         if !matches!(m.runtime, Runtime::Process { .. }) {
             return Err(ConnectorError::InvalidManifest(
@@ -525,6 +752,26 @@ impl ConnectorHost {
             ));
         }
         manifest::check_ceiling(&m, &trust.ceiling, &manifest::door_ceiling(&m))?;
+        let staged_program = plugin::stage_verified_executable(
+            &self.env.state_dir,
+            self.env.platform.os,
+            exe_bytes,
+            trust.exe_fingerprint,
+        )?;
+        let (harness_version, step_down) = {
+            let feed = lock(&self.feed);
+            let hv = feed.harness_versions.get(&m.id).cloned();
+            let sd = feed.step_downs.get(&m.id).cloned().unwrap_or_else(|| {
+                compat::step_down_for(&feed.entries, &m.id, hv.as_deref(), self.env.platform.os)
+            });
+            (hv, sd)
+        };
+        let mut effective = m.clone();
+        let os = self.env.platform.os;
+        effective.rungs.retain(|r| {
+            !step_down.disabled_rungs.contains(&r.id)
+                && (r.supported_oses.is_empty() || r.supported_oses.contains(&os))
+        });
         let mut slots = write(&self.slots);
         if slots.iter().any(|s| s.id == m.id) {
             return Err(ConnectorError::InvalidManifest(format!(
@@ -532,20 +779,25 @@ impl ConnectorHost {
                 m.id
             )));
         }
-        let instance: Arc<dyn Connector> = Arc::new(ProcessPluginConnector::new(
-            m.clone(),
+        let instance: Arc<dyn Connector> = Arc::new(ProcessPluginConnector::with_verified_program(
+            effective,
             trust.ceiling.clone(),
             self.env.spawner.clone(),
+            staged_program.clone(),
+            trust.exe_fingerprint,
         )?);
         slots.push(Slot {
             id: m.id.clone(),
             doors: manifest::door_ceiling(&m),
             ceiling: instance.capability_ceiling(),
-            origin: Origin::Plugin(trust),
+            origin: Origin::Plugin {
+                trust,
+                staged_program,
+            },
             base: m,
             instance,
-            harness_version: None,
-            step_down: StepDown::default(),
+            harness_version,
+            step_down,
         });
         Ok(())
     }
@@ -556,8 +808,22 @@ impl ConnectorHost {
         let ceiling: BTreeSet<Capability> = DESCRIPTOR_CEILING.into_iter().collect();
         let doors: BTreeSet<DoorKind> = DESCRIPTOR_DOORS.into_iter().collect();
         manifest::check_ceiling(&m, &ceiling, &doors)?;
+        let (harness_version, step_down) = {
+            let feed = lock(&self.feed);
+            let hv = feed.harness_versions.get(&m.id).cloned();
+            let sd = feed.step_downs.get(&m.id).cloned().unwrap_or_else(|| {
+                compat::step_down_for(&feed.entries, &m.id, hv.as_deref(), self.env.platform.os)
+            });
+            (hv, sd)
+        };
+        let mut effective = m.clone();
+        let os = self.env.platform.os;
+        effective.rungs.retain(|r| {
+            !step_down.disabled_rungs.contains(&r.id)
+                && (r.supported_oses.is_empty() || r.supported_oses.contains(&os))
+        });
         let factory: Arc<dyn ConnectorFactory> = Arc::new(doors::DescriptorFactory::new(m.clone()));
-        let instance = factory.create(m.clone(), self.env.clone())?;
+        let instance = factory.create(effective, self.env.clone())?;
         let mut slots = write(&self.slots);
         if slots.iter().any(|s| s.id == m.id) {
             return Err(ConnectorError::InvalidManifest(format!(
@@ -572,8 +838,8 @@ impl ConnectorHost {
             origin: Origin::Factory(factory),
             base: m,
             instance,
-            harness_version: None,
-            step_down: StepDown::default(),
+            harness_version,
+            step_down,
         });
         Ok(())
     }
@@ -617,12 +883,35 @@ impl ConnectorHost {
         mode: RingMode,
     ) -> DeliveryOutcome {
         // 1. Host guard first (Herdr `blocked` / 60 s human draft) — never ring past it.
-        if let Some(guard) = &ep.guard
-            && let Some(inst) = self.instance(&guard.connector_id)
-            && let Ok(state) = inst.state(&guard.native_id).await
-            && matches!(state, SessionState::Blocked | SessionState::HumanDrafting)
-        {
-            return DeliveryOutcome::Refused { state };
+        // Fail closed when the enclosing host guard is unavailable, errors, or reports `Unknown`.
+        if let Some(guard) = &ep.guard {
+            let Some(inst) = self.instance(&guard.connector_id) else {
+                tracing::debug!(
+                    connector = %guard.connector_id,
+                    "enclosing host guard unavailable; refusing live ring"
+                );
+                return DeliveryOutcome::Refused {
+                    state: SessionState::Unknown,
+                };
+            };
+            match inst.state(&guard.native_id).await {
+                Ok(SessionState::Idle | SessionState::Busy) => {}
+                Ok(
+                    state @ (SessionState::Blocked
+                    | SessionState::HumanDrafting
+                    | SessionState::Unknown),
+                ) => return DeliveryOutcome::Refused { state },
+                Err(e) => {
+                    tracing::debug!(
+                        connector = %guard.connector_id,
+                        error = %e,
+                        "enclosing host guard state probe failed; refusing live ring"
+                    );
+                    return DeliveryOutcome::Refused {
+                        state: SessionState::Unknown,
+                    };
+                }
+            }
         }
         // 2. Walk the merged ladder.
         let mut last_refusal: Option<DeliveryOutcome> = None;
@@ -760,60 +1049,11 @@ impl Endpoints for ConnectorHost {
     }
 
     /// Applies a verified, strictly step-down feed: monotonic sequence + expiry are re-checked,
-    /// then each connector's rungs are disabled ONLY for the matching version range / OS.
+    /// then each connector's rungs are disabled ONLY for the matching version range / OS and
+    /// persisted to `state_dir/compat-feed.json`.
     async fn apply_compat_feed(&self, feed: &VerifiedCompatFeed) -> Result<(), ConnectorError> {
-        {
-            let state = lock(&self.feed);
-            compat::check_freshness(feed, self.clock.now(), state.last_sequence).map_err(|e| {
-                ConnectorError::InvalidManifest(format!("compat feed rejected: {e}"))
-            })?;
-        }
-        // Learn harness versions where unknown (needed for precise range matching).
-        let unknown: Vec<(String, Arc<dyn Connector>)> = read(&self.slots)
-            .iter()
-            .filter(|s| s.harness_version.is_none())
-            .map(|s| (s.id.clone(), s.instance.clone()))
-            .collect();
-        let mut learned = BTreeMap::new();
-        for (id, inst) in unknown {
-            if let Ok(report) = inst.probe().await
-                && let Some(v) = report.harness_version
-            {
-                learned.insert(id, v);
-            }
-        }
-        {
-            let mut slots = write(&self.slots);
-            for idx in 0..slots.len() {
-                if let Some(v) = learned.remove(&slots[idx].id) {
-                    slots[idx].harness_version = Some(v);
-                }
-                let step = compat::step_down_for(
-                    &feed.entries,
-                    &slots[idx].id,
-                    slots[idx].harness_version.as_deref(),
-                    self.env.platform.os,
-                );
-                if step != slots[idx].step_down {
-                    slots[idx].step_down = step;
-                    let effective = slots[idx].effective_manifest(self.env.platform.os);
-                    match self.instantiate(&slots[idx], effective) {
-                        Ok(inst) => slots[idx].instance = inst,
-                        Err(e) => {
-                            tracing::warn!(connector = %slots[idx].id, error = %e, "step-down rebuild failed; disabling connector");
-                            slots[idx].step_down.disable_connector = true;
-                        }
-                    }
-                }
-            }
-        }
-        {
-            let mut state = lock(&self.feed);
-            state.last_sequence = Some(feed.sequence);
-            state.entries.clone_from(&feed.entries);
-        }
-        self.refresh().await;
-        Ok(())
+        let guard = self.feed_apply_lock.lock().await;
+        self.apply_compat_feed_locked(&guard, feed).await
     }
 
     fn changes(&self) -> BoxStream<'static, EndpointId> {

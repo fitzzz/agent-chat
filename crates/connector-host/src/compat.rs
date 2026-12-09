@@ -116,7 +116,7 @@ pub fn parse_harness_version(raw: &str) -> Option<Version> {
 }
 
 /// What a compat feed demands of one connector on this machine.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StepDown {
     pub disable_connector: bool,
     pub disabled_rungs: Vec<String>,

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentchat_connector_api::{ConnectorEnv, SpawnPort};
 use agentchat_crypto::{DeviceKeys, DeviceSecret, open_envelope, seal_envelope};
@@ -129,8 +130,16 @@ pub struct TestEnv {
     pub spawner: Arc<FakeSpawner>,
 }
 
+static TEST_ENV_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 pub fn test_env() -> TestEnv {
-    let platform = fake_daemon_platform(std::env::temp_dir().join("agentchat-connector-host-test"));
+    let id = TEST_ENV_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let state_dir = std::env::temp_dir().join(format!(
+        "agentchat-connector-host-test-{}-{id}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let platform = fake_daemon_platform(state_dir.clone());
     let processes = Arc::new(FakeProcessInspector::default());
     let spawner = Arc::new(FakeSpawner::default());
     let env = ConnectorEnv {
@@ -138,7 +147,7 @@ pub fn test_env() -> TestEnv {
         processes: processes.clone(),
         ipc: platform.ipc,
         spawner: spawner.clone() as Arc<dyn SpawnPort>,
-        state_dir: std::env::temp_dir().join("agentchat-connector-host-test"),
+        state_dir,
     };
     TestEnv {
         env,

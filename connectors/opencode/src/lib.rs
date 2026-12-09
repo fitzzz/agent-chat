@@ -156,15 +156,21 @@ pub fn normalize_route(path: &str) -> String {
         .join("/")
 }
 
-/// Maps an OpenCode session status object (sessions absent from `/session/status` are idle).
+/// Maps an OpenCode session status object:
+/// - `None` (absent from `/session/status`) maps to `SessionState::Idle`;
+/// - present objects with missing, non-string, or unrecognized `type` fail closed to
+///   `SessionState::Unknown`.
 #[must_use]
 pub fn map_status(status: Option<&Value>) -> SessionState {
-    match status.and_then(|s| s.get("type")).and_then(Value::as_str) {
-        None | Some("idle") => SessionState::Idle,
+    let Some(status) = status else {
+        return SessionState::Idle;
+    };
+    match status.get("type").and_then(Value::as_str) {
+        Some("idle") => SessionState::Idle,
         Some("busy" | "retry") => SessionState::Busy,
         Some("permission") => SessionState::Blocked,
         Some("input") => SessionState::HumanDrafting,
-        Some(_) => SessionState::Unknown,
+        None | Some(_) => SessionState::Unknown,
     }
 }
 
@@ -269,13 +275,13 @@ impl OpenCodeConnector {
         }
         let state = map_status(self.statuses().await?.get(&session.0));
         match state {
-            SessionState::Blocked | SessionState::HumanDrafting => {
+            SessionState::Blocked | SessionState::HumanDrafting | SessionState::Unknown => {
                 return Ok(DeliveryOutcome::Refused { state });
             }
             SessionState::Busy if options.mode == RingMode::IdleOnly => {
                 return Ok(DeliveryOutcome::Refused { state });
             }
-            _ => {}
+            SessionState::Idle | SessionState::Busy => {}
         }
         match self.prompt(session, &doorbell.render(), false).await {
             Ok(_) if state == SessionState::Busy => Ok(DeliveryOutcome::Queued),
@@ -722,5 +728,82 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn map_status_fails_closed_on_malformed_or_unknown_objects() {
+        assert_eq!(map_status(None), SessionState::Idle);
+        assert_eq!(
+            map_status(Some(&json!({"type": "idle"}))),
+            SessionState::Idle
+        );
+        assert_eq!(
+            map_status(Some(&json!({"type": "busy"}))),
+            SessionState::Busy
+        );
+        assert_eq!(
+            map_status(Some(&json!({"type": "retry"}))),
+            SessionState::Busy
+        );
+        assert_eq!(
+            map_status(Some(&json!({"type": "permission"}))),
+            SessionState::Blocked
+        );
+        assert_eq!(
+            map_status(Some(&json!({"type": "input"}))),
+            SessionState::HumanDrafting
+        );
+        for malformed in [
+            json!({}),
+            json!({"type": null}),
+            json!({"type": 42}),
+            json!({"type": "unexpected"}),
+            json!("idle"),
+            Value::Null,
+        ] {
+            assert_eq!(
+                map_status(Some(&malformed)),
+                SessionState::Unknown,
+                "present malformed status {malformed} must fail closed to Unknown"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ring_refuses_malformed_session_status_without_posting() {
+        for status_entry in [r#"{}"#, r#"{"type":"mystery"}"#, r#"{"type":123}"#] {
+            let script = crate::harness::replay::ReplayScript::parse(&format!(
+                r#"{{"scenario":"malformed","op":"ring","session":"ses_1","expect":{{"outcome":"refused","state":"unknown"}}}}
+{{"door":"http","method":"GET /doc","params":{{}},"result":{{"openapi":"3.1.0","paths":{{"/session":{{}},"/session/status":{{}},"/session/{{sessionID}}/message":{{}},"/session/{{sessionID}}/prompt_async":{{}}}}}}}}
+{{"door":"http","method":"GET /session/status","params":{{}},"result":{{"ses_1":{status_entry}}}}}"#
+            ))
+            .unwrap();
+            let replay = Replay::new(script);
+            let c = OpenCodeConnector::with_door(
+                bundled_manifest().unwrap(),
+                Arc::new(ReplayDoor::new(replay.clone(), "http")),
+            );
+            let outcome = c
+                .ring_doorbell(
+                    &NativeSessionId("ses_1".into()),
+                    &doorbell(),
+                    RingOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome,
+                DeliveryOutcome::Refused {
+                    state: SessionState::Unknown
+                }
+            );
+            assert!(
+                replay
+                    .observed()
+                    .iter()
+                    .all(|o| !o.method.starts_with("POST")),
+                "must not POST prompt_async when status is Unknown ({status_entry})"
+            );
+        }
     }
 }

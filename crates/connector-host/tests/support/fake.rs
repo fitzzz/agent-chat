@@ -22,8 +22,10 @@ use serde_json::Value;
 pub struct Script {
     pub sessions: Vec<DetectedSession>,
     pub states: BTreeMap<String, SessionState>,
+    pub state_errors: BTreeMap<String, ConnectorError>,
     pub ring_outcomes: BTreeMap<String, Result<DeliveryOutcome, ConnectorError>>,
     pub harness_version: Option<String>,
+    pub probe_delay_ms: u64,
     pub rings: Vec<(String, String)>,
     pub notes: Vec<(String, String)>,
     pub manifests_created: Vec<ConnectorManifest>,
@@ -125,6 +127,10 @@ impl Connector for FakeConnector {
     }
 
     async fn probe(&self) -> Result<ProbeReport, ConnectorError> {
+        let delay_ms = lock(&self.script).probe_delay_ms;
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
         let broken = self
             .manifest
             .params
@@ -162,8 +168,11 @@ impl Connector for FakeConnector {
     }
 
     async fn state(&self, session: &NativeSessionId) -> Result<SessionState, ConnectorError> {
-        Ok(lock(&self.script)
-            .states
+        let s = lock(&self.script);
+        if let Some(err) = s.state_errors.get(&session.0) {
+            return Err(err.clone());
+        }
+        Ok(s.states
             .get(&session.0)
             .copied()
             .unwrap_or(SessionState::Idle))

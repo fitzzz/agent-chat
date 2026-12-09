@@ -115,11 +115,32 @@ pub fn default_harnesses() -> Vec<HarnessSpec> {
     ]
 }
 
+/// Explicit tri-state verification outcome (`pass`, `fail`, `not_verified`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationStatus {
+    Pass,
+    Fail,
+    #[default]
+    NotVerified,
+}
+
+impl core::fmt::Display for VerificationStatus {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Pass => f.write_str("pass"),
+            Self::Fail => f.write_str("fail"),
+            Self::NotVerified => f.write_str("not_verified"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessResult {
     pub connector_id: String,
     pub binary: String,
     pub found: bool,
+    pub status: VerificationStatus,
     pub version: Option<String>,
     pub surface_ok: Option<bool>,
     pub missing: Vec<String>,
@@ -129,18 +150,99 @@ pub struct HarnessResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Certification {
     pub name: String,
-    pub status: String,
+    pub status: VerificationStatus,
     pub detail: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LiveReport {
     pub runner: String,
+    pub overall_status: VerificationStatus,
     pub mock_base_url: String,
     pub llm_cost_usd: f64,
     pub results: Vec<HarnessResult>,
     pub certifications: Vec<Certification>,
     pub suggested_compat_entries: Vec<CompatEntry>,
+}
+
+impl LiveReport {
+    /// Computes the aggregate verification status across all harness checks and certifications.
+    #[must_use]
+    pub fn compute_overall_status(
+        results: &[HarnessResult],
+        certifications: &[Certification],
+        suggested_compat_entries: &[CompatEntry],
+    ) -> VerificationStatus {
+        if !suggested_compat_entries.is_empty()
+            || results.iter().any(|r| r.status == VerificationStatus::Fail)
+            || certifications
+                .iter()
+                .any(|c| c.status == VerificationStatus::Fail)
+        {
+            return VerificationStatus::Fail;
+        }
+        if results.is_empty()
+            || results
+                .iter()
+                .any(|r| r.status == VerificationStatus::NotVerified)
+            || certifications
+                .iter()
+                .any(|c| c.status == VerificationStatus::NotVerified)
+        {
+            return VerificationStatus::NotVerified;
+        }
+        VerificationStatus::Pass
+    }
+
+    /// Evaluates the report for CLI/CI exit gating.
+    ///
+    /// Always fails on any `Fail` result or suggested step-down compat entry. When `strict` is
+    /// true (nightly CI gating), any `NotVerified` harness check or certification also fails.
+    pub fn evaluate(&self, strict: bool) -> Result<(), String> {
+        let mut problems = Vec::new();
+        for r in &self.results {
+            if r.status == VerificationStatus::Fail {
+                problems.push(format!("harness `{}` failed", r.connector_id));
+            }
+        }
+        for c in &self.certifications {
+            if c.status == VerificationStatus::Fail {
+                problems.push(format!("certification `{}` failed", c.name));
+            }
+        }
+        if !self.suggested_compat_entries.is_empty() {
+            problems.push(format!(
+                "{} step-down compat entr(y/ies) suggested",
+                self.suggested_compat_entries.len()
+            ));
+        }
+        if !problems.is_empty() {
+            return Err(problems.join("; "));
+        }
+        if strict {
+            let mut unverified = Vec::new();
+            for r in &self.results {
+                if r.status == VerificationStatus::NotVerified {
+                    unverified.push(format!("harness `{}`", r.connector_id));
+                }
+            }
+            for c in &self.certifications {
+                if c.status == VerificationStatus::NotVerified {
+                    unverified.push(format!("certification `{}`", c.name));
+                }
+            }
+            if !unverified.is_empty() {
+                return Err(format!(
+                    "strict mode failed: not_verified: {}",
+                    unverified.join(", ")
+                ));
+            }
+            if self.results.is_empty() {
+                return Err("strict mode failed: no harnesses verified".to_string());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -313,19 +415,38 @@ async fn check_harness(spec: &HarnessSpec, iso: &Isolated, cfg: &LiveConfig) -> 
         ..HarnessResult::default()
     };
     let Some(program) = find_on_path(&spec.binary, cfg.search_path.as_deref()) else {
+        result.status = VerificationStatus::NotVerified;
         result
             .notes
             .push("not installed; skipped (fixture-first)".to_string());
         return result;
     };
     result.found = true;
-    match iso.run(&program, &spec.version_args, cfg.timeout_ms).await {
-        Ok((0, out)) => result.version = out.lines().next().map(|l| l.trim().to_string()),
-        Ok((code, _)) => result.notes.push(format!("version exited {code}")),
-        Err(e) => result.notes.push(format!("version failed: {e}")),
-    }
+    let version_ok = match iso.run(&program, &spec.version_args, cfg.timeout_ms).await {
+        Ok((0, out)) => {
+            result.version = out.lines().next().map(|l| l.trim().to_string());
+            true
+        }
+        Ok((code, _)) => {
+            result.notes.push(format!("version exited {code}"));
+            false
+        }
+        Err(e) => {
+            result.notes.push(format!("version failed: {e}"));
+            false
+        }
+    };
     match &spec.surface {
-        SurfaceCheck::VersionOnly => {}
+        SurfaceCheck::VersionOnly => {
+            if version_ok {
+                result.status = VerificationStatus::NotVerified;
+                result
+                    .notes
+                    .push("version checked only; upstream surface not verified".to_string());
+            } else {
+                result.status = VerificationStatus::Fail;
+            }
+        }
         SurfaceCheck::HcSchema { methods } => {
             match iso
                 .run(&program, &["schema".to_string()], cfg.timeout_ms)
@@ -334,15 +455,30 @@ async fn check_harness(spec: &HarnessSpec, iso: &Isolated, cfg: &LiveConfig) -> 
                 Ok((0, out)) => match serde_json::from_str::<Value>(&out) {
                     Ok(doc) => {
                         result.missing = missing_methods(methods, &openrpc_methods(&doc));
-                        result.surface_ok = Some(result.missing.is_empty());
+                        let ok = result.missing.is_empty();
+                        result.surface_ok = Some(ok);
+                        result.status = if ok && version_ok {
+                            VerificationStatus::Pass
+                        } else {
+                            VerificationStatus::Fail
+                        };
                     }
                     Err(e) => {
                         result.surface_ok = Some(false);
+                        result.status = VerificationStatus::Fail;
                         result.notes.push(format!("hc schema is not JSON: {e}"));
                     }
                 },
-                Ok((code, _)) => result.notes.push(format!("hc schema exited {code}")),
-                Err(e) => result.notes.push(format!("hc schema failed: {e}")),
+                Ok((code, _)) => {
+                    result.surface_ok = Some(false);
+                    result.status = VerificationStatus::Fail;
+                    result.notes.push(format!("hc schema exited {code}"));
+                }
+                Err(e) => {
+                    result.surface_ok = Some(false);
+                    result.status = VerificationStatus::Fail;
+                    result.notes.push(format!("hc schema failed: {e}"));
+                }
             }
         }
         SurfaceCheck::CodexSchema { methods } => {
@@ -361,20 +497,35 @@ async fn check_harness(spec: &HarnessSpec, iso: &Isolated, cfg: &LiveConfig) -> 
                     {
                         Some(doc) => {
                             result.missing = missing_methods(methods, &codex_methods(&doc));
-                            result.surface_ok = Some(result.missing.is_empty());
+                            let ok = result.missing.is_empty();
+                            result.surface_ok = Some(ok);
+                            result.status = if ok && version_ok {
+                                VerificationStatus::Pass
+                            } else {
+                                VerificationStatus::Fail
+                            };
                         }
                         None => {
                             result.surface_ok = Some(false);
+                            result.status = VerificationStatus::Fail;
                             result
                                 .notes
                                 .push("ClientRequest.json missing or invalid".to_string());
                         }
                     }
                 }
-                Ok((code, _)) => result
-                    .notes
-                    .push(format!("schema generation exited {code}")),
-                Err(e) => result.notes.push(format!("schema generation failed: {e}")),
+                Ok((code, _)) => {
+                    result.surface_ok = Some(false);
+                    result.status = VerificationStatus::Fail;
+                    result
+                        .notes
+                        .push(format!("schema generation exited {code}"));
+                }
+                Err(e) => {
+                    result.surface_ok = Some(false);
+                    result.status = VerificationStatus::Fail;
+                    result.notes.push(format!("schema generation failed: {e}"));
+                }
             }
         }
     }
@@ -421,17 +572,19 @@ pub async fn run_live(cfg: LiveConfig) -> Result<LiveReport, MockModelError> {
     let certifications = vec![
         Certification {
             name: "auto_answer_isolation".to_string(),
-            status: "requires_daemon".to_string(),
-            detail: "Mode 1/2 answers with 0 owner turns are certified by the Phase-4 two-daemon E2E (agentchatd + agentchat-mcp) against this MockModel".to_string(),
+            status: VerificationStatus::NotVerified,
+            detail: "not executed by standalone mock-model runner: Mode 1/2 answers with 0 owner turns require two-daemon E2E (agentchatd + agentchat-mcp) against MockModel".to_string(),
         },
         Certification {
             name: "true_live_idle_wake".to_string(),
-            status: "requires_daemon".to_string(),
-            detail: "Doorbell -> real turn -> agentchat_inbox + agentchat_reply is scripted by Scenario::inbox_then_reply and certified once agentchatd wiring lands (Phase 4)".to_string(),
+            status: VerificationStatus::NotVerified,
+            detail: "not executed by standalone mock-model runner: Doorbell -> real turn -> agentchat_inbox + agentchat_reply requires agentchatd + agentchat-mcp wiring against Scenario::inbox_then_reply".to_string(),
         },
     ];
+    let overall_status = LiveReport::compute_overall_status(&results, &certifications, &suggested);
     let report = LiveReport {
         runner: "agentchat-mock-model live".to_string(),
+        overall_status,
         mock_base_url: server.base_url(),
         llm_cost_usd: 0.0,
         results,
@@ -502,7 +655,104 @@ mod tests {
         assert!(report.llm_cost_usd.abs() < f64::EPSILON);
         assert_eq!(report.results.len(), 6);
         assert!(report.results.iter().all(|r| !r.found));
+        assert!(
+            report
+                .results
+                .iter()
+                .all(|r| r.status == VerificationStatus::NotVerified)
+        );
+        assert!(
+            report
+                .certifications
+                .iter()
+                .all(|c| c.status == VerificationStatus::NotVerified)
+        );
+        let serialized = serde_json::to_value(&report).unwrap();
+        assert_eq!(serialized["overall_status"], "not_verified");
+        assert_eq!(serialized["certifications"][0]["status"], "not_verified");
+        assert_eq!(serialized["certifications"][1]["status"], "not_verified");
+        assert_eq!(report.overall_status, VerificationStatus::NotVerified);
+        assert!(report.evaluate(false).is_ok());
+        assert!(report.evaluate(true).is_err());
         assert!(report.suggested_compat_entries.is_empty());
         assert!(report.mock_base_url.starts_with("http://127.0.0.1:"));
+    }
+
+    #[test]
+    fn evaluate_distinguishes_pass_fail_and_strict_not_verified() {
+        let pass_harness = HarnessResult {
+            connector_id: "herdr".to_string(),
+            binary: "hc".to_string(),
+            found: true,
+            status: VerificationStatus::Pass,
+            version: Some("hc 0.1.24".to_string()),
+            surface_ok: Some(true),
+            missing: Vec::new(),
+            notes: Vec::new(),
+        };
+        let pass_cert = Certification {
+            name: "true_live_idle_wake".to_string(),
+            status: VerificationStatus::Pass,
+            detail: "verified".to_string(),
+        };
+        let not_verified_cert = Certification {
+            name: "auto_answer_isolation".to_string(),
+            status: VerificationStatus::NotVerified,
+            detail: "requires daemon".to_string(),
+        };
+        let fail_harness = HarnessResult {
+            status: VerificationStatus::Fail,
+            surface_ok: Some(false),
+            missing: vec!["terminal.send".to_string()],
+            ..pass_harness.clone()
+        };
+
+        // All pass -> pass in both default and strict mode.
+        let all_pass = LiveReport {
+            runner: "test".to_string(),
+            overall_status: LiveReport::compute_overall_status(
+                std::slice::from_ref(&pass_harness),
+                std::slice::from_ref(&pass_cert),
+                &[],
+            ),
+            mock_base_url: "http://127.0.0.1:1".to_string(),
+            llm_cost_usd: 0.0,
+            results: vec![pass_harness.clone()],
+            certifications: vec![pass_cert.clone()],
+            suggested_compat_entries: Vec::new(),
+        };
+        assert_eq!(all_pass.overall_status, VerificationStatus::Pass);
+        assert!(all_pass.evaluate(false).is_ok());
+        assert!(all_pass.evaluate(true).is_ok());
+
+        // Pass + not_verified -> non-strict succeeds, strict fails.
+        let partial = LiveReport {
+            overall_status: LiveReport::compute_overall_status(
+                std::slice::from_ref(&pass_harness),
+                &[pass_cert.clone(), not_verified_cert.clone()],
+                &[],
+            ),
+            certifications: vec![pass_cert.clone(), not_verified_cert],
+            ..all_pass.clone()
+        };
+        assert_eq!(partial.overall_status, VerificationStatus::NotVerified);
+        assert!(partial.evaluate(false).is_ok());
+        let strict_err = partial.evaluate(true).unwrap_err();
+        assert!(strict_err.contains("not_verified"), "{strict_err}");
+        assert!(strict_err.contains("auto_answer_isolation"), "{strict_err}");
+
+        // Any failure -> fails in both default and strict mode.
+        let failed = LiveReport {
+            overall_status: LiveReport::compute_overall_status(
+                std::slice::from_ref(&fail_harness),
+                std::slice::from_ref(&pass_cert),
+                &[],
+            ),
+            results: vec![fail_harness],
+            ..all_pass
+        };
+        assert_eq!(failed.overall_status, VerificationStatus::Fail);
+        assert!(failed.evaluate(false).is_err());
+        assert!(failed.evaluate(true).is_err());
     }
 }

@@ -87,11 +87,16 @@ impl GraphEndpoint {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionGraph {
     endpoints: BTreeMap<EndpointId, GraphEndpoint>,
+    /// Live host-reported foreground process anchor per endpoint (confirmed at graph build time).
+    host_foreground: BTreeMap<EndpointId, ProcessRef>,
     /// Sessions dropped because their PID was recycled or the process is gone.
     stale: Vec<Member>,
 }
 
-/// Deterministic, human-safe endpoint id (`ep_<connector>_<native>`), never a raw UUID.
+const ENDPOINT_ID_DOMAIN: &[u8] = b"agentchat/v1/endpoint-id";
+
+/// Deterministic, collision-resistant, human-safe endpoint id
+/// (`ep_<connector>_<native>_<hash>`), never a raw UUID.
 #[must_use]
 pub fn endpoint_id(connector_id: &str, native: &str) -> EndpointId {
     let clean = |s: &str| -> String {
@@ -99,7 +104,32 @@ pub fn endpoint_id(connector_id: &str, native: &str) -> EndpointId {
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect()
     };
-    EndpointId(format!("ep_{}_{}", clean(connector_id), clean(native)))
+    let mut preimage =
+        Vec::with_capacity(ENDPOINT_ID_DOMAIN.len() + 16 + connector_id.len() + native.len());
+    preimage.extend_from_slice(ENDPOINT_ID_DOMAIN);
+    preimage.extend_from_slice(
+        &u64::try_from(connector_id.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    preimage.extend_from_slice(connector_id.as_bytes());
+    preimage.extend_from_slice(
+        &u64::try_from(native.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    preimage.extend_from_slice(native.as_bytes());
+    let digest = agentchat_crypto::audit_chain_next(&[0u8; 32], &preimage);
+    let mut short_hash = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use core::fmt::Write as _;
+        let _ = write!(&mut short_hash, "{byte:02x}");
+    }
+    EndpointId(format!(
+        "ep_{}_{}_{short_hash}",
+        clean(connector_id),
+        clean(native)
+    ))
 }
 
 fn process_is_live(inspector: &dyn ProcessInspector, process: ProcessRef) -> bool {
@@ -226,22 +256,44 @@ impl SessionGraph {
             .collect();
 
         let mut endpoints = BTreeMap::new();
+        let mut host_foreground = BTreeMap::new();
         let mut merged_hosts = BTreeSet::new();
+        let foreground_anchor = |host: &Candidate| -> Option<ProcessRef> {
+            let raw_pid = meta_u64(&host.session, META_FOREGROUND_PID)?;
+            let pid = Pid(u32::try_from(raw_pid).ok()?);
+            let info = inspector.info(pid)?;
+            Some(ProcessRef {
+                pid: info.pid,
+                started_at_ms: info.started_at_ms,
+            })
+        };
         for (ai, agent) in agents.iter().enumerate() {
             let host = agent_host.get(&ai).map(|hi| hosts[*hi]);
             if let Some(hi) = agent_host.get(&ai) {
                 merged_hosts.insert(*hi);
             }
             let ep = merge(host, Some(agent));
+            if let Some(h) = host
+                && let Some(fg) = foreground_anchor(h)
+            {
+                host_foreground.insert(ep.id.clone(), fg);
+            }
             endpoints.insert(ep.id.clone(), ep);
         }
         for (hi, host) in hosts.iter().enumerate() {
             if !merged_hosts.contains(&hi) {
                 let ep = merge(Some(host), None);
+                if let Some(fg) = foreground_anchor(host) {
+                    host_foreground.insert(ep.id.clone(), fg);
+                }
                 endpoints.insert(ep.id.clone(), ep);
             }
         }
-        Self { endpoints, stale }
+        Self {
+            endpoints,
+            host_foreground,
+            stale,
+        }
     }
 
     #[must_use]
@@ -269,16 +321,25 @@ impl SessionGraph {
     }
 
     /// Kernel-PID MCP binding: walks the caller's ancestry (pid + start time) upward and returns
-    /// the closest endpoint whose agent or host process encloses it. Caller-supplied session
-    /// arguments are never consulted (Law L9).
+    /// the closest endpoint whose agent process, host-reported foreground PID, or enclosing host
+    /// process confirms containment. Caller-supplied session arguments and uncorroborated env
+    /// markers are never trusted (Law L9).
     #[must_use]
     pub fn bind_pid(&self, inspector: &dyn ProcessInspector, pid: Pid) -> Option<EndpointId> {
         let ancestry = inspector.ancestry(pid);
-        for ancestor in &ancestry {
-            let anchor = ProcessRef {
-                pid: ancestor.pid,
-                started_at_ms: ancestor.started_at_ms,
-            };
+        if ancestry.is_empty() {
+            return None;
+        }
+        let anchors: Vec<ProcessRef> = ancestry
+            .iter()
+            .map(|p| ProcessRef {
+                pid: p.pid,
+                started_at_ms: p.started_at_ms,
+            })
+            .collect();
+
+        // 1. Direct containment inside a detected agent process or host-reported foreground PID.
+        for &anchor in &anchors {
             if let Some(ep) = self
                 .endpoints
                 .values()
@@ -289,29 +350,49 @@ impl SessionGraph {
             if let Some(ep) = self
                 .endpoints
                 .values()
-                .find(|ep| ep.agent_process.is_none() && ep.host_process == Some(anchor))
+                .find(|ep| self.host_foreground.get(&ep.id) == Some(&anchor))
             {
                 return Some(ep.id.clone());
             }
         }
-        // Verified env marker along the kernel-attested ancestry (e.g. a shell inside `hc`
-        // whose child shim had its env stripped).
-        let candidate_pids = if ancestry.is_empty() {
-            vec![pid]
-        } else {
-            ancestry.iter().map(|p| p.pid).collect()
-        };
-        for ancestor_pid in candidate_pids {
-            let markers = read_markers(inspector, ancestor_pid);
+
+        // 2. Containment inside a host process (only for endpoints without a separate agent
+        // process). Env markers are consulted ONLY to disambiguate among endpoints whose own
+        // host_process is already confirmed in the caller's ancestry — an unrelated process
+        // setting env markers in its own environment can never bind to another session.
+        let enclosed_hosts: Vec<&GraphEndpoint> = self
+            .endpoints
+            .values()
+            .filter(|ep| {
+                ep.agent_process.is_none()
+                    && ep.host_process.is_some_and(|hp| anchors.contains(&hp))
+            })
+            .collect();
+        if enclosed_hosts.is_empty() {
+            return None;
+        }
+        for ancestor in &ancestry {
+            let markers = read_markers(inspector, ancestor.pid);
             let Some(marker) = host_marker(&markers) else {
                 continue;
             };
-            if let Some(ep) = self.endpoints.values().find(|ep| {
+            if let Some(ep) = enclosed_hosts.iter().find(|ep| {
                 ep.host.as_ref().is_some_and(|h| {
                     h.connector_id == marker.connector_id() && h.native_id.0 == marker.native_id()
                 })
             }) {
                 return Some(ep.id.clone());
+            }
+        }
+        // Unique enclosing host process fallback (e.g. when a child shim had its env stripped).
+        for &anchor in &anchors {
+            let mut matching = enclosed_hosts
+                .iter()
+                .filter(|ep| ep.host_process == Some(anchor));
+            if let Some(first) = matching.next()
+                && matching.next().is_none()
+            {
+                return Some(first.id.clone());
             }
         }
         None
@@ -432,5 +513,43 @@ fn merge(host: Option<&Candidate>, agent: Option<&&Candidate>) -> GraphEndpoint 
             .and_then(|a| a.session.repo_root.clone())
             .or_else(|| anchor.and_then(|c| c.session.repo_root.clone())),
         suppressed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn endpoint_id_is_injective_across_punctuation_unicode_and_boundaries() {
+        let samples = [
+            ("herdr", "a:b"),
+            ("herdr", "a/b"),
+            ("herdr", "a-b"),
+            ("herdr", "a b"),
+            ("herdr", "α"),
+            ("herdr", "β"),
+            ("herdr", "🔥"),
+            ("a_b", "c"),
+            ("a-b", "c"),
+            ("a", "b_c"),
+        ];
+        let mut seen = BTreeSet::new();
+        for (conn, native) in samples {
+            let id = endpoint_id(conn, native);
+            assert!(id.0.starts_with("ep_"), "expected ep_ prefix: {}", id.0);
+            assert_eq!(
+                id,
+                endpoint_id(conn, native),
+                "endpoint_id must be deterministic"
+            );
+            assert!(
+                seen.insert(id.clone()),
+                "collision detected for ({conn:?}, {native:?}) -> {}",
+                id.0
+            );
+        }
     }
 }

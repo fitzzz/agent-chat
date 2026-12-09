@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use agentchat_mock_model::live::{LiveConfig, run_live};
+use agentchat_mock_model::live::{LiveConfig, VerificationStatus, run_live};
 use agentchat_mock_model::{MockModelConfig, Scenario, check_fixture_tree, start_mock_server};
 use clap::{Parser, Subcommand};
 
@@ -41,6 +41,10 @@ enum Command {
         report: PathBuf,
         #[arg(long, default_value_t = 20_000)]
         timeout_ms: u64,
+        /// Fail with non-zero exit if any harness check or certification is `not_verified`
+        /// (for nightly CI gating).
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -75,7 +79,11 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Live { report, timeout_ms } => {
+        Command::Live {
+            report,
+            timeout_ms,
+            strict,
+        } => {
             let cfg = LiveConfig {
                 timeout_ms,
                 ..LiveConfig::default()
@@ -87,15 +95,22 @@ async fn run(cli: Cli) -> Result<(), String> {
             let json = serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?;
             std::fs::write(&report, json).map_err(|e| e.to_string())?;
             for r in &result.results {
-                let status = match (r.found, r.surface_ok) {
-                    (false, _) => "skipped (not installed)".to_string(),
-                    (true, Some(false)) => {
-                        format!("SURFACE DRIFT: missing {}", r.missing.join(", "))
+                let status = match r.status {
+                    VerificationStatus::Pass => "PASS".to_string(),
+                    VerificationStatus::Fail if !r.missing.is_empty() => {
+                        format!("FAIL (missing: {})", r.missing.join(", "))
                     }
-                    (true, _) if !r.notes.is_empty() => {
-                        format!("NOT VERIFIED: {}", r.notes.join("; "))
+                    VerificationStatus::Fail => {
+                        format!("FAIL ({})", r.notes.join("; "))
                     }
-                    (true, _) => "ok".to_string(),
+                    VerificationStatus::NotVerified => {
+                        let detail = if r.notes.is_empty() {
+                            "unverified".to_string()
+                        } else {
+                            r.notes.join("; ")
+                        };
+                        format!("NOT_VERIFIED ({detail})")
+                    }
                 };
                 println!(
                     "{:<12} {:<28} {status}",
@@ -103,15 +118,20 @@ async fn run(cli: Cli) -> Result<(), String> {
                     r.version.clone().unwrap_or_default()
                 );
             }
-            println!("report written to {}", report.display());
-            if result.suggested_compat_entries.is_empty() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "{} step-down compat entr(y/ies) suggested",
-                    result.suggested_compat_entries.len()
-                ))
+            for cert in &result.certifications {
+                let label = match cert.status {
+                    VerificationStatus::Pass => "PASS",
+                    VerificationStatus::Fail => "FAIL",
+                    VerificationStatus::NotVerified => "NOT_VERIFIED",
+                };
+                println!("cert {:<22} {:<12} {}", cert.name, label, cert.detail);
             }
+            println!(
+                "overall: {} (report written to {})",
+                result.overall_status,
+                report.display()
+            );
+            result.evaluate(strict)
         }
     }
 }
@@ -134,5 +154,24 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_subcommand_parses_strict_flag() {
+        let default_cli = Cli::try_parse_from(["agentchat-mock-model", "live"]).unwrap();
+        assert!(matches!(
+            default_cli.command,
+            Command::Live { strict: false, .. }
+        ));
+        let strict_cli = Cli::try_parse_from(["agentchat-mock-model", "live", "--strict"]).unwrap();
+        assert!(matches!(
+            strict_cli.command,
+            Command::Live { strict: true, .. }
+        ));
     }
 }

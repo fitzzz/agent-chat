@@ -203,13 +203,18 @@ impl WsDoor {
 #[async_trait]
 impl Door for WsDoor {
     async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
-        let mut stream = self.connect().await?;
-        let request = json!({ "id": 1, "method": method, "params": params }).to_string();
-        stream
-            .write_all(&encode_text_frame(request.as_bytes(), random_bytes::<4>()))
-            .await
-            .map_err(|e| DoorError::Unreachable(e.to_string()))?;
-        let read = async {
+        let mut request_sent = false;
+        let exchange = async {
+            let mut stream = self.connect().await?;
+            let request = json!({ "id": 1, "method": method, "params": params }).to_string();
+            let frame = encode_text_frame(request.as_bytes(), random_bytes::<4>());
+            // Once we start writing the request frame, bytes may reach the server; any timeout
+            // from this point onward must return `DoorError::Timeout` (mapped to `Uncertain`).
+            request_sent = true;
+            stream
+                .write_all(&frame)
+                .await
+                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
             let mut text = Vec::new();
             loop {
                 let (fin, opcode, payload) = read_frame(&mut stream).await?;
@@ -261,9 +266,14 @@ impl Door for WsDoor {
                 }
             }
         };
-        tokio::time::timeout(Duration::from_millis(self.timeout_ms), read)
-            .await
-            .map_err(|_| DoorError::Timeout)?
+        match tokio::time::timeout(Duration::from_millis(self.timeout_ms), exchange).await {
+            Ok(result) => result,
+            Err(_) if request_sent => Err(DoorError::Timeout),
+            Err(_) => Err(DoorError::Unreachable(format!(
+                "websocket connect/upgrade timed out after {} ms",
+                self.timeout_ms
+            ))),
+        }
     }
 }
 
@@ -343,5 +353,66 @@ mod tests {
             .unwrap();
         assert_eq!(got, json!({"threads": []}));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_door_times_out_during_connect_handshake_as_unreachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+            // Hold the socket open without sending an HTTP 101 upgrade response.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+        let door = WsDoor {
+            url: WsUrl::parse(&format!("ws://127.0.0.1:{port}/ws")).unwrap(),
+            bearer: None,
+            timeout_ms: 80,
+        };
+        let err = door
+            .call("orchestration.dispatchCommand", json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DoorError::Unreachable(_)),
+            "pre-send connect timeout must be Unreachable (not Timeout/Uncertain), got {err:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_door_enforces_single_end_to_end_deadline_returning_timeout_after_send() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                s.read_exact(&mut b).await.unwrap();
+                head.push(b[0]);
+            }
+            // Consume part of the single end-to-end deadline during handshake.
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
+            let _ = read_frame(&mut s).await;
+            // Exceed the remaining end-to-end deadline after receiving the request.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let door = WsDoor {
+            url: WsUrl::parse(&format!("ws://127.0.0.1:{port}/ws")).unwrap(),
+            bearer: None,
+            timeout_ms: 120,
+        };
+        let err = door
+            .call("orchestration.dispatchCommand", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DoorError::Timeout,
+            "post-send timeout must return DoorError::Timeout (mapped to Uncertain)"
+        );
+        server.abort();
     }
 }
