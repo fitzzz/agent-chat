@@ -3,7 +3,7 @@
 //! ```text
 //! server: Challenge { nonce }
 //! client: Hello { device, token, resume_after }
-//! client: Prove { signature = Ed25519(len(D) || D || nonce || device) }   D = RELAY_PROVE_DOMAIN
+//! client: Prove { signature = Ed25519(len(D) || D || nonce || origin) }   D = RELAY_HELLO_DOMAIN
 //! server: Ready { head }, then Deliver { cursor, envelope } for every pending mailbox row
 //! client: Send { envelope } -> server: Accepted { id, live } | Rejected { id, code }
 //! client: Ack { cursor }    -> server deletes every delivered row up to `cursor`
@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentchat_crypto::verify_detached_ed25519;
-use agentchat_protocol::{B64, DeviceId};
+use agentchat_protocol::B64;
 use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
 use tokio::sync::{broadcast, mpsc};
 
@@ -25,8 +25,8 @@ use super::submit::submit;
 use crate::http::guards::{DeviceUser, device_for_token};
 use crate::store::{devices, mailbox};
 
-/// Domain separation for the relay challenge signature (see `docs/architecture/server.md`).
-pub const RELAY_PROVE_DOMAIN: &[u8] = b"agentchat/v1/relay-prove";
+/// Domain separation for the relay challenge signature (`PLAN.md` §7.2 / `server-client`).
+pub const RELAY_HELLO_DOMAIN: &[u8] = b"agentchat/v1/relay-hello";
 
 /// How long a client has to send `Hello` and `Prove` after the challenge.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -43,12 +43,12 @@ pub enum Outbound {
     Close { code: u16, reason: &'static str },
 }
 
-/// The bytes a device signs to answer a challenge.
+/// The bytes a device signs to answer a challenge (`nonce || origin`).
 #[must_use]
-pub fn prove_payload(nonce: &[u8], device: &DeviceId) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(nonce.len() + device.as_str().len());
+pub fn prove_payload(nonce: &[u8], origin: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(nonce.len() + origin.len());
     payload.extend_from_slice(nonce);
-    payload.extend_from_slice(device.as_str().as_bytes());
+    payload.extend_from_slice(origin.as_bytes());
     payload
 }
 
@@ -81,6 +81,7 @@ async fn handshake(
     rx: &mut mpsc::Receiver<String>,
     tx: &mpsc::Sender<Outbound>,
     nonce: &[u8; 32],
+    origin: &str,
 ) -> Result<(DeviceUser, u64), Abort> {
     send(
         tx,
@@ -125,8 +126,8 @@ async fn handshake(
         .map_err(|_| abort(CLOSE_POLICY, "not authorized"))?;
     verify_detached_ed25519(
         &sign_key,
-        RELAY_PROVE_DOMAIN,
-        &prove_payload(nonce, &device),
+        RELAY_HELLO_DOMAIN,
+        &prove_payload(nonce, origin),
         &signature,
     )
     .map_err(|_| abort(CLOSE_POLICY, "not authorized"))?;
@@ -204,10 +205,12 @@ async fn serve(
     tx: &mpsc::Sender<Outbound>,
     hub: &Arc<Hub>,
     nonce: &[u8; 32],
+    origin: &str,
 ) -> Result<(), Abort> {
-    let (me, resume_after) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(rx, tx, nonce))
-        .await
-        .map_err(|_| abort(CLOSE_POLICY, "handshake timed out"))??;
+    let (me, resume_after) =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(rx, tx, nonce, origin))
+            .await
+            .map_err(|_| abort(CLOSE_POLICY, "handshake timed out"))??;
     let device = me.device_pk();
     let _connection = hub.connect(device);
     // Subscribe before replaying so a row inserted mid-replay still wakes us.
@@ -256,8 +259,9 @@ pub async fn run(
     tx: mpsc::Sender<Outbound>,
     hub: Arc<Hub>,
     nonce: [u8; 32],
+    origin: String,
 ) {
-    let (code, reason) = match serve(&mut rx, &tx, &hub, &nonce).await {
+    let (code, reason) = match serve(&mut rx, &tx, &hub, &nonce, &origin).await {
         Ok(()) => (CLOSE_NORMAL, "bye"),
         Err(Abort { code, reason }) => (code, reason),
     };

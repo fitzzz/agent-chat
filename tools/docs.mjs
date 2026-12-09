@@ -15,7 +15,7 @@ const MANIFEST = 'docs/manifest.json';
 const MAX_AGENTS_BYTES = 8000;
 const MAX_AGENTS_LINES = 200;
 const VALID_DOC_CLASSES = new Set(['guide', 'generated', 'record', 'frozen']);
-const IGNORE_DIRS = new Set(['.git', 'node_modules', 'target', 'build', 'dist', 'spikes', '.venv']);
+const IGNORE_DIRS = new Set(['.git', '.herdr', 'node_modules', 'target', 'build', 'dist', 'spikes', '.venv']);
 
 function walk(dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {

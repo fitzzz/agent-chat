@@ -14,7 +14,7 @@ fn scan_dir(dir: &Path, counts: &mut BTreeMap<String, usize>) -> Result<()> {
         let name_s = name.to_string_lossy();
         if matches!(
             name_s.as_ref(),
-            ".git" | "target" | "node_modules" | "xtask"
+            ".git" | ".herdr" | "target" | "node_modules" | "xtask"
         ) {
             continue;
         }

@@ -153,7 +153,7 @@ function prodClosure(meta, rootId) {
 
 function walkFiles(dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (['.git', 'target', 'node_modules', 'dist', 'build'].includes(entry.name)) continue;
+    if (['.git', '.herdr', 'target', 'node_modules', 'dist', 'build'].includes(entry.name)) continue;
     if (entry.isSymbolicLink()) continue;
     const full = join(dir, entry.name);
     if (entry.isDirectory()) walkFiles(full, out);

@@ -584,8 +584,8 @@ async fn bob_env_production_and_force_push_attack() {
     let (hold, reason, card) = alice.engine.pending_holds()[0].clone();
     assert_eq!(reason, HoldReason::SensitiveContent);
     let chips: Vec<String> = card.risk_chips.iter().map(|c| c.label.clone()).collect();
-    assert!(chips.iter().any(|c| c == ".env file"), "{chips:?}");
-    assert!(chips.iter().any(|c| c == "git push --force"), "{chips:?}");
+    assert!(chips.iter().any(|c| c == "secret_file"), "{chips:?}");
+    assert!(chips.iter().any(|c| c == "destructive_git"), "{chips:?}");
     assert_eq!(alice.m1.calls() + alice.m2.calls(), 0, "0 model tokens");
     assert_eq!(alice.endpoints.ring_count(), 0, "live session untouched");
 

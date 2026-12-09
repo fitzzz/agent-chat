@@ -102,6 +102,7 @@ fn delivery(text: &str, intent: Intent, mode: AnsweringMode) -> InboundDelivery 
         route: Route::AutoAnswer(mode),
         sanitized_text: text.to_string(),
         removal_stats: RemovalStats::default(),
+        risk_chips: Vec::new(),
     }
 }
 

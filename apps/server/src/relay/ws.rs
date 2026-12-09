@@ -19,11 +19,33 @@ use crate::domain::secrets::random_bytes32;
 /// Largest client frame: one maximum envelope plus JSON framing headroom.
 pub const MAX_FRAME_BYTES: usize = MAX_ENVELOPE_BYTES + 16_384;
 
+/// Computes the ASCII origin (`scheme://host[:port]`, default ports stripped) for the upgrade
+/// request, matching `url::Url::origin().ascii_serialization()` on the client.
+fn request_origin(request: &Request) -> laravel::Result<String> {
+    let scheme = if request.is_secure() { "https" } else { "http" };
+    let host_raw = request
+        .header("host")
+        .ok_or_else(|| laravel::abort_with(400, "missing Host header"))?
+        .trim();
+    if host_raw.is_empty()
+        || host_raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@'))
+    {
+        return Err(laravel::abort_with(400, "invalid Host header"));
+    }
+    let lower = host_raw.to_ascii_lowercase();
+    let default_port = if scheme == "https" { ":443" } else { ":80" };
+    let host = lower.strip_suffix(default_port).unwrap_or(&lower);
+    Ok(format!("{scheme}://{host}"))
+}
+
 pub async fn upgrade(hub: Inject<Hub>, request: Request) -> laravel::Result<Response> {
     let config = laravel::config();
     if !crate::http::guards::transport_allowed(&request, config.section::<ServerSettings>()) {
         return Err(laravel::abort_with(403, "the relay requires https"));
     }
+    let origin = request_origin(&request)?;
     let (parts, _body) = request.into_http().into_parts();
     let mut parts = parts;
     let ws =
@@ -38,7 +60,7 @@ pub async fn upgrade(hub: Inject<Hub>, request: Request) -> laravel::Result<Resp
     let (out_tx, out_rx) = mpsc::channel::<Outbound>(64);
     let nonce = random_bytes32()?;
     let hub: Arc<Hub> = hub.into();
-    laravel::task::spawn(session::run(in_rx, out_tx, hub, nonce));
+    laravel::task::spawn(session::run(in_rx, out_tx, hub, nonce, origin));
 
     Ok(ws
         .max_message_size(MAX_FRAME_BYTES)

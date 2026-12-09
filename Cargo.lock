@@ -373,6 +373,7 @@ dependencies = [
  "agentchat-connector-opencode",
  "agentchat-connector-paseo",
  "agentchat-connector-t3code",
+ "agentchat-crypto",
  "agentchat-engine",
  "agentchat-platform-api",
  "agentchat-platform-linux",
@@ -627,16 +628,25 @@ version = "0.1.0"
 dependencies = [
  "agentchat-brand",
  "agentchat-crypto",
+ "agentchat-policy",
+ "agentchat-ports",
  "agentchat-protocol",
+ "agentchat-scanner",
+ "agentchat-server-client",
  "agentchat-server-contract",
+ "agentchat-store",
+ "agentchat-transport",
  "axum",
+ "futures-util",
  "hex",
  "laravel-rust",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

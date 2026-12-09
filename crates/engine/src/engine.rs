@@ -365,8 +365,10 @@ impl Engine {
             },
             identity.scanner_salt,
         )
-        .or_else(|_| Scanner::new("", &secrets, PathPolicy::default(), identity.scanner_salt))
-        .unwrap_or_else(|_| unreachable!("empty path policy always builds"));
+        .or_else(|_| {
+            Scanner::with_default_rules(&secrets, PathPolicy::default(), identity.scanner_salt)
+        })
+        .unwrap_or_else(|_| unreachable!("built-in rules with empty path policy always build"));
         let views = ViewHost::new(cfg.brand, *identity.view_key);
         let slots = usize::from(cfg.limits.answer_concurrency.max(1));
         let state = State {

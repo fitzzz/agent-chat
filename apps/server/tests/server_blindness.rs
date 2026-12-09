@@ -22,7 +22,7 @@ use agentchat_protocol::{
 };
 use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
 use app::relay::hub::Hub;
-use app::relay::session::{self, Outbound, RELAY_PROVE_DOMAIN, prove_payload};
+use app::relay::session::{self, Outbound, RELAY_HELLO_DOMAIN, prove_payload};
 use laravel::db::{self, AssertSqlSafe};
 use laravel::testing::prelude::*;
 use serde_json::json;
@@ -201,7 +201,8 @@ async fn ws_session(
     let (in_tx, in_rx) = mpsc::channel(64);
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let nonce = [5u8; 32];
-    laravel::task::spawn(session::run(in_rx, out_tx, hub, nonce));
+    let origin = "https://chat.example.test";
+    laravel::task::spawn(session::run(in_rx, out_tx, hub, nonce, origin.to_owned()));
     let client = |frame: ClientFrame, frames: &mut Vec<String>| {
         let text = serde_json::to_string(&frame).unwrap();
         frames.push(text.clone());
@@ -222,7 +223,7 @@ async fn ws_session(
         .unwrap();
     let signature = device
         .keys
-        .sign_detached(RELAY_PROVE_DOMAIN, &prove_payload(&nonce, &device.id));
+        .sign_detached(RELAY_HELLO_DOMAIN, &prove_payload(&nonce, origin));
     in_tx
         .send(client(
             ClientFrame::Prove {

@@ -59,7 +59,7 @@ fn envelope(id: &EnvelopeId, from: &DeviceAddr, to: &DeviceAddr) -> SealedEnvelo
 }
 
 fn cleared(id: &EnvelopeId) -> Cleared<OutboundMessage> {
-    let scanner = Scanner::new("", &[], PathPolicy::default(), [0; 16]).unwrap();
+    let scanner = Scanner::with_default_rules(&[], PathPolicy::default(), [0; 16]).unwrap();
     let limits = Limits::default();
     let ctx = OutboundContext {
         envelope_id: id.clone(),

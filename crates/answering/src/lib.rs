@@ -71,8 +71,9 @@ pub fn default_scanner() -> Arc<Scanner> {
         Ok(scanner) => Arc::new(scanner),
         // Hard-coded globs are valid; fall back to a glob-free scanner rather than panicking.
         Err(_) => Arc::new(
-            Scanner::new("", &[], PathPolicy::default(), [0; 16])
-                .unwrap_or_else(|_| unreachable!("an empty path policy always builds")),
+            Scanner::with_default_rules(&[], PathPolicy::default(), [0; 16]).unwrap_or_else(|_| {
+                unreachable!("built-in rules with an empty path policy always build")
+            }),
         ),
     }
 }

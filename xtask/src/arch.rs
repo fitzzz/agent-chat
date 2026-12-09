@@ -224,7 +224,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         let path = entry.path();
         if path.is_dir() {
             let name = entry.file_name();
-            if name == "target" || name == "node_modules" || name == ".git" {
+            if name == "target" || name == "node_modules" || name == ".git" || name == ".herdr" {
                 continue;
             }
             collect_rs_files(&path, out)?;
@@ -242,7 +242,7 @@ fn walk_filenames(dir: &Path, root: &Path, bad_files: &mut Vec<String>) -> Resul
         let name_str = name.to_string_lossy();
         if matches!(
             name_str.as_ref(),
-            ".git" | "target" | "node_modules" | "dist" | "build"
+            ".git" | ".herdr" | "target" | "node_modules" | "dist" | "build"
         ) {
             continue;
         }

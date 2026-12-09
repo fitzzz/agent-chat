@@ -21,6 +21,9 @@ struct Args {
     /// Team server URL (overrides the configured one).
     #[arg(long, env = "AGENTCHAT_SERVER")]
     server: Option<String>,
+    /// Allow plain http:// server URLs (loopback / trusted LAN development only).
+    #[arg(long, env = "AGENTCHAT_ALLOW_INSECURE_HTTP")]
+    allow_insecure_http: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -89,7 +92,7 @@ async fn run(args: Args) -> Result<(), String> {
                 platform_select::terminate_requested().await;
                 stop.cancel();
             });
-            compose::run(brand, args.server, shutdown).await
+            compose::run(brand, args.server, args.allow_insecure_http, shutdown).await
         }
         Command::Conformance { desktop } => {
             println!("{}", conformance(brand, desktop).await?);

@@ -40,3 +40,14 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
+
+[dev-dependencies]
+agentchat-policy.workspace = true
+agentchat-ports.workspace = true
+agentchat-scanner.workspace = true
+agentchat-server-client.workspace = true
+agentchat-store.workspace = true
+agentchat-transport.workspace = true
+futures-util.workspace = true
+tempfile.workspace = true
+zeroize.workspace = true

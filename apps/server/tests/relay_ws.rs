@@ -15,11 +15,11 @@ mod ws_client;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentchat_protocol::{B64, DeviceId};
+use agentchat_protocol::B64;
 use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
 use app::relay::hub::Hub;
 use app::relay::session::{
-    self, CLOSE_POLICY, CLOSE_PROTOCOL, Outbound, RELAY_PROVE_DOMAIN, prove_payload,
+    self, CLOSE_POLICY, CLOSE_PROTOCOL, Outbound, RELAY_HELLO_DOMAIN, prove_payload,
 };
 use laravel::testing::prelude::*;
 use serde_json::json;
@@ -27,6 +27,7 @@ use support::{TestDevice, pair, seal};
 use tokio::sync::mpsc;
 
 const NONCE: [u8; 32] = [7; 32];
+const ORIGIN: &str = "https://chat.example.test";
 
 struct Session {
     tx: mpsc::Sender<String>,
@@ -38,7 +39,7 @@ impl Session {
         let hub: Arc<Hub> = laravel::resolve::<Hub>().await.unwrap().into();
         let (in_tx, in_rx) = mpsc::channel(64);
         let (out_tx, out_rx) = mpsc::channel(64);
-        laravel::task::spawn(session::run(in_rx, out_tx, hub, NONCE));
+        laravel::task::spawn(session::run(in_rx, out_tx, hub, NONCE, ORIGIN.to_owned()));
         let mut session = Self {
             tx: in_tx,
             rx: out_rx,
@@ -93,11 +94,11 @@ fn hello(device: &TestDevice, resume_after: u64) -> ClientFrame {
     }
 }
 
-fn prove(device: &TestDevice, nonce: &[u8], as_device: &DeviceId) -> ClientFrame {
+fn prove(device: &TestDevice, nonce: &[u8], origin: &str) -> ClientFrame {
     ClientFrame::Prove {
         signature: B64(device
             .keys
-            .sign_detached(RELAY_PROVE_DOMAIN, &prove_payload(nonce, as_device))
+            .sign_detached(RELAY_HELLO_DOMAIN, &prove_payload(nonce, origin))
             .to_vec()),
     }
 }
@@ -105,7 +106,7 @@ fn prove(device: &TestDevice, nonce: &[u8], as_device: &DeviceId) -> ClientFrame
 async fn connect(device: &TestDevice, resume_after: u64) -> (Session, u64) {
     let mut session = Session::open().await;
     session.send(&hello(device, resume_after)).await;
-    session.send(&prove(device, &NONCE, &device.id)).await;
+    session.send(&prove(device, &NONCE, ORIGIN)).await;
     match session.next().await {
         ServerFrame::Ready { head } => (session, head),
         other => panic!("expected ready, got {other:?}"),
@@ -216,7 +217,7 @@ async fn the_handshake_needs_both_the_token_and_the_device_key(app: Application)
     // Right token, wrong key (Bob signs for Alice's device).
     let mut s = Session::open().await;
     s.send(&hello(&p.alice, 0)).await;
-    s.send(&prove(&p.bob, &NONCE, &p.alice.id)).await;
+    s.send(&prove(&p.bob, &NONCE, ORIGIN)).await;
     assert_eq!(s.closed().await, CLOSE_POLICY);
 
     // Right key, wrong token.
@@ -227,7 +228,7 @@ async fn the_handshake_needs_both_the_token_and_the_device_key(app: Application)
         resume_after: 0,
     })
     .await;
-    s.send(&prove(&p.alice, &NONCE, &p.alice.id)).await;
+    s.send(&prove(&p.alice, &NONCE, ORIGIN)).await;
     assert_eq!(s.closed().await, CLOSE_POLICY);
 
     // Bob's token claiming Alice's device id.
@@ -238,13 +239,20 @@ async fn the_handshake_needs_both_the_token_and_the_device_key(app: Application)
         resume_after: 0,
     })
     .await;
-    s.send(&prove(&p.bob, &NONCE, &p.alice.id)).await;
+    s.send(&prove(&p.bob, &NONCE, ORIGIN)).await;
     assert_eq!(s.closed().await, CLOSE_POLICY);
 
     // A signature over a different nonce (replay) fails.
     let mut s = Session::open().await;
     s.send(&hello(&p.alice, 0)).await;
-    s.send(&prove(&p.alice, &[8; 32], &p.alice.id)).await;
+    s.send(&prove(&p.alice, &[8; 32], ORIGIN)).await;
+    assert_eq!(s.closed().await, CLOSE_POLICY);
+
+    // A signature over a different origin fails.
+    let mut s = Session::open().await;
+    s.send(&hello(&p.alice, 0)).await;
+    s.send(&prove(&p.alice, &NONCE, "https://other.example.test"))
+        .await;
     assert_eq!(s.closed().await, CLOSE_POLICY);
 
     // Protocol violations close with 1002.
@@ -310,8 +318,9 @@ async fn the_relay_works_over_a_real_websocket(app: Application) {
     socket
         .send_text(&serde_json::to_string(&hello(&p.alice, 0)).unwrap())
         .await;
+    let origin = "http://chat.test";
     socket
-        .send_text(&serde_json::to_string(&prove(&p.alice, nonce.as_bytes(), &p.alice.id)).unwrap())
+        .send_text(&serde_json::to_string(&prove(&p.alice, nonce.as_bytes(), origin)).unwrap())
         .await;
     assert_eq!(socket.recv_json().await["type"], "ready");
     let deliver = socket.recv_json().await;

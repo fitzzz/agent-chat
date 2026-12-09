@@ -317,6 +317,17 @@ impl DeviceSecret {
         self.derive(DEVICE_CLEARANCE_INFO)
     }
 
+    /// Signs a domain-separated payload with this device's derived Ed25519 identity key.
+    ///
+    /// Produces the exact same signature as [`DeviceKeys::sign_detached`] derived from
+    /// this secret, without needing a KEM keypair.
+    #[must_use]
+    pub fn sign_detached(&self, domain: &[u8], payload: &[u8]) -> [u8; 64] {
+        let signing = derive_signing_key(self);
+        let msg = detached_sig_input(domain, payload);
+        signing.sign(&msg).to_bytes()
+    }
+
     /// Key for keyed audit-record digests.
     #[must_use]
     pub fn derive_audit_key(&self) -> Zeroizing<[u8; 32]> {

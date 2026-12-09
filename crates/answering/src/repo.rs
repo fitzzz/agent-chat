@@ -194,10 +194,21 @@ impl FsRepoReader {
                 .collect(),
             TrackedFiles::Git => git_ls_files(&root)?,
         };
-        let shared_roots = shared_paths
-            .iter()
-            .filter_map(|p| normalize_rel_path(p.trim_end_matches('/')).ok())
-            .collect();
+        let shared_roots = if shared_paths.is_empty() {
+            vec![".".to_string()]
+        } else {
+            shared_paths
+                .iter()
+                .filter_map(|p| {
+                    let trimmed = p.trim_end_matches('/');
+                    if trimmed == "." {
+                        Some(".".to_string())
+                    } else {
+                        normalize_rel_path(trimmed).ok()
+                    }
+                })
+                .collect()
+        };
         let deny_globs = HARD_DENIED_GLOBS
             .iter()
             .map(|g| (*g).to_string())

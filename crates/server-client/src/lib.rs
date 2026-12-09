@@ -68,6 +68,12 @@ impl RelayProver for agentchat_crypto::DeviceKeys {
     }
 }
 
+impl RelayProver for agentchat_crypto::DeviceSecret {
+    fn sign_relay_hello(&self, domain: &[u8], payload: &[u8]) -> [u8; 64] {
+        self.sign_detached(domain, payload)
+    }
+}
+
 #[derive(Default)]
 struct Auth {
     device: Option<DeviceId>,

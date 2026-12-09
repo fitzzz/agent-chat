@@ -86,7 +86,7 @@ fn body(text: &str) -> EnvelopeBody {
 }
 
 fn cleared(id: &EnvelopeId, text: &str) -> Cleared<OutboundMessage> {
-    let scanner = Scanner::new("", &[], PathPolicy::default(), [0; 16]).unwrap();
+    let scanner = Scanner::with_default_rules(&[], PathPolicy::default(), [0; 16]).unwrap();
     let limits = Limits::default();
     let ctx = OutboundContext {
         envelope_id: id.clone(),
@@ -288,7 +288,7 @@ async fn at_rest_encryption_leaves_no_plaintext_in_db_or_wal_bytes() {
     let path = db_path(&dir);
     let store = open(&path);
     let canaries = [
-        "CANARY-OUTBOUND-ask-7f3a",
+        "canary outbound ask marker alpha",
         "CANARY-NOTE-TITLE-9c1e",
         "CANARY-NOTE-BODY-2b8d",
         "CANARY-REPLY-TEXT-55aa",

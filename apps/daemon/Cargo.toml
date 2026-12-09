@@ -29,6 +29,7 @@ agentchat-connector-mcp-baseline.workspace = true
 agentchat-connector-opencode.workspace = true
 agentchat-connector-paseo.workspace = true
 agentchat-connector-t3code.workspace = true
+agentchat-crypto.workspace = true
 agentchat-engine.workspace = true
 agentchat-platform-api = { workspace = true, features = ["conformance"] }
 agentchat-ports.workspace = true

@@ -7,6 +7,7 @@ use agentchat_answering::{AnsweringConfig, default_answerers};
 use agentchat_brand::Brand;
 use agentchat_connector_api::{ConnectorEnv, ConnectorFactory};
 use agentchat_connector_host::ConnectorHost;
+use agentchat_crypto::DeviceSecret;
 use agentchat_engine::{Daemon, DaemonConfig, DaemonParts};
 use agentchat_platform_api::{DaemonPlatform, SecretStore};
 use agentchat_ports::{Clock, Entropy, Link};
@@ -23,6 +24,10 @@ use crate::platform_select;
 pub const STORE_KEY: &str = "store-key";
 /// Keychain entry holding the LAN transport identity key.
 pub const TRANSPORT_KEY: &str = "transport-key";
+/// Keychain entry shared with `agentchat-engine::identity` holding the master device secret.
+pub const DEVICE_SECRET_KEY: &str = "agentchat/device-secret";
+/// Placeholder URL used before a team server is configured so `agentchatd` boots locally.
+pub const UNCONFIGURED_SERVER_URL: &str = "https://unconfigured.invalid";
 /// Local database file in `data_dir` (PLAN.md §6.2).
 pub const DB_FILE: &str = "agentchat.db";
 /// Mirrors `agentchat_platform_portable::ENDPOINT_FILE`: where OS-agnostic clients look up the
@@ -99,6 +104,7 @@ pub fn connector_factories() -> Vec<Box<dyn ConnectorFactory>> {
 pub async fn compose(
     platform: DaemonPlatform,
     server_url: Option<String>,
+    allow_insecure_http: bool,
 ) -> Result<DaemonParts, String> {
     let clock: Arc<dyn Clock> = Arc::new(OsClock);
     let entropy: Arc<dyn Entropy> = Arc::new(OsEntropy);
@@ -114,13 +120,26 @@ pub async fn compose(
     let store = SqliteStore::open(&data_dir.join(DB_FILE), store_key)
         .map_err(|e| format!("open store: {e}"))?;
 
+    let device_secret = load_or_create_key(
+        platform.secrets.as_ref(),
+        DEVICE_SECRET_KEY,
+        entropy.as_ref(),
+    )
+    .await?;
+    let base_url = server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(UNCONFIGURED_SERVER_URL)
+        .to_string();
     let server = ServerClient::new(ServerClientConfig {
-        base_url: server_url.unwrap_or_default(),
+        base_url,
         device_id: None,
         bearer_token: None,
-        allow_insecure_http: false,
+        allow_insecure_http,
     })
     .map_err(|e| format!("server client: {e}"))?;
+    server.set_relay_prover(Arc::new(DeviceSecret::from_bytes(device_secret)));
     let relay = server.relay_link();
 
     let transport_key =
@@ -174,6 +193,7 @@ pub async fn compose(
 pub async fn run(
     brand: Brand,
     server_url: Option<String>,
+    allow_insecure_http: bool,
     shutdown: CancellationToken,
 ) -> Result<(), String> {
     let platform = platform_select::select_daemon_platform(&brand).map_err(|e| e.to_string())?;
@@ -186,7 +206,7 @@ pub async fn run(
         server_url: server_url.clone(),
         ..DaemonConfig::default()
     };
-    let parts = compose(platform, server_url).await?;
+    let parts = compose(platform, server_url, allow_insecure_http).await?;
     Daemon::run(parts, cfg, shutdown)
         .await
         .map_err(|e| e.to_string())
