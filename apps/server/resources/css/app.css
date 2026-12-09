@@ -1186,11 +1186,21 @@ svg {
   gap: 12px;
 }
 
+.device-linking-banner {
+  margin-bottom: 14px;
+  padding: 11px 16px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--subtle);
+  color: var(--ink);
+  font-size: 13.5px;
+}
+
 .device-hero-server {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 6px;
   flex-wrap: wrap;
   padding: 13px 20px;
   border-top: 1px solid var(--line);

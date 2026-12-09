@@ -510,12 +510,15 @@ pub async fn link_decide(
     if !logins::decide(login.id, user.id, approve).await? {
         laravel::validation::invalid!(code => "That code has expired or was already used.");
     }
-    let status = if approve {
-        "Device linked. It finishes signing in by itself."
+    let (target, status) = if approve {
+        (
+            "/devices?linking=1",
+            "Device linked. It finishes signing in by itself.",
+        )
     } else {
-        "Request denied."
+        ("/devices", "Request denied.")
     };
-    Ok(Redirect::to("/devices").with("status", status))
+    Ok(Redirect::to(target).with("status", status))
 }
 
 /// `GET /install`

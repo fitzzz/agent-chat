@@ -503,6 +503,34 @@ pub async fn compose(
     })
 }
 
+/// Picks a human-readable computer name for device enrollment (never `"Me"`).
+#[must_use]
+pub fn detect_device_name() -> String {
+    if let Ok(raw) = std::env::var(Brand::CURRENT.env_var("DEVICE_NAME")) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "This computer".to_string()
+}
+
 /// Selects the platform, records the endpoint, composes the parts, and runs until shutdown.
 ///
 /// # Errors
@@ -521,6 +549,7 @@ pub async fn run(
     let cfg = DaemonConfig {
         brand,
         server_url: composed.configured_server_url,
+        display_name: detect_device_name(),
         repo_opener: Some(Arc::new(open_session_repo)),
         write_private_file: Some(Arc::new(|path, contents| {
             platform_select::write_private_file(path, contents).map_err(|e| e.to_string())
@@ -536,6 +565,13 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detected_device_name_is_non_empty_and_not_me() {
+        let name = detect_device_name();
+        assert!(!name.trim().is_empty());
+        assert_ne!(name, "Me");
+    }
 
     #[test]
     fn stored_keys_must_be_exactly_32_bytes() {

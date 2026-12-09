@@ -1,5 +1,5 @@
 import { Link, router } from '@inertiajs/react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Layout } from '../components/Layout';
 import { ArrowRightIcon, CheckIcon, TerminalComputerIcon } from '../components/Icons';
 import { formatOsLabel, formatRelativeTime, isOnlineTimestamp } from '../shared';
@@ -10,6 +10,37 @@ export default function Devices(props: DevicesPage) {
   const firstOnline = activeDevices.find((d) => isOnlineTimestamp(d.last_seen_at));
   const initialId = firstOnline?.id ?? activeDevices[0]?.id ?? props.devices[0]?.id ?? null;
   const [selectedId, setSelectedId] = useState<string | null>(initialId);
+
+  const initialLinking =
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('linking') === '1';
+  const [linking, setLinking] = useState(initialLinking);
+  const initialActiveIdsRef = useRef<Set<string>>(new Set(activeDevices.map((d) => d.id)));
+  const pollAttemptsRef = useRef(0);
+
+  useEffect(() => {
+    if (!linking) return;
+    const newlyLinked = activeDevices.find((d) => !initialActiveIdsRef.current.has(d.id));
+    if (newlyLinked) {
+      setSelectedId(newlyLinked.id);
+      setLinking(false);
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({}, '', '/devices');
+      }
+      return;
+    }
+    if (pollAttemptsRef.current >= 15) {
+      setLinking(false);
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({}, '', '/devices');
+      }
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      pollAttemptsRef.current += 1;
+      router.reload({ only: ['devices'] });
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [linking, props.devices]);
 
   const selectedDevice =
     props.devices.find((d) => d.id === selectedId) ?? firstOnline ?? activeDevices[0] ?? props.devices[0] ?? null;
@@ -60,54 +91,68 @@ export default function Devices(props: DevicesPage) {
       )}
 
       {selectedDevice ? (
-        <section className="device-hero-card" aria-label="Selected device">
-          <div className="device-hero-top">
-            <div className="device-hero-identity">
-              <TerminalComputerIcon size={36} />
-              <div>
-                <p className="device-hero-name">{selectedDevice.name}</p>
-                <p className="device-hero-os">
-                  {formatOsLabel(selectedDevice.os)}
-                  {!selectedDevice.revoked && (
-                    <>
-                      {' · '}
-                      <span className="tabular">
-                        Last seen {formatRelativeTime(selectedDevice.last_seen_at)}
-                      </span>
-                    </>
-                  )}
-                </p>
+        <>
+          {linking && (
+            <div className="device-linking-banner" role="status">
+              Finishing link with your new computer. It will appear here in a few seconds.
+            </div>
+          )}
+          <section className="device-hero-card" aria-label="Selected device">
+            <div className="device-hero-top">
+              <div className="device-hero-identity">
+                <TerminalComputerIcon size={36} />
+                <div>
+                  <p className="device-hero-name">{selectedDevice.name}</p>
+                  <p className="device-hero-os">
+                    {formatOsLabel(selectedDevice.os)}
+                    {!selectedDevice.revoked && (
+                      <>
+                        {' · '}
+                        <span className="tabular">
+                          Last seen {formatRelativeTime(selectedDevice.last_seen_at)}
+                        </span>
+                      </>
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              <div className="device-hero-status">
+                <span className="online-indicator">
+                  <span className={`status-dot${isSelectedOnline ? ' online' : ''}`} />
+                  <span>
+                    {selectedDevice.revoked
+                      ? 'Removed'
+                      : isSelectedOnline
+                        ? 'Connected'
+                        : 'Offline'}
+                  </span>
+                </span>
+                {!selectedDevice.revoked && (
+                  <button
+                    type="button"
+                    className="btn small secondary"
+                    onClick={() => router.post(`/devices/${selectedDevice.id}/revoke`)}
+                  >
+                    Remove
+                  </button>
+                )}
               </div>
             </div>
 
-            <div className="device-hero-status">
-              <span className="online-indicator">
-                <span className={`status-dot${isSelectedOnline ? ' online' : ''}`} />
-                <span>
-                  {selectedDevice.revoked
-                    ? 'Removed'
-                    : isSelectedOnline
-                      ? 'Connected'
-                      : 'Offline'}
-                </span>
-              </span>
-              {!selectedDevice.revoked && (
-                <button
-                  type="button"
-                  className="btn small secondary"
-                  onClick={() => router.post(`/devices/${selectedDevice.id}/revoke`)}
-                >
-                  Remove
-                </button>
-              )}
+            <div className="device-hero-server">
+              <span className="muted">Company server:</span>
+              <span>{props.server_url || 'Team server'}</span>
             </div>
-          </div>
-
-          <div className="device-hero-server">
-            <span className="muted">Company server</span>
-            <span>{props.server_url || 'Team server'}</span>
-          </div>
-        </section>
+          </section>
+        </>
+      ) : linking ? (
+        <div className="empty-state" role="status" style={{ marginBottom: 28 }}>
+          <p className="empty-state-title">Finishing link with your computer...</p>
+          <p className="muted">
+            Approved. Waiting a few seconds for your computer to finish signing in.
+          </p>
+        </div>
       ) : (
         <div className="empty-state" style={{ marginBottom: 28 }}>
           <p className="empty-state-title">No computers linked yet</p>

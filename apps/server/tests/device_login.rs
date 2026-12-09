@@ -83,7 +83,7 @@ async fn device_login_lifecycle_pending_slow_down_approve_once_then_consumed(app
         .acting_as(&alice)
         .form([("code", user_code.as_str()), ("decision", "approve")])
         .await
-        .assert_redirect_to("/devices");
+        .assert_redirect_to("/devices?linking=1");
 
     app.travel(6.seconds());
     let approved = poll().await;
@@ -238,7 +238,7 @@ async fn mint_device_rolls_back_claim_and_device_insert_on_failure(app: Applicat
         .acting_as(&alice)
         .form([("code", user_code.as_str()), ("decision", "approve")])
         .await
-        .assert_redirect_to("/devices");
+        .assert_redirect_to("/devices?linking=1");
 
     // Simulate a failure at the final step (`attach_device`) after `claim_approved` and `devices::insert`.
     laravel::db::default_connection()
