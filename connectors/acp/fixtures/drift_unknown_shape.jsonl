@@ -1,0 +1,2 @@
+{"scenario":"drift_unknown_shape","op":"probe","env":{"acp_sessions":[{"id":"sess-1","agent":"gemini","cwd":"/work/billing","state":"idle"}]},"expect":{"error":"drift"}}
+{"door":"acp_stdio","method":"initialize","params":{"protocolVersion":1},"result":{"version":"2","capabilities":{}}}

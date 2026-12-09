@@ -1,0 +1,2 @@
+{"scenario":"draft_collision_refused","op":"ring","session":"agent-9","expect":{"outcome":"refused","state":"human_drafting"}}
+{"door":"cli","method":"ls","params":{"args":["ls","--json"]},"result":{"agents":[{"id":"agent-9","title":"billing","status":"awaiting_input","provider":"claude","cwd":"/work/billing"}]}}

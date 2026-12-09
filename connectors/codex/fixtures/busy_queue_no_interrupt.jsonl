@@ -1,0 +1,3 @@
+{"scenario":"busy_queue_no_interrupt","op":"ring","session":"th-1","expect":{"outcome":"refused","state":"busy"}}
+# An active turn is never steered (turn/steer) or interrupted (turn/interrupt).
+{"door":"local_socket","method":"thread/read","params":{"threadId":"th-1"},"result":{"thread":{"id":"th-1","status":{"type":"active","activeFlags":[]}}}}

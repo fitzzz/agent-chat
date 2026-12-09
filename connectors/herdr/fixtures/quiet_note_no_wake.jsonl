@@ -1,0 +1,2 @@
+{"scenario":"quiet_note_no_wake","op":"note","session":"t7","expect":{"error":"unavailable"}}
+# Herdr has no non-waking door: the note is never typed into the terminal (zero exchanges).

@@ -1,15 +1,29 @@
+# OpenCode agent connector (`opencode serve` REST). `/doc` is verified before every wake.
 schema = 1
 id = "opencode"
 name = "OpenCode"
 version = "0.1.0"
 role = "agent"
-max_capabilities = ["discover", "report_state", "wake_idle", "correlate_reply", "read_context"]
+max_capabilities = ["discover", "report_state", "wake_idle", "note_no_wake", "correlate_reply", "read_context"]
+
+[[detect]]
+kind = "binary_on_path"
+name = "opencode"
 
 [runtime]
 kind = "builtin"
+
+[params]
+base_url = "http://127.0.0.1:4096"
+http_timeout_ms = 5000
+max_sessions = 5
+
+[used_surface]
+commands = ["opencode serve"]
+http_routes = ["GET /doc", "GET /session", "GET /session/status", "POST /session/{id}/prompt_async", "GET /session/{id}/message"]
 
 [[rungs]]
 id = "opencode-http"
 door = "http_api"
 priority = 10
-capabilities = ["discover", "report_state", "wake_idle", "correlate_reply", "read_context"]
+capabilities = ["discover", "report_state", "wake_idle", "note_no_wake", "correlate_reply", "read_context"]

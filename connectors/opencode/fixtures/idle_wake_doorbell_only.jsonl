@@ -1,0 +1,4 @@
+{"scenario":"idle_wake_doorbell_only","op":"ring","session":"ses_1","expect":{"outcome":"delivered","native_turn":null}}
+{"door":"http","method":"GET /doc","params":{},"result":{"openapi":"3.1.1","info":{"title":"opencode","version":"2.5.0"},"paths":{"/session":{},"/session/status":{},"/session/{sessionID}":{},"/session/{sessionID}/message":{},"/session/{sessionID}/prompt_async":{},"/event":{}}}}
+{"door":"http","method":"GET /session/status","params":{},"result":{}}
+{"door":"http","method":"POST /session/{id}/prompt_async","params":{"id":"ses_1","body":{"parts":[{"type":"text","text":"${DOORBELL}"}],"noReply":"$ABSENT"}},"result":null}

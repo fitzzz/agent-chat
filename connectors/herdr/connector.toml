@@ -1,12 +1,38 @@
+# Herdr host connector (`hc` OpenRPC). Hot-patchable via signed manifest updates (channel 2):
+# method names and the draft wait live in [params]; the capability ceiling is compiled in.
 schema = 1
 id = "herdr"
-name = "Herdr (hc OpenRPC)"
+name = "Herdr"
 version = "0.1.0"
 role = "host"
 max_capabilities = ["discover", "report_state", "wake_idle", "read_context"]
 
+[[detect]]
+kind = "env_var"
+name = "HC_TERMINAL_ID"
+require_non_empty = true
+
+[[detect]]
+kind = "binary_on_path"
+name = "hc"
+
 [runtime]
 kind = "builtin"
+
+[params]
+socket_env = "HC_TERMINAL_SOCKET"
+rpc_timeout_ms = 5000
+draft_wait_s = 60
+context_lines = 200
+list_method = "terminal.list"
+get_method = "terminal.get"
+send_method = "terminal.send"
+label_method = "terminal.label"
+read_method = "terminal.read"
+
+[used_surface]
+rpc_methods = ["hello", "terminal.list", "terminal.get", "terminal.send", "terminal.label", "terminal.read"]
+env_vars = ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"]
 
 [[rungs]]
 id = "hc-openrpc"

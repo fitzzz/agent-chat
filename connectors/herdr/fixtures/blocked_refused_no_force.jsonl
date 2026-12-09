@@ -1,0 +1,2 @@
+{"scenario":"blocked_refused_no_force","op":"ring","session":"t7","expect":{"outcome":"refused","state":"blocked"}}
+{"door":"host_rpc","method":"terminal.get","params":{"terminal":"t7"},"result":{"address":"t7","state":"live","status":{"state":"blocked","kind":"permission","msg":"Allow edit?"}}}

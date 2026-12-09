@@ -1,0 +1,2 @@
+{"scenario":"quiet_note_no_wake","op":"note","session":"th-1","expect":{"outcome":"queued"}}
+{"door":"local_socket","method":"thread/inject_items","params":{"threadId":"th-1","items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"${NOTE}"}]}]},"result":{}}

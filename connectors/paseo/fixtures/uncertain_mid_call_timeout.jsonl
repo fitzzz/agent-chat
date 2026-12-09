@@ -1,0 +1,3 @@
+{"scenario":"uncertain_mid_call_timeout","op":"ring","session":"agent-9","expect":{"outcome":"uncertain"}}
+{"door":"cli","method":"ls","params":{"args":["ls","--json"]},"result":{"agents":[{"id":"agent-9","title":"billing","status":"idle","provider":"claude","cwd":"/work/billing"}]}}
+{"door":"cli","method":"send","params":{"args":["send","--behavior","queue","--json","agent-9","${DOORBELL}"]},"hang":true}

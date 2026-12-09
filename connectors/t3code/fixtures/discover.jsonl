@@ -1,0 +1,2 @@
+{"scenario":"discover","op":"discover","expect":{"sessions":[{"native_id":"thr-1","title":"billing","role":"host","state":"idle","cwd":"/work/billing-wt","repo_root":"/work/billing-wt","metadata":{"single_writer":true,"project_id":"prj-1"}}]}}
+{"door":"ws","method":"orchestration.getSnapshot","params":{},"result":{"snapshotSequence":41,"threads":[{"id":"thr-1","title":"billing","projectId":"prj-1","worktreePath":"/work/billing-wt","session":{"status":"ready","providerName":"codex"},"messages":[{"role":"user","text":"hi"}]}]}}

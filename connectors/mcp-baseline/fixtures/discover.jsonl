@@ -1,0 +1,2 @@
+{"scenario":"discover","op":"discover","expect":{"sessions":[{"native_id":"mcp-1","title":"cursor","state":"unknown","process":{"pid":900,"started_at_ms":9000},"cwd":"/work/billing","metadata":{"pull_only":true,"wake_suppressed":true}}]}}
+{"door":"mcp_pull","method":"clients.list","params":{},"result":{"clients":[{"id":"mcp-1","title":"cursor","pid":900,"started_at_ms":9000,"cwd":"/work/billing"}]}}

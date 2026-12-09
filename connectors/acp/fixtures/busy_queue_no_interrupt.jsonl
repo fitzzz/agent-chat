@@ -1,0 +1,2 @@
+{"scenario":"busy_queue_no_interrupt","op":"ring","session":"sess-1","env":{"acp_sessions":[{"id":"sess-1","agent":"gemini","cwd":"/work/billing","state":"busy"}]},"expect":{"outcome":"refused","state":"busy"}}
+# ACP has no queue-behind-turn and session/cancel is never sent; the host ladder queues via MCP pull.

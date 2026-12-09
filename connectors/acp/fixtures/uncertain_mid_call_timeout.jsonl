@@ -1,0 +1,2 @@
+{"scenario":"uncertain_mid_call_timeout","op":"ring","session":"sess-1","env":{"acp_sessions":[{"id":"sess-1","agent":"gemini","cwd":"/work/billing","state":"idle"}]},"expect":{"outcome":"uncertain"}}
+{"door":"acp_stdio","method":"session/prompt","params":{"sessionId":"sess-1"},"hang":true}

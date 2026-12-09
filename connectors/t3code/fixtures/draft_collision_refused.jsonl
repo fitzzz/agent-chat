@@ -1,0 +1,2 @@
+{"scenario":"draft_collision_refused","op":"ring","session":"thr-1","expect":{"outcome":"refused","state":"human_drafting"}}
+{"door":"ws","method":"orchestration.getSnapshot","params":{},"result":{"snapshotSequence":41,"threads":[{"id":"thr-1","title":"billing","projectId":"prj-1","worktreePath":"/work/billing-wt","session":{"status":"awaiting_input","providerName":"codex"},"messages":[{"role":"user","text":"hi"}]}]}}

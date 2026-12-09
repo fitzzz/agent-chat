@@ -1,3 +1,5 @@
+# Claude Code agent connector. The inbox wire line is hot-patchable via signed manifest
+# updates: `inbound_line` (Unix, tokenless) and `inbound_line_with_token` (Windows only).
 schema = 1
 id = "claude-code"
 name = "Claude Code"
@@ -5,8 +7,28 @@ version = "0.1.0"
 role = "agent"
 max_capabilities = ["discover", "report_state", "wake_idle", "note_no_wake", "correlate_reply", "read_context"]
 
+[[detect]]
+kind = "process_name"
+pattern = "claude"
+
+[[detect]]
+kind = "env_var"
+name = "CLAUDE_CODE_MESSAGING_SOCKET"
+require_non_empty = true
+
 [runtime]
 kind = "builtin"
+
+[params]
+inbound_line = '{"type":"message","from":"agent-chat","text":"${text}"}'
+inbound_line_with_token = '{"type":"message","from":"agent-chat","token":"${token}","text":"${text}"}'
+windows_hold_allow_kinds = ["reply_ready", "approved_request"]
+ack_expected = true
+ack_timeout_ms = 3000
+
+[used_surface]
+env_vars = ["CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN"]
+commands = ["agentchat hook claude SessionStart", "agentchat hook claude UserPromptSubmit", "agentchat hook claude PreToolUse", "agentchat hook claude Stop"]
 
 [[rungs]]
 id = "claude-inbox-socket"

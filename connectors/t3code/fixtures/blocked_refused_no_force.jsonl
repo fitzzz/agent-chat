@@ -1,0 +1,2 @@
+{"scenario":"blocked_refused_no_force","op":"ring","session":"thr-1","expect":{"outcome":"refused","state":"blocked"}}
+{"door":"ws","method":"orchestration.getSnapshot","params":{},"result":{"snapshotSequence":41,"threads":[{"id":"thr-1","title":"billing","projectId":"prj-1","worktreePath":"/work/billing-wt","session":{"status":"awaiting_approval","providerName":"codex"},"messages":[{"role":"user","text":"hi"}]}]}}

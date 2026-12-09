@@ -1,0 +1,2 @@
+{"scenario":"drift_unknown_shape","op":"discover","expect":{"error":"drift"}}
+{"door":"local_socket","method":"thread/loaded/list","params":{},"result":{"threads":[{"id":"th-1"}]}}

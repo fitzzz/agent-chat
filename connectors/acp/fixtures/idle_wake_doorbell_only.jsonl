@@ -1,0 +1,2 @@
+{"scenario":"idle_wake_doorbell_only","op":"ring","session":"sess-1","env":{"acp_sessions":[{"id":"sess-1","agent":"gemini","cwd":"/work/billing","state":"idle"}]},"expect":{"outcome":"delivered"}}
+{"door":"acp_stdio","method":"session/prompt","params":{"sessionId":"sess-1","prompt":[{"type":"text","text":"${DOORBELL}"}]},"result":{"stopReason":"end_turn"}}

@@ -1,0 +1,2 @@
+{"scenario":"quiet_note_no_wake","op":"note","session":"thr-1","expect":{"error":"unavailable"}}
+# No non-waking door: the note falls back to the inbox digest (zero exchanges).

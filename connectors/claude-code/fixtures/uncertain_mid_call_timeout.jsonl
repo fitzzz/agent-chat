@@ -1,0 +1,3 @@
+{"scenario":"uncertain_mid_call_timeout","op":"ring","session":"300@3000","env":{"processes":[{"pid":300,"started_at_ms":3000,"name":"claude","cwd":"/work/billing","cmdline":["claude"],"env":{"CLAUDE_CODE_MESSAGING_SOCKET":"/run/claude-300.sock","CLAUDE_CODE_MESSAGING_TOKEN":"tok-SECRET-300"}}]},"expect":{"outcome":"uncertain"}}
+{"door":"hooks","method":"state.read","params":{"session":"300@3000"},"result":{"state":"idle"}}
+{"door":"local_socket","method":"inbound","params":{"socket":"/run/claude-300.sock"},"hang":true}

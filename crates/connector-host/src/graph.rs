@@ -1,0 +1,426 @@
+//! `SessionGraph`: OS-agnostic process-tree ancestry deduplication (PLAN §7.2).
+//!
+//! Uses ONLY `platform-api::ProcessInspector`. Every process is anchored as
+//! `ProcessRef { pid, started_at_ms }` so recycled PIDs never collide with old sessions.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use agentchat_connector_api::{ConnectorRole, DetectedSession, NativeSessionId, ProcessRef};
+use agentchat_platform_api::{Pid, ProcessInspector};
+use agentchat_ports::{EndpointId, EndpointSummary};
+
+use crate::markers::{HostMarker, host_marker, read_markers};
+
+/// Metadata key a host connector sets to the pid of the program in its foreground.
+pub const META_FOREGROUND_PID: &str = "foreground_pid";
+/// Metadata key an agent connector sets when its own wake door is suppressed
+/// (for example Codex `--no-daemon`, or a platform without a Codex control socket).
+pub const META_WAKE_SUPPRESSED: &str = "wake_suppressed";
+
+/// One session reported by one connector, plus the static facts the graph needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub connector_id: String,
+    pub connector_name: String,
+    pub role: ConnectorRole,
+    /// Host owns ALL writes to nested agents (Paseo, T3 Code).
+    pub single_writer: bool,
+    /// Effective manifest grants `WakeIdle` (after compat-feed step-down).
+    pub can_wake: bool,
+    pub session: DetectedSession,
+}
+
+/// A connector-scoped session reference inside an endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Member {
+    pub connector_id: String,
+    pub native_id: NativeSessionId,
+}
+
+/// A deduplicated live local agent session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphEndpoint {
+    pub id: EndpointId,
+    pub title: String,
+    pub runs_in: String,
+    pub host: Option<Member>,
+    pub agent: Option<Member>,
+    pub agent_process: Option<ProcessRef>,
+    pub host_process: Option<ProcessRef>,
+    /// Host whose state (`blocked` / human draft) is checked BEFORE any rung rings.
+    pub guard: Option<Member>,
+    /// Ordered ring ladder (connector-level steps; MCP pull is the implicit final floor).
+    pub ladder: Vec<Member>,
+    /// Ordered quiet-note / context order (single-writer restricts it to the host).
+    pub note_order: Vec<Member>,
+    pub context_order: Vec<Member>,
+    pub wakes_by_itself: bool,
+    pub cwd: Option<PathBuf>,
+    pub repo_root: Option<PathBuf>,
+    /// Human-readable suppression notes (for `doctor` / diagnostics).
+    pub suppressed: Vec<String>,
+}
+
+impl GraphEndpoint {
+    #[must_use]
+    pub fn summary(&self) -> EndpointSummary {
+        let connector_id = self
+            .agent
+            .as_ref()
+            .or(self.host.as_ref())
+            .map(|m| m.connector_id.clone())
+            .unwrap_or_default();
+        EndpointSummary {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            runs_in: self.runs_in.clone(),
+            connector_id,
+            wakes_by_itself: self.wakes_by_itself,
+            cwd: self.cwd.clone(),
+            repo_root: self.repo_root.clone(),
+        }
+    }
+}
+
+/// The merged view of every live session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionGraph {
+    endpoints: BTreeMap<EndpointId, GraphEndpoint>,
+    /// Sessions dropped because their PID was recycled or the process is gone.
+    stale: Vec<Member>,
+}
+
+/// Deterministic, human-safe endpoint id (`ep_<connector>_<native>`), never a raw UUID.
+#[must_use]
+pub fn endpoint_id(connector_id: &str, native: &str) -> EndpointId {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect()
+    };
+    EndpointId(format!("ep_{}_{}", clean(connector_id), clean(native)))
+}
+
+fn process_is_live(inspector: &dyn ProcessInspector, process: ProcessRef) -> bool {
+    inspector
+        .info(process.pid)
+        .is_some_and(|info| info.started_at_ms == process.started_at_ms)
+}
+
+fn meta_u64(session: &DetectedSession, key: &str) -> Option<u64> {
+    session
+        .metadata
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+}
+
+fn meta_bool(session: &DetectedSession, key: &str) -> bool {
+    session
+        .metadata
+        .get(key)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+struct HostMatch {
+    index: usize,
+    /// Lower is closer (0 = verified env marker or foreground pid).
+    distance: usize,
+}
+
+fn match_host(
+    agent: &Candidate,
+    hosts: &[&Candidate],
+    inspector: &dyn ProcessInspector,
+) -> Option<HostMatch> {
+    let process = agent.session.process?;
+    // 1. Verified env markers of the kernel-identified agent process (Herdr precedence rule).
+    let markers = read_markers(inspector, process.pid);
+    if let Some(marker) = host_marker(&markers) {
+        let found = hosts.iter().position(|h| {
+            h.connector_id == marker.connector_id()
+                && match &marker {
+                    HostMarker::HerdrLegacyPane(pane) => {
+                        h.session.native_id.0 == *pane
+                            || h.session
+                                .metadata
+                                .get("pane_id")
+                                .and_then(serde_json::Value::as_str)
+                                == Some(pane.as_str())
+                    }
+                    other => h.session.native_id.0 == other.native_id(),
+                }
+        });
+        if let Some(index) = found {
+            return Some(HostMatch { index, distance: 0 });
+        }
+    }
+    // 2. Host reports this exact pid as its foreground program.
+    if let Some(index) = hosts
+        .iter()
+        .position(|h| meta_u64(&h.session, META_FOREGROUND_PID) == Some(u64::from(process.pid.0)))
+    {
+        return Some(HostMatch { index, distance: 0 });
+    }
+    // 3. Process-tree ancestry walk (closest enclosing host wins, PID reuse checked).
+    let ancestry = inspector.ancestry(process.pid);
+    for (depth, ancestor) in ancestry.iter().enumerate().skip(1) {
+        if let Some(index) = hosts.iter().position(|h| {
+            h.session.process.is_some_and(|hp| {
+                hp.pid == ancestor.pid && hp.started_at_ms == ancestor.started_at_ms
+            })
+        }) {
+            return Some(HostMatch {
+                index,
+                distance: depth,
+            });
+        }
+    }
+    None
+}
+
+impl SessionGraph {
+    /// Builds the graph from every connector's detected sessions.
+    #[must_use]
+    pub fn build(candidates: Vec<Candidate>, inspector: &dyn ProcessInspector) -> Self {
+        let mut stale = Vec::new();
+        let live: Vec<Candidate> = candidates
+            .into_iter()
+            .filter(|c| match c.session.process {
+                Some(p) if !process_is_live(inspector, p) => {
+                    stale.push(Member {
+                        connector_id: c.connector_id.clone(),
+                        native_id: c.session.native_id.clone(),
+                    });
+                    false
+                }
+                _ => true,
+            })
+            .collect();
+
+        let hosts: Vec<&Candidate> = live
+            .iter()
+            .filter(|c| c.role == ConnectorRole::Host)
+            .collect();
+        let agents: Vec<&Candidate> = live
+            .iter()
+            .filter(|c| c.role == ConnectorRole::Agent)
+            .collect();
+
+        // Assign each agent to its closest host; one agent per host (closest wins).
+        let mut best_for_host: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        for (ai, agent) in agents.iter().enumerate() {
+            if let Some(m) = match_host(agent, &hosts, inspector) {
+                let replace = best_for_host
+                    .get(&m.index)
+                    .is_none_or(|(_, dist)| m.distance < *dist);
+                if replace {
+                    best_for_host.insert(m.index, (ai, m.distance));
+                }
+            }
+        }
+        let agent_host: BTreeMap<usize, usize> = best_for_host
+            .iter()
+            .map(|(host, (agent, _))| (*agent, *host))
+            .collect();
+
+        let mut endpoints = BTreeMap::new();
+        let mut merged_hosts = BTreeSet::new();
+        for (ai, agent) in agents.iter().enumerate() {
+            let host = agent_host.get(&ai).map(|hi| hosts[*hi]);
+            if let Some(hi) = agent_host.get(&ai) {
+                merged_hosts.insert(*hi);
+            }
+            let ep = merge(host, Some(agent));
+            endpoints.insert(ep.id.clone(), ep);
+        }
+        for (hi, host) in hosts.iter().enumerate() {
+            if !merged_hosts.contains(&hi) {
+                let ep = merge(Some(host), None);
+                endpoints.insert(ep.id.clone(), ep);
+            }
+        }
+        Self { endpoints, stale }
+    }
+
+    #[must_use]
+    pub fn get(&self, id: &EndpointId) -> Option<&GraphEndpoint> {
+        self.endpoints.get(id)
+    }
+
+    pub fn endpoints(&self) -> impl Iterator<Item = &GraphEndpoint> {
+        self.endpoints.values()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.endpoints.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.endpoints.is_empty()
+    }
+
+    #[must_use]
+    pub fn stale(&self) -> &[Member] {
+        &self.stale
+    }
+
+    /// Kernel-PID MCP binding: walks the caller's ancestry (pid + start time) upward and returns
+    /// the closest endpoint whose agent or host process encloses it. Caller-supplied session
+    /// arguments are never consulted (Law L9).
+    #[must_use]
+    pub fn bind_pid(&self, inspector: &dyn ProcessInspector, pid: Pid) -> Option<EndpointId> {
+        let ancestry = inspector.ancestry(pid);
+        for ancestor in &ancestry {
+            let anchor = ProcessRef {
+                pid: ancestor.pid,
+                started_at_ms: ancestor.started_at_ms,
+            };
+            if let Some(ep) = self
+                .endpoints
+                .values()
+                .find(|ep| ep.agent_process == Some(anchor))
+            {
+                return Some(ep.id.clone());
+            }
+            if let Some(ep) = self
+                .endpoints
+                .values()
+                .find(|ep| ep.agent.is_none() && ep.host_process == Some(anchor))
+            {
+                return Some(ep.id.clone());
+            }
+        }
+        // Verified env marker of the attested caller itself (e.g. a shell inside `hc`).
+        let markers = read_markers(inspector, pid);
+        let marker = host_marker(&markers)?;
+        self.endpoints
+            .values()
+            .find(|ep| {
+                ep.host.as_ref().is_some_and(|h| {
+                    h.connector_id == marker.connector_id() && h.native_id.0 == marker.native_id()
+                })
+            })
+            .map(|ep| ep.id.clone())
+    }
+}
+
+fn member(c: &Candidate) -> Member {
+    Member {
+        connector_id: c.connector_id.clone(),
+        native_id: c.session.native_id.clone(),
+    }
+}
+
+fn merge(host: Option<&Candidate>, agent: Option<&&Candidate>) -> GraphEndpoint {
+    let agent = agent.copied();
+    let anchor = host.or(agent);
+    let id = match (host, agent) {
+        (Some(h), _) => endpoint_id(&h.connector_id, &h.session.native_id.0),
+        (None, Some(a)) => endpoint_id(&a.connector_id, &a.session.native_id.0),
+        (None, None) => endpoint_id("none", "none"),
+    };
+    let mut suppressed = Vec::new();
+    let mut ladder = Vec::new();
+    let mut note_order = Vec::new();
+    let mut context_order = Vec::new();
+    let mut guard = None;
+
+    let agent_wake_allowed = agent.is_some_and(|a| {
+        if meta_bool(&a.session, META_WAKE_SUPPRESSED) {
+            false
+        } else {
+            a.can_wake
+        }
+    });
+    if let Some(a) = agent
+        && meta_bool(&a.session, META_WAKE_SUPPRESSED)
+    {
+        suppressed.push(format!(
+            "{} wake door suppressed by connector",
+            a.connector_id
+        ));
+    }
+
+    match (host, agent) {
+        (Some(h), Some(a)) if h.single_writer => {
+            // Single-writer rule: the outer orchestrator owns every write.
+            ladder.push(member(h));
+            note_order.push(member(h));
+            context_order.push(member(h));
+            context_order.push(member(a));
+            suppressed.push(format!(
+                "{} rungs suppressed: {} is the single writer",
+                a.connector_id, h.connector_id
+            ));
+        }
+        (Some(h), Some(a)) => {
+            // Multiplexer host (Herdr): host guard checked first, then the agent's own
+            // inbox door, then the host's terminal door.
+            guard = Some(member(h));
+            if agent_wake_allowed {
+                ladder.push(member(a));
+            }
+            ladder.push(member(h));
+            note_order.push(member(a));
+            note_order.push(member(h));
+            context_order.push(member(a));
+            context_order.push(member(h));
+        }
+        (Some(h), None) => {
+            ladder.push(member(h));
+            note_order.push(member(h));
+            context_order.push(member(h));
+        }
+        (None, Some(a)) => {
+            if agent_wake_allowed {
+                ladder.push(member(a));
+            }
+            note_order.push(member(a));
+            context_order.push(member(a));
+        }
+        (None, None) => {}
+    }
+
+    let wakes_by_itself = ladder.iter().any(|m| {
+        [host, agent].into_iter().flatten().any(|c| {
+            c.connector_id == m.connector_id && c.session.native_id == m.native_id && c.can_wake
+        })
+    });
+
+    let title = agent
+        .map(|a| a.session.title.clone())
+        .filter(|t| !t.is_empty())
+        .or_else(|| host.map(|h| h.session.title.clone()))
+        .unwrap_or_else(|| "session".to_string());
+    let runs_in = match (host, agent) {
+        (Some(h), Some(a)) => format!("{} in {}", a.connector_name, h.connector_name),
+        (Some(h), None) => h.connector_name.clone(),
+        (None, Some(a)) => a.connector_name.clone(),
+        (None, None) => String::new(),
+    };
+    GraphEndpoint {
+        id,
+        title,
+        runs_in,
+        host: host.map(member),
+        agent: agent.map(member),
+        agent_process: agent.and_then(|a| a.session.process),
+        host_process: host.and_then(|h| h.session.process),
+        guard,
+        ladder,
+        note_order,
+        context_order,
+        wakes_by_itself,
+        cwd: agent
+            .and_then(|a| a.session.cwd.clone())
+            .or_else(|| anchor.and_then(|c| c.session.cwd.clone())),
+        repo_root: agent
+            .and_then(|a| a.session.repo_root.clone())
+            .or_else(|| anchor.and_then(|c| c.session.repo_root.clone())),
+        suppressed,
+    }
+}

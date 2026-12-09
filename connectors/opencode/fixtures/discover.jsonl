@@ -1,0 +1,4 @@
+{"scenario":"discover","op":"discover","expect":{"sessions":[{"native_id":"ses_2","title":"newer","state":"busy","cwd":"/work/billing","harness_version":"2.5.0"},{"native_id":"ses_1","title":"billing","state":"idle"}]}}
+# Recorded shape: opencode v2.5.0 serve. Newest sessions first; absent from /session/status == idle.
+{"door":"http","method":"GET /session","params":{},"result":[{"id":"ses_1","title":"billing","directory":"/work/billing","version":"2.5.0","time":{"created":1,"updated":10}},{"id":"ses_2","title":"newer","directory":"/work/billing","version":"2.5.0","time":{"created":2,"updated":20}}]}
+{"door":"http","method":"GET /session/status","params":{},"result":{"ses_2":{"type":"busy"}}}

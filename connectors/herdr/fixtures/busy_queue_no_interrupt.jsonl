@@ -1,0 +1,3 @@
+{"scenario":"busy_queue_no_interrupt","op":"ring","session":"t7","expect":{"outcome":"refused","state":"busy"}}
+# A working program is never typed into; the host ladder falls back to the MCP pull floor (queued).
+{"door":"host_rpc","method":"terminal.get","params":{"terminal":"t7"},"result":{"address":"t7","state":"live","status":{"state":"working","progress":40}}}
