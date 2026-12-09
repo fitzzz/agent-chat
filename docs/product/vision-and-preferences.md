@@ -21,6 +21,7 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
 8. **Licensing & Monetization Open (Stated by Fitz, 2026-12-08):** May or may not be open source; may or may not be paid. Do not hardcode an assumption that forecloses either path without Fitz's decision.
 9. **Autonomous Agent-Managed Repository (Stated by Fitz, 2026-12-08):** New repo structured using the `agent-managed-repo` playbook.
 10. **Multi-Model Creative Exploration Before Locking Architecture (Stated by Fitz, 2026-12-08):** Run 6 frontier models independently via Fleet (`gemini-4-neon-xhigh`, `claude-fable-5-2` xhigh, `claude-opus-5-5` max, `gpt-6.2-astra` max, `gpt-6.2-sol` max, `gemini-4-carbon-high`), then have `gemini-4-neon-xhigh` synthesize an executive summary plus per-pipeline-stage recommendations and 1–2 top alternatives without force-picking when multiple options are equally strong.
+11. **Local Windows 11 VM Available for Pilot Testing (Stated by Fitz, 2026-12-09):** A local Omarchy Windows 11 VM is installed on this machine (`http://127.0.0.1:8006` noVNC on Hyprland workspace 1) so agents can take full control for Windows Claude and cross-platform pilot testing when ready.
 
 ## Agent / Reviewer / Console Operational Decisions
 
