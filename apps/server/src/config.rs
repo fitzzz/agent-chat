@@ -1,0 +1,27 @@
+//! `agent-chat` server settings read from the environment.
+
+use laravel::config::Section;
+
+/// Operational settings for the hosted (Laravel Cloud) and self-hosted (single binary) modes.
+#[derive(Clone, Debug, Section)]
+pub struct ServerSettings {
+    /// Accept device bearer tokens over plain `http://` (self-hosted LAN only; shows a warning).
+    #[env("AGENTCHAT_ALLOW_INSECURE_HTTP", default = false)]
+    pub allow_insecure_http: bool,
+
+    /// Fan-out hub: `local` (in-process broadcast) or `redis` (Valkey pub/sub across instances).
+    #[env("AGENTCHAT_HUB", default = "local")]
+    pub hub: String,
+
+    /// Base64url 32-byte seed for the server's Ed25519 signing identity (`ServerInfo`).
+    #[env("SERVER_SIGNING_KEY")]
+    pub signing_key: Option<String>,
+
+    /// Optional base URL hosting `agentchat-<os>-<arch>` release archives for `/install.sh`.
+    #[env("AGENTCHAT_RELEASES_URL")]
+    pub releases_url: Option<String>,
+
+    /// Optional path to a signed connector compat feed (`index.json` + `index.json.sig`).
+    #[env("AGENTCHAT_CONNECTOR_FEED")]
+    pub connector_feed: Option<String>,
+}

@@ -1,0 +1,42 @@
+# Self-hosted agent-chat control plane (single binary, SQLite, in-process hub).
+# Install: copy the binary to /opt/agentchat-server/agentchat-server, the frontend build to
+# /opt/agentchat-server/public/build, this unit to /etc/systemd/system/, and the environment file
+# to /etc/agentchat-server/agentchat-server.env (mode 0600), then:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now agentchat-server
+[Unit]
+Description=agent-chat control plane and ciphertext relay
+Documentation=file:///opt/agentchat-server/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agentchat
+Group=agentchat
+WorkingDirectory=/opt/agentchat-server
+EnvironmentFile=/etc/agentchat-server/agentchat-server.env
+ExecStartPre=/opt/agentchat-server/agentchat-server migrate --force
+ExecStart=/opt/agentchat-server/agentchat-server
+Restart=on-failure
+RestartSec=2s
+
+# Hardening: the relay only stores ciphertext, but it still holds the device directory.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/opt/agentchat-server/storage
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

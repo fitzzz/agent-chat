@@ -1,0 +1,244 @@
+//! Server info, RFC 8628 device login, `me`, key rotation, the team directory, and presence.
+
+use agentchat_brand::Brand;
+use agentchat_server_contract::{
+    DeviceLoginPollRequest, DeviceLoginPollResponse, DeviceLoginStartRequest,
+    DeviceLoginStartResponse, DeviceRecord, DirectoryParticipant, PeerPresence, PresenceUpdate,
+    SERVER_API_VERSION, ServerInfo, UpdateDeviceKeysRequest,
+};
+use laravel::auth::Authenticated;
+use laravel::container::Inject;
+use laravel::http::NoContent;
+use laravel::prelude::*;
+use laravel::rate_limit::{self, Limit};
+
+use crate::domain::limits::{
+    DEVICE_LOGIN_INTERVAL_S, DEVICE_LOGIN_POLLS_PER_MINUTE, DEVICE_LOGIN_STARTS_PER_MINUTE,
+    DEVICE_LOGIN_TTL_S, DIRECTORY_LIMIT, MAILBOX_TTL_S, MAX_ENVELOPE_BYTES,
+};
+use crate::domain::{clean_label, new_device_id, now_ms, secrets};
+use crate::http::extract::{ApiJson, QueryParams};
+use crate::http::guards::DeviceUser;
+use crate::http::support::{clean_os, directory_entry, server_url};
+use crate::identity::ServerIdentity;
+use crate::store::{devices, logins, shares, users};
+
+/// `GET /.well-known/agent-chat`
+pub async fn well_known(identity: Inject<ServerIdentity>) -> Json<ServerInfo> {
+    Json(ServerInfo {
+        api_version: SERVER_API_VERSION,
+        product_name: Brand::CURRENT.product_name.to_owned(),
+        server_signing_key: identity.public_key(),
+        supports_ws_relay: true,
+        supports_sse_fallback: true,
+        max_envelope_bytes: u32::try_from(MAX_ENVELOPE_BYTES).unwrap_or(u32::MAX),
+        mailbox_ttl_s: MAILBOX_TTL_S,
+    })
+}
+
+/// `POST /api/v1/device-login` (RFC 8628 §3.1 device authorization request).
+pub async fn start_login(request: Request) -> laravel::Result<Json<DeviceLoginStartResponse>> {
+    let key = format!("device-login-start:{}", request.ip());
+    if rate_limit::attempt(&key, Limit::per_minute(DEVICE_LOGIN_STARTS_PER_MINUTE))
+        .await?
+        .is_err()
+    {
+        return Err(laravel::abort_with(429, "too many sign-in attempts"));
+    }
+    let body: DeviceLoginStartRequest = parse_body(request).await?;
+    let name = clean_label(&body.device_name)
+        .ok_or_else(|| laravel::abort_with(422, "the device name is empty or too long"))?;
+    let os = clean_os(&body.os).ok_or_else(|| laravel::abort_with(422, "invalid os"))?;
+    devices::validate_keys(&body.device_keys)?;
+    let ttl_ms = i64::try_from(DEVICE_LOGIN_TTL_S * 1_000).unwrap_or(600_000);
+    let (device_code, user_code) = logins::start(&name, &os, &body.device_keys, ttl_ms).await?;
+    Ok(Json(DeviceLoginStartResponse {
+        device_code,
+        user_code,
+        verification_uri: format!("{}/link", server_url()),
+        expires_in_s: u32::try_from(DEVICE_LOGIN_TTL_S).unwrap_or(600),
+        interval_s: DEVICE_LOGIN_INTERVAL_S,
+    }))
+}
+
+/// `POST /api/v1/device-login/token` (RFC 8628 §3.4 polling).
+///
+/// The bearer token is minted on the first poll after approval, returned exactly once, and
+/// stored only as a SHA-256 hash.
+pub async fn poll_login(request: Request) -> laravel::Result<Response> {
+    let key = format!("device-login-poll:{}", request.ip());
+    if rate_limit::attempt(&key, Limit::per_minute(DEVICE_LOGIN_POLLS_PER_MINUTE))
+        .await?
+        .is_err()
+    {
+        return Err(laravel::abort_with(429, "slow down"));
+    }
+    let body: DeviceLoginPollRequest = parse_body(request).await?;
+    let Some(login) = logins::find_by_device_code(&body.device_code).await? else {
+        return Err(laravel::abort_with(404, "unknown device code"));
+    };
+    let now = now_ms();
+    let response = match login.status.as_str() {
+        logins::CONSUMED => DeviceLoginPollResponse::Expired,
+        logins::DENIED => DeviceLoginPollResponse::Denied,
+        _ if login.is_expired(now) => DeviceLoginPollResponse::Expired,
+        logins::PENDING => {
+            let interval_ms = i64::from(DEVICE_LOGIN_INTERVAL_S) * 1_000;
+            if login
+                .last_polled_at
+                .is_some_and(|last| now.saturating_sub(last) < interval_ms - 1_000)
+            {
+                // RFC 8628 §3.5 `slow_down`.
+                return Ok((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": "slow_down",
+                        "interval_s": DEVICE_LOGIN_INTERVAL_S + 5,
+                    })),
+                )
+                    .into_response());
+            }
+            logins::record_poll(login.id).await?;
+            DeviceLoginPollResponse::Pending
+        }
+        logins::APPROVED => mint_device(&login).await?,
+        _ => DeviceLoginPollResponse::Expired,
+    };
+    Ok(Json(response).into_response())
+}
+
+async fn parse_body<T: serde::de::DeserializeOwned>(request: Request) -> laravel::Result<T> {
+    let body = request.into_http().into_body();
+    let bytes = laravel::axum::body::to_bytes(body, crate::http::extract::MAX_JSON_BODY_BYTES)
+        .await
+        .map_err(|_| laravel::abort_with(413, "the request body is too large"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| laravel::abort_with(422, format!("invalid request body: {error}")))
+}
+
+async fn mint_device(login: &logins::LoginRow) -> laravel::Result<DeviceLoginPollResponse> {
+    if !logins::claim_approved(login.id).await? {
+        return Ok(DeviceLoginPollResponse::Expired);
+    }
+    let user_id = login
+        .user_id
+        .ok_or_else(|| laravel::abort_with(500, "approved login without a user"))?;
+    let user = users::find(user_id)
+        .await?
+        .ok_or_else(|| laravel::abort_with(410, "the approving participant no longer exists"))?;
+    let keys = login.keys()?;
+    let device_id = new_device_id()?;
+    let token = secrets::new_bearer_token()?;
+    let token_hash = secrets::sha256_hex(&token);
+    let device_pk = devices::insert(
+        user.id,
+        &device_id,
+        &login.device_name,
+        &login.os,
+        &keys,
+        &token_hash,
+    )
+    .await?;
+    logins::attach_device(login.id, device_pk).await?;
+    Ok(DeviceLoginPollResponse::Approved {
+        participant: user.participant()?,
+        device: device_id,
+        handle: user.handle.clone(),
+        display_name: user.name.clone(),
+        bearer_token: token,
+    })
+}
+
+/// `GET /api/v1/me`
+pub async fn me(
+    Authenticated(me): Authenticated<DeviceUser>,
+) -> laravel::Result<Json<DirectoryParticipant>> {
+    Ok(Json(directory_entry(&me.user).await?))
+}
+
+/// `PUT /api/v1/devices/keys`: KEM rotation. The Ed25519 identity key can never change.
+pub async fn update_keys(
+    Authenticated(me): Authenticated<DeviceUser>,
+    ApiJson(body): ApiJson<UpdateDeviceKeysRequest>,
+) -> laravel::Result<NoContent> {
+    devices::validate_keys(&body.keys)?;
+    if body.keys.sign != me.device.keys()?.sign {
+        return Err(laravel::abort_with(
+            422,
+            "the device identity key cannot change",
+        ));
+    }
+    devices::update_keys(me.device_pk(), &body.keys).await?;
+    Ok(NoContent)
+}
+
+/// `GET /api/v1/directory?q=`: the instance's team directory (no emails, no revoked devices).
+pub async fn directory(
+    Authenticated(_me): Authenticated<DeviceUser>,
+    query: QueryParams,
+) -> laravel::Result<Json<Vec<DirectoryParticipant>>> {
+    let q = query.string("q").unwrap_or_default();
+    if q.chars().count() > 64 {
+        return Err(laravel::abort_with(422, "the search query is too long"));
+    }
+    let mut out = Vec::new();
+    for user in users::search(q, DIRECTORY_LIMIT).await? {
+        out.push(directory_entry(&user).await?);
+    }
+    Ok(Json(out))
+}
+
+/// `GET /api/v1/users/{id}/devices`: a participant's active device key bundles.
+pub async fn user_devices(
+    Authenticated(_me): Authenticated<DeviceUser>,
+    Params(id): Params<String>,
+) -> laravel::Result<Json<Vec<DeviceRecord>>> {
+    let user = users::find_by_public_id(&id)
+        .await?
+        .ok_or_else(|| laravel::abort_with(404, "unknown participant"))?;
+    let mut out = Vec::new();
+    for device in devices::for_user(user.id, false).await? {
+        out.push(device.record()?);
+    }
+    Ok(Json(out))
+}
+
+/// `PUT /api/v1/presence`
+pub async fn put_presence(
+    Authenticated(me): Authenticated<DeviceUser>,
+    ApiJson(body): ApiJson<PresenceUpdate>,
+) -> laravel::Result<NoContent> {
+    devices::update_presence(
+        me.device_pk(),
+        body.transport_key.as_ref(),
+        &body.direct_candidates,
+    )
+    .await?;
+    Ok(NoContent)
+}
+
+/// `GET /api/v1/presence`: LAN hints for my other devices and for peers I share a grant with.
+pub async fn get_presence(
+    Authenticated(me): Authenticated<DeviceUser>,
+) -> laravel::Result<Json<Vec<PeerPresence>>> {
+    let now = now_ms();
+    let mut user_ids = shares::related_user_ids(me.user_pk()).await?;
+    user_ids.push(me.user_pk());
+    user_ids.sort_unstable();
+    user_ids.dedup();
+    let mut out = Vec::new();
+    for user_id in user_ids {
+        let Some(user) = users::find(user_id).await? else {
+            continue;
+        };
+        let participant = user.participant()?;
+        for device in devices::for_user(user_id, false).await? {
+            if device.id == me.device_pk() || device.presence_at.is_none() || !device.is_online(now)
+            {
+                continue;
+            }
+            out.push(device.presence(participant.clone())?);
+        }
+    }
+    Ok(Json(out))
+}

@@ -1,0 +1,103 @@
+// WebCrypto conformance for the share landing page: the browser-side HKDF-SHA256 +
+// AES-256-GCM in `landing.js` must open exactly what `agentchat_crypto::seal_share_descriptor`
+// sealed. The vectors are pinned by `tests/landing.rs` (vector 1 is the WP-1 crypto unit vector).
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+
+import {
+  b64urlDecode,
+  b64urlEncode,
+  describeMode,
+  handoffUrl,
+  openDescriptor,
+  openDescriptorBytes,
+  orderInstallCommands,
+  parseFragment,
+  shareLink,
+  DESCRIPTOR_INFO,
+} from './landing.js';
+
+const vectors = JSON.parse(readFileSync(new URL('../../../tests/fixtures/share_descriptor_vectors.json', import.meta.url), 'utf8'));
+const { subtle } = globalThis.crypto;
+const hex = (bytes) => Buffer.from(bytes).toString('hex');
+
+test('there are vectors to check', () => {
+  assert.ok(vectors.length >= 2);
+});
+
+for (const vector of vectors) {
+  test(`${vector.name}: the fragment parses to the 32-byte secret`, () => {
+    const secret = parseFragment(vector.fragment);
+    assert.ok(secret);
+    assert.equal(b64urlEncode(secret), vector.secret_b64url);
+  });
+
+  test(`${vector.name}: WebCrypto HKDF-SHA256 derives k_desc`, async () => {
+    const secret = b64urlDecode(vector.secret_b64url);
+    const base = await subtle.importKey('raw', secret, 'HKDF', false, ['deriveBits']);
+    const bits = await subtle.deriveBits(
+      { name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode(vector.share_id), info: new TextEncoder().encode(DESCRIPTOR_INFO) },
+      base,
+      256,
+    );
+    assert.equal(hex(new Uint8Array(bits)), vector.k_desc_hex);
+  });
+
+  test(`${vector.name}: WebCrypto AES-256-GCM opens the Rust-sealed descriptor`, async () => {
+    const secret = b64urlDecode(vector.secret_b64url);
+    const sealed = b64urlDecode(vector.sealed_b64url);
+    const plaintext = await openDescriptorBytes(subtle, secret, vector.share_id, sealed);
+    assert.equal(new TextDecoder().decode(plaintext), vector.plaintext_utf8);
+  });
+
+  test(`${vector.name}: tampering, a wrong share id, or a wrong secret fail closed`, async () => {
+    const secret = b64urlDecode(vector.secret_b64url);
+    const sealed = b64urlDecode(vector.sealed_b64url);
+    const flipped = sealed.slice();
+    flipped[flipped.length - 1] ^= 1;
+    await assert.rejects(openDescriptorBytes(subtle, secret, vector.share_id, flipped));
+    await assert.rejects(openDescriptorBytes(subtle, secret, 'sh_01J00000000000000000000000', sealed));
+    const wrong = secret.slice();
+    wrong[0] ^= 1;
+    await assert.rejects(openDescriptorBytes(subtle, wrong, vector.share_id, sealed));
+    await assert.rejects(openDescriptorBytes(subtle, secret, vector.share_id, sealed.slice(0, 20)));
+  });
+}
+
+test('the JSON vector decodes to a ShareDescriptor', async () => {
+  const vector = vectors.find((v) => v.name === 'share-descriptor-json');
+  const descriptor = await openDescriptor(subtle, b64urlDecode(vector.secret_b64url), vector.share_id, b64urlDecode(vector.sealed_b64url));
+  assert.equal(descriptor.session_label, 'billing-api refactor');
+  assert.equal(describeMode(descriptor.answering_hint), 'Answers from shared context only');
+});
+
+test('fragments must be version 1 with a 32-byte key', () => {
+  assert.equal(parseFragment('#v=2&k=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI'), null);
+  assert.equal(parseFragment('#v=1&k=QkJC'), null);
+  assert.equal(parseFragment('#v=1&k=!!'), null);
+  assert.equal(parseFragment(''), null);
+});
+
+test('the handoff keeps the secret in the fragment, never the query', () => {
+  const secret = new Uint8Array(32).fill(0x42);
+  const url = handoffUrl('agentchat', 'https://chat.example.com', 'sh_01HF7YAT00144GJ289144GJ289', secret);
+  const [beforeHash, fragment] = url.split('#');
+  assert.equal(beforeHash, 'agentchat://open?server=https%3A%2F%2Fchat.example.com&share=sh_01HF7YAT00144GJ289144GJ289');
+  assert.equal(fragment, 'v=1&k=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI');
+  assert.equal(
+    shareLink('https://chat.example.com', 'sh_01HF7YAT00144GJ289144GJ289', secret),
+    'https://chat.example.com/s/sh_01HF7YAT00144GJ289144GJ289#v=1&k=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI',
+  );
+});
+
+test('install commands are ordered for the visitor OS', () => {
+  const commands = [
+    { os: 'linux', label: 'Linux', command: 'a' },
+    { os: 'macos', label: 'macOS', command: 'b' },
+    { os: 'windows', label: 'Windows', command: 'c' },
+  ];
+  assert.equal(orderInstallCommands(commands, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)')[0].os, 'windows');
+  assert.equal(orderInstallCommands(commands, 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)')[0].os, 'macos');
+  assert.equal(orderInstallCommands(commands, 'Mozilla/5.0 (X11; Linux x86_64)')[0].os, 'linux');
+});

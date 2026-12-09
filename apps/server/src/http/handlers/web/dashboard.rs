@@ -1,0 +1,343 @@
+//! Inertia dashboard pages. Every page's props are a frozen `agentchat_server_contract::web` DTO,
+//! so the React views (typed by the generated `contracts.d.ts`) hold zero business logic and can
+//! be swapped for Round-2 UI winners without touching this module.
+
+use agentchat_protocol::AnsweringMode;
+use agentchat_server_contract::SettingRequestKind;
+use agentchat_server_contract::web::{
+    ActivityPage, DashboardPage, DevicesPage, InstallPage, LinkDevicePage, PeoplePage,
+    SessionsPage, SettingsPage,
+};
+use laravel::auth::{Auth, Authenticated};
+use laravel::container::Inject;
+use laravel::hash::Password;
+use laravel::inertia::{self, Page};
+use laravel::prelude::*;
+use laravel::rate_limit::{self, Limit};
+use laravel::validation::ValidRequest;
+
+use crate::config::ServerSettings;
+use crate::domain::now_ms;
+use crate::domain::secrets::normalize_user_code;
+use crate::domain::settings::{ModeChange, classify_mode_change, parse_mode};
+use crate::http::handlers::api::sync::{WidenModePayload, managed_session};
+use crate::http::support::{directory_entry, install_commands, notify_device, server_url};
+use crate::relay::hub::{Hub, HubEvent, Signal};
+use crate::store::users::UserRow;
+use crate::store::{activity, devices, logins, settings, shares, users};
+
+/// `GET /login`
+#[laravel::auth::page(login)]
+pub async fn show_login() -> Page {
+    inertia::render("Login", ())
+}
+
+#[laravel::input]
+#[validate(anyone)]
+#[derive(Debug)]
+pub struct LoginForm {
+    #[transform(lowercase)]
+    #[validate(required, max_length(255))]
+    pub email: String,
+    #[validate(required)]
+    pub password: Password,
+}
+
+/// `POST /login` (5 failed attempts per minute per login + IP).
+pub async fn login(
+    auth: Auth<UserRow>,
+    form: ValidRequest<LoginForm>,
+) -> laravel::Result<Redirect> {
+    let limit = Limit::per_minute(5);
+    let key = format!("login:{}|{}", form.email, form.request().ip());
+    rate_limit::check(&key, limit).await??;
+    if let Err(error) = auth.attempt(&form.email, &form.password).await {
+        rate_limit::hit(&key, limit).await?;
+        return Err(error);
+    }
+    rate_limit::clear(&key).await?;
+    Ok(Redirect::intended(dashboard, ()))
+}
+
+/// `POST /logout`
+pub async fn logout(auth: Auth<UserRow>) -> laravel::Result<Redirect> {
+    auth.logout().await?;
+    Ok(Redirect::to("/login"))
+}
+
+/// `GET /`
+#[laravel::auth::page(home)]
+pub async fn dashboard(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
+    let now = now_ms();
+    let sessions = shares::sessions_for_user(user.id).await?;
+    let active_sessions = sessions.iter().filter(|s| s.stopped_at.is_none()).count();
+    let online_devices = devices::for_user(user.id, false)
+        .await?
+        .iter()
+        .filter(|device| device.is_online(now))
+        .count();
+    Ok(inertia::render(
+        "Dashboard",
+        DashboardPage {
+            user_handle: user.handle.clone(),
+            user_name: user.name.clone(),
+            active_sessions: u32::try_from(active_sessions).unwrap_or(u32::MAX),
+            online_devices: u32::try_from(online_devices).unwrap_or(u32::MAX),
+            pending_setting_requests: u32::try_from(
+                settings::count_pending_for_user(user.id).await?,
+            )
+            .unwrap_or(u32::MAX),
+            recent_activity: activity::recent(user.id, 10).await?,
+        },
+    ))
+}
+
+/// `GET /people`
+pub async fn people(Authenticated(_user): Authenticated<UserRow>) -> laravel::Result<Page> {
+    let mut participants = Vec::new();
+    for user in users::search("", crate::domain::limits::DIRECTORY_LIMIT).await? {
+        participants.push(directory_entry(&user).await?);
+    }
+    Ok(inertia::render("People", PeoplePage { participants }))
+}
+
+/// `GET /sessions`
+pub async fn sessions(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
+    let mut out = Vec::new();
+    for session in shares::sessions_for_user(user.id).await? {
+        if session.stopped_at.is_none() {
+            out.push(managed_session(&session).await?);
+        }
+    }
+    Ok(inertia::render("Sessions", SessionsPage { sessions: out }))
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+#[derive(Debug)]
+pub struct ModeForm {
+    #[validate(required)]
+    pub mode: String,
+}
+
+/// The outcome of a web answering-mode change (Law L8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeOutcome {
+    Unchanged,
+    /// Applied immediately and pushed to the device.
+    Tightened,
+    /// Queued as a `setting_request` for one local confirmation on the device.
+    Requested,
+}
+
+/// Applies a dashboard answering-mode change for a session owned by `user_id`.
+///
+/// # Errors
+///
+/// `404` when the session does not belong to the participant.
+pub async fn change_mode(
+    hub: &Hub,
+    user_id: i64,
+    session_public_id: &str,
+    requested: AnsweringMode,
+) -> laravel::Result<ModeOutcome> {
+    let session = shares::find_session_by_public_id(session_public_id)
+        .await?
+        .ok_or_else(|| laravel::abort(404))?;
+    let device = devices::find(session.device_id)
+        .await?
+        .filter(|device| device.user_id == user_id)
+        .ok_or_else(|| laravel::abort(404))?;
+    let current = session.mode()?;
+    match classify_mode_change(current, requested) {
+        ModeChange::Unchanged => Ok(ModeOutcome::Unchanged),
+        ModeChange::Tighten => {
+            shares::set_session_mode(session.id, requested).await?;
+            settings::expire_pending_for_session(session.id).await?;
+            notify_device(hub, device.id, "sessions").await;
+            Ok(ModeOutcome::Tightened)
+        }
+        ModeChange::Widen => {
+            let payload = serde_json::to_value(WidenModePayload {
+                session: session.session_id()?,
+                from: current,
+                to: requested,
+            })?;
+            settings::queue(
+                user_id,
+                device.id,
+                Some(session.id),
+                SettingRequestKind::WidenAnsweringMode,
+                &payload,
+            )
+            .await?;
+            notify_device(hub, device.id, "setting_requests").await;
+            Ok(ModeOutcome::Requested)
+        }
+    }
+}
+
+/// `POST /sessions/{id}/mode`: tighten freely, widen only via a local confirmation (Law L8).
+pub async fn update_mode(
+    Authenticated(user): Authenticated<UserRow>,
+    hub: Inject<Hub>,
+    Params(id): Params<String>,
+    Valid(form): Valid<ModeForm>,
+) -> laravel::Result<Redirect> {
+    let requested =
+        parse_mode(&form.mode).ok_or_else(|| laravel::abort_with(422, "unknown answering mode"))?;
+    let status = match change_mode(&hub, user.id, &id, requested).await? {
+        ModeOutcome::Unchanged => "Nothing changed.",
+        ModeOutcome::Tightened => "Applied. The device picks it up right away.",
+        ModeOutcome::Requested => "Sent to the device. Confirm it there to turn it on.",
+    };
+    Ok(Redirect::back().with("status", status))
+}
+
+/// `POST /sessions/{id}/stop`: stopping a share is a tightening, applied immediately.
+pub async fn stop_session(
+    Authenticated(user): Authenticated<UserRow>,
+    hub: Inject<Hub>,
+    Params(id): Params<String>,
+) -> laravel::Result<Redirect> {
+    let session = shares::find_session_by_public_id(&id)
+        .await?
+        .ok_or_else(|| laravel::abort(404))?;
+    let device = devices::find(session.device_id)
+        .await?
+        .filter(|device| device.user_id == user.id)
+        .ok_or_else(|| laravel::abort(404))?;
+    shares::stop_session(session.id).await?;
+    notify_device(&hub, device.id, "sessions").await;
+    Ok(Redirect::back().with("status", "Sharing stopped."))
+}
+
+/// `GET /activity`
+pub async fn activity_page(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
+    Ok(inertia::render(
+        "Activity",
+        ActivityPage {
+            events: activity::recent(user.id, 100).await?,
+        },
+    ))
+}
+
+/// `GET /devices`
+pub async fn devices_page(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
+    let mut out = Vec::new();
+    for device in devices::for_user(user.id, true).await? {
+        out.push(device.record()?);
+    }
+    Ok(inertia::render("Devices", DevicesPage { devices: out }))
+}
+
+/// `POST /devices/{id}/revoke`: kills the device's token and live relay connections.
+pub async fn revoke_device(
+    Authenticated(user): Authenticated<UserRow>,
+    hub: Inject<Hub>,
+    Params(id): Params<String>,
+) -> laravel::Result<Redirect> {
+    let device = devices::find_by_public_id(&id)
+        .await?
+        .filter(|device| device.user_id == user.id)
+        .ok_or_else(|| laravel::abort(404))?;
+    if devices::revoke(device.id, user.id).await? {
+        hub.notify(HubEvent {
+            device: device.id,
+            signal: Signal::Revoked,
+        })
+        .await;
+    }
+    Ok(Redirect::back().with("status", "Device removed."))
+}
+
+#[laravel::query]
+#[derive(Debug)]
+pub struct LinkQuery {
+    pub code: Option<String>,
+}
+
+/// `GET /link?code=`: RFC 8628 verification page.
+pub async fn link_page(
+    Authenticated(_user): Authenticated<UserRow>,
+    query: Query<LinkQuery>,
+) -> laravel::Result<Page> {
+    let code = query.code.as_deref().and_then(normalize_user_code);
+    let pending = match &code {
+        Some(code) => logins::find_by_user_code(code)
+            .await?
+            .filter(|login| login.status == logins::PENDING && !login.is_expired(now_ms())),
+        None => None,
+    };
+    Ok(inertia::render(
+        "LinkDevice",
+        LinkDevicePage {
+            prefilled_code: code,
+            device_name: pending.as_ref().map(|login| login.device_name.clone()),
+            os: pending.as_ref().map(|login| login.os.clone()),
+        },
+    ))
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+#[derive(Debug)]
+pub struct LinkForm {
+    #[validate(required)]
+    pub code: String,
+    #[validate(required)]
+    pub decision: String,
+}
+
+/// `POST /link`: approve or deny a device code for the signed-in participant.
+pub async fn link_decide(
+    Authenticated(user): Authenticated<UserRow>,
+    Valid(form): Valid<LinkForm>,
+) -> laravel::Result<Redirect> {
+    let approve = match form.decision.as_str() {
+        "approve" => true,
+        "deny" => false,
+        _ => return Err(laravel::abort_with(422, "decision must be approve or deny")),
+    };
+    let Some(code) = normalize_user_code(&form.code) else {
+        laravel::validation::invalid!(code => "That code doesn't look right. Check the code on your device.");
+    };
+    let Some(login) = logins::find_by_user_code(&code).await? else {
+        laravel::validation::invalid!(code => "That code doesn't look right. Check the code on your device.");
+    };
+    if !logins::decide(login.id, user.id, approve).await? {
+        laravel::validation::invalid!(code => "That code has expired or was already used.");
+    }
+    let status = if approve {
+        "Device linked. It finishes signing in by itself."
+    } else {
+        "Request denied."
+    };
+    Ok(Redirect::to("/devices").with("status", status))
+}
+
+/// `GET /install`
+pub async fn install_page(Authenticated(_user): Authenticated<UserRow>) -> Page {
+    let origin = server_url();
+    inertia::render(
+        "Install",
+        InstallPage {
+            install_commands: install_commands(&origin),
+            server_url: origin,
+        },
+    )
+}
+
+/// `GET /settings`
+pub async fn settings_page(Authenticated(_user): Authenticated<UserRow>, request: Request) -> Page {
+    let config = laravel::config();
+    let insecure = config.section::<ServerSettings>().allow_insecure_http && !request.is_secure();
+    inertia::render(
+        "Settings",
+        SettingsPage {
+            server_url: server_url(),
+            default_answering_mode: AnsweringMode::AskMeFirst,
+            insecure_http_warning: insecure,
+        },
+    )
+}

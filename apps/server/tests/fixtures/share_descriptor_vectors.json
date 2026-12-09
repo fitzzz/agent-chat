@@ -1,0 +1,22 @@
+[
+  {
+    "name": "wp1-crypto-unit-vector",
+    "share_id": "sh_01HF7YAT00144GJ289144GJ289",
+    "secret_b64url": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI",
+    "fragment": "#v=1&k=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI",
+    "k_desc_hex": "842b365eff83f1fc7a36f0768586299924c73b37eaa1146f523321a57003e369",
+    "redeem_verifier_hex": "f2f522d6233c04373b5b43f516642f9543b2502990fe0f9ec41477beec4f53c0",
+    "sealed_b64url": "1KBiKJz5gEmV0Kr9SpB0AJdYNxBMPep5nOI91iU7QRJ0mGglTpA1",
+    "plaintext_utf8": "billing-api"
+  },
+  {
+    "name": "share-descriptor-json",
+    "share_id": "sh_01MCC5RM000M2GA1850M2GA185",
+    "secret_b64url": "FxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxc",
+    "fragment": "#v=1&k=FxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxc",
+    "k_desc_hex": "a5eaed2efea3261120fc295d759cc9783263237ce956e5cc792ed10e657fab25",
+    "redeem_verifier_hex": "ce745449d4c191a435e79e3a6d89cbdc526a49361c7dd9c433d0a737a1a56b84",
+    "sealed_b64url": "tAGeVtYAKD-30Os85C3gA2oSJCh1zcd-v5xWAX9VBnDHk8O2NX3KpUokTuJaMWAX_6Ghjzttr4C8fl7WObl2y-S1PcVpX3ashC9TMj8SlPKndH2zKmMVLcWkZrBgevc6OGwY8TDk6kaZWTiI-fSTcpDw4hpdKMUSZ2BqYOOARFYy9PqIYfdP7UCnXmjXf96AUCRwqznb3pGvoNclkMKtd2QWPAZDApKUq7xlLLeeGBOEJtt7Qpc",
+    "plaintext_utf8": "{\"session_label\":\"billing-api refactor\",\"owner_display\":\"Alice\",\"harness\":\"claude-code\",\"answering_hint\":\"shared_context_only\",\"created_at\":1800000000000}"
+  }
+]

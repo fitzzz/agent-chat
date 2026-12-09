@@ -1,0 +1,277 @@
+//! Explicit single-session share links and their redemption.
+//!
+//! The server receives only the AES-256-GCM sealed descriptor and `SHA-256(t_redeem)`. The
+//! `#fragment` secret `k` (and everything derived from it except that verifier) stays on the
+//! devices and in the browser.
+
+use agentchat_server_contract::{
+    CreateShareRequest, RedeemShareRequest, RedeemShareResponse, ShareDescriptorResponse,
+    ShareRecord,
+};
+use laravel::auth::Authenticated;
+use laravel::container::Inject;
+use laravel::http::{Created, NoContent};
+use laravel::prelude::*;
+use laravel::rate_limit::{self, Limit};
+
+use crate::domain::limits::{DESCRIPTOR_FETCHES_PER_MINUTE, MAX_SEALED_DESCRIPTOR_BYTES};
+use crate::domain::{clean_label, from_ts, new_grant_id, new_share_id, now_ms, secrets, to_ts};
+use crate::http::extract::ApiJson;
+use crate::http::guards::DeviceUser;
+use crate::http::support::{notify_device, notify_user};
+use crate::relay::hub::Hub;
+use crate::store::shares::{self, NewShare, ShareRow};
+use crate::store::{devices, users};
+
+/// Share links may live at most 30 days.
+pub const MAX_SHARE_LIFETIME_MS: i64 = 30 * 86_400_000;
+/// Redemption cap per link (`0` in a request means single-use).
+pub const MAX_REDEMPTIONS: u32 = 100;
+
+/// Security headers for responses that carry share material.
+pub const NO_STORE_HEADERS: [(&str, &str); 2] = [
+    ("cache-control", "no-store"),
+    ("referrer-policy", "no-referrer"),
+];
+
+async fn owner_user_of(share: &ShareRow) -> laravel::Result<i64> {
+    Ok(devices::find(share.owner_device_id)
+        .await?
+        .ok_or_else(|| laravel::abort_with(500, "share owner device vanished"))?
+        .user_id)
+}
+
+/// Private shim for ICR `WP6-002`: the device seals the descriptor with HKDF salt and AAD bound
+/// to the share id *before* creating the share, so it must be able to mint that id itself
+/// (exactly like shared-session ids). The frozen `CreateShareRequest` has no `id` field, so the
+/// optional client-minted id rides alongside it; without it the server mints one.
+#[derive(Debug, serde::Deserialize)]
+pub struct CreateShareBody {
+    #[serde(default)]
+    pub id: Option<agentchat_protocol::ShareId>,
+    #[serde(flatten)]
+    pub request: CreateShareRequest,
+}
+
+/// `POST /api/v1/shares`
+pub async fn create(
+    Authenticated(me): Authenticated<DeviceUser>,
+    ApiJson(CreateShareBody {
+        id: client_id,
+        request: body,
+    }): ApiJson<CreateShareBody>,
+) -> laravel::Result<Response> {
+    let title = clean_label(&body.title)
+        .ok_or_else(|| laravel::abort_with(422, "the session title is empty or too long"))?;
+    let runs_in = clean_label(&body.runs_in)
+        .ok_or_else(|| laravel::abort_with(422, "`runs_in` is empty or too long"))?;
+    let sealed_len = body.sealed_descriptor.as_bytes().len();
+    if !(12 + 16..=MAX_SEALED_DESCRIPTOR_BYTES).contains(&sealed_len) {
+        return Err(laravel::abort_with(
+            422,
+            "the sealed descriptor has an invalid size",
+        ));
+    }
+    if body.redeem_verifier.as_bytes().len() != 32 {
+        return Err(laravel::abort_with(
+            422,
+            "the redeem verifier must be a 32-byte SHA-256 digest",
+        ));
+    }
+    let now = now_ms();
+    let expires_at = from_ts(body.expires_at);
+    if expires_at <= now || expires_at > now + MAX_SHARE_LIFETIME_MS {
+        return Err(laravel::abort_with(
+            422,
+            "`expires_at` must be in the next 30 days",
+        ));
+    }
+    if body.max_redemptions > MAX_REDEMPTIONS {
+        return Err(laravel::abort_with(422, "`max_redemptions` is at most 100"));
+    }
+    let max_redemptions = i64::from(body.max_redemptions.max(1));
+    let grantee_user_id = match &body.grantee {
+        Some(grantee) => {
+            let user = users::find_by_public_id(grantee.as_str())
+                .await?
+                .ok_or_else(|| laravel::abort_with(422, "unknown grantee"))?;
+            if user.id == me.user_pk() {
+                return Err(laravel::abort_with(422, "you cannot share with yourself"));
+            }
+            Some(user.id)
+        }
+        None => None,
+    };
+    let harness = body
+        .public_meta
+        .harness
+        .as_deref()
+        .map(|h| clean_label(h).ok_or_else(|| laravel::abort_with(422, "invalid harness label")))
+        .transpose()?;
+
+    let session = shares::upsert_session(
+        me.device_pk(),
+        &body.shared_session,
+        &title,
+        &runs_in,
+        body.answering_mode,
+        body.public_meta.wakes_by_itself,
+    )
+    .await?;
+    let share_id = match client_id {
+        Some(id) => {
+            if shares::find_share_by_public_id(id.as_str())
+                .await?
+                .is_some()
+            {
+                return Err(laravel::abort_with(409, "that share id is already in use"));
+            }
+            id
+        }
+        None => new_share_id()?,
+    };
+    let verifier_hex = hex::encode(body.redeem_verifier.as_bytes());
+    let share = shares::insert_share(NewShare {
+        public_id: &share_id,
+        session_id: session.id,
+        owner_device_id: me.device_pk(),
+        grantee_user_id,
+        sealed_descriptor: &body.sealed_descriptor,
+        redeem_verifier_hex: &verifier_hex,
+        max_redemptions,
+        harness: harness.as_deref(),
+        wakes_by_itself: body.public_meta.wakes_by_itself,
+        expires_at,
+    })
+    .await?;
+    Ok(Created(shares::share_record(&share).await?).with_headers(NO_STORE_HEADERS))
+}
+
+/// `GET /api/v1/shares/{id}`: visible to the owner and to participants holding a grant from it.
+pub async fn show(
+    Authenticated(me): Authenticated<DeviceUser>,
+    Params(id): Params<String>,
+) -> laravel::Result<Json<ShareRecord>> {
+    let share = shares::find_share_by_public_id(&id)
+        .await?
+        .ok_or_else(|| laravel::abort(404))?;
+    let is_owner = owner_user_of(&share).await? == me.user_pk();
+    let is_grantee = shares::active_grant_for_share(share.id, me.user_pk())
+        .await?
+        .is_some();
+    if !is_owner && !is_grantee {
+        return Err(laravel::abort(404));
+    }
+    Ok(Json(shares::share_record(&share).await?))
+}
+
+/// `POST /api/v1/shares/{id}/redeem`: constant-time `SHA-256(redeem_token)` check, then a grant.
+pub async fn redeem(
+    Authenticated(me): Authenticated<DeviceUser>,
+    hub: Inject<Hub>,
+    Params(id): Params<String>,
+    ApiJson(body): ApiJson<RedeemShareRequest>,
+) -> laravel::Result<Json<RedeemShareResponse>> {
+    let share = shares::find_share_by_public_id(&id)
+        .await?
+        .ok_or_else(|| laravel::abort(404))?;
+    // Verify possession of the link before revealing anything about the share's state.
+    if !secrets::redeem_token_matches(body.redeem_token.as_bytes(), &share.redeem_verifier_hex) {
+        return Err(laravel::abort_with(403, "invalid redeem token"));
+    }
+    let owner_user = owner_user_of(&share).await?;
+    if owner_user == me.user_pk() {
+        return Err(laravel::abort_with(422, "you cannot redeem your own share"));
+    }
+    if share
+        .grantee_user_id
+        .is_some_and(|grantee| grantee != me.user_pk())
+    {
+        return Err(laravel::abort_with(
+            403,
+            "this share is for another participant",
+        ));
+    }
+    if let Some(grant) = shares::active_grant_for_share(share.id, me.user_pk()).await? {
+        return Ok(Json(RedeemShareResponse {
+            share: shares::share_record(&share).await?,
+            grant_id: grant.grant_id()?,
+        }));
+    }
+    if !share.is_usable(now_ms()) {
+        return Err(laravel::abort_with(
+            410,
+            "this share was revoked or has expired",
+        ));
+    }
+    if !shares::consume_redemption(share.id).await? {
+        return Err(laravel::abort_with(
+            410,
+            "this share has no redemptions left",
+        ));
+    }
+    let grant_id = new_grant_id()?;
+    shares::insert_grant(
+        &grant_id,
+        share.shared_session_id,
+        Some(share.id),
+        me.user_pk(),
+    )
+    .await?;
+    notify_device(&hub, share.owner_device_id, "grants").await;
+    let share = shares::find_share_by_public_id(&id)
+        .await?
+        .ok_or_else(|| laravel::abort(404))?;
+    Ok(Json(RedeemShareResponse {
+        share: shares::share_record(&share).await?,
+        grant_id,
+    }))
+}
+
+/// `DELETE /api/v1/shares/{id}`: revokes the link and every grant redeemed through it.
+pub async fn revoke(
+    Authenticated(me): Authenticated<DeviceUser>,
+    hub: Inject<Hub>,
+    Params(id): Params<String>,
+) -> laravel::Result<NoContent> {
+    let share = shares::find_share_by_public_id(&id)
+        .await?
+        .ok_or_else(|| laravel::abort(404))?;
+    if owner_user_of(&share).await? != me.user_pk() {
+        return Err(laravel::abort(404));
+    }
+    for grantee in shares::revoke_share(share.id).await? {
+        notify_user(&hub, grantee, "grants").await?;
+    }
+    notify_device(&hub, share.owner_device_id, "grants").await;
+    Ok(NoContent)
+}
+
+/// `GET /api/v1/s/{share}/descriptor`: public, rate-limited, ciphertext-only descriptor for the
+/// browser landing page's WebCrypto decryption.
+pub async fn descriptor(Params(id): Params<String>, request: Request) -> laravel::Result<Response> {
+    let key = format!("share-descriptor:{}", request.ip());
+    if rate_limit::attempt(&key, Limit::per_minute(DESCRIPTOR_FETCHES_PER_MINUTE))
+        .await?
+        .is_err()
+    {
+        return Err(laravel::abort_with(429, "too many requests"));
+    }
+    let share = shares::find_share_by_public_id(&id)
+        .await?
+        .filter(|share| share.is_usable(now_ms()))
+        .ok_or_else(|| laravel::abort(404))?;
+    let owner = devices::find(share.owner_device_id)
+        .await?
+        .ok_or_else(|| laravel::abort(404))?;
+    let owner = users::find(owner.user_id)
+        .await?
+        .ok_or_else(|| laravel::abort(404))?;
+    Ok(Json(ShareDescriptorResponse {
+        share: share.share_id()?,
+        owner_display: owner.name,
+        sealed_descriptor: share.sealed_descriptor()?,
+        expires_at: to_ts(share.expires_at),
+    })
+    .with_headers(NO_STORE_HEADERS))
+}

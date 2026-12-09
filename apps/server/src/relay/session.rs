@@ -1,0 +1,258 @@
+//! The raw WebSocket relay protocol as a transport-independent state machine.
+//!
+//! ```text
+//! server: Challenge { nonce }
+//! client: Hello { device, token, resume_after }
+//! client: Prove { signature = Ed25519(len(D) || D || nonce || device) }   D = RELAY_PROVE_DOMAIN
+//! server: Ready { head }, then Deliver { cursor, envelope } for every pending mailbox row
+//! client: Send { envelope } -> server: Accepted { id, live } | Rejected { id, code }
+//! client: Ack { cursor }    -> server deletes every delivered row up to `cursor`
+//! ```
+//!
+//! [`run`] reads client text frames from a channel and writes [`Outbound`] items to another, so
+//! the Axum socket pump in [`super::ws`] stays dumb and the protocol is tested without sockets.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentchat_crypto::verify_detached_ed25519;
+use agentchat_protocol::{B64, DeviceId};
+use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
+use tokio::sync::{broadcast, mpsc};
+
+use super::hub::{Hub, Signal};
+use super::submit::submit;
+use crate::http::guards::{DeviceUser, device_for_token};
+use crate::store::{devices, mailbox};
+
+/// Domain separation for the relay challenge signature (see `docs/architecture/server.md`).
+pub const RELAY_PROVE_DOMAIN: &[u8] = b"agentchat/v1/relay-prove";
+
+/// How long a client has to send `Hello` and `Prove` after the challenge.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// WebSocket close codes the pump sends (RFC 6455 §7.4).
+pub const CLOSE_POLICY: u16 = 1008;
+pub const CLOSE_PROTOCOL: u16 = 1002;
+pub const CLOSE_NORMAL: u16 = 1000;
+
+/// What the session asks the socket pump to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outbound {
+    Frame(ServerFrame),
+    Close { code: u16, reason: &'static str },
+}
+
+/// The bytes a device signs to answer a challenge.
+#[must_use]
+pub fn prove_payload(nonce: &[u8], device: &DeviceId) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(nonce.len() + device.as_str().len());
+    payload.extend_from_slice(nonce);
+    payload.extend_from_slice(device.as_str().as_bytes());
+    payload
+}
+
+/// A protocol failure that ends the session with a close frame.
+#[derive(Debug)]
+struct Abort {
+    code: u16,
+    reason: &'static str,
+}
+
+const fn abort(code: u16, reason: &'static str) -> Abort {
+    Abort { code, reason }
+}
+
+async fn send(tx: &mpsc::Sender<Outbound>, frame: ServerFrame) -> Result<(), Abort> {
+    tx.send(Outbound::Frame(frame))
+        .await
+        .map_err(|_| abort(CLOSE_NORMAL, "client went away"))
+}
+
+async fn next_frame(rx: &mut mpsc::Receiver<String>) -> Result<ClientFrame, Abort> {
+    let text = rx
+        .recv()
+        .await
+        .ok_or(abort(CLOSE_NORMAL, "client went away"))?;
+    serde_json::from_str(&text).map_err(|_| abort(CLOSE_PROTOCOL, "malformed frame"))
+}
+
+async fn handshake(
+    rx: &mut mpsc::Receiver<String>,
+    tx: &mpsc::Sender<Outbound>,
+    nonce: &[u8; 32],
+) -> Result<(DeviceUser, u64), Abort> {
+    send(
+        tx,
+        ServerFrame::Challenge {
+            nonce: B64(nonce.to_vec()),
+        },
+    )
+    .await?;
+
+    let ClientFrame::Hello {
+        device,
+        token,
+        resume_after,
+    } = next_frame(rx).await?
+    else {
+        return Err(abort(CLOSE_PROTOCOL, "expected hello"));
+    };
+    let ClientFrame::Prove { signature } = next_frame(rx).await? else {
+        return Err(abort(CLOSE_PROTOCOL, "expected prove"));
+    };
+
+    // Both factors must hold: the bearer token AND possession of the device's Ed25519 key.
+    let me = device_for_token(&token)
+        .await
+        .map_err(|_| abort(CLOSE_POLICY, "authentication unavailable"))?
+        .ok_or(abort(CLOSE_POLICY, "not authorized"))?;
+    if me.device.public_id != device.as_str() {
+        return Err(abort(CLOSE_POLICY, "not authorized"));
+    }
+    let keys = me
+        .device
+        .keys()
+        .map_err(|_| abort(CLOSE_POLICY, "not authorized"))?;
+    let sign_key: [u8; 32] = keys
+        .sign
+        .as_bytes()
+        .try_into()
+        .map_err(|_| abort(CLOSE_POLICY, "not authorized"))?;
+    let signature: [u8; 64] = signature
+        .as_bytes()
+        .try_into()
+        .map_err(|_| abort(CLOSE_POLICY, "not authorized"))?;
+    verify_detached_ed25519(
+        &sign_key,
+        RELAY_PROVE_DOMAIN,
+        &prove_payload(nonce, &device),
+        &signature,
+    )
+    .map_err(|_| abort(CLOSE_POLICY, "not authorized"))?;
+    Ok((me, resume_after))
+}
+
+/// Sends every pending row after `cursor` (plus undelivered rows below it); returns the new cursor.
+async fn drain(device: i64, mut cursor: u64, tx: &mpsc::Sender<Outbound>) -> Result<u64, Abort> {
+    loop {
+        let page = mailbox::page(device, cursor)
+            .await
+            .map_err(|_| abort(1011, "mailbox unavailable"))?;
+        for item in page.items {
+            send(
+                tx,
+                ServerFrame::Deliver {
+                    cursor: item.cursor,
+                    envelope: item.envelope,
+                },
+            )
+            .await?;
+        }
+        cursor = cursor.max(page.head);
+        if !page.has_more {
+            return Ok(cursor);
+        }
+    }
+}
+
+async fn on_frame(
+    me: &DeviceUser,
+    frame: ClientFrame,
+    hub: &Hub,
+    tx: &mpsc::Sender<Outbound>,
+) -> Result<(), Abort> {
+    match frame {
+        ClientFrame::Send { envelope } => {
+            let outcome = submit(me, &envelope, hub)
+                .await
+                .map_err(|_| abort(1011, "relay unavailable"))?;
+            let frame = match outcome {
+                agentchat_server_contract::MailboxPostOutcome::Accepted { id, live } => {
+                    ServerFrame::Accepted { id, live }
+                }
+                agentchat_server_contract::MailboxPostOutcome::Rejected { id, code } => {
+                    ServerFrame::Rejected { id, code }
+                }
+            };
+            send(tx, frame).await
+        }
+        ClientFrame::Ack { cursor } => {
+            mailbox::ack(me.device_pk(), cursor)
+                .await
+                .map_err(|_| abort(1011, "mailbox unavailable"))?;
+            Ok(())
+        }
+        ClientFrame::Presence {
+            transport_key,
+            direct_candidates,
+        } => devices::update_presence(me.device_pk(), transport_key.as_ref(), &direct_candidates)
+            .await
+            .map_err(|_| abort(CLOSE_POLICY, "invalid presence")),
+        ClientFrame::Ping => {
+            let _ = devices::touch(me.device_pk()).await;
+            send(tx, ServerFrame::Pong).await
+        }
+        ClientFrame::Hello { .. } | ClientFrame::Prove { .. } => {
+            Err(abort(CLOSE_PROTOCOL, "already authenticated"))
+        }
+    }
+}
+
+async fn serve(
+    rx: &mut mpsc::Receiver<String>,
+    tx: &mpsc::Sender<Outbound>,
+    hub: &Arc<Hub>,
+    nonce: &[u8; 32],
+) -> Result<(), Abort> {
+    let (me, resume_after) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(rx, tx, nonce))
+        .await
+        .map_err(|_| abort(CLOSE_POLICY, "handshake timed out"))??;
+    let device = me.device_pk();
+    let _connection = hub.connect(device);
+    // Subscribe before replaying so a row inserted mid-replay still wakes us.
+    let mut events = hub.subscribe();
+
+    let head = mailbox::head(device)
+        .await
+        .map_err(|_| abort(1011, "mailbox unavailable"))?;
+    send(tx, ServerFrame::Ready { head }).await?;
+    let mut cursor = drain(device, resume_after, tx).await?;
+
+    loop {
+        tokio::select! {
+            frame = rx.recv() => {
+                let Some(text) = frame else { return Ok(()) };
+                let frame: ClientFrame = serde_json::from_str(&text)
+                    .map_err(|_| abort(CLOSE_PROTOCOL, "malformed frame"))?;
+                on_frame(&me, frame, hub, tx).await?;
+            }
+            event = events.recv() => match event {
+                Ok(event) if event.device == device => match event.signal {
+                    Signal::Mailbox { .. } => cursor = drain(device, cursor, tx).await?,
+                    Signal::Changed { what } => send(tx, ServerFrame::Changed { what }).await?,
+                    Signal::Revoked => return Err(abort(CLOSE_POLICY, "device revoked")),
+                },
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    cursor = drain(device, cursor, tx).await?;
+                }
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            },
+        }
+    }
+}
+
+/// Runs one relay session until the client leaves or breaks the protocol.
+pub async fn run(
+    mut rx: mpsc::Receiver<String>,
+    tx: mpsc::Sender<Outbound>,
+    hub: Arc<Hub>,
+    nonce: [u8; 32],
+) {
+    let (code, reason) = match serve(&mut rx, &tx, &hub, &nonce).await {
+        Ok(()) => (CLOSE_NORMAL, "bye"),
+        Err(Abort { code, reason }) => (code, reason),
+    };
+    let _ = tx.send(Outbound::Close { code, reason }).await;
+}

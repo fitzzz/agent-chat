@@ -1,0 +1,6 @@
+# Build outputs and runtime state (never commit).
+/public/build/
+/public/hot
+/bootstrap/ssr/
+/storage/
+/node_modules/
