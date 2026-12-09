@@ -29,27 +29,49 @@ pub struct WidenModePayload {
     pub to: AnsweringMode,
 }
 
-/// Builds the dashboard/API view of a shared session.
-pub async fn managed_session(session: &SessionRow) -> laravel::Result<ManagedSessionDto> {
-    let device = devices::find(session.device_id)
-        .await?
-        .ok_or_else(|| laravel::abort_with(500, "session device vanished"))?;
-    let device_id = device.device_id()?;
-    let pending = match settings::pending_for_session(session.id).await? {
-        Some(row) => Some(row.dto(device_id.clone())?),
-        None => None,
-    };
-    Ok(ManagedSessionDto {
-        id: session.session_id()?,
-        device_id,
-        device_name: device.name,
-        title: session.title.clone(),
-        runs_in: session.runs_in.clone(),
-        answering_mode: session.mode()?,
-        wakes_by_itself: session.wakes_by_itself,
-        active_grants: u32::try_from(shares::active_grant_count(session.id).await?).unwrap_or(0),
-        pending_widening_request: pending,
-    })
+/// Builds the dashboard/API views of a batch of shared sessions in constant query count
+/// (batching device metadata, pending setting requests, and active grant counts).
+pub async fn managed_sessions(sessions: &[SessionRow]) -> laravel::Result<Vec<ManagedSessionDto>> {
+    if sessions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut device_ids: Vec<i64> = sessions.iter().map(|s| s.device_id).collect();
+    device_ids.sort_unstable();
+    device_ids.dedup();
+    let session_ids: Vec<i64> = sessions.iter().map(|s| s.id).collect();
+
+    let devices_by_id = devices::find_many(&device_ids).await?;
+    let pending_by_session = settings::pending_for_sessions(&session_ids).await?;
+    let grant_counts = shares::active_grant_counts(&session_ids).await?;
+
+    let mut out = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        let device = devices_by_id
+            .get(&session.device_id)
+            .ok_or_else(|| laravel::abort_with(500, "session device vanished"))?;
+        let device_id = device.device_id()?;
+        let pending = match pending_by_session.get(&session.id) {
+            Some(row) => Some(row.dto(device_id.clone())?),
+            None => None,
+        };
+        let active_grants = grant_counts
+            .get(&session.id)
+            .copied()
+            .and_then(|count| u32::try_from(count).ok())
+            .unwrap_or(0);
+        out.push(ManagedSessionDto {
+            id: session.session_id()?,
+            device_id,
+            device_name: device.name.clone(),
+            title: session.title.clone(),
+            runs_in: session.runs_in.clone(),
+            answering_mode: session.mode()?,
+            wakes_by_itself: session.wakes_by_itself,
+            active_grants,
+            pending_widening_request: pending,
+        });
+    }
+    Ok(out)
 }
 
 /// `GET /api/v1/sessions`: this device's shared sessions with their server-side mode (a web
@@ -57,13 +79,12 @@ pub async fn managed_session(session: &SessionRow) -> laravel::Result<ManagedSes
 pub async fn sessions(
     Authenticated(me): Authenticated<DeviceUser>,
 ) -> laravel::Result<Json<Vec<ManagedSessionDto>>> {
-    let mut out = Vec::new();
-    for session in shares::sessions_for_device(me.device_pk()).await? {
-        if session.stopped_at.is_none() {
-            out.push(managed_session(&session).await?);
-        }
-    }
-    Ok(Json(out))
+    let active: Vec<SessionRow> = shares::sessions_for_device(me.device_pk())
+        .await?
+        .into_iter()
+        .filter(|session| session.stopped_at.is_none())
+        .collect();
+    Ok(Json(managed_sessions(&active).await?))
 }
 
 /// `DELETE /api/v1/sessions/{id}`: the owning device stops sharing a session.

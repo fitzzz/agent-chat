@@ -4,7 +4,10 @@ use agentchat_protocol::SealedEnvelope;
 use agentchat_server_contract::{MailboxEnvelopeItem, MailboxPage};
 use laravel::db;
 
-use crate::domain::limits::MAILBOX_PAGE_LIMIT;
+use crate::domain::limits::{
+    MAILBOX_MAX_BYTES_PER_GRANT, MAILBOX_MAX_BYTES_PER_RECIPIENT, MAILBOX_MAX_ROWS_PER_RECIPIENT,
+    MAILBOX_PAGE_LIMIT,
+};
 use crate::domain::now_ms;
 
 #[derive(Clone, Debug, db::FromRow)]
@@ -23,6 +26,8 @@ pub enum Inserted {
     Duplicate(i64),
     /// Another sender already used this envelope id.
     Conflict,
+    /// Per-recipient or per-grant mailbox quota would be exceeded.
+    QuotaExceeded,
 }
 
 #[derive(Debug)]
@@ -36,33 +41,81 @@ pub struct NewItem<'a> {
     pub expires_at: i64,
 }
 
-/// Inserts an envelope, idempotently by envelope id.
+async fn find_by_envelope_id(envelope_id: &str) -> laravel::Result<Option<MailboxRow>> {
+    db::query!(
+        "SELECT id, from_device_id, sealed_json FROM mailbox WHERE envelope_id = {envelope_id}"
+    )
+    .select_one_as::<MailboxRow>()
+    .await
+}
+
+/// Inserts an envelope, idempotently by envelope id, while atomically enforcing per-recipient and
+/// per-grant active mailbox quotas. Idempotent retries of an already-stored envelope consume zero
+/// additional quota.
 pub async fn insert(item: NewItem<'_>) -> laravel::Result<Inserted> {
     let envelope_id = item.envelope_id;
     let to = item.to_device_id;
     let from = item.from_device_id;
     let grant = item.grant_id;
     let sealed = serde_json::to_string(item.sealed)?;
-    let size = item.size_bytes;
+    let size = item.size_bytes.max(0);
     let expires_at = item.expires_at;
     let now = now_ms();
-    let result = db::query!(
-        "INSERT INTO mailbox (envelope_id, to_device_id, from_device_id, grant_id, sealed_json, \
-         size_bytes, expires_at, created_at) VALUES ({envelope_id}, {to}, {from}, {grant}, \
-         {sealed}, {size}, {expires_at}, {now}) RETURNING id"
-    )
-    .insert_returning_id()
-    .await;
-    match result {
-        Ok(Some(id)) => Ok(Inserted::New(id)),
-        Ok(None) => Err(laravel::abort_with(500, "mailbox insert returned no id")),
-        Err(error) if db::is_unique_violation(&error) => {
-            let existing = db::query!(
-                "SELECT id, from_device_id, sealed_json FROM mailbox WHERE envelope_id = {envelope_id}"
-            )
-            .select_one_as::<MailboxRow>()
+
+    // Fast-path idempotency check: duplicate retries bypass quota completely.
+    if let Some(existing) = find_by_envelope_id(envelope_id).await? {
+        return Ok(if existing.from_device_id == from {
+            Inserted::Duplicate(existing.id)
+        } else {
+            Inserted::Conflict
+        });
+    }
+
+    let max_rows = MAILBOX_MAX_ROWS_PER_RECIPIENT;
+    let max_recipient_bytes = MAILBOX_MAX_BYTES_PER_RECIPIENT;
+    let max_grant_bytes = MAILBOX_MAX_BYTES_PER_GRANT;
+
+    let result = db::transaction(async |_tx| {
+        // Serialize concurrent quota checks for the recipient device and grant across SQLite and
+        // PostgreSQL (no-op UPDATE acquires row/write locks portably without dialect-specific SQL).
+        db::query!("UPDATE devices SET last_seen_at = last_seen_at WHERE id = {to}")
+            .update()
             .await?;
-            Ok(match existing {
+        db::query!("UPDATE grants SET muted = muted WHERE id = {grant}")
+            .update()
+            .await?;
+
+        if let Some(existing) = find_by_envelope_id(envelope_id).await? {
+            return Ok(if existing.from_device_id == from {
+                Inserted::Duplicate(existing.id)
+            } else {
+                Inserted::Conflict
+            });
+        }
+
+        let inserted_id = db::query!(
+            "INSERT INTO mailbox (envelope_id, to_device_id, from_device_id, grant_id, \
+             sealed_json, size_bytes, expires_at, created_at) \
+             SELECT {envelope_id}, {to}, {from}, {grant}, {sealed}, {size}, {expires_at}, {now} \
+             WHERE (SELECT COUNT(*) FROM mailbox WHERE to_device_id = {to} AND expires_at > {now}) < {max_rows} \
+             AND (SELECT COALESCE(SUM(size_bytes), 0) FROM mailbox WHERE to_device_id = {to} AND expires_at > {now}) + {size} <= {max_recipient_bytes} \
+             AND (SELECT COALESCE(SUM(size_bytes), 0) FROM mailbox WHERE grant_id = {grant} AND expires_at > {now}) + {size} <= {max_grant_bytes} \
+             RETURNING id"
+        )
+        .insert_returning_id()
+        .await?;
+
+        Ok(match inserted_id {
+            Some(id) => Inserted::New(id),
+            None => Inserted::QuotaExceeded,
+        })
+    })
+    .await;
+
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(error) if db::is_unique_violation(&error) => {
+            Ok(match find_by_envelope_id(envelope_id).await? {
                 Some(row) if row.from_device_id == from => Inserted::Duplicate(row.id),
                 // Acknowledged (deleted) already, or another sender's id: either way not stored.
                 Some(_) => Inserted::Conflict,
@@ -148,11 +201,11 @@ pub async fn head(to_device_id: i64) -> laravel::Result<u64> {
     Ok(to_u64(max))
 }
 
-/// Durable recipient ACK: permanently deletes every delivered row up to `cursor`.
+/// Durable recipient ACK: permanently deletes only the single delivered row at `cursor`.
 pub async fn ack(to_device_id: i64, cursor: u64) -> laravel::Result<u64> {
     let cursor = i64::try_from(cursor).unwrap_or(i64::MAX);
     db::query!(
-        "DELETE FROM mailbox WHERE to_device_id = {to_device_id} AND id <= {cursor} \
+        "DELETE FROM mailbox WHERE to_device_id = {to_device_id} AND id = {cursor} \
          AND delivered_at IS NOT NULL"
     )
     .delete()

@@ -41,4 +41,9 @@ if ! command -v "$CLI" >/dev/null 2>&1; then
   PATH="$dest:$PATH"
 fi
 
-exec "$CLI" setup --server "$SERVER"
+if [ -t 0 ]; then
+  exec "$CLI" setup --server "$SERVER"
+fi
+
+echo "$CLI is installed. Next, run:"
+echo "  $CLI setup --server $SERVER"

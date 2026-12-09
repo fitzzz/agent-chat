@@ -152,3 +152,177 @@ async fn stopping_a_share_from_the_dashboard_closes_grantee_requests(app: Applic
         .await
         .assert_json_count(0);
 }
+
+#[laravel::test]
+async fn login_throttle_canonicalizes_identity_and_enforces_independent_ip_bucket(
+    app: Application,
+) {
+    let _alice = user("alice").await;
+    let _bob = user("bob").await;
+
+    // 5 failed attempts using 5 distinct spellings/aliases of Alice's account all share one bucket.
+    let aliases = [
+        "alice",
+        " ALICE ",
+        "alice@example.com",
+        " Alice@Example.COM ",
+        "  alice  ",
+    ];
+    for alias in aliases {
+        app.post("/login")
+            .with_ip([198, 51, 100, 10])
+            .from("/login")
+            .form([("email", alias), ("password", "wrong password")])
+            .await
+            .assert_redirect_back_with_errors(&["email"]);
+    }
+    // 6th attempt — even with a different alias and the right password — is throttled (429).
+    app.post("/login")
+        .with_ip([198, 51, 100, 10])
+        .from("/login")
+        .form([("email", "ALICE@EXAMPLE.COM"), ("password", PASSWORD)])
+        .await
+        .assert_too_many_requests();
+
+    // Independent source-IP bucket: spraying 20 different unknown accounts from one IP throttles it.
+    let spray_ip = [198, 51, 100, 20];
+    for i in 0..app::domain::limits::LOGIN_ATTEMPTS_PER_MINUTE_PER_IP {
+        let email = format!("ghost-{i}@example.com");
+        app.post("/login")
+            .with_ip(spray_ip)
+            .from("/login")
+            .form([("email", email.as_str()), ("password", "wrong password")])
+            .await
+            .assert_redirect_back_with_errors(&["email"]);
+    }
+    // 21st attempt from the same IP — even for a valid account — is blocked by the IP bucket.
+    app.post("/login")
+        .with_ip(spray_ip)
+        .from("/login")
+        .form([("email", "bob"), ("password", PASSWORD)])
+        .await
+        .assert_too_many_requests();
+
+    // A different IP can still log in as Bob cleanly.
+    app.post("/login")
+        .with_ip([198, 51, 100, 30])
+        .form([("email", "bob"), ("password", PASSWORD)])
+        .await
+        .assert_redirect_to("/");
+}
+
+#[laravel::test]
+async fn sessions_endpoints_batch_queries_without_n_plus_1(app: Application) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let alice_user = user("alice").await;
+    let bob_user = user("bob").await;
+    let alice_laptop = enroll(&app, &alice_user, "alice-laptop", 1).await;
+    let alice_desktop = enroll(&app, &alice_user, "alice-desktop", 2).await;
+    let bob = enroll(&app, &bob_user, "bob-laptop", 3).await;
+
+    // Start with 1 session (with 1 active grant + 1 pending widening request).
+    let s1 = create_share(
+        &app,
+        &alice_laptop,
+        ShareOptions {
+            mode: agentchat_protocol::AnsweringMode::AskMeFirst,
+            ..ShareOptions::default()
+        },
+        10,
+    )
+    .await;
+    let _g1 = support::redeem(&app, &bob, &s1).await;
+    app.post(format!("/sessions/{}/mode", s1.session))
+        .acting_as(&alice_user)
+        .form([("mode", "shared_context_only")])
+        .await
+        .assert_redirect();
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&count);
+    laravel::db::default_connection().unwrap().listen(move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+
+    count.store(0, Ordering::Relaxed);
+    app.get("/api/v1/sessions")
+        .token(&alice_laptop.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1)
+        .assert_json_path("0.active_grants", 1)
+        .assert_json_path("0.device_name", "alice-laptop")
+        .assert_json_path("0.pending_widening_request.kind", "widen_answering_mode");
+    let api_queries_for_one = count.load(Ordering::Relaxed);
+
+    count.store(0, Ordering::Relaxed);
+    app.get("/sessions")
+        .acting_as(&alice_user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Sessions")
+        .has_count("sessions", 1);
+    let web_queries_for_one = count.load(Ordering::Relaxed);
+
+    // Add 5 more sessions across both devices (4 on laptop, 1 on desktop), each with a grant & widening.
+    for i in 0u8..5 {
+        let owner = if i < 4 { &alice_laptop } else { &alice_desktop };
+        let share = create_share(
+            &app,
+            owner,
+            ShareOptions {
+                mode: agentchat_protocol::AnsweringMode::AskMeFirst,
+                ..ShareOptions::default()
+            },
+            20 + i,
+        )
+        .await;
+        let _grant = support::redeem(&app, &bob, &share).await;
+        app.post(format!("/sessions/{}/mode", share.session))
+            .acting_as(&alice_user)
+            .form([("mode", "shared_context_only")])
+            .await
+            .assert_redirect();
+    }
+
+    count.store(0, Ordering::Relaxed);
+    let api_many = app.get("/api/v1/sessions").token(&alice_laptop.token).await;
+    api_many.assert_ok().assert_json_count(5);
+    let api_queries_for_five = count.load(Ordering::Relaxed);
+    assert_eq!(
+        api_queries_for_five, api_queries_for_one,
+        "GET /api/v1/sessions must execute a constant number of queries (no N+1)"
+    );
+    let items = api_many.json();
+    for idx in 0..5 {
+        assert_eq!(items[idx]["device_name"], "alice-laptop");
+        assert_eq!(items[idx]["active_grants"], 1);
+        assert_eq!(
+            items[idx]["pending_widening_request"]["kind"],
+            "widen_answering_mode"
+        );
+    }
+
+    count.store(0, Ordering::Relaxed);
+    app.get("/sessions")
+        .acting_as(&alice_user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Sessions")
+        .has_count("sessions", 6)
+        .equals("sessions.5.device_name", "alice-desktop")
+        .equals("sessions.5.active_grants", 1)
+        .equals(
+            "sessions.5.pending_widening_request.kind",
+            "widen_answering_mode",
+        );
+    let web_queries_for_six = count.load(Ordering::Relaxed);
+    assert_eq!(
+        web_queries_for_six, web_queries_for_one,
+        "GET /sessions must execute a constant number of queries (no N+1)"
+    );
+}

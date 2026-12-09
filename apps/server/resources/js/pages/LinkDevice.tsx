@@ -12,9 +12,16 @@ export default function LinkDevice(props: LinkDevicePage) {
     <Layout title="Link a device">
       <div className="card">
         {props.device_name ? (
-          <p>
-            <strong>{props.device_name}</strong> ({props.os}) wants to sign in as you.
-          </p>
+          <>
+            <p>
+              <strong>{props.device_name}</strong> ({props.os}) wants to sign in as you.
+            </p>
+            {props.safety_number && (
+              <p>
+                Safety number: <code>{props.safety_number}</code>
+              </p>
+            )}
+          </>
         ) : (
           <p>Enter the code your device shows.</p>
         )}

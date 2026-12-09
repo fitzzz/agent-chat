@@ -1,5 +1,7 @@
 //! Shared sessions, share links, and grants.
 
+use std::collections::HashMap;
+
 use agentchat_protocol::{AnsweringMode, B64, GrantId, ShareId, SharedSessionId};
 use agentchat_server_contract::ShareRecord;
 use laravel::db;
@@ -408,6 +410,12 @@ pub async fn active_grant_for_share(
     .await
 }
 
+#[derive(Debug, db::FromRow)]
+struct SessionGrantCount {
+    shared_session_id: i64,
+    grant_count: i64,
+}
+
 pub async fn active_grant_count(session_id: i64) -> laravel::Result<i64> {
     let now = now_ms();
     Ok(db::query!(
@@ -417,6 +425,25 @@ pub async fn active_grant_count(session_id: i64) -> laravel::Result<i64> {
     .scalar::<i64>()
     .await?
     .unwrap_or(0))
+}
+
+/// Active grant counts per session for a batch of session primary keys in one query.
+pub async fn active_grant_counts(session_ids: &[i64]) -> laravel::Result<HashMap<i64, i64>> {
+    if session_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let now = now_ms();
+    let rows = db::query!(
+        "SELECT shared_session_id, COUNT(*) AS grant_count FROM grants \
+         WHERE shared_session_id IN ({...session_ids}) AND revoked_at IS NULL AND expires_at > {now} \
+         GROUP BY shared_session_id"
+    )
+    .select_as::<SessionGrantCount>()
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.shared_session_id, row.grant_count))
+        .collect())
 }
 
 /// Whether `user_id` holds (or held) a grant for `session_id`.

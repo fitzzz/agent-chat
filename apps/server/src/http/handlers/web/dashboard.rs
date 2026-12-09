@@ -17,10 +17,13 @@ use laravel::rate_limit::{self, Limit};
 use laravel::validation::ValidRequest;
 
 use crate::config::ServerSettings;
+use crate::domain::limits::{
+    LOGIN_ATTEMPTS_PER_MINUTE_PER_ACCOUNT, LOGIN_ATTEMPTS_PER_MINUTE_PER_IP,
+};
 use crate::domain::now_ms;
 use crate::domain::secrets::normalize_user_code;
 use crate::domain::settings::{ModeChange, classify_mode_change, parse_mode};
-use crate::http::handlers::api::sync::{WidenModePayload, managed_session};
+use crate::http::handlers::api::sync::{WidenModePayload, managed_sessions};
 use crate::http::support::{directory_entry, install_commands, notify_device, server_url};
 use crate::relay::hub::{Hub, HubEvent, Signal};
 use crate::store::users::UserRow;
@@ -43,19 +46,31 @@ pub struct LoginForm {
     pub password: Password,
 }
 
-/// `POST /login` (5 failed attempts per minute per login + IP).
+/// `POST /login` (5 failed attempts/min per canonical account identity + 20/min per source IP).
 pub async fn login(
     auth: Auth<UserRow>,
     form: ValidRequest<LoginForm>,
 ) -> laravel::Result<Redirect> {
-    let limit = Limit::per_minute(5);
-    let key = format!("login:{}|{}", form.email, form.request().ip());
-    rate_limit::check(&key, limit).await??;
-    if let Err(error) = auth.attempt(&form.email, &form.password).await {
-        rate_limit::hit(&key, limit).await?;
+    let ip = form.request().ip();
+    let ip_limit = Limit::per_minute(LOGIN_ATTEMPTS_PER_MINUTE_PER_IP);
+    let ip_key = format!("login:ip:{ip}");
+    rate_limit::check(&ip_key, ip_limit).await??;
+
+    let normalized = form.email.trim().to_lowercase();
+    let identity = match users::find_for_login(&normalized).await? {
+        Some(user) => format!("user:{}", user.id),
+        None => format!("raw:{normalized}"),
+    };
+    let account_limit = Limit::per_minute(LOGIN_ATTEMPTS_PER_MINUTE_PER_ACCOUNT);
+    let account_key = format!("login:account:{identity}");
+    rate_limit::check(&account_key, account_limit).await??;
+
+    if let Err(error) = auth.attempt(&normalized, &form.password).await {
+        rate_limit::hit(&account_key, account_limit).await?;
+        rate_limit::hit(&ip_key, ip_limit).await?;
         return Err(error);
     }
-    rate_limit::clear(&key).await?;
+    rate_limit::clear(&account_key).await?;
     Ok(Redirect::intended(dashboard, ()))
 }
 
@@ -103,12 +118,12 @@ pub async fn people(Authenticated(_user): Authenticated<UserRow>) -> laravel::Re
 
 /// `GET /sessions`
 pub async fn sessions(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
-    let mut out = Vec::new();
-    for session in shares::sessions_for_user(user.id).await? {
-        if session.stopped_at.is_none() {
-            out.push(managed_session(&session).await?);
-        }
-    }
+    let active: Vec<_> = shares::sessions_for_user(user.id)
+        .await?
+        .into_iter()
+        .filter(|session| session.stopped_at.is_none())
+        .collect();
+    let out = managed_sessions(&active).await?;
     Ok(inertia::render("Sessions", SessionsPage { sessions: out }))
 }
 
@@ -274,12 +289,17 @@ pub async fn link_page(
             .filter(|login| login.status == logins::PENDING && !login.is_expired(now_ms())),
         None => None,
     };
+    let safety_number = pending
+        .as_ref()
+        .map(|login| Ok::<_, laravel::Error>(agentchat_crypto::safety_number(&login.keys()?)))
+        .transpose()?;
     Ok(inertia::render(
         "LinkDevice",
         LinkDevicePage {
             prefilled_code: code,
             device_name: pending.as_ref().map(|login| login.device_name.clone()),
             os: pending.as_ref().map(|login| login.os.clone()),
+            safety_number,
         },
     ))
 }

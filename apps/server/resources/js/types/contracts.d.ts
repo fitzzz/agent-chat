@@ -110,7 +110,7 @@ export type ActivityPage = { events: Array<ActivityEventDto>, };
 
 export type DevicesPage = { devices: Array<DeviceRecord>, };
 
-export type LinkDevicePage = { prefilled_code?: string | null, device_name: string | null, os: string | null, };
+export type LinkDevicePage = { prefilled_code?: string | null, device_name: string | null, os: string | null, safety_number?: string | null, };
 
 export type InstallCommand = { os: string, label: string, command: string, };
 

@@ -233,3 +233,53 @@ async fn install_scripts_have_the_server_url_prefilled(app: Application) {
         .assert_ok()
         .assert_see("'https://chat.test'");
 }
+
+#[laravel::test]
+async fn piped_install_script_prints_setup_next_step_without_crashing(app: Application) {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let script = app.get("/install.sh").await.assert_ok().text().to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("agentchat");
+    // If `install.sh` mistakenly tries to `exec agentchat setup` on piped stdin, fail loudly.
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\necho 'must not run setup on piped stdin' >&2\nexit 99\n",
+    )
+    .unwrap();
+    let chmod = Command::new("chmod").arg("+x").arg(&stub).status().unwrap();
+    assert!(chmod.success());
+
+    let path_env = format!(
+        "{}:{}",
+        dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = Command::new("sh")
+        .args(["-s", "--", "--server", "https://chat.test"])
+        .env("PATH", path_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "piped install.sh failed: status={:?}, stdout={stdout}, stderr={stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("agentchat setup --server https://chat.test"),
+        "expected next-step command in stdout, got: {stdout}"
+    );
+}

@@ -6,7 +6,7 @@
 //! client: Prove { signature = Ed25519(len(D) || D || nonce || origin) }   D = RELAY_HELLO_DOMAIN
 //! server: Ready { head }, then Deliver { cursor, envelope } for every pending mailbox row
 //! client: Send { envelope } -> server: Accepted { id, live } | Rejected { id, code }
-//! client: Ack { cursor }    -> server deletes every delivered row up to `cursor`
+//! client: Ack { cursor }    -> server deletes only the delivered row at `cursor`
 //! ```
 //!
 //! [`run`] reads client text frames from a channel and writes [`Outbound`] items to another, so
@@ -18,7 +18,7 @@ use std::time::Duration;
 use agentchat_crypto::verify_detached_ed25519;
 use agentchat_protocol::B64;
 use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, broadcast, mpsc};
 
 use super::hub::{Hub, Signal};
 use super::submit::submit;
@@ -206,11 +206,15 @@ async fn serve(
     hub: &Arc<Hub>,
     nonce: &[u8; 32],
     origin: &str,
+    preauth_permit: Option<OwnedSemaphorePermit>,
 ) -> Result<(), Abort> {
-    let (me, resume_after) =
+    let (me, resume_after) = {
+        // Hold the pre-auth permit only across the unauthenticated handshake.
+        let _preauth = preauth_permit;
         tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(rx, tx, nonce, origin))
             .await
-            .map_err(|_| abort(CLOSE_POLICY, "handshake timed out"))??;
+            .map_err(|_| abort(CLOSE_POLICY, "handshake timed out"))??
+    };
     let device = me.device_pk();
     let _connection = hub.connect(device);
     // Subscribe before replaying so a row inserted mid-replay still wakes us.
@@ -255,13 +259,26 @@ async fn serve(
 
 /// Runs one relay session until the client leaves or breaks the protocol.
 pub async fn run(
-    mut rx: mpsc::Receiver<String>,
+    rx: mpsc::Receiver<String>,
     tx: mpsc::Sender<Outbound>,
     hub: Arc<Hub>,
     nonce: [u8; 32],
     origin: String,
 ) {
-    let (code, reason) = match serve(&mut rx, &tx, &hub, &nonce, &origin).await {
+    run_with_preauth_permit(rx, tx, hub, nonce, origin, None).await;
+}
+
+/// Runs one relay session while holding an optional pre-auth concurrency permit until handshake
+/// completes (or fails).
+pub async fn run_with_preauth_permit(
+    mut rx: mpsc::Receiver<String>,
+    tx: mpsc::Sender<Outbound>,
+    hub: Arc<Hub>,
+    nonce: [u8; 32],
+    origin: String,
+    preauth_permit: Option<OwnedSemaphorePermit>,
+) {
+    let (code, reason) = match serve(&mut rx, &tx, &hub, &nonce, &origin, preauth_permit).await {
         Ok(()) => (CLOSE_NORMAL, "bye"),
         Err(Abort { code, reason }) => (code, reason),
     };

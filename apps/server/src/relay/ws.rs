@@ -8,12 +8,13 @@ use std::sync::Arc;
 use laravel::axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use laravel::container::Inject;
 use laravel::prelude::*;
+use laravel::rate_limit::{self, Limit};
 use tokio::sync::mpsc;
 
 use super::hub::Hub;
 use super::session::{self, CLOSE_POLICY, CLOSE_PROTOCOL, Outbound};
 use crate::config::ServerSettings;
-use crate::domain::limits::MAX_ENVELOPE_BYTES;
+use crate::domain::limits::{MAX_ENVELOPE_BYTES, WS_UPGRADES_PER_MINUTE_PER_IP};
 use crate::domain::secrets::random_bytes32;
 
 /// Largest client frame: one maximum envelope plus JSON framing headroom.
@@ -45,6 +46,13 @@ pub async fn upgrade(hub: Inject<Hub>, request: Request) -> laravel::Result<Resp
     if !crate::http::guards::transport_allowed(&request, config.section::<ServerSettings>()) {
         return Err(laravel::abort_with(403, "the relay requires https"));
     }
+    let rate_key = format!("relay-ws-upgrade:{}", request.ip());
+    if rate_limit::attempt(&rate_key, Limit::per_minute(WS_UPGRADES_PER_MINUTE_PER_IP))
+        .await?
+        .is_err()
+    {
+        return Err(laravel::abort_with(429, "too many relay connections"));
+    }
     let origin = request_origin(&request)?;
     let (parts, _body) = request.into_http().into_parts();
     let mut parts = parts;
@@ -56,11 +64,22 @@ pub async fn upgrade(hub: Inject<Hub>, request: Request) -> laravel::Result<Resp
         .await
         .map_err(|_| laravel::abort_with(426, "a WebSocket upgrade is required"))?;
 
+    let preauth_permit = hub
+        .try_acquire_preauth()
+        .ok_or_else(|| laravel::abort_with(503, "too many pending relay handshakes"))?;
+
     let (in_tx, in_rx) = mpsc::channel::<String>(64);
     let (out_tx, out_rx) = mpsc::channel::<Outbound>(64);
     let nonce = random_bytes32()?;
     let hub: Arc<Hub> = hub.into();
-    laravel::task::spawn(session::run(in_rx, out_tx, hub, nonce, origin));
+    laravel::task::spawn(session::run_with_preauth_permit(
+        in_rx,
+        out_tx,
+        hub,
+        nonce,
+        origin,
+        Some(preauth_permit),
+    ));
 
     Ok(ws
         .max_message_size(MAX_FRAME_BYTES)
