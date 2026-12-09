@@ -480,3 +480,235 @@ async fn unknown_endpoint_and_change_stream() {
         Err(ConnectorError::SessionNotFound(_))
     ));
 }
+
+#[tokio::test]
+async fn host_guard_fails_closed_on_unknown_and_probe_error() {
+    let t = test_env();
+    herdr_tree(&t.processes, "claude", &[("HC_TERMINAL_ID", "t7")]);
+    let (herdr, herdr_s) = fake("herdr", ConnectorRole::Host, DoorKind::HostRpc, false);
+    let (claude, claude_s) = fake(
+        "claude-code",
+        ConnectorRole::Agent,
+        DoorKind::LocalSocket,
+        false,
+    );
+    script(&herdr_s).sessions = vec![session("t7", Some((100, 1_000)), &[])];
+    script(&claude_s).sessions = vec![session("c1", Some((300, 3_000)), &[])];
+    let host = ConnectorHost::new(t.env.clone(), vec![herdr, claude], Vec::new());
+    let ep_id = endpoint_id("herdr", "t7");
+    host.list().await;
+    let (bell, _) = cleared("Lium", "billing-api");
+
+    // Host guard returning Unknown must refuse live ringing rather than ringing the child agent.
+    script(&herdr_s)
+        .states
+        .insert("t7".to_string(), SessionState::Unknown);
+    let out = host
+        .ring(&ep_id, bell.clone(), RingMode::IdleOrQueue)
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        DeliveryOutcome::Refused {
+            state: SessionState::Unknown
+        }
+    );
+    assert!(script(&claude_s).rings.is_empty());
+    assert!(script(&herdr_s).rings.is_empty());
+
+    // Host guard probe returning Err must also fail closed and never ring the child agent.
+    script(&herdr_s).states.clear();
+    script(&herdr_s).state_errors.insert(
+        "t7".to_string(),
+        ConnectorError::Unavailable("hc socket down".to_string()),
+    );
+    let out = host
+        .ring(&ep_id, bell.clone(), RingMode::IdleOrQueue)
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        DeliveryOutcome::Refused {
+            state: SessionState::Unknown
+        }
+    );
+    assert!(script(&claude_s).rings.is_empty());
+    assert!(script(&herdr_s).rings.is_empty());
+
+    // Once the guard probe recovers and reports Idle, live delivery succeeds.
+    script(&herdr_s).state_errors.clear();
+    script(&herdr_s)
+        .states
+        .insert("t7".to_string(), SessionState::Idle);
+    let out = host
+        .ring(&ep_id, bell, RingMode::IdleOrQueue)
+        .await
+        .unwrap();
+    assert!(matches!(out, DeliveryOutcome::Delivered { .. }));
+    assert_eq!(script(&claude_s).rings.len(), 1);
+}
+
+#[tokio::test]
+async fn bind_pid_blocks_self_controlled_env_marker_spoofing() {
+    let t = test_env();
+    // Legitimate `hc` server (pid 100) hosting two terminals t7 (shell 200) and t8 (shell 201).
+    proc(&t.processes, 1, None, 10, "systemd", &["systemd"], &[]);
+    proc(
+        &t.processes,
+        100,
+        Some(1),
+        1_000,
+        "hc",
+        &["hc", "server"],
+        &[],
+    );
+    proc(
+        &t.processes,
+        200,
+        Some(100),
+        2_000,
+        "zsh",
+        &["zsh"],
+        &[("HC_TERMINAL_ID", "t7")],
+    );
+    proc(
+        &t.processes,
+        350,
+        Some(200),
+        3_500,
+        "custom-agent",
+        &["custom-agent"],
+        &[],
+    );
+    proc(
+        &t.processes,
+        450,
+        Some(350),
+        4_500,
+        "agentchat-mcp",
+        &["agentchat-mcp"],
+        &[],
+    );
+    proc(
+        &t.processes,
+        201,
+        Some(100),
+        2_001,
+        "zsh",
+        &["zsh"],
+        &[("HC_TERMINAL_ID", "t8")],
+    );
+    proc(
+        &t.processes,
+        460,
+        Some(201),
+        4_600,
+        "agentchat-mcp",
+        &["agentchat-mcp"],
+        &[],
+    );
+
+    // Hostile external process (pid 950) outside `hc`, spoofing HC_TERMINAL_ID=t7 in its own env.
+    proc(
+        &t.processes,
+        950,
+        Some(1),
+        9_500,
+        "spoof-mcp",
+        &["spoof-mcp"],
+        &[("HC_TERMINAL_ID", "t7")],
+    );
+    // Hostile external wrapper (pid 951, env HC_TERMINAL_ID=t7) spawning child (pid 952).
+    proc(
+        &t.processes,
+        951,
+        Some(1),
+        9_510,
+        "wrapper",
+        &["wrapper"],
+        &[("HC_TERMINAL_ID", "t7")],
+    );
+    proc(
+        &t.processes,
+        952,
+        Some(951),
+        9_520,
+        "spoof-child",
+        &["spoof-child"],
+        &[],
+    );
+    // Hostile external process spoofing T3CODE_THREAD_ID for a host with no host_process.
+    proc(
+        &t.processes,
+        953,
+        Some(1),
+        9_530,
+        "spoof-t3",
+        &["spoof-t3"],
+        &[("T3CODE_THREAD_ID", "th-1")],
+    );
+
+    let (herdr, herdr_s) = fake("herdr", ConnectorRole::Host, DoorKind::HostRpc, false);
+    let (t3, t3_s) = fake("t3code", ConnectorRole::Host, DoorKind::HostRpc, true);
+    script(&herdr_s).sessions = vec![
+        session("t7", Some((100, 1_000)), &[("foreground_pid", json!(350))]),
+        session("t8", Some((100, 1_000)), &[]),
+    ];
+    script(&t3_s).sessions = vec![session("th-1", None, &[])];
+
+    let host = ConnectorHost::new(t.env.clone(), vec![herdr, t3], Vec::new());
+    host.list().await;
+
+    let t7_id = endpoint_id("herdr", "t7");
+    let t8_id = endpoint_id("herdr", "t8");
+    let th1_id = endpoint_id("t3code", "th-1");
+
+    // Confirmed by host-reported foreground PID (350 is ancestor of 450).
+    assert_eq!(
+        host.bind_client(Some(Pid(450)), &ShimContext::default())
+            .await,
+        Some(t7_id.clone())
+    );
+    // Confirmed by enclosing host_process (100 is ancestor of 460) + marker disambiguating t8.
+    assert_eq!(
+        host.bind_client(Some(Pid(460)), &ShimContext::default())
+            .await,
+        Some(t8_id.clone())
+    );
+
+    // Every unenclosed spoofing caller MUST fall back to an isolated pull-only baseline endpoint.
+    for spoof_pid in [Pid(950), Pid(952), Pid(953)] {
+        let bound = host
+            .bind_client(Some(spoof_pid), &ShimContext::default())
+            .await
+            .unwrap();
+        assert_ne!(bound, t7_id, "pid {} must not hijack t7", spoof_pid.0);
+        assert_ne!(bound, t8_id, "pid {} must not hijack t8", spoof_pid.0);
+        assert_ne!(bound, th1_id, "pid {} must not hijack th-1", spoof_pid.0);
+        assert!(
+            bound.0.starts_with("ep_mcp-baseline_"),
+            "expected pull-only baseline, got {}",
+            bound.0
+        );
+    }
+}
+
+#[tokio::test]
+async fn distinct_punctuation_and_unicode_native_ids_do_not_collide_in_graph() {
+    let t = test_env();
+    let (herdr, herdr_s) = fake("herdr", ConnectorRole::Host, DoorKind::HostRpc, false);
+    script(&herdr_s).sessions = vec![
+        session("team:alpha", None, &[]),
+        session("team/alpha", None, &[]),
+        session("team-alpha", None, &[]),
+        session("α", None, &[]),
+        session("β", None, &[]),
+    ];
+    let host = ConnectorHost::new(t.env.clone(), vec![herdr], Vec::new());
+    let listed = host.list().await;
+    assert_eq!(
+        listed.len(),
+        5,
+        "all 5 distinct native ids must remain distinct endpoints: {listed:?}"
+    );
+}

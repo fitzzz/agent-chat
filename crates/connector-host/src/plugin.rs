@@ -6,14 +6,18 @@
 //! QuietNote fields plus their fixed daemon-authored rendering (Law L6).
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentchat_connector_api::{
     BoxStream, Capability, Connector, ConnectorError, ConnectorEvent, ConnectorManifest,
     DeliveryOutcome, DetectedSession, IntegrationPlan, NativeSessionId, ProbeReport, RingOptions,
     Runtime, SessionContext, SessionState, SpawnPort, SpawnRequest,
 };
+use agentchat_platform_api::Os;
 use agentchat_policy::{Cleared, Doorbell, QuietNote};
 use async_trait::async_trait;
 use futures_util::stream;
@@ -28,6 +32,7 @@ pub const PLUGIN_MANIFEST_DOMAIN: &[u8] = b"agentchat/v1/plugin-manifest";
 
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const MAX_STDOUT_BYTES: usize = 1_048_576;
+static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Explicit local human trust record (`agentchat connector trust <publisher>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,11 +50,151 @@ pub fn exe_fingerprint(bytes: &[u8]) -> [u8; 32] {
     agentchat_crypto::audit_chain_next(&[0u8; 32], bytes)
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use core::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Verifies that `path` is an absolute regular file (not a symlink) whose on-disk bytes match
+/// `expected_fingerprint`.
+pub fn verify_staged_executable(
+    path: &Path,
+    expected_fingerprint: [u8; 32],
+) -> Result<(), ConnectorError> {
+    if !path.is_absolute() {
+        return Err(ConnectorError::InvalidManifest(
+            "staged plugin executable path must be absolute".to_string(),
+        ));
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        ConnectorError::InvalidManifest(format!("staged plugin executable missing: {e}"))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ConnectorError::InvalidManifest(
+            "staged plugin executable must be a regular file, not a symlink".to_string(),
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| ConnectorError::Io(format!("read staged plugin executable: {e}")))?;
+    if !agentchat_crypto::proofs_match(&exe_fingerprint(&bytes), &expected_fingerprint) {
+        return Err(ConnectorError::InvalidManifest(
+            "staged plugin executable does not match the pinned fingerprint".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies `exe_bytes` against `expected_fingerprint` and stages them into an immutable
+/// content-addressed path under `state_dir/plugins/` (which inherits `state_dir`'s owner-private
+/// confinement from the platform crate).
+pub fn stage_verified_executable(
+    state_dir: &Path,
+    os: Os,
+    exe_bytes: &[u8],
+    expected_fingerprint: [u8; 32],
+) -> Result<PathBuf, ConnectorError> {
+    if exe_bytes.is_empty() {
+        return Err(ConnectorError::InvalidManifest(
+            "plugin executable bytes must not be empty".to_string(),
+        ));
+    }
+    if !agentchat_crypto::proofs_match(&exe_fingerprint(exe_bytes), &expected_fingerprint) {
+        return Err(ConnectorError::InvalidManifest(
+            "plugin executable does not match the pinned fingerprint".to_string(),
+        ));
+    }
+    let plugins_dir = state_dir.join("plugins");
+    match std::fs::symlink_metadata(&plugins_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(ConnectorError::InvalidManifest(
+                    "plugin staging directory must be a regular directory".to_string(),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&plugins_dir)
+                .map_err(|err| ConnectorError::Io(format!("create plugin staging dir: {err}")))?;
+        }
+        Err(e) => {
+            return Err(ConnectorError::Io(format!(
+                "inspect plugin staging dir: {e}"
+            )));
+        }
+    }
+    let canonical_dir = std::fs::canonicalize(&plugins_dir)
+        .map_err(|e| ConnectorError::Io(format!("resolve plugin staging dir: {e}")))?;
+    let mut name = hex_encode(&expected_fingerprint);
+    if os == Os::Windows {
+        name.push_str(".exe");
+    }
+    let staged = canonical_dir.join(name);
+    match std::fs::symlink_metadata(&staged) {
+        Ok(meta) => {
+            verify_staged_executable(&staged, expected_fingerprint)?;
+            if !meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                perms.set_readonly(true);
+                let _ = std::fs::set_permissions(&staged, perms);
+            }
+            return Ok(staged);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(ConnectorError::Io(format!(
+                "inspect staged plugin path: {e}"
+            )));
+        }
+    }
+    let nonce = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = canonical_dir.join(format!(".stage-{}-{nonce}.tmp", std::process::id()));
+    let write_res = (|| -> Result<(), ConnectorError> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| ConnectorError::Io(format!("create staged plugin temp file: {e}")))?;
+        file.write_all(exe_bytes)
+            .map_err(|e| ConnectorError::Io(format!("write staged plugin executable: {e}")))?;
+        file.sync_all()
+            .map_err(|e| ConnectorError::Io(format!("sync staged plugin executable: {e}")))?;
+        drop(file);
+        let mut perms = std::fs::metadata(&tmp)
+            .map_err(|e| ConnectorError::Io(format!("stat staged plugin temp file: {e}")))?
+            .permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&tmp, perms)
+            .map_err(|e| ConnectorError::Io(format!("lock staged plugin permissions: {e}")))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(rename_err) = std::fs::rename(&tmp, &staged) {
+        let _ = std::fs::remove_file(&tmp);
+        // Another caller may have atomically staged the exact same content-addressed binary.
+        if verify_staged_executable(&staged, expected_fingerprint).is_ok() {
+            return Ok(staged);
+        }
+        return Err(ConnectorError::Io(format!(
+            "finalize staged plugin executable: {rename_err}"
+        )));
+    }
+    verify_staged_executable(&staged, expected_fingerprint)?;
+    Ok(staged)
+}
+
 /// A `connector-rpc` plugin behind `Arc<dyn Connector>`.
 pub struct ProcessPluginConnector {
     manifest: ConnectorManifest,
     ceiling: BTreeSet<Capability>,
     program: PathBuf,
+    expected_fingerprint: Option<[u8; 32]>,
     args: Vec<String>,
     spawner: Arc<dyn SpawnPort>,
     timeout_ms: u64,
@@ -84,12 +229,51 @@ impl ProcessPluginConnector {
             .unwrap_or(DEFAULT_TIMEOUT_MS);
         Ok(Self {
             program: PathBuf::from(command),
+            expected_fingerprint: None,
             args: args.clone(),
             manifest,
             ceiling,
             spawner,
             timeout_ms,
         })
+    }
+
+    /// Builds a plugin connector pinned to an immutable staged executable on disk (never
+    /// resolved via `PATH`, re-verified before every spawn).
+    pub fn with_verified_program(
+        manifest: ConnectorManifest,
+        ceiling: BTreeSet<Capability>,
+        spawner: Arc<dyn SpawnPort>,
+        program: PathBuf,
+        expected_fingerprint: [u8; 32],
+    ) -> Result<Self, ConnectorError> {
+        let Runtime::Process { args, .. } = &manifest.runtime else {
+            return Err(ConnectorError::InvalidManifest(
+                "plugin manifest must declare runtime.kind = \"process\"".to_string(),
+            ));
+        };
+        check_argv(args)?;
+        verify_staged_executable(&program, expected_fingerprint)?;
+        let timeout_ms = manifest
+            .params
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_TIMEOUT_MS);
+        Ok(Self {
+            program,
+            expected_fingerprint: Some(expected_fingerprint),
+            args: args.clone(),
+            manifest,
+            ceiling,
+            spawner,
+            timeout_ms,
+        })
+    }
+
+    /// Absolute path of the executable invoked by this plugin connector.
+    #[must_use]
+    pub fn program(&self) -> &Path {
+        &self.program
     }
 
     fn env_allowlist(&self) -> Vec<String> {
@@ -105,7 +289,38 @@ impl ProcessPluginConnector {
         scrub_allowlist(&names)
     }
 
+    async fn verify_before_spawn(&self) -> Result<(), ConnectorError> {
+        let Some(expected) = self.expected_fingerprint else {
+            return Ok(());
+        };
+        if !self.program.is_absolute() {
+            return Err(ConnectorError::InvalidManifest(
+                "staged plugin executable path must be absolute".to_string(),
+            ));
+        }
+        let meta = tokio::fs::symlink_metadata(&self.program)
+            .await
+            .map_err(|e| {
+                ConnectorError::InvalidManifest(format!("staged plugin executable missing: {e}"))
+            })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(ConnectorError::InvalidManifest(
+                "staged plugin executable must be a regular file, not a symlink".to_string(),
+            ));
+        }
+        let bytes = tokio::fs::read(&self.program)
+            .await
+            .map_err(|e| ConnectorError::Io(format!("read staged plugin executable: {e}")))?;
+        if !agentchat_crypto::proofs_match(&exe_fingerprint(&bytes), &expected) {
+            return Err(ConnectorError::InvalidManifest(
+                "staged plugin executable failed integrity verification".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, ConnectorError> {
+        self.verify_before_spawn().await?;
         let init = json!({
             "jsonrpc": "2.0",
             "id": 1,

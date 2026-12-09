@@ -719,20 +719,33 @@ impl Connector for DescriptorConnector {
         if !self.ceiling.contains(&Capability::WakeIdle) {
             return Err(ConnectorError::CeilingExceeded("wake_idle".to_string()));
         }
-        let state = self.state(session).await.unwrap_or(SessionState::Unknown);
+        let state = match self.state(session).await {
+            Ok(state) => state,
+            Err(e) => {
+                tracing::debug!(
+                    connector = %self.manifest.id,
+                    error = %e,
+                    "descriptor state probe failed; refusing live ring"
+                );
+                return Ok(DeliveryOutcome::Refused {
+                    state: SessionState::Unknown,
+                });
+            }
+        };
         let queues = self.ceiling.contains(&Capability::QueueBehindTurn)
             && self
                 .op("ring")?
                 .and_then(|op| op.spec.get("queues").and_then(Value::as_bool))
                 .unwrap_or(false);
         match state {
-            SessionState::Blocked | SessionState::HumanDrafting => {
+            SessionState::Idle => {}
+            SessionState::Busy if options.mode != RingMode::IdleOnly && queues => {}
+            SessionState::Busy
+            | SessionState::Blocked
+            | SessionState::HumanDrafting
+            | SessionState::Unknown => {
                 return Ok(DeliveryOutcome::Refused { state });
             }
-            SessionState::Busy if options.mode == RingMode::IdleOnly || !queues => {
-                return Ok(DeliveryOutcome::Refused { state });
-            }
-            _ => {}
         }
         match self
             .deliver("ring", session, &doorbell.get().render())

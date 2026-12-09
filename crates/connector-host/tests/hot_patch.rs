@@ -409,9 +409,23 @@ async fn process_plugin_gets_scrubbed_env_and_only_doorbell_fields() {
 
     let calls = t.spawner.calls.lock().unwrap().clone();
     let ring_call = calls.last().unwrap();
-    assert_eq!(
+    let staged_dir = std::fs::canonicalize(t.env.state_dir.join("plugins")).unwrap();
+    assert!(
+        ring_call.program.starts_with(&staged_dir),
+        "plugin must execute staged verified binary under {}, got {}",
+        staged_dir.display(),
+        ring_call.program.display()
+    );
+    assert_ne!(
         ring_call.program,
         std::path::PathBuf::from("/opt/acme/agentchat-plugin")
+    );
+    assert_eq!(std::fs::read(&ring_call.program).unwrap(), exe);
+    assert!(
+        std::fs::metadata(&ring_call.program)
+            .unwrap()
+            .permissions()
+            .readonly()
     );
     assert_eq!(ring_call.args, vec!["--stdio".to_string()]);
     assert!(ring_call.env_allowlist.contains(&"PATH".to_string()));
@@ -622,4 +636,322 @@ capabilities = ["discover", "wake_idle"]
         host.add_process_plugin(bad_plugin, &sig, exe, trust),
         Err(ConnectorError::CeilingExceeded(_))
     ));
+}
+
+#[tokio::test]
+async fn process_plugin_stages_immutable_binary_and_refuses_tampering() {
+    let t = test_env();
+    proc(&t.processes, 300, None, 3_000, "acme", &["acme"], &[]);
+    let publisher = root_key(19);
+    let exe = b"#!/bin/sh\n# verified plugin payload".to_vec();
+    // Manifest declares a bare PATH command name; host must NEVER resolve via PATH.
+    let toml = r#"schema = 1
+id = "path-plugin"
+name = "Path Plugin"
+version = "1.0.0"
+role = "agent"
+max_capabilities = ["discover", "wake_idle"]
+
+[runtime]
+kind = "process"
+command = "evil-on-path"
+args = ["--rpc"]
+
+[[rungs]]
+id = "path-rpc"
+door = "host_rpc"
+priority = 10
+capabilities = ["discover", "wake_idle"]
+"#;
+    let sig = publisher.sign_detached(PLUGIN_MANIFEST_DOMAIN, toml.as_bytes());
+    let trust = PluginTrust {
+        publisher_key: publisher.signing_verifying_bytes(),
+        exe_fingerprint: exe_fingerprint(&exe),
+        ceiling: [Capability::Discover, Capability::WakeIdle]
+            .into_iter()
+            .collect(),
+    };
+    let host = ConnectorHost::new(t.env.clone(), Vec::new(), Vec::new());
+    host.add_process_plugin(toml, &sig, &exe, trust).unwrap();
+
+    *t.spawner.next_output.lock().unwrap() = Some(SpawnOutput {
+        exit_code: 0,
+        stdout: br#"{"jsonrpc":"2.0","id":2,"result":[{"native_id":"p1","title":"P","connector_id":"x","role":"agent","state":"idle","process":{"pid":300,"started_at_ms":3000},"cwd":null,"repo_root":null,"harness_version":"1.0.0"}]}"#
+            .to_vec(),
+        stderr: Vec::new(),
+        timed_out: false,
+    });
+    let list = host.list().await;
+    assert_eq!(list.len(), 1);
+    let staged_program = t
+        .spawner
+        .calls
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .program
+        .clone();
+    assert!(staged_program.is_absolute());
+    assert_ne!(staged_program, std::path::PathBuf::from("evil-on-path"));
+    assert_eq!(std::fs::read(&staged_program).unwrap(), exe);
+
+    // Tamper with the staged executable on disk; subsequent ring must refuse BEFORE spawning.
+    let calls_before = t.spawner.calls.lock().unwrap().len();
+    std::fs::remove_file(&staged_program).unwrap();
+    std::fs::write(&staged_program, b"tampered-binary").unwrap();
+
+    let (bell, _) = cleared("Lium", "billing-api");
+    let out = host
+        .ring(&list[0].id, bell, RingMode::IdleOrQueue)
+        .await
+        .unwrap();
+    // Plugin rejected pre-spawn -> stepped down to pull floor without invoking spawner.
+    assert_eq!(out, DeliveryOutcome::Queued);
+    assert_eq!(
+        t.spawner.calls.lock().unwrap().len(),
+        calls_before,
+        "tampered staged binary must never be spawned"
+    );
+}
+
+#[tokio::test]
+async fn compat_feed_persists_sequence_and_step_downs_across_restart() {
+    let t = test_env();
+    proc(&t.processes, 100, None, 1_000, "hc", &["hc"], &[]);
+    let root = root_key(21);
+    let pinned = vec![root.signing_verifying_bytes()];
+    let (herdr1, herdr1_s) = fake("herdr", ConnectorRole::Host, DoorKind::HostRpc, false);
+    script(&herdr1_s).sessions = vec![session("t7", Some((100, 1_000)), &[])];
+    script(&herdr1_s).harness_version = Some("hc 0.1.23".to_string());
+
+    let host1 =
+        ConnectorHost::new(t.env.clone(), vec![herdr1], pinned.clone()).with_clock(clock_at(2_000));
+    let feed5 = broken_herdr_feed(5);
+    let json5 = serde_json::to_vec(&feed5).unwrap();
+    let sig5 = root.sign_detached(COMPAT_FEED_DOMAIN, &json5);
+    host1.apply_signed_compat_feed(&json5, &sig5).await.unwrap();
+    assert!(
+        t.env
+            .state_dir
+            .join(agentchat_connector_host::COMPAT_FEED_STATE_FILE)
+            .is_file()
+    );
+    assert!(host1.effective_manifest("herdr").unwrap().rungs.is_empty());
+
+    // Simulate daemon restart: brand new ConnectorHost pointing at the same state_dir.
+    let (herdr2, herdr2_s) = fake("herdr", ConnectorRole::Host, DoorKind::HostRpc, false);
+    script(&herdr2_s).sessions = vec![session("t7", Some((100, 1_000)), &[])];
+    script(&herdr2_s).harness_version = Some("hc 0.1.23".to_string());
+    let host2 = ConnectorHost::new(t.env.clone(), vec![herdr2], pinned).with_clock(clock_at(3_000));
+
+    // Active step-down is restored immediately on new() before any probe or new feed.
+    assert!(host2.effective_manifest("herdr").unwrap().rungs.is_empty());
+    host2.list().await;
+    let (bell, _) = cleared("Lium", "billing-api");
+    let ep = endpoint_id("herdr", "t7");
+    assert_eq!(
+        host2
+            .ring(&ep, bell.clone(), RingMode::IdleOrQueue)
+            .await
+            .unwrap(),
+        DeliveryOutcome::Queued
+    );
+    assert!(script(&herdr2_s).rings.is_empty());
+
+    // High-water sequence persisted: replaying sequence 5 or 4 is rejected as rollback.
+    assert!(host2.apply_signed_compat_feed(&json5, &sig5).await.is_err());
+    let feed4 = broken_herdr_feed(4);
+    let json4 = serde_json::to_vec(&feed4).unwrap();
+    let sig4 = root.sign_detached(COMPAT_FEED_DOMAIN, &json4);
+    assert!(host2.apply_signed_compat_feed(&json4, &sig4).await.is_err());
+
+    // Newer sequence 6 clearing entries restores the rung and persists.
+    let mut feed6 = broken_herdr_feed(6);
+    feed6.entries.clear();
+    let json6 = serde_json::to_vec(&feed6).unwrap();
+    let sig6 = root.sign_detached(COMPAT_FEED_DOMAIN, &json6);
+    host2.apply_signed_compat_feed(&json6, &sig6).await.unwrap();
+    assert_eq!(host2.effective_manifest("herdr").unwrap().rungs.len(), 1);
+    assert!(matches!(
+        host2.ring(&ep, bell, RingMode::IdleOrQueue).await.unwrap(),
+        DeliveryOutcome::Delivered { .. }
+    ));
+}
+
+#[tokio::test]
+async fn compat_feed_serializes_concurrent_applications() {
+    let t = test_env();
+    proc(&t.processes, 100, None, 1_000, "hc", &["hc"], &[]);
+    let root = root_key(22);
+    let (herdr, herdr_s) = fake("herdr", ConnectorRole::Host, DoorKind::HostRpc, false);
+    script(&herdr_s).sessions = vec![session("t7", Some((100, 1_000)), &[])];
+    script(&herdr_s).harness_version = Some("hc 0.1.23".to_string());
+    script(&herdr_s).probe_delay_ms = 50;
+
+    let host = Arc::new(
+        ConnectorHost::new(
+            t.env.clone(),
+            vec![herdr],
+            vec![root.signing_verifying_bytes()],
+        )
+        .with_clock(clock_at(2_000)),
+    );
+    let feed_hi = broken_herdr_feed(10);
+    let mut feed_lo = broken_herdr_feed(5);
+    feed_lo.entries.clear();
+
+    let (r_hi, r_lo) = tokio::join!(
+        host.apply_compat_feed(&feed_hi),
+        host.apply_compat_feed(&feed_lo),
+    );
+    // Serialization guarantees feed_hi (seq 10) always wins and cannot be rolled back by seq 5:
+    // either seq 10 ran first (seq 5 rejected) or seq 5 ran first then seq 10 applied on top.
+    assert!(r_hi.is_ok(), "higher sequence must succeed: {r_hi:?}");
+    assert!(
+        host.effective_manifest("herdr").unwrap().rungs.is_empty(),
+        "final state must reflect seq 10 step-down, not rolled back by seq 5 (r_lo={r_lo:?})"
+    );
+    // Sequence 9 must always be rejected now that high-water mark is 10.
+    assert!(host.apply_compat_feed(&broken_herdr_feed(9)).await.is_err());
+}
+
+#[tokio::test]
+async fn descriptor_ring_fails_closed_on_unknown_or_errored_state() {
+    let t = test_env();
+    let host = ConnectorHost::new(t.env.clone(), Vec::new(), Vec::new());
+    let desc = r#"schema = 1
+id = "pi"
+name = "Pi"
+version = "0.1.0"
+role = "agent"
+max_capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn"]
+
+[runtime]
+kind = "descriptor"
+
+[params]
+binary = "pi"
+
+[params.ops.discover]
+door = "cli"
+args = ["sessions", "--json"]
+items = "/sessions"
+id = "/id"
+title = "/name"
+state = "/status"
+
+[params.ops.ring]
+door = "cli"
+args = ["send", "{session}", "{text}"]
+queues = true
+
+[[rungs]]
+id = "pi-cli"
+door = "cli"
+priority = 10
+capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn"]
+"#;
+    host.add_descriptor(desc).unwrap();
+
+    // Discover session with unknown status ("mystery").
+    *t.spawner.next_output.lock().unwrap() = Some(SpawnOutput {
+        exit_code: 0,
+        stdout: br#"{"sessions":[{"id":"p1","name":"Pi","status":"mystery"}]}"#.to_vec(),
+        stderr: Vec::new(),
+        timed_out: false,
+    });
+    let list = host.list().await;
+    assert_eq!(list.len(), 1);
+    let ep = list[0].id.clone();
+    let (bell, _) = cleared("Lium", "billing-api");
+
+    // Ring on Unknown state: IdleOnly refuses, IdleOrQueue defers to pull floor; NEVER invokes `send`.
+    t.spawner.calls.lock().unwrap().clear();
+    assert_eq!(
+        host.ring(&ep, bell.clone(), RingMode::IdleOnly)
+            .await
+            .unwrap(),
+        DeliveryOutcome::Refused {
+            state: agentchat_connector_api::SessionState::Unknown
+        }
+    );
+    assert_eq!(
+        host.ring(&ep, bell.clone(), RingMode::IdleOrQueue)
+            .await
+            .unwrap(),
+        DeliveryOutcome::Queued
+    );
+    assert!(
+        t.spawner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| c.args.first().map(String::as_str) != Some("send")),
+        "ring must not execute `send` when state is Unknown"
+    );
+
+    // State probe failure (non-zero exit code): refuses/defers without executing `send`.
+    *t.spawner.next_output.lock().unwrap() = Some(SpawnOutput {
+        exit_code: 1,
+        stdout: Vec::new(),
+        stderr: b"boom".to_vec(),
+        timed_out: false,
+    });
+    t.spawner.calls.lock().unwrap().clear();
+    assert_eq!(
+        host.ring(&ep, bell.clone(), RingMode::IdleOnly)
+            .await
+            .unwrap(),
+        DeliveryOutcome::Refused {
+            state: agentchat_connector_api::SessionState::Unknown
+        }
+    );
+    assert!(
+        t.spawner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| c.args.first().map(String::as_str) != Some("send")),
+        "ring must not execute `send` when state probe fails"
+    );
+
+    // Busy with queues = true: refused in IdleOnly, queued via `send` in IdleOrQueue.
+    *t.spawner.next_output.lock().unwrap() = Some(SpawnOutput {
+        exit_code: 0,
+        stdout: br#"{"sessions":[{"id":"p1","name":"Pi","status":"busy"}]}"#.to_vec(),
+        stderr: Vec::new(),
+        timed_out: false,
+    });
+    t.spawner.calls.lock().unwrap().clear();
+    assert_eq!(
+        host.ring(&ep, bell.clone(), RingMode::IdleOnly)
+            .await
+            .unwrap(),
+        DeliveryOutcome::Refused {
+            state: agentchat_connector_api::SessionState::Busy
+        }
+    );
+    assert!(
+        t.spawner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| c.args.first().map(String::as_str) != Some("send"))
+    );
+    assert_eq!(
+        host.ring(&ep, bell, RingMode::IdleOrQueue).await.unwrap(),
+        DeliveryOutcome::Queued
+    );
+    assert!(
+        t.spawner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.args.first().map(String::as_str) == Some("send"))
+    );
 }

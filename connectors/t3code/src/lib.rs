@@ -466,4 +466,64 @@ mod tests {
         assert_eq!(m.params["single_writer"], true);
         validate(&m).unwrap();
     }
+
+    #[tokio::test]
+    async fn ring_maps_post_send_ws_timeout_to_uncertain() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // Connection 1: getSnapshot -> idle thread th-1.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                s1.read_exact(&mut b).await.unwrap();
+                head.push(b[0]);
+            }
+            s1.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = s1.read(&mut req_buf).await.unwrap();
+            let snap = json!({
+                "id": 1,
+                "result": {
+                    "threads": [{"id": "th-1", "title": "t", "session": {"status": "idle"}}]
+                }
+            })
+            .to_string()
+            .into_bytes();
+            let mut frame = vec![0x81, u8::try_from(snap.len()).unwrap()];
+            frame.extend(snap);
+            s1.write_all(&frame).await.unwrap();
+
+            // Connection 2: dispatchCommand -> accept upgrade, receive frame, then hang.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            head.clear();
+            while !head.ends_with(b"\r\n\r\n") {
+                s2.read_exact(&mut b).await.unwrap();
+                head.push(b[0]);
+            }
+            s2.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
+            let _ = s2.read(&mut req_buf).await;
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        });
+
+        let door = WsDoor {
+            url: WsUrl::parse(&format!("ws://127.0.0.1:{port}/ws")).unwrap(),
+            bearer: None,
+            timeout_ms: 100,
+        };
+        let connector = T3CodeConnector::with_door(bundled_manifest().unwrap(), Arc::new(door));
+        let outcome = connector
+            .ring_doorbell(
+                &NativeSessionId("th-1".into()),
+                &doorbell(),
+                RingOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Uncertain);
+        server.abort();
+    }
 }
