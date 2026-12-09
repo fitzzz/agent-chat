@@ -47,6 +47,7 @@ fn cfg() -> IrohLinkConfig {
     IrohLinkConfig {
         bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         ack_timeout: Duration::from_secs(5),
+        read_timeout: Duration::from_secs(2),
         ..IrohLinkConfig::default()
     }
 }
@@ -259,4 +260,68 @@ async fn missing_durable_ack_fails_the_send_so_the_router_can_retry() {
     assert!(sent.is_err(), "send must fail without a durable ACK");
     alice.close().await;
     bob.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claimed_sender_transport_key_mismatch_is_rejected() {
+    let (alice_addr, bob_addr, carol_addr) = (addr(9), addr(10), addr(11));
+    let alice_allow = PeerAllowlist::new();
+    let bob_allow = PeerAllowlist::new();
+    let alice = bind(91, alice_allow.clone()).await;
+    let bob = bind(92, bob_allow.clone()).await;
+    let carol = bind(93, PeerAllowlist::new()).await;
+    alice_allow.allow(bob.transport_public_key());
+    bob_allow.allow(alice.transport_public_key());
+    bob_allow.allow(carol.transport_public_key());
+
+    alice
+        .update_peer_candidates(
+            &bob_addr,
+            Some(&bob.transport_public_key()),
+            &[loopback_candidate(&bob)],
+        )
+        .await
+        .unwrap();
+    // Bob knows Carol's directory transport key.
+    bob.update_peer_candidates(
+        &carol_addr,
+        Some(&carol.transport_public_key()),
+        &[loopback_candidate(&carol)],
+    )
+    .await
+    .unwrap();
+
+    let mut bob_in = bob.incoming();
+    // Allowlisted Alice tries to spoof `header.from = carol_addr`.
+    let spoofed = envelope(94, &carol_addr, &bob_addr);
+    let result = tokio::time::timeout(Duration::from_secs(5), alice.send(&bob_addr, &spoofed))
+        .await
+        .expect("mismatch must fail promptly");
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), bob_in.next())
+            .await
+            .is_err()
+    );
+
+    // Dropping Bob without calling `close()` must tear down active connections so subsequent
+    // sends from Alice fail cleanly rather than hanging.
+    let legit = envelope(95, &alice_addr, &bob_addr);
+    let (sent, _) = tokio::join!(alice.send(&bob_addr, &legit), async {
+        let item = bob_in.next().await.unwrap();
+        bob.ack(item.ack).await.unwrap();
+    });
+    assert_eq!(sent.unwrap(), Disposition::DeliveredLive);
+    drop(bob);
+    drop(bob_in);
+    let after_drop = tokio::time::timeout(
+        Duration::from_secs(5),
+        alice.send(&bob_addr, &envelope(96, &alice_addr, &bob_addr)),
+    )
+    .await
+    .expect("send after drop must fail promptly");
+    assert!(after_drop.is_err(), "{after_drop:?}");
+
+    alice.close().await;
+    carol.close().await;
 }

@@ -12,12 +12,14 @@ use std::time::Duration;
 use agentchat_connector_api::BoxStream;
 use agentchat_ports::{Directory, DirectoryError, Disposition, Incoming, LinkKind, Reachability};
 use agentchat_protocol::{
-    B64, CipherSuite, DeviceAddr, EnvelopeHeader, EnvelopeId, GrantId, KemKeyId, ParticipantId,
-    SealedEnvelope, Timestamp,
+    AnsweringMode, B64, CipherSuite, DeviceAddr, EnvelopeHeader, EnvelopeId, GrantId, KemKeyId,
+    ParticipantId, SealedEnvelope, SharedSessionId, Timestamp,
 };
 use agentchat_server_client::{RelayMode, RelayTuning, ServerClient, ServerClientConfig};
 use agentchat_server_contract::{
-    DeviceLoginPollResponse, DeviceLoginStartRequest, DirectoryParticipant, PresenceUpdate,
+    ActivityEventDto, ActivityEventKind, CreateShareRequest, DeviceLoginPollResponse,
+    DeviceLoginStartRequest, DirectoryParticipant, PresenceUpdate, RedeemShareRequest,
+    SharePublicMeta, UpdateDeviceKeysRequest,
 };
 use futures_util::StreamExt as _;
 use support::{FakeServer, NOW, device_addr, device_keys};
@@ -166,11 +168,65 @@ async fn rfc8628_device_login_enrolls_and_authorizes_directory_calls() {
         vec!["192.168.1.20:41641".to_string()]
     );
     assert_eq!(c.fetch_connector_feed().await.unwrap(), None);
+    c.update_device_keys(&UpdateDeviceKeysRequest {
+        keys: keys.public_keys(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.state.lock().unwrap().key_updates, 1);
+
+    let created = c
+        .create_share(&CreateShareRequest {
+            shared_session: SharedSessionId::from_timestamp_and_random(NOW, [60; 10]),
+            title: "billing-api".into(),
+            runs_in: "Herdr".into(),
+            answering_mode: AnsweringMode::AskMeFirst,
+            grantee: Some(bob.clone()),
+            sealed_descriptor: B64(vec![1, 2, 3]),
+            redeem_verifier: B64(vec![4; 32]),
+            max_redemptions: 1,
+            expires_at: Timestamp(NOW + 86_400_000),
+            public_meta: SharePublicMeta::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(c.get_share(&created.id).await.unwrap(), created);
+    let redeemed = c
+        .redeem_share(
+            &created.id,
+            &RedeemShareRequest {
+                redeem_token: B64(vec![5; 32]),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(redeemed.share.id, created.id);
+    c.revoke_share(&created.id).await.unwrap();
+    assert!(c.get_share(&created.id).await.unwrap().revoked);
+
+    assert!(c.fetch_setting_requests().await.unwrap().is_empty());
     c.ack_setting_request("sr/1 x", true).await.unwrap();
     assert_eq!(
         server.state.lock().unwrap().setting_acks,
         vec![("sr/1 x".to_string(), true)]
     );
+    assert!(matches!(
+        c.ack_setting_request("..", true).await,
+        Err(DirectoryError::Validation(_))
+    ));
+    c.post_activity_meta(&ActivityEventDto {
+        kind: ActivityEventKind::AutoAnswered,
+        peer: Some(bob),
+        shared_session: None,
+        answering_mode: Some(AnsweringMode::SharedContextOnly),
+        outcome: "ok".into(),
+        redactions: 0,
+        duration_ms: 12,
+        at: Timestamp(NOW),
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.state.lock().unwrap().activity_events.len(), 1);
 
     // An unknown device code is a validation error, not a crash.
     let bogus = agentchat_server_contract::DeviceLoginPollRequest {
@@ -338,4 +394,84 @@ async fn long_poll_fallback_then_automatic_websocket_upgrade() {
     .await;
     assert_eq!(server.mailbox_len(), 0);
     nothing(&mut bob_in).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn installing_prover_wakes_and_upgrades_to_websocket_and_missed_pong_reconnects() {
+    let server = FakeServer::start().await;
+    let addr = device_addr(11);
+    let keys = device_keys(11);
+    let token = server.enroll(&addr, &keys);
+
+    // Long retry_websocket_after and backoff, short ping_interval so tests run quickly.
+    let c = ServerClient::with_tuning(
+        ServerClientConfig {
+            base_url: server.origin.clone(),
+            device_id: Some(addr.device.clone()),
+            bearer_token: Some(Zeroizing::new(token)),
+            allow_insecure_http: true,
+        },
+        RelayTuning {
+            ping_interval: Duration::from_millis(40),
+            reconnect_min: Duration::from_millis(20),
+            reconnect_max: Duration::from_secs(30),
+            retry_websocket_after: Duration::from_secs(60),
+            ..tuning()
+        },
+    )
+    .unwrap();
+
+    // Without a prover, relay connects over bearer SSE.
+    let _inbox = c.relay_link().incoming();
+    eventually("started on SSE without prover", || {
+        c.relay_mode() == RelayMode::Sse
+    })
+    .await;
+
+    // Installing the prover wakes the fallback session immediately (not waiting 60s).
+    c.set_relay_prover(Arc::new(keys));
+    eventually("upgraded promptly to websocket", || {
+        c.relay_mode() == RelayMode::WebSocket
+    })
+    .await;
+    let initial_sessions = c.relay_sessions(RelayMode::WebSocket);
+
+    // Server stops answering Pings (simulated half-open NAT socket): client detects missed Pong
+    // and establishes a fresh WebSocket session.
+    server.drop_pongs.store(true, Ordering::SeqCst);
+    eventually("reconnected after missed pong", || {
+        c.relay_sessions(RelayMode::WebSocket) > initial_sessions
+    })
+    .await;
+    c.stop_relay();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_http_ack_carries_over_and_deletes_row_on_next_session() {
+    let server = FakeServer::start().await;
+    server.ws_enabled.store(false, Ordering::SeqCst);
+    let (alice, alice_addr) = enrolled(&server, 12, 12);
+    let (bob, bob_addr) = enrolled(&server, 13, 13);
+    let bob_link = bob.relay_link();
+    let mut bob_in = bob_link.incoming();
+    eventually("bob on SSE", || bob.relay_mode() == RelayMode::Sse).await;
+
+    let env = envelope(41, &alice_addr, &bob_addr);
+    alice.relay_link().send(&bob_addr, &env).await.unwrap();
+    let got = next(&mut bob_in).await;
+    assert_eq!(server.mailbox_len(), 1);
+
+    // Transient server failure during HTTP ACK: error surfaces, AND cursor is carried over.
+    server.fail_http_ack.store(true, Ordering::SeqCst);
+    assert!(bob_link.ack(got.ack).await.is_err());
+    assert_eq!(server.mailbox_len(), 1);
+
+    // Server recovers and WS becomes available; carry-over ACK deletes the mailbox row!
+    server.fail_http_ack.store(false, Ordering::SeqCst);
+    server.ws_enabled.store(true, Ordering::SeqCst);
+    eventually("mailbox cleared by carry-over ack on reconnect", || {
+        bob.relay_mode() == RelayMode::WebSocket && server.mailbox_len() == 0
+    })
+    .await;
+    bob.stop_relay();
 }

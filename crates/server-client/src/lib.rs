@@ -185,6 +185,13 @@ impl Core {
     }
 
     fn endpoint(&self, segments: &[&str]) -> Result<Url, DirectoryError> {
+        for seg in segments {
+            if seg.is_empty() || *seg == "." || *seg == ".." {
+                return Err(DirectoryError::Validation(format!(
+                    "invalid path segment `{seg}`"
+                )));
+            }
+        }
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|()| DirectoryError::Validation("base URL cannot be a base".into()))?
@@ -374,6 +381,7 @@ impl ServerClient {
             .prover
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(prover);
+        self.inner.core.relay.wake();
     }
 
     /// Replaces the device credentials (e.g. loaded from the OS keyring at startup).
@@ -386,6 +394,8 @@ impl ServerClient {
             .unwrap_or_else(|e| e.into_inner());
         auth.device = Some(device);
         auth.token = Some(bearer_token);
+        drop(auth);
+        self.inner.core.relay.wake();
     }
 
     /// The bearer token currently held (to persist in the OS `SecretStore` after enrollment).
@@ -778,9 +788,13 @@ impl Link for ServerClient {
         if core.relay.ack_cursor(token.cursor) {
             return Ok(());
         }
-        core.post_ack(token.cursor)
-            .await
-            .map_err(|e| LinkError::Unreachable(e.to_string()))
+        if let Err(err) = core.post_ack(token.cursor).await {
+            // The daemon already committed `inbox_accept`, so carry the server-side deletion
+            // ACK over to the next session even though this HTTP call failed.
+            core.relay.record_carry_over(token.cursor);
+            return Err(LinkError::Unreachable(err.to_string()));
+        }
+        Ok(())
     }
 
     async fn update_peer_candidates(
@@ -829,6 +843,12 @@ mod tests {
                 .as_str(),
             "https://chat.example.com/team-a/api/v1/setting-requests/a%2Fb/ack"
         );
+        for bad in ["", ".", ".."] {
+            assert!(matches!(
+                core.endpoint(&["api", "v1", "setting-requests", bad, "ack"]),
+                Err(DirectoryError::Validation(_))
+            ));
+        }
         assert_eq!(
             core.ws_url().unwrap().as_str(),
             "wss://chat.example.com/team-a/relay/v1/ws"

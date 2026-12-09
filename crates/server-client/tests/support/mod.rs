@@ -14,16 +14,18 @@ use std::time::Duration;
 
 use agentchat_crypto::{DeviceKeys, DeviceSecret, verify_detached_ed25519};
 use agentchat_protocol::{
-    B64, DeviceAddr, DeviceId, EnvelopeHeader, KemKeyId, ParticipantId, SealedEnvelope, Timestamp,
+    B64, DeviceAddr, DeviceId, EnvelopeHeader, GrantId, KemKeyId, ParticipantId, SealedEnvelope,
+    ShareId, Timestamp,
 };
 use agentchat_server_client::RELAY_HELLO_DOMAIN;
 use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
 use agentchat_server_contract::sse::MailboxEvent;
 use agentchat_server_contract::{
-    DeviceLoginPollRequest, DeviceLoginPollResponse, DeviceLoginStartRequest,
-    DeviceLoginStartResponse, DirectoryParticipant, MailboxAckRequest, MailboxEnvelopeItem,
-    MailboxPage, MailboxPostOutcome, MailboxPostRequest, PeerPresence, PresenceUpdate, ServerInfo,
-    SettingRequestAckRequest,
+    ActivityEventDto, CreateShareRequest, DeviceLoginPollRequest, DeviceLoginPollResponse,
+    DeviceLoginStartRequest, DeviceLoginStartResponse, DirectoryParticipant, MailboxAckRequest,
+    MailboxEnvelopeItem, MailboxPage, MailboxPostOutcome, MailboxPostRequest, PeerPresence,
+    PresenceUpdate, RedeemShareRequest, RedeemShareResponse, ServerInfo, SettingRequestAckRequest,
+    SettingRequestDto, ShareRecord, UpdateDeviceKeysRequest,
 };
 use agentchat_testkit::SeededRng;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -48,6 +50,10 @@ pub struct ServerState {
     pub ws_auth_failures: u32,
     pub hello_resume_after: Vec<(DeviceId, u64)>,
     pub setting_acks: Vec<(String, bool)>,
+    pub activity_events: Vec<ActivityEventDto>,
+    pub key_updates: u32,
+    pub shares: HashMap<ShareId, ShareRecord>,
+    pub setting_requests: Vec<SettingRequestDto>,
     presence: HashMap<ParticipantId, Vec<PeerPresence>>,
     participants: Vec<DirectoryParticipant>,
 }
@@ -58,6 +64,8 @@ pub struct FakeServer {
     pub origin: String,
     pub ws_enabled: Arc<AtomicBool>,
     pub sse_enabled: Arc<AtomicBool>,
+    pub drop_pongs: Arc<AtomicBool>,
+    pub fail_http_ack: Arc<AtomicBool>,
     notify: Arc<Notify>,
     kick: broadcast::Sender<()>,
 }
@@ -93,6 +101,8 @@ impl FakeServer {
             origin: format!("http://{addr}"),
             ws_enabled: Arc::new(AtomicBool::new(true)),
             sse_enabled: Arc::new(AtomicBool::new(true)),
+            drop_pongs: Arc::new(AtomicBool::new(false)),
+            fail_http_ack: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             kick,
         };
@@ -100,11 +110,17 @@ impl FakeServer {
             .route("/.well-known/agent-chat", get(server_info))
             .route("/api/v1/device-login", post(login_start))
             .route("/api/v1/device-login/token", post(login_poll))
+            .route("/api/v1/devices/keys", put(update_keys))
             .route("/api/v1/directory", get(directory))
             .route("/api/v1/users/{id}/devices", get(user_devices))
+            .route("/api/v1/shares", post(share_create))
+            .route("/api/v1/shares/{id}", get(share_get).delete(share_revoke))
+            .route("/api/v1/shares/{id}/redeem", post(share_redeem))
             .route("/api/v1/presence", put(presence_put).get(presence_get))
             .route("/api/v1/connectors/feed", get(connector_feed))
+            .route("/api/v1/setting-requests", get(setting_list))
             .route("/api/v1/setting-requests/{id}/ack", post(setting_ack))
+            .route("/api/v1/activity", post(activity_post))
             .route("/api/v1/mailbox", post(mailbox_post).get(mailbox_get))
             .route("/api/v1/mailbox/ack", post(mailbox_ack))
             .route("/api/v1/mailbox/stream", get(mailbox_stream))
@@ -345,6 +361,120 @@ async fn connector_feed() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+async fn update_keys(
+    State(s): State<FakeServer>,
+    headers: HeaderMap,
+    Json(_req): Json<UpdateDeviceKeysRequest>,
+) -> StatusCode {
+    if s.device_for(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    lock(&s.state).key_updates += 1;
+    StatusCode::NO_CONTENT
+}
+
+async fn share_create(
+    State(s): State<FakeServer>,
+    headers: HeaderMap,
+    Json(req): Json<CreateShareRequest>,
+) -> Response {
+    let Some(me) = s.device_for(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let id = ShareId::from_timestamp_and_random(NOW, [77; 10]);
+    let record = ShareRecord {
+        id: id.clone(),
+        shared_session: req.shared_session,
+        owner: me.participant,
+        owner_device: me.device,
+        owner_display: "Fitz".into(),
+        owner_keys: device_keys(1).public_keys(),
+        sealed_descriptor: req.sealed_descriptor,
+        answering_mode: req.answering_mode,
+        expires_at: req.expires_at,
+        revoked: false,
+    };
+    lock(&s.state).shares.insert(id, record.clone());
+    Json(record).into_response()
+}
+
+async fn share_get(
+    State(s): State<FakeServer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if s.device_for(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(share_id) = ShareId::parse(&id) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match lock(&s.state).shares.get(&share_id).cloned() {
+        Some(rec) => Json(rec).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn share_redeem(
+    State(s): State<FakeServer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(_req): Json<RedeemShareRequest>,
+) -> Response {
+    if s.device_for(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(share_id) = ShareId::parse(&id) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match lock(&s.state).shares.get(&share_id).cloned() {
+        Some(share) => Json(RedeemShareResponse {
+            share,
+            grant_id: GrantId::from_timestamp_and_random(NOW, [88; 10]),
+        })
+        .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn share_revoke(
+    State(s): State<FakeServer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> StatusCode {
+    if s.device_for(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Ok(share_id) = ShareId::parse(&id) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if let Some(rec) = lock(&s.state).shares.get_mut(&share_id) {
+        rec.revoked = true;
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn setting_list(State(s): State<FakeServer>, headers: HeaderMap) -> Response {
+    if s.device_for(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(lock(&s.state).setting_requests.clone()).into_response()
+}
+
+async fn activity_post(
+    State(s): State<FakeServer>,
+    headers: HeaderMap,
+    Json(ev): Json<ActivityEventDto>,
+) -> StatusCode {
+    if s.device_for(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    lock(&s.state).activity_events.push(ev);
+    StatusCode::NO_CONTENT
+}
+
 async fn setting_ack(
     State(s): State<FakeServer>,
     headers: HeaderMap,
@@ -401,6 +531,9 @@ async fn mailbox_ack(
     let Some(me) = s.device_for(&headers) else {
         return StatusCode::UNAUTHORIZED;
     };
+    if s.fail_http_ack.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
     s.ack(&me.device, req.cursor);
     StatusCode::NO_CONTENT
 }
@@ -535,7 +668,13 @@ async fn serve_ws(s: FakeServer, mut ws: WebSocket) {
                     if !send(&mut ws, &reply).await { break; }
                 }
                 Some(ClientFrame::Ack { cursor }) => s.ack(&device, cursor),
-                Some(ClientFrame::Ping) => { if !send(&mut ws, &ServerFrame::Pong).await { break; } }
+                Some(ClientFrame::Ping) => {
+                    if !s.drop_pongs.load(Ordering::SeqCst)
+                        && !send(&mut ws, &ServerFrame::Pong).await
+                    {
+                        break;
+                    }
+                }
                 Some(_) => {}
                 None => break,
             },

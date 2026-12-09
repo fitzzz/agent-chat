@@ -20,6 +20,8 @@ use futures_util::{StreamExt as _, stream};
 
 /// Envelope ids remembered for cross-link duplicate suppression.
 const DEDUP_CAPACITY: usize = 4_096;
+/// Maximum parked duplicate tokens remembered per pending `EnvelopeId`.
+const MAX_PARKED_PER_ENVELOPE: usize = 16;
 /// A first copy that is never acked (daemon failed before `inbox_accept`) stops suppressing
 /// later copies after this long, so a relay re-delivery can still reach the daemon.
 const PENDING_DEDUP_TTL_MS: u64 = 60_000;
@@ -95,7 +97,9 @@ impl DedupWindow {
                     *since = now;
                     Verdict::Surface
                 } else {
-                    parked.push(token.clone());
+                    if !parked.contains(token) && parked.len() < MAX_PARKED_PER_ENVELOPE {
+                        parked.push(token.clone());
+                    }
                     Verdict::Park
                 }
             }

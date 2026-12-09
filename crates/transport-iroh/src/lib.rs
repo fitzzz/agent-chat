@@ -23,14 +23,14 @@ use agentchat_connector_api::BoxStream;
 use agentchat_ports::{AckToken, Disposition, Incoming, Link, LinkError, LinkKind, Reachability};
 use agentchat_protocol::{DeviceAddr, EnvelopeHeader, LAN_ALPN_V1, ReasonCode, SealedEnvelope};
 use async_trait::async_trait;
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, Either, select};
 use futures_util::stream;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::{
     AfterHandshakeOutcome, Connection, EndpointHooks, RecvStream, SendStream, VarInt, presets,
 };
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey, TransportAddr};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 /// The single transport ACK byte written after durable local acceptance.
@@ -145,6 +145,7 @@ struct Shared {
     pending_acks: Mutex<HashMap<u64, oneshot::Sender<()>>>,
     next_cursor: AtomicU64,
     incoming_tx: mpsc::UnboundedSender<Incoming>,
+    shutdown: watch::Sender<bool>,
 }
 
 /// Direct office-LAN [`Link`] over iroh QUIC with relays disabled.
@@ -168,7 +169,14 @@ impl fmt::Debug for IrohLink {
 
 impl Drop for IrohLink {
     fn drop(&mut self) {
+        let _ = self.shared.shutdown.send(true);
         self.accept_task.abort();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let endpoint = self.shared.endpoint.clone();
+            handle.spawn(async move {
+                endpoint.close().await;
+            });
+        }
     }
 }
 
@@ -208,6 +216,7 @@ impl IrohLink {
                 .await
                 .map_err(io_err)?;
             let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+            let (shutdown, _) = watch::channel(false);
             let shared = Arc::new(Shared {
                 endpoint,
                 lookup,
@@ -218,6 +227,7 @@ impl IrohLink {
                 pending_acks: Mutex::new(HashMap::new()),
                 next_cursor: AtomicU64::new(0),
                 incoming_tx,
+                shutdown,
             });
             let accept_task = tokio::spawn(accept_loop(Arc::clone(&shared)));
             Ok(Self {
@@ -263,6 +273,7 @@ impl IrohLink {
 
     /// Gracefully closes the endpoint and all connections.
     pub async fn close(&self) {
+        let _ = self.shared.shutdown.send(true);
         self.accept_task.abort();
         self.shared.endpoint.close().await;
     }
@@ -276,7 +287,7 @@ impl IrohLink {
             .cloned()
     }
 
-    async fn connection(&self, key: PublicKey) -> Result<Connection, LinkError> {
+    async fn connection(&self, key: PublicKey) -> Result<(Connection, bool), LinkError> {
         let cached = self
             .shared
             .pool
@@ -287,20 +298,21 @@ impl IrohLink {
         if let Some(conn) = cached
             && conn.close_reason().is_none()
         {
-            return Ok(conn);
+            return Ok((conn, true));
         }
-        let conn = self
-            .shared
-            .endpoint
-            .connect(key, LAN_ALPN_V1)
-            .await
-            .map_err(|e| LinkError::Unreachable(e.to_string()))?;
+        let conn = tokio::time::timeout(
+            self.shared.cfg.read_timeout,
+            self.shared.endpoint.connect(key, LAN_ALPN_V1),
+        )
+        .await
+        .map_err(|_| LinkError::Timeout)?
+        .map_err(|e| LinkError::Unreachable(e.to_string()))?;
         self.shared
             .pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, conn.clone());
-        Ok(conn)
+        Ok((conn, false))
     }
 
     async fn send_on(&self, conn: &Connection, frame: &[u8]) -> Result<Disposition, LinkError> {
@@ -308,9 +320,12 @@ impl IrohLink {
         send.write_all(frame).await.map_err(io_err)?;
         send.finish().map_err(io_err)?;
         let mut ack = [0u8; 1];
-        recv.read_exact(&mut ack).await.map_err(|e| {
-            LinkError::Unreachable(format!("peer did not acknowledge durably: {e}"))
-        })?;
+        tokio::time::timeout(self.shared.cfg.ack_timeout, recv.read_exact(&mut ack))
+            .await
+            .map_err(|_| LinkError::Timeout)?
+            .map_err(|e| {
+                LinkError::Unreachable(format!("peer did not acknowledge durably: {e}"))
+            })?;
         if ack[0] == TRANSPORT_ACK {
             Ok(Disposition::DeliveredLive)
         } else {
@@ -349,13 +364,29 @@ async fn accept_loop(shared: Arc<Shared>) {
 
 async fn serve_connection(shared: Arc<Shared>, conn: Connection) {
     let peer = conn.remote_id();
+    let mut shutdown = shared.shutdown.subscribe();
     loop {
+        if *shutdown.borrow() {
+            conn.close(VarInt::from_u32(0), b"closing");
+            return;
+        }
         // Re-checked before EVERY stream so revocation is immediate and no bytes are read.
         if !shared.allowlist.contains(peer.as_bytes()) {
             conn.close(VarInt::from_u32(REJECT_CODE), b"peer not allowlisted");
             return;
         }
-        let Ok((send, recv)) = conn.accept_bi().await else {
+        let accepted = {
+            let accept = core::pin::pin!(conn.accept_bi());
+            let shut = core::pin::pin!(shutdown.changed());
+            match select(accept, shut).await {
+                Either::Left((res, _)) => res,
+                Either::Right((_, _)) => {
+                    conn.close(VarInt::from_u32(0), b"closing");
+                    return;
+                }
+            }
+        };
+        let Ok((send, recv)) = accepted else {
             return;
         };
         if !shared.allowlist.contains(peer.as_bytes()) {
@@ -394,8 +425,14 @@ async fn serve_stream(
         .await
         .map_err(|_| LinkError::Timeout)?
         .map_err(io_err)?;
-    let envelope: SealedEnvelope = serde_json::from_slice(&body).map_err(io_err)?;
-    let header: EnvelopeHeader = serde_json::from_slice(envelope.hdr.as_bytes()).map_err(io_err)?;
+    let Ok(envelope) = serde_json::from_slice::<SealedEnvelope>(&body) else {
+        let _ = send.reset(VarInt::from_u32(REJECT_CODE));
+        return Err(LinkError::Io("malformed sealed envelope".into()));
+    };
+    let Ok(header) = serde_json::from_slice::<EnvelopeHeader>(envelope.hdr.as_bytes()) else {
+        let _ = send.reset(VarInt::from_u32(REJECT_CODE));
+        return Err(LinkError::Io("malformed envelope header".into()));
+    };
 
     // A peer whose directory-published transport key is known must match the claimed sender.
     let claimed = shared
@@ -446,8 +483,9 @@ async fn serve_stream(
         Ok(Ok(())) => {
             send.write_all(&[TRANSPORT_ACK]).await.map_err(io_err)?;
             send.finish().map_err(io_err)?;
-            // Keep the stream open until the peer has read the ACK byte.
-            let _ = send.stopped().await;
+            // Keep the stream open briefly until the peer has read the ACK byte, bounded so a
+            // stalled peer cannot leak receiver tasks.
+            let _ = tokio::time::timeout(shared.cfg.read_timeout, send.stopped()).await;
             Ok(())
         }
         _ => {
@@ -483,11 +521,16 @@ impl Link for IrohLink {
         let route = self
             .route_for(to)
             .ok_or_else(|| LinkError::Unreachable("no direct candidates for peer".into()))?;
+        if route.candidates.is_empty() {
+            return Err(LinkError::Unreachable(
+                "no direct candidates for peer".into(),
+            ));
+        }
         if !self.shared.allowlist.contains(route.key.as_bytes()) {
             return Err(LinkError::Unreachable("peer not allowlisted".into()));
         }
         let bytes = frame(envelope, self.shared.cfg.max_envelope_bytes)?;
-        let conn = self.connection(route.key).await?;
+        let (conn, was_cached) = self.connection(route.key).await?;
         match self.send_on(&conn, &bytes).await {
             Ok(d) => Ok(d),
             Err(first) => {
@@ -497,10 +540,10 @@ impl Link for IrohLink {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&route.key);
-                if conn.close_reason().is_none() {
+                if !was_cached || conn.close_reason().is_none() {
                     return Err(first);
                 }
-                let fresh = self.connection(route.key).await?;
+                let (fresh, _) = self.connection(route.key).await?;
                 self.send_on(&fresh, &bytes).await
             }
         }
@@ -551,6 +594,11 @@ impl Link for IrohLink {
                 .remove(peer);
             if let Some(route) = removed {
                 self.shared.lookup.remove_endpoint_info(route.key);
+                self.shared
+                    .pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&route.key);
             }
             return Ok(());
         };

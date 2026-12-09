@@ -303,9 +303,12 @@ impl SqliteStore {
     }
 
     fn check_or_init_key(&self) -> Result<(), StoreError> {
-        let conn = self.lock();
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
         let check_aad = aad("meta", "value", META_KEY_CHECK);
-        let existing: Option<Vec<u8>> = conn
+        let existing: Option<Vec<u8>> = tx
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
                 params![META_KEY_CHECK],
@@ -322,16 +325,16 @@ impl SqliteStore {
                 if plaintext.as_slice() != KEY_CHECK_PLAINTEXT {
                     return Err(StoreError::Integrity("store key check mismatch".into()));
                 }
-                Ok(())
+                tx.commit().map_err(sql_err)
             }
             None => {
                 let (ct, nonce) = self.at_rest.seal(&check_aad, KEY_CHECK_PLAINTEXT)?;
-                conn.execute(
+                tx.execute(
                     "INSERT INTO meta (key, value) VALUES (?1, ?2)",
                     params![META_KEY_CHECK, join_nonce(&nonce, &ct)],
                 )
                 .map_err(sql_err)?;
-                Ok(())
+                tx.commit().map_err(sql_err)
             }
         }
     }
@@ -632,22 +635,45 @@ impl SqliteStore {
             .optional()
             .map_err(sql_err)?;
         let (prev_seq, prev_hash) = match last {
-            Some((seq, hash)) => (
-                seq,
-                <[u8; 32]>::try_from(hash.as_slice()).map_err(|_| StoreError::AuditTampered {
-                    seq: seq.unsigned_abs(),
-                })?,
-            ),
+            Some((seq, hash)) => {
+                let seq_u64 = u64::try_from(seq)
+                    .ok()
+                    .filter(|&s| s > 0)
+                    .ok_or(StoreError::AuditTampered { seq: 1 })?;
+                let hash_arr = <[u8; 32]>::try_from(hash.as_slice())
+                    .map_err(|_| StoreError::AuditTampered { seq: seq_u64 })?;
+                (seq_u64, hash_arr)
+            }
             None => (0, [0u8; 32]),
         };
+        // Refuse to append if the existing tip disagrees with the sealed head, so tampering
+        // (truncation, table wipe, or unkeyed re-chaining) can never be laundered by an append.
+        let sealed_head = self
+            .read_audit_head(&tx)
+            .map_err(|_| StoreError::AuditTampered {
+                seq: prev_seq.saturating_add(1),
+            })?;
+        match sealed_head {
+            None if prev_seq == 0 => {}
+            None => return Err(StoreError::AuditTampered { seq: 1 }),
+            Some((head_count, head_hash)) => {
+                if head_count != prev_seq || head_hash != prev_hash {
+                    return Err(StoreError::AuditTampered {
+                        seq: prev_seq.min(head_count).saturating_add(1),
+                    });
+                }
+            }
+        }
         let next = audit_chain_next(&prev_hash, &record);
         let seq = prev_seq.saturating_add(1);
+        let seq_sql =
+            i64::try_from(seq).map_err(|_| StoreError::Integrity("audit seq overflow".into()))?;
         tx.execute(
             "INSERT INTO audit (seq, record, hash) VALUES (?1, ?2, ?3)",
-            params![seq, record, next.to_vec()],
+            params![seq_sql, record, next.to_vec()],
         )
         .map_err(sql_err)?;
-        self.write_audit_head(&tx, seq.unsigned_abs(), &next)?;
+        self.write_audit_head(&tx, seq, &next)?;
         tx.commit().map_err(sql_err)?;
         Ok(next)
     }
@@ -752,10 +778,16 @@ impl Store for SqliteStore {
         attempts: u32,
         next_retry_at: Timestamp,
     ) -> Result<(), StoreError> {
+        // `Acknowledged` is terminal: an in-flight pump pass that finishes after the peer's
+        // `Control::Receipt` already landed must never regress the row back to `Sent`/`Reserved`.
         let changed = self
             .lock()
             .execute(
-                "UPDATE outbox SET state = ?2, attempts = ?3, next_retry_at = ?4 WHERE envelope_id = ?1",
+                "UPDATE outbox
+                 SET state = CASE WHEN state = 'acknowledged' THEN state ELSE ?2 END,
+                     attempts = CASE WHEN state = 'acknowledged' THEN attempts ELSE ?3 END,
+                     next_retry_at = CASE WHEN state = 'acknowledged' THEN next_retry_at ELSE ?4 END
+                 WHERE envelope_id = ?1",
                 params![
                     id.as_str(),
                     outbox_state_to_sql(state),

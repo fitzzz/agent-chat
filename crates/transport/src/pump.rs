@@ -123,8 +123,13 @@ impl OutboxPump {
                 report.failed.push(rec.envelope_id);
                 continue;
             }
-            let retry_at = after(now, self.policy.backoff_ms(attempts, self.entropy.as_ref()));
-            match self.router.deliver(&rec.to, &rec.sealed).await {
+            let outcome = self.router.deliver(&rec.to, &rec.sealed).await;
+            let finished_at = self.clock.now();
+            let retry_at = after(
+                finished_at,
+                self.policy.backoff_ms(attempts, self.entropy.as_ref()),
+            );
+            match outcome {
                 Ok(delivery) => {
                     // Stay due (as `Sent`) until the engine records the peer's receipt.
                     self.store
@@ -137,7 +142,7 @@ impl OutboxPump {
                 Err(LinkError::Rejected(code)) => {
                     tracing::info!(?code, envelope = %rec.envelope_id, "relay rejected envelope permanently");
                     self.store
-                        .outbox_set(&rec.envelope_id, OutboxState::Failed, attempts, now)
+                        .outbox_set(&rec.envelope_id, OutboxState::Failed, attempts, finished_at)
                         .await?;
                     report.failed.push(rec.envelope_id);
                 }

@@ -14,7 +14,7 @@ use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
 use agentchat_server_contract::sse::MailboxEvent;
 use agentchat_server_contract::{MailboxAckRequest, MailboxPage};
 use futures_util::{SinkExt as _, StreamExt as _};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
@@ -106,6 +106,7 @@ pub(crate) struct RelayState {
     pub(crate) incoming_rx: Arc<AsyncMutex<Option<mpsc::UnboundedReceiver<Incoming>>>>,
     head: AtomicU64,
     sessions: Mutex<HashMap<RelayMode, u64>>,
+    wake: Notify,
 }
 
 impl Default for RelayState {
@@ -120,6 +121,7 @@ impl Default for RelayState {
             incoming_rx: Arc::new(AsyncMutex::new(Some(incoming_rx))),
             head: AtomicU64::new(0),
             sessions: Mutex::new(HashMap::new()),
+            wake: Notify::new(),
         }
     }
 }
@@ -169,15 +171,32 @@ impl RelayState {
         lock(&self.pending).remove(id);
     }
 
+    pub(crate) fn wake(&self) {
+        self.wake.notify_waiters();
+    }
+
+    /// Records a cursor whose ACK needs to be re-sent on the next relay session.
+    pub(crate) fn record_carry_over(&self, cursor: u64) {
+        let mut book = lock(&self.book);
+        book.carry_over.push(cursor);
+        let overflow = book.carry_over.len().saturating_sub(CARRY_OVER_ACKS);
+        book.carry_over.drain(..overflow);
+    }
+
+    /// Records a cursor queued on the active WebSocket so an abnormal drop carries it over.
+    fn record_ws_ack(&self, cursor: u64) {
+        let mut book = lock(&self.book);
+        book.ws_acks.push(cursor);
+        let overflow = book.ws_acks.len().saturating_sub(CARRY_OVER_ACKS);
+        book.ws_acks.drain(..overflow);
+    }
+
     /// Records a daemon ACK; returns whether it went out over the WebSocket.
     pub(crate) fn ack_cursor(&self, cursor: u64) -> bool {
         lock(&self.book).ack(cursor);
         let sent = self.ws_send(ClientFrame::Ack { cursor });
         if sent {
-            let mut book = lock(&self.book);
-            book.ws_acks.push(cursor);
-            let overflow = book.ws_acks.len().saturating_sub(CARRY_OVER_ACKS);
-            book.ws_acks.drain(..overflow);
+            self.record_ws_ack(cursor);
         }
         sent
     }
@@ -246,12 +265,19 @@ pub(crate) async fn run(core: Arc<Core>) {
             }
         };
         core.relay.set_mode(RelayMode::Disconnected);
-        if established {
+        let sleep_for = if established {
             backoff = tuning.reconnect_min;
-            tokio::time::sleep(tuning.reconnect_min).await;
+            tuning.reconnect_min
         } else {
-            tokio::time::sleep(backoff).await;
+            let d = backoff;
             backoff = (backoff * 2).min(tuning.reconnect_max);
+            d
+        };
+        tokio::select! {
+            () = tokio::time::sleep(sleep_for) => {}
+            () = core.relay.wake.notified() => {
+                backoff = tuning.reconnect_min;
+            }
         }
     }
 }
@@ -337,26 +363,34 @@ async fn ws_session(core: &Arc<Core>) -> Result<(), String> {
     core.relay.head.store(head, Ordering::SeqCst);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientFrame>();
     for cursor in core.relay.take_carry_over() {
-        let _ = out_tx.send(ClientFrame::Ack { cursor });
+        if out_tx.send(ClientFrame::Ack { cursor }).is_ok() {
+            core.relay.record_ws_ack(cursor);
+        }
     }
     *lock(&core.relay.ws_out) = Some(out_tx);
     core.relay.set_mode(RelayMode::WebSocket);
 
     let mut ping = tokio::time::interval(tuning.ping_interval);
     ping.tick().await;
+    let mut awaiting_pong = false;
     loop {
         tokio::select! {
             msg = ws.next() => match msg {
                 Some(Ok(Message::Text(text))) => {
+                    awaiting_pong = false;
                     match serde_json::from_str::<ServerFrame>(text.as_str()) {
                         Ok(frame) => handle_ws_frame(core, frame),
                         Err(err) => tracing::debug!(error = %err, "ignoring unknown relay frame"),
                     }
                 }
                 Some(Ok(Message::Ping(p))) => {
+                    awaiting_pong = false;
                     if ws.send(Message::Pong(p)).await.is_err() {
                         break;
                     }
+                }
+                Some(Ok(Message::Pong(_))) => {
+                    awaiting_pong = false;
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(_)) => {}
@@ -370,9 +404,14 @@ async fn ws_session(core: &Arc<Core>) -> Result<(), String> {
                 None => break,
             },
             _ = ping.tick() => {
+                if awaiting_pong {
+                    tracing::debug!("relay websocket missed pong; reconnecting");
+                    break;
+                }
                 if send_frame(&mut ws, &ClientFrame::Ping).await.is_err() {
                     break;
                 }
+                awaiting_pong = true;
             }
         }
     }
@@ -403,13 +442,50 @@ fn handle_ws_frame(core: &Core, frame: ServerFrame) {
 async fn reack_over_http(core: &Core) {
     for cursor in core.relay.take_carry_over() {
         if let Err(err) = core.post_ack(cursor).await {
-            tracing::debug!(error = %err, cursor, "carry-over ack failed");
+            tracing::debug!(error = %err, cursor, "carry-over ack failed; will retry");
+            core.relay.record_carry_over(cursor);
+        }
+    }
+}
+
+async fn drain_available_pages(core: &Core) {
+    loop {
+        let before = lock(&core.relay.book).max_delivered;
+        let Ok(page) = core.fetch_page(before, 0).await else {
+            break;
+        };
+        let has_more = page.has_more;
+        surface_page(core, page).await;
+        let after = lock(&core.relay.book).max_delivered;
+        if !has_more || after <= before {
+            break;
+        }
+    }
+}
+
+/// Resolves once the fallback session should recycle to retry WebSocket (either after
+/// `retry_websocket_after` or immediately if a device prover was newly installed).
+async fn wait_for_ws_upgrade(core: &Core, started_without_prover: bool) {
+    let timer = tokio::time::sleep(core.tuning.retry_websocket_after);
+    if !started_without_prover {
+        timer.await;
+        return;
+    }
+    tokio::pin!(timer);
+    loop {
+        if core.prover().is_some() {
+            return;
+        }
+        tokio::select! {
+            () = &mut timer => return,
+            () = core.relay.wake.notified() => {}
         }
     }
 }
 
 async fn sse_session(core: &Arc<Core>) -> Result<(), String> {
     let (_device, token) = core.credentials().ok_or("not enrolled")?;
+    let started_without_prover = core.prover().is_none();
     let mut url = core
         .endpoint(&["api", "v1", "mailbox", "stream"])
         .map_err(|e| e.to_string())?;
@@ -454,10 +530,7 @@ async fn sse_session(core: &Arc<Core>) -> Result<(), String> {
                     }
                     Ok(MailboxEvent::Available { head }) => {
                         core.relay.head.store(head, Ordering::SeqCst);
-                        let after = lock(&core.relay.book).max_delivered;
-                        if let Ok(page) = core.fetch_page(after, 0).await {
-                            surface_page(core, page).await;
-                        }
+                        drain_available_pages(core).await;
                     }
                     Ok(MailboxEvent::Changed { what }) => {
                         tracing::debug!(%what, "relay change notice")
@@ -467,7 +540,10 @@ async fn sse_session(core: &Arc<Core>) -> Result<(), String> {
             }
         }
     };
-    let _ = tokio::time::timeout(core.tuning.retry_websocket_after, body).await;
+    tokio::select! {
+        () = body => {}
+        () = wait_for_ws_upgrade(core, started_without_prover) => {}
+    }
     Ok(())
 }
 
@@ -481,6 +557,7 @@ async fn surface_page(core: &Core, page: MailboxPage) {
 }
 
 async fn poll_session(core: &Arc<Core>) -> Result<(), String> {
+    let started_without_prover = core.prover().is_none();
     // First page (no hold) proves the endpoint works and replays anything unacked.
     let first = core
         .fetch_page(core.relay.resume_after(), 0)
@@ -510,7 +587,10 @@ async fn poll_session(core: &Arc<Core>) -> Result<(), String> {
             }
         }
     };
-    let _ = tokio::time::timeout(core.tuning.retry_websocket_after, body).await;
+    tokio::select! {
+        () = body => {}
+        () = wait_for_ws_upgrade(core, started_without_prover) => {}
+    }
     Ok(())
 }
 

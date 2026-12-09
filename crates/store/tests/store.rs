@@ -544,6 +544,21 @@ async fn audit_chain_detects_unkeyed_rechaining() {
         store.verify_audit_chain().await.unwrap_err(),
         StoreError::AuditTampered { seq: 3 }
     );
+    // Subsequent appends must refuse to launder the tampered chain by overwriting the sealed head.
+    assert_eq!(
+        store.audit_append(&receipt(4)).await.unwrap_err(),
+        StoreError::AuditTampered { seq: 3 }
+    );
+    // Even if the attacker wipes the audit table completely, append still catches the mismatch.
+    conn.execute("DELETE FROM audit", []).unwrap();
+    assert_eq!(
+        store.audit_append(&receipt(5)).await.unwrap_err(),
+        StoreError::AuditTampered { seq: 1 }
+    );
+    assert_eq!(
+        store.verify_audit_chain().await.unwrap_err(),
+        StoreError::AuditTampered { seq: 1 }
+    );
 }
 
 #[tokio::test]
@@ -613,6 +628,16 @@ async fn outbox_reserve_is_idempotent_and_due_scheduling_honours_retry_and_expir
 
     store
         .outbox_set(&a, OutboxState::Acknowledged, 1, NOW)
+        .await
+        .unwrap();
+    // Terminal state guard: a late `Sent`/`Reserved`/`Failed` update (e.g. fast LAN receipt race)
+    // must never regress an already-`Acknowledged` outbox row back into the due set.
+    store
+        .outbox_set(&a, OutboxState::Sent, 2, NOW)
+        .await
+        .unwrap();
+    store
+        .outbox_set(&a, OutboxState::Reserved, 3, NOW)
         .await
         .unwrap();
     assert!(
