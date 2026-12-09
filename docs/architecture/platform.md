@@ -16,7 +16,7 @@ traits, `conformance`); everything below implements them.
 | --- | --- | --- | --- |
 | `platform-portable` | 3 | `PortableIpc` (`interprocess 2.4.11` local sockets / named pipes), `SysinfoInspector` (`sysinfo 0.40`), `PortablePaths` (`etcetera`), opt-in `FileSecretStore` (always `PlainFileWarning`), `NoSandbox` (refuses any restricted policy), headless tray/notifier/lifecycle/presence stand-ins, `BrowserSurfaceLauncher` (http(s) only), `fill_random` (`getrandom`), `discover_endpoint`, composed `HeadlessPlatform` | none |
 | `platform-linux` | 3 | Omarchy Linux v1 (below) | Linux-only crate |
-| `platform-macos` | 3 | `HeadlessPlatform` + macOS flags + short `/tmp/ac-<user>/d.sock` endpoint | none |
+| `platform-macos` | 3 | `HeadlessPlatform` + macOS flags + private per-user short `d.sock` endpoint (<= 104 bytes) | none |
 | `platform-windows` | 3 | `HeadlessPlatform` + Windows flags + `\\.\pipe\agent-chat-<user>` endpoint | none |
 
 `platform-portable` uses `etcetera` (already the workspace's directory crate) where the plan text
@@ -46,12 +46,15 @@ compiled and tested.
 
 Both compose `HeadlessPlatform` and contain zero `#[cfg]` blocks, so they build on every host and pass
 `platform_api::conformance` on Linux CI. macOS: `requires_daemon_claude_hold = false`,
-`supports_codex_control_socket = true`, `max_local_socket_path_bytes = 104`, endpoint
-`/tmp/ac-<tag>/d.sock` (tested ≤ 64 bytes for any user name or home path). Windows:
+`supports_codex_control_socket = true`, `max_local_socket_path_bytes = 104`, endpoint placed in
+per-user private `TMPDIR`/state/home space within Darwin's 104-byte `sun_path` limit (never
+world-writable `/tmp`), with `0700`/`0600` directory and socket permissions. Windows:
 `requires_daemon_claude_hold = true`, `supports_codex_control_socket = false`, 256, sanitized per-user
-pipe name. v1 limitation: portable IPC relies on the per-user location for access control (no
-`LOCAL_PEERCRED` / pipe DACL yet) and `PeerProcess.same_user` is asserted by construction. Native
-post-v1 work is listed in `packaging/macos/README.md` and `packaging/windows/README.md`.
+pipe name. `PortableIpc` verifies peer UIDs via `interprocess` peer credentials and `sysinfo`, failing
+closed (`same_user = false`) whenever peer credentials cannot be verified. Native post-v1 work
+(`LOCAL_PEERCRED`, Windows pipe DACL/SID, Keychain/Credential Manager, Touch ID / Windows Hello) is
+listed in `packaging/macos/README.md`, `packaging/windows/README.md`, and `SEC-FUT-09` in
+[human-in-the-loop.md](../operations/human-in-the-loop.md).
 
 ## Four thin binaries
 

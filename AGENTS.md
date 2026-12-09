@@ -28,6 +28,7 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | You are | Read |
 | --- | --- |
 | Checking locked human build brief | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
+| Reviewing the completed build report, verification status, security triage, or UI handoff | [docs/architecture/BUILD-REPORT.md](docs/architecture/BUILD-REPORT.md) |
 | Consolidating, scaffolding, implementing, or reviewing the agent-chat Rust monorepo | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
 | Checking mechanical rules A1-A14, clippy allowlist, or arch.toml/deny.toml lock hash | [docs/architecture/boundaries.md](docs/architecture/boundaries.md) |
 | Implementing connectors, SessionGraph dedupe, compat feeds, or $0 MockModel tests (WP-4) | [docs/architecture/connectors.md](docs/architecture/connectors.md) |

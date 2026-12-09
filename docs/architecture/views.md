@@ -83,12 +83,12 @@ written to `<runtime>/ui-bridge.json` (`0600`) as `{"v":1,"url":…,"token":…}
 ## CLI review (`agentchat review`)
 
 A ratatui view of `approvals`: ↑↓ picks a request, ←→ a choice, Enter asks for the confirmation code,
-typing it sends the choice's token (`view.dispatch`). It refuses to run without a TTY. The code is the
-last four characters of the hold id (`confirm::confirm_code`), also sent as
-`ApprovalDecideParams.confirm_code` by `agentchat approve <hold> --decision …`; it proves deliberate,
-interactive intent and is not a secret (OS presence via polkit is the daemon's job). When a new snapshot
-arrives mid-confirmation the confirmation follows the same hold and button with the new token, or is
-cancelled if the request was resolved elsewhere.
+typing it sends the choice's token (`view.dispatch`) or `approval.decide` with `confirm_code`. It
+refuses to run without a TTY. The code is the daemon-issued 6-digit random confirmation code carried on
+`Screen::Approvals` (`ApprovalCard`), also submitted as `ApprovalDecideParams.confirm_code` by
+`agentchat approve <hold> --decision …` to prove deliberate, interactive intent when OS presence via
+polkit is unavailable. When a new snapshot arrives mid-confirmation the confirmation follows the same
+hold and button with the new token, or is cancelled if the request was resolved elsewhere.
 
 ## Round-2 UI competition drop-in
 
