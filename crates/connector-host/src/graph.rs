@@ -289,22 +289,32 @@ impl SessionGraph {
             if let Some(ep) = self
                 .endpoints
                 .values()
-                .find(|ep| ep.agent.is_none() && ep.host_process == Some(anchor))
+                .find(|ep| ep.agent_process.is_none() && ep.host_process == Some(anchor))
             {
                 return Some(ep.id.clone());
             }
         }
-        // Verified env marker of the attested caller itself (e.g. a shell inside `hc`).
-        let markers = read_markers(inspector, pid);
-        let marker = host_marker(&markers)?;
-        self.endpoints
-            .values()
-            .find(|ep| {
+        // Verified env marker along the kernel-attested ancestry (e.g. a shell inside `hc`
+        // whose child shim had its env stripped).
+        let candidate_pids = if ancestry.is_empty() {
+            vec![pid]
+        } else {
+            ancestry.iter().map(|p| p.pid).collect()
+        };
+        for ancestor_pid in candidate_pids {
+            let markers = read_markers(inspector, ancestor_pid);
+            let Some(marker) = host_marker(&markers) else {
+                continue;
+            };
+            if let Some(ep) = self.endpoints.values().find(|ep| {
                 ep.host.as_ref().is_some_and(|h| {
                     h.connector_id == marker.connector_id() && h.native_id.0 == marker.native_id()
                 })
-            })
-            .map(|ep| ep.id.clone())
+            }) {
+                return Some(ep.id.clone());
+            }
+        }
+        None
     }
 }
 

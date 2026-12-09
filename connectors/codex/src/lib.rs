@@ -274,10 +274,20 @@ impl Connector for CodexConnector {
     }
 
     async fn probe(&self) -> Result<ProbeReport, ConnectorError> {
+        let procs = self.codex_processes();
+        let all_no_daemon = !procs.is_empty() && procs.iter().all(|p| p.no_daemon);
         let (available, detail) = if !self.env.platform.supports_codex_control_socket {
             (
                 false,
                 Some("platform lacks a codex control socket".to_string()),
+            )
+        } else if all_no_daemon {
+            (
+                false,
+                Some(
+                    "all live codex processes run with --no-daemon; socket rung suppressed"
+                        .to_string(),
+                ),
             )
         } else {
             match self.call("thread/loaded/list", json!({})).await {
@@ -677,6 +687,28 @@ mod tests {
             .await,
             Err(ConnectorError::Unavailable(_))
         ));
+        assert!(replay.observed().is_empty());
+
+        // Linux with ONLY `--no-daemon` processes (e.g. Codex inside Herdr): probe drops socket
+        // rung without touching the socket.
+        let (env, _) = crate::harness::env(
+            &json!({"os": "linux", "supports_codex_control_socket": true,
+                    "processes": [{"pid": 10, "started_at_ms": 100, "name": "codex", "cmdline": ["codex", "--no-daemon"]}]}),
+            Arc::new(FakeSpawner::default()),
+        );
+        let replay = Replay::new(
+            crate::harness::replay::ReplayScript::parse(
+                r#"{"scenario":"x","op":"probe","expect":{}}"#,
+            )
+            .unwrap(),
+        );
+        let c = CodexConnector::with_door(
+            bundled_manifest().unwrap(),
+            env,
+            Arc::new(ReplayDoor::new(replay.clone(), "local_socket")),
+        );
+        let report = Connector::probe(&c).await.unwrap();
+        assert!(!report.available);
         assert!(replay.observed().is_empty());
     }
 

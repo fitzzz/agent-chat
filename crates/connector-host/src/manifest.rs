@@ -88,16 +88,47 @@ pub fn check_ceiling(
     Ok(())
 }
 
+/// Deterministic canonical bytes signed by a `ManifestBundle`: binds BOTH `manifest_toml`
+/// and every `ContractAttestation` so attestations can never be forged or replayed across OSes
+/// or harness versions.
+#[must_use]
+pub fn bundle_signing_payload(
+    manifest_toml: &str,
+    attestations: &[ContractAttestation],
+) -> Vec<u8> {
+    let push_bytes = |out: &mut Vec<u8>, bytes: &[u8]| {
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(bytes);
+    };
+    let mut out = Vec::new();
+    push_bytes(&mut out, manifest_toml.as_bytes());
+    let count = u32::try_from(attestations.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&count.to_be_bytes());
+    for att in attestations {
+        push_bytes(&mut out, att.harness_version.as_bytes());
+        let os_tag: &[u8] = match att.os {
+            Os::Linux => b"linux",
+            Os::Macos => b"macos",
+            Os::Windows => b"windows",
+        };
+        push_bytes(&mut out, os_tag);
+        push_bytes(&mut out, att.rung_id.as_bytes());
+    }
+    out
+}
+
 /// Verifies a bundle signature against any pinned key and parses the manifest.
 pub fn verify_bundle(
     bundle: &ManifestBundle,
     pinned_keys: &[[u8; 32]],
 ) -> Result<ConnectorManifest, ConnectorError> {
+    let payload = bundle_signing_payload(&bundle.manifest_toml, &bundle.attestations);
     let ok = pinned_keys.iter().any(|key| {
         agentchat_crypto::verify_detached_ed25519(
             key,
             MANIFEST_BUNDLE_DOMAIN,
-            bundle.manifest_toml.as_bytes(),
+            &payload,
             &bundle.signature,
         )
         .is_ok()
@@ -110,19 +141,28 @@ pub fn verify_bundle(
     parse_manifest(&bundle.manifest_toml)
 }
 
-/// Every non-preview rung must carry an attestation for this exact harness version and OS.
+/// Every non-preview rung applicable to `os` must carry an attestation for this exact harness
+/// version and OS.
 pub fn check_attestations(
     manifest: &ConnectorManifest,
     attestations: &[ContractAttestation],
     harness_version: Option<&str>,
     os: Os,
 ) -> Result<(), ConnectorError> {
+    let applicable: Vec<_> = manifest
+        .rungs
+        .iter()
+        .filter(|r| !r.preview && (r.supported_oses.is_empty() || r.supported_oses.contains(&os)))
+        .collect();
+    if applicable.is_empty() {
+        return Ok(());
+    }
     let Some(version) = harness_version else {
         return Err(ConnectorError::InvalidManifest(
             "harness version unknown; cannot match contract attestation".to_string(),
         ));
     };
-    for rung in manifest.rungs.iter().filter(|r| !r.preview) {
+    for rung in applicable {
         let attested = attestations
             .iter()
             .any(|a| a.rung_id == rung.id && a.os == os && a.harness_version == version);

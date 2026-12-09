@@ -8,7 +8,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static LIVE_RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use agentchat_connector_api::CompatEntry;
 use serde::{Deserialize, Serialize};
@@ -385,7 +388,8 @@ pub async fn run_live(cfg: LiveConfig) -> Result<LiveReport, MockModelError> {
         scenario: Scenario::inbox_then_reply(),
     })
     .await?;
-    let home = std::env::temp_dir().join(format!("agentchat-live-{}", std::process::id()));
+    let run_id = LIVE_RUN_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let home = std::env::temp_dir().join(format!("agentchat-live-{}-{run_id}", std::process::id()));
     std::fs::create_dir_all(home.join(".config"))
         .map_err(|e| MockModelError::Server(e.to_string()))?;
     let iso = Isolated {
@@ -400,11 +404,16 @@ pub async fn run_live(cfg: LiveConfig) -> Result<LiveReport, MockModelError> {
         if result.surface_ok == Some(false)
             && let Some(v) = result.version.as_deref().and_then(semverish::extract)
         {
+            let detail = if result.missing.is_empty() {
+                result.notes.join("; ")
+            } else {
+                format!("missing {}", result.missing.join(", "))
+            };
             suggested.push(step_down_entry(
                 &spec.connector_id,
                 &spec.rung_id,
                 &v,
-                &format!("live contract: missing {}", result.missing.join(", ")),
+                &format!("live contract: {detail}"),
             )?);
         }
         results.push(result);

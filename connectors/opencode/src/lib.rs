@@ -473,6 +473,53 @@ fn fallback_manifest() -> ConnectorManifest {
     }
 }
 
+fn validate_loopback_base_url(base: &str) -> Result<(), ConnectorError> {
+    let rest = base.strip_prefix("http://").ok_or_else(|| {
+        ConnectorError::InvalidManifest("opencode base_url must be http:// loopback".to_string())
+    })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') || authority.chars().any(char::is_whitespace)
+    {
+        return Err(ConnectorError::InvalidManifest(
+            "opencode base_url must be http:// loopback".to_string(),
+        ));
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (inner, rest_port) = after_bracket.split_once(']').ok_or_else(|| {
+            ConnectorError::InvalidManifest("opencode base_url has invalid IPv6 host".to_string())
+        })?;
+        if !rest_port.is_empty() {
+            let Some(port) = rest_port.strip_prefix(':') else {
+                return Err(ConnectorError::InvalidManifest(
+                    "opencode base_url has invalid IPv6 authority".to_string(),
+                ));
+            };
+            port.parse::<u16>().map_err(|_| {
+                ConnectorError::InvalidManifest("opencode base_url has invalid port".to_string())
+            })?;
+        }
+        format!("[{inner}]")
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => {
+                p.parse::<u16>().map_err(|_| {
+                    ConnectorError::InvalidManifest(
+                        "opencode base_url has invalid port".to_string(),
+                    )
+                })?;
+                h.to_string()
+            }
+            None => authority.to_string(),
+        }
+    };
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return Err(ConnectorError::InvalidManifest(
+            "opencode base_url must be http:// loopback".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate(manifest: &ConnectorManifest) -> Result<(), ConnectorError> {
     if manifest.id != CONNECTOR_ID {
         return Err(ConnectorError::InvalidManifest(format!(
@@ -491,15 +538,7 @@ fn validate(manifest: &ConnectorManifest) -> Result<(), ConnectorError> {
         .get("base_url")
         .and_then(Value::as_str)
         .unwrap_or("http://127.0.0.1:4096");
-    let host = base
-        .strip_prefix("http://")
-        .and_then(|r| r.split([':', '/']).next());
-    if !matches!(host, Some("127.0.0.1" | "localhost")) {
-        return Err(ConnectorError::InvalidManifest(
-            "opencode base_url must be http:// loopback".to_string(),
-        ));
-    }
-    Ok(())
+    validate_loopback_base_url(base)
 }
 
 #[derive(Debug)]
@@ -640,8 +679,17 @@ mod tests {
         let mut m = bundled_manifest().unwrap();
         validate(&m).unwrap();
         m.params
-            .insert("base_url".to_string(), json!("http://evil.example:4096"));
-        assert!(validate(&m).is_err());
+            .insert("base_url".to_string(), json!("http://[::1]:4096"));
+        validate(&m).unwrap();
+        for bad in [
+            "http://evil.example:4096",
+            "http://127.0.0.1:4096@evil.example",
+            "http://127.0.0.1@evil.example:4096",
+            "https://127.0.0.1:4096",
+        ] {
+            m.params.insert("base_url".to_string(), json!(bad));
+            assert!(validate(&m).is_err(), "{bad} must be rejected");
+        }
     }
 
     #[tokio::test]

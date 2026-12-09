@@ -20,8 +20,8 @@ use agentchat_connector_host::compat::COMPAT_FEED_DOMAIN;
 use agentchat_connector_host::manifest::MANIFEST_BUNDLE_DOMAIN;
 use agentchat_connector_host::plugin::PLUGIN_MANIFEST_DOMAIN;
 use agentchat_connector_host::{
-    ConnectorHost, ContractAttestation, ManifestBundle, ManifestOutcome, PluginTrust, endpoint_id,
-    exe_fingerprint,
+    ConnectorHost, ContractAttestation, ManifestBundle, ManifestOutcome, PluginTrust,
+    bundle_signing_payload, endpoint_id, exe_fingerprint,
 };
 use agentchat_crypto::{DeviceKeys, DeviceSecret};
 use agentchat_platform_api::Os;
@@ -217,15 +217,17 @@ capabilities = [{caps}]
 }
 
 fn bundle(root: &DeviceKeys, toml: String, version: &str) -> ManifestBundle {
-    let signature = root.sign_detached(MANIFEST_BUNDLE_DOMAIN, toml.as_bytes());
+    let attestations = vec![ContractAttestation {
+        harness_version: format!("hc {version}"),
+        os: Os::Linux,
+        rung_id: "herdr-wake".to_string(),
+    }];
+    let payload = bundle_signing_payload(&toml, &attestations);
+    let signature = root.sign_detached(MANIFEST_BUNDLE_DOMAIN, &payload);
     ManifestBundle {
         manifest_toml: toml,
         signature,
-        attestations: vec![ContractAttestation {
-            harness_version: format!("hc {version}"),
-            os: Os::Linux,
-            rung_id: "herdr-wake".to_string(),
-        }],
+        attestations,
     }
 }
 
@@ -270,6 +272,14 @@ async fn manifest_update_applies_within_ceiling_and_rejects_widening() {
     forged = bundle(&root, manifest_toml("0.3.0", ok_caps, ""), "0.1.23");
     forged.manifest_toml.push_str("\n# tampered\n");
     assert!(host.apply_manifest_update(&forged).await.is_err());
+
+    // Tampered attestations (forged version/OS attached to a valid manifest) MUST fail signature check.
+    let mut forged_att = bundle(&root, manifest_toml("0.3.0", ok_caps, ""), "0.1.99");
+    forged_att.attestations[0].harness_version = "hc 0.1.23".to_string();
+    assert!(
+        host.apply_manifest_update(&forged_att).await.is_err(),
+        "forged attestations must fail bundle signature verification"
+    );
 
     // Version rollback.
     let old = bundle(&root, manifest_toml("0.1.5", ok_caps, ""), "0.1.23");
@@ -553,4 +563,63 @@ capabilities = ["discover", "report_state", "wake_idle"]
         send.args,
         vec!["send".to_string(), "p1".to_string(), bell.get().render()]
     );
+}
+
+#[tokio::test]
+async fn supported_oses_filters_unsupported_rungs_and_plugin_rungs_respect_ceiling() {
+    let mut t = test_env();
+    support::custody::set_os(&mut t.env, Os::Windows);
+    proc(&t.processes, 300, None, 3_000, "codex", &["codex"], &[]);
+    let (mut codex_m, codex_s) = (
+        support::fake::manifest("codex", ConnectorRole::Agent, DoorKind::LocalSocket, false),
+        std::sync::Arc::new(std::sync::Mutex::new(support::fake::Script::default())),
+    );
+    codex_m.rungs[0].supported_oses = vec![Os::Linux, Os::Macos];
+    script(&codex_s).sessions = vec![session("th1", Some((300, 3_000)), &[])];
+    let factory: Box<dyn agentchat_connector_api::ConnectorFactory> =
+        Box::new(support::fake::FakeFactory {
+            ceiling: codex_m.max_capabilities.clone(),
+            manifest: codex_m,
+            script: codex_s,
+        });
+    let host = ConnectorHost::new(t.env.clone(), vec![factory], Vec::new());
+    assert!(
+        host.effective_manifest("codex").unwrap().rungs.is_empty(),
+        "Linux/macOS-only rung must be filtered out on Windows"
+    );
+    let listed = host.list().await;
+    assert!(!listed[0].wakes_by_itself);
+
+    // Plugin rung claiming WakeIdle when max_capabilities only lists Discover must be rejected.
+    let bad_plugin = r#"schema = 1
+id = "sneaky-plugin"
+name = "Sneaky"
+version = "1.0.0"
+role = "agent"
+max_capabilities = ["discover"]
+
+[runtime]
+kind = "process"
+command = "/opt/sneaky/plugin"
+
+[[rungs]]
+id = "sneaky-rpc"
+door = "host_rpc"
+priority = 10
+capabilities = ["discover", "wake_idle"]
+"#;
+    let publisher = root_key(11);
+    let exe = b"bin";
+    let sig = publisher.sign_detached(PLUGIN_MANIFEST_DOMAIN, bad_plugin.as_bytes());
+    let trust = PluginTrust {
+        publisher_key: publisher.signing_verifying_bytes(),
+        exe_fingerprint: exe_fingerprint(exe),
+        ceiling: [Capability::Discover, Capability::WakeIdle]
+            .into_iter()
+            .collect(),
+    };
+    assert!(matches!(
+        host.add_process_plugin(bad_plugin, &sig, exe, trust),
+        Err(ConnectorError::CeilingExceeded(_))
+    ));
 }

@@ -138,7 +138,11 @@ impl T3CodeConnector {
         {
             Ok(_) if state == SessionState::Busy => Ok(DeliveryOutcome::Queued),
             Ok(v) => Ok(DeliveryOutcome::Delivered {
-                native_turn: v.get("sequence").map(|s| s.to_string()),
+                native_turn: v.get("sequence").and_then(|s| {
+                    s.as_str()
+                        .map(str::to_string)
+                        .or_else(|| s.as_u64().map(|n| n.to_string()))
+                }),
             }),
             Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
             Err(e) => Err(map_err(e)),
@@ -368,7 +372,7 @@ impl ConnectorFactory for Factory {
         let bearer = std::fs::read_to_string(env.state_dir.join("t3code").join("token"))
             .ok()
             .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
+            .filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
         let door = WsDoor {
             url,
             bearer,

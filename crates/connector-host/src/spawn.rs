@@ -162,16 +162,22 @@ impl SpawnPort for ScrubbedSpawner {
         let mut child = cmd
             .spawn()
             .map_err(|e| ConnectorError::Unavailable(format!("{}: {e}", program.display())))?;
-        if let (Some(input), Some(mut stdin)) = (request.stdin.clone(), child.stdin.take()) {
-            stdin
-                .write_all(&input)
-                .await
-                .map_err(|e| ConnectorError::Io(e.to_string()))?;
-            drop(stdin);
-        }
+        let stdin_input = request.stdin.clone();
+        let stdin_pipe = child.stdin.take();
         let cap = request.max_stdout_bytes;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let in_task = async move {
+            if let (Some(input), Some(mut stdin)) = (stdin_input, stdin_pipe) {
+                if let Err(e) = stdin.write_all(&input).await
+                    && e.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(ConnectorError::Io(e.to_string()));
+                }
+                drop(stdin);
+            }
+            Ok(())
+        };
         let out_task = async move {
             match stdout {
                 Some(s) => read_capped(s, cap).await,
@@ -185,12 +191,14 @@ impl SpawnPort for ScrubbedSpawner {
             }
         };
         let waited = tokio::time::timeout(Duration::from_millis(request.timeout_ms), async {
-            let (stdout, stderr, status) = tokio::join!(out_task, err_task, child.wait());
-            (stdout, stderr, status)
+            let (in_res, stdout, stderr, status) =
+                tokio::join!(in_task, out_task, err_task, child.wait());
+            (in_res, stdout, stderr, status)
         })
         .await;
         match waited {
-            Ok((stdout, stderr, status)) => {
+            Ok((in_res, stdout, stderr, status)) => {
+                in_res?;
                 let status = status.map_err(|e| ConnectorError::Io(e.to_string()))?;
                 Ok(SpawnOutput {
                     exit_code: status.code().unwrap_or(-1),

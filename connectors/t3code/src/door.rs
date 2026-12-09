@@ -99,11 +99,12 @@ pub(crate) fn encode_text_frame(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
 
 const MAX_FRAME: u64 = 4 * 1024 * 1024;
 
-/// Reads one (unmasked, server) frame: `(opcode, payload)`.
-async fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), DoorError> {
+/// Reads one (unmasked, server) frame: `(fin, opcode, payload)`.
+async fn read_frame(stream: &mut TcpStream) -> Result<(bool, u8, Vec<u8>), DoorError> {
     let io = |e: std::io::Error| DoorError::Drift(e.to_string());
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await.map_err(io)?;
+    let fin = head[0] & 0x80 != 0;
     let opcode = head[0] & 0x0f;
     let masked = head[1] & 0x80 != 0;
     let mut len = u64::from(head[1] & 0x7f);
@@ -130,7 +131,7 @@ async fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), DoorError> 
             *b ^= mask[i % 4];
         }
     }
-    Ok((opcode, payload))
+    Ok((fin, opcode, payload))
 }
 
 pub(crate) struct WsDoor {
@@ -211,13 +212,27 @@ impl Door for WsDoor {
         let read = async {
             let mut text = Vec::new();
             loop {
-                let (opcode, payload) = read_frame(&mut stream).await?;
+                let (fin, opcode, payload) = read_frame(&mut stream).await?;
                 match opcode {
                     0x0 | 0x1 => {
+                        if opcode == 0x1 && !text.is_empty() {
+                            return Err(DoorError::Drift(
+                                "new text frame before prior fragmented message finished"
+                                    .to_string(),
+                            ));
+                        }
+                        if text.len().saturating_add(payload.len()) as u64 > MAX_FRAME {
+                            return Err(DoorError::Drift(
+                                "fragmented message too large".to_string(),
+                            ));
+                        }
                         text.extend_from_slice(&payload);
-                        let Ok(msg) = serde_json::from_slice::<Value>(&text) else {
-                            continue; // fragmented; keep reading continuation frames
-                        };
+                        if !fin {
+                            continue;
+                        }
+                        let msg: Value = serde_json::from_slice(&text).map_err(|e| {
+                            DoorError::Drift(format!("non-JSON WebSocket text frame: {e}"))
+                        })?;
                         text.clear();
                         if msg.get("id").and_then(Value::as_u64) != Some(1) {
                             continue; // pushes / server requests are never answered
@@ -302,7 +317,8 @@ mod tests {
             let req = String::from_utf8(head).unwrap();
             assert!(req.contains("Authorization: Bearer t3-local"));
             s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
-            let (op, payload) = read_frame(&mut s).await.unwrap();
+            let (fin, op, payload) = read_frame(&mut s).await.unwrap();
+            assert!(fin);
             assert_eq!(op, 1);
             let msg: Value = serde_json::from_slice(&payload).unwrap();
             assert_eq!(msg["method"], "orchestration.getSnapshot");

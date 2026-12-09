@@ -160,22 +160,49 @@ pub struct LoopbackHttp {
 }
 
 impl LoopbackHttp {
-    /// Parses `http://<loopback>:<port>`; any non-loopback or TLS URL is refused.
+    /// Parses `http://<loopback>[:<port>]`; any non-loopback, userinfo, or TLS URL is refused.
     pub fn parse(base_url: &str) -> Result<Self, ConnectorError> {
         let rest = base_url.strip_prefix("http://").ok_or_else(|| {
             ConnectorError::InvalidManifest(
                 "descriptor HTTP doors are http:// loopback only".to_string(),
             )
         })?;
-        let authority = rest.split('/').next().unwrap_or_default();
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) => (
-                h.to_string(),
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.is_empty()
+            || authority.contains('@')
+            || authority.chars().any(char::is_whitespace)
+        {
+            return Err(ConnectorError::InvalidManifest(format!(
+                "bad authority in {base_url}"
+            )));
+        }
+        let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+            let (inner, rest_port) = after_bracket.split_once(']').ok_or_else(|| {
+                ConnectorError::InvalidManifest(format!("bad IPv6 host in {base_url}"))
+            })?;
+            let host = format!("[{inner}]");
+            let port = if rest_port.is_empty() {
+                80
+            } else if let Some(p) = rest_port.strip_prefix(':') {
                 p.parse::<u16>().map_err(|_| {
                     ConnectorError::InvalidManifest(format!("bad port in {base_url}"))
-                })?,
-            ),
-            None => (authority.to_string(), 80),
+                })?
+            } else {
+                return Err(ConnectorError::InvalidManifest(format!(
+                    "bad IPv6 authority in {base_url}"
+                )));
+            };
+            (host, port)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((h, p)) => (
+                    h.to_string(),
+                    p.parse::<u16>().map_err(|_| {
+                        ConnectorError::InvalidManifest(format!("bad port in {base_url}"))
+                    })?,
+                ),
+                None => (authority.to_string(), 80),
+            }
         };
         if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
             return Err(ConnectorError::InvalidManifest(format!(
@@ -192,6 +219,18 @@ impl LoopbackHttp {
         body: Option<&Value>,
         timeout_ms: u64,
     ) -> Result<Value, DoorError> {
+        if method.is_empty() || !method.chars().all(|c| c.is_ascii_uppercase()) {
+            return Err(DoorError::Unreachable(format!(
+                "bad HTTP method `{method}`"
+            )));
+        }
+        if !path.starts_with('/')
+            || path
+                .chars()
+                .any(|c| c.is_ascii_control() || c.is_whitespace())
+        {
+            return Err(DoorError::Unreachable(format!("bad HTTP path `{path}`")));
+        }
         let connect_host = if self.host == "[::1]" {
             "::1"
         } else {
@@ -288,8 +327,27 @@ pub fn pointer_str(value: &Value, pointer: &str) -> Option<String> {
     }
 }
 
+/// Single-pass template expansion for `{session}` and `{text}` only (immune to double
+/// substitution if a session id ever contains `{text}`).
 fn fill_template(raw: &str, session: &str, text: &str) -> String {
-    raw.replace("{session}", session).replace("{text}", text)
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("{session}") {
+            out.push_str(session);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{text}") {
+            out.push_str(text);
+            rest = after;
+        } else {
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
 }
 
 fn fill_value(value: &Value, session: &str, text: &str) -> Value {
@@ -662,10 +720,11 @@ impl Connector for DescriptorConnector {
             return Err(ConnectorError::CeilingExceeded("wake_idle".to_string()));
         }
         let state = self.state(session).await.unwrap_or(SessionState::Unknown);
-        let queues = self
-            .op("ring")?
-            .and_then(|op| op.spec.get("queues").and_then(Value::as_bool))
-            .unwrap_or(false);
+        let queues = self.ceiling.contains(&Capability::QueueBehindTurn)
+            && self
+                .op("ring")?
+                .and_then(|op| op.spec.get("queues").and_then(Value::as_bool))
+                .unwrap_or(false);
         match state {
             SessionState::Blocked | SessionState::HumanDrafting => {
                 return Ok(DeliveryOutcome::Refused { state });
@@ -765,6 +824,9 @@ mod tests {
     fn http_parse_is_loopback_only() {
         assert!(LoopbackHttp::parse("http://127.0.0.1:4096").is_ok());
         assert!(LoopbackHttp::parse("http://localhost:80/x").is_ok());
+        assert!(LoopbackHttp::parse("http://[::1]").is_ok());
+        assert!(LoopbackHttp::parse("http://[::1]:4096/x").is_ok());
+        assert!(LoopbackHttp::parse("http://127.0.0.1:4096@evil.com").is_err());
         assert!(LoopbackHttp::parse("http://example.com:80").is_err());
         assert!(LoopbackHttp::parse("https://127.0.0.1:443").is_err());
     }
@@ -795,6 +857,11 @@ mod tests {
         assert_eq!(
             v,
             json!({"id": "s1", "parts": [{"text": "[agent-chat] reply ready"}], "x": "{other}"})
+        );
+        // Single-pass: `{text}` inside a session id must not expand.
+        assert_eq!(
+            fill_template("{session}:{text}", "{text}", "bell"),
+            "{text}:bell"
         );
     }
 

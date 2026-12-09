@@ -153,7 +153,7 @@ impl AcpConnector {
     ) -> Result<(Arc<dyn Door>, SessionState), ConnectorError> {
         self.lock()
             .get(&session.0)
-            .map(|o| (o.door.clone(), o.state))
+            .map(|o| (o.door.clone(), o.door.live_state().unwrap_or(o.state)))
             .ok_or_else(|| {
                 ConnectorError::SessionNotFound(format!("{} is not spawn-owned", session.0))
             })
@@ -366,7 +366,7 @@ impl Connector for AcpConnector {
                     title: o.agent.clone(),
                     connector_id: CONNECTOR_ID.to_string(),
                     role: ConnectorRole::Agent,
-                    state: o.state,
+                    state: o.door.live_state().unwrap_or(o.state),
                     process: None,
                     cwd: Some(o.cwd.clone()),
                     repo_root: None,
@@ -457,6 +457,20 @@ fn validate(manifest: &ConnectorManifest) -> Result<(), ConnectorError> {
         return Err(ConnectorError::CeilingExceeded(
             "acp manifest exceeds ceiling".to_string(),
         ));
+    }
+    if let Some(agents) = manifest.params.get("agents").and_then(Value::as_array) {
+        for agent in agents {
+            if let Some(args) = agent.get("args").and_then(Value::as_array)
+                && args
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|a| a == "--force" || a.starts_with("--force="))
+            {
+                return Err(ConnectorError::InvalidManifest(
+                    "`--force` is never allowed in ACP agent descriptors".to_string(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -658,5 +672,117 @@ mod tests {
         let names: Vec<String> = c.agents().into_iter().map(|a| a.name).collect();
         assert!(names.contains(&"gemini".to_string()));
         assert!(names.len() >= 5);
+    }
+
+    #[tokio::test]
+    async fn process_door_cancels_permissions_and_returns_to_idle_after_dispatched_prompt() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let (client_to_agent_w, client_to_agent_r) = tokio::io::duplex(8192);
+        let (agent_to_client_w, agent_to_client_r) = tokio::io::duplex(8192);
+        let door = Arc::new(AcpProcessDoor::from_io(
+            agent_to_client_r,
+            client_to_agent_w,
+            2_000,
+        ));
+
+        let fake_agent = tokio::spawn(async move {
+            let mut lines = BufReader::new(client_to_agent_r).lines();
+            let mut w = agent_to_client_w;
+            // 1. initialize
+            let init: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(init["method"], "initialize");
+            let id = init["id"].as_u64().unwrap();
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            // 2. session/new
+            let new_s: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(new_s["method"], "session/new");
+            let id = new_s["id"].as_u64().unwrap();
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"s-live"}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            // 3. session/prompt -> agent asks for permission & unknown client method, expects
+            //    cancelled + -32601, then finishes the turn.
+            let prompt: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(prompt["method"], "session/prompt");
+            let prompt_id = prompt["id"].as_u64().unwrap();
+            w.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s-live\"}}\n",
+            )
+            .await
+            .unwrap();
+            w.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":\"fs-1\",\"method\":\"fs/write_text_file\",\"params\":{}}\n",
+            )
+            .await
+            .unwrap();
+            w.flush().await.unwrap();
+            let r1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r2: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(r1["id"], "perm-1");
+            assert_eq!(r1["result"]["outcome"]["outcome"], "cancelled");
+            assert_eq!(r2["id"], "fs-1");
+            assert_eq!(r2["error"]["code"], -32601);
+            // Finish the prompt turn so the connector returns to Idle.
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc":"2.0","id":prompt_id,"result":{"stopReason":"end_turn"}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            w.flush().await.unwrap();
+        });
+
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let c = AcpConnector::new(bundled_manifest().unwrap(), env);
+        let sid = c
+            .adopt("gemini", Path::new("/work/live"), door)
+            .await
+            .unwrap();
+        assert_eq!(
+            Connector::state(&c, &sid).await.unwrap(),
+            SessionState::Idle
+        );
+        let outcome = c
+            .ring_doorbell(&sid, &doorbell(), RingOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Delivered { native_turn: None });
+        fake_agent.await.unwrap();
+        // Give the reader task a turn to process the final response line.
+        for _ in 0..20 {
+            if Connector::state(&c, &sid).await.unwrap() == SessionState::Idle {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            Connector::state(&c, &sid).await.unwrap(),
+            SessionState::Idle,
+            "spawn-owned ACP session must return to Idle once the prompt response arrives"
+        );
     }
 }

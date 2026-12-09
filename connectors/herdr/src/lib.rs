@@ -293,6 +293,13 @@ impl Connector for HerdrConnector {
 
     async fn probe(&self) -> Result<ProbeReport, ConnectorError> {
         let hello = self.call("hello", json!({})).await;
+        let required = [
+            self.method("list_method", "terminal.list"),
+            self.method("get_method", "terminal.get"),
+            self.method("send_method", "terminal.send"),
+            self.method("label_method", "terminal.label"),
+            self.method("read_method", "terminal.read"),
+        ];
         let (available, version, detail) = match &hello {
             Ok(v) => {
                 let methods: Vec<&str> = v
@@ -300,7 +307,7 @@ impl Connector for HerdrConnector {
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(Value::as_str).collect())
                     .unwrap_or_default();
-                let missing: Vec<&str> = REQUIRED_METHODS
+                let missing: Vec<&str> = required
                     .iter()
                     .copied()
                     .filter(|m| !methods.contains(m))
@@ -717,6 +724,27 @@ mod tests {
                 .commands
                 .iter()
                 .any(|c| c.contains("--force"))
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_honors_hot_patched_method_names() {
+        let mut m = bundled_manifest().unwrap();
+        m.params
+            .insert("send_method".to_string(), json!("terminal.send2"));
+        let replay = Replay::new(
+            crate::harness::replay::ReplayScript::parse(
+                r#"{"scenario":"x","op":"probe","expect":{}}
+{"door":"host_rpc","method":"hello","params":{},"result":{"version":"0.2.0","methods":["terminal.list","terminal.get","terminal.send2","terminal.label","terminal.read"]}}"#,
+            )
+            .unwrap(),
+        );
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let c = HerdrConnector::with_door(m, env, Arc::new(ReplayDoor::new(replay, "host_rpc")));
+        let report = Connector::probe(&c).await.unwrap();
+        assert!(
+            report.available,
+            "hot-patched send_method must pass probe: {report:?}"
         );
     }
 }

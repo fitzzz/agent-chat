@@ -23,7 +23,7 @@ use agentchat_connector_api::{
     RingOptions, Runtime, SessionContext, SessionState, VerifiedCompatFeed,
 };
 use agentchat_ipc_contract::ShimContext;
-use agentchat_platform_api::Pid;
+use agentchat_platform_api::{Os, Pid};
 use agentchat_policy::{Cleared, Doorbell, QuietNote};
 use agentchat_ports::{Clock, EndpointId, EndpointSummary, Endpoints};
 use agentchat_protocol::Timestamp;
@@ -33,7 +33,9 @@ use tokio::sync::broadcast;
 
 pub use crate::compat::{FeedError, StepDown, verify_feed};
 pub use crate::graph::{Candidate, GraphEndpoint, Member, SessionGraph, endpoint_id};
-pub use crate::manifest::{ContractAttestation, ManifestBundle, ManifestOutcome};
+pub use crate::manifest::{
+    ContractAttestation, ManifestBundle, ManifestOutcome, bundle_signing_payload,
+};
 pub use crate::plugin::{PluginTrust, ProcessPluginConnector, exe_fingerprint};
 pub use crate::spawn::ScrubbedSpawner;
 
@@ -94,10 +96,12 @@ struct Slot {
 }
 
 impl Slot {
-    fn effective_manifest(&self) -> ConnectorManifest {
+    fn effective_manifest(&self, os: Os) -> ConnectorManifest {
         let mut m = self.base.clone();
-        m.rungs
-            .retain(|r| !self.step_down.disabled_rungs.contains(&r.id));
+        m.rungs.retain(|r| {
+            !self.step_down.disabled_rungs.contains(&r.id)
+                && (r.supported_oses.is_empty() || r.supported_oses.contains(&os))
+        });
         m
     }
 
@@ -109,9 +113,9 @@ impl Slot {
             .unwrap_or(false)
     }
 
-    fn can_wake(&self) -> bool {
+    fn can_wake(&self, os: Os) -> bool {
         !self.step_down.disable_connector
-            && self.effective_manifest().rungs.iter().any(|r| {
+            && self.effective_manifest(os).rungs.iter().any(|r| {
                 r.capabilities.contains(&Capability::WakeIdle)
                     && self.ceiling.contains(&Capability::WakeIdle)
             })
@@ -170,11 +174,16 @@ impl ConnectorHost {
         factories: Vec<Box<dyn ConnectorFactory>>,
         feed_keys: Vec<[u8; 32]>,
     ) -> Self {
+        let os = env.platform.os;
         let mut slots = Vec::new();
         for factory in factories {
             let factory: Arc<dyn ConnectorFactory> = Arc::from(factory);
             let base = factory.default_manifest();
-            match factory.create(base.clone(), env.clone()) {
+            let mut effective = base.clone();
+            effective
+                .rungs
+                .retain(|r| r.supported_oses.is_empty() || r.supported_oses.contains(&os));
+            match factory.create(effective, env.clone()) {
                 Ok(instance) => {
                     let ceiling = instance.capability_ceiling();
                     slots.push(Slot {
@@ -220,13 +229,14 @@ impl ConnectorHost {
         read(&self.slots).iter().map(|s| s.id.clone()).collect()
     }
 
-    /// The currently effective (compat-stepped-down) manifest of one connector.
+    /// The currently effective (OS- and compat-stepped-down) manifest of one connector.
     #[must_use]
     pub fn effective_manifest(&self, id: &str) -> Option<ConnectorManifest> {
+        let os = self.env.platform.os;
         read(&self.slots)
             .iter()
             .find(|s| s.id == id)
-            .map(Slot::effective_manifest)
+            .map(|s| s.effective_manifest(os))
     }
 
     /// Whether a compat feed disabled the connector entirely.
@@ -299,6 +309,7 @@ impl ConnectorHost {
             can_wake: bool,
             instance: Arc<dyn Connector>,
         }
+        let os = self.env.platform.os;
         let targets: Vec<Target> = read(&self.slots)
             .iter()
             .filter(|s| !s.step_down.disable_connector)
@@ -307,7 +318,7 @@ impl ConnectorHost {
                 name: s.base.name.clone(),
                 role: s.base.role,
                 single_writer: s.single_writer(),
-                can_wake: s.can_wake(),
+                can_wake: s.can_wake(os),
                 instance: s.instance.clone(),
             })
             .collect();
@@ -441,7 +452,7 @@ impl ConnectorHost {
                 ));
             };
             slot.base = candidate.clone();
-            let effective = slot.effective_manifest();
+            let effective = slot.effective_manifest(self.env.platform.os);
             let inst = match self.instantiate(slot, effective) {
                 Ok(i) => i,
                 Err(e) => {
@@ -513,12 +524,7 @@ impl ConnectorHost {
                 "not a process plugin".to_string(),
             ));
         }
-        if !m.max_capabilities.is_subset(&trust.ceiling) {
-            return Err(ConnectorError::CeilingExceeded(format!(
-                "plugin `{}` claims capabilities beyond its trusted ceiling",
-                m.id
-            )));
-        }
+        manifest::check_ceiling(&m, &trust.ceiling, &manifest::door_ceiling(&m))?;
         let mut slots = write(&self.slots);
         if slots.iter().any(|s| s.id == m.id) {
             return Err(ConnectorError::InvalidManifest(format!(
@@ -790,7 +796,7 @@ impl Endpoints for ConnectorHost {
                 );
                 if step != slots[idx].step_down {
                     slots[idx].step_down = step;
-                    let effective = slots[idx].effective_manifest();
+                    let effective = slots[idx].effective_manifest(self.env.platform.os);
                     match self.instantiate(&slots[idx], effective) {
                         Ok(inst) => slots[idx].instance = inst,
                         Err(e) => {

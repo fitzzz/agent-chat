@@ -83,14 +83,32 @@ fn json_escape(value: &str) -> String {
     quoted[1..quoted.len() - 1].to_string()
 }
 
-/// Renders the hot-patchable inbound line template (`${text}`, `${token}` only).
+/// Renders the hot-patchable inbound line template (`${text}`, `${token}` only) in a single
+/// pass so placeholder strings inside `text` or `token` can never be double-substituted.
 #[must_use]
 pub fn render_line(template: &str, text: &str, token: Option<&str>) -> String {
-    let mut line = template.replace("${text}", &json_escape(text));
-    if let Some(t) = token {
-        line = line.replace("${token}", &json_escape(t));
+    let escaped_text = json_escape(text);
+    let escaped_token = token.map(json_escape);
+    let mut out = String::with_capacity(template.len() + escaped_text.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("${text}") {
+            out.push_str(&escaped_text);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("${token}")
+            && let Some(tok) = &escaped_token
+        {
+            out.push_str(tok);
+            rest = after;
+        } else {
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
     }
-    line
+    out
 }
 
 fn parse_state(raw: &str) -> SessionState {
@@ -729,6 +747,15 @@ mod tests {
         assert_eq!(
             render_line(r#"{"t":"${text}"}"#, "a \"quoted\" \\ line", None),
             r#"{"t":"a \"quoted\" \\ line"}"#
+        );
+        // Single-pass: `${token}` inside `text` must never expand to the secret token.
+        assert_eq!(
+            render_line(
+                r#"{"text":"${text}","token":"${token}"}"#,
+                "literal ${token}",
+                Some("SECRET")
+            ),
+            r#"{"text":"literal ${token}","token":"SECRET"}"#
         );
     }
 

@@ -196,9 +196,13 @@ pub async fn start_mock_server(cfg: MockModelConfig) -> Result<MockServerHandle,
     })));
     let app = Router::new()
         .route("/v1/messages", post(anthropic_messages))
+        .route("/messages", post(anthropic_messages))
         .route("/v1/responses", post(openai_responses))
+        .route("/responses", post(openai_responses))
         .route("/v1/chat/completions", post(openai_chat))
+        .route("/chat/completions", post(openai_chat))
         .route("/v1/models", get(models))
+        .route("/models", get(models))
         .route("/__mock/requests", get(recorded))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind(addr)

@@ -75,7 +75,7 @@ struct CliDoor {
 
 #[async_trait]
 impl Door for CliDoor {
-    async fn call(&self, _method: &str, params: Value) -> Result<Value, DoorError> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
         let args: Vec<String> = params
             .get("args")
             .and_then(Value::as_array)
@@ -114,11 +114,15 @@ impl Door for CliDoor {
             });
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        if text.trim().is_empty() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_str(text.trim())
-            .map_err(|e| DoorError::Drift(format!("paseo output is not JSON: {e}")))
+        match serde_json::from_str(trimmed) {
+            Ok(v) => Ok(v),
+            Err(_) if method == "--version" => Ok(json!({ "version": trimmed })),
+            Err(e) => Err(DoorError::Drift(format!("paseo output is not JSON: {e}"))),
+        }
     }
 }
 
@@ -196,6 +200,9 @@ impl PaseoConnector {
         options: RingOptions,
     ) -> Result<DeliveryOutcome, ConnectorError> {
         self.require_rung()?;
+        if session.0.is_empty() || session.0.starts_with('-') {
+            return Err(ConnectorError::SessionNotFound(session.0.clone()));
+        }
         let state = Connector::state(self, session).await?;
         match state {
             SessionState::Blocked | SessionState::HumanDrafting => {
@@ -354,6 +361,9 @@ impl Connector for PaseoConnector {
         max_bytes: usize,
     ) -> Result<SessionContext, ConnectorError> {
         self.require_rung()?;
+        if session.0.is_empty() || session.0.starts_with('-') {
+            return Err(ConnectorError::SessionNotFound(session.0.clone()));
+        }
         let v = self
             .run(&["logs", session.0.as_str(), "--json"])
             .await
@@ -591,6 +601,19 @@ mod tests {
         assert_eq!(
             door.call("send", json!({"args": []})).await,
             Err(DoorError::Timeout)
+        );
+        // Plain-text `--version` banner is accepted cleanly by probe.
+        *spawner.next_output.lock().unwrap() = Some(SpawnOutput {
+            exit_code: 0,
+            stdout: b"paseo 0.4.2\n".to_vec(),
+            stderr: Vec::new(),
+            timed_out: false,
+        });
+        assert_eq!(
+            door.call("--version", json!({"args": ["--version"]}))
+                .await
+                .unwrap(),
+            json!({"version": "paseo 0.4.2"})
         );
     }
 
