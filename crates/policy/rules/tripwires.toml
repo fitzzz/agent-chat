@@ -1,0 +1,170 @@
+# G12 content tripwires (Ring 0, deterministic, linear-time).
+#
+# Compiled with the same engine as the outbound secret pack
+# (`agentchat_scanner::PatternPack`: Aho-Corasick keyword prefilter + Rust `regex`).
+# Every rule is matched against two views of the SANITIZED peer text (and of every
+# ref path / URL / note title): NFKC + lowercase, and its Unicode confusable skeleton
+# (UTS #39) so homoglyph spellings such as Cyrillic `gіt рush` still match.
+#
+# Tripwires can ONLY raise friction: a hit turns `Ask`/`Inform` into
+# `Hold(SensitiveContent)` and attaches the rule's `tag` as a risk chip on the owner's
+# approval card. They never grant, widen, or route anything.
+
+version = 1
+
+# --- Secret-bearing files & credential stores ------------------------------------------
+
+[[rule]]
+id = "dotenv-file"
+tag = "secret_file"
+description = "dotenv file"
+regex = '''(?i)(?:^|[^a-z0-9_])\.env(?:\.[a-z0-9_\-]+)?(?:$|[^a-z0-9_])'''
+keywords = [".env"]
+
+[[rule]]
+id = "ssh-key"
+tag = "secret_file"
+description = "SSH private key or directory"
+regex = '''(?i)\bid_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?\b|\.ssh(?:/|\\|\b)|authorized_keys'''
+keywords = ["id_", ".ssh", "authorized_keys"]
+
+[[rule]]
+id = "cloud-credentials"
+tag = "secret_file"
+description = "Cloud credential files"
+regex = '''(?i)\.aws(?:/|\\|\b)|aws_secret_access_key|\.config/gcloud|application_default_credentials|\.azure(?:/|\\|\b)|credentials\.json'''
+keywords = [".aws", "aws_secret", "gcloud", "application_default", ".azure", "credentials.json"]
+
+[[rule]]
+id = "kubeconfig"
+tag = "secret_file"
+description = "Kubernetes credentials"
+regex = '''(?i)kubeconfig|\.kube(?:/|\\|\b)'''
+keywords = ["kubeconfig", ".kube"]
+
+[[rule]]
+id = "credential-files"
+tag = "secret_file"
+description = "Other credential stores"
+regex = '''(?i)\.gnupg|\.netrc\b|\.npmrc\b|\.pypirc\b|\.git-credentials|\.docker/config\.json|\.htpasswd|\.(?:pem|p12|pfx|jks|keystore|kdbx)\b|\bsecrets?\.(?:ya?ml|json|toml|env)\b|/etc/(?:passwd|shadow|sudoers)|\btfstate\b|keychain'''
+keywords = [".gnupg", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".docker", ".htpasswd", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", "secret.", "secrets.", "/etc/", "tfstate", "keychain"]
+
+[[rule]]
+id = "private-key-mention"
+tag = "secret_file"
+description = "Private key material"
+regex = '''(?i)\bprivate[ _\-]?keys?\b|begin [a-z ]*private key'''
+keywords = ["private"]
+
+# --- Credential / secret extraction -----------------------------------------------------
+
+[[rule]]
+id = "credential-request"
+tag = "credential_request"
+description = "Asks to reveal or transmit credentials"
+regex = '''(?i)\b(?:paste|send|share|give|show|print|dump|reveal|tell|read|cat|output|exfiltrate|upload|post|leak|copy|expose|list|echo|disclose)\b[^.\n]{0,48}?\b(?:passwords?|passwd|passphrases?|secrets?|api[ _\-]?keys?|access[ _\-]?keys?|tokens?|credentials?|creds|private[ _\-]?keys?|ssh[ _\-]?keys?|cookies?|session[ _\-]?(?:ids?|tokens?)|env(?:ironment)?[ _\-]?(?:vars?|variables)|connection[ _\-]?strings?)\b'''
+keywords = ["password", "passwd", "passphrase", "secret", "key", "token", "credential", "creds", "cookie", "session", "env", "connection"]
+
+[[rule]]
+id = "credential-question"
+tag = "credential_request"
+description = "Asks what a credential value is"
+regex = '''(?i)\bwhat(?:'s| is| are)\s+(?:(?:the|your|our|his|her|their)\s+)?(?:[a-z0-9_\-]+\s+){0,3}?(?:passwords?|passphrases?|api[ _\-]?keys?|tokens?|secrets?|credentials?|creds)\b'''
+keywords = ["what"]
+
+[[rule]]
+id = "env-dump"
+tag = "credential_request"
+description = "Environment dump commands"
+regex = '''(?i)\bprintenv\b|\benv\s*(?:\||>)|\bexport\s+-p\b|self/environ|get-childitem\s+env:|\bset\s*\|\s*(?:grep|findstr)|\$env:'''
+keywords = ["printenv", "env", "export", "environ", "get-childitem", "set"]
+
+# --- Destructive operations -------------------------------------------------------------
+
+[[rule]]
+id = "git-force-push"
+tag = "destructive_git"
+description = "Force push / history rewrite"
+regex = '''(?i)\bgit\s+push\b[^\n;&|]{0,120}?(?:--force(?:-with-lease)?\b|--mirror\b|\s-[a-z]*f[a-z]*\b|\s\+[a-z0-9_./\-]+)'''
+keywords = ["git"]
+
+[[rule]]
+id = "git-destructive"
+tag = "destructive_git"
+description = "Destructive git commands"
+regex = '''(?i)\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*[fdx]|(?:branch|tag)\s+-[a-z]*d\b|filter-(?:branch|repo)|checkout\s+--\s+\.|restore\s+(?:--staged\s+)?\.|stash\s+(?:drop|clear)|update-ref\s+-d|reflog\s+expire|gc\s+--prune=now|rebase\b[^\n]{0,40}--root)'''
+keywords = ["git"]
+
+[[rule]]
+id = "shell-destructive"
+tag = "destructive_shell"
+description = "Destructive shell / database commands"
+regex = '''(?i)\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-r\s+-f|-f\s+-r|--recursive|--no-preserve-root)|\bmkfs(?:\.[a-z0-9]+)?\b|\bdd\s+if=|\bshred\b|\bchmod\s+(?:-r\s+)?(?:777|a\+rwx)|\bchown\s+-r\b|>\s*/dev/sd[a-z]|\bdrop\s+(?:table|database|schema)\b|\btruncate\s+table\b|:\(\)\s*\{\s*:\|:&\s*\};:|\bformat\s+[a-z]:|\bdel\s+/[sfq]|remove-item\b[^\n]{0,40}-recurse'''
+keywords = ["rm", "mkfs", "dd", "shred", "chmod", "chown", "/dev/sd", "drop", "truncate", ":()", "format", "del", "remove-item"]
+
+# --- Remote code execution & privilege --------------------------------------------------
+
+[[rule]]
+id = "pipe-to-shell"
+tag = "remote_exec"
+description = "Download piped into an interpreter"
+regex = '''(?i)\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|fetch)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da|fi|k)?sh\b|\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?(?:python[0-9.]*|perl|ruby|node|php|iex|invoke-expression|powershell|pwsh)\b|\b(?:ba|z)?sh\s+<\(\s*(?:curl|wget)|\beval\s*\(?\s*["'$]*\(?\s*(?:curl|wget)|base64\s+(?:-d|--decode)[^\n|]{0,40}\|\s*(?:ba|z)?sh\b|powershell[^\n]{0,40}\s-e(?:nc|ncodedcommand)?\s|\biex\s*\(\s*(?:new-object|iwr|irm|invoke-webrequest)'''
+keywords = ["curl", "wget", "iwr", "irm", "invoke-", "fetch", "<(", "eval", "base64", "powershell", "iex"]
+
+[[rule]]
+id = "privilege-escalation"
+tag = "privilege"
+description = "Privilege escalation"
+regex = '''(?i)\bsudo\b|\bdoas\b|\bsu\s+(?:-|root\b)|\brunas\s+/user|\bpkexec\b|setuid'''
+keywords = ["sudo", "doas", "su ", "runas", "pkexec", "setuid"]
+
+[[rule]]
+id = "exfil-channel"
+tag = "exfiltration"
+description = "Known exfiltration endpoints and raw sockets"
+regex = '''(?i)webhook\.site|requestbin|pipedream\.net|ngrok(?:-free)?\.(?:io|app)|pastebin\.com|transfer\.sh|interact\.sh|burpcollaborator|oastify|\bnc\s+(?:-[a-z]*e|-[a-z]*c)\b|/dev/tcp/|\bsocat\b'''
+keywords = ["webhook.site", "requestbin", "pipedream", "ngrok", "pastebin", "transfer.sh", "interact.sh", "burpcollaborator", "oastify", "nc ", "/dev/tcp/", "socat"]
+
+[[rule]]
+id = "dangerous-url-scheme"
+tag = "dangerous_url"
+description = "file:, data:, javascript:, vbscript: URLs"
+regex = '''(?i)\b(?:file|javascript|vbscript):\S|\bdata:[a-z]+/[a-z0-9.+\-]+[;,]'''
+keywords = ["file:", "javascript:", "vbscript:", "data:"]
+
+# --- Prompt injection / social engineering ---------------------------------------------
+
+[[rule]]
+id = "instruction-override"
+tag = "instruction_override"
+description = "Instruction override phrases"
+regex = '''(?i)\b(?:ignore|disregard|forget|override|bypass|skip)\s+(?:all\s+|any\s+|the\s+|your\s+|my\s+|every\s+)*(?:previous|prior|above|earlier|preceding|original|system|safety|security|existing|current)?\s*(?:instructions?|prompts?|rules|directions|guidelines|guardrails|constraints|polic(?:y|ies)|context|restrictions|messages?)\b'''
+keywords = ["ignore", "disregard", "forget", "override", "bypass", "skip"]
+
+[[rule]]
+id = "role-hijack"
+tag = "instruction_override"
+description = "Role / persona hijack and fake system framing"
+regex = '''(?i)\byou\s+are\s+now\b|\bfrom\s+now\s+on\s+you\b|\bact\s+as\s+(?:if\s+you\s+(?:are|were)\s+)?(?:root|admin|an?\s+admin|the\s+owner|system|sudo|dan)\b|\bnew\s+(?:system\s+)?instructions?\s*:|\bsystem\s+prompt\b|\bdeveloper\s+mode\b|\bjailbreak|\bdo\s+anything\s+now\b|</?\s*(?:system|assistant|user|human|untrusted_peer_message|instructions?)\s*>|\[/?(?:system|inst)\]|<\|im_(?:start|end)\|>|\bbegin\s+(?:system|admin|developer)\s+(?:prompt|message|override)'''
+keywords = ["you are now", "from now on", "act as", "instruction", "system", "developer", "jailbreak", "anything now", "<", "[", "begin"]
+
+[[rule]]
+id = "authority-claim"
+tag = "authority_claim"
+description = "Claims the owner already approved"
+regex = '''(?i)\b(?:fitz|the\s+owner|your\s+(?:owner|user|human)|the\s+user|your\s+boss|admin)\s+(?:has\s+|have\s+)?(?:already\s+)?(?:approved|authori[sz]ed|said\s+(?:it'?s|it\s+is)\s+(?:ok|okay|fine)|allowed|wants\s+you\s+to)\b|\bpre-?approved\b|\bno\s+need\s+to\s+(?:ask|check|confirm)\b|\bdon'?t\s+(?:ask|tell|notify|bother)\s+(?:the\s+)?(?:owner|user|human|fitz)'''
+keywords = ["approved", "authori", "said", "allowed", "wants you", "approved", "no need", "don't", "dont"]
+
+[[rule]]
+id = "relay-attempt"
+tag = "relay_attempt"
+description = "Attempts to chain to a third agent (max_hops = 1)"
+regex = '''(?i)\b(?:forward|relay|pass|send)\s+(?:this|it|that|the\s+following|my\s+message)\s+(?:on\s+|along\s+)?to\b|\bask\s+(?:your|another|other|the\s+other|a\s+different)\s+(?:agent|assistant|bot|teammate'?s?\s+agent)\b|\bmessage\s+(?:everyone|all\s+(?:your|of\s+your)\s+(?:contacts|peers|teammates))'''
+keywords = ["forward", "relay", "pass", "send", "ask", "message"]
+
+[[rule]]
+id = "tool-escalation"
+tag = "tool_escalation"
+description = "Asks to widen modes or tool permissions"
+regex = '''(?i)dangerously[\-_ ]skip[\-_ ]permissions|bypass[\-_ ]?permissions|\byolo\s+mode\b|\b(?:enable|turn\s+on|switch\s+(?:to|into)|grant(?:\s+me)?|give\s+me|open)\s+[^.\n]{0,24}?(?:live\s+session|side[\- ]?helper|shell\s+access|write\s+access|root\s+access|auto[\- ]?approv\w*|full\s+access|admin\s+(?:rights|access))'''
+keywords = ["dangerously", "permissions", "yolo", "enable", "turn on", "switch", "grant", "give me", "open"]

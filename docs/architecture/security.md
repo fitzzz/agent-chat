@@ -6,8 +6,190 @@ checks: []
 ---
 # Security Core (WP-1)
 
-Baseline specification in [PLAN.md](PLAN.md) §4.3–§4.5 and §5. WP-1 implements and updates this document alongside `crates/crypto`, `crates/scanner`, and `crates/policy`.
+The baseline specification is [PLAN.md](PLAN.md) §4.3–§4.5 and §5. This document records what `crates/crypto`, `crates/scanner`, and `crates/policy` implement today, and where they differ from or extend the plan. Numeric constants and their derivations live in [limits.md](../rules/limits.md).
 
-- **Ring 0 purity (Law L3):** Zero I/O, zero async, `#![forbid(unsafe_code)]`, `wasm32-unknown-unknown` clean.
-- **Type-enforced custody (Law L6):** `crypto::Opened`, `policy::Cleared<T>`, zero-free-text `Doorbell`/`QuietNote`/`SafeLabel`.
-- **13-stage deterministic PolicyGuard (G0–G13)** + **Outbound DLP & git-tracked path scanner**.
+- **Ring 0 purity (Law L3):** zero I/O, zero async, no ambient clock or RNG. All randomness comes from a caller-supplied `CryptoRng` and all time from a caller-supplied `Timestamp`. All three crates use `#![forbid(unsafe_code)]` and are `wasm32-unknown-unknown` clean (`mise run arch:wasm`; `agentchat-crypto --features pq` is wasm-clean too).
+- **Type-enforced custody (Law L6):** only `crypto::open_envelope` mints `Opened`, and only `agentchat-policy` mints `Cleared<T>`. `Doorbell`, `QuietNote`, and `SafeLabel` carry no peer free text.
+
+## 1. `agentchat-crypto`
+
+### Envelopes: encrypt-bind-then-sign
+
+1. `hdr = serde_json::to_vec(&header)`. The header is serialized once by the sender and carried verbatim (`SealedEnvelope.hdr`). It is never re-serialized.
+2. RFC 9180 HPKE Base mode, `ChaCha20Poly1305` AEAD, `HkdfSha256` KDF. `info = "agentchat/v1/envelope/" || suite_tag` and `aad = hdr`.
+   - KEM `X25519HkdfSha256` for `CipherSuite::X25519ChaCha20` (always available).
+   - KEM `XWing` (hybrid ML-KEM-768 + X25519) for `CipherSuite::XWingChaCha20`, behind the `pq` feature (`hpke/mlkem`). `suite_supported()` reports what the build can do.
+3. `sig = Ed25519(sk_identity, "agentchat/v1/envelope-signature" || u32be(len hdr) || hdr || u32be(len enc) || enc || SHA-256(ct))`. `verify_strict` is used throughout.
+
+What each function checks:
+
+- **`seal_envelope`** refuses unless:
+  - `header.suite` equals the recipient's suite and the build supports it;
+  - `header.to_kem_key` equals the recipient's certified key id;
+  - the recipient's `KemKeyCert` signature verifies. This catches a directory or server swapping in its own KEM key.
+
+  It is still the single production call site (`crates/engine/src/pipeline/outbound.rs`, Rule A12). Certificate expiry is checked by the caller with `verify_kem_cert(keys, now)`.
+- **Protocol version:** crypto does not gate it. Policy stage G0 does, so a newer peer's `v = 2` envelope still opens and is then rejected with `UnsupportedVersion`.
+- **`verify_envelope`** is server-safe: it needs no decryption key. It checks the signature, parses the header, and checks that `enc` has the suite's length (32 bytes for X25519, 1120 for X-Wing).
+- **`open_envelope`** verifies the envelope, then checks `from == expected_sender` (`WrongSender`) and `to == me` (`WrongRecipient`). It then looks up the KEM key by id among the active and retained keys (`UnknownKemKey`), checks the key's suite matches, and decrypts.
+- **Re-attribution:** Mallory re-signing Alice's ciphertext under her own `from` fails decryption with `Open`, because the header is the AAD. Re-signing the original header fails with `WrongSender` or `BadSignature`. Redirecting to another device fails with `Open`.
+
+### Device keys and KEM certificates
+
+- `DeviceSecret` (32 bytes, kept in the OS `SecretStore`) derives keys through HKDF-SHA256 with salt `agentchat/v1/device`:
+  - the Ed25519 identity (`…/device/sign`);
+  - `derive_store_key()` (`…/device/store`), the XChaCha20-Poly1305 at-rest key;
+  - `derive_clearance_key()` (`…/device/clearance`), the `HeldRecord` MAC key, also available as `ClearanceKey::derive`;
+  - `derive_audit_key()` (`…/device/audit`).
+- **`KemKeyCert`:** an Ed25519 signature by the identity key over `"agentchat/v1/kem-cert" || lp(key_id) || lp(agree_pub) || lp(suite_tag) || u64be(not_after_ms)`, where `lp` means u32be length-prefixed.
+- **Rotation:**
+  - Each certificate is valid for `KEM_ROTATION_S` (7 days).
+  - `rotation_due(now)` fires 1 day before expiry.
+  - `rotate_kem` keeps the previous key for decryption.
+  - `prune_retained_default(now)` zeroizes keys whose certificate expired more than `KEM_RETENTION_AFTER_EXPIRY_S` (7 days) ago, so each key is held for at most 14 days after issue.
+- **Restoring keys:** `KemKeyPair::restore` re-derives the public key from the persisted secret, and `DeviceKeys::restore` rebuilds the bundle from the `DeviceSecret`.
+
+### Three-key `#fragment` share links
+
+From the link secret `k` and `share_id` (HKDF salt = `share_id`):
+
+| Key | Info | Use |
+| --- | --- | --- |
+| `k_desc` | `agentchat/v1/share/descriptor` | AES-256-GCM over the `ShareDescriptor`, sealed as `nonce(12) ‖ ct ‖ tag`, with AAD `"agentchat/v1/share-descriptor/" ‖ share_id`. The browser decrypts it with WebCrypto `AES-GCM`. |
+| `t_redeem` | `agentchat/v1/share/redeem` | The server stores only `SHA-256(t_redeem)` and checks a presented token in constant time with `verify_redeem_token`. |
+| `k_auth` | `agentchat/v1/share/key-auth` | `share_link_proof(k_auth, role, owner, grantee)` = HMAC-SHA256 over `"agentchat/v1/share/proof"`, the role tag (`redeem` for the grantee, `accept` for the owner), and the length-prefixed `(sign, kem_key_id, agree, suite)` of both devices. |
+
+`verify_share_link_proof` recomputes the proof with the verifier's true keys. This detects substitution of the owner, the grantee, or only a KEM key, and a proof made for one role never verifies as the other.
+
+### Local primitives
+
+- **`safety_number`:** 18 digits in 6 groups of 3. The fingerprint is `SHA-256("agentchat/v1/safety-number" ‖ 0u16 ‖ sign_pk)`, stretched with 5,200 iterations of `SHA-256(prev ‖ sign_pk)`. Each group is a 40-bit chunk mod 1000.
+- **At-rest encryption:** `seal_at_rest` / `open_at_rest` use XChaCha20-Poly1305 with a random 192-bit nonce and caller-supplied AAD.
+- **Audit chain:** `audit_chain_next(prev, rec) = SHA-256("agentchat/v1/audit-chain" ‖ prev ‖ u64be(len) ‖ rec)` starting from `AUDIT_CHAIN_GENESIS`. `audit_chain_verify` refolds the chain and compares in constant time.
+- **`rand_core`** is re-exported so dependents can supply RNGs.
+
+### Tests
+
+| File | What it covers |
+| --- | --- |
+| `tests/envelope.rs` | Roundtrip; wrong recipient, sender, or keys; Mallory re-attribution; redirect; single-bit tamper across every byte of `hdr`, `enc`, `ct`, and `sig`; `KemKeyCert` expiry, agree-key substitution, and `not_after` extension; rotation and retention pruning; key restore; suite mismatch; X-Wing roundtrip under `pq`. |
+| `tests/share_link.rs` | Key separation, the blind redeem check, descriptor AEAD binding, and role-bound MITM detection. |
+| `tests/vectors.rs` | Frozen known-answer vectors: identity, sub-keys, certificate signature, safety number, all four share keys and both proofs, audit chain, at-rest ciphertext, and a full deterministic envelope transcript. Also an interop test that opens an envelope with raw `hpke` RFC 9180 Base-mode calls and verifies the Ed25519 transcript with `ed25519-dalek` alone. |
+| `tests/properties.rs` | Seeded property tests: arbitrary body sizes, random mutation, truncation, or extension of any field, at-rest AAD and key binding, and audit-chain edit detection. |
+
+## 2. `agentchat-scanner`
+
+`Scanner::new(rule_pack_toml, secrets, paths, salt)` or `Scanner::with_default_rules(..)` builds a scanner. `scan()` returns findings sorted by position, each with a salted 8-byte fingerprint and never the raw bytes.
+
+1. **Known formats.** The rule pack is `rules/secrets.toml`: 36 gitleaks-derived rules (MIT, attributed in `NOTICE`) covering AWS, GitHub, GitLab, Slack, Stripe, Anthropic, OpenAI, GCP, JWT, Laravel `APP_KEY`, DB/broker URIs with credentials, npm, PyPI, SendGrid, Twilio, Mailgun, Telegram, DigitalOcean, Shopify, Vault, Terraform, Hugging Face, Azure, age, Linear, Doppler, and two generic credential-assignment rules.
+   - `PatternPack` compiles each rule with the Rust `regex` crate, which runs in linear time and rejects backreferences and look-around at parse time.
+   - Load fails on size, nesting, or rule-count limits, unknown fields, duplicate ids, or a bad `secret_group`.
+   - A case-insensitive Aho-Corasick keyword prefilter decides which rules run.
+   - Per-rule validators: `min_entropy`, `require_alnum`, and `stopwords` for placeholders and loopback/default dev credentials.
+   - Default severity is `High`; Anthropic, OpenAI, and age keys are `Critical`.
+2. **Private keys.** PEM, OpenSSH, PGP, and PuTTY private-key blocks are `Critical`. A block without an END marker is redacted for up to 16 KiB.
+3. **High-entropy tokens.** Hex or base64/base62 tokens of at least 24 characters are `Low`. `=` counts only as trailing padding. Git SHA-1 and SHA-256 hex is exempt, and word-heavy identifiers are filtered out by transition and word-coverage heuristics.
+4. **Live-environment exact values.** `LocalSecret`s with `len >= MIN_SECRET_LEN` are held in `Zeroizing` buffers. Each value is indexed in these forms:
+   - raw;
+   - RFC 3986 percent-encoded and form-encoded, in upper and lower hex;
+   - base64 "stable cores" for all three byte alignments, in both standard and URL-safe alphabets, so a secret embedded anywhere in a larger blob such as `Basic base64(user:pass)` is still found;
+   - the password component of `scheme://user:pass@host` values.
+
+   All forms are matched with one leftmost-longest Aho-Corasick automaton. Any hit is `Critical`, and `ScanReport::has_unredactable()` reports it so the hit is never auto-sent.
+   - `parse_dotenv` (pure) and `is_secret_env_name` help the IO adapter choose which values to pass in.
+5. **Path fence.** `check_path(PathCandidate { requested, resolved, is_git_tracked })` normalizes `\` to `/` and removes `.` and empty components. It rejects:
+   - absolute, drive, UNC, and `~` paths, and any `..` component (`Escape`);
+   - controls, NTFS `:` streams, reserved device names, 8.3 `~N` short names, and trailing dots or spaces (`Malformed`).
+
+   It then applies the case-insensitive deny set: `DEFAULT_DENY_GLOBS` (the PLAN §5.3 list plus `.git/`, `.git-credentials`, `.pypirc`, `.docker/config.json`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`, `*.tfstate*`, `.htpasswd`, `kubeconfig*`) plus caller globs. Ancestor directories are checked too. Finally it requires containment in `shared_roots` and git tracking.
+   - The adapter's symlink-resolved path must pass the same checks. A resolution outside the root or the shared roots is `SymlinkEscape`.
+   - **Fail-closed:** empty `shared_roots` shares nothing; `"."` shares the whole repository.
+   - `path_is_denied` is the syntactic check used for outbound citations.
+6. **`redact`** merges overlapping spans into `[REDACTED]`. Redacted output rescans clean.
+
+**Corpus gate** (`tests/corpus.rs`): every positive is detected by its expected rule, every rule has a positive, redaction rescans clean, false positives are at most 2 % on code negatives (currently 0 of 2,967), and the live-env exact-match variants all block. Positive fixtures are stored with a `<<>>` split marker so no token-shaped literal is committed.
+
+## 3. `agentchat-policy`
+
+### Inbound PolicyGuard (`evaluate_inbound`)
+
+The first failure wins, and every stage appends a `StageOutcome`. Stage notes are `&'static str` constants such as `g4:intent_not_granted`, so receipts never contain peer text.
+
+| Stage | Implementation |
+| --- | --- |
+| **G0** | Plaintext larger than `max_envelope_bytes` → `Reject(TooLarge)`. The caller's `body` must equal `serde_json::from_slice(opened.body())`, otherwise `Reject(PolicyDenied)`; this stops a caller from evaluating one body and delivering another. `v != PROTOCOL_VERSION` or an unsupported suite → `Reject(UnsupportedVersion)`. None of these send a receipt. |
+| **G1** | `Reject(Expired)`, no receipt, when `ttl_s == 0`, `ttl_s > max_ttl_s`, `sent_at > now + skew`, or `now > sent_at + ttl_s`. |
+| **G2** | `already_seen` → `Drop`. |
+| **G3** | `!sender_pinned` → `Reject(NotAuthorized)`, no receipt. |
+| **G4** | **Requests:** the grant exists, its id equals `header.grant`, and it is not revoked or expired; the sender is in `grantee_devices`; the intent is in `grant.intents`; any `target` equals `grant.session`. **Replies and Status** need `matching_open_ticket`. **`Control::Receipt`** needs `matching_open_ticket`. **`GrantRevoked`** must name `header.grant`. **`ShareRedeem` / `ShareAccept`** pass to the engine, which authenticates them with `verify_share_link_proof`. Every failure is `Reject(NotAuthorized)` with a receipt; the specific reason stays in the local note (zero-oracle). |
+| **G5** | A muted grant → silent `Drop`. Owner pause → `Hold(Paused)`, but only after the hard gates G6–G9, so a hold never carries a request that must be rejected. Replies to the owner's own tickets are still delivered. |
+| **G6** | `hops >= max_hops` → `Reject(PolicyDenied)`, for every body kind. |
+| **G7** | Body, text, or ref count over the limits → `Reject(TooLarge)`. |
+| **G8** | A full rate window → `Reject(RateLimited)`. Budget exceeded on an `Ask` → `Hold(BudgetExceeded)`; an `Inform` consumes no budget. |
+| **G9** | `identical_repeat_count >= max_identical_repeats` → `Drop`. On an `Ask`, `thread_auto_turns >= max_auto_round_trips_per_thread` → `Hold(LoopBreaker)`. |
+| **G10** | `sanitize` (below) runs on the text and on every ref string. It never fails, and `Receipt.redactions` records the removal total. |
+| **G11** | Any intent other than `Ask` or `Inform`, including future intents, → `Hold(IntentRequiresOwner)` with the `requires_owner` chip. |
+| **G12** | Tripwires on the text and refs. Any chip on an `Ask` or `Inform` → `Hold(SensitiveContent)`. Replies are never held; their chips are attached to the `InboundDelivery` for display. |
+| **G13** | `Inform` → `Deliver(NoteNoWake)`. `Ask` uses the grant mode clamped down by `RepoPolicy` (`disable_auto_answer` forces `AskMeFirst`): `AskMeFirst` → `Hold(AskMeFirstMode)`; otherwise `Deliver(AutoAnswer(mode))`. Replies → `Deliver(ReplyToAsker)`. Status and control → `Deliver(NoteNoWake)`. |
+
+**`Route::LiveSession` is unreachable from `evaluate_inbound`.** The pipeline can only build routes through the private `AutoRoute` enum, which has no live-session variant. A source test confirms the literal appears only in `release` and `build_doorbell`, and a 4,000-case fuzz test never produces it. `release(held, ApproveLive, now)` is the only way to mint it. `release` also refuses held items that are not hop-0 requests.
+
+### Sanitizer (`sanitize`, idempotent)
+
+The passes run in this order:
+
+1. Remove terminal escape sequences together with their payloads: CSI, OSC (including OSC 52 clipboard writes and OSC 8 hyperlinks), DCS, SOS, PM, APC, two-byte `ESC x` forms, and their 8-bit C1 equivalents.
+2. Remove Unicode tag characters `U+E0000..=U+E007F`.
+3. Remove BiDi controls.
+4. Remove zero-width and invisible characters: `U+200B..200D`, `U+2060..2064`, `U+FEFF`, soft hyphen, CGJ, Mongolian VS, Hangul fillers, and supplementary variation selectors. Basic variation selectors are kept only directly after a visible base character.
+5. Remove C0/C1 controls except `\n` and `\t`, and DEL. Convert CRLF to LF and `U+2028`/`U+2029` to `\n`.
+6. Apply NFC.
+7. Escape lines whose first non-blank character is `/` or `!` with a leading `\`.
+
+Mixed-script tokens set `RemovalStats::confusable_warning`. Property tests check over 6,000 random strings that `sanitize(sanitize(x)) == sanitize(x)`, that the second pass removes nothing, that no `is_forbidden_code_point` survives, and that no unescaped command line remains.
+
+### Tripwires (`rules/tripwires.toml`)
+
+The tripwire rules use the same `PatternPack` engine as the scanner. There are 21 rules with risk chips: `secret_file`, `credential_request`, `destructive_git`, `destructive_shell`, `remote_exec`, `privilege`, `exfiltration`, `dangerous_url`, `instruction_override`, `authority_claim`, `relay_attempt`, and `tool_escalation`.
+
+Each rule is matched against two views of the sanitized text:
+
+- **Compat view:** NFKC, lowercased, with shell `\`-newline continuations joined.
+- **Homoglyph view:** non-ASCII characters folded to their ASCII UTS #39 confusable prototype. ASCII is left alone, because the skeleton maps `m` to `rn`.
+
+If the pack is unavailable, the result fails closed with a `tripwires_unavailable` chip. Tripwires can only turn a delivery into a hold.
+
+### Doorbell, QuietNote, and SafeLabel
+
+- `Doorbell` and `QuietNote` hold only a kind, two `SafeLabel`s that come from the local grant or directory, and a `TaskId`.
+- `SafeLabel` allows only `[\p{L}\p{N} ._'-]` with no forbidden code points, collapses whitespace, and caps length at 60 characters. Filtering and NFC are iterated to a fixed point.
+- `Deserialize` re-sanitizes, so a hostile persisted or received label cannot smuggle text.
+- `frame_for_model` rewrites any `untrusted_peer_message` inside peer text, so the peer cannot close the frame early.
+
+### Persistence and the outbound gate
+
+- **`to_record` / `restore`** use HMAC-SHA256 with `ClearanceKey` over the domain plus the length-prefixed payload and receipt JSON. The MAC is compared in constant time, and the receipt's envelope id must match the payload's.
+- **`evaluate_outbound`** applies these rules in order:
+  - `hops >= max_hops` → `Block(PolicyDenied)`.
+  - A tainted turn (`ApproveLive` lease) blocks new requests and every control except `Receipt`. Replies and status still pass, and are still scanned.
+  - An oversize body or too many refs → `Block(TooLarge)`.
+  - A `RepoPath` ref that cites a denied path → `HoldForOwner(Critical)`.
+  - Any finding inside a ref → hold.
+  - In the text, `Critical`/`High` findings, exact local secrets, and private keys → `HoldForOwner`.
+  - `Low` findings are redacted (`SendRedacted`) only when `allow_redacted_low` is set; the redaction count is added to `Provenance.redactions`. Otherwise they are held.
+
+### Policy tests
+
+| File | What it covers |
+| --- | --- |
+| `tests/stages.rs` | The pass path and every fail path of each stage G0–G13, through real E2EE. |
+| `tests/properties.rs` | Sanitizer properties, `SafeLabel` properties, LiveSession unreachability (fuzz and source checks), zero peer text in Doorbell and QuietNote (rendered, JSON, and Debug forms, plus hostile deserialization), and frame break-out. |
+| `tests/adversarial.rs` | `corpus/adversarial.json` (181 cases): injection, secret files, credential requests, destructive git and shell, remote execution, privilege, exfiltration, URL schemes, authority claims, relay and tool escalation, and obfuscated variants (zero-width, tag smuggling, Cyrillic homoglyphs, fullwidth, BiDi, ANSI, line continuation). It also covers context gates, 29 benign controls that must be delivered, and replies. It includes the mandatory Bob `.env.production` + `git push --force` worked example, step by step. |
+| `tests/outbound.rs` | Each `evaluate_outbound` path. |
+| `tests/records_limits.rs` | `HeldRecord` tamper detection, `Limits::validate`, and the ledger↔code sync. |
+
+## Known limitations
+
+- **Automaton copies of secrets:** the Aho-Corasick automaton keeps its own internal copy of the live-environment patterns, and that copy cannot be zeroized. The `Zeroizing` buffers cover only the source patterns.
+- **No RFC 9180 test vectors:** the vectors are frozen regression vectors produced by this implementation. Standards conformance is shown by the raw-`hpke` interop test and by `hpke`'s own upstream RFC 9180 known-answer tests, not by vectors copied from the RFC.
+- **No `proptest`:** the property tests use seeded in-repo generators, because adding `proptest` would change the frozen `Cargo.lock` during parallel work packages.

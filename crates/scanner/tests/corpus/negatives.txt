@@ -1,0 +1,2968 @@
+# Code negatives harvested from this repository's own sources (one line per case).
+# Ring 0: Pure (wasm32-unknown-unknown verified)
+"crates/ipc-contract",
+"crates/server-contract",
+# Ring 1: Contracts & Ports
+"crates/platform-api",
+"crates/connector-api",
+# Ring 2: Portable Engine, Adapters, Views, Connectors & Testkits
+"crates/transport-iroh",
+"crates/server-client",
+"crates/connector-host",
+"crates/mock-model",
+"connectors/mcp-baseline",
+"connectors/t3code",
+"connectors/claude-code",
+"connectors/opencode",
+# Ring 3: Peer OS Platform Crates
+"crates/platform-portable",
+"crates/platform-linux",
+"crates/platform-macos",
+"crates/platform-windows",
+# Ring 4: Thin Composition Roots, Server & Tooling
+rust-version = "1.99"
+license = "Apache-2.0"
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+allow_attributes_without_reason = "deny"
+disallowed_types = "deny"
+disallowed_methods = "deny"
+[workspace.dependencies]
+# --- Internal workspace crates ---
+agentchat-brand                  = { path = "crates/brand" }
+agentchat-protocol               = { path = "crates/protocol" }
+agentchat-viewmodel              = { path = "crates/viewmodel" }
+agentchat-ipc-contract           = { path = "crates/ipc-contract" }
+agentchat-server-contract        = { path = "crates/server-contract" }
+agentchat-crypto                 = { path = "crates/crypto" }
+agentchat-scanner                = { path = "crates/scanner" }
+agentchat-policy                 = { path = "crates/policy" }
+agentchat-presenter              = { path = "crates/presenter" }
+agentchat-platform-api           = { path = "crates/platform-api" }
+agentchat-connector-api          = { path = "crates/connector-api" }
+agentchat-ports                  = { path = "crates/ports" }
+agentchat-testkit                = { path = "crates/testkit" }
+agentchat-store                  = { path = "crates/store" }
+agentchat-transport              = { path = "crates/transport" }
+agentchat-transport-iroh         = { path = "crates/transport-iroh" }
+agentchat-server-client          = { path = "crates/server-client" }
+agentchat-engine                 = { path = "crates/engine" }
+agentchat-answering              = { path = "crates/answering" }
+agentchat-connector-host         = { path = "crates/connector-host" }
+agentchat-mock-model             = { path = "crates/mock-model" }
+agentchat-shell                  = { path = "crates/shell" }
+agentchat-platform-portable      = { path = "crates/platform-portable" }
+agentchat-platform-linux         = { path = "crates/platform-linux", default-features = false }
+agentchat-platform-macos         = { path = "crates/platform-macos", default-features = false }
+agentchat-platform-windows       = { path = "crates/platform-windows", default-features = false }
+agentchat-connector-mcp-baseline = { path = "connectors/mcp-baseline" }
+agentchat-connector-herdr        = { path = "connectors/herdr" }
+agentchat-connector-paseo        = { path = "connectors/paseo" }
+agentchat-connector-t3code       = { path = "connectors/t3code" }
+agentchat-connector-claude-code  = { path = "connectors/claude-code" }
+agentchat-connector-codex        = { path = "connectors/codex" }
+agentchat-connector-opencode     = { path = "connectors/opencode" }
+agentchat-connector-acp          = { path = "connectors/acp" }
+# --- External dependencies ---
+serde              = { version = "1", features = ["derive"] }
+serde_json         = "1"
+toml               = "1"
+schemars           = { version = "1.2", features = ["derive"] }
+ts-rs              = { version = "12", features = ["no-serde-warnings"] }
+thiserror          = "2"
+anyhow             = "1"
+async-trait        = "0.1"
+futures-core       = "0.3"
+futures-util       = "0.3"
+tokio              = { version = "1", default-features = false }
+tokio-util         = { version = "0.7", features = ["codec", "rt"] }
+bytes              = "1"
+tracing            = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+ulid               = { version = "3.0.0", default-features = false }
+url                = { version = "2.5", features = ["serde"] }
+semver             = { version = "1", features = ["serde"] }
+base64             = "0.23"
+hex                = "0.4"
+# Crypto (pure RustCrypto/dalek — WASM32 compatible)
+ed25519-dalek     = { version = "3.0.0", default-features = false, features = ["alloc", "zeroize"] }
+hpke              = { version = "0.15.2", default-features = false, features = ["alloc", "x25519", "chacha"] }
+aes-gcm           = { version = "0.11", default-features = false, features = ["alloc", "aes"] }
+chacha20poly1305  = { version = "0.11", default-features = false, features = ["alloc"] }
+hkdf              = "0.13"
+hmac              = "0.13"
+sha2              = { version = "0.11", default-features = false }
+rand_core         = { version = "0.10", default-features = false }
+getrandom         = "0.4"
+zeroize           = { version = "1.9", features = ["derive"] }
+subtle            = "2"
+# Text, scanning & matching
+regex                 = "1.13"
+aho-corasick          = "1.1"
+globset               = "0.4"
+unicode-normalization = "0.1"
+unicode-security      = "0.1"
+strsim                = "0.11"
+# Quarantined I/O, storage, networking, MCP & ACP
+rusqlite                 = { version = "0.43.0", features = ["bundled"] }
+iroh                     = { version = "1.6.0", default-features = false, features = ["tls-ring"] }
+reqwest                  = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
+rustls                   = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-tungstenite        = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+rustls-platform-verifier = "0.7"
+interprocess             = { version = "2.4.11", features = ["tokio"] }
+rmcp                     = { version = "3.12.1", default-features = false, features = ["macros", "server", "transport-io", "schemars"] }
+agent-client-protocol    = "5.7.0"
+axum                     = { version = "0.8", features = ["ws", "json"] }
+laravel-rust             = { version = "0.3.0", default-features = false }
+# Portable platform & CLI helpers
+sysinfo      = { version = "0.40", default-features = false, features = ["system"] }
+etcetera     = "0.11"
+clap         = { version = "4.6", features = ["derive", "env"] }
+ratatui      = { version = "0.30", default-features = false, features = ["crossterm", "all-widgets", "layout-cache", "macros"] }
+crossterm    = "0.29"
+keyring-core = "1.1.0"
+# Linux-ONLY crates (STRICTLY quarantined to crates/platform-linux)
+ksni                              = { version = "0.3.8", default-features = false, features = ["tokio"] }
+zbus                              = { version = "5", default-features = false, features = ["tokio"] }
+zbus-secret-service-keyring-store = { version = "1.0.1", default-features = false, features = ["rt-tokio-crypto-rust"] }
+cargo_metadata = "0.23"
+proptest       = "1.12"
+insta          = { version = "1.49", features = ["json"] }
+tempfile       = "3.27"
+debug = "line-tables-only"
+# Canonical Architecture Boundary & Supply-Chain Policy (Rules A1-A14)
+# SHA-256 of (arch.toml + deny.toml) is pinned in docs/architecture/boundaries.md (Rule A13).
+"x86_64-unknown-linux-gnu",
+"aarch64-apple-darwin",
+"x86_64-pc-windows-msvc",
+daemon_apps = ["agentchat-daemon"]
+desktop_apps = ["agentchat-tray"]
+portable_consumers = [
+"agentchat-platform-linux",
+"agentchat-platform-macos",
+"agentchat-platform-windows",
+# Rule A3: Banned transitively from Ring 0-2 and apps/{server,cli,mcp}
+shared_transitive_prefixes = [
+"zbus-secret-service-keyring-store",
+"objc2-user-notifications",
+# Rule A3 (daemon): No desktop/tray crates in agentchatd
+daemon_transitive_prefixes = [
+# Rule A4: Banned from macOS/Windows target closures of daemon & tray
+linux_only_crates = [
+# Rule A5: Banned as DIRECT dependencies of Ring 0-2 crates and apps/server
+direct_os_bindings = [
+# Rule A14: Banned upstream crates workspace-wide
+banned_workspace_prefixes = [
+banned_workspace_exact = [
+# Rule A6: Forbidden OS tokens in Ring 0-2, platform-portable, apps/{cli,mcp,server}
+forbidden_tokens = [
+"cfg(target_family",
+"tokio::net::windows",
+allowlisted_files = [
+"apps/daemon/src/platform_select.rs",
+"apps/tray/src/platform_select.rs",
+# Rule A7: Heavy dependencies allowed ONLY in the specified workspace packages
+iroh = ["agentchat-transport-iroh"]
+laravel-rust = ["agentchat-server"]
+rusqlite = ["agentchat-store", "agentchat-server"]
+rmcp = ["agentchat-mcp"]
+agent-client-protocol = ["agentchat-connector-acp"]
+ratatui = ["agentchat-cli"]
+crossterm = ["agentchat-cli"]
+ksni = ["agentchat-platform-linux", "agentchat-tray"]
+zbus = ["agentchat-platform-linux", "agentchat-daemon", "agentchat-tray"]
+zbus-secret-service-keyring-store = ["agentchat-platform-linux", "agentchat-daemon"]
+# Rule A8: Strict engine & server isolation
+engine_banned_workspace_deps = [
+"agentchat-transport",
+"agentchat-transport-iroh",
+"agentchat-server-client",
+"agentchat-connector-host",
+"agentchat-answering",
+"agentchat-platform-portable",
+server_allowed_workspace_deps = [
+"agentchat-protocol",
+"agentchat-server-contract",
+# Rule A9: View isolation
+view_banned_workspace_deps = [
+# Rule A10: Ring-0 forbidden direct dependencies and source tokens
+ring0_banned_deps = [
+ring0_forbidden_tokens = [
+# Rule A12: Sole seal_envelope and Link::send call sites (outside tests/ and #[cfg(test)])
+seal_envelope_file = "crates/engine/src/pipeline/outbound.rs"
+link_send_file = "crates/transport/src/router.rs"
+# Rule A14: OSI-permissive allowlist
+"Apache-2.0 WITH LLVM-exception",
+"CDLA-Permissive-2.0",
+scoped_exceptions = [
+{ name = "ksni", allow = ["Unlicense"] },
+#![forbid(unsafe_code)]
+//! Frozen Ring-1 open, hot-patchable Connector API, manifest schema, delivery ladder types,
+//! scrubbed `SpawnPort`, and signed compat feed contracts.
+//! Enforces Law L6 (`Connector::ring` accepts ONLY `Cleared<Doorbell>`, `Connector::note`
+//! accepts ONLY `Cleared<QuietNote>` — zero peer free text ever crosses into live harnesses).
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use agentchat_platform_api::{LocalIpc, Os, Pid, PlatformCapabilities, ProcessInspector};
+use agentchat_policy::{Cleared, Doorbell, QuietNote};
+use agentchat_protocol::Timestamp;
+use async_trait::async_trait;
+use futures_core::Stream;
+use schemars::JsonSchema;
+use semver::{Version, VersionReq};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+pub type BoxStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
+pub const CONNECTOR_MANIFEST_SCHEMA: u16 = 1;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorRole {
+Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+pub enum Capability {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DetectRule {
+require_non_empty: bool,
+path_template: String,
+pub struct RungSpec {
+pub capabilities: BTreeSet<Capability>,
+#[serde(default, skip_serializing_if = "Vec::is_empty")]
+pub supported_oses: Vec<Os>,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UsedSurface {
+pub commands: Vec<String>,
+pub rpc_methods: Vec<String>,
+pub http_routes: Vec<String>,
+pub env_vars: Vec<String>,
+pub struct ConnectorManifest {
+#[schemars(with = "String")]
+pub version: Version,
+pub role: ConnectorRole,
+pub detect: Vec<DetectRule>,
+pub max_capabilities: BTreeSet<Capability>,
+pub rungs: Vec<RungSpec>,
+pub runtime: Runtime,
+pub params: serde_json::Map<String, serde_json::Value>,
+pub used_surface: UsedSurface,
+Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+#[serde(transparent)]
+pub struct NativeSessionId(pub String);
+pub struct ProcessRef {
+pub started_at_ms: u64,
+pub enum SessionState {
+pub struct DetectedSession {
+pub native_id: NativeSessionId,
+pub connector_id: String,
+pub state: SessionState,
+pub process: Option<ProcessRef>,
+pub cwd: Option<PathBuf>,
+pub repo_root: Option<PathBuf>,
+pub harness_version: Option<String>,
+pub metadata: serde_json::Map<String, serde_json::Value>,
+pub struct RingOptions {
+pub timeout_ms: u64,
+impl Default for RingOptions {
+fn default() -> Self {
+mode: RingMode::IdleOrQueue,
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum DeliveryOutcome {
+Delivered { native_turn: Option<String> },
+Refused { state: SessionState },
+pub struct ContextExcerpt {
+pub content: String,
+pub struct SessionContext {
+pub excerpts: Vec<ContextExcerpt>,
+pub truncated: bool,
+pub captured_at: Timestamp,
+pub struct RungProbe {
+pub rung_id: String,
+pub available: bool,
+pub detail: Option<String>,
+pub struct ProbeReport {
+pub rungs: Vec<RungProbe>,
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ConnectorEvent {
+SessionAppeared(DetectedSession),
+native_id: NativeSessionId,
+state: SessionState,
+connector_id: String,
+pub struct IntegrationStep {
+pub description: String,
+pub target_path: Option<PathBuf>,
+pub reversible: bool,
+pub struct IntegrationPlan {
+pub already_configured: bool,
+pub steps: Vec<IntegrationStep>,
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum ConnectorError {
+#[error("connector unavailable: {0}")]
+Unavailable(String),
+#[error("upstream protocol drift detected: {0}")]
+#[error("delivery timed out")]
+#[error("session not found: {0}")]
+SessionNotFound(String),
+#[error("manifest exceeds compiled capability ceiling: {0}")]
+CeilingExceeded(String),
+#[error("invalid connector manifest: {0}")]
+InvalidManifest(String),
+#[error("connector I/O error: {0}")]
+#[error("not yet implemented ({0})")]
+// --- Scrubbed SpawnPort (never shell interpolation, bounded output & timeout) ---
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnRequest {
+pub program: PathBuf,
+pub args: Vec<String>,
+pub env_allowlist: Vec<String>,
+pub extra_env: Vec<(String, String)>,
+pub stdin: Option<Vec<u8>>,
+pub max_stdout_bytes: usize,
+pub struct SpawnOutput {
+pub stdout: Vec<u8>,
+pub stderr: Vec<u8>,
+pub timed_out: bool,
+pub trait SpawnPort: Send + Sync {
+async fn run(&self, request: SpawnRequest) -> Result<SpawnOutput, ConnectorError>;
+pub struct ConnectorEnv {
+pub platform: PlatformCapabilities,
+pub processes: Arc<dyn ProcessInspector>,
+pub ipc: Arc<dyn LocalIpc>,
+pub spawner: Arc<dyn SpawnPort>,
+pub state_dir: PathBuf,
+impl fmt::Debug for ConnectorEnv {
+fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+f.debug_struct("ConnectorEnv")
+.field("platform", &self.platform)
+.field("state_dir", &self.state_dir)
+/// Signed lower-only compatibility feed (Law L8: can ONLY disable/step down broken rungs).
+pub enum CompatAction {
+pub struct CompatEntry {
+pub version_req: VersionReq,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub rung_id: Option<String>,
+pub action: CompatAction,
+pub struct VerifiedCompatFeed {
+pub issued_at: Timestamp,
+pub expires_at: Timestamp,
+pub entries: Vec<CompatEntry>,
+pub trait Connector: Send + Sync {
+fn manifest(&self) -> &ConnectorManifest;
+/// Compiled-in ceiling that manifests/overlays can NEVER exceed (Law L8).
+fn capability_ceiling(&self) -> BTreeSet<Capability>;
+async fn probe(&self) -> Result<ProbeReport, ConnectorError>;
+async fn discover(&self) -> Result<Vec<DetectedSession>, ConnectorError>;
+async fn state(&self, session: &NativeSessionId) -> Result<SessionState, ConnectorError>;
+/// Law L6: accepts ONLY `Cleared<Doorbell>` (zero peer free text).
+session: &NativeSessionId,
+doorbell: Cleared<Doorbell>,
+options: RingOptions,
+) -> Result<DeliveryOutcome, ConnectorError>;
+/// Non-waking next-turn note (zero peer free text).
+note: Cleared<QuietNote>,
+/// Read-only context for Mode 2 `ReadOnlySideHelper`. Never modifies the live session.
+) -> Result<SessionContext, ConnectorError>;
+fn events(&self) -> BoxStream<'static, ConnectorEvent>;
+async fn integration_plan(&self) -> Result<IntegrationPlan, ConnectorError>;
+async fn apply_integration(&self, plan: &IntegrationPlan) -> Result<(), ConnectorError>;
+pub trait ConnectorFactory: Send + Sync {
+fn default_manifest(&self) -> ConnectorManifest;
+manifest: ConnectorManifest,
+) -> Result<Arc<dyn Connector>, ConnectorError>;
+//! Frozen Ring-0 local NDJSON JSON-RPC 2.0 IPC contract & Law L9 capability matrix.
+//! Enforces zero caller-session parameters on all 6 MCP tool request structs (`FindPeerParams`,
+//! `ShareSessionParams`, `AskParams`, `ReplyParams`, `InboxParams`, `TicketStatusParams`).
+use std::collections::BTreeMap;
+use agentchat_policy::OwnerDecision;
+use agentchat_protocol::{
+AnsweringMode, ContentRef, HoldId, Intent, ParticipantId, Provenance, ReasonCode,
+SharedSessionId, TaskId, TaskState, ThreadId, Timestamp,
+use agentchat_viewmodel::{Screen, ViewIntent, ViewSnapshot};
+pub const IPC_VERSION: u16 = 1;
+/// Caller identity class attested by local IPC handshake + OS peer credentials (Law L9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+pub enum ClientKind {
+pub const fn is_human_surface(self) -> bool {
+matches!(self, Self::Shell | Self::View | Self::Popup)
+/// Canonical JSON-RPC method names over local IPC.
+pub enum IpcMethod {
+#[serde(rename = "daemon.hello")]
+#[serde(rename = "daemon.status")]
+#[serde(rename = "view.subscribe")]
+#[serde(rename = "view.dispatch")]
+#[serde(rename = "mcp.find_peer")]
+#[serde(rename = "mcp.share_session")]
+#[serde(rename = "mcp.ask")]
+#[serde(rename = "mcp.reply")]
+#[serde(rename = "mcp.inbox")]
+#[serde(rename = "mcp.status")]
+#[serde(rename = "share.open")]
+#[serde(rename = "share.revoke")]
+#[serde(rename = "share.set_mode")]
+#[serde(rename = "approval.decide")]
+#[serde(rename = "plugin.trust")]
+#[serde(rename = "setup.set_server")]
+#[serde(rename = "setup.start_login")]
+#[serde(rename = "setup.sign_out")]
+#[serde(rename = "hook.event")]
+/// Pure Law L9 capability check matching PLAN.md §4.7.
+pub const fn method_allowed(client: ClientKind, method: IpcMethod, is_tty: bool) -> bool {
+IpcMethod::DaemonHello | IpcMethod::DaemonStatus => true,
+IpcMethod::ViewSubscribe | IpcMethod::ViewDispatch => match client {
+ClientKind::Shell | ClientKind::View | ClientKind::Popup => true,
+ClientKind::Cli => is_tty,
+ClientKind::McpShim | ClientKind::Hook => false,
+IpcMethod::McpFindPeer | IpcMethod::McpAsk | IpcMethod::McpInbox | IpcMethod::McpStatus => {
+matches!(client, ClientKind::McpShim | ClientKind::Cli)
+IpcMethod::McpShareSession => match client {
+ClientKind::McpShim | ClientKind::Shell | ClientKind::View | ClientKind::Popup => true,
+ClientKind::Hook => false,
+IpcMethod::McpReply => match client {
+ClientKind::McpShim | ClientKind::Popup => true,
+ClientKind::Shell | ClientKind::View | ClientKind::Hook => false,
+IpcMethod::ShareOpen | IpcMethod::ShareRevoke => !matches!(client, ClientKind::Hook),
+IpcMethod::ShareSetMode => match client {
+IpcMethod::ApprovalDecide
+| IpcMethod::PluginTrust
+| IpcMethod::SetupSetServer
+| IpcMethod::SetupStartLogin
+| IpcMethod::SetupSignOut => match client {
+IpcMethod::HookEvent => matches!(client, ClientKind::Hook),
+/// Allowlisted environment markers captured by `agentchat-mcp` for `SessionGraph` binding.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ShimContext {
+pub cwd: Option<String>,
+#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+pub markers: BTreeMap<String, String>,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct JsonRpcRequest {
+pub jsonrpc: String,
+#[ts(type = "unknown")]
+pub params: serde_json::Value,
+pub struct JsonRpcError {
+pub message: String,
+#[ts(type = "unknown | null")]
+pub data: Option<serde_json::Value>,
+pub struct JsonRpcResponse {
+pub result: Option<serde_json::Value>,
+pub error: Option<JsonRpcError>,
+pub struct JsonRpcNotification {
+pub struct HelloParams {
+pub client: ClientKind,
+pub ipc_version: u16,
+pub view_contract: Option<u16>,
+pub popup_token: Option<String>,
+pub shim: Option<ShimContext>,
+pub struct HelloResult {
+pub view_contract: u16,
+pub bound_endpoint: Option<String>,
+pub struct DaemonStatusResult {
+pub connected: bool,
+pub server_url: Option<String>,
+pub active_sessions: u32,
+pub pending_holds: u32,
+pub struct ViewSubscribeParams {
+pub screens: Vec<Screen>,
+pub struct ViewDispatchParams {
+pub intent: ViewIntent,
+pub struct ViewSnapshotNotification {
+pub snapshot: ViewSnapshot,
+// --- 6 MCP Tools (ZERO caller-session argument on any param struct — Law L9!) ---
+pub struct FindPeerParams {
+pub struct PeerSummary {
+pub participant: ParticipantId,
+pub display_name: String,
+pub struct FindPeerResult {
+pub peers: Vec<PeerSummary>,
+pub struct ShareSessionParams {
+pub for_participant: Option<ParticipantId>,
+pub title: Option<String>,
+pub mode: Option<AnsweringMode>,
+pub shared_paths: Vec<String>,
+pub ttl_s: Option<u32>,
+pub struct ShareSessionResult {
+pub session: SharedSessionId,
+pub share_url: String,
+pub mode: AnsweringMode,
+pub wakes_by_itself: bool,
+pub struct AskParams {
+#[serde(default = "default_ask_intent")]
+pub thread: Option<ThreadId>,
+pub refs: Vec<ContentRef>,
+pub wait_s: Option<u32>,
+const fn default_ask_intent() -> Intent {
+pub struct AskResult {
+pub thread: ThreadId,
+pub state: TaskState,
+pub reply_text: Option<String>,
+pub provenance: Option<Provenance>,
+pub reason: Option<ReasonCode>,
+pub struct ReplyParams {
+pub struct ReplyResult {
+pub redactions: u32,
+pub struct InboxParams {
+pub limit: Option<u32>,
+pub include_notes: bool,
+pub struct InboxItem {
+pub from_display: String,
+pub framed_text: String,
+pub received_at: Timestamp,
+pub struct InboxResult {
+pub items: Vec<InboxItem>,
+pub struct TicketStatusParams {
+pub struct TicketStatusResult {
+// --- Management / Human Surface / Hook Params ---
+pub struct ShareOpenParams {
+pub struct ShareRevokeParams {
+pub struct ShareSetModeParams {
+pub struct ApprovalDecideParams {
+pub decision: OwnerDecision,
+pub edited_reply: Option<String>,
+pub confirm_code: Option<String>,
+pub struct PluginTrustParams {
+pub publisher: String,
+pub sha256_hex: String,
+pub struct HookEventParams {
+pub harness: String,
+pub payload: serde_json::Value,
+fn mcp_shim_cannot_approve_or_trust_plugins() {
+assert!(!method_allowed(
+ClientKind::McpShim,
+IpcMethod::ApprovalDecide,
+IpcMethod::PluginTrust,
+assert!(method_allowed(
+//! Frozen Ring-1 OS platform abstraction traits, capability flags, narrow
+//! `DaemonPlatform` / `ShellPlatform` bundles, and generic conformance test suite.
+use agentchat_protocol::HoldId;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+pub struct Pid(pub u32);
+pub enum PlatformError {
+#[error("platform capability unsupported: {0}")]
+Unsupported(String),
+#[error("secret store is locked")]
+#[error("permission denied: {0}")]
+PermissionDenied(String),
+#[error("I/O error: {0}")]
+#[error("not found: {0}")]
+#[error("user presence verification cancelled")]
+/// Cross-platform capability flags driving OS-agnostic branching without target-OS conditionals.
+pub struct PlatformCapabilities {
+pub desktop: Option<String>,
+pub has_native_tray: bool,
+pub has_notification_actions: bool,
+/// `true` on Windows (mandatory pipe token!); `false` on Unix.
+pub requires_daemon_claude_hold: bool,
+/// `true` on Linux/macOS; `false` on native Windows.
+pub supports_codex_control_socket: bool,
+/// 108 Linux, 104 macOS, 256 Windows.
+pub max_local_socket_path_bytes: usize,
+// --- 1. AppPaths ---
+pub trait AppPaths: Send + Sync {
+fn config_dir(&self) -> PathBuf;
+fn data_dir(&self) -> PathBuf;
+fn state_dir(&self) -> PathBuf;
+fn cache_dir(&self) -> PathBuf;
+fn runtime_dir(&self) -> PathBuf;
+fn daemon_socket_name(&self) -> String {
+.join("daemon.sock")
+// --- 2. LocalIpc ---
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PeerProcess {
+pub pid: Option<Pid>,
+pub same_user: bool,
+pub trait IpcStream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> IpcStream for T {}
+pub struct IpcConnection {
+pub stream: Box<dyn IpcStream>,
+pub peer: PeerProcess,
+impl fmt::Debug for IpcConnection {
+f.debug_struct("IpcConnection")
+.field("peer", &self.peer)
+pub trait IpcListener: Send + Sync {
+fn endpoint_name(&self) -> &str;
+async fn accept(&self) -> Result<IpcConnection, PlatformError>;
+pub trait LocalIpc: Send + Sync {
+async fn bind(&self, endpoint: &str) -> Result<Box<dyn IpcListener>, PlatformError>;
+async fn connect(&self, endpoint: &str) -> Result<Box<dyn IpcStream>, PlatformError>;
+// --- 3. SecretStore ---
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SecretStoreStatus {
+PlainFileWarning { path: String },
+Unavailable { reason: String },
+pub trait SecretStore: Send + Sync {
+async fn status(&self) -> SecretStoreStatus;
+async fn get(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError>;
+async fn put(&self, key: &str, value: &[u8]) -> Result<(), PlatformError>;
+async fn delete(&self, key: &str) -> Result<(), PlatformError>;
+// --- 4. ProcessInspector ---
+pub struct ProcessInfo {
+pub parent: Option<Pid>,
+pub exe: Option<PathBuf>,
+pub cmdline: Vec<String>,
+pub trait ProcessInspector: Send + Sync {
+fn info(&self, pid: Pid) -> Option<ProcessInfo>;
+fn ancestry(&self, pid: Pid) -> Vec<ProcessInfo>;
+fn list_processes(&self) -> Vec<ProcessInfo>;
+/// Extracts ONLY caller-allowlisted env variable names (never full `env::vars()`).
+fn env_vars(&self, pid: Pid, allowlist: &[&str]) -> Vec<(String, Zeroizing<String>)>;
+// --- 5. Sandbox ---
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SandboxStrength {
+pub struct SandboxedCommand {
+pub env: Vec<(String, String)>,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxPolicy {
+pub ro_binds: Vec<PathBuf>,
+pub rw_binds: Vec<PathBuf>,
+pub allow_network: bool,
+pub tmpfs_home: bool,
+pub trait Sandbox: Send + Sync {
+fn strength(&self) -> SandboxStrength;
+command: SandboxedCommand,
+policy: &SandboxPolicy,
+) -> Result<SandboxedCommand, PlatformError>;
+// --- 6. TrayHost ---
+pub enum TrayMenuItem {
+items: Vec<TrayMenuItem>,
+pub struct TrayModel {
+pub tooltip: String,
+pub items: Vec<TrayMenuItem>,
+pub enum TrayEvent {
+MenuAction { id: String },
+pub trait TrayHost: Send + Sync {
+events: mpsc::Sender<TrayEvent>,
+) -> Result<(), PlatformError>;
+async fn apply(&self, model: TrayModel) -> Result<(), PlatformError>;
+async fn stop(&self) -> Result<(), PlatformError>;
+// --- 7. Notifier ---
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifierCapabilities {
+pub persistence: bool,
+pub struct NotificationAction {
+pub struct Notification {
+pub actions: Vec<NotificationAction>,
+pub enum NotificationEvent {
+ActionInvoked { key: String, action_id: String },
+Closed { key: String },
+pub trait Notifier: Send + Sync {
+async fn capabilities(&self) -> NotifierCapabilities;
+async fn start(&self, events: mpsc::Sender<NotificationEvent>) -> Result<(), PlatformError>;
+async fn show(&self, notification: Notification) -> Result<(), PlatformError>;
+async fn dismiss(&self, key: &str) -> Result<(), PlatformError>;
+// --- 8. SurfaceLauncher ---
+#[serde(tag = "surface", rename_all = "snake_case")]
+pub enum SurfaceRequest {
+Approval { hold: HoldId, token_path: PathBuf },
+Web { url: String },
+pub trait SurfaceLauncher: Send + Sync {
+async fn open(&self, request: SurfaceRequest) -> Result<(), PlatformError>;
+// --- 9. Lifecycle ---
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutostartStatus {
+pub trait Lifecycle: Send + Sync {
+async fn autostart_status(&self) -> Result<AutostartStatus, PlatformError>;
+async fn set_autostart(&self, enabled: bool) -> Result<(), PlatformError>;
+async fn register_url_scheme(&self, scheme: &str) -> Result<(), PlatformError>;
+async fn survives_logout(&self) -> bool;
+// --- 10. UserPresence ---
+pub struct PresenceProof {
+pub trait UserPresence: Send + Sync {
+async fn available(&self) -> bool;
+async fn verify(&self, reason: &str) -> Result<PresenceProof, PlatformError>;
+// --- Narrow Bundles (Rule A2 / Law L1) ---
+/// What `apps/daemon` receives — ZERO desktop/tray dependencies.
+pub struct DaemonPlatform {
+pub caps: PlatformCapabilities,
+pub paths: Arc<dyn AppPaths>,
+pub secrets: Arc<dyn SecretStore>,
+pub sandbox: Arc<dyn Sandbox>,
+pub lifecycle: Arc<dyn Lifecycle>,
+pub presence: Arc<dyn UserPresence>,
+impl fmt::Debug for DaemonPlatform {
+f.debug_struct("DaemonPlatform")
+.field("caps", &self.caps)
+/// What `apps/tray` receives — desktop shell over local IPC.
+pub struct ShellPlatform {
+pub tray: Arc<dyn TrayHost>,
+pub notifier: Arc<dyn Notifier>,
+pub surfaces: Arc<dyn SurfaceLauncher>,
+impl fmt::Debug for ShellPlatform {
+f.debug_struct("ShellPlatform")
+#[cfg(feature = "conformance")]
+pub mod conformance {
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+#[derive(Clone, Debug)]
+pub struct Expectations {
+pub require_native_tray: bool,
+pub require_notifications: bool,
+pub require_sandbox: SandboxStrength,
+pub ipc_endpoint: String,
+pub fn headless(ipc_endpoint: impl Into<String>) -> Self {
+require_native_tray: false,
+require_notifications: false,
+require_sandbox: SandboxStrength::None,
+ipc_endpoint: ipc_endpoint.into(),
+pub async fn daemon_platform_conforms(
+platform: &DaemonPlatform,
+) -> Result<(), String> {
+let sock_name = platform.paths.daemon_socket_name();
+if sock_name.len() > platform.caps.max_local_socket_path_bytes {
+"daemon socket path length {} exceeds OS cap {}",
+platform.caps.max_local_socket_path_bytes
+if platform.sandbox.strength() < exp.require_sandbox {
+"sandbox strength {:?} below required {:?}",
+platform.sandbox.strength(),
+// SecretStore round-trip
+let key = "agentchat_conformance_probe";
+.put(key, b"conformance-secret-value")
+.map_err(|e| format!("secrets.put failed: {e}"))?;
+.map_err(|e| format!("secrets.get failed: {e}"))?;
+if got.as_deref().map(Vec::as_slice) != Some(b"conformance-secret-value".as_slice()) {
+return Err("secrets.get did not return stored value".to_string());
+.map_err(|e| format!("secrets.delete failed: {e}"))?;
+// LocalIpc bind/connect/echo round-trip
+let listener = platform
+.bind(&exp.ipc_endpoint)
+.map_err(|e| format!("ipc.bind failed: {e}"))?;
+let endpoint = listener.endpoint_name().to_string();
+let ipc_client = Arc::clone(&platform.ipc);
+let client_fut = async move {
+let mut stream = ipc_client
+.map_err(|e| format!("ipc.connect failed: {e}"))?;
+.map_err(|e| format!("ipc write failed: {e}"))?;
+.map_err(|e| format!("ipc flush failed: {e}"))?;
+let mut buf = [0u8; 4];
+.read_exact(&mut buf)
+.map_err(|e| format!("ipc read failed: {e}"))?;
+if &buf != b"pong" {
+return Err("unexpected IPC echo response".to_string());
+Ok::<(), String>(())
+let server_fut = async move {
+let mut conn = listener
+.map_err(|e| format!("ipc.accept failed: {e}"))?;
+if !conn.peer.same_user {
+return Err("expected same_user == true on local IPC connection".to_string());
+.map_err(|e| format!("server read failed: {e}"))?;
+if &buf != b"ping" {
+return Err("unexpected IPC request bytes".to_string());
+.map_err(|e| format!("server write failed: {e}"))?;
+.map_err(|e| format!("server flush failed: {e}"))?;
+let (s_res, c_res) = tokio::join!(server_fut, client_fut);
+pub async fn shell_platform_conforms(
+platform: &ShellPlatform,
+if exp.require_native_tray && !platform.caps.has_native_tray {
+return Err("expected native tray capability".to_string());
+let (tray_tx, _tray_rx) = mpsc::channel(8);
+let start_res = platform
+icon: TrayIcon::Idle,
+tooltip: "agent-chat conformance".to_string(),
+items: vec![TrayMenuItem::Header {
+label: "Ready".to_string(),
+if exp.require_native_tray {
+start_res.map_err(|e| format!("tray.start failed: {e}"))?;
+.map_err(|e| format!("tray.stop failed: {e}"))?;
+if exp.require_notifications {
+let (notif_tx, _notif_rx) = mpsc::channel(8);
+.map_err(|e| format!("notifier.start failed: {e}"))?;
+.show(Notification {
+key: "conformance".to_string(),
+title: "Conformance".to_string(),
+body: "Test notification".to_string(),
+actions: Vec::new(),
+.map_err(|e| format!("notifier.show failed: {e}"))?;
+.dismiss("conformance")
+.map_err(|e| format!("notifier.dismiss failed: {e}"))?;
+//! Frozen Ring-1 hexagonal ports consumed exclusively by `agentchat-engine` (Law L4) and
+//! implemented by Ring-2 adapters (`store`, `transport`, `transport-iroh`, `server-client`,
+//! `connector-host`, `answering`, and `testkit` doubles).
+use agentchat_connector_api::{
+BoxStream, ConnectorError, DeliveryOutcome, RingMode, SessionContext, VerifiedCompatFeed,
+use agentchat_ipc_contract::ShimContext;
+use agentchat_platform_api::Pid;
+use agentchat_policy::{
+Cleared, Doorbell, GrantSnapshot, HeldRecord, HoldReason, InboundDelivery, OutboundMessage,
+AnsweringMode, ContentRef, DeviceAddr, DeviceId, DevicePublicKeys, EnvelopeId, GrantId, HoldId,
+Intent, NoteId, ParticipantId, ReasonCode, SealedEnvelope, ShareId, SharedSessionId, TaskId,
+TaskState, Timestamp, TrustLevel,
+use agentchat_server_contract::{
+ActivityEventDto, CreateShareRequest, DeviceLoginPollRequest, DeviceLoginPollResponse,
+DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord, DirectoryParticipant,
+PeerPresence, PresenceUpdate, RedeemShareRequest, RedeemShareResponse, ServerInfo,
+SettingRequestDto, ShareRecord, SignedConnectorFeedDto, UpdateDeviceKeysRequest,
+// --- Clock & Entropy ---
+pub trait Clock: Send + Sync {
+fn now(&self) -> Timestamp;
+pub trait Entropy: Send + Sync {
+fn fill(&self, dst: &mut [u8]);
+// --- Transport Link ---
+pub enum Reachability {
+pub enum Disposition {
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AckToken {
+pub envelope_id: EnvelopeId,
+pub struct Incoming {
+pub envelope: SealedEnvelope,
+pub received_via: LinkKind,
+pub enum LinkError {
+#[error("peer unreachable: {0}")]
+Unreachable(String),
+#[error("connection timed out")]
+#[error("peer rejected envelope: {0:?}")]
+Rejected(ReasonCode),
+#[error("transport I/O error: {0}")]
+pub trait Link: Send + Sync {
+fn kind(&self) -> LinkKind;
+async fn reachability(&self, peer: &DeviceAddr) -> Reachability;
+envelope: &SealedEnvelope,
+) -> Result<Disposition, LinkError>;
+fn incoming(&self) -> BoxStream<'static, Incoming>;
+async fn ack(&self, token: AckToken) -> Result<(), LinkError>;
+async fn update_peer_candidates(
+transport_key: Option<&[u8]>,
+candidates: &[String],
+) -> Result<(), LinkError>;
+// --- Endpoints (SessionGraph + ConnectorHost) ---
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EndpointId(pub String);
+pub struct EndpointSummary {
+pub runs_in: String,
+pub trait Endpoints: Send + Sync {
+async fn list(&self) -> Vec<EndpointSummary>;
+async fn bind_client(&self, peer: Option<Pid>, shim: &ShimContext) -> Option<EndpointId>;
+endpoint: &EndpointId,
+async fn apply_compat_feed(&self, feed: &VerifiedCompatFeed) -> Result<(), ConnectorError>;
+fn changes(&self) -> BoxStream<'static, EndpointId>;
+// --- Directory (Server Control Plane REST Client) ---
+pub enum DirectoryError {
+#[error("unauthorized")]
+#[error("forbidden: {0}")]
+#[error("validation failed: {0}")]
+#[error("network error: {0}")]
+pub trait Directory: Send + Sync {
+async fn server_info(&self) -> Result<ServerInfo, DirectoryError>;
+async fn start_device_login(
+req: &DeviceLoginStartRequest,
+) -> Result<DeviceLoginStartResponse, DirectoryError>;
+async fn poll_device_login(
+req: &DeviceLoginPollRequest,
+) -> Result<DeviceLoginPollResponse, DirectoryError>;
+async fn update_device_keys(&self, req: &UpdateDeviceKeysRequest)
+-> Result<(), DirectoryError>;
+async fn find_participants(
+) -> Result<Vec<DirectoryParticipant>, DirectoryError>;
+participant: &ParticipantId,
+) -> Result<Vec<DeviceRecord>, DirectoryError>;
+async fn create_share(&self, req: &CreateShareRequest) -> Result<ShareRecord, DirectoryError>;
+async fn get_share(&self, share: &ShareId) -> Result<ShareRecord, DirectoryError>;
+async fn redeem_share(
+req: &RedeemShareRequest,
+) -> Result<RedeemShareResponse, DirectoryError>;
+async fn revoke_share(&self, share: &ShareId) -> Result<(), DirectoryError>;
+async fn publish_presence(&self, update: &PresenceUpdate) -> Result<(), DirectoryError>;
+async fn fetch_presence(
+) -> Result<Vec<PeerPresence>, DirectoryError>;
+async fn fetch_setting_requests(&self) -> Result<Vec<SettingRequestDto>, DirectoryError>;
+async fn ack_setting_request(&self, id: &str, accepted: bool) -> Result<(), DirectoryError>;
+async fn post_activity_meta(&self, event: &ActivityEventDto) -> Result<(), DirectoryError>;
+async fn fetch_connector_feed(&self) -> Result<Option<SignedConnectorFeedDto>, DirectoryError>;
+// --- Local Durable Store ---
+pub enum OutboxState {
+pub struct OutboxRecord {
+pub sealed: SealedEnvelope,
+pub state: OutboxState,
+pub next_retry_at: Timestamp,
+pub struct RingAttemptId(pub String);
+pub enum RingAttemptStatus {
+pub struct RingAttemptRecord {
+pub id: RingAttemptId,
+pub endpoint: EndpointId,
+pub status: RingAttemptStatus,
+pub started_at: Timestamp,
+pub struct PinnedPeerDevice {
+pub addr: DeviceAddr,
+pub keys: DevicePublicKeys,
+pub trust: TrustLevel,
+pub struct ReceivedShareRecord {
+pub owner: DeviceAddr,
+pub owner_display: String,
+pub created_at: Timestamp,
+pub struct SharedSessionRecord {
+pub id: SharedSessionId,
+pub binding_generation: u32,
+pub struct SharedNote {
+pub struct GrantCreate {
+pub grantee_devices: Vec<DeviceAddr>,
+pub intents: BTreeSet<Intent>,
+pub expires_at: Option<Timestamp>,
+pub enum StoreError {
+#[error("storage I/O error: {0}")]
+#[error("encryption or integrity failure: {0}")]
+#[error("audit hash-chain tampered at seq {seq}")]
+AuditTampered { seq: u64 },
+pub trait Store: Send + Sync {
+async fn outbox_reserve(
+message: Cleared<OutboundMessage>,
+sealed: &SealedEnvelope,
+expires_at: Timestamp,
+) -> Result<(), StoreError>;
+async fn outbox_set(
+next_retry_at: Timestamp,
+async fn outbox_due(&self, now: Timestamp) -> Result<Vec<OutboxRecord>, StoreError>;
+async fn inbox_accept(
+envelope_id: &EnvelopeId,
+) -> Result<Accepted, StoreError>;
+async fn begin_ring_attempt(
+) -> Result<RingAttemptId, StoreError>;
+async fn finish_ring_attempt(
+attempt: &RingAttemptId,
+status: RingAttemptStatus,
+async fn incomplete_ring_attempts(&self) -> Result<Vec<RingAttemptRecord>, StoreError>;
+async fn put_pinned_device(&self, peer: &PinnedPeerDevice) -> Result<(), StoreError>;
+async fn get_pinned_device(
+) -> Result<Option<PinnedPeerDevice>, StoreError>;
+async fn put_shared_session(&self, session: &SharedSessionRecord) -> Result<(), StoreError>;
+async fn get_shared_session(
+id: &SharedSessionId,
+) -> Result<Option<SharedSessionRecord>, StoreError>;
+async fn list_shared_sessions(&self) -> Result<Vec<SharedSessionRecord>, StoreError>;
+async fn grant(&self, id: &GrantId) -> Result<Option<GrantSnapshot>, StoreError>;
+async fn put_grant(&self, grant: &GrantSnapshot) -> Result<(), StoreError>;
+async fn revoke_grant(&self, id: &GrantId) -> Result<(), StoreError>;
+session: &SharedSessionId,
+mode: AnsweringMode,
+) -> Result<u32, StoreError>;
+async fn put_received_share(&self, share: &ReceivedShareRecord) -> Result<(), StoreError>;
+async fn list_received_shares(&self) -> Result<Vec<ReceivedShareRecord>, StoreError>;
+async fn hold_put(&self, id: &HoldId, record: &HeldRecord) -> Result<(), StoreError>;
+async fn hold_take(&self, id: &HoldId) -> Result<Option<HeldRecord>, StoreError>;
+async fn hold_list(&self) -> Result<Vec<(HoldId, HeldRecord)>, StoreError>;
+reason: Option<ReasonCode>,
+reply_text: Option<&str>,
+) -> Result<Option<(TaskState, Option<ReasonCode>, Option<String>)>, StoreError>;
+async fn publish_note(&self, note: &SharedNote) -> Result<(), StoreError>;
+async fn notes_for_share(
+) -> Result<Vec<SharedNote>, StoreError>;
+async fn audit_append(&self, receipt: &Receipt) -> Result<[u8; 32], StoreError>;
+async fn verify_audit_chain(&self) -> Result<u64, StoreError>;
+// --- Dual Answering Engine Ports ---
+#[serde(tag = "readiness", rename_all = "snake_case")]
+pub enum Readiness {
+Degraded { reason: String },
+pub struct RepoFile {
+pub rel_path: String,
+pub struct GrepMatch {
+pub excerpt: String,
+pub enum AnswerError {
+#[error("worker runtime unavailable: {0}")]
+#[error("sandbox strength insufficient for worker: {0}")]
+InsufficientSandbox(String),
+#[error("repository access denied: {0}")]
+#[error("inference error: {0}")]
+pub trait RepoReader: Send + Sync {
+async fn list(&self) -> Result<Vec<String>, AnswerError>;
+start_line: Option<u32>,
+end_line: Option<u32>,
+) -> Result<RepoFile, AnswerError>;
+async fn grep(&self, query: &str, max_matches: usize) -> Result<Vec<GrepMatch>, AnswerError>;
+pub struct AnswerScope<'a> {
+pub session: &'a SharedSessionRecord,
+pub repo: Arc<dyn RepoReader>,
+pub notes: &'a [SharedNote],
+pub session_context: Option<&'a SessionContext>,
+pub max_tool_calls: u16,
+impl fmt::Debug for AnswerScope<'_> {
+f.debug_struct("AnswerScope")
+.field("session", &self.session.id)
+.field("notes", &self.notes.len())
+.field("has_context", &self.session_context.is_some())
+.field("max_tool_calls", &self.max_tool_calls)
+pub enum AnswerOutcome {
+sources: Vec<ContentRef>,
+emit_quiet_note: bool,
+partial: Option<String>,
+pub trait Answerer: Send + Sync {
+fn mode(&self) -> AnsweringMode;
+async fn readiness(&self) -> Readiness;
+delivery: &Cleared<InboundDelivery>,
+scope: AnswerScope<'_>,
+) -> Result<AnswerOutcome, AnswerError>;
+pub struct WorkerJob {
+pub system_prompt: String,
+pub user_prompt: String,
+pub allow_read_tools: bool,
+pub struct WorkerOutput {
+pub answer_text: String,
+pub needs_owner: bool,
+pub sources: Vec<ContentRef>,
+pub tool_calls_used: u16,
+pub trait WorkerRuntime: Send + Sync {
+fn id(&self) -> &str;
+repo: Option<Arc<dyn RepoReader>>,
+) -> Result<WorkerOutput, AnswerError>;
+/// Optional helper alias for consistent `DeviceId` re-export across ports consumers.
+pub type LocalDeviceId = DeviceId;
+//! Frozen Ring-0 wire protocol types, prefixed Crockford-ULID identifiers, A2A-aligned
+//! envelopes, answering modes, share links, and tighten-only repository policy types.
+use core::str::FromStr;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+pub const PROTOCOL_VERSION: u16 = 1;
+/// Frozen wire domain strings — NEVER tied to `brand.toml` so rebranding never breaks signatures.
+pub const WIRE_DOMAIN: &[u8] = b"agentchat/v1";
+pub const LAN_ALPN_V1: &[u8] = b"agentchat/lan/1";
+#[error("expected prefix `{expected}_`, got `{actual}`")]
+expected: &'static str,
+#[error("invalid Crockford ULID payload in `{value}`")]
+InvalidUlid { value: String },
+macro_rules! define_prefixed_id {
+($name:ident, $prefix:literal, $doc:literal) => {
+#[serde(try_from = "String", into = "String")]
+#[ts(type = "string")]
+pub struct $name(String);
+pub const PREFIX: &'static str = $prefix;
+pub fn parse(raw: &str) -> Result<Self, IdError> {
+let Some((prefix, rest)) = raw.split_once('_') else {
+return Err(IdError::WrongPrefix {
+expected: Self::PREFIX,
+actual: raw.to_string(),
+if prefix != Self::PREFIX {
+if rest.len() != 26 || !rest.is_ascii() {
+return Err(IdError::InvalidUlid {
+value: raw.to_string(),
+let parsed = Ulid::from_string(rest).map_err(|_| IdError::InvalidUlid {
+Ok(Self::from_ulid(parsed))
+pub fn from_ulid(id: Ulid) -> Self {
+Self(format!("{}_{}", Self::PREFIX, id))
+pub fn from_timestamp_and_random(timestamp_ms: u64, random_bytes: [u8; 10]) -> Self {
+let mut wide = [0u8; 16];
+wide[6..16].copy_from_slice(&random_bytes);
+let random = u128::from_be_bytes(wide);
+Self::from_ulid(Ulid::from_parts(timestamp_ms, random))
+pub fn as_str(&self) -> &str {
+pub fn ulid(&self) -> Ulid {
+let rest = self.0.split_once('_').map_or("", |(_, suffix)| suffix);
+Ulid::from_string(rest).unwrap_or(Ulid::nil())
+impl AsRef<str> for $name {
+fn as_ref(&self) -> &str {
+impl fmt::Display for $name {
+f.write_str(&self.0)
+impl FromStr for $name {
+fn from_str(s: &str) -> Result<Self, Self::Err> {
+impl TryFrom<String> for $name {
+type Error = IdError;
+fn try_from(value: String) -> Result<Self, Self::Error> {
+impl TryFrom<&str> for $name {
+fn try_from(value: &str) -> Result<Self, Self::Error> {
+impl From<$name> for String {
+fn from(value: $name) -> Self {
+define_prefixed_id!(ParticipantId, "pt", "Participant identifier (`pt_<ULID>`).");
+define_prefixed_id!(DeviceId, "dv", "Device identifier (`dv_<ULID>`).");
+define_prefixed_id!(
+"Explicitly shared session identifier (`ss_<ULID>`)."
+define_prefixed_id!(GrantId, "gr", "Peer grant identifier (`gr_<ULID>`).");
+define_prefixed_id!(ShareId, "sh", "Share link identifier (`sh_<ULID>`).");
+"Conversation thread identifier (`th_<ULID>`, A2A contextId)."
+"Asynchronous ticket identifier (`tk_<ULID>`, A2A Task.id)."
+"Wire envelope identifier (`env_<ULID>`)."
+"Owner approval hold identifier (`hd_<ULID>`)."
+"Published shared note identifier (`nt_<ULID>`)."
+"Rotatable HPKE KEM key identifier (`kem_<ULID>`)."
+/// UTC milliseconds since Unix epoch.
+#[ts(type = "number")]
+pub struct Timestamp(pub u64);
+pub const fn as_millis(self) -> u64 {
+pub const fn saturating_add_secs(self, secs: u64) -> Self {
+Self(self.0.saturating_add(secs.saturating_mul(1_000)))
+pub const fn saturating_sub_secs(self, secs: u64) -> Self {
+Self(self.0.saturating_sub(secs.saturating_mul(1_000)))
+Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, TS,
+pub struct DeviceAddr {
+pub device: DeviceId,
+#[error("invalid base64url bytes: {0}")]
+pub struct B64Error(String);
+/// Unpadded base64url bytes in JSON; `Debug` prints byte length only.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+pub struct B64(pub Vec<u8>);
+pub fn as_bytes(&self) -> &[u8] {
+pub fn encode(&self) -> String {
+URL_SAFE_NO_PAD.encode(&self.0)
+pub fn decode(raw: &str) -> Result<Self, B64Error> {
+.map_err(|err| B64Error(err.to_string()))
+impl fmt::Debug for B64 {
+write!(f, "B64({}B)", self.0.len())
+impl TryFrom<String> for B64 {
+type Error = B64Error;
+Self::decode(&value)
+impl From<B64> for String {
+fn from(value: B64) -> Self {
+impl From<Vec<u8>> for B64 {
+fn from(value: Vec<u8>) -> Self {
+pub enum CipherSuite {
+#[serde(rename = "x25519-hkdfsha256-chacha20poly1305")]
+#[serde(rename = "xwing-sha256-chacha20poly1305")]
+pub const fn domain_tag(self) -> &'static [u8] {
+Self::X25519ChaCha20 => b"x25519-hkdfsha256-chacha20poly1305",
+Self::XWingChaCha20 => b"xwing-sha256-chacha20poly1305",
+/// Routing header visible to relay and LAN peers. Serialized ONCE by sender into
+/// `SealedEnvelope.hdr`; those exact bytes are bound as HPKE AEAD AAD and signed by Ed25519.
+#[serde(deny_unknown_fields)]
+pub struct EnvelopeHeader {
+pub from: DeviceAddr,
+pub to_kem_key: KemKeyId,
+pub sent_at: Timestamp,
+pub suite: CipherSuite,
+/// Outer wire unit carried identically over iroh LAN QUIC, raw WebSocket relay, SSE, and mailbox.
+pub struct SealedEnvelope {
+/// Plaintext payload (A2A v1.0 aligned). Exists ONLY on the two endpoint devices.
+pub struct EnvelopeBody {
+pub target: Option<SharedSessionId>,
+Status(StatusUpdate),
+Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, TS,
+pub struct Request {
+pub provenance: Provenance,
+pub struct Provenance {
+pub answered_by: AnsweredBy,
+pub as_of: Timestamp,
+pub enum AnsweredBy {
+/// `Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).
+pub enum AnsweringMode {
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentRef {
+remote_hash: String,
+lines: Option<(u32, u32)>,
+pub enum TaskState {
+pub struct StatusUpdate {
+/// Deliberately coarse to eliminate existence oracles.
+pub enum ReasonCode {
+#[serde(tag = "control", rename_all = "snake_case")]
+device_keys: DevicePublicKeys,
+session: SharedSessionId,
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DevicePublicKeys {
+pub kem_key_id: KemKeyId,
+pub kem_cert_sig: B64,
+pub kem_not_after: Timestamp,
+pub enum ShareRole {
+/// Plaintext descriptor sealed with AES-256-GCM under `k_desc` for WebCrypto browser landing card.
+pub struct ShareDescriptor {
+pub session_label: String,
+pub answering_hint: AnsweringMode,
+pub enum TrustLevel {
+/// Tighten-only local repository policy (`.agentchat/policy.toml`, Law L8).
+pub struct RepoPolicy {
+pub max_mode: Option<AnsweringMode>,
+pub extra_denied_globs: Vec<String>,
+pub disable_auto_answer: bool,
+pub enum ShareLinkError {
+#[error("invalid share link URL: {0}")]
+#[error("missing share identifier in URL")]
+#[error("invalid share identifier: {0}")]
+InvalidShareId(#[from] IdError),
+#[error("missing #fragment parameters")]
+#[error("unsupported share link version `{0}`")]
+UnsupportedVersion(String),
+#[error("invalid 32-byte link secret in #fragment")]
+/// `https://<server>/s/<share_id>#v=1&k=<base64url-32B-secret>`
+/// `Debug` impl ALWAYS redacts `secret`.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct ShareLink {
+pub secret: [u8; 32],
+impl fmt::Debug for ShareLink {
+f.debug_struct("ShareLink")
+.field("server", &self.server)
+.field("share", &self.share)
+.field("secret", &"[REDACTED]")
+pub fn to_https_url(&self) -> String {
+let base = self.server.trim_end_matches('/');
+let k = URL_SAFE_NO_PAD.encode(self.secret);
+format!("{base}/s/{}#v=1&k={k}", self.share)
+pub fn parse_url(raw: &str) -> Result<Self, ShareLinkError> {
+let parsed = Url::parse(raw).map_err(|err| ShareLinkError::InvalidUrl(err.to_string()))?;
+let fragment = parsed.fragment().ok_or(ShareLinkError::MissingFragment)?;
+let mut version: Option<&str> = None;
+let mut secret_b64: Option<&str> = None;
+for pair in fragment.split('&') {
+if let Some((k, v)) = pair.split_once('=') {
+"v" => version = Some(v),
+"k" => secret_b64 = Some(v),
+Some(other) => return Err(ShareLinkError::UnsupportedVersion(other.to_string())),
+None => return Err(ShareLinkError::UnsupportedVersion(String::new())),
+let secret_bytes = URL_SAFE_NO_PAD
+.decode(secret_b64.ok_or(ShareLinkError::InvalidSecret)?)
+.map_err(|_| ShareLinkError::InvalidSecret)?;
+let secret: [u8; 32] = secret_bytes
+let (server, share_str) = if parsed.scheme() == "http" || parsed.scheme() == "https" {
+let origin = parsed.origin().ascii_serialization();
+let mut segments = parsed
+.ok_or(ShareLinkError::MissingShareId)?;
+let first = segments.next().ok_or(ShareLinkError::MissingShareId)?;
+let second = segments.next().ok_or(ShareLinkError::MissingShareId)?;
+return Err(ShareLinkError::MissingShareId);
+(origin, second.to_string())
+// Custom scheme: `<scheme>://open?server=<origin>&share=<sh_...>#v=1&k=...`
+let mut server_q: Option<String> = None;
+let mut share_q: Option<String> = None;
+for (k, v) in parsed.query_pairs() {
+"server" => server_q = Some(v.into_owned()),
+"share" => share_q = Some(v.into_owned()),
+let server = server_q.ok_or_else(|| {
+ShareLinkError::InvalidUrl("missing `server` query parameter".to_string())
+let share = share_q.ok_or(ShareLinkError::MissingShareId)?;
+let share = ShareId::parse(&share_str)?;
+fn prefixed_ulid_roundtrip_and_rejection() {
+let id = ShareId::from_timestamp_and_random(1_700_000_000_000, [7u8; 10]);
+assert!(id.as_str().starts_with("sh_"));
+let reparsed = ShareId::parse(id.as_str()).unwrap();
+assert_eq!(id, reparsed);
+let wrong_prefix = ParticipantId::parse(id.as_str());
+assert!(matches!(wrong_prefix, Err(IdError::WrongPrefix { .. })));
+let bad_ulid = ShareId::parse("sh_notavalidulid");
+assert!(matches!(bad_ulid, Err(IdError::InvalidUlid { .. })));
+fn share_link_roundtrip_and_debug_redaction() {
+let share = ShareId::from_timestamp_and_random(1_700_000_000_000, [42u8; 10]);
+let link = ShareLink {
+server: "https://chat.example.com".to_string(),
+share: share.clone(),
+let url = link.to_https_url();
+assert!(url.contains("#v=1&k="));
+let parsed = ShareLink::parse_url(&url).unwrap();
+assert_eq!(parsed, link);
+let dbg = format!("{link:?}");
+assert!(dbg.contains("[REDACTED]"));
+assert!(!dbg.contains("171"));
+let custom = format!(
+"agentchat://open?server=https%3A%2F%2Fchat.example.com&share={share}#v=1&k={}",
+URL_SAFE_NO_PAD.encode([0xAB; 32])
+let parsed_custom = ShareLink::parse_url(&custom).unwrap();
+assert_eq!(parsed_custom, link);
+fn answering_mode_privilege_order() {
+assert!(AnsweringMode::AskMeFirst < AnsweringMode::SharedContextOnly);
+assert!(AnsweringMode::SharedContextOnly < AnsweringMode::ReadOnlySideHelper);
+//! Frozen Ring-0 control-plane REST, raw WebSocket relay, SSE fallback, and Inertia web prop
+//! contracts shared by `apps/server` (WP-6) and `crates/server-client` (WP-2).
+//! Enforces Law L7 (Server Blindness): zero message plaintext or `#fragment` secret fields.
+AnsweringMode, B64, DeviceId, DevicePublicKeys, EnvelopeId, GrantId, ParticipantId, ReasonCode,
+SealedEnvelope, ShareId, SharedSessionId, Timestamp,
+pub const SERVER_API_VERSION: u16 = 1;
+pub struct ServerInfo {
+pub api_version: u16,
+pub product_name: String,
+pub server_signing_key: B64,
+pub supports_ws_relay: bool,
+pub supports_sse_fallback: bool,
+pub max_envelope_bytes: u32,
+pub mailbox_ttl_s: u32,
+pub struct DeviceLoginStartRequest {
+pub device_name: String,
+pub device_keys: DevicePublicKeys,
+pub struct DeviceLoginStartResponse {
+pub device_code: String,
+pub user_code: String,
+pub verification_uri: String,
+pub expires_in_s: u32,
+pub interval_s: u32,
+pub struct DeviceLoginPollRequest {
+pub enum DeviceLoginPollResponse {
+participant: ParticipantId,
+display_name: String,
+bearer_token: String,
+pub struct DirectoryParticipant {
+pub id: ParticipantId,
+pub devices: Vec<DeviceRecord>,
+pub struct DeviceRecord {
+pub transport_key: Option<B64>,
+pub direct_candidates: Vec<String>,
+pub last_seen_at: Timestamp,
+pub struct UpdateDeviceKeysRequest {
+pub struct SharePublicMeta {
+pub harness: Option<String>,
+/// Carries sealed descriptor + `SHA-256(t_redeem)` verifier; NEVER carries `#fragment` secret `k`.
+pub struct CreateShareRequest {
+pub shared_session: SharedSessionId,
+pub answering_mode: AnsweringMode,
+pub grantee: Option<ParticipantId>,
+pub sealed_descriptor: B64,
+pub redeem_verifier: B64,
+pub max_redemptions: u32,
+pub public_meta: SharePublicMeta,
+pub struct RedeemShareRequest {
+pub redeem_token: B64,
+pub struct ShareRecord {
+pub owner: ParticipantId,
+pub owner_device: DeviceId,
+pub owner_keys: DevicePublicKeys,
+pub struct RedeemShareResponse {
+pub share: ShareRecord,
+pub grant_id: GrantId,
+pub struct ShareDescriptorResponse {
+pub struct PresenceUpdate {
+pub struct PeerPresence {
+pub updated_at: Timestamp,
+pub struct MailboxPostRequest {
+pub enum MailboxPostOutcome {
+Accepted { id: EnvelopeId, live: bool },
+Rejected { id: EnvelopeId, code: ReasonCode },
+pub struct MailboxEnvelopeItem {
+pub struct MailboxPage {
+pub items: Vec<MailboxEnvelopeItem>,
+pub struct MailboxAckRequest {
+pub enum SettingRequestKind {
+pub enum SettingRequestStatus {
+pub struct SettingRequestDto {
+pub kind: SettingRequestKind,
+pub status: SettingRequestStatus,
+pub struct SettingRequestAckRequest {
+pub enum ActivityEventKind {
+/// Strictly content-free enum/counter metadata for `/activity` and Mode 1 vs Mode 2 pilot comparison.
+pub struct ActivityEventDto {
+pub kind: ActivityEventKind,
+pub peer: Option<ParticipantId>,
+pub shared_session: Option<SharedSessionId>,
+pub answering_mode: Option<AnsweringMode>,
+pub outcome: String,
+pub duration_ms: u32,
+pub struct SignedConnectorFeedDto {
+pub index_json: String,
+/// Raw Axum WebSocket relay frames (`GET /relay/v1/ws`).
+pub enum ClientFrame {
+envelope: SealedEnvelope,
+transport_key: Option<B64>,
+direct_candidates: Vec<String>,
+pub enum ServerFrame {
+/// Native SSE mailbox stream fallback (`GET /api/v1/mailbox/stream`).
+pub enum MailboxEvent {
+/// Inertia React/TS page props exported into `apps/server/resources/js/types/contracts.d.ts`.
+pub struct DashboardPage {
+pub user_handle: String,
+pub user_name: String,
+pub online_devices: u32,
+pub pending_setting_requests: u32,
+pub recent_activity: Vec<ActivityEventDto>,
+pub struct PeoplePage {
+pub participants: Vec<DirectoryParticipant>,
+pub struct ManagedSessionDto {
+pub device_id: DeviceId,
+pub active_grants: u32,
+pub pending_widening_request: Option<SettingRequestDto>,
+pub struct SessionsPage {
+pub sessions: Vec<ManagedSessionDto>,
+pub struct ActivityPage {
+pub events: Vec<ActivityEventDto>,
+pub struct DevicesPage {
+pub struct LinkDevicePage {
+pub prefilled_code: Option<String>,
+pub device_name: Option<String>,
+pub os: Option<String>,
+pub struct InstallCommand {
+pub command: String,
+/// Zero-knowledge `/s/{share}` landing page props. NEVER includes `#fragment` secret `k`.
+pub struct ShareLandingPage {
+pub share_id: ShareId,
+pub server_url: String,
+pub sealed_descriptor_b64: String,
+pub install_commands: Vec<InstallCommand>,
+pub struct InstallPage {
+pub struct SettingsPage {
+pub default_answering_mode: AnsweringMode,
+pub insecure_http_warning: bool,
+//! Frozen Ring-2 hermetic test doubles (`FakeClock`, `SeededEntropy`, `InMemoryStore`,
+//! `SimNet`, `FakeDirectory`, `FakeEndpoints`, `FakeAnswerer`, `FakeRepoReader`,
+//! `FakeWorkerRuntime`, and `FakePlatform` for `DaemonPlatform` / `ShellPlatform`).
+use core::convert::Infallible;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+BoxStream, ConnectorError, DeliveryOutcome, RingMode, SessionContext, SpawnOutput, SpawnPort,
+SpawnRequest, VerifiedCompatFeed,
+use agentchat_crypto::audit_chain_next;
+use agentchat_platform_api::{
+AppPaths, AutostartStatus, DaemonPlatform, IpcConnection, IpcListener, IpcStream, Lifecycle,
+LocalIpc, Notification, NotificationEvent, Notifier, NotifierCapabilities, Os, PeerProcess,
+Pid, PlatformCapabilities, PlatformError, PresenceProof, ProcessInfo, ProcessInspector,
+Sandbox, SandboxPolicy, SandboxStrength, SandboxedCommand, SecretStore, SecretStoreStatus,
+ShellPlatform, SurfaceLauncher, SurfaceRequest, TrayEvent, TrayHost, TrayModel, UserPresence,
+Cleared, Doorbell, GrantSnapshot, HeldRecord, InboundDelivery, OutboundMessage, QuietNote,
+use agentchat_ports::{
+Accepted, AckToken, AnswerError, AnswerOutcome, AnswerScope, Answerer, Clock, Directory,
+DirectoryError, Disposition, EndpointId, EndpointSummary, Endpoints, Entropy, GrepMatch,
+Incoming, Link, LinkError, LinkKind, OutboxRecord, OutboxState, PinnedPeerDevice, Reachability,
+Readiness, ReceivedShareRecord, RepoFile, RepoReader, RingAttemptId, RingAttemptRecord,
+RingAttemptStatus, SharedNote, SharedSessionRecord, Store, StoreError, WorkerJob, WorkerOutput,
+AnsweringMode, B64, DeviceAddr, DeviceId, EnvelopeId, GrantId, HoldId, ParticipantId,
+ReasonCode, SealedEnvelope, ShareId, SharedSessionId, TaskId, TaskState, Timestamp,
+use futures_util::stream;
+use rand_core::{TryCryptoRng, TryRng};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+// --- Deterministic Clock & Entropy ---
+pub struct FakeClock {
+pub const fn new(initial_ms: u64) -> Self {
+now_ms: AtomicU64::new(initial_ms),
+pub fn advance_ms(&self, delta: u64) -> Timestamp {
+let next = self.now_ms.fetch_add(delta, Ordering::SeqCst) + delta;
+pub fn set(&self, ts: Timestamp) {
+self.now_ms.store(ts.as_millis(), Ordering::SeqCst);
+impl Clock for FakeClock {
+fn now(&self) -> Timestamp {
+Timestamp(self.now_ms.load(Ordering::SeqCst))
+pub struct SeededEntropy {
+impl SeededEntropy {
+pub fn new(seed: u64) -> Self {
+let nonzero = if seed == 0 {
+0x9E37_79B9_7F4A_7C15
+state: Mutex::new(nonzero),
+pub fn next_u64(&self) -> u64 {
+let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+pub fn rng(&self) -> SeededRng {
+SeededRng(self.next_u64())
+impl Entropy for SeededEntropy {
+fn fill(&self, dst: &mut [u8]) {
+for chunk in dst.chunks_mut(8) {
+let bytes = self.next_u64().to_le_bytes();
+chunk.copy_from_slice(&bytes[..chunk.len()]);
+pub struct SeededRng(u64);
+pub const fn new(seed: u64) -> Self {
+Self(if seed == 0 { 1 } else { seed })
+impl TryRng for SeededRng {
+type Error = Infallible;
+fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+Ok((self.try_next_u64()? >> 32) as u32)
+fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+let bytes = self.try_next_u64()?.to_le_bytes();
+impl TryCryptoRng for SeededRng {}
+// --- InMemoryStore ---
+#[derive(Debug, Default)]
+outbox: BTreeMap<EnvelopeId, OutboxRecord>,
+seen: BTreeSet<EnvelopeId>,
+ring_attempts: BTreeMap<String, RingAttemptRecord>,
+pinned: BTreeMap<DeviceAddr, PinnedPeerDevice>,
+sessions: BTreeMap<SharedSessionId, SharedSessionRecord>,
+grants: BTreeMap<GrantId, GrantSnapshot>,
+received_shares: Vec<ReceivedShareRecord>,
+holds: BTreeMap<HoldId, HeldRecord>,
+tasks: BTreeMap<TaskId, (TaskState, Option<ReasonCode>, Option<String>)>,
+notes: Vec<SharedNote>,
+audit: Vec<([u8; 32], Vec<u8>)>,
+pub struct InMemoryStore {
+inner: Mutex<StoreState>,
+impl InMemoryStore {
+pub fn new() -> Self {
+impl Store for InMemoryStore {
+) -> Result<(), StoreError> {
+let envelope_id = message.receipt().envelope_id.clone();
+let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+guard.outbox.insert(
+envelope_id.clone(),
+sealed: sealed.clone(),
+state: OutboxState::Reserved,
+.ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+rec.attempts = attempts;
+rec.next_retry_at = next_retry_at;
+async fn outbox_due(&self, now: Timestamp) -> Result<Vec<OutboxRecord>, StoreError> {
+let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+matches!(r.state, OutboxState::Reserved | OutboxState::Sent)
+&& r.next_retry_at <= now
+&& r.expires_at > now
+_sealed: &SealedEnvelope,
+) -> Result<Accepted, StoreError> {
+if guard.seen.insert(envelope_id.clone()) {
+Ok(Accepted::Duplicate)
+) -> Result<RingAttemptId, StoreError> {
+guard.attempt_seq = guard.attempt_seq.saturating_add(1);
+let id = RingAttemptId(format!("ra_{}", guard.attempt_seq));
+guard.ring_attempts.insert(
+endpoint: endpoint.clone(),
+status: RingAttemptStatus::Dispatching,
+.get_mut(&attempt.0)
+.ok_or_else(|| StoreError::NotFound(attempt.0.clone()))?;
+rec.status = status;
+async fn incomplete_ring_attempts(&self) -> Result<Vec<RingAttemptRecord>, StoreError> {
+.filter(|r| r.status == RingAttemptStatus::Dispatching)
+async fn put_pinned_device(&self, peer: &PinnedPeerDevice) -> Result<(), StoreError> {
+guard.pinned.insert(peer.addr.clone(), peer.clone());
+) -> Result<Option<PinnedPeerDevice>, StoreError> {
+Ok(guard.pinned.get(addr).cloned())
+async fn put_shared_session(&self, session: &SharedSessionRecord) -> Result<(), StoreError> {
+guard.sessions.insert(session.id.clone(), session.clone());
+) -> Result<Option<SharedSessionRecord>, StoreError> {
+Ok(guard.sessions.get(id).cloned())
+async fn list_shared_sessions(&self) -> Result<Vec<SharedSessionRecord>, StoreError> {
+Ok(guard.sessions.values().cloned().collect())
+async fn grant(&self, id: &GrantId) -> Result<Option<GrantSnapshot>, StoreError> {
+Ok(guard.grants.get(id).cloned())
+async fn put_grant(&self, grant: &GrantSnapshot) -> Result<(), StoreError> {
+guard.grants.insert(grant.id.clone(), grant.clone());
+async fn revoke_grant(&self, id: &GrantId) -> Result<(), StoreError> {
+if let Some(g) = guard.grants.get_mut(id) {
+) -> Result<u32, StoreError> {
+.ok_or_else(|| StoreError::NotFound(session.to_string()))?;
+rec.binding_generation = rec.binding_generation.saturating_add(1);
+let next_gen = rec.binding_generation;
+for grant in guard.grants.values_mut() {
+if &grant.session == session {
+async fn put_received_share(&self, share: &ReceivedShareRecord) -> Result<(), StoreError> {
+guard.received_shares.push(share.clone());
+async fn list_received_shares(&self) -> Result<Vec<ReceivedShareRecord>, StoreError> {
+Ok(guard.received_shares.clone())
+async fn hold_put(&self, id: &HoldId, record: &HeldRecord) -> Result<(), StoreError> {
+guard.holds.insert(id.clone(), record.clone());
+async fn hold_take(&self, id: &HoldId) -> Result<Option<HeldRecord>, StoreError> {
+Ok(guard.holds.remove(id))
+async fn hold_list(&self) -> Result<Vec<(HoldId, HeldRecord)>, StoreError> {
+.map(|(k, v)| (k.clone(), v.clone()))
+(state, reason, reply_text.map(str::to_string)),
+) -> Result<Option<(TaskState, Option<ReasonCode>, Option<String>)>, StoreError> {
+Ok(guard.tasks.get(task).cloned())
+async fn publish_note(&self, note: &SharedNote) -> Result<(), StoreError> {
+guard.notes.push(note.clone());
+) -> Result<Vec<SharedNote>, StoreError> {
+.filter(|n| &n.session == session)
+async fn audit_append(&self, receipt: &Receipt) -> Result<[u8; 32], StoreError> {
+let bytes = serde_json::to_vec(receipt).map_err(|e| StoreError::Io(e.to_string()))?;
+let prev = guard.audit.last().map_or([0u8; 32], |(h, _)| *h);
+let next = audit_chain_next(&prev, &bytes);
+guard.audit.push((next, bytes));
+async fn verify_audit_chain(&self) -> Result<u64, StoreError> {
+let mut prev = [0u8; 32];
+for (idx, (stored, bytes)) in guard.audit.iter().enumerate() {
+let expected = audit_chain_next(&prev, bytes);
+if &expected != stored {
+return Err(StoreError::AuditTampered {
+seq: (idx + 1) as u64,
+Ok(guard.audit.len() as u64)
+// --- SimNet (In-Process Simulated Network for Multi-Daemon Tests) ---
+struct SimNetInner {
+inboxes: BTreeMap<DeviceAddr, mpsc::UnboundedSender<Incoming>>,
+offline: BTreeSet<DeviceAddr>,
+queued: BTreeMap<DeviceAddr, Vec<Incoming>>,
+acked: Vec<AckToken>,
+#[derive(Clone, Debug, Default)]
+inner: Arc<Mutex<SimNetInner>>,
+pub fn attach(&self, addr: DeviceAddr, kind: LinkKind) -> SimLink {
+let (tx, rx) = mpsc::unbounded_channel();
+guard.inboxes.insert(addr.clone(), tx.clone());
+if let Some(pending) = guard.queued.remove(&addr) {
+for item in pending {
+let _ = tx.send(item);
+rx: Arc::new(AsyncMutex::new(Some(rx))),
+pub fn set_offline(&self, addr: &DeviceAddr, offline: bool) {
+guard.offline.insert(addr.clone());
+guard.offline.remove(addr);
+if let (Some(tx), Some(pending)) =
+(guard.inboxes.get(addr).cloned(), guard.queued.remove(addr))
+pub fn acked_tokens(&self) -> Vec<AckToken> {
+pub struct SimLink {
+rx: Arc<AsyncMutex<Option<mpsc::UnboundedReceiver<Incoming>>>>,
+impl fmt::Debug for SimLink {
+f.debug_struct("SimLink")
+.field("addr", &self.addr)
+.field("kind", &self.kind)
+impl Link for SimLink {
+fn kind(&self) -> LinkKind {
+async fn reachability(&self, peer: &DeviceAddr) -> Reachability {
+let guard = self.net.inner.lock().unwrap_or_else(|e| e.into_inner());
+if guard.offline.contains(peer) || !guard.inboxes.contains_key(peer) {
+Reachability::Offline
+Reachability::Online
+) -> Result<Disposition, LinkError> {
+let mut guard = self.net.inner.lock().unwrap_or_else(|e| e.into_inner());
+guard.cursor = guard.cursor.saturating_add(1);
+let cursor = guard.cursor;
+let header: agentchat_protocol::EnvelopeHeader =
+serde_json::from_slice(envelope.hdr.as_bytes())
+.map_err(|e| LinkError::Io(e.to_string()))?;
+let item = Incoming {
+envelope: envelope.clone(),
+envelope_id: header.id,
+received_via: self.kind,
+if guard.offline.contains(to) {
+if self.kind == LinkKind::Direct {
+return Err(LinkError::Unreachable(to.device.to_string()));
+guard.queued.entry(to.clone()).or_default().push(item);
+return Ok(Disposition::QueuedOffline);
+if let Some(tx) = guard.inboxes.get(to)
+&& tx.send(item).is_ok()
+return Ok(Disposition::DeliveredLive);
+Err(LinkError::Unreachable(to.device.to_string()))
+Ok(Disposition::QueuedOffline)
+fn incoming(&self) -> BoxStream<'static, Incoming> {
+let rx_holder = Arc::clone(&self.rx);
+Box::pin(stream::unfold(rx_holder, |holder| async move {
+let mut guard = holder.lock().await;
+let item = match guard.as_mut() {
+Some(rx) => rx.recv().await,
+item.map(|msg| (msg, holder))
+async fn ack(&self, token: AckToken) -> Result<(), LinkError> {
+guard.acked.push(token);
+_transport_key: Option<&[u8]>,
+_candidates: &[String],
+) -> Result<(), LinkError> {
+// --- FakeDirectory ---
+struct DirectoryState {
+participants: Vec<DirectoryParticipant>,
+shares: BTreeMap<ShareId, ShareRecord>,
+setting_requests: Vec<SettingRequestDto>,
+activity: Vec<ActivityEventDto>,
+feed: Option<SignedConnectorFeedDto>,
+pub struct FakeDirectory {
+inner: Arc<Mutex<DirectoryState>>,
+impl FakeDirectory {
+pub fn add_participant(&self, p: DirectoryParticipant) {
+guard.participants.push(p);
+pub fn push_setting_request(&self, req: SettingRequestDto) {
+guard.setting_requests.push(req);
+impl Directory for FakeDirectory {
+async fn server_info(&self) -> Result<ServerInfo, DirectoryError> {
+product_name: "agent-chat".to_string(),
+server_signing_key: B64(vec![0u8; 32]),
+supports_ws_relay: true,
+supports_sse_fallback: true,
+max_envelope_bytes: 262_144,
+mailbox_ttl_s: 259_200,
+_req: &DeviceLoginStartRequest,
+) -> Result<DeviceLoginStartResponse, DirectoryError> {
+Ok(DeviceLoginStartResponse {
+device_code: "dev-code-1".to_string(),
+user_code: "ABCD-1234".to_string(),
+verification_uri: "https://chat.test/link".to_string(),
+_req: &DeviceLoginPollRequest,
+) -> Result<DeviceLoginPollResponse, DirectoryError> {
+Ok(DeviceLoginPollResponse::Pending)
+async fn update_device_keys(
+_req: &UpdateDeviceKeysRequest,
+) -> Result<(), DirectoryError> {
+) -> Result<Vec<DirectoryParticipant>, DirectoryError> {
+let q = query.to_lowercase();
+p.handle.to_lowercase().contains(&q) || p.display_name.to_lowercase().contains(&q)
+) -> Result<Vec<DeviceRecord>, DirectoryError> {
+.find(|p| &p.id == participant)
+.map(|p| p.devices.clone())
+.unwrap_or_default())
+async fn create_share(&self, req: &CreateShareRequest) -> Result<ShareRecord, DirectoryError> {
+let id = ShareId::from_timestamp_and_random(
+req.expires_at.as_millis(),
+[guard.shares.len() as u8; 10],
+.map(|p| p.id.clone())
+.unwrap_or_else(|| ParticipantId::from_timestamp_and_random(1, [1; 10]));
+let (owner_d, owner_keys) = guard
+.and_then(|p| p.devices.first())
+.map(|d| (d.id.clone(), d.keys.clone()))
+.unwrap_or_else(|| {
+DeviceId::from_timestamp_and_random(1, [2; 10]),
+agentchat_protocol::DevicePublicKeys {
+sign: B64(vec![0; 32]),
+kem_key_id: agentchat_protocol::KemKeyId::from_timestamp_and_random(
+agree: B64(vec![0; 32]),
+suite: agentchat_protocol::CipherSuite::X25519ChaCha20,
+kem_cert_sig: B64(vec![0; 64]),
+kem_not_after: req.expires_at,
+let record = ShareRecord {
+shared_session: req.shared_session.clone(),
+owner_device: owner_d,
+owner_display: "Owner".to_string(),
+sealed_descriptor: req.sealed_descriptor.clone(),
+answering_mode: req.answering_mode,
+expires_at: req.expires_at,
+guard.shares.insert(id, record.clone());
+async fn get_share(&self, share: &ShareId) -> Result<ShareRecord, DirectoryError> {
+.ok_or_else(|| DirectoryError::NotFound(share.to_string()))
+_req: &RedeemShareRequest,
+) -> Result<RedeemShareResponse, DirectoryError> {
+let rec = self.get_share(share).await?;
+let grant_id = GrantId::from_timestamp_and_random(rec.expires_at.as_millis(), [9; 10]);
+Ok(RedeemShareResponse {
+async fn revoke_share(&self, share: &ShareId) -> Result<(), DirectoryError> {
+if let Some(rec) = guard.shares.get_mut(share) {
+async fn publish_presence(&self, _update: &PresenceUpdate) -> Result<(), DirectoryError> {
+_participant: &ParticipantId,
+) -> Result<Vec<PeerPresence>, DirectoryError> {
+async fn fetch_setting_requests(&self) -> Result<Vec<SettingRequestDto>, DirectoryError> {
+Ok(guard.setting_requests.clone())
+async fn ack_setting_request(&self, id: &str, _accepted: bool) -> Result<(), DirectoryError> {
+guard.setting_requests.retain(|r| r.id != id);
+async fn post_activity_meta(&self, event: &ActivityEventDto) -> Result<(), DirectoryError> {
+guard.activity.push(event.clone());
+async fn fetch_connector_feed(&self) -> Result<Option<SignedConnectorFeedDto>, DirectoryError> {
+Ok(guard.feed.clone())
+// --- FakeEndpoints, FakeRepoReader, FakeAnswerer, FakeWorkerRuntime ---
+struct EndpointsState {
+endpoints: Vec<EndpointSummary>,
+rings: Vec<(EndpointId, Doorbell)>,
+notes: Vec<(EndpointId, QuietNote)>,
+contexts: BTreeMap<EndpointId, SessionContext>,
+pub struct FakeEndpoints {
+inner: Arc<Mutex<EndpointsState>>,
+impl FakeEndpoints {
+pub fn new(endpoints: Vec<EndpointSummary>) -> Self {
+inner: Arc::new(Mutex::new(EndpointsState {
+..EndpointsState::default()
+pub fn set_context(&self, endpoint: EndpointId, ctx: SessionContext) {
+guard.contexts.insert(endpoint, ctx);
+pub fn recorded_rings(&self) -> Vec<(EndpointId, Doorbell)> {
+pub fn recorded_notes(&self) -> Vec<(EndpointId, QuietNote)> {
+impl Endpoints for FakeEndpoints {
+async fn list(&self) -> Vec<EndpointSummary> {
+guard.endpoints.clone()
+async fn bind_client(&self, _peer: Option<Pid>, _shim: &ShimContext) -> Option<EndpointId> {
+guard.endpoints.first().map(|e| e.id.clone())
+) -> Result<DeliveryOutcome, ConnectorError> {
+guard.rings.push((endpoint.clone(), doorbell.get().clone()));
+Ok(DeliveryOutcome::Delivered { native_turn: None })
+guard.notes.push((endpoint.clone(), note.get().clone()));
+Ok(DeliveryOutcome::Queued)
+) -> Result<SessionContext, ConnectorError> {
+Ok(guard.contexts.get(endpoint).cloned().unwrap_or_default())
+async fn apply_compat_feed(&self, _feed: &VerifiedCompatFeed) -> Result<(), ConnectorError> {
+fn changes(&self) -> BoxStream<'static, EndpointId> {
+Box::pin(stream::empty())
+pub struct FakeRepoReader {
+pub files: BTreeMap<String, String>,
+impl RepoReader for FakeRepoReader {
+async fn list(&self) -> Result<Vec<String>, AnswerError> {
+Ok(self.files.keys().cloned().collect())
+_start_line: Option<u32>,
+_end_line: Option<u32>,
+) -> Result<RepoFile, AnswerError> {
+.ok_or_else(|| AnswerError::PathDenied(rel_path.to_string()))?;
+rel_path: rel_path.to_string(),
+commit: self.commit.clone(),
+async fn grep(&self, query: &str, max_matches: usize) -> Result<Vec<GrepMatch>, AnswerError> {
+let mut out = Vec::new();
+for (path, content) in &self.files {
+for (idx, line) in content.lines().enumerate() {
+if line.contains(query) {
+out.push(GrepMatch {
+rel_path: path.clone(),
+line: (idx + 1) as u32,
+excerpt: line.to_string(),
+if out.len() >= max_matches {
+pub struct FakeAnswerer {
+pub outcome: AnswerOutcome,
+impl Answerer for FakeAnswerer {
+fn mode(&self) -> AnsweringMode {
+async fn readiness(&self) -> Readiness {
+_delivery: &Cleared<InboundDelivery>,
+_scope: AnswerScope<'_>,
+) -> Result<AnswerOutcome, AnswerError> {
+Ok(self.outcome.clone())
+pub struct FakeWorkerRuntime {
+pub output: WorkerOutput,
+impl WorkerRuntime for FakeWorkerRuntime {
+fn id(&self) -> &str {
+_repo: Option<Arc<dyn RepoReader>>,
+) -> Result<WorkerOutput, AnswerError> {
+Ok(self.output.clone())
+// --- FakePlatform Doubles (100% OS-Agnostic In-Memory Platform) ---
+pub struct FakePaths {
+impl AppPaths for FakePaths {
+fn config_dir(&self) -> PathBuf {
+self.root.join("config")
+fn data_dir(&self) -> PathBuf {
+self.root.join("data")
+fn state_dir(&self) -> PathBuf {
+self.root.join("state")
+fn cache_dir(&self) -> PathBuf {
+self.root.join("cache")
+fn runtime_dir(&self) -> PathBuf {
+self.root.join("run")
+pub struct FakeSecretStore {
+values: Mutex<BTreeMap<String, Vec<u8>>>,
+impl SecretStore for FakeSecretStore {
+async fn status(&self) -> SecretStoreStatus {
+SecretStoreStatus::Ready
+async fn get(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError> {
+let guard = self.values.lock().unwrap_or_else(|e| e.into_inner());
+Ok(guard.get(key).cloned().map(Zeroizing::new))
+async fn put(&self, key: &str, value: &[u8]) -> Result<(), PlatformError> {
+let mut guard = self.values.lock().unwrap_or_else(|e| e.into_inner());
+guard.insert(key.to_string(), value.to_vec());
+async fn delete(&self, key: &str) -> Result<(), PlatformError> {
+pub struct FakeLocalIpc {
+listeners: Arc<Mutex<BTreeMap<String, mpsc::UnboundedSender<IpcConnection>>>>,
+struct FakeIpcListener {
+rx: AsyncMutex<mpsc::UnboundedReceiver<IpcConnection>>,
+impl IpcListener for FakeIpcListener {
+fn endpoint_name(&self) -> &str {
+async fn accept(&self) -> Result<IpcConnection, PlatformError> {
+let mut guard = self.rx.lock().await;
+.ok_or_else(|| PlatformError::Io("listener closed".to_string()))
+impl LocalIpc for FakeLocalIpc {
+async fn bind(&self, endpoint: &str) -> Result<Box<dyn IpcListener>, PlatformError> {
+let mut guard = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+guard.insert(endpoint.to_string(), tx);
+Ok(Box::new(FakeIpcListener {
+endpoint: endpoint.to_string(),
+rx: AsyncMutex::new(rx),
+async fn connect(&self, endpoint: &str) -> Result<Box<dyn IpcStream>, PlatformError> {
+let guard = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+.ok_or_else(|| PlatformError::NotFound(endpoint.to_string()))?
+let (client, server) = tokio::io::duplex(64 * 1024);
+let conn = IpcConnection {
+stream: Box::new(server),
+pid: Some(Pid(1000)),
+.map_err(|_| PlatformError::Io("listener dropped".to_string()))?;
+Ok(Box::new(client))
+pub struct FakeProcessInspector {
+pub processes: Mutex<BTreeMap<Pid, ProcessInfo>>,
+pub envs: Mutex<BTreeMap<Pid, BTreeMap<String, String>>>,
+impl FakeProcessInspector {
+pub fn insert(&self, info: ProcessInfo, env: BTreeMap<String, String>) {
+.unwrap_or_else(|e| e.into_inner())
+impl ProcessInspector for FakeProcessInspector {
+fn info(&self, pid: Pid) -> Option<ProcessInfo> {
+fn ancestry(&self, pid: Pid) -> Vec<ProcessInfo> {
+let map = self.processes.lock().unwrap_or_else(|e| e.into_inner());
+let mut cur = Some(pid);
+let mut guard_depth = 0usize;
+while let Some(p) = cur {
+if guard_depth > 64 {
+let Some(info) = map.get(&p).cloned() else {
+fn list_processes(&self) -> Vec<ProcessInfo> {
+fn env_vars(&self, pid: Pid, allowlist: &[&str]) -> Vec<(String, Zeroizing<String>)> {
+let guard = self.envs.lock().unwrap_or_else(|e| e.into_inner());
+let Some(env_map) = guard.get(&pid) else {
+.map(|val| ((*key).to_string(), Zeroizing::new(val.clone())))
+pub struct FakeSandbox {
+pub strength: SandboxStrength,
+impl Sandbox for FakeSandbox {
+fn strength(&self) -> SandboxStrength {
+_policy: &SandboxPolicy,
+) -> Result<SandboxedCommand, PlatformError> {
+if self.strength == SandboxStrength::None {
+return Err(PlatformError::Unsupported("no sandbox".to_string()));
+pub struct FakeSpawner {
+pub calls: Mutex<Vec<SpawnRequest>>,
+pub next_output: Mutex<Option<SpawnOutput>>,
+impl SpawnPort for FakeSpawner {
+async fn run(&self, request: SpawnRequest) -> Result<SpawnOutput, ConnectorError> {
+.unwrap_or(SpawnOutput {
+pub struct FakeTrayHost;
+impl TrayHost for FakeTrayHost {
+_initial: TrayModel,
+_events: mpsc::Sender<TrayEvent>,
+) -> Result<(), PlatformError> {
+async fn apply(&self, _model: TrayModel) -> Result<(), PlatformError> {
+async fn stop(&self) -> Result<(), PlatformError> {
+pub struct FakeNotifier;
+impl Notifier for FakeNotifier {
+async fn capabilities(&self) -> NotifierCapabilities {
+NotifierCapabilities {
+async fn start(&self, _events: mpsc::Sender<NotificationEvent>) -> Result<(), PlatformError> {
+async fn show(&self, _notification: Notification) -> Result<(), PlatformError> {
+async fn dismiss(&self, _key: &str) -> Result<(), PlatformError> {
+pub struct FakeSurfaceLauncher;
+impl SurfaceLauncher for FakeSurfaceLauncher {
+async fn open(&self, _request: SurfaceRequest) -> Result<(), PlatformError> {
+pub struct FakeLifecycle;
+impl Lifecycle for FakeLifecycle {
+async fn autostart_status(&self) -> Result<AutostartStatus, PlatformError> {
+Ok(AutostartStatus::Unsupported)
+async fn set_autostart(&self, _enabled: bool) -> Result<(), PlatformError> {
+async fn register_url_scheme(&self, _scheme: &str) -> Result<(), PlatformError> {
+async fn survives_logout(&self) -> bool {
+pub struct FakeUserPresence;
+impl UserPresence for FakeUserPresence {
+async fn available(&self) -> bool {
+async fn verify(&self, _reason: &str) -> Result<PresenceProof, PlatformError> {
+method: "fake".to_string(),
+pub fn fake_daemon_platform(root: PathBuf) -> DaemonPlatform {
+caps: PlatformCapabilities {
+desktop: Some("fake".to_string()),
+has_native_tray: false,
+has_notification_actions: false,
+requires_daemon_claude_hold: false,
+supports_codex_control_socket: true,
+max_local_socket_path_bytes: 108,
+paths: Arc::new(FakePaths { root }),
+ipc: Arc::new(FakeLocalIpc::default()),
+secrets: Arc::new(FakeSecretStore::default()),
+processes: Arc::new(FakeProcessInspector::default()),
+sandbox: Arc::new(FakeSandbox {
+strength: SandboxStrength::Full,
+lifecycle: Arc::new(FakeLifecycle),
+presence: Arc::new(FakeUserPresence),
+pub fn fake_shell_platform(root: PathBuf) -> ShellPlatform {
+has_native_tray: true,
+has_notification_actions: true,
+tray: Arc::new(FakeTrayHost),
+notifier: Arc::new(FakeNotifier),
+surfaces: Arc::new(FakeSurfaceLauncher),
+use agentchat_platform_api::conformance::{
+Expectations, daemon_platform_conforms, shell_platform_conforms,
+async fn fake_platform_passes_conformance_suite() {
+let daemon = fake_daemon_platform(PathBuf::from("/tmp/ac-test"));
+let shell = fake_shell_platform(PathBuf::from("/tmp/ac-test"));
+let exp = Expectations::headless("test-conformance-sock");
+daemon_platform_conforms(&daemon, &exp).await.unwrap();
+shell_platform_conforms(&shell, &exp).await.unwrap();
+//! Frozen Ring-0 decoupled ViewModel & ViewIntent contracts (Law L5).
+//! Pure, deterministic, `wasm32-unknown-unknown` verified, JSON Schema + TS exportable.
+//! Desktop tray, notifications, review TUI, CLI, and Round-2 UI winners all render
+//! `ViewSnapshot` and emit `ViewIntent` / HMAC-bound `ActionToken`.
+use agentchat_policy::{HoldReason, OwnerDecision};
+use agentchat_protocol::{AnsweringMode, HoldId, Intent, SharedSessionId, Timestamp};
+pub const VIEW_CONTRACT_VERSION: u16 = 1;
+/// HMAC(view_key, rev || target || intent) — rejects stale or forged UI clicks.
+pub struct ActionToken(pub String);
+pub struct ViewSnapshot {
+pub state: ScreenState,
+#[serde(tag = "screen", content = "state", rename_all = "snake_case")]
+pub enum ScreenState {
+Sessions(SessionsView),
+Approvals(ApprovalsView),
+Activity(ActivityView),
+pub enum ConnectionState {
+pub enum ActionStyle {
+pub struct ActionButton {
+pub style: ActionStyle,
+pub token: ActionToken,
+pub struct RiskChip {
+pub struct ApprovalCard {
+pub from_verified: bool,
+pub session_title: String,
+pub why_held: HoldReason,
+pub risk_chips: Vec<RiskChip>,
+pub draft: Option<String>,
+pub choices: Vec<ActionButton>,
+pub struct SharedState {
+pub share_url: Option<String>,
+pub struct SessionRow {
+pub shared: Option<SharedState>,
+pub struct SettingRequestBanner {
+pub request_id: String,
+pub summary: String,
+pub accept_token: ActionToken,
+pub decline_token: ActionToken,
+pub struct TrayView {
+pub headline: String,
+pub waiting: Vec<ApprovalCard>,
+pub sessions: Vec<SessionRow>,
+pub connection: ConnectionState,
+pub setting_requests: Vec<SettingRequestBanner>,
+pub actions: Vec<ActionButton>,
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum SetupView {
+default_url: Option<String>,
+error: Option<String>,
+pub struct SessionsView {
+pub struct ApprovalsView {
+pub empty_message: String,
+pub struct ActivityItem {
+pub peer_display: Option<String>,
+pub struct ActivityView {
+pub items: Vec<ActivityItem>,
+#[serde(tag = "intent", rename_all = "snake_case")]
+pub enum ViewIntent {
+decision: OwnerDecision,
+edited_reply: Option<String>,
+ConfirmServerRequest {
+/// Pure domain events consumed by `agentchat-presenter` to maintain `ViewSnapshot` state.
+pub enum DomainEvent {
+ConnectionChanged { state: ConnectionState },
+PausedChanged { paused: bool },
+SetupUpdated(SetupView),
+SessionsUpdated(Vec<SessionRow>),
+HoldAdded(ApprovalCard),
+HoldResolved { hold: HoldId },
+ActivityRecorded(ActivityItem),
+SettingRequestAdded { request_id: String, summary: String },
+SettingRequestResolved { request_id: String },
+all-features = false
+confidence-threshold = 0.8
+{ allow = ["Unlicense"], crate = "ksni" },
+multiple-versions = "warn"
+{ name = "mcp_agent_mail" },
+{ name = "trufflehog" },
+{ name = "agentapi" },
+{ name = "openssl" },
+{ name = "openssl-sys" },
+{ name = "native-tls" },
+{ name = "nucleo" },
+{ name = "notify-rust" },
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+"github:nextest-rs/nextest" = "cargo-nextest-0.9.143"
+CARGO_TERM_COLOR = "always"
+RUST_BACKTRACE = "1"
+[tasks."docs:build"]
+description = "Regenerate AGENTS.md and .ai/rules/index.md from .ai/ and docs/"
+run = "node tools/docs.mjs build"
+[tasks."docs:check"]
+description = "Verify docs front matter, links, symlinks, 8KB/200-line AGENTS.md cap, zero CLAUDE.md, freshness"
+run = "node tools/docs.mjs check"
+description = "Check rustfmt formatting across all 40 workspace members"
+run = "cargo fmt --all -- --check"
+[tasks."arch:check"]
+description = "Run stdlib boundary/license audit and self-testing xtask arch-check (Rules A1-A14)"
+"node tools/check-boundaries.mjs",
+"cargo xtask arch-check --self-test",
+"cargo xtask arch-check",
+"cargo xtask brand check",
+description = "Compile all 9 Ring-0 pure crates for wasm32-unknown-unknown (zero OS-leak canary)"
+run = """cargo check --locked --target wasm32-unknown-unknown \
+-p agentchat-brand -p agentchat-protocol -p agentchat-viewmodel \
+-p agentchat-ipc-contract -p agentchat-server-contract \
+-p agentchat-crypto -p agentchat-scanner -p agentchat-policy -p agentchat-presenter"""
+[tasks."contracts:check"]
+description = "Verify committed JSON Schemas, TS contracts.d.ts, and ViewModel fixtures match Rust types"
+run = "cargo xtask contracts --check"
+description = "Run clippy with -D warnings and disallowed OS/time/env types across workspace"
+run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
+description = "Run workspace tests with cargo-nextest and doctests"
+"cargo nextest run --workspace --locked --no-fail-fast",
+"cargo test --workspace --locked --doc",
+description = "Check apps/server TS types, Vite bundle, and npm OSI licenses (required when node_modules present or AGENTCHAT_REQUIRE_WEB=1)"
+run = "node tools/npm-licenses.mjs --check-web"
+description = "Run cargo-deny when installed (enforced hermetically locally by arch:check and required in CI)"
+run = "command -v cargo-deny >/dev/null && cargo deny --all-features check bans licenses sources || echo 'SKIP cargo-deny not installed locally (enforced hermetically by arch:check and in CI)'"
+description = "THE single repository verification gate. Every PR and WP branch MUST pass."
+"mise run docs:check",
+"mise run fmt:check",
+"mise run arch:check",
+"mise run arch:wasm",
+"mise run contracts:check",
+"mise run web:check",
+[tasks."connectors:live"]
+description = "Nightly / on-demand $0 live contract run against real host harness binaries + MockModel"
+run = "cargo run --locked -p agentchat-mock-model -- live --report target/contract/compat-report.json"
+[tasks."conformance:desktop"]
+description = "Run platform conformance suite live on Omarchy Linux desktop session"
+run = "cargo run --locked -p agentchat-daemon -- conformance --desktop"
+// Architecture-boundary, Linux-leakage, banned-dependency, and OSI-license audit script.
+// Standard-library Node only (zero external dependencies). Wired into `mise run arch:check` / `verify`.
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+const ROOT = process.cwd();
+const LINUX_AND_DESKTOP_BANS = [
+'zbus-secret-service-keyring-store',
+'objc2-user-notifications',
+const DAEMON_DESKTOP_BANS = ['ksni', 'notify-rust', 'wayland-', 'x11', 'gtk', 'ashpd'];
+const BANNED_PREFIXES = [
+const BANNED_EXACT = new Set(['openssl', 'openssl-sys']);
+const ALLOWED_LICENSES = new Set([
+'Apache-2.0 WITH LLVM-exception',
+'CDLA-Permissive-2.0',
+const SCOPED_LICENSE_EXCEPTIONS = new Map([['ksni', new Set(['Unlicense'])]]);
+function matchesPattern(name, patterns) {
+return patterns.some((p) =>
+? name.startsWith(p)
+: name === p || name.startsWith(`${p}-`) || name.startsWith(`${p}_`)
+function stripOuterParens(s) {
+while (cur.startsWith('(') && cur.endsWith(')')) {
+for (let i = 0; i < cur.length; i += 1) {
+if (cur[i] === '(') depth += 1;
+else if (cur[i] === ')') {
+if (depth === 0 && i + 1 < cur.length) {
+if (outer && depth === 0) cur = cur.slice(1, -1).trim();
+function splitTopLevel(s, op) {
+for (let i = 0; i < s.length; i += 1) {
+if (s[i] === '(') depth += 1;
+else if (s[i] === ')') depth -= 1;
+if (depth === 0 && s.slice(i, i + op.length) === op) {
+parts.push(s.slice(start, i).trim());
+parts.push(s.slice(start).trim());
+function spdxAllowed(expr, allowed) {
+const norm = expr.replaceAll('/', ' OR ');
+const evalExpr = (raw) => {
+const clean = stripOuterParens(raw);
+const orParts = splitTopLevel(clean, ' OR ');
+if (orParts.length > 1) return orParts.some(evalExpr);
+const andParts = splitTopLevel(clean, ' AND ');
+if (andParts.length > 1) return andParts.every(evalExpr);
+return allowed.has(clean);
+return evalExpr(norm);
+function cargoMetadata(extraArgs = []) {
+const stdout = execFileSync('cargo', ['metadata', '--format-version', '1', ...extraArgs], {
+maxBuffer: 64 * 1024 * 1024,
+return JSON.parse(stdout);
+function prodClosure(meta, rootId) {
+const nodeMap = new Map((meta.resolve?.nodes || []).map((n) => [n.id, n]));
+const visited = new Set([rootId]);
+const queue = [rootId];
+while (queue.length > 0) {
+const cur = queue.shift();
+const node = nodeMap.get(cur);
+if (!node) continue;
+for (const dep of node.deps || []) {
+const kinds = dep.dep_kinds || [];
+const nonDev = kinds.length === 0 || kinds.some((k) => k.kind !== 'dev');
+if (nonDev && !visited.has(dep.pkg)) {
+visited.add(dep.pkg);
+queue.push(dep.pkg);
+function walkFiles(dir, out = []) {
+for (const entry of readdirSync(dir, { withFileTypes: true })) {
+if (['.git', 'target', 'node_modules', 'dist', 'build'].includes(entry.name)) continue;
+if (entry.isSymbolicLink()) continue;
+const full = join(dir, entry.name);
+if (entry.isDirectory()) walkFiles(full, out);
+else out.push(relative(ROOT, full).replaceAll('\\', '/'));
+const failures = [];
+const allFiles = walkFiles(ROOT);
+// 1. Entrypoint hygiene (zero CLAUDE.md or nested AGENTS.md)
+for (const rel of allFiles) {
+if (rel === 'CLAUDE.md' || rel.endsWith('/CLAUDE.md')) {
+failures.push(`CLAUDE.md is forbidden: ${rel}`);
+if (rel.endsWith('/AGENTS.md')) {
+failures.push(`nested AGENTS.md is forbidden: ${rel}`);
+// 2. Scan Cargo.toml and Cargo.lock directly for banned crates
+for (const rel of allFiles.filter((f) => f === 'Cargo.toml' || f.endsWith('/Cargo.toml'))) {
+const text = readFileSync(join(ROOT, rel), 'utf8');
+for (const banned of BANNED_PREFIXES) {
+const re = new RegExp(`^\\s*${banned}[a-zA-Z0-9_-]*\\s*=`, 'm');
+if (re.test(text)) {
+failures.push(`banned dependency pattern \`${banned}\` declared in ${rel}`);
+for (const exact of BANNED_EXACT) {
+const re = new RegExp(`^\\s*${exact}\\s*=`, 'm');
+failures.push(`banned dependency \`${exact}\` declared in ${rel}`);
+if (existsSync(join(ROOT, 'Cargo.lock'))) {
+const lockText = readFileSync(join(ROOT, 'Cargo.lock'), 'utf8');
+const lockPkgNames = [...lockText.matchAll(/^name = "([^"]+)"/gm)].map((m) => m[1]);
+let sqliteCount = 0;
+for (const name of lockPkgNames) {
+if (name === 'libsqlite3-sys') sqliteCount += 1;
+if (BANNED_EXACT.has(name) || matchesPattern(name, BANNED_PREFIXES)) {
+failures.push(`banned crate \`${name}\` found in Cargo.lock`);
+if (sqliteCount > 1) {
+failures.push(`Cargo.lock contains ${sqliteCount} libsqlite3-sys entries (must be <= 1)`);
+// 3. Cargo metadata graph & license audit across all 3 target triples (and standalone daemon)
+const lockArgs = existsSync(join(ROOT, 'Cargo.lock')) ? ['--locked'] : [];
+const unfiltered = cargoMetadata(lockArgs);
+const wsIds = new Set(unfiltered.workspace_members);
+const targetPackages = new Map();
+for (const triple of ['x86_64-unknown-linux-gnu', 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc']) {
+const meta = cargoMetadata([...lockArgs, '--filter-platform', triple]);
+const pkgById = new Map(meta.packages.map((p) => [p.id, p]));
+const members = new Set(meta.workspace_members);
+for (const pkg of meta.packages) {
+targetPackages.set(pkg.id, pkg);
+if (!members.has(pkg.id)) continue;
+const ring = pkg.metadata?.agentchat?.ring ?? 4;
+['agentchat-server', 'agentchat-cli', 'agentchat-mcp', 'agentchat-platform-portable'].includes(
+const closure = prodClosure(meta, pkg.id);
+for (const depId of closure) {
+const depPkg = pkgById.get(depId);
+if (depPkg && matchesPattern(depPkg.name, LINUX_AND_DESKTOP_BANS)) {
+`OS-agnostic crate \`${pkg.name}\` transitively depends on \`${depPkg.name}\` on ${triple}`
+// Standalone daemon closure via `cargo tree` (exact per-package feature resolution without apps/tray)
+const daemonTree = execFileSync(
+{ cwd: ROOT, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }
+for (const line of daemonTree.split(/\r?\n/)) {
+const depName = line.trim().split(/\s+/)[0];
+if (!depName) continue;
+if (matchesPattern(depName, DAEMON_DESKTOP_BANS)) {
+`daemon \`agentchat-daemon\` transitively depends on desktop crate \`${depName}\` on ${triple}`
+for (const pkg of targetPackages.values()) {
+if (BANNED_EXACT.has(pkg.name) || matchesPattern(pkg.name, BANNED_PREFIXES)) {
+failures.push(`banned dependency \`${pkg.name}\` (${pkg.version}) in workspace graph`);
+if (wsIds.has(pkg.id)) continue;
+const allowed = new Set(ALLOWED_LICENSES);
+for (const exc of SCOPED_LICENSE_EXCEPTIONS.get(pkg.name) || []) allowed.add(exc);
+if (!spdxAllowed(pkg.license, allowed)) {
+failures.push(`non-allowlisted license \`${pkg.license}\` on \`${pkg.name}\` (${pkg.version})`);
+} else if (!pkg.license_file) {
+failures.push(`missing license metadata on \`${pkg.name}\` (${pkg.version})`);
+if (failures.length > 0) {
+for (const f of failures) console.error(`FAIL [check-boundaries]: ${f}`);
+`check-boundaries OK (${wsIds.size} workspace members, ${unfiltered.packages.length} resolved packages, 3 target triples, zero Linux leaks, zero banned deps).`
+// Verifies a parallel work-package branch touches ONLY its exclusive ownedPaths (+ docs/architecture/icr/WP<n>-*.md).
+// Usage: node tools/check-ownership.mjs --wp WP-1 --base main
+const OWNED_PATHS = {
+'crates/scanner/**',
+'docs/architecture/security.md',
+'docs/rules/limits.md',
+'crates/transport/**',
+'crates/transport-iroh/**',
+'crates/server-client/**',
+'docs/architecture/transport.md',
+'crates/answering/**',
+'docs/architecture/engine.md',
+'crates/connector-host/**',
+'crates/mock-model/**',
+'docs/architecture/connectors.md',
+'crates/presenter/**',
+'crates/platform-portable/**',
+'crates/platform-linux/**',
+'crates/platform-macos/**',
+'crates/platform-windows/**',
+'packaging/linux/**',
+'packaging/macos/**',
+'packaging/windows/**',
+'contracts/fixtures/view/**',
+'docs/architecture/platform.md',
+'docs/architecture/views.md',
+'packaging/server/**',
+'docs/architecture/server.md',
+function parseArgs(argv) {
+for (let i = 0; i < argv.length; i += 1) {
+if (argv[i] === '--wp' && argv[i + 1]) {
+} else if (argv[i] === '--base' && argv[i + 1]) {
+return { wp, base };
+function matchesGlob(filePath, pattern) {
+if (pattern.endsWith('/**')) {
+const prefix = pattern.slice(0, -3);
+return filePath === prefix || filePath.startsWith(`${prefix}/`);
+if (pattern.includes('*')) {
+const escaped = pattern
+.replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+.replaceAll('\\*', '[^/]*');
+return new RegExp(`^${escaped}$`).test(filePath);
+return filePath === pattern;
+const { wp, base } = parseArgs(process.argv.slice(2));
+if (!wp || !OWNED_PATHS[wp]) {
+console.error(`Usage: node tools/check-ownership.mjs --wp <${Object.keys(OWNED_PATHS).join('|')}> [--base main]`);
+const wpNum = wp.replace(/^WP-/, '');
+const allowed = [...OWNED_PATHS[wp], `docs/architecture/icr/WP${wpNum}-*.md`];
+const changed = new Set();
+const committed = execFileSync('git', ['diff', '--name-only', `${base}...HEAD`], {
+for (const line of committed.split(/\r?\n/)) {
+if (line.trim()) changed.add(line.trim());
+console.error(`FAIL [check-ownership]: git diff against ${base} failed: ${err.message}`);
+const status = execFileSync('git', ['status', '--porcelain', '-uall'], { encoding: 'utf8' });
+for (const line of status.split(/\r?\n/)) {
+if (!line.trim()) continue;
+const rawPath = line.slice(3).trim();
+const pathPart = rawPath.includes(' -> ') ? rawPath.split(' -> ').pop() : rawPath;
+if (pathPart) changed.add(pathPart);
+const violations = [];
+for (const file of [...changed].sort()) {
+if (!allowed.some((pat) => matchesGlob(file, pat))) {
+violations.push(file);
+if (violations.length > 0) {
+console.error(`FAIL [check-ownership] ${wp} touched files outside its ownedPaths:`);
+for (const v of violations) console.error(`  - ${v}`);
+console.log(`check-ownership OK (${wp}: ${changed.size} changed file(s), all within ownedPaths).`);
+// `node tools/docs.mjs build` regenerates AGENTS.md and .ai/rules/index.md.
+// `node tools/docs.mjs check` verifies front matter, links, symlinks, AGENTS.md cap,
+// absence of CLAUDE.md, and generated file freshness.
+// Standard-library only (zero external dependencies).
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+const MAIN = '.ai/guidelines/main.md';
+const RESOLVER = '.ai/guidelines/resolver.md';
+const AGENTS = 'AGENTS.md';
+const RULES_INDEX = '.ai/rules/index.md';
+const MANIFEST = 'docs/manifest.json';
+const MAX_AGENTS_BYTES = 8000;
+const MAX_AGENTS_LINES = 200;
+const VALID_DOC_CLASSES = new Set(['guide', 'generated', 'record', 'frozen']);
+const IGNORE_DIRS = new Set(['.git', 'node_modules', 'target', 'build', 'dist', 'spikes', '.venv']);
+function walk(dir, out = []) {
+if (IGNORE_DIRS.has(entry.name)) continue;
+const rel = relative(ROOT, full).replaceAll('\\', '/');
+if (entry.isDirectory()) walk(full, out);
+function parseFrontMatter(raw) {
+const m = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+if (!m) return null;
+let currentKey = null;
+for (const line of m[1].split(/\r?\n/)) {
+if (!line.trim() || line.trim().startsWith('#')) continue;
+const listItem = line.match(/^\s+-\s+(.*)$/);
+if (listItem && currentKey) {
+data[currentKey].push(listItem[1].trim().replace(/^['"]|['"]$/g, ''));
+const kv = line.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/);
+const [, key, valRaw] = kv;
+const val = valRaw.trim();
+} else if (val === '') {
+} else if (val.startsWith('[') && val.endsWith(']')) {
+.map((s) => s.trim().replace(/^['"]|['"]$/g, ''))
+data[key] = val.replace(/^['"]|['"]$/g, '');
+return { data, body: m[2].trim() };
+const files = walk(ROOT);
+const fail = (owner, msg) => failures.push({ owner, msg });
+function loadDocClasses() {
+const full = join(ROOT, MANIFEST);
+if (!existsSync(full)) return {};
+const parsed = JSON.parse(readFileSync(full, 'utf8'));
+const classes = parsed.classes || parsed;
+for (const [docPath, docClass] of Object.entries(classes)) {
+if (!VALID_DOC_CLASSES.has(docClass)) {
+fail(MANIFEST, `${docPath}: invalid doc class "${docClass}" (expected guide|generated|record|frozen)`);
+fail(MANIFEST, `invalid JSON: ${err.message}`);
+const docClasses = loadDocClasses();
+const docClassOf = (rel) => docClasses[rel] || 'guide';
+const readDoc = (rel, owner) => {
+const parsed = parseFrontMatter(readFileSync(join(ROOT, rel), 'utf8'));
+fail(owner, `${rel} is missing YAML front matter`);
+return { path: rel, ...parsed };
+const main = readDoc(MAIN, MAIN);
+const resolver = readFileSync(join(ROOT, RESOLVER), 'utf8').trim();
+.filter((f) => f.startsWith('docs/') && f.endsWith('.md') && docClassOf(f) === 'guide')
+.map((f) => readDoc(f, RESOLVER))
+.filter((f) => /^\.ai\/rules\/[^/]+\.md$/.test(f) && f !== RULES_INDEX)
+const skills = files
+.filter((f) => /^\.ai\/skills\/[^/]+\/SKILL\.md$/.test(f))
+.map((f) => readDoc(f, MAIN))
+for (const d of docs) {
+if (!d.data.read_when) fail(RESOLVER, `${d.path}: missing read_when`);
+for (const k of ['paths', 'checks']) {
+if (!Array.isArray(d.data[k])) fail(RESOLVER, `${d.path}: missing ${k} list`);
+for (const t of traps) {
+if (!Array.isArray(t.data.paths) || t.data.paths.length === 0) {
+fail(RESOLVER, `${t.path}: trap rule needs non-empty paths`);
+for (const s of skills) {
+if (!s.data.name || !s.data.description) fail(MAIN, `${s.path}: skill needs name and description`);
+function renderAgents() {
+const byTask = docs.map((d) => `| ${d.data.read_when} | [${d.path}](${d.path}) |`);
+const byPath = [...docs, ...traps]
+.flatMap((d) => (d.data.paths || []).map((p) => ({ p, doc: d.path })))
+.sort((a, b) => a.p.localeCompare(b.p) || a.doc.localeCompare(b.doc))
+.map(({ p, doc }) => `| \`${p}\` | [${doc}](${doc}) |`);
+const byCheck = docs
+.flatMap((d) => (d.data.checks || []).map((c) => ({ c, doc: d.path })))
+.sort((a, b) => a.c.localeCompare(b.c) || a.doc.localeCompare(b.doc))
+.map(({ c, doc }) => `| \`${c}\` | [${doc}](${doc}) |`);
+const skillRows = skills.map((s) => `| \`${s.data.name}\` | ${s.data.description} | [${s.path}](${s.path}) |`);
+main ? main.body : '',
+'### By what you are doing',
+'| You are | Read |',
+'### By the path you are editing',
+...(byPath.length ? byPath : ['| *(none yet)* | — |']),
+'### By the check that failed',
+...(byCheck.length ? byCheck : ['| *(none yet)* | — |']),
+'### Repository Skills',
+'| Skill | Purpose | Path |',
+'| --- | --- | --- |',
+function renderRulesIndex() {
+const rows = traps.map((t) => `- [${t.path}](${relative('.ai/rules', t.path)}) — paths: ${(t.data.paths || []).map((p) => `\`${p}\``).join(', ')}`);
+'<!-- Generated by `mise run docs:build`. Do not edit directly. -->',
+'# Path Rules Index',
+...(rows.length ? rows : ['- *(no path trap rules yet)*']),
+const cmd = process.argv[2] || 'check';
+const expectedAgents = renderAgents();
+const expectedRulesIndex = renderRulesIndex();
+const agentsBytes = Buffer.byteLength(expectedAgents, 'utf8');
+const agentsLines = expectedAgents.split('\n').length;
+if (agentsBytes > MAX_AGENTS_BYTES) {
+fail(AGENTS, `${AGENTS} exceeds ${MAX_AGENTS_BYTES} UTF-8 bytes (${agentsBytes} bytes); group entries into subindexes`);
+if (agentsLines > MAX_AGENTS_LINES) {
+fail(AGENTS, `${AGENTS} exceeds ${MAX_AGENTS_LINES} lines (${agentsLines} lines); group entries into subindexes`);
+if (cmd === 'build') {
+if (failures.length) {
+for (const f of failures) console.error(`[${f.owner}] ${f.msg}`);
+writeFileSync(join(ROOT, AGENTS), expectedAgents);
+writeFileSync(join(ROOT, RULES_INDEX), expectedRulesIndex);
+console.log(`Built ${AGENTS} (${agentsBytes} bytes, ${agentsLines} lines) and ${RULES_INDEX} (${docs.length} docs, ${traps.length} traps, ${skills.length} skills).`);
+if (files.some((f) => f === 'CLAUDE.md' || f.endsWith('/CLAUDE.md'))) {
+fail(MAIN, 'CLAUDE.md found: Claude Code auto-reads AGENTS.md; remove CLAUDE.md files');
+for (const [linkPath, target] of [
+['.claude/skills', '../.ai/skills'],
+['.claude/rules', '../.ai/rules'],
+['.agents/skills', '../.ai/skills'],
+const full = join(ROOT, linkPath);
+if (!existsSync(full) || !lstatSync(full).isSymbolicLink() || readlinkSync(full) !== target) {
+fail(MAIN, `${linkPath} must be a symlink to ${target}`);
+for (const appComposer of files.filter((f) => /^apps\/[^/]+\/composer\.json$/.test(f))) {
+const parsed = JSON.parse(readFileSync(join(ROOT, appComposer), 'utf8'));
+const repos = Array.isArray(parsed.repositories) ? parsed.repositories : Object.values(parsed.repositories || {});
+for (const repo of repos) {
+if (repo?.type === 'path' && repo.options?.symlink !== false) {
+fail(appComposer, `path repository ${repo.url} must set "options": {"symlink": false} for monorepo root-directory deploys`);
+if (!existsSync(join(ROOT, AGENTS)) || readFileSync(join(ROOT, AGENTS), 'utf8') !== expectedAgents) {
+fail(MAIN, `${AGENTS} is stale; run \`mise run docs:build\``);
+if (!existsSync(join(ROOT, RULES_INDEX)) || readFileSync(join(ROOT, RULES_INDEX), 'utf8') !== expectedRulesIndex) {
+fail(RESOLVER, `${RULES_INDEX} is stale; run \`mise run docs:build\``);
+for (const rel of [AGENTS, ...docs.map((d) => d.path)]) {
+for (const m of text.matchAll(/\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)/g)) {
+if (/^(https?:|mailto:|file:)/.test(href)) continue;
+const target = resolve(dirname(join(ROOT, rel)), href);
+if (!existsSync(target)) fail(rel, `broken link: ${href}`);
+for (const f of failures) console.error(`FAIL [${f.owner}]: ${f.msg}`);
+console.log(`docs:check OK (${docs.length} docs, ${traps.length} traps, ${skills.length} skills, AGENTS.md ${agentsBytes} bytes / ${agentsLines} lines).`);
+// Stdlib Node audit for apps/server web build & npm OSI-permissive licenses.
+// Invoked by `mise run web:check` and WP-6 (`AGENTCHAT_REQUIRE_WEB=1 mise run web:check`).
+import { join } from 'node:path';
+const SERVER_DIR = join(ROOT, 'apps/server');
+const NODE_MODULES = join(SERVER_DIR, 'node_modules');
+const REQUIRE_WEB = process.env.AGENTCHAT_REQUIRE_WEB === '1';
+function checkSpdx(expr) {
+if (!expr) return false;
+const cleaned = expr.replace(/[()]/g, '').replaceAll('/', ' OR ');
+const orParts = cleaned.split(/\s+OR\s+/i);
+return orParts.some((part) => {
+const andParts = part.split(/\s+AND\s+/i);
+return andParts.every((tok) => ALLOWED_LICENSES.has(tok.trim()));
+if (!existsSync(NODE_MODULES)) {
+console.error('FAIL [web:check]: AGENTCHAT_REQUIRE_WEB=1 but apps/server/node_modules does not exist.');
+console.log('SKIP web:check (apps/server/node_modules not present and AGENTCHAT_REQUIRE_WEB!=1).');
+function scanNodeModules(dir) {
+if (entry.name.startsWith('.')) continue;
+if (entry.name.startsWith('@') && entry.isDirectory()) {
+scanNodeModules(full);
+const pkgJson = join(full, 'package.json');
+if (existsSync(pkgJson)) {
+const pkg = JSON.parse(readFileSync(pkgJson, 'utf8'));
+const lic = typeof pkg.license === 'string' ? pkg.license : pkg.license?.type;
+if (!checkSpdx(lic)) {
+failures.push(`${pkg.name || entry.name}@${pkg.version || '?'}: non-allowlisted license "${lic || 'MISSING'}"`);
+failures.push(`invalid package.json at ${pkgJson}: ${err.message}`);
+const nested = join(full, 'node_modules');
+if (existsSync(nested)) scanNodeModules(nested);
+scanNodeModules(NODE_MODULES);
+const serverPkgPath = join(SERVER_DIR, 'package.json');
+if (existsSync(serverPkgPath)) {
+const pkg = JSON.parse(readFileSync(serverPkgPath, 'utf8'));
+const scripts = pkg.scripts || {};
+if (scripts.typecheck) {
+execFileSync('npm', ['run', 'typecheck'], { cwd: SERVER_DIR, stdio: 'inherit' });
+if (scripts.build) {
+execFileSync('npm', ['run', 'build'], { cwd: SERVER_DIR, stdio: 'inherit' });
+for (const f of failures) console.error(`FAIL [npm-licenses]: ${f}`);
+console.log(`web:check OK (${audited} npm packages audited, OSI-permissive licenses verified).`);
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use anyhow::{Context as _, Result, bail};
+use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package, PackageId};
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+#[derive(Debug, Deserialize)]
+target_triples: Vec<String>,
+platform_leaves: PlatformLeaves,
+source_scan: SourceScan,
+quarantines: BTreeMap<String, Vec<String>>,
+isolation: Isolation,
+call_sites: CallSites,
+struct PlatformLeaves {
+daemon_apps: Vec<String>,
+desktop_apps: Vec<String>,
+portable_consumers: Vec<String>,
+os_crates: Vec<String>,
+shared_transitive_prefixes: Vec<String>,
+daemon_transitive_prefixes: Vec<String>,
+linux_only_crates: Vec<String>,
+direct_os_bindings: Vec<String>,
+banned_workspace_prefixes: Vec<String>,
+banned_workspace_exact: Vec<String>,
+forbidden_tokens: Vec<String>,
+allowlisted_files: Vec<String>,
+engine_banned_workspace_deps: Vec<String>,
+server_allowed_workspace_deps: Vec<String>,
+view_crates: Vec<String>,
+view_banned_workspace_deps: Vec<String>,
+ring0_banned_deps: Vec<String>,
+ring0_forbidden_tokens: Vec<String>,
+seal_envelope_file: String,
+link_send_file: String,
+allowed: Vec<String>,
+scoped_exceptions: Vec<ScopedException>,
+struct ScopedException {
+fn load_policy(root: &Path) -> Result<ArchPolicy> {
+let raw = fs::read_to_string(root.join("arch.toml")).context("reading arch.toml")?;
+toml::from_str(&raw).context("parsing arch.toml")
+pub fn compute_policy_lock_hash(root: &Path) -> Result<String> {
+let arch_bytes = fs::read(root.join("arch.toml")).context("reading arch.toml")?;
+let deny_bytes = fs::read(root.join("deny.toml")).context("reading deny.toml")?;
+let mut hasher = Sha256::new();
+hasher.update(&arch_bytes);
+hasher.update(b"\n---\n");
+hasher.update(&deny_bytes);
+Ok(hex::encode(hasher.finalize()))
+fn pkg_ring(pkg: &Package) -> Option<u64> {
+.and_then(|m| m.get("ring"))
+.and_then(|r| r.as_u64())
+fn matches_prefix_or_exact(name: &str, patterns: &[String]) -> bool {
+patterns.iter().any(|p| {
+if p.ends_with('-') {
+name.starts_with(p.as_str())
+name == p || name.starts_with(&format!("{p}-")) || name.starts_with(&format!("{p}_"))
+fn transitive_closure<'a>(meta: &'a Metadata, root_id: &'a PackageId) -> BTreeSet<&'a PackageId> {
+let mut visited = BTreeSet::new();
+let Some(resolve) = &meta.resolve else {
+let node_map: BTreeMap<&PackageId, &cargo_metadata::Node> =
+resolve.nodes.iter().map(|n| (&n.id, n)).collect();
+let mut queue = VecDeque::new();
+queue.push_back(root_id);
+visited.insert(root_id);
+while let Some(cur) = queue.pop_front() {
+if let Some(node) = node_map.get(cur) {
+for dep in &node.deps {
+// Ignore dev-only edges in production closure checks.
+let has_non_dev = dep.dep_kinds.is_empty()
+.any(|dk| dk.kind != DependencyKind::Development);
+if has_non_dev && visited.insert(&dep.pkg) {
+queue.push_back(&dep.pkg);
+fn check_spdx_expression(expr: &str, allowed: &BTreeSet<String>) -> bool {
+// Evaluate SPDX expression supporting parentheses, OR, AND, and `/` (legacy OR).
+let normalized = expr.replace('/', " OR ");
+eval_or(&normalized, allowed)
+fn strip_outer_parens(s: &str) -> &str {
+let mut cur = s.trim();
+if !(cur.starts_with('(') && cur.ends_with(')')) {
+let mut depth = 0i32;
+let mut matches_outer = true;
+for (idx, ch) in cur.char_indices() {
+if depth == 0 && idx + 1 < cur.len() {
+matches_outer = false;
+if matches_outer && depth == 0 {
+cur = cur[1..cur.len() - 1].trim();
+fn split_top_level<'a>(s: &'a str, op: &str) -> Vec<&'a str> {
+let mut parts = Vec::new();
+let mut start = 0usize;
+let bytes = s.as_bytes();
+let op_bytes = op.as_bytes();
+while i < bytes.len() {
+&& i + op_bytes.len() <= bytes.len()
+&& &bytes[i..i + op_bytes.len()] == op_bytes
+parts.push(s[start..i].trim());
+i += op_bytes.len();
+parts.push(s[start..].trim());
+fn eval_or(expr: &str, allowed: &BTreeSet<String>) -> bool {
+let clean = strip_outer_parens(expr);
+let or_parts = split_top_level(clean, " OR ");
+if or_parts.len() > 1 {
+return or_parts.into_iter().any(|p| eval_or(p, allowed));
+let and_parts = split_top_level(clean, " AND ");
+if and_parts.len() > 1 {
+return and_parts.into_iter().all(|p| eval_or(p, allowed));
+allowed.contains(clean)
+fn strip_cfg_test_tail(src: &str) -> &str {
+if let Some(pos) = src.find("#[cfg(test)]") {
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+for entry in fs::read_dir(dir)? {
+let path = entry.path();
+let name = entry.file_name();
+if name == "target" || name == "node_modules" || name == ".git" {
+collect_rs_files(&path, out)?;
+} else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+fn walk_filenames(dir: &Path, root: &Path, bad_files: &mut Vec<String>) -> Result<()> {
+let name_str = name.to_string_lossy();
+".git" | "target" | "node_modules" | "dist" | "build"
+let ft = entry.file_type()?;
+if ft.is_symlink() {
+walk_filenames(&path, root, bad_files)?;
+.replace('\\', "/");
+if name_str == "CLAUDE.md" || (name_str == "AGENTS.md" && rel != "AGENTS.md") {
+bad_files.push(rel);
+pub fn run_arch_check(root: &Path) -> Result<()> {
+let policy = load_policy(root)?;
+let mut violations: Vec<String> = Vec::new();
+// Unfiltered workspace metadata
+let meta = MetadataCommand::new()
+.manifest_path(root.join("Cargo.toml"))
+.other_options(["--locked".to_string()])
+.context("running cargo metadata --locked")?;
+let pkg_by_id: BTreeMap<&PackageId, &Package> =
+meta.packages.iter().map(|p| (&p.id, p)).collect();
+let ws_members: BTreeSet<&PackageId> = meta.workspace_members.iter().collect();
+let ws_by_name: BTreeMap<&str, &Package> = meta
+.filter(|p| ws_members.contains(&p.id))
+.map(|p| (p.name.as_str(), p))
+// Rule A1: Ring direction + metadata presence
+for pkg in ws_by_name.values() {
+let Some(ring) = pkg_ring(pkg) else {
+violations.push(format!(
+"[A1] workspace package `{}` missing [package.metadata.agentchat] ring",
+for dep in &pkg.dependencies {
+if dep.kind == DependencyKind::Development {
+if let Some(dep_pkg) = ws_by_name.get(dep.name.as_str())
+&& let Some(dep_ring) = pkg_ring(dep_pkg)
+"[A1] `{}` (ring {ring}) depends on higher-ring `{}` (ring {dep_ring})",
+pkg.name, dep_pkg.name
+// Rule A2: Platform leaves
+if policy.platform_leaves.os_crates.contains(&dep.name)
+&& !policy.platform_leaves.daemon_apps.contains(&pkg.name)
+&& !policy.platform_leaves.desktop_apps.contains(&pkg.name)
+"[A2] `{}` is forbidden from depending on OS platform crate `{}`",
+if dep.name == "agentchat-platform-portable"
+.contains(&pkg.name)
+"[A2] `{}` is forbidden from depending on `agentchat-platform-portable`",
+// Rule A3 & A4: 3-target-triple transitive closure verification (collect active packages for A14)
+let mut target_active_packages: BTreeMap<PackageId, Package> = BTreeMap::new();
+for triple in &policy.target_triples {
+let t_meta = MetadataCommand::new()
+"--locked".to_string(),
+"--filter-platform".to_string(),
+.with_context(|| format!("running cargo metadata --filter-platform {triple}"))?;
+let t_pkgs: BTreeMap<&PackageId, &Package> =
+t_meta.packages.iter().map(|p| (&p.id, p)).collect();
+let t_ws: BTreeSet<&PackageId> = t_meta.workspace_members.iter().collect();
+for p in &t_meta.packages {
+target_active_packages
+.entry(p.id.clone())
+.or_insert_with(|| p.clone());
+for pkg in t_meta.packages.iter().filter(|p| t_ws.contains(&p.id)) {
+let ring = pkg_ring(pkg).unwrap_or(4);
+let closure = transitive_closure(&t_meta, &pkg.id);
+let is_shared = ring <= 2
+| "agentchat-platform-portable"
+for dep_id in &closure {
+if let Some(dep_pkg) = t_pkgs.get(dep_id)
+&& matches_prefix_or_exact(
+&policy.bans.shared_transitive_prefixes,
+"[A3] `{}` transitively depends on banned Linux/desktop crate `{}` on target `{triple}`",
+if triple != "x86_64-unknown-linux-gnu"
+&& (policy.platform_leaves.daemon_apps.contains(&pkg.name)
+|| policy.platform_leaves.desktop_apps.contains(&pkg.name))
+&& policy.bans.linux_only_crates.contains(&dep_pkg.name)
+"[A4] `{}` leaks Linux-only crate `{}` on non-Linux target `{triple}`",
+// Check daemon standalone closure via `cargo tree` (exact feature resolution without apps/tray)
+let tree_out = std::process::Command::new("cargo")
+.with_context(|| format!("running cargo tree -p agentchat-daemon --target {triple}"))?;
+if !tree_out.status.success() {
+"cargo tree failed for agentchat-daemon on {triple}: {}",
+String::from_utf8_lossy(&tree_out.stderr)
+let tree_str = String::from_utf8_lossy(&tree_out.stdout);
+for line in tree_str.lines() {
+if let Some(dep_name) = line.split_whitespace().next()
+&& matches_prefix_or_exact(dep_name, &policy.bans.daemon_transitive_prefixes)
+"[A3] daemon `agentchat-daemon` transitively depends on desktop crate `{dep_name}` on target `{triple}`"
+// Rule A5: Direct OS-binding ban
+if ring <= 2 || pkg.name == "agentchat-server" {
+if policy.bans.direct_os_bindings.contains(&dep.name) {
+"[A5] `{}` directly depends on OS-binding crate `{}`",
+// Rule A6, A10 (source scan), A12 (call sites)
+let Some(pkg_dir) = pkg.manifest_path.parent() else {
+let src_dir = pkg_dir.as_std_path().join("src");
+let mut rs_files = Vec::new();
+collect_rs_files(&src_dir, &mut rs_files)?;
+let check_a6 = ring <= 2
+"agentchat-platform-portable"
+| "agentchat-server"
+for file in rs_files {
+let content = fs::read_to_string(&file)?;
+let prod = strip_cfg_test_tail(&content);
+if check_a6 && !policy.source_scan.allowlisted_files.contains(&rel) {
+for tok in &policy.source_scan.forbidden_tokens {
+if prod.contains(tok) {
+.push(format!("[A6] forbidden OS token `{tok}` found in `{rel}`"));
+for tok in &policy.isolation.ring0_forbidden_tokens {
+"[A10] Ring-0 purity token `{tok}` found in `{rel}`"
+if pkg.name != "agentchat-crypto"
+&& pkg.name != "agentchat-xtask"
+&& rel != policy.call_sites.seal_envelope_file
+&& prod.contains("seal_envelope(")
+"[A12] `seal_envelope(` called outside `{}` in `{rel}`",
+policy.call_sites.seal_envelope_file
+if pkg.name != "agentchat-xtask"
+&& rel != policy.call_sites.link_send_file
+&& prod.contains("Link::send(")
+"[A12] `Link::send(` called outside `{}` in `{rel}`",
+policy.call_sites.link_send_file
+// Rule A7: Heavy-dependency quarantines (direct deps)
+if let Some(allowed_pkgs) = policy.quarantines.get(&dep.name)
+&& !allowed_pkgs.contains(&pkg.name)
+"[A7] quarantined crate `{}` directly depended on by `{}` (allowed: {:?})",
+dep.name, pkg.name, allowed_pkgs
+// Rule A8: Engine & Server isolation
+if let Some(engine) = ws_by_name.get("agentchat-engine") {
+for dep in &engine.dependencies {
+.engine_banned_workspace_deps
+.contains(&dep.name)
+|| (dep.name.starts_with("agentchat-connector-")
+&& dep.name != "agentchat-connector-api")
+"[A8] `agentchat-engine` must remain ports-only; forbidden dep `{}`",
+if let Some(server) = ws_by_name.get("agentchat-server") {
+for dep in &server.dependencies {
+if dep.name.starts_with("agentchat-")
+.server_allowed_workspace_deps
+"[A8] `agentchat-server` has forbidden workspace dep `{}`",
+// Rule A9: Connector & View isolation
+if pkg.name.starts_with("agentchat-connector-")
+&& pkg.name != "agentchat-connector-api"
+&& pkg.name != "agentchat-connector-host"
+if (dep.name.starts_with("agentchat-connector-")
+|| dep.name == "agentchat-engine"
+"[A9] connector `{}` has forbidden dep `{}`",
+if policy.isolation.view_crates.contains(&pkg.name) {
+.view_banned_workspace_deps
+"[A9] view crate `{}` has forbidden dep `{}`",
+// Rule A10: Ring-0 banned deps
+if pkg_ring(pkg) == Some(0) {
+if policy.isolation.ring0_banned_deps.contains(&dep.name) {
+"[A10] Ring-0 crate `{}` has banned async/IO dep `{}`",
+// Rule A11: Workspace lints check
+let raw_toml = fs::read_to_string(pkg.manifest_path.as_std_path())?;
+if !raw_toml.contains("[lints]") || !raw_toml.contains("workspace = true") {
+"[A11] `{}` must inherit `[lints] workspace = true`",
+// Rule A13: Tamper-proof arch.toml + deny.toml SHA-256 hash lock in docs/architecture/boundaries.md
+let expected_hash = compute_policy_lock_hash(root)?;
+let boundaries_doc = fs::read_to_string(root.join("docs/architecture/boundaries.md"))
+.context("reading docs/architecture/boundaries.md")?;
+let expected_marker = format!("ARCH_LOCK_SHA256: {expected_hash}");
+if !boundaries_doc.contains(&expected_marker) {
+"[A13] policy lock hash mismatch in docs/architecture/boundaries.md (expected `{expected_marker}`)"
+// Rule A14: Hermetic OSI license audit (active across 3 desktop/server targets), banned crates, single libsqlite3-sys, zero CLAUDE.md / nested AGENTS.md
+let base_allowed: BTreeSet<String> = policy.licenses.allowed.iter().cloned().collect();
+let mut sqlite_versions: BTreeSet<String> = BTreeSet::new();
+for pkg in &meta.packages {
+if pkg.name == "libsqlite3-sys" {
+sqlite_versions.insert(pkg.version.to_string());
+if policy.bans.banned_workspace_exact.contains(&pkg.name)
+|| matches_prefix_or_exact(&pkg.name, &policy.bans.banned_workspace_prefixes)
+"[A14] banned dependency `{}` ({}) present in workspace graph",
+pkg.name, pkg.version
+for pkg in target_active_packages.values() {
+if ws_members.contains(&pkg.id) {
+let mut allowed = base_allowed.clone();
+for exc in &policy.licenses.scoped_exceptions {
+if pkg.name == exc.name {
+allowed.extend(exc.allow.iter().cloned());
+match &pkg.license {
+if !check_spdx_expression(expr, &allowed) {
+"[A14] crate `{}` ({}) has non-allowlisted license `{expr}`",
+if pkg.license_file.is_none() {
+"[A14] crate `{}` ({}) has no license metadata",
+if sqlite_versions.len() > 1 {
+"[A14] multiple libsqlite3-sys versions detected: {sqlite_versions:?}"
+let mut bad_entry_files = Vec::new();
+walk_filenames(root, root, &mut bad_entry_files)?;
+for f in bad_entry_files {
+"[A14] forbidden entrypoint file `{f}` (zero CLAUDE.md or nested AGENTS.md allowed)"
+// Also silence unused warning on pkg_by_id
+let _ = pkg_by_id.len();
+if !violations.is_empty() {
+for v in &violations {
+eprintln!("FAIL {v}");
+bail!("arch-check failed with {} violation(s)", violations.len());
+"arch-check OK ({} workspace members, 3 target triples, {} resolved crates, single libsqlite3-sys {:?}, lock {}..)",
+meta.packages.len(),
+&expected_hash[..12],
+pub fn run_self_tests() -> Result<()> {
+let allowed: BTreeSet<String> = ["MIT", "Apache-2.0", "ISC", "BSD-3-Clause"]
+.map(str::to_string)
+// Positive license cases
+if !check_spdx_expression("MIT OR Apache-2.0", &allowed) {
+bail!("self-test failed: MIT OR Apache-2.0 should pass");
+if !check_spdx_expression("Apache-2.0 AND ISC", &allowed) {
+bail!("self-test failed: Apache-2.0 AND ISC should pass");
+if !check_spdx_expression("(MIT OR Apache-2.0) AND BSD-3-Clause", &allowed) {
+bail!("self-test failed: parenthesized expression should pass");
+// Negative license cases (copyleft / source-available must FAIL)
+"AGPL-3.0-or-later",
+if check_spdx_expression(bad, &allowed) {
+bail!("self-test failed: `{bad}` must be rejected");
+// Negative prefix ban cases
+"wayland-".to_string(),
+"mcp_agent_mail".to_string(),
+"trufflehog".to_string(),
+"agentapi".to_string(),
+if !matches_prefix_or_exact(hit, &banned) {
+bail!("self-test failed: `{hit}` must match banned prefix rule");
+if matches_prefix_or_exact("openssl-probe", &["openssl".to_string()]) {
+// Exact match check keeps openssl-probe separate from banned_workspace_exact
+// Negative cfg(test) stripping keeps production violations visible
+let prod = strip_cfg_test_tail(
+"fn f() { #[cfg(target_os = \"linux\")] {} }\n#[cfg(test)]\nmod tests {}",
+if !prod.contains("cfg(target_os") {
+bail!("self-test failed: A6 production scan missed cfg(target_os)");
+"arch-check --self-test OK (license evaluator, banned prefix matcher, A6 source scanner verified)"
+use std::path::Path;
+use agentchat_brand::Brand;
+use anyhow::{Result, bail};
+pub fn run(root: &Path, check: bool) -> Result<()> {
+let b = Brand::CURRENT;
+let expected = format!(
+"// GENERATED by `cargo xtask brand generate` from root `brand.toml`. Do not edit.\n\
+export const BRAND = {{\n\
+productName: {:?},\n\
+displayName: {:?},\n\
+reverseDns: {:?},\n\
+let dest = root.join("apps/server/resources/js/brand.ts");
+match fs::read_to_string(&dest) {
+Ok(actual) if actual == expected => {
+println!("brand check OK ({})", dest.display());
+_ => bail!("stale {}: run `cargo xtask brand generate`", dest.display()),
+if let Some(parent) = dest.parent() {
+fs::create_dir_all(parent)?;
+fs::write(&dest, expected)?;
+println!("generated {}", dest.display());
+use schemars::schema_for;
+mismatches: &mut Vec<String>,
+match fs::read_to_string(path) {
+Ok(actual) if actual == expected => {}
+_ => mismatches.push(path.display().to_string()),
+if let Some(parent) = path.parent() {
+fs::write(path, expected)?;
+fn generate_ts_contracts() -> String {
+let cfg = ts_rs::Config::default();
+let mut out = String::new();
+out.push_str("// GENERATED by `cargo xtask contracts`. Do not edit by hand.\n\n");
+let decls: Vec<String> = vec![
+agentchat_protocol::DeviceAddr::decl(&cfg),
+agentchat_protocol::CipherSuite::decl(&cfg),
+agentchat_protocol::EnvelopeHeader::decl(&cfg),
+agentchat_protocol::SealedEnvelope::decl(&cfg),
+agentchat_protocol::Intent::decl(&cfg),
+agentchat_protocol::ContentRef::decl(&cfg),
+agentchat_protocol::AnsweredBy::decl(&cfg),
+agentchat_protocol::AnsweringMode::decl(&cfg),
+agentchat_protocol::Provenance::decl(&cfg),
+agentchat_protocol::Request::decl(&cfg),
+agentchat_protocol::Reply::decl(&cfg),
+agentchat_protocol::TaskState::decl(&cfg),
+agentchat_protocol::ReasonCode::decl(&cfg),
+agentchat_protocol::StatusUpdate::decl(&cfg),
+agentchat_protocol::DevicePublicKeys::decl(&cfg),
+agentchat_protocol::Control::decl(&cfg),
+agentchat_protocol::BodyKind::decl(&cfg),
+agentchat_protocol::EnvelopeBody::decl(&cfg),
+agentchat_protocol::ShareDescriptor::decl(&cfg),
+agentchat_policy::HoldReason::decl(&cfg),
+agentchat_policy::OwnerDecision::decl(&cfg),
+agentchat_viewmodel::ActionToken::decl(&cfg),
+agentchat_viewmodel::Screen::decl(&cfg),
+agentchat_viewmodel::Tone::decl(&cfg),
+agentchat_viewmodel::ConnectionState::decl(&cfg),
+agentchat_viewmodel::ActionStyle::decl(&cfg),
+agentchat_viewmodel::ActionButton::decl(&cfg),
+agentchat_viewmodel::RiskChip::decl(&cfg),
+agentchat_viewmodel::ApprovalCard::decl(&cfg),
+agentchat_viewmodel::SharedState::decl(&cfg),
+agentchat_viewmodel::SessionRow::decl(&cfg),
+agentchat_viewmodel::SettingRequestBanner::decl(&cfg),
+agentchat_viewmodel::TrayView::decl(&cfg),
+agentchat_viewmodel::SetupView::decl(&cfg),
+agentchat_viewmodel::SessionsView::decl(&cfg),
+agentchat_viewmodel::ApprovalsView::decl(&cfg),
+agentchat_viewmodel::ActivityItem::decl(&cfg),
+agentchat_viewmodel::ActivityView::decl(&cfg),
+agentchat_viewmodel::ScreenState::decl(&cfg),
+agentchat_viewmodel::ViewSnapshot::decl(&cfg),
+agentchat_viewmodel::ViewIntent::decl(&cfg),
+agentchat_server_contract::ServerInfo::decl(&cfg),
+agentchat_server_contract::DeviceRecord::decl(&cfg),
+agentchat_server_contract::DirectoryParticipant::decl(&cfg),
+agentchat_server_contract::SettingRequestKind::decl(&cfg),
+agentchat_server_contract::SettingRequestStatus::decl(&cfg),
+agentchat_server_contract::SettingRequestDto::decl(&cfg),
+agentchat_server_contract::ActivityEventKind::decl(&cfg),
+agentchat_server_contract::ActivityEventDto::decl(&cfg),
+agentchat_server_contract::web::DashboardPage::decl(&cfg),
+agentchat_server_contract::web::PeoplePage::decl(&cfg),
+agentchat_server_contract::web::ManagedSessionDto::decl(&cfg),
+agentchat_server_contract::web::SessionsPage::decl(&cfg),
+agentchat_server_contract::web::ActivityPage::decl(&cfg),
+agentchat_server_contract::web::DevicesPage::decl(&cfg),
+agentchat_server_contract::web::LinkDevicePage::decl(&cfg),
+agentchat_server_contract::web::InstallCommand::decl(&cfg),
+agentchat_server_contract::web::ShareLandingPage::decl(&cfg),
+agentchat_server_contract::web::InstallPage::decl(&cfg),
+agentchat_server_contract::web::SettingsPage::decl(&cfg),
+out.push_str("export ");
+out.push_str(&decl);
+out.push_str("\n\n");
+let mut mismatches = Vec::new();
+let schemas: Vec<(&str, serde_json::Value)> = vec![
+"contracts/wire/sealed-envelope.schema.json",
+serde_json::to_value(schema_for!(agentchat_protocol::SealedEnvelope))?,
+"contracts/wire/envelope-body.schema.json",
+serde_json::to_value(schema_for!(agentchat_protocol::EnvelopeBody))?,
+"contracts/ipc/hello.schema.json",
+serde_json::to_value(schema_for!(agentchat_ipc_contract::HelloParams))?,
+"contracts/ipc/ask.schema.json",
+serde_json::to_value(schema_for!(agentchat_ipc_contract::AskParams))?,
+"contracts/server/relay-client.schema.json",
+serde_json::to_value(schema_for!(agentchat_server_contract::relay::ClientFrame))?,
+"contracts/server/relay-server.schema.json",
+serde_json::to_value(schema_for!(agentchat_server_contract::relay::ServerFrame))?,
+"contracts/view/view-snapshot.schema.json",
+serde_json::to_value(schema_for!(agentchat_viewmodel::ViewSnapshot))?,
+"contracts/view/view-intent.schema.json",
+serde_json::to_value(schema_for!(agentchat_viewmodel::ViewIntent))?,
+"contracts/connector/connector-manifest.schema.json",
+serde_json::to_value(schema_for!(agentchat_connector_api::ConnectorManifest))?,
+for (rel, schema) in schemas {
+let mut pretty = serde_json::to_string_pretty(&schema)?;
+write_or_check(&root.join(rel), &pretty, check, &mut mismatches)?;
+let ts_out = generate_ts_contracts();
+&root.join("apps/server/resources/js/types/contracts.d.ts"),
+if !mismatches.is_empty() {
+for m in &mismatches {
+eprintln!("STALE contract artifact: {m}");
+bail!("contracts --check failed; run `cargo xtask contracts` to regenerate");
+println!("contracts --check OK");
+"generated contracts/ JSON Schemas and apps/server/resources/js/types/contracts.d.ts"
+use std::process::ExitCode;
+use clap::{Parser, Subcommand};
+#[derive(Parser, Debug)]
+about = "agent-chat workspace maintenance & architecture verification"
+#[command(subcommand)]
+#[derive(Subcommand, Debug)]
+/// Enforce Rules A1-A14 (ring DAG, 3-target Linux ban, quarantines, licenses, lock hash)
+/// Run built-in negative self-tests proving rules fail on violations
+/// Generate or verify committed JSON Schemas and TypeScript contract definitions
+/// Verify generated outputs match committed files without writing
+/// Generate or verify frontend brand token module from brand.toml
+/// Action: `generate` or `check`
+#[arg(default_value = "check")]
+/// Sub-action (`report`)
+#[arg(default_value = "report")]
+/// Optional filter (e.g. WP-1)
+fn workspace_root() -> Result<PathBuf> {
+let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+.ok_or_else(|| anyhow::anyhow!("xtask manifest has no parent directory"))
+fn run() -> Result<()> {
+let cli = Cli::parse();
+let root = workspace_root()?;
+Command::ArchCheck { self_test } => {
+arch::run_self_tests()?;
+arch::run_arch_check(&root)?;
+Command::Contracts { check } => {
+contracts::run(&root, check)?;
+Command::Brand { action } => {
+let check = action == "check";
+brand::run(&root, check)?;
+Command::Stubs { action: _, wp } => {
+stubs::run(&root, wp.as_deref())?;
+fn main() -> ExitCode {
+Ok(()) => ExitCode::SUCCESS,
+eprintln!("xtask error: {err:#}");
+fn scan_dir(dir: &Path, counts: &mut BTreeMap<String, usize>) -> Result<()> {
+let name_s = name.to_string_lossy();
+".git" | "target" | "node_modules" | "xtask"
+if entry.file_type()?.is_symlink() {
+scan_dir(&path, counts)?;
+let text = fs::read_to_string(&path)?;
+for wp in ["WP-1", "WP-2", "WP-3", "WP-4", "WP-5", "WP-6"] {
+let hits = text.matches(&needle).count();
+*counts.entry(wp.to_string()).or_default() += hits;
+pub fn run(root: &Path, wp_filter: Option<&str>) -> Result<()> {
+let mut counts = BTreeMap::new();
+for top in ["crates", "connectors", "apps"] {
+scan_dir(&root.join(top), &mut counts)?;
+if let Some(wp) = wp_filter {
+let n = counts.get(wp).copied().unwrap_or(0);
+const token = getToken(req.headers.authorization);
+password: z.string().min(12).max(128),
+SECRET_KEY = os.environ["SECRET_KEY"]
+let api_key = std::env::var("API_KEY")?;
+export GITHUB_TOKEN=$(gh auth token)
+DB_PASSWORD=${DB_PASSWORD:-changeme}
+api_key: "<your-api-key-here>",
+const accessKey = process.env.AWS_ACCESS_KEY_ID ?? "";
+if (!secret) throw new Error("missing client secret");
+request_id = "123e4567-e89b-12d3-a456-426614174000"
+"resolved": "https://registry.npmjs.org/react/-/react-18.3.1.tgz",
+def verify_token(token: str, *, leeway: int = 30) -> Claims:
+self.password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt())
+<img src="/assets/logo-dark.svg" alt="Company logo" width="120" />
+background: linear-gradient(135deg, #1f2937 0%, #111827 100%);
+SELECT id, email, created_at FROM users WHERE tenant_id = $1 ORDER BY created_at DESC;
+docker run --rm -e POSTGRES_PASSWORD -p 5432:5432 postgres:16-alpine
+git log --oneline 9fceb02d0ae598e95dc970b74767f19372d61af8..HEAD
+image: ghcr.io/example-org/billing-api@sha256:4f1c2e8b9a7d6c5e3f0a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6
+token_type = "refresh_token_rotation_enabled"
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/dev
+REDIS_URL=redis://localhost:6379/0
+fn authenticate_with_bearer_token(header: &HeaderValue) -> Result<Principal, AuthError> {
+throw new UnauthorizedException('Invalid credentials supplied for this tenant.');
+@param {string} apiKey - The API key used to authenticate requests.
+- name: Configure AWS credentials uses: aws-actions/configure-aws-credentials@v4
+assert_eq!(parse_duration("15m").unwrap(), Duration::from_secs(900));
+const ROUTES = { login: "/auth/login", refresh: "/auth/token/refresh" };
+type SecretRef = { provider: "vault" | "aws-sm"; path: string; version?: number };
+PASSWORD_MIN_LENGTH = 12
+JWT_ALGORITHM=HS256
+export NODE_OPTIONS=--max-old-space-size=4096
+let tokenizer = Tokenizer::from_pretrained("bert-base-uncased", None)?;
+cache_key = f"user:{user_id}:session:{session_id}"
