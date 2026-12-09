@@ -1,0 +1,2 @@
+{"scenario":"discover","op":"discover","env":{"acp_sessions":[{"id":"sess-1","agent":"gemini","cwd":"/work/billing","state":"idle"}]},"expect":{"sessions":[{"native_id":"sess-1","title":"gemini","state":"idle","cwd":"/work/billing","metadata":{"agent":"gemini","spawn_owned":true}}]}}
+# Only spawn-owned sessions exist; no foreign TUI is ever attached (zero exchanges).

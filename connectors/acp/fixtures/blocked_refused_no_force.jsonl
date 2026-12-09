@@ -1,0 +1,1 @@
+{"scenario":"blocked_refused_no_force","op":"ring","session":"sess-1","env":{"acp_sessions":[{"id":"sess-1","agent":"gemini","cwd":"/work/billing","state":"blocked"}]},"expect":{"outcome":"refused","state":"blocked"}}

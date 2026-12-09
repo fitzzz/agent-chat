@@ -1,0 +1,2 @@
+{"scenario":"quiet_note_no_wake","op":"note","session":"ses_1","expect":{"outcome":"queued"}}
+{"door":"http","method":"POST /session/{id}/prompt_async","params":{"id":"ses_1","body":{"parts":[{"type":"text","text":"${NOTE}"}],"noReply":true}},"result":null}

@@ -1,0 +1,2 @@
+{"scenario":"quiet_note_no_wake","op":"note","session":"agent-9","expect":{"error":"unavailable"}}
+# Paseo has no non-waking door; the note falls back to the inbox digest (zero exchanges).

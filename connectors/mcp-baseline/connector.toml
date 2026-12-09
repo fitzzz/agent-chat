@@ -1,12 +1,17 @@
+# Universal MCP baseline: honest pull-only floor (`wakes_by_itself = false`). No wake capability
+# exists in its compiled ceiling, so no manifest update can ever add one (Law L8).
 schema = 1
 id = "mcp-baseline"
-name = "Universal MCP Baseline"
+name = "MCP (any tool)"
 version = "0.1.0"
 role = "agent"
 max_capabilities = ["discover", "correlate_reply"]
 
 [runtime]
 kind = "builtin"
+
+[used_surface]
+commands = ["agentchat-mcp"]
 
 [[rungs]]
 id = "mcp-pull"

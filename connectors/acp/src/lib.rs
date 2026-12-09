@@ -1,63 +1,401 @@
 #![forbid(unsafe_code)]
 
-//! WP-4 shared ACP connector quarantining `agent-client-protocol 5.7.0` (Rule A7).
+//! WP-4 shared ACP connector — the ONLY crate allowed to depend on the quarantined
+//! `agent-client-protocol = "5.7.0"` (Rule A7).
+//!
+//! - **Spawn-owned sessions only**: [`AcpConnector::spawn_session`] starts an agent from a
+//!   `params.agents` descriptor (Gemini CLI, Claude Code ACP, Goose, ...), performs
+//!   `initialize` + `session/new`, and rings only sessions it owns. It REFUSES to spawn a second
+//!   stdio process over an agent TUI already running in the same directory — those are reached
+//!   through the transparent `agentchat acp-proxy -- <cmd>` wrapper (see [`proxy::ProxyTap`]).
+//! - Doorbells are ACP `session/prompt` text blocks carrying ONLY the daemon-authored rendering.
+//! - Agent permission requests on owned sessions are answered `cancelled`; never approved.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+mod door;
+pub mod proxy;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
+    AGENT_METHOD_NAMES, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
+};
 use agentchat_connector_api::{
-    BoxStream, CONNECTOR_MANIFEST_SCHEMA, Capability, Connector, ConnectorEnv, ConnectorError,
-    ConnectorEvent, ConnectorFactory, ConnectorManifest, ConnectorRole, DeliveryOutcome,
-    DetectedSession, DoorKind, IntegrationPlan, NativeSessionId, ProbeReport, RingOptions,
-    RungSpec, Runtime, SessionContext, SessionState, UsedSurface,
+    BoxStream, Capability, Connector, ConnectorEnv, ConnectorError, ConnectorEvent,
+    ConnectorFactory, ConnectorManifest, ConnectorRole, DeliveryOutcome, DetectedSession,
+    IntegrationPlan, NativeSessionId, ProbeReport, RingOptions, RungProbe, SessionContext,
+    SessionState,
 };
 use agentchat_policy::{Cleared, Doorbell, QuietNote};
 use async_trait::async_trait;
 use futures_util::stream;
-use semver::Version;
+use serde_json::{Map, Value, json};
 
-#[derive(Debug)]
-struct StubConnector {
+use crate::door::{AcpProcessDoor, Door, DoorError};
+
+pub const CONNECTOR_ID: &str = "acp";
+pub const RUNG_ID: &str = "acp-stdio";
+const MANIFEST_TOML: &str = include_str!("../connector.toml");
+
+/// Compiled capability ceiling (Law L8).
+pub const CEILING: [Capability; 4] = [
+    Capability::Discover,
+    Capability::ReportState,
+    Capability::WakeIdle,
+    Capability::CorrelateReply,
+];
+
+/// One agent descriptor from `params.agents` (reused by the 40+ ACP agents).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentDescriptor {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env_passthrough: Vec<String>,
+}
+
+struct Owned {
+    agent: String,
+    cwd: PathBuf,
+    state: SessionState,
+    door: Arc<dyn Door>,
+}
+
+pub struct AcpConnector {
     manifest: ConnectorManifest,
+    env: ConnectorEnv,
+    owned: Mutex<BTreeMap<String, Owned>>,
+}
+
+impl core::fmt::Debug for AcpConnector {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AcpConnector").finish_non_exhaustive()
+    }
+}
+
+fn map_err(e: DoorError) -> ConnectorError {
+    match e {
+        DoorError::Rejected { code, message } => {
+            ConnectorError::Unavailable(format!("ACP agent error {code}: {message}"))
+        }
+        DoorError::Timeout => ConnectorError::Timeout,
+        DoorError::Unreachable(m) => ConnectorError::Unavailable(m),
+        DoorError::Drift(m) => ConnectorError::Drift(m),
+    }
+}
+
+fn json_err(e: serde_json::Error) -> ConnectorError {
+    ConnectorError::Io(e.to_string())
+}
+
+impl AcpConnector {
+    fn new(manifest: ConnectorManifest, env: ConnectorEnv) -> Self {
+        Self {
+            manifest,
+            env,
+            owned: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Owned>> {
+        self.owned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn require_rung(&self) -> Result<(), ConnectorError> {
+        if self.manifest.rungs.iter().any(|r| r.id == RUNG_ID) {
+            Ok(())
+        } else {
+            Err(ConnectorError::Unavailable(format!(
+                "rung `{RUNG_ID}` disabled"
+            )))
+        }
+    }
+
+    /// Agent descriptors from `params.agents`.
+    #[must_use]
+    pub fn agents(&self) -> Vec<AgentDescriptor> {
+        let strings = |v: Option<&Value>| -> Vec<String> {
+            v.and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        self.manifest
+            .params
+            .get("agents")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|a| {
+                        Some(AgentDescriptor {
+                            name: a.get("name")?.as_str()?.to_string(),
+                            command: a.get("command")?.as_str()?.to_string(),
+                            args: strings(a.get("args")),
+                            env_passthrough: strings(a.get("env_passthrough")),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn door_of(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<(Arc<dyn Door>, SessionState), ConnectorError> {
+        self.lock()
+            .get(&session.0)
+            .map(|o| (o.door.clone(), o.door.live_state().unwrap_or(o.state)))
+            .ok_or_else(|| {
+                ConnectorError::SessionNotFound(format!("{} is not spawn-owned", session.0))
+            })
+    }
+
+    fn set_state(&self, session: &NativeSessionId, state: SessionState) {
+        if let Some(o) = self.lock().get_mut(&session.0) {
+            o.state = state;
+        }
+    }
+
+    /// Refuses to double-spawn over a live TUI of the same agent in the same directory.
+    fn live_tui_in(&self, command: &str, cwd: &Path) -> bool {
+        let base = Path::new(command)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.env
+            .processes
+            .list_processes()
+            .iter()
+            .any(|p| p.name == base && p.cwd.as_deref() == Some(cwd))
+    }
+
+    /// Registers an owned session over an already-initialized door.
+    async fn adopt(
+        &self,
+        agent: &str,
+        cwd: &Path,
+        door: Arc<dyn Door>,
+    ) -> Result<NativeSessionId, ConnectorError> {
+        let init = door
+            .call(
+                AGENT_METHOD_NAMES.initialize,
+                serde_json::to_value(InitializeRequest::new(ProtocolVersion::V1))
+                    .map_err(json_err)?,
+            )
+            .await
+            .map_err(map_err)?;
+        if init.get("protocolVersion").is_none() {
+            return Err(ConnectorError::Drift(
+                "initialize result lacks protocolVersion".to_string(),
+            ));
+        }
+        let created = door
+            .call(
+                AGENT_METHOD_NAMES.session_new,
+                serde_json::to_value(NewSessionRequest::new(cwd.to_path_buf()))
+                    .map_err(json_err)?,
+            )
+            .await
+            .map_err(map_err)?;
+        let sid = created
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ConnectorError::Drift("session/new result lacks sessionId".to_string()))?
+            .to_string();
+        self.lock().insert(
+            sid.clone(),
+            Owned {
+                agent: agent.to_string(),
+                cwd: cwd.to_path_buf(),
+                state: SessionState::Idle,
+                door,
+            },
+        );
+        Ok(NativeSessionId(sid))
+    }
+
+    /// Spawns a NEW owned ACP session for `agent` in `cwd`.
+    pub async fn spawn_session(
+        &self,
+        agent: &str,
+        cwd: &Path,
+    ) -> Result<NativeSessionId, ConnectorError> {
+        self.require_rung()?;
+        let desc = self
+            .agents()
+            .into_iter()
+            .find(|a| a.name == agent)
+            .ok_or_else(|| {
+                ConnectorError::Unavailable(format!("no ACP descriptor for `{agent}`"))
+            })?;
+        if self.live_tui_in(&desc.command, cwd) {
+            return Err(ConnectorError::Unavailable(format!(
+                "`{}` is already running in {}; wrap it with `agentchat acp-proxy -- {}` instead of spawning a second process",
+                desc.command,
+                cwd.display(),
+                desc.command
+            )));
+        }
+        let timeout = self
+            .manifest
+            .params
+            .get("rpc_timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(10_000);
+        let door = AcpProcessDoor::spawn(
+            &desc.command,
+            &desc.args,
+            cwd,
+            &desc.env_passthrough,
+            timeout,
+        )
+        .map_err(map_err)?;
+        self.adopt(&desc.name, cwd, Arc::new(door)).await
+    }
+
+    pub(crate) async fn ring_doorbell(
+        &self,
+        session: &NativeSessionId,
+        doorbell: &Doorbell,
+        _options: RingOptions,
+    ) -> Result<DeliveryOutcome, ConnectorError> {
+        self.require_rung()?;
+        let (door, state) = self.door_of(session)?;
+        if state != SessionState::Idle {
+            // ACP has no queue-behind-turn: busy/blocked/drafting sessions are never prompted.
+            return Ok(DeliveryOutcome::Refused { state });
+        }
+        let req = PromptRequest::new(
+            session.0.clone(),
+            vec![ContentBlock::from(doorbell.render())],
+        );
+        self.set_state(session, SessionState::Busy);
+        let params = serde_json::to_value(&req).map_err(json_err)?;
+        match door.call(AGENT_METHOD_NAMES.session_prompt, params).await {
+            Ok(v) if v.get("stopReason").is_some() => {
+                self.set_state(session, SessionState::Idle);
+                Ok(DeliveryOutcome::Delivered { native_turn: None })
+            }
+            Ok(v) if v.get("dispatched").is_some() => {
+                Ok(DeliveryOutcome::Delivered { native_turn: None })
+            }
+            Ok(_) => Ok(DeliveryOutcome::Uncertain),
+            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+            Err(e) => {
+                self.set_state(session, SessionState::Idle);
+                Err(map_err(e))
+            }
+        }
+    }
+
+    pub(crate) async fn note_plain(
+        &self,
+        _session: &NativeSessionId,
+        _note: &QuietNote,
+    ) -> Result<DeliveryOutcome, ConnectorError> {
+        Err(ConnectorError::Unavailable(
+            "ACP has no non-waking note door".to_string(),
+        ))
+    }
 }
 
 #[async_trait]
-impl Connector for StubConnector {
+impl Connector for AcpConnector {
     fn manifest(&self) -> &ConnectorManifest {
         &self.manifest
     }
 
     fn capability_ceiling(&self) -> BTreeSet<Capability> {
-        self.manifest.max_capabilities.clone()
+        CEILING.into_iter().collect()
     }
 
     async fn probe(&self) -> Result<ProbeReport, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        let doors: Vec<Arc<dyn Door>> = self.lock().values().map(|o| o.door.clone()).collect();
+        for door in doors {
+            let init = door
+                .call(
+                    AGENT_METHOD_NAMES.initialize,
+                    serde_json::to_value(InitializeRequest::new(ProtocolVersion::V1))
+                        .map_err(json_err)?,
+                )
+                .await
+                .map_err(map_err)?;
+            if init.get("protocolVersion").is_none() {
+                return Err(ConnectorError::Drift(
+                    "initialize result lacks protocolVersion".to_string(),
+                ));
+            }
+        }
+        let agents = self.agents();
+        Ok(ProbeReport {
+            connector_id: CONNECTOR_ID.to_string(),
+            harness_version: Some("agent-client-protocol 5.7.0".to_string()),
+            available: !agents.is_empty(),
+            rungs: self
+                .manifest
+                .rungs
+                .iter()
+                .map(|r| RungProbe {
+                    rung_id: r.id.clone(),
+                    available: !agents.is_empty(),
+                    detail: Some(format!("{} ACP agent descriptor(s)", agents.len())),
+                })
+                .collect(),
+        })
     }
 
     async fn discover(&self) -> Result<Vec<DetectedSession>, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        Ok(self
+            .lock()
+            .iter()
+            .map(|(id, o)| {
+                let mut metadata = Map::new();
+                metadata.insert("agent".to_string(), json!(o.agent));
+                metadata.insert("spawn_owned".to_string(), json!(true));
+                DetectedSession {
+                    native_id: NativeSessionId(id.clone()),
+                    title: o.agent.clone(),
+                    connector_id: CONNECTOR_ID.to_string(),
+                    role: ConnectorRole::Agent,
+                    state: o.door.live_state().unwrap_or(o.state),
+                    process: None,
+                    cwd: Some(o.cwd.clone()),
+                    repo_root: None,
+                    harness_version: None,
+                    metadata,
+                }
+            })
+            .collect())
     }
 
-    async fn state(&self, _session: &NativeSessionId) -> Result<SessionState, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+    async fn state(&self, session: &NativeSessionId) -> Result<SessionState, ConnectorError> {
+        Ok(self.door_of(session)?.1)
     }
 
     async fn ring(
         &self,
-        _session: &NativeSessionId,
-        _doorbell: Cleared<Doorbell>,
-        _options: RingOptions,
+        session: &NativeSessionId,
+        doorbell: Cleared<Doorbell>,
+        options: RingOptions,
     ) -> Result<DeliveryOutcome, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        self.ring_doorbell(session, doorbell.get(), options).await
     }
 
     async fn note(
         &self,
-        _session: &NativeSessionId,
-        _note: Cleared<QuietNote>,
+        session: &NativeSessionId,
+        note: Cleared<QuietNote>,
     ) -> Result<DeliveryOutcome, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        self.note_plain(session, note.get()).await
     }
 
     async fn context(
@@ -65,7 +403,9 @@ impl Connector for StubConnector {
         _session: &NativeSessionId,
         _max_bytes: usize,
     ) -> Result<SessionContext, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        Err(ConnectorError::Unavailable(
+            "ACP sessions expose no read-only transcript".to_string(),
+        ))
     }
 
     fn events(&self) -> BoxStream<'static, ConnectorEvent> {
@@ -73,12 +413,66 @@ impl Connector for StubConnector {
     }
 
     async fn integration_plan(&self) -> Result<IntegrationPlan, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        Ok(IntegrationPlan {
+            connector_id: CONNECTOR_ID.to_string(),
+            already_configured: true,
+            steps: Vec::new(),
+        })
     }
 
     async fn apply_integration(&self, _plan: &IntegrationPlan) -> Result<(), ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        Ok(())
     }
+}
+
+pub fn bundled_manifest() -> Result<ConnectorManifest, ConnectorError> {
+    toml::from_str(MANIFEST_TOML).map_err(|e| ConnectorError::InvalidManifest(e.to_string()))
+}
+
+fn fallback_manifest() -> ConnectorManifest {
+    ConnectorManifest {
+        schema: agentchat_connector_api::CONNECTOR_MANIFEST_SCHEMA,
+        id: CONNECTOR_ID.to_string(),
+        name: "Shared ACP".to_string(),
+        version: semver::Version::new(0, 1, 0),
+        role: ConnectorRole::Agent,
+        detect: Vec::new(),
+        max_capabilities: CEILING.into_iter().collect(),
+        rungs: Vec::new(),
+        runtime: agentchat_connector_api::Runtime::Builtin,
+        params: Map::new(),
+        used_surface: agentchat_connector_api::UsedSurface::default(),
+    }
+}
+
+fn validate(manifest: &ConnectorManifest) -> Result<(), ConnectorError> {
+    if manifest.id != CONNECTOR_ID {
+        return Err(ConnectorError::InvalidManifest(format!(
+            "manifest id `{}`",
+            manifest.id
+        )));
+    }
+    let ceiling: BTreeSet<Capability> = CEILING.into_iter().collect();
+    if !manifest.max_capabilities.is_subset(&ceiling) {
+        return Err(ConnectorError::CeilingExceeded(
+            "acp manifest exceeds ceiling".to_string(),
+        ));
+    }
+    if let Some(agents) = manifest.params.get("agents").and_then(Value::as_array) {
+        for agent in agents {
+            if let Some(args) = agent.get("args").and_then(Value::as_array)
+                && args
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|a| a == "--force" || a.starts_with("--force="))
+            {
+                return Err(ConnectorError::InvalidManifest(
+                    "`--force` is never allowed in ACP agent descriptors".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -86,47 +480,309 @@ struct Factory;
 
 impl ConnectorFactory for Factory {
     fn default_manifest(&self) -> ConnectorManifest {
-        let caps: BTreeSet<Capability> = [
-            Capability::Discover,
-            Capability::ReportState,
-            Capability::WakeIdle,
-            Capability::CorrelateReply,
-            Capability::ReadContext,
-        ]
-        .into_iter()
-        .collect();
-        ConnectorManifest {
-            schema: CONNECTOR_MANIFEST_SCHEMA,
-            id: "acp".to_string(),
-            name: "Shared ACP (40+ Agents)".to_string(),
-            version: Version::new(0, 1, 0),
-            role: ConnectorRole::Agent,
-            detect: Vec::new(),
-            max_capabilities: caps.clone(),
-            rungs: vec![RungSpec {
-                id: "acp-stdio".to_string(),
-                door: DoorKind::AcpStdio,
-                priority: 20,
-                capabilities: caps,
-                preview: false,
-                supported_oses: Vec::new(),
-            }],
-            runtime: Runtime::Builtin,
-            params: serde_json::Map::new(),
-            used_surface: UsedSurface::default(),
-        }
+        bundled_manifest().unwrap_or_else(|_| fallback_manifest())
     }
 
     fn create(
         &self,
         manifest: ConnectorManifest,
-        _env: ConnectorEnv,
+        env: ConnectorEnv,
     ) -> Result<Arc<dyn Connector>, ConnectorError> {
-        Ok(Arc::new(StubConnector { manifest }))
+        validate(&manifest)?;
+        Ok(Arc::new(AcpConnector::new(manifest, env)))
     }
 }
 
+/// Frozen WP-0 factory entry point.
 #[must_use]
 pub fn factory() -> Box<dyn ConnectorFactory> {
     Box::new(Factory)
+}
+
+#[cfg(test)]
+#[path = "../../conformance/harness.rs"]
+#[macro_use]
+mod harness;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use agentchat_testkit::FakeSpawner;
+    use serde_json::json;
+
+    use super::*;
+    use crate::harness::{
+        Replay, assert_doorbell_only, doorbell, hostile_doorbell, run_all, run_one,
+    };
+    use crate::proxy::ProxyTap;
+
+    replay_door!();
+    replay_target!(AcpConnector);
+
+    /// Builds a connector whose pre-owned sessions (`env.acp_sessions`) share one replay door.
+    fn build(
+        replay: Replay,
+        scenario: &crate::harness::replay::Scenario,
+    ) -> Box<dyn crate::harness::Target> {
+        let (env, _) = crate::harness::env(&scenario.env, Arc::new(FakeSpawner::default()));
+        let c = AcpConnector::new(bundled_manifest().unwrap(), env);
+        let door: Arc<dyn Door> = Arc::new(ReplayDoor::new(replay, "acp_stdio"));
+        for s in scenario
+            .env
+            .get("acp_sessions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
+            c.lock().insert(
+                s["id"].as_str().unwrap().to_string(),
+                Owned {
+                    agent: s["agent"].as_str().unwrap().to_string(),
+                    cwd: PathBuf::from(s["cwd"].as_str().unwrap()),
+                    state: serde_json::from_value(s.get("state").cloned().unwrap_or(json!("idle")))
+                        .unwrap(),
+                    door: door.clone(),
+                },
+            );
+        }
+        Box::new(c)
+    }
+
+    #[tokio::test]
+    async fn tier1_replay_conformance() {
+        assert!(run_all(env!("CARGO_MANIFEST_DIR"), build).await >= 8);
+    }
+
+    #[tokio::test]
+    async fn doorbell_only() {
+        let bell = hostile_doorbell();
+        let (out, observed) = run_one(
+            env!("CARGO_MANIFEST_DIR"),
+            "idle_wake_doorbell_only",
+            &bell,
+            build,
+        )
+        .await;
+        assert_eq!(out["outcome"], "delivered");
+        assert_doorbell_only(&observed, &bell);
+    }
+
+    #[tokio::test]
+    async fn spawn_owned_session_handshake_and_no_double_spawn() {
+        let (env, _) = crate::harness::env(
+            &json!({"processes": [{"pid": 7, "started_at_ms": 70, "name": "gemini", "cwd": "/work/live", "cmdline": ["gemini"]}]}),
+            Arc::new(FakeSpawner::default()),
+        );
+        let c = AcpConnector::new(bundled_manifest().unwrap(), env);
+        // A live Gemini TUI already runs in /work/live: never spawn a second stdio process.
+        let err = c
+            .spawn_session("gemini", Path::new("/work/live"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ConnectorError::Unavailable(ref m) if m.contains("acp-proxy")));
+        assert!(
+            c.spawn_session("no-such-agent", Path::new("/work"))
+                .await
+                .is_err()
+        );
+
+        // Handshake through the real ACP 5.7 schema types.
+        let replay = Replay::new(crate::harness::replay::ReplayScript::parse(
+            r#"{"scenario":"x","op":"discover","expect":{}}
+{"door":"acp_stdio","method":"initialize","params":{"protocolVersion":1},"result":{"protocolVersion":1,"agentCapabilities":{}}}
+{"door":"acp_stdio","method":"session/new","params":{"cwd":"/work/new","mcpServers":[]},"result":{"sessionId":"sess-9"}}"#,
+        ).unwrap());
+        let sid = c
+            .adopt(
+                "gemini",
+                Path::new("/work/new"),
+                Arc::new(ReplayDoor::new(replay.clone(), "acp_stdio")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sid.0, "sess-9");
+        replay.check(&json!({})).unwrap();
+        let found = Connector::discover(&c).await.unwrap();
+        assert_eq!(found[0].metadata["spawn_owned"], true);
+        // Sessions the connector does not own are never rung.
+        assert!(matches!(
+            c.ring_doorbell(
+                &NativeSessionId("foreign".into()),
+                &doorbell(),
+                RingOptions::default()
+            )
+            .await,
+            Err(ConnectorError::SessionNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn proxy_tap_tracks_turns_permissions_and_injects_only_when_idle() {
+        let mut tap = ProxyTap::new();
+        tap.client_to_agent(r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#);
+        assert!(tap.agent_to_client(r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}"#));
+        assert_eq!(tap.state("s1"), Some(SessionState::Idle));
+        tap.client_to_agent(r#"{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"s1","prompt":[]}}"#);
+        assert_eq!(tap.state("s1"), Some(SessionState::Busy));
+        assert!(
+            tap.doorbell_line("s1", &doorbell()).is_none(),
+            "never inject into a busy turn"
+        );
+        assert!(tap.agent_to_client(r#"{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"s1"}}"#));
+        assert_eq!(tap.state("s1"), Some(SessionState::Blocked));
+        tap.client_to_agent(r#"{"jsonrpc":"2.0","id":"p1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}"#);
+        assert!(
+            tap.agent_to_client(r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#)
+        );
+        assert_eq!(tap.state("s1"), Some(SessionState::Idle));
+
+        let line = tap.doorbell_line("s1", &doorbell()).unwrap();
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(msg["method"], "session/prompt");
+        assert_eq!(msg["params"]["prompt"][0]["text"], doorbell().render());
+        assert_eq!(tap.state("s1"), Some(SessionState::Busy));
+        let id = msg["id"].as_str().unwrap();
+        // The injected prompt's response is swallowed (the editor never asked for it).
+        assert!(!tap.agent_to_client(&format!(
+            r#"{{"jsonrpc":"2.0","id":"{id}","result":{{"stopReason":"end_turn"}}}}"#
+        )));
+        assert_eq!(tap.state("s1"), Some(SessionState::Idle));
+        assert!(tap.doorbell_line("unknown", &doorbell()).is_none());
+    }
+
+    #[test]
+    fn agent_env_passthrough_drops_secrets() {
+        let allowed = door::env_allowlist(&[
+            "GEMINI_API_KEY".into(),
+            "ACME_HOME".into(),
+            "OPENAI_API_KEY".into(),
+        ]);
+        assert!(allowed.contains(&"PATH".to_string()));
+        assert!(allowed.contains(&"ACME_HOME".to_string()));
+        assert!(!allowed.iter().any(|n| n.contains("API_KEY")));
+    }
+
+    #[test]
+    fn bundled_manifest_lists_reusable_agent_descriptors() {
+        let m = bundled_manifest().unwrap();
+        validate(&m).unwrap();
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let c = AcpConnector::new(m, env);
+        let names: Vec<String> = c.agents().into_iter().map(|a| a.name).collect();
+        assert!(names.contains(&"gemini".to_string()));
+        assert!(names.len() >= 5);
+    }
+
+    #[tokio::test]
+    async fn process_door_cancels_permissions_and_returns_to_idle_after_dispatched_prompt() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let (client_to_agent_w, client_to_agent_r) = tokio::io::duplex(8192);
+        let (agent_to_client_w, agent_to_client_r) = tokio::io::duplex(8192);
+        let door = Arc::new(AcpProcessDoor::from_io(
+            agent_to_client_r,
+            client_to_agent_w,
+            2_000,
+        ));
+
+        let fake_agent = tokio::spawn(async move {
+            let mut lines = BufReader::new(client_to_agent_r).lines();
+            let mut w = agent_to_client_w;
+            // 1. initialize
+            let init: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(init["method"], "initialize");
+            let id = init["id"].as_u64().unwrap();
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            // 2. session/new
+            let new_s: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(new_s["method"], "session/new");
+            let id = new_s["id"].as_u64().unwrap();
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"s-live"}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            // 3. session/prompt -> agent asks for permission & unknown client method, expects
+            //    cancelled + -32601, then finishes the turn.
+            let prompt: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(prompt["method"], "session/prompt");
+            let prompt_id = prompt["id"].as_u64().unwrap();
+            w.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s-live\"}}\n",
+            )
+            .await
+            .unwrap();
+            w.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":\"fs-1\",\"method\":\"fs/write_text_file\",\"params\":{}}\n",
+            )
+            .await
+            .unwrap();
+            w.flush().await.unwrap();
+            let r1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let r2: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(r1["id"], "perm-1");
+            assert_eq!(r1["result"]["outcome"]["outcome"], "cancelled");
+            assert_eq!(r2["id"], "fs-1");
+            assert_eq!(r2["error"]["code"], -32601);
+            // Finish the prompt turn so the connector returns to Idle.
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc":"2.0","id":prompt_id,"result":{"stopReason":"end_turn"}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            w.flush().await.unwrap();
+        });
+
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let c = AcpConnector::new(bundled_manifest().unwrap(), env);
+        let sid = c
+            .adopt("gemini", Path::new("/work/live"), door)
+            .await
+            .unwrap();
+        assert_eq!(
+            Connector::state(&c, &sid).await.unwrap(),
+            SessionState::Idle
+        );
+        let outcome = c
+            .ring_doorbell(&sid, &doorbell(), RingOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Delivered { native_turn: None });
+        fake_agent.await.unwrap();
+        // Give the reader task a turn to process the final response line.
+        for _ in 0..20 {
+            if Connector::state(&c, &sid).await.unwrap() == SessionState::Idle {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            Connector::state(&c, &sid).await.unwrap(),
+            SessionState::Idle,
+            "spawn-owned ACP session must return to Idle once the prompt response arrives"
+        );
+    }
 }

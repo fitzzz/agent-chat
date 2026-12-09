@@ -1,0 +1,3 @@
+{"scenario":"idle_wake_doorbell_only","op":"ring","session":"th-1","expect":{"outcome":"delivered","native_turn":"turn-9"}}
+{"door":"local_socket","method":"thread/read","params":{"threadId":"th-1"},"result":{"thread":{"id":"th-1","status":{"type":"idle"}}}}
+{"door":"local_socket","method":"turn/start","params":{"threadId":"th-1","input":[{"type":"text","text":"${DOORBELL}","text_elements":[]}]},"result":{"turn":{"id":"turn-9","status":"inProgress","items":[]}}}

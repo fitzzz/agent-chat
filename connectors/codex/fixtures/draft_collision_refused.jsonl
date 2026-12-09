@@ -1,0 +1,2 @@
+{"scenario":"draft_collision_refused","op":"ring","session":"th-1","expect":{"outcome":"refused","state":"human_drafting"}}
+{"door":"local_socket","method":"thread/read","params":{"threadId":"th-1"},"result":{"thread":{"id":"th-1","status":{"type":"active","activeFlags":["waitingOnUserInput"]}}}}

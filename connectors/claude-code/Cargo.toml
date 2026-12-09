@@ -19,6 +19,7 @@ async-trait.workspace = true
 futures-util.workspace = true
 semver.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "time"] }
 toml.workspace = true
 
 [dev-dependencies]

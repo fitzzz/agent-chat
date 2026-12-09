@@ -1,71 +1,297 @@
 #![forbid(unsafe_code)]
 
-//! WP-4 T3 Code host connector (`orchestration.dispatchCommand` `queue_after_active`, single-writer).
+//! WP-4 T3 Code host connector (fixture-first; wake rung ships as `preview` until spike `S-5`).
+//!
+//! Wakes ALWAYS use `orchestration.dispatchCommand` with `type: "message.dispatch"` and
+//! `dispatchMode: { type: "queue_after_active" }` — never an interrupting dispatch. T3 Code is
+//! the single writer over the Codex child it owns (the host suppresses child rungs), and
+//! sessions report their worktree as `repo_root`.
+
+mod door;
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use agentchat_connector_api::{
-    BoxStream, CONNECTOR_MANIFEST_SCHEMA, Capability, Connector, ConnectorEnv, ConnectorError,
-    ConnectorEvent, ConnectorFactory, ConnectorManifest, ConnectorRole, DeliveryOutcome,
-    DetectedSession, DoorKind, IntegrationPlan, NativeSessionId, ProbeReport, RingOptions,
-    RungSpec, Runtime, SessionContext, SessionState, UsedSurface,
+    BoxStream, Capability, Connector, ConnectorEnv, ConnectorError, ConnectorEvent,
+    ConnectorFactory, ConnectorManifest, ConnectorRole, ContextExcerpt, DeliveryOutcome,
+    DetectedSession, IntegrationPlan, NativeSessionId, ProbeReport, RingMode, RingOptions,
+    RungProbe, SessionContext, SessionState,
 };
 use agentchat_policy::{Cleared, Doorbell, QuietNote};
 use async_trait::async_trait;
 use futures_util::stream;
-use semver::Version;
+use serde_json::{Map, Value, json};
 
-#[derive(Debug)]
-struct StubConnector {
+use crate::door::{Door, DoorError, WsDoor, WsUrl};
+
+pub const CONNECTOR_ID: &str = "t3code";
+pub const RUNG_ID: &str = "t3code-ws";
+const MANIFEST_TOML: &str = include_str!("../connector.toml");
+
+/// Compiled capability ceiling (Law L8).
+pub const CEILING: [Capability; 5] = [
+    Capability::Discover,
+    Capability::ReportState,
+    Capability::WakeIdle,
+    Capability::QueueBehindTurn,
+    Capability::ReadContext,
+];
+
+/// Maps a T3 thread session status.
+#[must_use]
+pub fn map_status(raw: Option<&str>) -> SessionState {
+    match raw {
+        Some("idle" | "ready" | "stopped") => SessionState::Idle,
+        Some("running" | "starting") => SessionState::Busy,
+        Some("awaiting_approval") => SessionState::Blocked,
+        Some("awaiting_input") => SessionState::HumanDrafting,
+        _ => SessionState::Unknown,
+    }
+}
+
+pub struct T3CodeConnector {
     manifest: ConnectorManifest,
+    door: Arc<dyn Door>,
+}
+
+impl core::fmt::Debug for T3CodeConnector {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("T3CodeConnector").finish_non_exhaustive()
+    }
+}
+
+fn map_err(e: DoorError) -> ConnectorError {
+    match e {
+        DoorError::Rejected { code, message } => {
+            ConnectorError::Unavailable(format!("t3 code rejected ({code}): {message}"))
+        }
+        DoorError::Timeout => ConnectorError::Timeout,
+        DoorError::Unreachable(m) => ConnectorError::Unavailable(m),
+        DoorError::Drift(m) => ConnectorError::Drift(m),
+    }
+}
+
+impl T3CodeConnector {
+    fn with_door(manifest: ConnectorManifest, door: Arc<dyn Door>) -> Self {
+        Self { manifest, door }
+    }
+
+    fn require_rung(&self) -> Result<(), ConnectorError> {
+        if self.manifest.rungs.iter().any(|r| r.id == RUNG_ID) {
+            Ok(())
+        } else {
+            Err(ConnectorError::Unavailable(format!(
+                "rung `{RUNG_ID}` disabled"
+            )))
+        }
+    }
+
+    async fn threads(&self) -> Result<Vec<Value>, ConnectorError> {
+        let snap = self
+            .door
+            .call("orchestration.getSnapshot", json!({}))
+            .await
+            .map_err(map_err)?;
+        snap.get("threads")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| ConnectorError::Drift("snapshot lacks `threads`".to_string()))
+    }
+
+    fn thread_state(thread: &Value) -> SessionState {
+        map_status(thread.pointer("/session/status").and_then(Value::as_str))
+    }
+
+    pub(crate) async fn ring_doorbell(
+        &self,
+        session: &NativeSessionId,
+        doorbell: &Doorbell,
+        options: RingOptions,
+    ) -> Result<DeliveryOutcome, ConnectorError> {
+        self.require_rung()?;
+        let state = Connector::state(self, session).await?;
+        match state {
+            SessionState::Blocked | SessionState::HumanDrafting => {
+                return Ok(DeliveryOutcome::Refused { state });
+            }
+            SessionState::Busy if options.mode == RingMode::IdleOnly => {
+                return Ok(DeliveryOutcome::Refused { state });
+            }
+            _ => {}
+        }
+        let command_id = format!("agentchat-{}", doorbell.ticket.as_str());
+        let params = json!({
+            "command": {
+                "type": "message.dispatch",
+                "commandId": command_id,
+                "threadId": session.0,
+                "message": { "role": "user", "text": doorbell.render() },
+                "dispatchMode": { "type": "queue_after_active" },
+            }
+        });
+        match self
+            .door
+            .call("orchestration.dispatchCommand", params)
+            .await
+        {
+            Ok(_) if state == SessionState::Busy => Ok(DeliveryOutcome::Queued),
+            Ok(v) => Ok(DeliveryOutcome::Delivered {
+                native_turn: v.get("sequence").and_then(|s| {
+                    s.as_str()
+                        .map(str::to_string)
+                        .or_else(|| s.as_u64().map(|n| n.to_string()))
+                }),
+            }),
+            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+            Err(e) => Err(map_err(e)),
+        }
+    }
+
+    pub(crate) async fn note_plain(
+        &self,
+        _session: &NativeSessionId,
+        _note: &QuietNote,
+    ) -> Result<DeliveryOutcome, ConnectorError> {
+        Err(ConnectorError::Unavailable(
+            "t3 code has no non-waking note door".to_string(),
+        ))
+    }
 }
 
 #[async_trait]
-impl Connector for StubConnector {
+impl Connector for T3CodeConnector {
     fn manifest(&self) -> &ConnectorManifest {
         &self.manifest
     }
 
     fn capability_ceiling(&self) -> BTreeSet<Capability> {
-        self.manifest.max_capabilities.clone()
+        CEILING.into_iter().collect()
     }
 
     async fn probe(&self) -> Result<ProbeReport, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        let res = self.threads().await;
+        let available = res.is_ok();
+        Ok(ProbeReport {
+            connector_id: CONNECTOR_ID.to_string(),
+            harness_version: None,
+            available,
+            rungs: self
+                .manifest
+                .rungs
+                .iter()
+                .map(|r| RungProbe {
+                    rung_id: r.id.clone(),
+                    available,
+                    detail: Some(match &res {
+                        Ok(_) if r.preview => {
+                            "preview rung until spike S-5 confirms pairing/method names".to_string()
+                        }
+                        Ok(_) => "ok".to_string(),
+                        Err(e) => e.to_string(),
+                    }),
+                })
+                .collect(),
+        })
     }
 
     async fn discover(&self) -> Result<Vec<DetectedSession>, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        self.require_rung()?;
+        let mut out = Vec::new();
+        for t in self.threads().await? {
+            let id = t
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ConnectorError::Drift("thread without `id`".to_string()))?;
+            let worktree = t
+                .get("worktreePath")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let mut metadata = Map::new();
+            metadata.insert("single_writer".to_string(), json!(true));
+            if let Some(p) = t.get("projectId").and_then(Value::as_str) {
+                metadata.insert("project_id".to_string(), json!(p));
+            }
+            out.push(DetectedSession {
+                native_id: NativeSessionId(id.to_string()),
+                title: t
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id)
+                    .to_string(),
+                connector_id: CONNECTOR_ID.to_string(),
+                role: ConnectorRole::Host,
+                state: Self::thread_state(&t),
+                process: None,
+                cwd: worktree.clone(),
+                repo_root: worktree,
+                harness_version: None,
+                metadata,
+            });
+        }
+        Ok(out)
     }
 
-    async fn state(&self, _session: &NativeSessionId) -> Result<SessionState, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+    async fn state(&self, session: &NativeSessionId) -> Result<SessionState, ConnectorError> {
+        self.threads()
+            .await?
+            .iter()
+            .find(|t| t.get("id").and_then(Value::as_str) == Some(session.0.as_str()))
+            .map(Self::thread_state)
+            .ok_or_else(|| ConnectorError::SessionNotFound(session.0.clone()))
     }
 
     async fn ring(
         &self,
-        _session: &NativeSessionId,
-        _doorbell: Cleared<Doorbell>,
-        _options: RingOptions,
+        session: &NativeSessionId,
+        doorbell: Cleared<Doorbell>,
+        options: RingOptions,
     ) -> Result<DeliveryOutcome, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        self.ring_doorbell(session, doorbell.get(), options).await
     }
 
     async fn note(
         &self,
-        _session: &NativeSessionId,
-        _note: Cleared<QuietNote>,
+        session: &NativeSessionId,
+        note: Cleared<QuietNote>,
     ) -> Result<DeliveryOutcome, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        self.note_plain(session, note.get()).await
     }
 
     async fn context(
         &self,
-        _session: &NativeSessionId,
-        _max_bytes: usize,
+        session: &NativeSessionId,
+        max_bytes: usize,
     ) -> Result<SessionContext, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        self.require_rung()?;
+        let threads = self.threads().await?;
+        let thread = threads
+            .iter()
+            .find(|t| t.get("id").and_then(Value::as_str) == Some(session.0.as_str()))
+            .ok_or_else(|| ConnectorError::SessionNotFound(session.0.clone()))?;
+        let text: Vec<&str> = thread
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|x| x.get("text").and_then(Value::as_str))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let joined = text.join("\n");
+        let mut start = joined.len().saturating_sub(max_bytes);
+        while !joined.is_char_boundary(start) {
+            start += 1;
+        }
+        Ok(SessionContext {
+            excerpts: vec![ContextExcerpt {
+                source: format!("t3code:{}", session.0),
+                content: joined[start..].to_string(),
+            }],
+            truncated: start > 0,
+            ..SessionContext::default()
+        })
     }
 
     fn events(&self) -> BoxStream<'static, ConnectorEvent> {
@@ -73,12 +299,52 @@ impl Connector for StubConnector {
     }
 
     async fn integration_plan(&self) -> Result<IntegrationPlan, ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        Ok(IntegrationPlan {
+            connector_id: CONNECTOR_ID.to_string(),
+            already_configured: true,
+            steps: Vec::new(),
+        })
     }
 
     async fn apply_integration(&self, _plan: &IntegrationPlan) -> Result<(), ConnectorError> {
-        Err(ConnectorError::NotImplemented("WP-4"))
+        Ok(())
     }
+}
+
+pub fn bundled_manifest() -> Result<ConnectorManifest, ConnectorError> {
+    toml::from_str(MANIFEST_TOML).map_err(|e| ConnectorError::InvalidManifest(e.to_string()))
+}
+
+fn fallback_manifest() -> ConnectorManifest {
+    ConnectorManifest {
+        schema: agentchat_connector_api::CONNECTOR_MANIFEST_SCHEMA,
+        id: CONNECTOR_ID.to_string(),
+        name: "T3 Code".to_string(),
+        version: semver::Version::new(0, 1, 0),
+        role: ConnectorRole::Host,
+        detect: Vec::new(),
+        max_capabilities: CEILING.into_iter().collect(),
+        rungs: Vec::new(),
+        runtime: agentchat_connector_api::Runtime::Builtin,
+        params: Map::new(),
+        used_surface: agentchat_connector_api::UsedSurface::default(),
+    }
+}
+
+fn validate(manifest: &ConnectorManifest) -> Result<(), ConnectorError> {
+    if manifest.id != CONNECTOR_ID {
+        return Err(ConnectorError::InvalidManifest(format!(
+            "manifest id `{}`",
+            manifest.id
+        )));
+    }
+    let ceiling: BTreeSet<Capability> = CEILING.into_iter().collect();
+    if !manifest.max_capabilities.is_subset(&ceiling) {
+        return Err(ConnectorError::CeilingExceeded(
+            "t3code manifest exceeds ceiling".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -86,47 +352,118 @@ struct Factory;
 
 impl ConnectorFactory for Factory {
     fn default_manifest(&self) -> ConnectorManifest {
-        let caps: BTreeSet<Capability> = [
-            Capability::Discover,
-            Capability::ReportState,
-            Capability::WakeIdle,
-            Capability::QueueBehindTurn,
-            Capability::ReadContext,
-        ]
-        .into_iter()
-        .collect();
-        ConnectorManifest {
-            schema: CONNECTOR_MANIFEST_SCHEMA,
-            id: "t3code".to_string(),
-            name: "T3 Code".to_string(),
-            version: Version::new(0, 1, 0),
-            role: ConnectorRole::Host,
-            detect: Vec::new(),
-            max_capabilities: caps.clone(),
-            rungs: vec![RungSpec {
-                id: "t3code-ws".to_string(),
-                door: DoorKind::HostRpc,
-                priority: 10,
-                capabilities: caps,
-                preview: true,
-                supported_oses: Vec::new(),
-            }],
-            runtime: Runtime::Builtin,
-            params: serde_json::Map::new(),
-            used_surface: UsedSurface::default(),
-        }
+        bundled_manifest().unwrap_or_else(|_| fallback_manifest())
     }
 
     fn create(
         &self,
         manifest: ConnectorManifest,
-        _env: ConnectorEnv,
+        env: ConnectorEnv,
     ) -> Result<Arc<dyn Connector>, ConnectorError> {
-        Ok(Arc::new(StubConnector { manifest }))
+        validate(&manifest)?;
+        let url = manifest
+            .params
+            .get("ws_url")
+            .and_then(Value::as_str)
+            .unwrap_or("ws://127.0.0.1:3773/ws");
+        let url =
+            WsUrl::parse(url).map_err(|e| ConnectorError::InvalidManifest(format!("{e:?}")))?;
+        // Local pairing token written by the setup flow (never peer-supplied, never logged).
+        let bearer = std::fs::read_to_string(env.state_dir.join("t3code").join("token"))
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
+        let door = WsDoor {
+            url,
+            bearer,
+            timeout_ms: manifest
+                .params
+                .get("rpc_timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(5_000),
+        };
+        Ok(Arc::new(T3CodeConnector::with_door(
+            manifest,
+            Arc::new(door),
+        )))
     }
 }
 
+/// Frozen WP-0 factory entry point.
 #[must_use]
 pub fn factory() -> Box<dyn ConnectorFactory> {
     Box::new(Factory)
+}
+
+#[cfg(test)]
+#[path = "../../conformance/harness.rs"]
+#[macro_use]
+mod harness;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::harness::{
+        Replay, assert_doorbell_only, doorbell, hostile_doorbell, run_all, run_one,
+    };
+
+    replay_door!();
+    replay_target!(T3CodeConnector);
+
+    fn build(
+        replay: Replay,
+        _scenario: &crate::harness::replay::Scenario,
+    ) -> Box<dyn crate::harness::Target> {
+        Box::new(T3CodeConnector::with_door(
+            bundled_manifest().unwrap(),
+            Arc::new(ReplayDoor::new(replay, "ws")),
+        ))
+    }
+
+    #[tokio::test]
+    async fn tier1_replay_conformance() {
+        assert!(run_all(env!("CARGO_MANIFEST_DIR"), build).await >= 8);
+    }
+
+    #[tokio::test]
+    async fn doorbell_only() {
+        let bell = hostile_doorbell();
+        let (out, observed) = run_one(
+            env!("CARGO_MANIFEST_DIR"),
+            "idle_wake_doorbell_only",
+            &bell,
+            build,
+        )
+        .await;
+        assert_eq!(out["outcome"], "delivered");
+        assert_doorbell_only(&observed, &bell);
+    }
+
+    #[tokio::test]
+    async fn queue_after_active_single_writer() {
+        for stem in ["idle_wake_doorbell_only", "busy_queue_no_interrupt"] {
+            let (_, observed) = run_one(env!("CARGO_MANIFEST_DIR"), stem, &doorbell(), build).await;
+            let dispatch = observed
+                .iter()
+                .find(|c| c.method == "orchestration.dispatchCommand")
+                .unwrap();
+            assert_eq!(dispatch.params["command"]["type"], "message.dispatch");
+            assert_eq!(
+                dispatch.params["command"]["dispatchMode"]["type"],
+                "queue_after_active"
+            );
+        }
+        let (out, _) = run_one(env!("CARGO_MANIFEST_DIR"), "discover", &doorbell(), build).await;
+        assert_eq!(out["sessions"][0]["metadata"]["single_writer"], true);
+        assert_eq!(out["sessions"][0]["repo_root"], "/work/billing-wt");
+        let m = bundled_manifest().unwrap();
+        assert!(
+            m.rungs.iter().all(|r| r.preview),
+            "fixture-first wake rung stays preview"
+        );
+        assert_eq!(m.params["single_writer"], true);
+        validate(&m).unwrap();
+    }
 }

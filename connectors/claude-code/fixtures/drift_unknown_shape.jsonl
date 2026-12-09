@@ -1,0 +1,2 @@
+{"scenario":"drift_unknown_shape","op":"discover","env":{"processes":[{"pid":300,"started_at_ms":3000,"name":"claude","cwd":"/work/billing","cmdline":["claude"],"env":{"CLAUDE_CODE_MESSAGING_SOCKET":"/run/claude-300.sock","CLAUDE_CODE_MESSAGING_TOKEN":"tok-SECRET-300"}}]},"expect":{"error":"drift"}}
+{"door":"hooks","method":"state.read","params":{"session":"300@3000"},"result":{"status":{"phase":"idle"}}}

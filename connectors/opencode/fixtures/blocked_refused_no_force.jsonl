@@ -1,0 +1,3 @@
+{"scenario":"blocked_refused_no_force","op":"ring","session":"ses_1","expect":{"outcome":"refused","state":"blocked"}}
+{"door":"http","method":"GET /doc","params":{},"result":{"openapi":"3.1.1","info":{"title":"opencode","version":"2.5.0"},"paths":{"/session":{},"/session/status":{},"/session/{sessionID}":{},"/session/{sessionID}/message":{},"/session/{sessionID}/prompt_async":{},"/event":{}}}}
+{"door":"http","method":"GET /session/status","params":{},"result":{"ses_1":{"type":"permission"}}}

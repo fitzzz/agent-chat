@@ -1,3 +1,5 @@
+# Paseo host connector — fixture-first until Phase-0 spike S-5 confirms the live CLI/WS shapes.
+# `single_writer = true`: Paseo owns every write to its nested agents.
 schema = 1
 id = "paseo"
 name = "Paseo"
@@ -5,11 +7,30 @@ version = "0.1.0"
 role = "host"
 max_capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn", "read_context"]
 
+[[detect]]
+kind = "binary_on_path"
+name = "paseo"
+
+[[detect]]
+kind = "env_var"
+name = "PASEO_AGENT_ID"
+require_non_empty = true
+
 [runtime]
 kind = "builtin"
 
+[params]
+binary = "paseo"
+cli_timeout_ms = 10000
+single_writer = true
+
+[used_surface]
+commands = ["paseo ls --json", "paseo send --behavior queue --json", "paseo logs --json", "paseo --version"]
+env_vars = ["PASEO_AGENT_ID"]
+
 [[rungs]]
-id = "paseo-ws"
-door = "host_rpc"
+id = "paseo-cli"
+door = "cli"
 priority = 10
+preview = true
 capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn", "read_context"]

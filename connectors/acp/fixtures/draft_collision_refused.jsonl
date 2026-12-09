@@ -1,0 +1,1 @@
+{"scenario":"draft_collision_refused","op":"ring","session":"sess-1","env":{"acp_sessions":[{"id":"sess-1","agent":"gemini","cwd":"/work/billing","state":"human_drafting"}]},"expect":{"outcome":"refused","state":"human_drafting"}}

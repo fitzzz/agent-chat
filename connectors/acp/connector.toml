@@ -1,15 +1,49 @@
+# Shared ACP connector (agent-client-protocol 5.7.0, quarantined here by Rule A7).
+# Agent descriptors are data: add any ACP agent without new Rust code.
 schema = 1
 id = "acp"
-name = "Shared ACP (40+ Agents)"
+name = "ACP Agents"
 version = "0.1.0"
 role = "agent"
-max_capabilities = ["discover", "report_state", "wake_idle", "correlate_reply", "read_context"]
+max_capabilities = ["discover", "report_state", "wake_idle", "correlate_reply"]
 
 [runtime]
 kind = "builtin"
+
+[params]
+rpc_timeout_ms = 10000
+
+[[params.agents]]
+name = "gemini"
+command = "gemini"
+args = ["--experimental-acp"]
+
+[[params.agents]]
+name = "claude-code-acp"
+command = "claude-code-acp"
+args = []
+
+[[params.agents]]
+name = "goose"
+command = "goose"
+args = ["acp"]
+
+[[params.agents]]
+name = "pi"
+command = "pi"
+args = ["--acp"]
+
+[[params.agents]]
+name = "crush"
+command = "crush"
+args = ["acp"]
+
+[used_surface]
+rpc_methods = ["initialize", "session/new", "session/prompt"]
+commands = ["agentchat acp-proxy -- <cmd>"]
 
 [[rungs]]
 id = "acp-stdio"
 door = "acp_stdio"
 priority = 20
-capabilities = ["discover", "report_state", "wake_idle", "correlate_reply", "read_context"]
+capabilities = ["discover", "report_state", "wake_idle", "correlate_reply"]

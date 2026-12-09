@@ -1,0 +1,3 @@
+{"scenario":"draft_collision_refused","op":"ring","session":"t7","expect":{"outcome":"refused","state":"human_drafting"}}
+{"door":"host_rpc","method":"terminal.get","params":{"terminal":"t7"},"result":{"address":"t7","state":"live","status":{"state":"idle"}}}
+{"door":"host_rpc","method":"terminal.send","params":{"terminal":"t7","force":false,"timeout":60},"error":{"code":-32010,"message":"a person has an unfinished draft in t7 (waited 60s)"}}

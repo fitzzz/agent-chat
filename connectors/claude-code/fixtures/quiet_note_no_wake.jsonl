@@ -1,0 +1,3 @@
+{"scenario":"quiet_note_no_wake","op":"note","session":"300@3000","env":{"processes":[{"pid":300,"started_at_ms":3000,"name":"claude","cwd":"/work/billing","cmdline":["claude"],"env":{"CLAUDE_CODE_MESSAGING_SOCKET":"/run/claude-300.sock","CLAUDE_CODE_MESSAGING_TOKEN":"tok-SECRET-300"}}]},"expect":{"outcome":"queued"}}
+# Drained by the UserPromptSubmit hook as additionalContext on the owner's NEXT turn (no wake).
+{"door":"hooks","method":"note.queue","params":{"session":"300@3000","text":"${NOTE}"},"result":{}}

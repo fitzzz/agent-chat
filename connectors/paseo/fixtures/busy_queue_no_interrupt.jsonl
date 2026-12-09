@@ -1,0 +1,4 @@
+{"scenario":"busy_queue_no_interrupt","op":"ring","session":"agent-9","expect":{"outcome":"queued"}}
+{"door":"cli","method":"ls","params":{"args":["ls","--json"]},"result":{"agents":[{"id":"agent-9","title":"billing","status":"running","provider":"claude","cwd":"/work/billing"}]}}
+# Explicit queue behind the active turn (the CLI default for external callers is interrupt!).
+{"door":"cli","method":"send","params":{"args":["send","--behavior","queue","--json","agent-9","${DOORBELL}"]},"result":{"queued":true}}

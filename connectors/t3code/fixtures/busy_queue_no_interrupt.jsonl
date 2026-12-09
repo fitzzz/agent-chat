@@ -1,0 +1,3 @@
+{"scenario":"busy_queue_no_interrupt","op":"ring","session":"thr-1","expect":{"outcome":"queued"}}
+{"door":"ws","method":"orchestration.getSnapshot","params":{},"result":{"snapshotSequence":41,"threads":[{"id":"thr-1","title":"billing","projectId":"prj-1","worktreePath":"/work/billing-wt","session":{"status":"running","providerName":"codex"},"messages":[{"role":"user","text":"hi"}]}]}}
+{"door":"ws","method":"orchestration.dispatchCommand","params":{"command":{"type":"message.dispatch","threadId":"thr-1","message":{"role":"user","text":"${DOORBELL}"},"dispatchMode":{"type":"queue_after_active"}}},"result":{"sequence":43}}

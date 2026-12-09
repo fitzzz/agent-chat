@@ -1,0 +1,5 @@
+{"scenario":"busy_queue_no_interrupt","op":"ring","session":"ses_1","expect":{"outcome":"queued"}}
+{"door":"http","method":"GET /doc","params":{},"result":{"openapi":"3.1.1","info":{"title":"opencode","version":"2.5.0"},"paths":{"/session":{},"/session/status":{},"/session/{sessionID}":{},"/session/{sessionID}/message":{},"/session/{sessionID}/prompt_async":{},"/event":{}}}}
+{"door":"http","method":"GET /session/status","params":{},"result":{"ses_1":{"type":"busy"}}}
+# prompt_async queues behind the running turn; nothing is aborted.
+{"door":"http","method":"POST /session/{id}/prompt_async","params":{"id":"ses_1","body":{"parts":[{"type":"text","text":"${DOORBELL}"}],"noReply":"$ABSENT"}},"result":null}

@@ -1,0 +1,1 @@
+{"scenario":"quiet_note_no_wake","op":"note","session":"sess-1","env":{"acp_sessions":[{"id":"sess-1","agent":"gemini","cwd":"/work/billing","state":"idle"}]},"expect":{"error":"unavailable"}}

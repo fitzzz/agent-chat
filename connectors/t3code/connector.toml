@@ -1,3 +1,5 @@
+# T3 Code host connector — fixture-first; the wake rung stays `preview` until spike S-5
+# confirms pairing and method names against a live install.
 schema = 1
 id = "t3code"
 name = "T3 Code"
@@ -5,8 +7,21 @@ version = "0.1.0"
 role = "host"
 max_capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn", "read_context"]
 
+[[detect]]
+kind = "env_var"
+name = "T3CODE_THREAD_ID"
+require_non_empty = true
+
 [runtime]
 kind = "builtin"
+
+[params]
+ws_url = "ws://127.0.0.1:3773/ws"
+rpc_timeout_ms = 5000
+single_writer = true
+
+[used_surface]
+rpc_methods = ["orchestration.getSnapshot", "orchestration.dispatchCommand"]
 
 [[rungs]]
 id = "t3code-ws"
