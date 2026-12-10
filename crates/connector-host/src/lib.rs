@@ -1202,27 +1202,49 @@ impl Endpoints for ConnectorHost {
 
     /// Kernel-PID MCP binding (Law L9): fails closed (`None`) when `peer` is absent or descends
     /// from `agentchatd`. Registers/refreshes the session anchor in the built-in `mcp` connector
-    /// so `SessionGraph` merges same-process native+MCP sessions and separates standalone/IDE
-    /// windows cleanly.
+    /// so `SessionGraph` merges same-process and shared-server-parent native+MCP sessions and
+    /// separates standalone/IDE windows cleanly.
     async fn bind_client(&self, peer: Option<Pid>, shim: &ShimContext) -> Option<EndpointId> {
         let pid = peer?;
         let anchor =
             mcp::resolve_anchor(self.env.processes.as_ref(), pid, shim, self.self_process)?;
+        let hook_recorded = mcp::record_codex_hook_session(
+            &self.env.state_dir,
+            self.env.processes.as_ref(),
+            pid,
+            shim,
+        );
         let explicit_cwd = shim.cwd.as_ref().is_some_and(|s| !s.is_empty());
         let anchor_changed = self.mcp.register_anchor(anchor.clone(), explicit_cwd);
-        if anchor_changed || read(&self.graph).is_empty() {
+        let session_hint = shim
+            .markers
+            .get(mcp::CODEX_SESSION_MARKER)
+            .and_then(|s| mcp::valid_codex_session_id(s));
+        let mut refreshed = false;
+        if anchor_changed || hook_recorded || read(&self.graph).is_empty() {
             self.refresh().await;
+            refreshed = true;
         }
-        let bound = read(&self.graph).bind_pid_with_cwd(
+        let bound = read(&self.graph).bind_pid_with_hints(
             self.env.processes.as_ref(),
             pid,
             anchor.cwd.as_deref(),
+            session_hint,
         );
-        if bound.is_some() {
+        if bound
+            .as_ref()
+            .is_some_and(|ep| !ep.0.starts_with("ep_mcp_"))
+            || (bound.is_some() && refreshed)
+        {
             return bound;
         }
         self.refresh().await;
-        read(&self.graph).bind_pid_with_cwd(self.env.processes.as_ref(), pid, anchor.cwd.as_deref())
+        read(&self.graph).bind_pid_with_hints(
+            self.env.processes.as_ref(),
+            pid,
+            anchor.cwd.as_deref(),
+            session_hint,
+        )
     }
 
     async fn ring(

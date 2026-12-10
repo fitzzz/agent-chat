@@ -113,6 +113,43 @@ pub fn frame_untrusted(ticket: &str, from: &str, intent: &str, text: &str) -> St
     )
 }
 
+fn is_valid_codex_thread_id(raw: &str) -> bool {
+    let len = raw.len();
+    (8..=128).contains(&len)
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Extracts Codex's runtime-injected thread identifier from MCP request `_meta`
+/// (`threadId` or `x-codex-turn-metadata.thread_id`) so a single shared `agentchat-mcp` child
+/// under `codex app-server` binds each tool call to its exact Codex thread (Law L9: never read
+/// from model-supplied tool arguments).
+pub(crate) fn extract_codex_thread_meta(meta: &MetaObject) -> Option<String> {
+    if let Some(tid) = meta.0.get("threadId").and_then(Value::as_str)
+        && is_valid_codex_thread_id(tid.trim())
+    {
+        return Some(tid.trim().to_string());
+    }
+    if let Some(turn_meta) = meta.0.get("x-codex-turn-metadata") {
+        let parsed: Option<Value> = match turn_meta {
+            Value::String(raw) => serde_json::from_str(raw).ok(),
+            Value::Object(_) => Some(turn_meta.clone()),
+            _ => None,
+        };
+        if let Some(obj) = parsed
+            && let Some(tid) = obj
+                .get("thread_id")
+                .or_else(|| obj.get("threadId"))
+                .and_then(Value::as_str)
+            && is_valid_codex_thread_id(tid.trim())
+        {
+            return Some(tid.trim().to_string());
+        }
+    }
+    None
+}
+
 fn enum_name<T: Serialize>(v: &T) -> String {
     serde_json::to_value(v)
         .ok()
@@ -1024,6 +1061,9 @@ impl ServerHandler for AgentChatMcp {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if let Some(tid) = extract_codex_thread_meta(&context.meta) {
+            self.daemon.set_codex_session_hint(&tid).await;
+        }
         let park = resolve_park(&context, &self.opts);
         match request.name.as_ref() {
             "find_peer" => {
@@ -2192,5 +2232,35 @@ mod tests {
             )
             .await;
         assert_eq!(missing_title.is_error, Some(true));
+    }
+
+    #[test]
+    fn extracts_codex_thread_id_from_runtime_meta_only() {
+        let mut m1 = MetaObject::new();
+        m1.0.insert(
+            "threadId".to_string(),
+            json!("01a26122-aaaa-7000-8000-000000000001"),
+        );
+        assert_eq!(
+            extract_codex_thread_meta(&m1).as_deref(),
+            Some("01a26122-aaaa-7000-8000-000000000001")
+        );
+
+        let mut m2 = MetaObject::new();
+        m2.0.insert(
+            "x-codex-turn-metadata".to_string(),
+            json!(r#"{"thread_id":"01a26122-bbbb-7000-8000-000000000002","turn_id":"t1"}"#),
+        );
+        assert_eq!(
+            extract_codex_thread_meta(&m2).as_deref(),
+            Some("01a26122-bbbb-7000-8000-000000000002")
+        );
+
+        let mut m3 = MetaObject::new();
+        m3.0.insert(
+            "x-codex-turn-metadata".to_string(),
+            json!({"thread_id": "bad/path/../inject"}),
+        );
+        assert_eq!(extract_codex_thread_meta(&m3), None);
     }
 }

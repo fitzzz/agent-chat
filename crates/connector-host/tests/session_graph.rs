@@ -886,3 +886,202 @@ async fn context_note_and_wake_path_refresh_on_cold_cache() {
     assert_eq!(out, DeliveryOutcome::Queued);
     assert_eq!(script(&host3.1).notes.len(), 1);
 }
+
+#[tokio::test]
+async fn codex_app_server_merges_mcp_and_hooks_with_tui_and_blocks_spoofing() {
+    let t = test_env();
+    proc(&t.processes, 1, None, 10, "systemd", &["systemd"], &[]);
+    // Shared Codex app-server daemon (pid 500) spawns `agentchat-mcp` (600) and `agentchat hook` (601).
+    proc(
+        &t.processes,
+        500,
+        Some(1),
+        5_000,
+        "codex",
+        &[
+            "codex",
+            "app-server",
+            "--listen",
+            "unix://",
+            "--managed-daemon",
+        ],
+        &[],
+    );
+    proc(
+        &t.processes,
+        600,
+        Some(500),
+        6_000,
+        "agentchat-mcp",
+        &["agentchat-mcp"],
+        &[],
+    );
+    proc(
+        &t.processes,
+        601,
+        Some(500),
+        6_010,
+        "agentchat",
+        &["agentchat", "hook", "codex", "PreToolUse"],
+        &[],
+    );
+    // Two distinct Codex TUI terminals (301 and 302) in the SAME repo directory.
+    proc(&t.processes, 301, Some(1), 3_010, "codex", &["codex"], &[]);
+    proc(&t.processes, 302, Some(1), 3_020, "codex", &["codex"], &[]);
+    // Hostile unenclosed process (999) trying to spoof CODEX_SESSION_ID.
+    proc(
+        &t.processes,
+        999,
+        Some(1),
+        9_990,
+        "spoof-mcp",
+        &["spoof-mcp"],
+        &[],
+    );
+
+    let (codex, codex_s) = fake("codex", ConnectorRole::Agent, DoorKind::LocalSocket, false);
+    let mut s_a = session(
+        "01a26122-aaaa-7000-8000-000000000001",
+        Some((301, 3_010)),
+        &[
+            ("thread_id", json!("01a26122-aaaa-7000-8000-000000000001")),
+            ("shared_parent_pid", json!(500)),
+            ("shared_parent_started_at_ms", json!(5_000)),
+        ],
+    );
+    s_a.cwd = Some(std::path::PathBuf::from("/work/billing"));
+    let mut s_b = session(
+        "01a26122-bbbb-7000-8000-000000000002",
+        Some((302, 3_020)),
+        &[
+            ("thread_id", json!("01a26122-bbbb-7000-8000-000000000002")),
+            ("shared_parent_pid", json!(500)),
+            ("shared_parent_started_at_ms", json!(5_000)),
+        ],
+    );
+    s_b.cwd = Some(std::path::PathBuf::from("/work/billing"));
+    script(&codex_s).sessions = vec![s_a, s_b];
+
+    let host = ConnectorHost::new(t.env.clone(), vec![codex], Vec::new());
+    let ep_a = endpoint_id("codex", "01a26122-aaaa-7000-8000-000000000001");
+    let ep_b = endpoint_id("codex", "01a26122-bbbb-7000-8000-000000000002");
+
+    // 1. Shared `agentchat-mcp` (pid 600, ppid 500) carrying runtime thread_id binds to exact thread A.
+    let mut shim_a = ShimContext {
+        cwd: Some("/work/billing".into()),
+        markers: std::collections::BTreeMap::new(),
+    };
+    shim_a.markers.insert(
+        "CODEX_SESSION_ID".into(),
+        "01a26122-aaaa-7000-8000-000000000001".into(),
+    );
+    assert_eq!(
+        host.bind_client(Some(Pid(600)), &shim_a).await,
+        Some(ep_a.clone())
+    );
+    assert!(host.endpoint(&ep_a).unwrap().has_mcp);
+    assert!(host.endpoint(&ep_a).unwrap().wakes_by_itself);
+
+    // 2. Same `agentchat-mcp` (or hook pid 601 under app-server 500) carrying thread B binds strictly to B.
+    let mut shim_b = ShimContext {
+        cwd: Some("/work/billing".into()),
+        markers: std::collections::BTreeMap::new(),
+    };
+    shim_b.markers.insert(
+        "CODEX_SESSION_ID".into(),
+        "01a26122-bbbb-7000-8000-000000000002".into(),
+    );
+    assert_eq!(
+        host.bind_client(Some(Pid(601)), &shim_b).await,
+        Some(ep_b.clone())
+    );
+
+    // 3. No duplicate `ep_mcp_` endpoints were left dangling for either Codex session.
+    let listed = host.list().await;
+    assert_eq!(
+        listed.len(),
+        2,
+        "must merge without duplicate mcp endpoints: {listed:?}"
+    );
+    assert!(
+        listed
+            .iter()
+            .all(|e| e.wakes_by_itself && e.connector_id == "codex")
+    );
+
+    // 4. Ringing `ep_b` wakes thread B directly through `codex`.
+    let (bell, _) = cleared("Alice", "billing");
+    let out = host.ring(&ep_b, bell, RingMode::IdleOrQueue).await.unwrap();
+    assert!(matches!(out, DeliveryOutcome::Delivered { .. }));
+    assert_eq!(
+        script(&codex_s).rings[0].0,
+        "01a26122-bbbb-7000-8000-000000000002"
+    );
+
+    // 5. Law L9: external unenclosed process forging CODEX_SESSION_ID CANNOT hijack ep_a or ep_b.
+    let spoof_ep = host.bind_client(Some(Pid(999)), &shim_a).await.unwrap();
+    assert_ne!(spoof_ep, ep_a);
+    assert_ne!(spoof_ep, ep_b);
+    assert!(spoof_ep.0.starts_with("ep_mcp_"));
+}
+
+#[tokio::test]
+async fn codex_no_daemon_hook_persists_kernel_attested_session_mapping_only_for_tui_children() {
+    let t = test_env();
+    proc(&t.processes, 1, None, 10, "systemd", &["systemd"], &[]);
+    proc(
+        &t.processes,
+        410,
+        Some(1),
+        4_100,
+        "codex",
+        &["codex", "--no-daemon"],
+        &[],
+    );
+    proc(
+        &t.processes,
+        411,
+        Some(410),
+        4_110,
+        "agentchat",
+        &["agentchat", "hook", "codex", "SessionStart"],
+        &[],
+    );
+    proc(
+        &t.processes,
+        998,
+        Some(1),
+        9_980,
+        "spoof-hook",
+        &["spoof-hook"],
+        &[],
+    );
+
+    let host = ConnectorHost::new(t.env.clone(), Vec::new(), Vec::new());
+    let mut shim = ShimContext {
+        cwd: Some("/work/nd".into()),
+        markers: std::collections::BTreeMap::new(),
+    };
+    shim.markers.insert(
+        "CODEX_SESSION_ID".into(),
+        "01a26122-cccc-7000-8000-000000000003".into(),
+    );
+
+    // External spoofer writes nothing.
+    let _ = host.bind_client(Some(Pid(998)), &shim).await;
+    assert!(
+        !t.env
+            .state_dir
+            .join("codex/sessions/998-9980.json")
+            .exists()
+    );
+
+    // Kernel-attested child of `--no-daemon` codex TUI (410) writes the attested mapping.
+    let _ = host.bind_client(Some(Pid(411)), &shim).await;
+    let raw = std::fs::read_to_string(t.env.state_dir.join("codex/sessions/410-4100.json"))
+        .expect("attested codex hook session file");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["pid"], 410);
+    assert_eq!(parsed["started_at_ms"], 4100);
+    assert_eq!(parsed["thread_id"], "01a26122-cccc-7000-8000-000000000003");
+}

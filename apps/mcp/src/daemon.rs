@@ -230,10 +230,19 @@ impl DaemonTarget {
     }
 }
 
+/// Internal `ShimContext.markers` key carrying Codex's runtime-injected thread ID when a single
+/// `agentchat-mcp` process is shared across multiple Codex threads by `codex app-server`.
+pub const CODEX_SESSION_MARKER: &str = "CODEX_SESSION_ID";
+
+struct ConnState {
+    active: Option<DedicatedConnection>,
+    codex_session_id: Option<String>,
+}
+
 /// Lazily connected, auto-reconnecting daemon client (one request in flight at a time).
 pub struct DaemonClient {
     target: DaemonTarget,
-    conn: Mutex<Option<DedicatedConnection>>,
+    conn: Mutex<ConnState>,
     next_id: AtomicU64,
 }
 
@@ -260,7 +269,10 @@ impl DaemonClient {
     pub fn new(target: DaemonTarget) -> Self {
         Self {
             target,
-            conn: Mutex::new(None),
+            conn: Mutex::new(ConnState {
+                active: None,
+                codex_session_id: None,
+            }),
             next_id: AtomicU64::new(1),
         }
     }
@@ -270,8 +282,29 @@ impl DaemonClient {
         &self.target
     }
 
-    async fn open(&self) -> Result<DedicatedConnection, DaemonError> {
-        let mut conn = DedicatedConnection::open(&self.target).await?;
+    /// Updates Codex's runtime-injected thread identifier (`_meta.threadId` /
+    /// `_meta["x-codex-turn-metadata"].thread_id`) for shared `codex app-server` disambiguation.
+    /// Re-handshakes IPC #1 only when the active thread actually changes.
+    pub async fn set_codex_session_hint(&self, thread_id: &str) {
+        let mut guard = self.conn.lock().await;
+        if guard.codex_session_id.as_deref() != Some(thread_id) {
+            guard.codex_session_id = Some(thread_id.to_string());
+            guard.active = None;
+        }
+    }
+
+    async fn open(
+        &self,
+        codex_session_id: Option<&str>,
+    ) -> Result<DedicatedConnection, DaemonError> {
+        let mut target = self.target.clone();
+        if let Some(tid) = codex_session_id {
+            target
+                .shim
+                .markers
+                .insert(CODEX_SESSION_MARKER.to_string(), tid.to_string());
+        }
+        let mut conn = DedicatedConnection::open(&target).await?;
         conn.next_id = self.next_id.fetch_add(100, Ordering::Relaxed);
         Ok(conn)
     }
@@ -291,13 +324,16 @@ impl DaemonClient {
         let mut guard = self.conn.lock().await;
         let max_attempts = if is_idempotent_method(method) { 2 } else { 1 };
         for attempt in 0..max_attempts {
-            if guard.is_none() {
-                *guard = Some(self.open().await?);
+            if guard.active.is_none() {
+                let hint = guard.codex_session_id.clone();
+                guard.active = Some(self.open(hint.as_deref()).await?);
             }
-            let Some(conn) = guard.as_mut() else { continue };
+            let Some(conn) = guard.active.as_mut() else {
+                continue;
+            };
             match conn.call(method, &params).await {
                 Err(DaemonError::Unavailable(m)) => {
-                    *guard = None;
+                    guard.active = None;
                     if attempt + 1 < max_attempts {
                         tracing::debug!(%method, %m, "daemon connection dropped; retrying idempotent call");
                         continue;
@@ -311,7 +347,7 @@ impl DaemonClient {
                     return Err(DaemonError::Unavailable(m));
                 }
                 Err(DaemonError::Protocol(m)) => {
-                    *guard = None;
+                    guard.active = None;
                     return Err(DaemonError::Protocol(m));
                 }
                 other => return other,
@@ -522,5 +558,80 @@ mod tests {
             server.await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[tokio::test]
+    async fn codex_session_hint_rehandshakes_only_when_thread_changes() {
+        let (dir, target) = temp_target("codex-hint");
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen_hints = Vec::new();
+            // Connection 1 handles two calls for thread A without reconnecting.
+            let conn1 = listener.accept().await.unwrap();
+            let (r1, mut w1) = tokio::io::split(conn1.stream);
+            let mut l1 = BufReader::new(r1).lines();
+            let hello1 = read_json_line(&mut l1).await.unwrap();
+            seen_hints.push(
+                hello1["params"]["shim"]["markers"][CODEX_SESSION_MARKER]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+            reply_ok(
+                &mut w1,
+                &hello1["id"],
+                json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_codex_a" }),
+            )
+            .await;
+            for _ in 0..2 {
+                let c = read_json_line(&mut l1).await.unwrap();
+                reply_ok(&mut w1, &c["id"], json!({ "running": true })).await;
+            }
+            // Connection 2 opens when Codex switches to thread B.
+            let conn2 = listener.accept().await.unwrap();
+            let (r2, mut w2) = tokio::io::split(conn2.stream);
+            let mut l2 = BufReader::new(r2).lines();
+            let hello2 = read_json_line(&mut l2).await.unwrap();
+            seen_hints.push(
+                hello2["params"]["shim"]["markers"][CODEX_SESSION_MARKER]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+            reply_ok(
+                &mut w2,
+                &hello2["id"],
+                json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_codex_b" }),
+            )
+            .await;
+            let c3 = read_json_line(&mut l2).await.unwrap();
+            reply_ok(&mut w2, &c3["id"], json!({ "running": true })).await;
+            seen_hints
+        });
+
+        let client = DaemonClient::new(target);
+        client
+            .set_codex_session_hint("01a26122-aaaa-7000-8000-000000000001")
+            .await;
+        client.call("daemon.status", &json!({})).await.unwrap();
+        // Same thread -> reuses connection 1.
+        client
+            .set_codex_session_hint("01a26122-aaaa-7000-8000-000000000001")
+            .await;
+        client.call("daemon.status", &json!({})).await.unwrap();
+        // Different thread -> opens connection 2 with updated CODEX_SESSION_ID.
+        client
+            .set_codex_session_hint("01a26122-bbbb-7000-8000-000000000002")
+            .await;
+        client.call("daemon.status", &json!({})).await.unwrap();
+        let seen = server.await.unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                "01a26122-aaaa-7000-8000-000000000001",
+                "01a26122-bbbb-7000-8000-000000000002"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

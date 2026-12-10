@@ -14,7 +14,7 @@ Sections and items are ordered by descending importance. Scores run `1–10` (`R
 | --- | --- | --- | --- | --- | --- | --- |
 | Live cross-client 2-way MCP wakeup (SEP-2663 Tasks, `--park background`, opt-in `--claude-channel`, `mcp.wait`/`mcp.ack`) | 10 | Ramp 1 | Implemented | Implemented | Implemented | Automated (Hermetic) |
 | Send/receive structured messages with active Claude Code sessions | 10 | Ramp 1 | Implemented | Implemented | Planned | Automated (Hermetic) |
-| Send/receive structured messages with active Codex app-server sessions | 10 | Ramp 1 | Implemented | Implemented | Planned | Automated (Hermetic) |
+| Send/receive structured messages with active Codex sessions (default daemon WS, standalone `--no-daemon` queue CLI, and loopback `--remote` WS) | 10 | Ramp 1 | Implemented | Implemented | Implemented | Automated (Hermetic) + Live Verified (Linux) |
 | Send/receive structured messages with active Herdr (`herdr-app`/`hc`) sessions | 10 | Ramp 1 | Implemented | Implemented | Planned | Automated (Hermetic) |
 | Send/receive structured messages with active Paseo sessions | 9 | Ramp 1 | Implemented | Implemented | Planned | Automated (Hermetic) |
 | Normalized thread/transcript history read across harnesses | 8 | Ramp 1 | Implemented | Implemented | Planned | Automated (Hermetic) |

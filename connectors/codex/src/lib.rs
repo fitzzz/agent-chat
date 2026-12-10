@@ -1,57 +1,86 @@
 #![forbid(unsafe_code)]
 
-//! WP-4 Codex agent connector over the `codex app-server` control socket.
+//! WP-4 Codex agent connector over the `codex app-server` WebSocket control socket / loopback
+//! WebSocket AND the socket-free `codex queue` CLI for standalone `--no-daemon` and Windows TUIs.
 //!
-//! - `thread/loaded/list` + `thread/read` discover live threads; `turn/start` carries ONLY the
-//!   daemon-authored doorbell; `thread/inject_items` adds non-waking quiet notes; `thread/read`
-//!   provides read-only context; `thread/fork {ephemeral: true}` gives a read-only fork.
-//! - The socket rung is dropped automatically for `codex --no-daemon` processes (for example
-//!   Codex inside Herdr) and whenever `!platform.supports_codex_control_socket` (native
-//!   Windows); such sessions are reported with `wake_suppressed` so the host ladder routes
-//!   through the enclosing host + hooks + MCP instead.
+//! - `thread/loaded/list` + `thread/read` discover non-ephemeral live threads; `thread/queue/add`
+//!   carries ONLY the daemon-authored `Doorbell::render()` (atomic idle start + zero-steer busy
+//!   queue + human draft preservation, with safe idle-only fallback to `turn/start`);
+//!   `thread/inject_items` adds non-waking quiet notes; `thread/read` provides read-only context;
+//!   `thread/fork {ephemeral: true, excludeTurns: true}` gives a read-only fork.
+//! - Invariant I1 (No Hidden Turns): loaded daemon threads with no live attached non-`--no-daemon`
+//!   Codex TUI matching their `cwd` are marked detached (`wake_suppressed`) during discovery and
+//!   refused at ring time so Codex's ~60 s post-exit retention window never runs an invisible turn.
+//! - Standalone `--no-daemon` and native Windows Codex processes (not enclosed by Herdr/Paseo/T3)
+//!   whose thread UUID is attested via hook session state or a unique writer lock wake cleanly via
+//!   `codex queue --disable daemon_auto_start --thread <id> --message <doorbell>`.
 //! - Approval prompts for sessions we do not own are NEVER answered (see `door`).
 
 mod door;
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentchat_connector_api::{
     BoxStream, Capability, Connector, ConnectorEnv, ConnectorError, ConnectorEvent,
     ConnectorFactory, ConnectorManifest, ConnectorRole, ContextExcerpt, DeliveryOutcome,
-    DetectedSession, IntegrationPlan, NativeSessionId, ProbeReport, ProcessRef, RingOptions,
-    RungProbe, SessionContext, SessionState,
+    DetectedSession, IntegrationPlan, NativeSessionId, ProbeReport, ProcessRef, RingMode,
+    RingOptions, RungProbe, SessionContext, SessionState,
 };
 use agentchat_policy::{Cleared, Doorbell, QuietNote};
 use async_trait::async_trait;
 use futures_util::stream;
 use serde_json::{Map, Value, json};
 
-use crate::door::{ControlSocketDoor, Door, DoorError, Resolver};
+use crate::door::{
+    ControlEndpoint, ControlSocketDoor, Door, DoorError, QueueCliDoor, Resolver, WsUrl,
+};
 
 pub const CONNECTOR_ID: &str = "codex";
 pub const RUNG_ID: &str = "codex-app-server";
+pub const QUEUE_CLI_RUNG_ID: &str = "codex-queue-cli";
+/// Metadata key recording the live `codex app-server` PID that spawns `agentchat-mcp` & hooks.
+pub const META_SHARED_PARENT_PID: &str = "shared_parent_pid";
+/// Metadata key recording the live `codex app-server` start timestamp (PID-reuse guard).
+pub const META_SHARED_PARENT_STARTED_AT_MS: &str = "shared_parent_started_at_ms";
+/// Optional runtime descriptor (`0600`) inside `state_dir` for authenticated loopback `ws://`.
+pub const CODEX_WS_DESCRIPTOR: &str = "codex-ws.json";
+
 const MANIFEST_TOML: &str = include_str!("../connector.toml");
 const PID_PREFIX: &str = "pid-";
+const QUEUE_PREFIX: &str = "queue-";
+const DEFAULT_SOCKET_NAME: &str = "app-server-control/app-server-control.sock";
+const DEFAULT_LEGACY_SOCKET_NAME: &str = "app-server-control.sock";
+const QUEUE_ADD_RETRY_DELAYS_MS: [u64; 2] = [50, 150];
+const HOST_ENV_MARKERS: [&str; 4] = [
+    "HC_TERMINAL_ID",
+    "HERDR_PANE_ID",
+    "PASEO_AGENT_ID",
+    "T3CODE_THREAD_ID",
+];
 
 /// Compiled capability ceiling (Law L8).
-pub const CEILING: [Capability; 7] = [
+pub const CEILING: [Capability; 8] = [
     Capability::Discover,
     Capability::ReportState,
     Capability::WakeIdle,
+    Capability::QueueBehindTurn,
     Capability::NoteNoWake,
     Capability::CorrelateReply,
     Capability::ReadContext,
     Capability::ForkReadOnly,
 ];
 
-/// A Codex process seen by `ProcessInspector`.
+/// A live Codex TUI client process seen by `ProcessInspector`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CodexProcess {
     process: ProcessRef,
     cwd: Option<PathBuf>,
     no_daemon: bool,
+    remote_ws: bool,
+    program: Option<PathBuf>,
 }
 
 /// Maps a `ThreadStatus` to a `SessionState`.
@@ -81,6 +110,8 @@ pub struct CodexConnector {
     manifest: ConnectorManifest,
     env: ConnectorEnv,
     door: Arc<dyn Door>,
+    queue_cli: Arc<dyn Door>,
+    endpoint_probe: Resolver,
 }
 
 impl core::fmt::Debug for CodexConnector {
@@ -100,36 +131,282 @@ fn map_err(e: DoorError) -> ConnectorError {
     }
 }
 
-fn is_codex_client_process(name: &str, cmdline: &[String]) -> bool {
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn paths_match(a: Option<&Path>, b: Option<&Path>) -> bool {
+    match (a, b) {
+        (Some(pa), Some(pb)) => pa == pb || canonical_or_raw(pa) == canonical_or_raw(pb),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn matches_codex_bin(arg: &str) -> bool {
+    arg == "codex"
+        || arg.ends_with("/codex")
+        || arg.ends_with("\\codex.exe")
+        || arg.ends_with("\\codex")
+}
+
+fn is_codex_binary(name: &str, cmdline: &[String]) -> bool {
     let argv0 = cmdline.first().map(String::as_str).unwrap_or_default();
     let argv1 = cmdline.get(1).map(String::as_str).unwrap_or_default();
-    let matches_bin = |arg: &str| {
-        arg == "codex"
-            || arg.ends_with("/codex")
-            || arg.ends_with("\\codex.exe")
-            || arg.ends_with("\\codex")
+    let lower = name.trim().trim_end_matches(".exe").to_ascii_lowercase();
+    lower == "codex"
+        || matches_codex_bin(argv0)
+        || ((lower == "node" || argv0.ends_with("/node") || argv0.ends_with("\\node.exe"))
+            && matches_codex_bin(argv1))
+}
+
+fn is_codex_client_process(name: &str, cmdline: &[String]) -> bool {
+    if !is_codex_binary(name, cmdline) {
+        return false;
+    }
+    let is_helper = cmdline
+        .iter()
+        .any(|a| matches!(a.as_str(), "app-server" | "queue"));
+    !is_helper
+}
+
+fn is_codex_app_server_process(name: &str, cmdline: &[String]) -> bool {
+    if !is_codex_binary(name, cmdline) {
+        return false;
+    }
+    if !cmdline.iter().any(|a| a == "app-server") {
+        return false;
+    }
+    let is_aux = cmdline.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "pid-update-loop" | "generate-json-schema" | "generate-ts" | "proxy"
+        )
+    }) || cmdline.windows(2).any(|w| {
+        w[0] == "daemon" && matches!(w[1].as_str(), "stop" | "version" | "restart" | "update")
+    });
+    !is_aux
+}
+
+fn is_transient_queue_error(code: i64, message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    (code == -32_603
+        && (lower.contains("begin_with")
+            || lower.contains("transaction depth")
+            || lower.contains("queue storage")))
+        || lower.contains("database is locked")
+}
+
+fn is_valid_thread_token(raw: &str) -> bool {
+    let len = raw.len();
+    (8..=128).contains(&len)
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn process_codex_home(env: &ConnectorEnv, process: ProcessRef) -> Option<PathBuf> {
+    let vars = env
+        .processes
+        .env_vars(process.pid, &["CODEX_HOME", "HOME", "USERPROFILE"]);
+    let get = |k: &str| {
+        vars.iter()
+            .find(|(n, v)| n == k && !v.is_empty())
+            .map(|(_, v)| PathBuf::from(v.as_str()))
     };
-    let is_codex = name == "codex"
-        || matches_bin(argv0)
-        || ((name == "node" || argv0.ends_with("/node") || argv0.ends_with("\\node.exe"))
-            && matches_bin(argv1));
-    let is_server = cmdline.iter().any(|a| a == "app-server");
-    is_codex && !is_server
+    get("CODEX_HOME")
+        .or_else(|| get("HOME").map(|h| h.join(".codex")))
+        .or_else(|| get("USERPROFILE").map(|h| h.join(".codex")))
+}
+
+fn explicit_env_codex_home() -> Option<PathBuf> {
+    std::env::var("CODEX_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn env_codex_home() -> Option<PathBuf> {
+    explicit_env_codex_home()
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".codex"))
+        })
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".codex"))
+        })
+}
+
+fn existing_socket_in_dir(dir: &Path, socket_name: &str, legacy_name: &str) -> Option<String> {
+    let primary = dir.join(socket_name);
+    if primary.exists() {
+        return Some(canonical_or_raw(&primary).to_string_lossy().into_owned());
+    }
+    let legacy = dir.join(legacy_name);
+    if legacy.exists() {
+        return Some(canonical_or_raw(&legacy).to_string_lossy().into_owned());
+    }
+    None
+}
+
+fn resolve_socket_in_dir(dir: &Path, socket_name: &str, legacy_name: &str) -> String {
+    existing_socket_in_dir(dir, socket_name, legacy_name)
+        .unwrap_or_else(|| dir.join(socket_name).to_string_lossy().into_owned())
+}
+
+fn read_bearer_file(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Reads an optional `<state_dir>/codex-ws.json` descriptor for authenticated loopback `ws://`.
+fn load_ws_descriptor(env: &ConnectorEnv) -> Option<ControlEndpoint> {
+    let raw = std::fs::read_to_string(env.state_dir.join(CODEX_WS_DESCRIPTOR)).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    if let Some(pid_raw) = val.get("pid").and_then(Value::as_u64) {
+        let target_pid = u32::try_from(pid_raw).ok()?;
+        let started_opt = val.get("started_at_ms").and_then(Value::as_u64);
+        let live = env.processes.list_processes().into_iter().any(|info| {
+            info.pid.0 == target_pid && started_opt.is_none_or(|s| info.started_at_ms == s)
+        });
+        if !live {
+            return None;
+        }
+    }
+    let ws_url_raw = val.get("ws_url").and_then(Value::as_str)?;
+    let url = WsUrl::parse(ws_url_raw).ok()?;
+    let bearer = val
+        .get("token_file")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .and_then(read_bearer_file)
+        .or_else(|| {
+            val.get("token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    Some(ControlEndpoint::LoopbackWs { url, bearer })
+}
+
+/// Reads a kernel-attested Codex hook session mapping written by `ConnectorHost` for one live
+/// standalone `--no-daemon` / Windows `codex` process.
+fn read_attested_hook_thread(state_dir: &Path, process: ProcessRef) -> Option<String> {
+    let path = state_dir
+        .join("codex")
+        .join("sessions")
+        .join(format!("{}-{}.json", process.pid.0, process.started_at_ms));
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let recorded_pid = val.get("pid").and_then(Value::as_u64)?;
+    let recorded_started = val.get("started_at_ms").and_then(Value::as_u64)?;
+    if recorded_pid != u64::from(process.pid.0) || recorded_started != process.started_at_ms {
+        return None;
+    }
+    let tid = val.get("thread_id").and_then(Value::as_str)?;
+    is_valid_thread_token(tid).then(|| tid.to_string())
+}
+
+/// If `<codex_home>/thread-writer-locks/` holds exactly ONE non-hidden `<uuid>.lock` file,
+/// returns that `<uuid>`. Only used when there is a single standalone Codex process for that home.
+fn unique_writer_lock_thread(codex_home: &Path) -> Option<String> {
+    let dir = codex_home.join("thread-writer-locks");
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let Some(stem) = name_str.strip_suffix(".lock") else {
+            continue;
+        };
+        if is_valid_thread_token(stem) {
+            found.push(stem.to_string());
+            if found.len() > 1 {
+                return None;
+            }
+        }
+    }
+    (found.len() == 1).then(|| found.remove(0))
+}
+
+fn has_enclosing_host_marker(env: &ConnectorEnv, process: ProcessRef) -> bool {
+    if env
+        .processes
+        .env_vars(process.pid, &HOST_ENV_MARKERS)
+        .iter()
+        .any(|(_, v)| !v.is_empty())
+    {
+        return true;
+    }
+    env.processes
+        .ancestry(process.pid)
+        .iter()
+        .skip(1)
+        .any(|ancestor| {
+            env.processes
+                .env_vars(ancestor.pid, &HOST_ENV_MARKERS)
+                .iter()
+                .any(|(_, v)| !v.is_empty())
+        })
 }
 
 impl CodexConnector {
-    fn with_door(manifest: ConnectorManifest, env: ConnectorEnv, door: Arc<dyn Door>) -> Self {
+    fn with_doors(
+        manifest: ConnectorManifest,
+        env: ConnectorEnv,
+        door: Arc<dyn Door>,
+        queue_cli: Arc<dyn Door>,
+        endpoint_probe: Resolver,
+    ) -> Self {
         Self {
             manifest,
             env,
             door,
+            queue_cli,
+            endpoint_probe,
         }
     }
 
-    /// Socket rung usable at all on this platform / manifest?
+    #[cfg(test)]
+    fn with_door(manifest: ConnectorManifest, env: ConnectorEnv, door: Arc<dyn Door>) -> Self {
+        let queue_cli = Arc::new(QueueCliDoor {
+            env: env.clone(),
+            timeout_ms: 8_000,
+        });
+        let probe = resolver(&env, &manifest);
+        Self::with_doors(manifest, env, door, queue_cli, probe)
+    }
+
+    fn has_loopback_ws_endpoint(&self) -> bool {
+        matches!(
+            (self.endpoint_probe)(),
+            Some(ControlEndpoint::LoopbackWs { .. })
+        )
+    }
+
+    /// Control-socket / loopback-WS rung usable on this platform & manifest?
     fn socket_rung(&self) -> bool {
-        self.env.platform.supports_codex_control_socket
-            && self.manifest.rungs.iter().any(|r| r.id == RUNG_ID)
+        self.manifest.rungs.iter().any(|r| r.id == RUNG_ID)
+            && (self.env.platform.supports_codex_control_socket || self.has_loopback_ws_endpoint())
+    }
+
+    /// Socket-free `codex queue` CLI rung usable on this manifest?
+    fn queue_cli_rung(&self) -> bool {
+        self.manifest
+            .rungs
+            .iter()
+            .any(|r| r.id == QUEUE_CLI_RUNG_ID)
     }
 
     fn require_socket(&self, session: &NativeSessionId) -> Result<(), ConnectorError> {
@@ -138,9 +415,9 @@ impl CodexConnector {
                 "codex control socket unavailable on this platform or disabled".to_string(),
             ));
         }
-        if session.0.starts_with(PID_PREFIX) {
+        if session.0.starts_with(PID_PREFIX) || session.0.starts_with(QUEUE_PREFIX) {
             return Err(ConnectorError::Unavailable(
-                "codex session runs with --no-daemon; socket rung suppressed".to_string(),
+                "codex session has no control-socket thread; socket rung suppressed".to_string(),
             ));
         }
         Ok(())
@@ -150,11 +427,11 @@ impl CodexConnector {
         self.door.call(method, params).await.map_err(map_err)
     }
 
-    fn codex_processes(&self) -> Vec<CodexProcess> {
-        self.env
-            .processes
-            .list_processes()
-            .into_iter()
+    fn list_codex_procs_and_servers(&self) -> (usize, Vec<CodexProcess>, Vec<ProcessRef>) {
+        let all = self.env.processes.list_processes();
+        let total = all.len();
+        let clients = all
+            .iter()
             .filter(|p| is_codex_client_process(&p.name, &p.cmdline))
             .map(|p| CodexProcess {
                 process: ProcessRef {
@@ -163,8 +440,89 @@ impl CodexConnector {
                 },
                 cwd: p.cwd.clone(),
                 no_daemon: p.cmdline.iter().any(|a| a == "--no-daemon"),
+                remote_ws: p
+                    .cmdline
+                    .iter()
+                    .any(|a| a == "--remote" || a.starts_with("--remote=")),
+                program: p.exe.clone().or_else(|| {
+                    p.cmdline
+                        .first()
+                        .filter(|a| matches_codex_bin(a))
+                        .map(PathBuf::from)
+                }),
             })
-            .collect()
+            .collect();
+        let servers = all
+            .iter()
+            .filter(|p| is_codex_app_server_process(&p.name, &p.cmdline))
+            .map(|p| ProcessRef {
+                pid: p.pid,
+                started_at_ms: p.started_at_ms,
+            })
+            .collect();
+        (total, clients, servers)
+    }
+
+    fn codex_processes(&self) -> Vec<CodexProcess> {
+        self.list_codex_procs_and_servers().1
+    }
+
+    /// Resolves the attested live thread UUID for an unmatched standalone `--no-daemon` or Windows
+    /// Codex process, returning `None` for host-enclosed processes (Herdr/Paseo/T3) or ambiguous
+    /// multi-process homes.
+    fn attested_standalone_thread(
+        &self,
+        proc: &CodexProcess,
+        unmatched_standalone_count_for_home: usize,
+    ) -> Option<(String, Option<PathBuf>)> {
+        if has_enclosing_host_marker(&self.env, proc.process) {
+            return None;
+        }
+        let home = process_codex_home(&self.env, proc.process);
+        if let Some(tid) = read_attested_hook_thread(&self.env.state_dir, proc.process) {
+            return Some((tid, home));
+        }
+        if unmatched_standalone_count_for_home == 1
+            && let Some(dir) = home.as_deref()
+            && let Some(tid) = unique_writer_lock_thread(dir)
+        {
+            return Some((tid, home));
+        }
+        None
+    }
+
+    /// Finds the live standalone Codex process currently owning `queue-<thread_id>` (I1 guard).
+    fn find_live_queue_owner(&self, thread_id: &str) -> Option<(CodexProcess, Option<PathBuf>)> {
+        let procs = self.codex_processes();
+        let standalone: Vec<&CodexProcess> = procs
+            .iter()
+            .filter(|p| p.no_daemon || !self.socket_rung())
+            .collect();
+        for p in &standalone {
+            if let Some(tid) = read_attested_hook_thread(&self.env.state_dir, p.process)
+                && tid == thread_id
+            {
+                let home = process_codex_home(&self.env, p.process);
+                return Some(((*p).clone(), home));
+            }
+        }
+        for p in &standalone {
+            let home = process_codex_home(&self.env, p.process);
+            let same_home_count = standalone
+                .iter()
+                .filter(|other| {
+                    let other_home = process_codex_home(&self.env, other.process);
+                    paths_match(home.as_deref(), other_home.as_deref())
+                })
+                .count();
+            if same_home_count == 1
+                && let Some(dir) = home.as_deref()
+                && unique_writer_lock_thread(dir).as_deref() == Some(thread_id)
+            {
+                return Some(((*p).clone(), home));
+            }
+        }
+        None
     }
 
     async fn read_thread(&self, id: &str, include_turns: bool) -> Result<Value, ConnectorError> {
@@ -183,34 +541,171 @@ impl CodexConnector {
         Ok(thread)
     }
 
+    async fn ring_queue_cli(
+        &self,
+        thread_id: &str,
+        doorbell: &Doorbell,
+    ) -> Result<DeliveryOutcome, ConnectorError> {
+        if !self.queue_cli_rung() {
+            return Err(ConnectorError::Unavailable(
+                "codex-queue-cli rung disabled".to_string(),
+            ));
+        }
+        if !is_valid_thread_token(thread_id) {
+            return Err(ConnectorError::SessionNotFound(thread_id.to_string()));
+        }
+        // Invariant I1: confirm the owning standalone TUI process is still alive before enqueueing.
+        let Some((owner, codex_home)) = self.find_live_queue_owner(thread_id) else {
+            return Ok(DeliveryOutcome::Refused {
+                state: SessionState::Unknown,
+            });
+        };
+        let mut params = Map::new();
+        params.insert("threadId".to_string(), json!(thread_id));
+        params.insert("message".to_string(), json!(doorbell.render()));
+        if let Some(home) = codex_home {
+            params.insert(
+                "codexHome".to_string(),
+                json!(home.to_string_lossy().into_owned()),
+            );
+        }
+        if let Some(program) = owner.program {
+            params.insert(
+                "program".to_string(),
+                json!(program.to_string_lossy().into_owned()),
+            );
+        }
+        let payload = Value::Object(params);
+        let mut attempt = 0usize;
+        loop {
+            match self.queue_cli.call("codex.queue", payload.clone()).await {
+                Ok(_) => return Ok(DeliveryOutcome::Queued),
+                Err(DoorError::Timeout) => return Ok(DeliveryOutcome::Uncertain),
+                Err(DoorError::Rejected { code, message })
+                    if attempt < QUEUE_ADD_RETRY_DELAYS_MS.len()
+                        && is_transient_queue_error(code, &message) =>
+                {
+                    let delay = QUEUE_ADD_RETRY_DELAYS_MS[attempt];
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                Err(e) => return Err(map_err(e)),
+            }
+        }
+    }
+
     pub(crate) async fn ring_doorbell(
         &self,
         session: &NativeSessionId,
         doorbell: &Doorbell,
-        _options: RingOptions,
+        options: RingOptions,
     ) -> Result<DeliveryOutcome, ConnectorError> {
-        self.require_socket(session)?;
-        let state = Connector::state(self, session).await?;
-        if matches!(
-            state,
-            SessionState::Busy | SessionState::Blocked | SessionState::HumanDrafting
-        ) {
-            // Never steer or interrupt an active turn; never touch a pending approval.
-            return Ok(DeliveryOutcome::Refused { state });
+        if let Some(thread_id) = session.0.strip_prefix(QUEUE_PREFIX) {
+            return self.ring_queue_cli(thread_id, doorbell).await;
         }
-        let params = json!({
+        self.require_socket(session)?;
+        let thread = self.read_thread(&session.0, false).await?;
+        if thread.get("ephemeral").and_then(Value::as_bool) == Some(true) {
+            return Ok(DeliveryOutcome::Refused {
+                state: SessionState::Unknown,
+            });
+        }
+        let state = thread
+            .get("status")
+            .map_or(SessionState::Unknown, map_status);
+        match state {
+            SessionState::Blocked | SessionState::HumanDrafting => {
+                // Never touch a pending approval or active user-input prompt.
+                return Ok(DeliveryOutcome::Refused { state });
+            }
+            SessionState::Busy if options.mode == RingMode::IdleOnly => {
+                return Ok(DeliveryOutcome::Refused { state });
+            }
+            _ => {}
+        }
+        // Invariant I1 (No Hidden Turns): when OS process telemetry is present, require at least
+        // one live non-`--no-daemon` Codex TUI matching the thread's cwd before waking. This
+        // closes the ~60 s post-TUI-exit daemon window where a loaded thread would otherwise run
+        // headless with no terminal open.
+        let (total_procs, client_procs, _) = self.list_codex_procs_and_servers();
+        if total_procs > 0 {
+            let thread_cwd = thread.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+            let live_tui = client_procs.into_iter().any(|p| {
+                !p.no_daemon
+                    && (thread_cwd.is_none()
+                        || paths_match(p.cwd.as_deref(), thread_cwd.as_deref())
+                        || p.remote_ws)
+            });
+            if !live_tui {
+                return Ok(DeliveryOutcome::Refused {
+                    state: SessionState::Unknown,
+                });
+            }
+        }
+
+        // Primary atomic wake: `thread/queue/add` starts immediately when idle, queues cleanly
+        // behind an active turn without steering, and preserves any unsent human draft.
+        let queue_params = json!({
             "threadId": session.0,
+            "clientUserMessageId": format!("agentchat-{}", doorbell.ticket.as_str()),
             "input": [{ "type": "text", "text": doorbell.render(), "text_elements": [] }],
         });
-        match self.door.call("turn/start", params).await {
-            Ok(r) => Ok(match r.pointer("/turn/id").and_then(Value::as_str) {
-                Some(id) => DeliveryOutcome::Delivered {
-                    native_turn: Some(id.to_string()),
-                },
-                None => DeliveryOutcome::Uncertain,
-            }),
-            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
-            Err(e) => Err(map_err(e)),
+        let mut attempt = 0usize;
+        loop {
+            match self
+                .door
+                .call("thread/queue/add", queue_params.clone())
+                .await
+            {
+                Ok(r) => {
+                    let queued_id = r
+                        .pointer("/queuedSubmission/id")
+                        .or_else(|| r.pointer("/turn/id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    return Ok(if state == SessionState::Idle {
+                        match queued_id {
+                            Some(id) => DeliveryOutcome::Delivered {
+                                native_turn: Some(id),
+                            },
+                            None => DeliveryOutcome::Uncertain,
+                        }
+                    } else {
+                        DeliveryOutcome::Queued
+                    });
+                }
+                Err(DoorError::Timeout) => return Ok(DeliveryOutcome::Uncertain),
+                Err(DoorError::Rejected { code, message })
+                    if attempt < QUEUE_ADD_RETRY_DELAYS_MS.len()
+                        && is_transient_queue_error(code, &message) =>
+                {
+                    let delay = QUEUE_ADD_RETRY_DELAYS_MS[attempt];
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                Err(DoorError::Rejected { code, .. }) if code == -32_601 || code == -32_600 => {
+                    // Fallback to `turn/start` ONLY when `Idle` (never steer a busy turn, and
+                    // never pass approvalPolicy/sandboxPolicy/model overrides).
+                    if state != SessionState::Idle {
+                        return Ok(DeliveryOutcome::Refused { state });
+                    }
+                    let start_params = json!({
+                        "threadId": session.0,
+                        "input": [{ "type": "text", "text": doorbell.render(), "text_elements": [] }],
+                    });
+                    return match self.door.call("turn/start", start_params).await {
+                        Ok(r) => Ok(match r.pointer("/turn/id").and_then(Value::as_str) {
+                            Some(id) => DeliveryOutcome::Delivered {
+                                native_turn: Some(id.to_string()),
+                            },
+                            None => DeliveryOutcome::Uncertain,
+                        }),
+                        Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+                        Err(e) => Err(map_err(e)),
+                    };
+                }
+                Err(e) => return Err(map_err(e)),
+            }
         }
     }
 
@@ -244,7 +739,7 @@ impl CodexConnector {
         let r = self
             .call(
                 "thread/fork",
-                json!({ "threadId": session.0, "ephemeral": true }),
+                json!({ "threadId": session.0, "ephemeral": true, "excludeTurns": true }),
             )
             .await?;
         r.pointer("/thread/id")
@@ -285,10 +780,10 @@ impl Connector for CodexConnector {
     async fn probe(&self) -> Result<ProbeReport, ConnectorError> {
         let procs = self.codex_processes();
         let all_no_daemon = !procs.is_empty() && procs.iter().all(|p| p.no_daemon);
-        let (available, detail) = if !self.env.platform.supports_codex_control_socket {
+        let (socket_avail, socket_detail) = if !self.socket_rung() {
             (
                 false,
-                Some("platform lacks a codex control socket".to_string()),
+                Some("platform lacks a codex control socket or loopback ws endpoint".to_string()),
             )
         } else if all_no_daemon {
             (
@@ -305,54 +800,147 @@ impl Connector for CodexConnector {
                 Err(e) => (false, Some(e.to_string())),
             }
         };
+        let has_queue_owner = self.queue_cli_rung()
+            && procs.iter().any(|p| {
+                (p.no_daemon || !self.socket_rung())
+                    && self.attested_standalone_thread(p, 1).is_some()
+            });
+        let rungs = self
+            .manifest
+            .rungs
+            .iter()
+            .map(|r| {
+                if r.id == RUNG_ID {
+                    RungProbe {
+                        rung_id: r.id.clone(),
+                        available: socket_avail,
+                        detail: socket_detail.clone(),
+                    }
+                } else if r.id == QUEUE_CLI_RUNG_ID {
+                    RungProbe {
+                        rung_id: r.id.clone(),
+                        available: has_queue_owner,
+                        detail: (!has_queue_owner).then(|| {
+                            "no attested standalone --no-daemon codex session".to_string()
+                        }),
+                    }
+                } else {
+                    RungProbe {
+                        rung_id: r.id.clone(),
+                        available: false,
+                        detail: None,
+                    }
+                }
+            })
+            .collect();
         Ok(ProbeReport {
             connector_id: CONNECTOR_ID.to_string(),
             harness_version: None,
-            available: available && self.socket_rung(),
-            rungs: self
-                .manifest
-                .rungs
-                .iter()
-                .map(|r| RungProbe {
-                    rung_id: r.id.clone(),
-                    available,
-                    detail: detail.clone(),
-                })
-                .collect(),
+            available: socket_avail || has_queue_owner,
+            rungs,
         })
     }
 
     async fn discover(&self) -> Result<Vec<DetectedSession>, ConnectorError> {
-        let procs = self.codex_processes();
+        let (total_procs, procs, app_servers) = self.list_codex_procs_and_servers();
         let mut matched: BTreeSet<u32> = BTreeSet::new();
         let mut out = Vec::new();
-        if self.socket_rung() {
+        let all_no_daemon = !procs.is_empty() && procs.iter().all(|p| p.no_daemon);
+
+        if self.socket_rung() && !all_no_daemon {
             match self.call("thread/loaded/list", json!({})).await {
                 Ok(r) => {
                     let ids = r.get("data").and_then(Value::as_array).ok_or_else(|| {
                         ConnectorError::Drift("thread/loaded/list lacks `data`".to_string())
                     })?;
-                    for id in ids.iter().filter_map(Value::as_str) {
+                    // Read threads first, drop internal `ephemeral: true` auxiliary threads
+                    // (e.g. title generation), and sort by `updatedAt` desc so active threads bind
+                    // to live TUI processes ahead of stale backgrounded threads.
+                    let mut threads: Vec<(usize, String, Value)> = Vec::new();
+                    for (idx, id) in ids.iter().filter_map(Value::as_str).enumerate() {
                         let thread = self.read_thread(id, false).await?;
+                        if thread.get("ephemeral").and_then(Value::as_bool) == Some(true) {
+                            continue;
+                        }
+                        threads.push((idx, id.to_string(), thread));
+                    }
+                    threads.sort_by(|(ia, _, ta), (ib, _, tb)| {
+                        let ua = ta.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+                        let ub = tb.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+                        ub.cmp(&ua).then_with(|| ia.cmp(ib))
+                    });
+
+                    for (_, id, thread) in threads {
                         let cwd = thread.get("cwd").and_then(Value::as_str).map(PathBuf::from);
-                        let process = procs
+                        let matched_proc = procs
                             .iter()
                             .find(|p| {
-                                !p.no_daemon && p.cwd == cwd && !matched.contains(&p.process.pid.0)
+                                !p.no_daemon
+                                    && paths_match(p.cwd.as_deref(), cwd.as_deref())
+                                    && !matched.contains(&p.process.pid.0)
                             })
-                            .map(|p| p.process);
+                            .or_else(|| {
+                                procs.iter().find(|p| {
+                                    !p.no_daemon
+                                        && p.remote_ws
+                                        && !matched.contains(&p.process.pid.0)
+                                })
+                            });
+                        let process = matched_proc.map(|p| p.process);
                         if let Some(p) = process {
                             matched.insert(p.pid.0);
                         }
                         let mut metadata = Map::new();
                         metadata.insert("thread_id".to_string(), json!(id));
+
+                        // Match this thread's `codex app-server` parent (which spawns `agentchat-mcp`
+                        // and hooks in daemon mode) so `SessionGraph` merges them onto one endpoint.
+                        let tui_home = process.and_then(|p| process_codex_home(&self.env, p));
+                        if let Some(ref home) = tui_home {
+                            metadata.insert(
+                                "codex_home".to_string(),
+                                json!(home.to_string_lossy().into_owned()),
+                            );
+                        }
+                        let shared_parent = app_servers
+                            .iter()
+                            .copied()
+                            .find(|srv| {
+                                let srv_home = process_codex_home(&self.env, *srv);
+                                match (tui_home.as_deref(), srv_home.as_deref()) {
+                                    (Some(a), Some(b)) => paths_match(Some(a), Some(b)),
+                                    _ => app_servers.len() == 1,
+                                }
+                            })
+                            .or_else(|| (app_servers.len() == 1).then(|| app_servers[0]));
+                        if let Some(srv) = shared_parent {
+                            metadata.insert(META_SHARED_PARENT_PID.to_string(), json!(srv.pid.0));
+                            metadata.insert(
+                                META_SHARED_PARENT_STARTED_AT_MS.to_string(),
+                                json!(srv.started_at_ms),
+                            );
+                        }
+
+                        // Invariant I1: if real OS processes exist and no live TUI process matched
+                        // this loaded thread, mark it detached so we never wake a headless thread.
+                        if process.is_none() && total_procs > 0 {
+                            metadata.insert("wake_suppressed".to_string(), json!(true));
+                            metadata.insert("detached".to_string(), json!(true));
+                        }
+
                         out.push(DetectedSession {
-                            native_id: NativeSessionId(id.to_string()),
+                            native_id: NativeSessionId(id.clone()),
                             title: thread
                                 .get("name")
                                 .and_then(Value::as_str)
-                                .or_else(|| thread.get("preview").and_then(Value::as_str))
-                                .unwrap_or(id)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    thread
+                                        .get("preview")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                })
+                                .unwrap_or(&id)
                                 .to_string(),
                             connector_id: CONNECTOR_ID.to_string(),
                             role: ConnectorRole::Agent,
@@ -374,8 +962,59 @@ impl Connector for CodexConnector {
                 Err(_) => {}
             }
         }
-        // Processes without a reachable socket thread (`--no-daemon`, Windows, daemon down).
-        for p in procs.iter().filter(|p| !matched.contains(&p.process.pid.0)) {
+
+        // Unmatched Codex TUI processes (`--no-daemon`, Windows without WS, or blank startup).
+        let unmatched: Vec<&CodexProcess> = procs
+            .iter()
+            .filter(|p| !matched.contains(&p.process.pid.0))
+            .collect();
+        for p in &unmatched {
+            let p_home = process_codex_home(&self.env, p.process);
+            let same_home_count = unmatched
+                .iter()
+                .filter(|other| {
+                    let other_home = process_codex_home(&self.env, other.process);
+                    paths_match(p_home.as_deref(), other_home.as_deref())
+                })
+                .count();
+
+            if self.queue_cli_rung()
+                && (p.no_daemon || !self.socket_rung())
+                && let Some((thread_id, home)) = self.attested_standalone_thread(p, same_home_count)
+            {
+                let mut metadata = Map::new();
+                metadata.insert("thread_id".to_string(), json!(thread_id));
+                metadata.insert("queue_cli_only".to_string(), json!(true));
+                metadata.insert("no_daemon".to_string(), json!(p.no_daemon));
+                if let Some(dir) = home {
+                    metadata.insert(
+                        "codex_home".to_string(),
+                        json!(dir.to_string_lossy().into_owned()),
+                    );
+                }
+                let title = p
+                    .cwd
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Codex")
+                    .to_string();
+                out.push(DetectedSession {
+                    native_id: NativeSessionId(format!("{QUEUE_PREFIX}{thread_id}")),
+                    title,
+                    connector_id: CONNECTOR_ID.to_string(),
+                    role: ConnectorRole::Agent,
+                    state: SessionState::Idle,
+                    process: Some(p.process),
+                    cwd: p.cwd.clone(),
+                    repo_root: None,
+                    harness_version: None,
+                    metadata,
+                });
+                continue;
+            }
+
             let mut metadata = Map::new();
             metadata.insert("wake_suppressed".to_string(), json!(true));
             metadata.insert("no_daemon".to_string(), json!(p.no_daemon));
@@ -399,6 +1038,13 @@ impl Connector for CodexConnector {
     }
 
     async fn state(&self, session: &NativeSessionId) -> Result<SessionState, ConnectorError> {
+        if let Some(thread_id) = session.0.strip_prefix(QUEUE_PREFIX) {
+            return Ok(if self.find_live_queue_owner(thread_id).is_some() {
+                SessionState::Idle
+            } else {
+                SessionState::Unknown
+            });
+        }
         if session.0.starts_with(PID_PREFIX) || !self.socket_rung() {
             return Ok(SessionState::Unknown);
         }
@@ -477,7 +1123,7 @@ fn fallback_manifest() -> ConnectorManifest {
         schema: agentchat_connector_api::CONNECTOR_MANIFEST_SCHEMA,
         id: CONNECTOR_ID.to_string(),
         name: "Codex".to_string(),
-        version: semver::Version::new(0, 1, 0),
+        version: semver::Version::new(0, 2, 0),
         role: ConnectorRole::Agent,
         detect: Vec::new(),
         max_capabilities: CEILING.into_iter().collect(),
@@ -504,56 +1150,126 @@ fn validate(manifest: &ConnectorManifest) -> Result<(), ConnectorError> {
     Ok(())
 }
 
-/// Explicit `params.control_socket`, else `<CODEX_HOME | HOME/.codex>/<params.socket_name>` read
-/// from a live Codex process through the allowlisted `ProcessInspector::env_vars`.
+/// Resolves the active Codex control endpoint:
+/// 1. Explicit `params.control_socket` (either `ws://127.0.0.1:...` or a local socket path).
+/// 2. Runtime loopback WS descriptor `<state_dir>/codex-ws.json` (for Windows / `--remote`).
+/// 3. When `supports_codex_control_socket`: `<CODEX_HOME | HOME/.codex>/<params.socket_name>`
+///    (falling back to `params.legacy_socket_name`), canonicalized when present on disk so
+///    symlinked daemon sockets stay below `SUN_LEN`.
 fn resolver(env: &ConnectorEnv, manifest: &ConnectorManifest) -> Resolver {
     let explicit = manifest
         .params
         .get("control_socket")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let explicit_token_file = manifest
+        .params
+        .get("ws_token_file")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
     let socket_name = manifest
         .params
         .get("socket_name")
         .and_then(Value::as_str)
-        .unwrap_or("app-server-control.sock")
+        .unwrap_or(DEFAULT_SOCKET_NAME)
         .to_string();
-    let processes = env.processes.clone();
+    let legacy_socket_name = manifest
+        .params
+        .get("legacy_socket_name")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_LEGACY_SOCKET_NAME)
+        .to_string();
+    let env_clone = env.clone();
     Arc::new(move || {
         if let Some(e) = &explicit {
-            return Some(e.clone());
+            if e.starts_with("ws://") {
+                let url = WsUrl::parse(e).ok()?;
+                let bearer = explicit_token_file.as_deref().and_then(read_bearer_file);
+                return Some(ControlEndpoint::LoopbackWs { url, bearer });
+            }
+            let p = Path::new(e);
+            let resolved = if p.exists() {
+                canonical_or_raw(p).to_string_lossy().into_owned()
+            } else {
+                e.clone()
+            };
+            return Some(ControlEndpoint::LocalSocket(resolved));
         }
-        processes
-            .list_processes()
+
+        if let Some(ws) = load_ws_descriptor(&env_clone) {
+            return Some(ws);
+        }
+
+        if !env_clone.platform.supports_codex_control_socket {
+            return None;
+        }
+
+        // Honor explicit daemon-level `CODEX_HOME` first so isolated profiles are never
+        // hijacked by another `codex` process running on the same machine.
+        if let Some(dir) = explicit_env_codex_home() {
+            return Some(ControlEndpoint::LocalSocket(resolve_socket_in_dir(
+                &dir,
+                &socket_name,
+                &legacy_socket_name,
+            )));
+        }
+
+        // Collect candidate `CODEX_HOME` directories from live `codex app-server` daemons,
+        // live non-`--no-daemon` clients, and default `HOME/.codex`, preferring the first
+        // candidate whose control socket actually exists on disk.
+        let all = env_clone.processes.list_processes();
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |dir: PathBuf| {
+            if !candidates
+                .iter()
+                .any(|existing| paths_match(Some(existing), Some(&dir)))
+            {
+                candidates.push(dir);
+            }
+        };
+        for p in all
             .iter()
-            .filter(|p| {
-                is_codex_client_process(&p.name, &p.cmdline)
-                    && !p.cmdline.iter().any(|a| a == "--no-daemon")
-            })
-            .find_map(|p| {
-                let vars = processes.env_vars(p.pid, &["CODEX_HOME", "HOME"]);
-                let get = |k: &str| {
-                    vars.iter()
-                        .find(|(n, v)| n == k && !v.is_empty())
-                        .map(|(_, v)| PathBuf::from(v.as_str()))
-                };
-                get("CODEX_HOME")
-                    .or_else(|| get("HOME").map(|h| h.join(".codex")))
-                    .map(|dir| dir.join(&socket_name).to_string_lossy().into_owned())
-            })
-            .or_else(|| {
-                std::env::var("CODEX_HOME")
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        std::env::var("HOME")
-                            .ok()
-                            .filter(|v| !v.is_empty())
-                            .map(|h| PathBuf::from(h).join(".codex"))
-                    })
-                    .map(|dir| dir.join(&socket_name).to_string_lossy().into_owned())
-            })
+            .filter(|p| is_codex_app_server_process(&p.name, &p.cmdline))
+        {
+            if let Some(dir) = process_codex_home(
+                &env_clone,
+                ProcessRef {
+                    pid: p.pid,
+                    started_at_ms: p.started_at_ms,
+                },
+            ) {
+                push_unique(dir);
+            }
+        }
+        for p in all.iter().filter(|p| {
+            is_codex_client_process(&p.name, &p.cmdline)
+                && !p.cmdline.iter().any(|a| a == "--no-daemon")
+        }) {
+            if let Some(dir) = process_codex_home(
+                &env_clone,
+                ProcessRef {
+                    pid: p.pid,
+                    started_at_ms: p.started_at_ms,
+                },
+            ) {
+                push_unique(dir);
+            }
+        }
+        if let Some(dir) = env_codex_home() {
+            push_unique(dir);
+        }
+        if let Some(existing) = candidates
+            .iter()
+            .find_map(|dir| existing_socket_in_dir(dir, &socket_name, &legacy_socket_name))
+        {
+            return Some(ControlEndpoint::LocalSocket(existing));
+        }
+        let first = candidates.into_iter().next()?;
+        Some(ControlEndpoint::LocalSocket(resolve_socket_in_dir(
+            &first,
+            &socket_name,
+            &legacy_socket_name,
+        )))
     })
 }
 
@@ -571,8 +1287,9 @@ impl ConnectorFactory for Factory {
         env: ConnectorEnv,
     ) -> Result<Arc<dyn Connector>, ConnectorError> {
         validate(&manifest)?;
+        let endpoint = resolver(&env, &manifest);
         let door = ControlSocketDoor {
-            endpoint: resolver(&env, &manifest),
+            endpoint: Arc::clone(&endpoint),
             env: env.clone(),
             timeout_ms: manifest
                 .params
@@ -581,10 +1298,20 @@ impl ConnectorFactory for Factory {
                 .unwrap_or(5_000),
             client_version: manifest.version.to_string(),
         };
-        Ok(Arc::new(CodexConnector::with_door(
+        let queue_cli = QueueCliDoor {
+            env: env.clone(),
+            timeout_ms: manifest
+                .params
+                .get("queue_cli_timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(8_000),
+        };
+        Ok(Arc::new(CodexConnector::with_doors(
             manifest,
             env,
             Arc::new(door),
+            Arc::new(queue_cli),
+            endpoint,
         )))
     }
 }
@@ -606,9 +1333,10 @@ mod tests {
 
     use agentchat_testkit::FakeSpawner;
     use serde_json::json;
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
+    use crate::door::read_frame;
     use crate::harness::{
         Replay, assert_doorbell_only, doorbell, hostile_doorbell, run_all, run_one,
     };
@@ -626,6 +1354,32 @@ mod tests {
             env,
             Arc::new(ReplayDoor::new(replay, "local_socket")),
         ))
+    }
+
+    fn server_text_frame(body: &Value) -> Vec<u8> {
+        let bytes = body.to_string().into_bytes();
+        let mut frame = vec![0x81];
+        if bytes.len() < 126 {
+            frame.push(u8::try_from(bytes.len()).unwrap());
+        } else if let Ok(l16) = u16::try_from(bytes.len()) {
+            frame.push(126);
+            frame.extend_from_slice(&l16.to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&bytes);
+        frame
+    }
+
+    async fn read_http_upgrade(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut b).await.unwrap();
+            head.push(b[0]);
+        }
+        String::from_utf8(head).unwrap()
     }
 
     #[tokio::test]
@@ -649,7 +1403,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_daemon_and_windows_suppress_the_socket_rung() {
-        // --no-daemon session: never rung over the socket.
+        // --no-daemon session without attested thread id: never rung over the socket.
         let (out, observed) =
             run_one(env!("CARGO_MANIFEST_DIR"), "discover", &doorbell(), build).await;
         let sessions = out["sessions"].as_array().unwrap();
@@ -682,7 +1436,7 @@ mod tests {
             "no socket traffic for --no-daemon sessions"
         );
 
-        // Windows (!supports_codex_control_socket): zero socket calls, processes only.
+        // Windows (!supports_codex_control_socket, no WS descriptor, no attested thread): zero socket calls.
         let (env, _) = crate::harness::env(
             &json!({"os": "windows", "supports_codex_control_socket": false,
                     "processes": [{"pid": 9, "started_at_ms": 90, "name": "codex", "cmdline": ["codex"]}]}),
@@ -738,34 +1492,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn never_answers_foreign_approvals() {
+    async fn websocket_over_uds_never_answers_foreign_approvals_and_handles_ping() {
         let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
         let listener = env.ipc.bind("codex.sock").await.unwrap();
         let server = tokio::spawn(async move {
-            let conn = listener.accept().await.unwrap();
-            let (r, mut w) = tokio::io::split(conn.stream);
-            let mut lines = tokio::io::BufReader::new(r).lines();
+            let mut conn = listener.accept().await.unwrap();
+            let req = read_http_upgrade(&mut conn.stream).await;
+            assert!(req.starts_with("GET / HTTP/1.1\r\n"), "{req}");
+            assert!(req.contains("Upgrade: websocket\r\n"));
+            assert!(!req.contains("Origin:"), "must omit browser Origin header");
+            conn.stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                .await
+                .unwrap();
+
             let mut seen = Vec::new();
-            let init: Value =
-                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let (fin, op, payload) = read_frame(&mut conn.stream).await.unwrap();
+            assert!(fin && op == 0x1);
+            let init: Value = serde_json::from_slice(&payload).unwrap();
             assert_eq!(init["method"], "initialize");
             assert!(
                 init.get("jsonrpc").is_none(),
                 "codex framing omits `jsonrpc`"
             );
-            // The owner's pending approval arrives first — it must be ignored, not answered.
-            w.write_all(b"{\"id\":\"srv-7\",\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"th-1\",\"command\":\"git push --force\"}}\n").await.unwrap();
-            w.write_all(b"{\"id\":1,\"result\":{\"userAgent\":\"codex/0.175.0\"}}\n")
+            assert_eq!(init["params"]["capabilities"]["experimentalApi"], true);
+
+            // Send RFC 6455 Ping -> expect masked Pong, then send a foreign approval request
+            // BEFORE our initialize response (approval MUST be ignored, never answered).
+            conn.stream
+                .write_all(&[0x89, 0x02, b'h', b'i'])
                 .await
                 .unwrap();
-            w.flush().await.unwrap();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let msg: Value = serde_json::from_str(&line).unwrap();
+            let (pfin, pop, ppayload) = read_frame(&mut conn.stream).await.unwrap();
+            assert!(pfin && pop == 0xA && ppayload == b"hi");
+
+            conn.stream
+                .write_all(&server_text_frame(&json!({
+                    "id": "srv-7",
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {"threadId": "th-1", "command": "git push --force"}
+                })))
+                .await
+                .unwrap();
+            conn.stream
+                .write_all(&server_text_frame(
+                    &json!({"id": 1, "result": {"userAgent": "codex/0.175.0"}}),
+                ))
+                .await
+                .unwrap();
+
+            loop {
+                let (fin, op, payload) = read_frame(&mut conn.stream).await.unwrap();
+                assert!(fin && op == 0x1);
+                let msg: Value = serde_json::from_slice(&payload).unwrap();
                 seen.push(msg.clone());
                 if msg["method"] == "thread/read" {
-                    w.write_all(b"{\"id\":\"srv-8\",\"method\":\"item/fileChange/requestApproval\",\"params\":{}}\n").await.unwrap();
-                    w.write_all(b"{\"id\":2,\"result\":{\"thread\":{\"id\":\"th-1\",\"status\":{\"type\":\"idle\"}}}}\n").await.unwrap();
-                    w.flush().await.unwrap();
+                    conn.stream
+                        .write_all(&server_text_frame(&json!({
+                            "id": "srv-8",
+                            "method": "item/fileChange/requestApproval",
+                            "params": {}
+                        })))
+                        .await
+                        .unwrap();
+                    // Also test fragmented server text response across two frames!
+                    let full = json!({"id": 2, "result": {"thread": {"id": "th-1", "status": {"type": "idle"}}}}).to_string();
+                    let (a, b) = full.as_bytes().split_at(16);
+                    let mut f1 = vec![0x01, u8::try_from(a.len()).unwrap()];
+                    f1.extend_from_slice(a);
+                    let mut f2 = vec![0x80, u8::try_from(b.len()).unwrap()];
+                    f2.extend_from_slice(b);
+                    conn.stream.write_all(&f1).await.unwrap();
+                    conn.stream.write_all(&f2).await.unwrap();
                     break;
                 }
             }
@@ -773,9 +1571,9 @@ mod tests {
         });
         let door = ControlSocketDoor {
             env,
-            endpoint: Arc::new(|| Some("codex.sock".to_string())),
+            endpoint: Arc::new(|| Some(ControlEndpoint::LocalSocket("codex.sock".to_string()))),
             timeout_ms: 2_000,
-            client_version: "0.1.0".to_string(),
+            client_version: "0.2.0".to_string(),
         };
         let got = door
             .call("thread/read", json!({"threadId": "th-1"}))
@@ -793,57 +1591,344 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_only_fork_is_ephemeral() {
+    async fn loopback_ws_door_authenticates_with_bearer_token() {
         let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
-        let replay = Replay::new(crate::harness::replay::ReplayScript::parse(
-            r#"{"scenario":"x","op":"context","expect":{}}
-{"door":"local_socket","method":"thread/fork","params":{"threadId":"th-1","ephemeral":true},"result":{"thread":{"id":"th-fork"}}}"#,
-        ).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req = read_http_upgrade(&mut s).await;
+            assert!(req.contains("Authorization: Bearer cap-token-123\r\n"));
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                .await
+                .unwrap();
+            let (_, _, init_bytes) = read_frame(&mut s).await.unwrap();
+            let init: Value = serde_json::from_slice(&init_bytes).unwrap();
+            assert_eq!(init["method"], "initialize");
+            s.write_all(&server_text_frame(&json!({"id": 1, "result": {}})))
+                .await
+                .unwrap();
+            let (_, _, _) = read_frame(&mut s).await.unwrap(); // initialized
+            let (_, _, req_bytes) = read_frame(&mut s).await.unwrap();
+            let rpc: Value = serde_json::from_slice(&req_bytes).unwrap();
+            assert_eq!(rpc["method"], "thread/loaded/list");
+            s.write_all(&server_text_frame(
+                &json!({"id": 2, "result": {"data": ["th-win-1"]}}),
+            ))
+            .await
+            .unwrap();
+        });
+        let door = ControlSocketDoor {
+            env,
+            endpoint: Arc::new(move || {
+                Some(ControlEndpoint::LoopbackWs {
+                    url: WsUrl::parse(&format!("ws://127.0.0.1:{port}")).unwrap(),
+                    bearer: Some("cap-token-123".to_string()),
+                })
+            }),
+            timeout_ms: 2_000,
+            client_version: "0.2.0".to_string(),
+        };
+        let got = door.call("thread/loaded/list", json!({})).await.unwrap();
+        assert_eq!(got["data"], json!(["th-win-1"]));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retries_transient_codex_transaction_depth_error_and_falls_back_on_unsupported() {
+        let bell = doorbell();
+        // 1. Codex 0.175.0 -32603 transaction-depth error succeeds on retry.
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let script = format!(
+            r#"{{"scenario":"x","op":"ring","expect":{{}}}}
+{{"door":"local_socket","method":"thread/read","params":{{"threadId":"th-1"}},"result":{{"thread":{{"id":"th-1","status":{{"type":"idle"}}}}}}}}
+{{"door":"local_socket","method":"thread/queue/add","params":{{"threadId":"th-1"}},"error":{{"code":-32603,"message":"queue storage failed: attempted to call begin_with at non-zero transaction depth"}}}}
+{{"door":"local_socket","method":"thread/queue/add","params":{{"threadId":"th-1"}},"result":{{"queuedSubmission":{{"id":"q-retry-ok","clientUserMessageId":"agentchat-{}","input":[]}}}}}}"#,
+            bell.ticket.as_str()
+        );
+        let replay = Replay::new(crate::harness::replay::ReplayScript::parse(&script).unwrap());
+        let c = CodexConnector::with_door(
+            bundled_manifest().unwrap(),
+            env,
+            Arc::new(ReplayDoor::new(replay, "local_socket")),
+        );
+        let out = c
+            .ring_doorbell(
+                &NativeSessionId("th-1".into()),
+                &bell,
+                RingOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            DeliveryOutcome::Delivered {
+                native_turn: Some("q-retry-ok".into())
+            }
+        );
+
+        // 2. Method unsupported (-32601) while Idle falls back to turn/start safely; while Busy refuses!
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let fallback_script = r#"{"scenario":"x","op":"ring","expect":{}}
+{"door":"local_socket","method":"thread/read","params":{"threadId":"th-1"},"result":{"thread":{"id":"th-1","status":{"type":"idle"}}}}
+{"door":"local_socket","method":"thread/queue/add","params":{"threadId":"th-1"},"error":{"code":-32601,"message":"method not found"}}
+{"door":"local_socket","method":"turn/start","params":{"threadId":"th-1"},"result":{"turn":{"id":"turn-fb"}}}"#;
+        let replay =
+            Replay::new(crate::harness::replay::ReplayScript::parse(fallback_script).unwrap());
+        let c = CodexConnector::with_door(
+            bundled_manifest().unwrap(),
+            env,
+            Arc::new(ReplayDoor::new(replay, "local_socket")),
+        );
+        assert_eq!(
+            c.ring_doorbell(
+                &NativeSessionId("th-1".into()),
+                &bell,
+                RingOptions::default()
+            )
+            .await
+            .unwrap(),
+            DeliveryOutcome::Delivered {
+                native_turn: Some("turn-fb".into())
+            }
+        );
+
+        // Busy + IdleOnly refuses without calling thread/queue/add.
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let busy_only_script = r#"{"scenario":"x","op":"ring","expect":{}}
+{"door":"local_socket","method":"thread/read","params":{"threadId":"th-1"},"result":{"thread":{"id":"th-1","status":{"type":"active","activeFlags":[]}}}}"#;
+        let replay =
+            Replay::new(crate::harness::replay::ReplayScript::parse(busy_only_script).unwrap());
         let c = CodexConnector::with_door(
             bundled_manifest().unwrap(),
             env,
             Arc::new(ReplayDoor::new(replay.clone(), "local_socket")),
         );
         assert_eq!(
-            c.fork_read_only(&NativeSessionId("th-1".into()))
-                .await
-                .unwrap()
-                .0,
-            "th-fork"
+            c.ring_doorbell(
+                &NativeSessionId("th-1".into()),
+                &bell,
+                RingOptions {
+                    mode: RingMode::IdleOnly,
+                    timeout_ms: 5_000,
+                },
+            )
+            .await
+            .unwrap(),
+            DeliveryOutcome::Refused {
+                state: SessionState::Busy
+            }
         );
-        replay.check(&json!({})).unwrap();
+        assert_eq!(replay.observed().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn detached_loaded_thread_is_refused_for_i1_no_hidden_turns() {
+        // Real OS process list contains only an unrelated daemon (`agentchatd`) and `codex app-server`,
+        // with ZERO live `codex` TUI client processes (simulating post-TUI-exit 60 s grace period).
+        let (env, _) = crate::harness::env(
+            &json!({
+                "processes": [
+                    {"pid": 50, "started_at_ms": 500, "name": "agentchatd", "cmdline": ["agentchatd"]},
+                    {"pid": 500, "started_at_ms": 5000, "name": "codex", "cmdline": ["codex", "app-server", "--listen", "unix://", "--managed-daemon"]}
+                ]
+            }),
+            Arc::new(FakeSpawner::default()),
+        );
+        let script = r#"{"scenario":"x","op":"ring","expect":{}}
+{"door":"local_socket","method":"thread/read","params":{"threadId":"th-detached"},"result":{"thread":{"id":"th-detached","cwd":"/work/billing","ephemeral":false,"status":{"type":"idle"}}}}"#;
+        let replay = Replay::new(crate::harness::replay::ReplayScript::parse(script).unwrap());
+        let c = CodexConnector::with_door(
+            bundled_manifest().unwrap(),
+            env,
+            Arc::new(ReplayDoor::new(replay.clone(), "local_socket")),
+        );
+        let out = c
+            .ring_doorbell(
+                &NativeSessionId("th-detached".into()),
+                &doorbell(),
+                RingOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            DeliveryOutcome::Refused {
+                state: SessionState::Unknown
+            }
+        );
+        assert_eq!(
+            replay.observed().len(),
+            1,
+            "must NOT send thread/queue/add to a detached thread"
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_no_daemon_with_attested_hook_thread_wakes_via_codex_queue_cli() {
+        let (env, _) = crate::harness::env(
+            &json!({
+                "processes": [{
+                    "pid": 400,
+                    "parent": 1,
+                    "started_at_ms": 4000,
+                    "name": "codex",
+                    "cwd": "/work/standalone",
+                    "cmdline": ["/usr/local/bin/codex", "--no-daemon"],
+                    "env": {"CODEX_HOME": "/tmp/fake-codex-home"}
+                }]
+            }),
+            Arc::new(FakeSpawner::default()),
+        );
+        // Simulate kernel-attested hook session mapping written by ConnectorHost.
+        let sessions_dir = env.state_dir.join("codex").join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("400-4000.json"),
+            json!({
+                "pid": 400,
+                "started_at_ms": 4000,
+                "thread_id": "01a26122-9827-7560-b7a3-5d630a30e85d",
+                "cwd": "/work/standalone"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let bell = doorbell();
+        let script = format!(
+            r#"{{"scenario":"x","op":"ring","expect":{{}}}}
+{{"door":"cli","method":"codex.queue","params":{{"threadId":"01a26122-9827-7560-b7a3-5d630a30e85d","message":"{}","codexHome":"/tmp/fake-codex-home"}},"result":{{"queued":true}}}}"#,
+            bell.render()
+        );
+        let cli_replay = Replay::new(crate::harness::replay::ReplayScript::parse(&script).unwrap());
+        let sock_replay = Replay::new(
+            crate::harness::replay::ReplayScript::parse(
+                r#"{"scenario":"x","op":"discover","expect":{}}"#,
+            )
+            .unwrap(),
+        );
+        let manifest = bundled_manifest().unwrap();
+        let probe = resolver(&env, &manifest);
+        let c = CodexConnector::with_doors(
+            manifest,
+            env.clone(),
+            Arc::new(ReplayDoor::new(sock_replay.clone(), "local_socket")),
+            Arc::new(ReplayDoor::new(cli_replay.clone(), "cli")),
+            probe,
+        );
+
+        let discovered = Connector::discover(&c).await.unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(
+            discovered[0].native_id.0,
+            "queue-01a26122-9827-7560-b7a3-5d630a30e85d"
+        );
+        assert!(
+            discovered[0].metadata.get("wake_suppressed").is_none(),
+            "attested standalone --no-daemon session must be wakeable: {:?}",
+            discovered[0].metadata
+        );
+        assert!(sock_replay.observed().is_empty());
+
+        let out = c
+            .ring_doorbell(&discovered[0].native_id, &bell, RingOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(out, DeliveryOutcome::Queued);
+        assert_eq!(cli_replay.observed().len(), 1);
+        let _ = std::fs::remove_dir_all(&env.state_dir);
+    }
+
+    #[tokio::test]
+    async fn read_only_fork_is_ephemeral_with_exclude_turns() {
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let replay = Replay::new(crate::harness::replay::ReplayScript::parse(
+            r#"{"scenario":"x","op":"context","expect":{}}
+{"door":"local_socket","method":"thread/fork","params":{"threadId":"th-1","ephemeral":true,"excludeTurns":true},"result":{"thread":{"id":"th-fork"}}}"#,
+        )
+        .unwrap());
+        let c = CodexConnector::with_door(
+            bundled_manifest().unwrap(),
+            env,
+            Arc::new(ReplayDoor::new(replay, "local_socket")),
+        );
+        let forked = c
+            .fork_read_only(&NativeSessionId("th-1".into()))
+            .await
+            .unwrap();
+        assert_eq!(forked.0, "th-fork");
     }
 
     #[test]
-    fn bundled_manifest_parses_within_ceiling() {
-        validate(&bundled_manifest().unwrap()).unwrap();
+    fn manifest_and_status_mapping() {
+        let m = bundled_manifest().unwrap();
+        assert_eq!(m.id, "codex");
+        assert!(m.max_capabilities.contains(&Capability::QueueBehindTurn));
+        assert_eq!(
+            m.params.get("socket_name").and_then(Value::as_str),
+            Some("app-server-control/app-server-control.sock")
+        );
+        assert_eq!(map_status(&json!({"type": "idle"})), SessionState::Idle);
+        assert_eq!(
+            map_status(&json!({"type": "active", "activeFlags": []})),
+            SessionState::Busy
+        );
+        assert_eq!(
+            map_status(&json!({"type": "active", "activeFlags": ["waitingOnApproval"]})),
+            SessionState::Blocked
+        );
+        assert_eq!(
+            map_status(&json!({"type": "active", "activeFlags": ["waitingOnUserInput"]})),
+            SessionState::HumanDrafting
+        );
     }
 
     #[test]
-    fn resolver_matches_node_wrapped_codex_and_skips_no_daemon() {
+    fn resolver_skips_socketless_codex_home_for_live_daemon() {
+        let base = std::env::temp_dir().join(format!(
+            "agentchat-codex-resolver-multi-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dead_home = base.join("dead-home");
+        let live_home = base.join("live-home");
+        let sock_dir = live_home.join("app-server-control");
+        std::fs::create_dir_all(&dead_home).unwrap();
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("app-server-control.sock");
+        std::fs::write(&sock_path, b"").unwrap();
+
         let (env, _) = crate::harness::env(
             &json!({
                 "processes": [
                     {
                         "pid": 100,
+                        "started_at_ms": 1,
                         "name": "codex",
-                        "cmdline": ["codex", "--no-daemon"],
-                        "env": { "CODEX_HOME": "/tmp/no-daemon-codex" }
+                        "cmdline": ["codex"],
+                        "cwd": "/repo/a",
+                        "env": { "CODEX_HOME": dead_home.to_string_lossy() }
                     },
                     {
                         "pid": 200,
-                        "name": "node",
-                        "cmdline": ["/usr/local/bin/codex"],
-                        "env": { "CODEX_HOME": "/tmp/node-wrapped-codex" }
+                        "started_at_ms": 2,
+                        "name": "codex",
+                        "cmdline": ["codex", "app-server", "--listen", "unix://", "--managed-daemon"],
+                        "cwd": "/repo/b",
+                        "env": { "CODEX_HOME": live_home.to_string_lossy() }
                     }
                 ]
             }),
             Arc::new(FakeSpawner::default()),
         );
-        let resolve = resolver(&env, &bundled_manifest().unwrap());
-        assert_eq!(
-            resolve().as_deref(),
-            Some("/tmp/node-wrapped-codex/app-server-control.sock")
-        );
+        // Only run the multi-process selection check if the host environment has no explicit
+        // `CODEX_HOME` override (which intentionally takes highest precedence).
+        if explicit_env_codex_home().is_none() {
+            let probe = resolver(&env, &bundled_manifest().unwrap());
+            let expected = canonical_or_raw(&sock_path).to_string_lossy().into_owned();
+            assert_eq!(probe(), Some(ControlEndpoint::LocalSocket(expected)));
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

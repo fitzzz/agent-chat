@@ -1,3 +1,4 @@
-{"scenario":"busy_queue_no_interrupt","op":"ring","session":"th-1","expect":{"outcome":"refused","state":"busy"}}
-# An active turn is never steered (turn/steer) or interrupted (turn/interrupt).
-{"door":"local_socket","method":"thread/read","params":{"threadId":"th-1"},"result":{"thread":{"id":"th-1","status":{"type":"active","activeFlags":[]}}}}
+{"scenario":"busy_queue_no_interrupt","op":"ring","session":"th-1","expect":{"outcome":"queued"}}
+# An active turn is never steered (`turn/start` steers busy turns!) or interrupted: `thread/queue/add` queues cleanly after the active turn completes.
+{"door":"local_socket","method":"thread/read","params":{"threadId":"th-1","includeTurns":false},"result":{"thread":{"id":"th-1","ephemeral":false,"status":{"type":"active","activeFlags":[]}}}}
+{"door":"local_socket","method":"thread/queue/add","params":{"threadId":"th-1","clientUserMessageId":"$ANY","input":[{"type":"text","text":"${DOORBELL}","text_elements":[]}]},"result":{"queuedSubmission":{"id":"q-10","clientUserMessageId":"agentchat-tk_01HZX3F5K8Q4W9M2N6P7R8S9T0","input":[]}}}

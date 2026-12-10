@@ -21,6 +21,14 @@ pub const META_AGENT_DISPLAY: &str = "agent_display";
 /// Metadata key an agent connector sets when its own wake door is suppressed
 /// (for example Codex `--no-daemon`, or a platform without a Codex control socket).
 pub const META_WAKE_SUPPRESSED: &str = "wake_suppressed";
+/// Metadata key an agent connector sets to the PID of a shared local daemon (such as
+/// `codex app-server`) that spawns MCP shims and hooks on behalf of separate TUI processes.
+pub const META_SHARED_PARENT_PID: &str = "shared_parent_pid";
+/// Metadata key pairing `META_SHARED_PARENT_PID` with its start timestamp (PID-reuse guard).
+pub const META_SHARED_PARENT_STARTED_AT_MS: &str = "shared_parent_started_at_ms";
+/// Metadata key carrying a native thread identifier (used to disambiguate multiple sessions
+/// sharing one kernel-attested `shared_parent_process`).
+pub const META_THREAD_ID: &str = "thread_id";
 
 /// One session reported by one connector, plus the static facts the graph needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +59,9 @@ pub struct GraphEndpoint {
     pub host: Option<Member>,
     pub agent: Option<Member>,
     pub agent_process: Option<ProcessRef>,
+    /// Verified live shared agent-daemon parent (e.g. `codex app-server`) that spawns MCP shims
+    /// and hooks on behalf of `agent_process`.
+    pub shared_parent_process: Option<ProcessRef>,
     pub host_process: Option<ProcessRef>,
     /// Host whose state (`blocked` / human draft) is checked BEFORE any rung rings.
     pub guard: Option<Member>,
@@ -163,6 +174,36 @@ fn meta_bool(session: &DetectedSession, key: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn meta_str<'a>(session: &'a DetectedSession, key: &str) -> Option<&'a str> {
+    session
+        .metadata
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn canonical_opt(path: Option<&Path>) -> Option<PathBuf> {
+    path.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+}
+
+fn cwd_matches(a: Option<&Path>, b: Option<&Path>) -> bool {
+    match (a, b) {
+        (Some(pa), Some(pb)) => pa == pb || canonical_opt(Some(pa)) == canonical_opt(Some(pb)),
+        _ => false,
+    }
+}
+
+fn shared_parent_of(
+    session: &DetectedSession,
+    inspector: &dyn ProcessInspector,
+) -> Option<ProcessRef> {
+    let raw_pid = meta_u64(session, META_SHARED_PARENT_PID)?;
+    let pid = Pid(u32::try_from(raw_pid).ok()?);
+    let started_at_ms = meta_u64(session, META_SHARED_PARENT_STARTED_AT_MS)?;
+    let pref = ProcessRef { pid, started_at_ms };
+    process_is_live(inspector, pref).then_some(pref)
+}
+
 struct HostMatch {
     index: usize,
     /// Lower is closer (0 = verified env marker or foreground pid).
@@ -263,52 +304,81 @@ impl SessionGraph {
             .filter(|c| c.role == ConnectorRole::Agent)
             .collect();
 
-        // Same-process agent merge: when a native agent connector (e.g. `claude-code`, `codex`)
-        // and the built-in `mcp` connector share the exact same `ProcessRef`, the native connector
-        // remains primary for `EndpointId` stability and `runs_in`, while `has_mcp` records the
-        // live MCP plane alongside it.
+        // Same-process and shared-server-parent agent merge:
+        // 1. When a native agent connector (e.g. `claude-code`, `codex --no-daemon`) and built-in
+        //    `mcp` share the exact same `ProcessRef`, the native connector remains primary while
+        //    `has_mcp` records the live MCP plane alongside it.
+        // 2. When a native agent connector records a verified live `shared_parent_process` (e.g.
+        //    `codex app-server`, which spawns `agentchat-mcp` on behalf of separate Codex TUI
+        //    processes), an `mcp` candidate anchored on that exact `shared_parent_process` merges
+        //    into the native endpoint matching its `thread_id` (or canonical `cwd`).
         let proc_key = |p: ProcessRef| (p.pid.0, p.started_at_ms);
         let mut native_procs: BTreeSet<(u32, u64)> = BTreeSet::new();
+        let mut native_shared: Vec<(ProcessRef, &Candidate)> = Vec::new();
         for a in &raw_agents {
-            if a.connector_id != MCP_CONNECTOR_ID
-                && let Some(p) = a.session.process
-            {
-                native_procs.insert(proc_key(p));
+            if a.connector_id != MCP_CONNECTOR_ID {
+                if let Some(p) = a.session.process {
+                    native_procs.insert(proc_key(p));
+                }
+                if let Some(sp) = shared_parent_of(&a.session, inspector) {
+                    native_shared.push((sp, a));
+                }
             }
         }
         let mut mcp_procs: BTreeSet<(u32, u64)> = BTreeSet::new();
+        let mut mcp_candidates: Vec<&Candidate> = Vec::new();
         for a in &raw_agents {
-            if a.connector_id == MCP_CONNECTOR_ID
-                && let Some(p) = a.session.process
-            {
-                mcp_procs.insert(proc_key(p));
+            if a.connector_id == MCP_CONNECTOR_ID {
+                if let Some(p) = a.session.process {
+                    mcp_procs.insert(proc_key(p));
+                }
+                mcp_candidates.push(a);
             }
         }
-        let agents: Vec<(&Candidate, bool)> = raw_agents
+        let shared_matches = |native: &Candidate, sp: ProcessRef, mcp: &Candidate| -> bool {
+            if mcp.session.process != Some(sp) {
+                return false;
+            }
+            if let Some(mcp_tid) = meta_str(&mcp.session, META_THREAD_ID) {
+                let native_tid = meta_str(&native.session, META_THREAD_ID)
+                    .unwrap_or(&native.session.native_id.0);
+                return mcp_tid == native_tid;
+            }
+            cwd_matches(native.session.cwd.as_deref(), mcp.session.cwd.as_deref())
+        };
+        let agents: Vec<(&Candidate, bool, Option<ProcessRef>)> = raw_agents
             .into_iter()
             .filter_map(|a| {
                 if a.connector_id == MCP_CONNECTOR_ID {
-                    if a.session
+                    let same_proc = a
+                        .session
                         .process
-                        .is_some_and(|p| native_procs.contains(&proc_key(p)))
-                    {
+                        .is_some_and(|p| native_procs.contains(&proc_key(p)));
+                    let via_shared = native_shared
+                        .iter()
+                        .any(|(sp, native)| shared_matches(native, *sp, a));
+                    if same_proc || via_shared {
                         None
                     } else {
-                        Some((a, true))
+                        Some((a, true, None))
                     }
                 } else {
-                    let has_mcp = a
+                    let shared_parent = shared_parent_of(&a.session, inspector);
+                    let same_proc_mcp = a
                         .session
                         .process
                         .is_some_and(|p| mcp_procs.contains(&proc_key(p)));
-                    Some((a, has_mcp))
+                    let shared_mcp = shared_parent.is_some_and(|sp| {
+                        mcp_candidates.iter().any(|mcp| shared_matches(a, sp, mcp))
+                    });
+                    Some((a, same_proc_mcp || shared_mcp, shared_parent))
                 }
             })
             .collect();
 
         // Assign each agent to its closest host; one agent per host (closest wins).
         let mut best_for_host: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-        for (ai, (agent, _)) in agents.iter().enumerate() {
+        for (ai, (agent, _, _)) in agents.iter().enumerate() {
             if let Some(m) = match_host(agent, &hosts, inspector) {
                 let replace = best_for_host
                     .get(&m.index)
@@ -335,12 +405,12 @@ impl SessionGraph {
                 started_at_ms: info.started_at_ms,
             })
         };
-        for (ai, (agent, has_mcp)) in agents.iter().enumerate() {
+        for (ai, (agent, has_mcp, shared_parent)) in agents.iter().enumerate() {
             let host = agent_host.get(&ai).map(|hi| hosts[*hi]);
             if let Some(hi) = agent_host.get(&ai) {
                 merged_hosts.insert(*hi);
             }
-            let ep = merge(host, Some(agent), *has_mcp);
+            let ep = merge(host, Some(agent), *has_mcp, *shared_parent);
             if let Some(h) = host
                 && let Some(fg) = pid_anchor(&h.session, META_FOREGROUND_PID)
             {
@@ -350,7 +420,7 @@ impl SessionGraph {
         }
         for (hi, host) in hosts.iter().enumerate() {
             if !merged_hosts.contains(&hi) {
-                let ep = merge(Some(host), None, false);
+                let ep = merge(Some(host), None, false, None);
                 if let Some(fg) = pid_anchor(&host.session, META_FOREGROUND_PID) {
                     host_foreground.insert(ep.id.clone(), fg);
                 }
@@ -407,6 +477,20 @@ impl SessionGraph {
         pid: Pid,
         cwd: Option<&Path>,
     ) -> Option<EndpointId> {
+        self.bind_pid_with_hints(inspector, pid, cwd, None)
+    }
+
+    /// Kernel-PID MCP/hook binding with optional canonical `cwd` and runtime `session_hint`
+    /// disambiguation strictly among endpoints whose `agent_process` or `shared_parent_process`
+    /// (e.g. `codex app-server`) is ALREADY kernel-attested in `pid`'s ancestry (Law L9).
+    #[must_use]
+    pub fn bind_pid_with_hints(
+        &self,
+        inspector: &dyn ProcessInspector,
+        pid: Pid,
+        cwd: Option<&Path>,
+        session_hint: Option<&str>,
+    ) -> Option<EndpointId> {
         let ancestry = inspector.ancestry(pid);
         if ancestry.is_empty() {
             return None;
@@ -419,8 +503,41 @@ impl SessionGraph {
             })
             .collect();
 
-        // 1. Direct containment inside a detected agent process or host-reported foreground PID.
+        // 1. Direct containment inside a detected agent process, verified shared server parent,
+        //    or host-reported foreground PID.
         for &anchor in &anchors {
+            // 1a. Kernel-attested shared server parent (e.g. `codex app-server`) hosting native
+            //     endpoints takes priority over an unmerged `ep_mcp_` fallback on that same PID.
+            let matching_shared: Vec<&GraphEndpoint> = self
+                .endpoints
+                .values()
+                .filter(|ep| ep.shared_parent_process == Some(anchor))
+                .collect();
+            if !matching_shared.is_empty() {
+                if let Some(hint) = session_hint
+                    && let Some(exact) = matching_shared
+                        .iter()
+                        .find(|ep| ep.agent.as_ref().is_some_and(|a| a.native_id.0 == hint))
+                {
+                    return Some(exact.id.clone());
+                }
+                if let Some(dir) = cwd {
+                    let mut by_cwd: Vec<&GraphEndpoint> = matching_shared
+                        .iter()
+                        .copied()
+                        .filter(|ep| cwd_matches(ep.cwd.as_deref(), Some(dir)))
+                        .collect();
+                    if !by_cwd.is_empty() {
+                        // Prefer a wakeable (attached) endpoint over a detached one in the same cwd.
+                        by_cwd.sort_by_key(|ep| !ep.native_can_wake);
+                        return Some(by_cwd[0].id.clone());
+                    }
+                }
+                if matching_shared.len() == 1 && matching_shared[0].native_can_wake {
+                    return Some(matching_shared[0].id.clone());
+                }
+            }
+
             let matching_agents: Vec<&GraphEndpoint> = self
                 .endpoints
                 .values()
@@ -430,10 +547,19 @@ impl SessionGraph {
                 return Some(matching_agents[0].id.clone());
             }
             if matching_agents.len() > 1 {
+                if let Some(hint) = session_hint
+                    && let Some(exact) = matching_agents.iter().find(|ep| {
+                        ep.agent.as_ref().is_some_and(|a| {
+                            a.native_id.0 == hint || a.native_id.0.ends_with(&format!("-th-{hint}"))
+                        })
+                    })
+                {
+                    return Some(exact.id.clone());
+                }
                 if let Some(dir) = cwd
                     && let Some(exact) = matching_agents
                         .iter()
-                        .find(|ep| ep.cwd.as_deref() == Some(dir))
+                        .find(|ep| cwd_matches(ep.cwd.as_deref(), Some(dir)))
                 {
                     return Some(exact.id.clone());
                 }
@@ -498,7 +624,12 @@ fn member(c: &Candidate) -> Member {
     }
 }
 
-fn merge(host: Option<&Candidate>, agent: Option<&&Candidate>, has_mcp: bool) -> GraphEndpoint {
+fn merge(
+    host: Option<&Candidate>,
+    agent: Option<&&Candidate>,
+    has_mcp: bool,
+    shared_parent_process: Option<ProcessRef>,
+) -> GraphEndpoint {
     let agent = agent.copied();
     let anchor = host.or(agent);
     let id = match (host, agent) {
@@ -610,6 +741,7 @@ fn merge(host: Option<&Candidate>, agent: Option<&&Candidate>, has_mcp: bool) ->
         host: host.map(member),
         agent: agent.map(member),
         agent_process: agent.and_then(|a| a.session.process),
+        shared_parent_process,
         host_process: host.and_then(|h| h.session.process),
         guard,
         ladder,

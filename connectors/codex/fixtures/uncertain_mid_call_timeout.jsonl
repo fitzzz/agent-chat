@@ -1,3 +1,3 @@
 {"scenario":"uncertain_mid_call_timeout","op":"ring","session":"th-1","expect":{"outcome":"uncertain"}}
-{"door":"local_socket","method":"thread/read","params":{"threadId":"th-1"},"result":{"thread":{"id":"th-1","status":{"type":"idle"}}}}
-{"door":"local_socket","method":"turn/start","params":{"threadId":"th-1"},"hang":true}
+{"door":"local_socket","method":"thread/read","params":{"threadId":"th-1","includeTurns":false},"result":{"thread":{"id":"th-1","ephemeral":false,"status":{"type":"idle"}}}}
+{"door":"local_socket","method":"thread/queue/add","params":{"threadId":"th-1"},"hang":true}
