@@ -11,6 +11,7 @@ mod confirm;
 mod fixtures;
 mod hookwire;
 mod ipc;
+mod jsonc;
 mod links;
 mod review;
 
@@ -89,6 +90,17 @@ enum Command {
         /// Remove Agent Chat's entries from the client configuration.
         #[arg(long)]
         remove: bool,
+        /// Apply client configuration changes without an interactive confirmation prompt (valid only with `--client`).
+        #[arg(long)]
+        yes: bool,
+        /// Emit machine-readable JSON output (valid only with `--client` and `--dry-run` or `--yes`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect, plan, apply, or roll back AI client harness configurations.
+    Clients {
+        #[command(subcommand)]
+        command: ClientsCommand,
     },
     /// Show whether Agent Chat is running and connected.
     Status,
@@ -141,7 +153,11 @@ enum Command {
         reply: Option<String>,
     },
     /// Check this machine's Agent Chat setup.
-    Doctor,
+    Doctor {
+        /// Emit structured machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Forward an agent harness lifecycle hook event to agentchatd (reads JSON from stdin).
     Hook {
         /// Harness identifier (for example `claude` or `claude-code`).
@@ -169,6 +185,69 @@ enum Command {
     Dev {
         #[command(subcommand)]
         command: DevCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ClientsCommand {
+    /// List supported AI client harnesses, detected versions, and current configuration state.
+    List {
+        /// Inspect workspace-local configs instead of global user configs.
+        #[arg(long)]
+        workspace: bool,
+        /// Emit machine-readable JSON output (`contract_version: 1`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview redacted structural changes for enabling or disabling client harnesses.
+    Plan {
+        /// Comma-separated or repeated client IDs to enable (`agy`, `claude`, `codex`, `opencode`, `cursor`, `zed`, `gemini`).
+        #[arg(long, value_delimiter = ',')]
+        enable: Vec<String>,
+        /// Comma-separated or repeated client IDs to disable.
+        #[arg(long, value_delimiter = ',')]
+        disable: Vec<String>,
+        /// Target workspace-local configs.
+        #[arg(long)]
+        workspace: bool,
+        /// Opt in to Claude Code's experimental channel push (`--claude-channel`).
+        #[arg(long)]
+        claude_channel: bool,
+        /// Emit machine-readable JSON output (`contract_version: 1`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Commit a reviewed client plan with advisory locks, SHA-256 compare-and-swap, and backups.
+    Apply {
+        /// Read a JSON plan produced by `agentchat clients plan --json` from stdin.
+        #[arg(long)]
+        plan_stdin: bool,
+        /// Comma-separated or repeated client IDs to enable (when not using `--plan-stdin`).
+        #[arg(long, value_delimiter = ',')]
+        enable: Vec<String>,
+        /// Comma-separated or repeated client IDs to disable (when not using `--plan-stdin`).
+        #[arg(long, value_delimiter = ',')]
+        disable: Vec<String>,
+        /// Target workspace-local configs (when not using `--plan-stdin`).
+        #[arg(long)]
+        workspace: bool,
+        /// Opt in to Claude Code's experimental channel push (when not using `--plan-stdin`).
+        #[arg(long)]
+        claude_channel: bool,
+        /// Apply without an interactive confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+        /// Emit machine-readable JSON output (`contract_version: 1`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore configuration files from a previous backup transaction ID.
+    Rollback {
+        /// Transaction ID returned by `clients apply` or `setup --client`.
+        tx_id: String,
+        /// Emit machine-readable JSON output (`contract_version: 1`).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -242,6 +321,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             workspace,
             dry_run,
             remove,
+            yes,
+            json,
         } => {
             commands::setup(
                 &target()?,
@@ -253,10 +334,40 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     workspace,
                     dry_run,
                     remove,
+                    yes,
+                    json,
                 },
             )
             .await
         }
+        Command::Clients { command } => match command {
+            ClientsCommand::List { workspace, json } => commands::clients_list(workspace, json),
+            ClientsCommand::Plan {
+                enable,
+                disable,
+                workspace,
+                claude_channel,
+                json,
+            } => commands::clients_plan(enable, disable, workspace, claude_channel, json),
+            ClientsCommand::Apply {
+                plan_stdin,
+                enable,
+                disable,
+                workspace,
+                claude_channel,
+                yes,
+                json,
+            } => commands::clients_apply(
+                plan_stdin,
+                enable,
+                disable,
+                workspace,
+                claude_channel,
+                yes,
+                json,
+            ),
+            ClientsCommand::Rollback { tx_id, json } => commands::clients_rollback(&tx_id, json),
+        },
         Command::Status => commands::status(&target()?).await,
         Command::Sessions => commands::sessions(&target()?).await,
         Command::Share { title, mode, paths } => {
@@ -284,7 +395,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let decision = commands::parse_decision(&decision)?;
             commands::approve(&target()?, &hold, decision, reply).await
         }
-        Command::Doctor => commands::doctor(&target()?).await,
+        Command::Doctor { json } => commands::doctor(&target()?, json).await,
         Command::Hook { harness, event } => commands::hook(&target()?, harness, event).await,
         Command::Session {
             command: SessionCommand::Policy { session, policy },
@@ -479,6 +590,75 @@ mod tests {
                 session: None,
                 all: false
             }
+        ));
+        let clients_list =
+            Cli::try_parse_from(["agentchat", "clients", "list", "--workspace", "--json"]).unwrap();
+        assert!(matches!(
+            clients_list.command,
+            Command::Clients {
+                command: ClientsCommand::List {
+                    workspace: true,
+                    json: true
+                }
+            }
+        ));
+        let clients_plan = Cli::try_parse_from([
+            "agentchat",
+            "clients",
+            "plan",
+            "--enable",
+            "claude,codex",
+            "--disable",
+            "cursor",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            clients_plan.command,
+            Command::Clients {
+                command: ClientsCommand::Plan {
+                    ref enable,
+                    ref disable,
+                    json: true,
+                    ..
+                }
+            } if enable == &["claude", "codex"] && disable == &["cursor"]
+        ));
+        let clients_apply = Cli::try_parse_from([
+            "agentchat",
+            "clients",
+            "apply",
+            "--plan-stdin",
+            "--yes",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            clients_apply.command,
+            Command::Clients {
+                command: ClientsCommand::Apply {
+                    plan_stdin: true,
+                    yes: true,
+                    json: true,
+                    ..
+                }
+            }
+        ));
+        let clients_rollback =
+            Cli::try_parse_from(["agentchat", "clients", "rollback", "tx-123", "--json"]).unwrap();
+        assert!(matches!(
+            clients_rollback.command,
+            Command::Clients {
+                command: ClientsCommand::Rollback {
+                    ref tx_id,
+                    json: true
+                }
+            } if tx_id == "tx-123"
+        ));
+        let doctor_json = Cli::try_parse_from(["agentchat", "doctor", "--json"]).unwrap();
+        assert!(matches!(
+            doctor_json.command,
+            Command::Doctor { json: true }
         ));
     }
 }

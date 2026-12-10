@@ -23,6 +23,9 @@ use serde_json::{Value, json};
 /// Deny reason when a live peer turn is active but the daemon is unreachable.
 pub const DAEMON_UNREACHABLE_REASON: &str =
     "Agent Chat daemon unreachable while a peer turn is active";
+/// Deny reason when a live peer turn is active and stdin JSON was malformed or oversized.
+pub const MALFORMED_PAYLOAD_REASON: &str =
+    "Agent Chat blocked unparseable hook payload while a peer turn is active";
 /// Fallback deny reason (Codex rejects empty reasons).
 pub const DEFAULT_DENY_REASON: &str = "Blocked by Agent Chat during a peer turn.";
 
@@ -300,6 +303,48 @@ pub fn marker_denies(
             );
             if verdict != ConfineVerdict::Allow {
                 return Some(DAEMON_UNREACHABLE_REASON);
+            }
+        }
+    }
+    None
+}
+
+/// Fail-closed check used when a verified harness sends malformed or oversized stdin JSON.
+/// Returns `Some(MALFORMED_PAYLOAD_REASON)` if any live (non-expired) confine marker covers `cwd`
+/// (or is unreadable), so an active confined turn can never be bypassed with garbage stdin.
+#[must_use]
+pub fn malformed_stdin_denies(
+    dirs: &[PathBuf],
+    cwd: Option<&Path>,
+    now_ms: u64,
+) -> Option<&'static str> {
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(marker) = serde_json::from_slice::<MarkerFile>(&raw) else {
+                return Some(MALFORMED_PAYLOAD_REASON);
+            };
+            if marker.expires_at <= now_ms {
+                continue;
+            }
+            let roots: Vec<PathBuf> = [marker.repo_root.as_deref(), marker.cwd.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(PathBuf::from)
+                .collect();
+            let covers = roots.is_empty()
+                || cwd.is_none_or(|c| roots.iter().any(|r| under(c, r) || under(r, c)));
+            if covers {
+                return Some(MALFORMED_PAYLOAD_REASON);
             }
         }
     }

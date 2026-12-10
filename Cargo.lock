@@ -171,11 +171,14 @@ dependencies = [
  "clap",
  "crossterm",
  "etcetera",
+ "hex",
  "ratatui",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "which",
@@ -7383,6 +7386,7 @@ dependencies = [
  "indexmap 2.14.2",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
