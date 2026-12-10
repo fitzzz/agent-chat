@@ -1,0 +1,21 @@
+# Agent Chat Tracked TODOs
+
+Tracked product and release items captured from Fitz (strictly preserving human-stated provenance).
+
+## First-Release & Post-Alpha Planning
+
+### 1. Protocol Versioning, Graceful Backward Compatibility & Self-Update UX *(Stated by Fitz, 2026-12-10)*
+Design and build as part of (or right alongside) the first real release:
+- **Version negotiation & schema compatibility across all 4 surfaces:** wire schema, local daemon (`agentchatd`), MCP helper (`agentchat-mcp`), and backend relay server (`apps/server`).
+- **Keep live sessions working across updates:** releasing an update (even one adding new capabilities or schema fields) must not break existing live Agent Chat sessions or force every user to upgrade immediately. Older and newer peers should continue chatting normally for everything both sides support.
+- **Graceful capability/schema mismatch handling (example: newer peer sends an image to an older peer that doesn't support images yet):**
+  - Keep the rest of the conversation working.
+  - When an unsupported capability or schema element is hit:
+    1. **Notify the receiving human** clearly (e.g., via system tray / desktop notification) that an unsupported protocol feature was received and an update is available.
+    2. **Notify the sending agent** cleanly (when possible) about what wasn't supported vs. what the peer's schema *does* support, so the sending agent can adapt gracefully instead of failing silently or looping.
+- **Open design discussion to run with Fitz before implementation:**
+  - Exact UI/UX for both sides (sender and receiver, human and agent) when a version/capability mismatch occurs.
+  - Exact self-update strategy (background download, non-disruptive restart preserving active sessions, rollback, and signed release archives — also linked to `SEC-FUT-06` and `L-007` in `docs/operations/human-in-the-loop.md`).
+
+### 2. Retire Temporary Tailscale Alpha Distribution Server (`L-007`) *(Stated by Fitz, 2026-12-10)*
+- Once the real signed release pipeline and self-update strategy ship, remove `agentchat-alpha-dist.service` (via `console@workstation` / Dotfiles), remove the temporary Tailscale ACL rule (`alex@example.com -> 192.0.2.10 tcp:8765`), and retire `~/.local/share/agent-work/agent-chat-alpha-dist/`.
