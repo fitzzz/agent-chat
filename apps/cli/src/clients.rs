@@ -322,10 +322,14 @@ fn upsert_hook_file(
         if !remove {
             let quoted = quote_hook_bin(cli_bin);
             let cmd = format!("{quoted} hook {harness} {event}");
+            let mut hook_spec = json!({ "type": "command", "command": cmd });
+            if harness == "codex"
+                && let Some(spec_obj) = hook_spec.as_object_mut()
+            {
+                spec_obj.insert("statusMessage".to_string(), json!("agent-chat-hook"));
+            }
             let mut entry = json!({
-                "hooks": [
-                    { "type": "command", "command": cmd }
-                ]
+                "hooks": [hook_spec]
             });
             if *event == "PreToolUse"
                 && let Some(obj) = entry.as_object_mut()
@@ -1140,6 +1144,11 @@ mod tests {
                     entry["hooks"][0]["command"],
                     format!("/opt/bin/agentchat hook {harness} {event}")
                 );
+                if harness == "codex" {
+                    assert_eq!(entry["hooks"][0]["statusMessage"], "agent-chat-hook");
+                } else {
+                    assert!(entry["hooks"][0].get("statusMessage").is_none());
+                }
                 assert_eq!(entry.get("matcher").is_some(), event == "PreToolUse");
             }
             assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "*");
