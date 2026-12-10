@@ -35,9 +35,10 @@ respect_disable_flags = ["disabled"]
 [files.owned_template]
 command = "{mcp_bin}"
 args = ["--park", "background"]
-timeoutSeconds = 60
+timeoutSeconds = -1
 
 [files.owned_template.tools.listen]
+eager = true
 background = "always"
 
 [[files]]
