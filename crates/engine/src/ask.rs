@@ -68,7 +68,7 @@ fn device_is_online(d: &DeviceRecord, participant_online: bool, now: Timestamp) 
     }
 }
 
-fn matches_query(haystacks: &[String], query: &str) -> bool {
+pub(crate) fn matches_query(haystacks: &[String], query: &str) -> bool {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return true;
@@ -118,7 +118,7 @@ fn peer_haystacks(peer: &PeerSummary) -> Vec<String> {
     out
 }
 
-fn share_match_candidates(
+pub(crate) fn share_match_candidates(
     share: &ReceivedShareRecord,
     participant: Option<&DirectoryParticipant>,
     device_name: Option<&str>,

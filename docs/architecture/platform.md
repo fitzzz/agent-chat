@@ -71,15 +71,15 @@ listed in `packaging/macos/README.md`, `packaging/windows/README.md`, and `SEC-F
 | --- | --- | --- | --- |
 | `agentchatd` | `apps/daemon` | `src/platform_select.rs` only (`daemon` feature) | `compose.rs` wires the frozen WP-0 factories (store key and transport key from the secret store, `IrohLink` optional with graceful `iroh.close().await` on shutdown, `HybridRouter`, `ServerClient`, `ConnectorHost` with all eight connector factories and no trusted feed keys, `default_answerers` with an `UnconfiguredRuntime` that declines) and records its endpoint in `state_dir/daemon.endpoint`. Adapters: `OsClock`, `OsEntropy` (aborts if the kernel CSPRNG fails), `ScrubbedSpawner` (cleared env + allowlist, bounded stdout, timeout, kill-on-drop). Subcommands: `run` (default; SIGTERM/Ctrl-C shutdown), `conformance [--desktop]`, `print-hyprland-rules`, `paths`. Zero `ksni`. |
 | `agentchat-tray` | `apps/tray` | `src/platform_select.rs` only (`desktop` feature) | Runs `crates/shell` with SIGTERM/Ctrl-C graceful shutdown; zero GTK calls outside `platform-linux`. `--ui-bridge` mints a 256-bit token, writes `<runtime>/ui-bridge.json` (`0600`), and removes it on exit. `--conformance` runs the shell conformance with native tray + notifications required and reports whether the native panel is available. |
-| `agentchat` | `apps/cli` | none | See [views.md](views.md) for `review`, confirmation codes, and `dev serve-fixtures`. Other commands: `setup`, `status`, `sessions`, `share`, `open-url`, `connect`, `inbox`, `approve`, `doctor`. |
-| `agentchat-mcp` | `apps/mcp` | none | `rmcp 3.12.1` stdio server, six tools (below), lazy daemon connection (no IPC at spawn), logs to stderr only. |
+| `agentchat` | `apps/cli` | none | See [views.md](views.md) for `review`, confirmation codes, and `dev serve-fixtures`. Other commands: `setup`, `status`, `sessions`, `share`, `open-url`, `connect`, `close` (aliases `unshare`, `disconnect`), `inbox`, `approve`, `doctor`. |
+| `agentchat-mcp` | `apps/mcp` | none | `rmcp 3.12.1` stdio server, ten core tools plus capability-gated `listen` (below), lazy daemon connection (no IPC at spawn), logs to stderr only. |
 
 Clients find the daemon OS-agnostically: `--endpoint` / `AGENTCHAT_ENDPOINT`, else the endpoint the
 daemon recorded in `state_dir/daemon.endpoint`, else the platform default (`discover_endpoint`).
 
 ### MCP tools (`apps/mcp`)
 
-`find_peer`, `share_session`, `ask`, `reply`, `inbox`, `status`, with parameter structs taken verbatim
+`ask`, `close_session`, `connect`, `find_peer`, `inbox`, `read_shared`, `reply`, `search_shared`, `share_session`, `status` (plus capability-gated `listen`), with parameter structs taken verbatim
 from `agentchat-ipc-contract` (a test asserts every tool's input schema equals the contract schema and
 contains no session/caller/endpoint/pid argument). The shim handshakes as `ClientKind::McpShim` with only
 allowlisted environment markers (`HC_TERMINAL_ID`, `HERDR_PANE_ID`, …); the daemon binds the caller by

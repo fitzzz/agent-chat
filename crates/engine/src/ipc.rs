@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use agentchat_ipc_contract::{
     AccountSetActionPolicyParams, AckParams, ApprovalDecideParams, AskParams, ClientKind,
-    ConnectParams, FindPeerParams, HelloParams, HelloResult, HookEventParams, IPC_VERSION,
-    InboxParams, IpcMethod, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    PluginTrustParams, ReadSharedParams, ReplyParams, SearchSharedParams, ShareOpenParams,
-    ShareRevokeParams, ShareSessionParams, ShareSetActionPolicyParams, ShareSetModeParams,
-    TicketStatusParams, ViewDispatchParams, ViewSnapshotNotification, ViewSubscribeParams,
-    WaitParams, method_allowed,
+    CloseParams, ConnectParams, FindPeerParams, HelloParams, HelloResult, HookEventParams,
+    IPC_VERSION, InboxParams, IpcMethod, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, PluginTrustParams, ReadSharedParams, ReplyParams, SearchSharedParams,
+    ShareOpenParams, ShareRevokeParams, ShareSessionParams, ShareSetActionPolicyParams,
+    ShareSetModeParams, TicketStatusParams, ViewDispatchParams, ViewSnapshotNotification,
+    ViewSubscribeParams, WaitParams, method_allowed,
 };
 use agentchat_platform_api::{IpcConnection, IpcListener, Pid, PlatformError};
 use agentchat_viewmodel::{Screen, VIEW_CONTRACT_VERSION};
@@ -694,6 +694,14 @@ impl IpcServer {
             IpcMethod::McpConnect => {
                 let p: ConnectParams = params(raw)?;
                 to_value(&engine.connect_share(&caller, &p.url).await?)
+            }
+            IpcMethod::McpCloseSession => {
+                let p: CloseParams = if raw.is_null() {
+                    CloseParams::default()
+                } else {
+                    params(raw)?
+                };
+                to_value(&engine.close_session(&caller, p).await?)
             }
             IpcMethod::McpReadShared => {
                 let p: ReadSharedParams = params(raw)?;

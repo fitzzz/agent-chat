@@ -280,6 +280,54 @@ fn g4_status_and_control() {
         label(&eval(&w, &Ctx::new(&w), &redeem)),
         "deliver:note_no_wake"
     );
+
+    // Law L6 custody: build_session_closed_doorbell mints ONLY for GrantRevoked/SessionDisconnect.
+    let opened_revoke = w.open(&revoke_ok);
+    let bell = agentchat_policy::build_session_closed_doorbell(
+        &opened_revoke,
+        &revoke_ok,
+        "Alice\x1b[31m",
+        "billing-api",
+        NOW,
+    )
+    .expect("GrantRevoked mints SessionClosed doorbell");
+    assert_eq!(
+        bell.get().kind,
+        agentchat_policy::DoorbellKind::SessionClosed
+    );
+    assert!(
+        bell.get()
+            .render()
+            .contains("Alice closed the shared session billing-api")
+    );
+
+    let disconnect = body(BodyKind::Control(Control::SessionDisconnect {
+        grant: common::grant_id(),
+        session: common::session(),
+    }));
+    let opened_disc = w.open(&disconnect);
+    assert!(
+        agentchat_policy::build_session_closed_doorbell(
+            &opened_disc,
+            &disconnect,
+            "Bob",
+            "billing-api",
+            NOW,
+        )
+        .is_some()
+    );
+    let ask_body = request(Intent::Ask, "sneaky");
+    let opened_ask = w.open(&ask_body);
+    assert!(
+        agentchat_policy::build_session_closed_doorbell(
+            &opened_ask,
+            &ask_body,
+            "Bob",
+            "billing-api",
+            NOW,
+        )
+        .is_none()
+    );
 }
 
 #[test]

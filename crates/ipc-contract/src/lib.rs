@@ -3,10 +3,10 @@
 //! Frozen Ring-0 local NDJSON JSON-RPC 2.0 IPC contract & Law L9 capability matrix.
 //!
 //! Enforces zero caller-session parameters on all MCP tool request structs (`FindPeerParams`,
-//! `ShareSessionParams`, `AskParams`, `ReplyParams`, `InboxParams`, `TicketStatusParams`,
-//! `ListenParams`, `ConnectParams`, `ReadSharedParams`, `SearchSharedParams`) and live wake IPC
-//! params (`WaitParams`, `AckParams`). Action-policy changes are reserved for local human
-//! surfaces: `McpShim` and `Hook` can never call `share.set_action_policy` or
+//! `ShareSessionParams`, `CloseSessionParams`, `AskParams`, `ReplyParams`, `InboxParams`,
+//! `TicketStatusParams`, `ListenParams`, `ConnectParams`, `ReadSharedParams`, `SearchSharedParams`)
+//! and live wake IPC params (`WaitParams`, `AckParams`). Action-policy changes are reserved for
+//! local human surfaces: `McpShim` and `Hook` can never call `share.set_action_policy` or
 //! `account.set_action_policy` (an agent can never widen its own permissions).
 
 use std::collections::BTreeMap;
@@ -99,6 +99,8 @@ pub enum IpcMethod {
     ShareSetActionPolicy,
     #[serde(rename = "account.set_action_policy")]
     AccountSetActionPolicy,
+    #[serde(rename = "mcp.close_session")]
+    McpCloseSession,
 }
 
 /// Pure Law L9 capability check matching PLAN.md §4.7.
@@ -147,7 +149,7 @@ pub const fn method_allowed(client: ClientKind, method: IpcMethod, is_tty: bool)
             ClientKind::McpShim | ClientKind::Hook => false,
         },
         IpcMethod::HookEvent => matches!(client, ClientKind::Hook),
-        IpcMethod::McpConnect => !matches!(client, ClientKind::Hook),
+        IpcMethod::McpConnect | IpcMethod::McpCloseSession => !matches!(client, ClientKind::Hook),
         IpcMethod::McpReadShared | IpcMethod::McpSearchShared => {
             matches!(client, ClientKind::McpShim)
         }
@@ -578,6 +580,51 @@ pub struct ConnectResult {
     pub bidirectional: bool,
 }
 
+/// `close_session` MCP tool params — ZERO caller-session args (Law L9).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct CloseSessionParams {
+    /// Optional peer name, computer name, or shared session title to close/disconnect.
+    /// Omit to close all active shares and connections for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+}
+
+/// IPC params for `mcp.close_session` — ZERO caller-session args (Law L9).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct CloseParams {
+    /// Optional peer name, computer name, session title, share ID, or session ID to close.
+    /// Omit to close active shares and connections for the calling session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// Close every active share and peer connection on this computer (CLI / human surfaces only;
+    /// refused for MCP agents under Law L9).
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// One shared session or peer connection closed by `mcp.close_session`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ClosedSessionSummary {
+    pub session: SharedSessionId,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_display: Option<String>,
+    /// `owner` (stopped sharing your session) or `guest` (disconnected from a peer's session).
+    pub role: String,
+}
+
+/// Result of `mcp.close_session` / `close_session` MCP tool.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct CloseSessionResult {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_sessions: Vec<ClosedSessionSummary>,
+    #[serde(default)]
+    pub notified_peers: u32,
+    pub summary: String,
+    #[serde(default)]
+    pub has_active_interest: bool,
+}
+
 /// `read_shared` MCP tool: read-only file read through the session's jailed `RepoReader`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ReadSharedParams {
@@ -732,6 +779,11 @@ mod tests {
                     client != ClientKind::Hook,
                     "{client:?} connect"
                 );
+                assert_eq!(
+                    method_allowed(client, IpcMethod::McpCloseSession, tty),
+                    client != ClientKind::Hook,
+                    "{client:?} close_session"
+                );
                 for m in [IpcMethod::McpReadShared, IpcMethod::McpSearchShared] {
                     assert_eq!(
                         method_allowed(client, m, tty),
@@ -743,6 +795,7 @@ mod tests {
         }
         for (method, wire) in [
             (IpcMethod::McpConnect, "mcp.connect"),
+            (IpcMethod::McpCloseSession, "mcp.close_session"),
             (IpcMethod::McpReadShared, "mcp.read_shared"),
             (IpcMethod::McpSearchShared, "mcp.search_shared"),
             (IpcMethod::ShareSetActionPolicy, "share.set_action_policy"),
@@ -770,6 +823,11 @@ mod tests {
         ];
         for (name, schema) in [
             ("ConnectParams", schemars::schema_for!(ConnectParams)),
+            (
+                "CloseSessionParams",
+                schemars::schema_for!(CloseSessionParams),
+            ),
+            ("CloseParams", schemars::schema_for!(CloseParams)),
             ("ReadSharedParams", schemars::schema_for!(ReadSharedParams)),
             (
                 "SearchSharedParams",

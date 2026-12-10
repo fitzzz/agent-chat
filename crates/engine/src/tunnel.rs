@@ -19,20 +19,23 @@
 
 use std::collections::BTreeSet;
 
-use agentchat_crypto::{proofs_match, share_link_proof};
-use agentchat_ipc_contract::ConnectResult;
-use agentchat_policy::GrantSnapshot;
+use agentchat_connector_api::RingMode;
+use agentchat_crypto::{Opened, proofs_match, share_link_proof};
+use agentchat_ipc_contract::{ConnectResult, InboxItem};
+use agentchat_policy::{Cleared, Doorbell, GrantSnapshot, build_session_closed_doorbell};
 use agentchat_ports::{
     DirectoryError, EndpointId, EndpointSummary, ReceivedShareRecord, SharedSessionRecord,
 };
 use agentchat_protocol::{
     AnsweringMode, B64, BodyKind, Control, DeviceAddr, EnvelopeBody, EnvelopeHeader, GrantId,
-    ShareId, ShareRole, SharedSessionId, TrustLevel,
+    Intent, ReasonCode, ShareId, ShareRole, SharedSessionId, TaskState, TrustLevel,
 };
 use agentchat_server_contract::ConnectGrantRequest;
+use agentchat_viewmodel::DomainEvent;
 use zeroize::Zeroizing;
 
-use crate::engine::{Caller, Engine, EngineError, MAX_LABEL_CHARS, sanitize_label};
+use crate::engine::{Caller, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS, sanitize_label};
+use crate::live::ReleaseReason;
 use crate::share::default_intents;
 
 const GRANT_KEY_AAD: &[u8] = b"agentchat/v1/grant-key";
@@ -405,17 +408,281 @@ impl Engine {
         Ok(())
     }
 
-    /// Either side: one device leaves a paired route without ending the whole grant.
+    /// Cleans up open tickets, holds, leases, and active confined turns belonging to a closed or
+    /// disconnected grant without prematurely bumping progress waiters.
+    pub(crate) async fn cleanup_closed_grant(&self, grant: &GrantId, peer: Option<&DeviceAddr>) {
+        let (closed_tickets, removed_outbound, stale_holds, lease_removed, confined_eps) = {
+            let mut st = self.state();
+            let mut closed_tickets = Vec::new();
+            let mut removed_outbound = false;
+            for (tk, ticket) in &mut st.tickets {
+                if ticket.grant == *grant
+                    && peer.is_none_or(|p| ticket.peer == *p)
+                    && ticket.is_open()
+                {
+                    ticket.state = TaskState::Rejected;
+                    ticket.reason = Some(ReasonCode::NotAuthorized);
+                    closed_tickets.push(tk.clone());
+                }
+            }
+            for tk in &closed_tickets {
+                if st.outbound_tickets.remove(tk).is_some() {
+                    removed_outbound = true;
+                }
+                st.live_deliveries.remove(tk);
+            }
+            if !closed_tickets.is_empty() {
+                st.inbox.retain(|e| {
+                    !(e.live_capability.is_some() && closed_tickets.contains(&e.item.ticket))
+                });
+            }
+            let hold_ids: Vec<_> = st
+                .holds
+                .iter()
+                .filter(|(_, h)| {
+                    let req = h.held.get();
+                    req.grant == *grant && peer.is_none_or(|p| req.from == *p)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            let stale_holds: Vec<_> = hold_ids
+                .into_iter()
+                .filter_map(|id| st.holds.remove(&id).map(|h| (id, h)))
+                .collect();
+            let before_leases = st.leases.len();
+            st.leases.retain(|_, l| !closed_tickets.contains(&l.ticket));
+            let lease_removed = st.leases.len() != before_leases;
+            let confined_eps: Vec<EndpointId> = st
+                .turns
+                .iter()
+                .filter(|(_, t)| t.grant == *grant && peer.is_none_or(|p| t.peer == *p))
+                .map(|(ep, _)| ep.clone())
+                .collect();
+            if peer.is_none() {
+                st.thread_auto_turns.retain(|(g, _), _| g != grant);
+                st.thread_auto_turns_order.retain(|(g, _)| g != grant);
+            }
+            (
+                closed_tickets,
+                removed_outbound,
+                stale_holds,
+                lease_removed,
+                confined_eps,
+            )
+        };
+        if removed_outbound {
+            self.persist_outbound_tickets().await;
+        }
+        if !closed_tickets.is_empty() {
+            for tk in &closed_tickets {
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(
+                        tk,
+                        TaskState::Rejected,
+                        Some(ReasonCode::NotAuthorized),
+                        None,
+                    )
+                    .await;
+            }
+            self.persist_inbox().await;
+        }
+        if lease_removed {
+            self.persist_leases().await;
+        }
+        for (hold_id, entry) in stale_holds {
+            let _ = self.inner.store.hold_take(&hold_id).await;
+            self.persist_hold_draft(&hold_id, None).await;
+            self.clear_hold_popup_token(&hold_id);
+            self.inner
+                .views
+                .emit(&DomainEvent::HoldResolved { hold: hold_id });
+            let tk = &entry.held.get().body.task;
+            let _ = self
+                .inner
+                .store
+                .task_set(
+                    tk,
+                    TaskState::Rejected,
+                    Some(ReasonCode::NotAuthorized),
+                    None,
+                )
+                .await;
+        }
+        for ep in confined_eps {
+            self.release_confined_turn(&ep, ReleaseReason::OwnerStopped)
+                .await;
+        }
+    }
+
+    /// Enqueues a Law-L6-safe closing notice in the affected endpoints' inbox BEFORE cleanup bumps
+    /// progress waiters, preventing a parked `listen` from racing to `Idle` without seeing why
+    /// the session ended.
+    pub(crate) async fn enqueue_session_closed_notice(
+        &self,
+        endpoints: &BTreeSet<EndpointId>,
+        from: &DeviceAddr,
+        peer_display: &str,
+        session_title: &str,
+        body: &EnvelopeBody,
+    ) {
+        if endpoints.is_empty() {
+            return;
+        }
+        let safe_peer = sanitize_label(peer_display, MAX_LABEL_CHARS, "A teammate");
+        let safe_title = sanitize_label(session_title, MAX_LABEL_CHARS, "a shared session");
+        let now = self.now();
+        {
+            let mut st = self.state();
+            for ep in endpoints {
+                st.inbox.push(InboxEntry {
+                    endpoint: Some(ep.clone()),
+                    item: InboxItem {
+                        ticket: body.task.clone(),
+                        thread: body.thread.clone(),
+                        from_display: safe_peer.clone(),
+                        intent: Intent::Inform,
+                        framed_text: format!(
+                            "{safe_peer} closed the shared session \"{safe_title}\"."
+                        ),
+                        received_at: now,
+                        turns_remaining: None,
+                    },
+                    is_note: false,
+                    lease: None,
+                    nudged: false,
+                    last_ring_floor: false,
+                    peer: Some(from.clone()),
+                    live_capability: None,
+                    session_closed_title: Some(safe_title.clone()),
+                });
+            }
+        }
+        self.persist_inbox().await;
+    }
+
+    /// Rings affected endpoints with a Law-L6 `DoorbellKind::SessionClosed` wake AFTER teardown so
+    /// parked listeners observe `has_active_interest: false` and exit promptly with the notice.
+    pub(crate) async fn ring_session_closed_notice(
+        &self,
+        endpoints: &BTreeSet<EndpointId>,
+        peer_display: &str,
+        session_title: &str,
+        bell: Option<Cleared<Doorbell>>,
+    ) {
+        let safe_peer = sanitize_label(peer_display, MAX_LABEL_CHARS, "A teammate");
+        let safe_title = sanitize_label(session_title, MAX_LABEL_CHARS, "a shared session");
+        if let Some(bell) = bell {
+            for ep in endpoints {
+                let _ = self
+                    .inner
+                    .endpoints
+                    .ring(ep, bell.clone(), RingMode::IdleOrQueue)
+                    .await;
+            }
+        }
+        self.record_local_activity(
+            format!("{safe_peer} closed the shared session {safe_title}"),
+            Some(safe_peer),
+            None,
+            0,
+        );
+        self.bump();
+    }
+
+    /// Stops any local shared session (grantee OR owner) once its last active grant has ended,
+    /// revoking any remaining server share links and cleaning up pending jobs/holds.
+    pub(crate) async fn stop_session_if_no_grants(&self, session: &SharedSessionId) {
+        let Ok(Some(mut record)) = self.inner.store.get_shared_session(session).await else {
+            return;
+        };
+        if record.stopped {
+            return;
+        }
+        if !self.grants_for_session(session).await.is_empty() {
+            return;
+        }
+        record.stopped = true;
+        let _ = self.inner.store.put_shared_session(&record).await;
+        let _ = self
+            .inner
+            .store
+            .set_mode(session, AnsweringMode::AskMeFirst)
+            .await;
+        self.cancel_jobs(session, None);
+        let stale_holds: Vec<_> = {
+            let mut st = self.state();
+            let ids: Vec<_> = st
+                .holds
+                .iter()
+                .filter(|(_, h)| h.session.as_ref() == Some(session))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| st.holds.remove(&id).map(|h| (id, h)))
+                .collect()
+        };
+        for (hold_id, entry) in stale_holds {
+            let _ = self.inner.store.hold_take(&hold_id).await;
+            self.persist_hold_draft(&hold_id, None).await;
+            self.clear_hold_popup_token(&hold_id);
+            self.inner
+                .views
+                .emit(&DomainEvent::HoldResolved { hold: hold_id });
+            let tk = &entry.held.get().body.task;
+            let _ = self
+                .inner
+                .store
+                .task_set(
+                    tk,
+                    TaskState::Rejected,
+                    Some(ReasonCode::NotAuthorized),
+                    None,
+                )
+                .await;
+        }
+        let shares = {
+            let mut st = self.state();
+            st.session_grants.remove(session);
+            st.session_shares.remove(session).unwrap_or_default()
+        };
+        self.persist_session_grants_fallback().await;
+        for share in shares {
+            let _ = self.inner.directory.revoke_share(&share).await;
+            self.forget_owner_share(&share).await;
+        }
+        if self.state().dirty_session_modes.remove(session).is_some() {
+            self.persist_dirty_session_modes().await;
+        }
+        match self.inner.directory.stop_session(session).await {
+            Ok(()) | Err(DirectoryError::NotFound(_) | DirectoryError::NotImplemented(_)) => {
+                if self.state().pending_server_stops.remove(session) {
+                    self.persist_pending_server_stops().await;
+                }
+            }
+            Err(_) => {
+                self.state().pending_server_stops.insert(session.clone());
+                self.persist_pending_server_stops().await;
+            }
+        }
+    }
+
+    /// Either side: one device leaves a paired route (ending the grant and local session when no
+    /// remaining devices/grants are active) and notifies the local endpoint promptly.
     pub(crate) async fn handle_session_disconnect(
         &self,
-        header: &EnvelopeHeader,
+        opened: &Opened,
+        body: &EnvelopeBody,
         grant: &GrantId,
         session: &SharedSessionId,
     ) -> Result<(), EngineError> {
+        let header = opened.header();
         let received = self.inner.store.list_received_shares().await?;
         let route = received
             .iter()
-            .find(|r| &r.grant == grant && r.owner == header.from && &r.session == session);
+            .find(|r| &r.grant == grant && r.owner == header.from && &r.session == session)
+            .cloned();
         let local = self.inner.store.grant(grant).await?;
         let sender_in_grant = local
             .as_ref()
@@ -425,26 +692,90 @@ impl Engine {
                 "session disconnect not authorized".to_string(),
             ));
         }
+
+        // Gather metadata and affected endpoints BEFORE mutating state.
+        let local_session = match &local {
+            Some(g) => self.inner.store.get_shared_session(&g.session).await?,
+            None => None,
+        };
+        let (peer_display, _) = self.peer_display(&header.from).await;
+        let peer_display = if peer_display == "Unknown sender" {
+            route
+                .as_ref()
+                .map(|r| r.owner_display.clone())
+                .unwrap_or(peer_display)
+        } else {
+            peer_display
+        };
+        let session_title = local_session
+            .as_ref()
+            .map(|s| s.title.clone())
+            .or_else(|| route.as_ref().map(|r| r.title.clone()))
+            .unwrap_or_else(|| "a shared session".to_string());
+        let mut affected_endpoints = BTreeSet::new();
+        if let Some(s) = &local_session {
+            affected_endpoints.insert(s.endpoint.clone());
+        }
+        {
+            let st = self.state();
+            for t in st.tickets.values() {
+                if &t.grant == grant
+                    && t.peer == header.from
+                    && t.is_open()
+                    && let Some(ep) = &t.endpoint
+                {
+                    affected_endpoints.insert(ep.clone());
+                }
+            }
+        }
+
+        // Enqueue closing notice BEFORE cleanup so any parked listener never races to `Idle`.
+        self.enqueue_session_closed_notice(
+            &affected_endpoints,
+            &header.from,
+            &peer_display,
+            &session_title,
+            body,
+        )
+        .await;
+
         if route.is_some() {
             self.inner
                 .store
                 .delete_received_share_by_grant(grant)
                 .await?;
         }
+        let mut grant_revoked_session = None;
         if let Some(mut g) = local
             && sender_in_grant
         {
             g.grantee_devices.retain(|d| d != &header.from);
             if g.grantee_devices.is_empty() {
                 g.revoked = true;
+                grant_revoked_session = Some(g.session.clone());
+                self.state()
+                    .session_grants
+                    .entry(g.session.clone())
+                    .or_default()
+                    .remove(grant);
+                self.persist_session_grants_fallback().await;
+                self.mark_received_revoked(grant.clone()).await;
             }
             self.inner.store.put_grant(&g).await?;
+        }
+        self.cleanup_closed_grant(grant, Some(&header.from)).await;
+        if let Some(local_sid) = grant_revoked_session {
+            self.stop_session_if_no_grants(&local_sid).await;
         }
         let mut gone = BTreeSet::new();
         gone.insert(header.from.clone());
         self.prune_revoked_peer_routes(&gone).await;
         self.refresh_sessions_view().await;
-        self.bump();
+
+        let bell =
+            build_session_closed_doorbell(opened, body, &peer_display, &session_title, self.now());
+        self.ring_session_closed_notice(&affected_endpoints, &peer_display, &session_title, bell)
+            .await;
         Ok(())
     }
 
@@ -463,54 +794,50 @@ impl Engine {
                 .or_default()
                 .remove(grant);
             self.persist_session_grants_fallback().await;
-            self.stop_orphaned_grantee_session(&session).await;
+            self.stop_session_if_no_grants(&session).await;
         }
     }
 
     /// Stops a grantee-only paired session once no active grant uses it.
     pub(crate) async fn stop_orphaned_grantee_session(&self, session: &SharedSessionId) {
-        let Ok(Some(mut record)) = self.inner.store.get_shared_session(session).await else {
+        let Ok(Some(record)) = self.inner.store.get_shared_session(session).await else {
             return;
         };
         if !record.is_grantee || record.stopped {
             return;
         }
-        if !self.grants_for_session(session).await.is_empty() {
-            return;
-        }
-        record.stopped = true;
-        let _ = self.inner.store.put_shared_session(&record).await;
-        match self.inner.directory.stop_session(session).await {
-            Ok(()) | Err(DirectoryError::NotFound(_) | DirectoryError::NotImplemented(_)) => {}
-            Err(_) => {
-                self.state().pending_server_stops.insert(session.clone());
-                self.persist_pending_server_stops().await;
-            }
-        }
+        self.stop_session_if_no_grants(session).await;
     }
 
     /// Grantee "Disconnect": tell the owner to drop this device's route, then forget locally.
+    /// Returns `true` when the `Control::SessionDisconnect` envelope was queued/sent to the owner.
     pub(crate) async fn disconnect_received(
         &self,
         record: &ReceivedShareRecord,
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
         let local = self.inner.store.grant(&record.grant).await?;
+        let local_session_id = local
+            .as_ref()
+            .map_or_else(|| record.session.clone(), |g| g.session.clone());
+        let body = EnvelopeBody {
+            thread: self.inner.ids.thread(),
+            task: self.inner.ids.task(),
+            seq: 0,
+            hops: 0,
+            target: Some(record.session.clone()),
+            binding_generation: 0,
+            kind: BodyKind::Control(Control::SessionDisconnect {
+                grant: record.grant.clone(),
+                session: local_session_id,
+            }),
+        };
+        let notified = self
+            .send_body(&record.owner, &record.grant, body, false)
+            .await
+            .is_ok();
+        self.cleanup_closed_grant(&record.grant, Some(&record.owner))
+            .await;
         if let Some(g) = &local {
-            let body = EnvelopeBody {
-                thread: self.inner.ids.thread(),
-                task: self.inner.ids.task(),
-                seq: 0,
-                hops: 0,
-                target: Some(record.session.clone()),
-                binding_generation: 0,
-                kind: BodyKind::Control(Control::SessionDisconnect {
-                    grant: record.grant.clone(),
-                    session: g.session.clone(),
-                }),
-            };
-            let _ = self
-                .send_body(&record.owner, &record.grant, body, false)
-                .await;
             let _ = self.inner.store.revoke_grant(&record.grant).await;
             self.state()
                 .session_grants
@@ -520,11 +847,13 @@ impl Engine {
             self.persist_session_grants_fallback().await;
             self.stop_orphaned_grantee_session(&g.session).await;
         }
+        self.state().pending_pairs.remove(&record.share);
+        self.forget_pending_redeem(&record.share).await;
         self.mark_received_revoked(record.grant.clone()).await;
         self.inner
             .store
             .delete_received_share_by_grant(&record.grant)
             .await?;
-        Ok(())
+        Ok(notified)
     }
 }

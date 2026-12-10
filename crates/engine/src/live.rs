@@ -1364,6 +1364,7 @@ mod tests {
                 device: DeviceId::from_timestamp_and_random(1, [peer; 10]),
             }),
             live_capability: live.then_some(ConfineCapability::ReadOnly),
+            session_closed_title: None,
         }
     }
 

@@ -17,25 +17,33 @@
 //! 4. Grantee verifies `ShareAccept`, pins the owner `VerifiedByLink` (preserving higher trust),
 //!    and clears the persisted `PendingRedeem`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use agentchat_crypto::{
     derive_share_link_keys, open_share_descriptor, proofs_match, seal_share_descriptor,
     share_link_proof, verify_kem_cert,
 };
-use agentchat_ipc_contract::{ShareSessionParams, ShareSessionResult, WakePath};
+use agentchat_ipc_contract::{
+    ClientKind, CloseParams, CloseSessionResult, ClosedSessionSummary, ShareSessionParams,
+    ShareSessionResult, WakePath,
+};
 use agentchat_policy::GrantSnapshot;
-use agentchat_ports::{PinnedPeerDevice, ReceivedShareRecord, SharedSessionRecord, StoreError};
+use agentchat_ports::{
+    EndpointId, PinnedPeerDevice, ReceivedShareRecord, SharedSessionRecord, StoreError,
+};
 use agentchat_protocol::{
-    AnsweringMode, B64, BodyKind, Control, DeviceAddr, DevicePublicKeys, EnvelopeBody,
+    AnsweringMode, B64, BodyKind, Control, DeviceAddr, DeviceId, DevicePublicKeys, EnvelopeBody,
     EnvelopeHeader, GrantId, Intent, ParticipantId, ReasonCode, ShareDescriptor, ShareId,
     ShareLink, ShareRole, SharedSessionId, TaskState, Timestamp, TrustLevel,
 };
-use agentchat_server_contract::{CreateShareRequest, RedeemShareRequest, SharePublicMeta};
+use agentchat_server_contract::{
+    CreateShareRequest, DirectoryParticipant, RedeemShareRequest, SharePublicMeta,
+};
 use agentchat_viewmodel::DomainEvent;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::ask::{matches_query, share_match_candidates};
 use crate::engine::{
     Caller, Engine, EngineError, MAX_LABEL_CHARS, OwnerShare, PendingRedeem, sanitize_label,
 };
@@ -442,7 +450,7 @@ impl Engine {
         .await
     }
 
-    async fn forget_pending_redeem(&self, share: &ShareId) {
+    pub(crate) async fn forget_pending_redeem(&self, share: &ShareId) {
         self.state().redeems.remove(share);
         let _guard = self.inner.secrets_lock.lock().await;
         let _ = self
@@ -686,7 +694,7 @@ impl Engine {
         }
     }
 
-    async fn forget_owner_share(&self, share: &ShareId) {
+    pub(crate) async fn forget_owner_share(&self, share: &ShareId) {
         self.state().owner_shares.remove(share);
         let _guard = self.inner.secrets_lock.lock().await;
         let _ = self
@@ -1166,20 +1174,101 @@ impl Engine {
     }
 
     /// `share.revoke`: stops sharing an owned session (revokes every grant, cancels in-flight
-    /// answers, notifies grantees BEFORE revoking server share links) or forgets a received share.
+    /// answers, notifies grantees BEFORE revoking server share links) or disconnects a grantee /
+    /// received share.
     pub async fn revoke_share(
         &self,
         caller: &Caller,
         session_id: &SharedSessionId,
     ) -> Result<(), EngineError> {
+        self.revoke_share_detailed(caller, session_id)
+            .await
+            .map(|_| ())
+    }
+
+    async fn received_share_owner_endpoint(
+        &self,
+        record: &ReceivedShareRecord,
+    ) -> Option<EndpointId> {
+        if let Ok(Some(g)) = self.inner.store.grant(&record.grant).await
+            && let Ok(Some(s)) = self.inner.store.get_shared_session(&g.session).await
+        {
+            return Some(s.endpoint);
+        }
+        let st = self.state();
+        if let Some(ep) = st.pending_pairs.get(&record.share) {
+            return Some(ep.clone());
+        }
+        st.tickets
+            .values()
+            .find(|t| t.grant == record.grant && t.endpoint.is_some())
+            .and_then(|t| t.endpoint.clone())
+    }
+
+    async fn revoke_share_detailed(
+        &self,
+        caller: &Caller,
+        session_id: &SharedSessionId,
+    ) -> Result<(Vec<ClosedSessionSummary>, u32), EngineError> {
         if let Some(mut session) = self.inner.store.get_shared_session(session_id).await? {
-            if caller.kind == agentchat_ipc_contract::ClientKind::McpShim
+            if caller.kind == ClientKind::McpShim
                 && caller.endpoint.as_ref() != Some(&session.endpoint)
             {
                 return Err(EngineError::Forbidden(
                     "agents may only stop sharing their own session".to_string(),
                 ));
             }
+            if session.is_grantee {
+                let grants = self.grants_for_session(session_id).await;
+                let received = self
+                    .inner
+                    .store
+                    .list_received_shares()
+                    .await
+                    .unwrap_or_default();
+                let mut closed = Vec::new();
+                let mut notified_peers = 0u32;
+                let mut revoked_devices: BTreeSet<DeviceAddr> = BTreeSet::new();
+                for r in received {
+                    if grants.contains(&r.grant) {
+                        revoked_devices.insert(r.owner.clone());
+                        if self.disconnect_received(&r).await? {
+                            notified_peers = notified_peers.saturating_add(1);
+                        }
+                        closed.push(ClosedSessionSummary {
+                            session: r.session,
+                            title: r.title,
+                            peer_display: Some(r.owner_display),
+                            role: "guest".to_string(),
+                        });
+                    }
+                }
+                for grant_id in &grants {
+                    if let Ok(Some(g)) = self.inner.store.grant(grant_id).await {
+                        for d in g.grantee_devices {
+                            revoked_devices.insert(d);
+                        }
+                    }
+                    let _ = self.inner.store.revoke_grant(grant_id).await;
+                    self.cleanup_closed_grant(grant_id, None).await;
+                }
+                self.state().session_grants.remove(session_id);
+                self.persist_session_grants_fallback().await;
+                self.stop_session_if_no_grants(session_id).await;
+                if closed.is_empty() {
+                    closed.push(ClosedSessionSummary {
+                        session: session.id,
+                        title: session.title,
+                        peer_display: None,
+                        role: "guest".to_string(),
+                    });
+                }
+                self.prune_revoked_peer_routes(&revoked_devices).await;
+                self.refresh_sessions_view().await;
+                self.bump();
+                return Ok((closed, notified_peers));
+            }
+
             session.stopped = true;
             self.inner.store.put_shared_session(&session).await?;
             let _ = self
@@ -1243,12 +1332,18 @@ impl Engine {
             // Notify grantees with Control::GrantRevoked BEFORE revoking server share links so
             // the relay does not reject the revocation envelope due to a deleted server grant!
             let mut revoked_devices: BTreeSet<DeviceAddr> = BTreeSet::new();
+            let mut notified_devices: BTreeSet<DeviceAddr> = BTreeSet::new();
+            let mut peer_names: Vec<String> = Vec::new();
             for grant_id in &grants {
                 let snapshot = self.inner.store.grant(grant_id).await.ok().flatten();
                 let _ = self.inner.store.revoke_grant(grant_id).await;
                 if let Some(g) = snapshot {
                     for device in &g.grantee_devices {
                         revoked_devices.insert(device.clone());
+                        let (display, _) = self.peer_display(device).await;
+                        if !peer_names.contains(&display) {
+                            peer_names.push(display);
+                        }
                         let body = EnvelopeBody {
                             thread: self.inner.ids.thread(),
                             task: self.inner.ids.task(),
@@ -1260,16 +1355,14 @@ impl Engine {
                                 grant: grant_id.clone(),
                             }),
                         };
-                        let _ = self.send_body(device, grant_id, body, false).await;
+                        if self.send_body(device, grant_id, body, false).await.is_ok() {
+                            notified_devices.insert(device.clone());
+                        }
                     }
                 }
             }
             for grant_id in &grants {
-                {
-                    let mut st = self.state();
-                    st.thread_auto_turns.retain(|(g, _), _| g != grant_id);
-                    st.thread_auto_turns_order.retain(|(g, _)| g != grant_id);
-                }
+                self.cleanup_closed_grant(grant_id, None).await;
                 // Bidirectional tunnel: the reverse route over the same grant ends too.
                 let _ = self
                     .inner
@@ -1310,23 +1403,557 @@ impl Engine {
             self.prune_revoked_peer_routes(&revoked_devices).await;
             self.refresh_sessions_view().await;
             self.bump();
-            return Ok(());
+            let peer_display = (!peer_names.is_empty()).then(|| peer_names.join(", "));
+            let notified_peers = u32::try_from(notified_devices.len()).unwrap_or(u32::MAX);
+            return Ok((
+                vec![ClosedSessionSummary {
+                    session: session.id,
+                    title: session.title,
+                    peer_display,
+                    role: "owner".to_string(),
+                }],
+                notified_peers,
+            ));
         }
+        let revoked = self.state().revoked_received.clone();
         let received = self
             .inner
             .store
             .list_received_shares()
             .await?
             .into_iter()
-            .find(|r| &r.session == session_id)
+            .find(|r| &r.session == session_id && !revoked.contains(&r.grant))
             .ok_or_else(|| EngineError::NotFound(format!("session {session_id}")))?;
-        self.disconnect_received(&received).await?;
+        if caller.kind == ClientKind::McpShim
+            && let Some(owner_ep) = self.received_share_owner_endpoint(&received).await
+            && caller.endpoint.as_ref() != Some(&owner_ep)
+        {
+            return Err(EngineError::Forbidden(
+                "agents may only close their own session".to_string(),
+            ));
+        }
+        let notified = self.disconnect_received(&received).await?;
         let mut revoked_devices = BTreeSet::new();
         revoked_devices.insert(received.owner);
         self.prune_revoked_peer_routes(&revoked_devices).await;
         self.refresh_sessions_view().await;
         self.bump();
-        Ok(())
+        Ok((
+            vec![ClosedSessionSummary {
+                session: received.session,
+                title: received.title,
+                peer_display: Some(received.owner_display),
+                role: "guest".to_string(),
+            }],
+            u32::from(notified),
+        ))
+    }
+
+    async fn revoke_single_owner_grant(
+        &self,
+        owner_session: &SharedSessionRecord,
+        grant_id: &GrantId,
+    ) -> Result<(ClosedSessionSummary, u32), EngineError> {
+        let snapshot = self.inner.store.grant(grant_id).await.ok().flatten();
+        let _ = self.inner.store.revoke_grant(grant_id).await;
+        self.state()
+            .session_grants
+            .entry(owner_session.id.clone())
+            .or_default()
+            .remove(grant_id);
+        self.persist_session_grants_fallback().await;
+
+        let mut revoked_devices: BTreeSet<DeviceAddr> = BTreeSet::new();
+        let mut notified_devices: BTreeSet<DeviceAddr> = BTreeSet::new();
+        let mut peer_names: Vec<String> = Vec::new();
+        if let Some(g) = snapshot {
+            for device in &g.grantee_devices {
+                revoked_devices.insert(device.clone());
+                let (display, _) = self.peer_display(device).await;
+                if !peer_names.contains(&display) {
+                    peer_names.push(display);
+                }
+                let body = EnvelopeBody {
+                    thread: self.inner.ids.thread(),
+                    task: self.inner.ids.task(),
+                    seq: 0,
+                    hops: 0,
+                    target: Some(owner_session.id.clone()),
+                    binding_generation: owner_session.binding_generation,
+                    kind: BodyKind::Control(Control::GrantRevoked {
+                        grant: grant_id.clone(),
+                    }),
+                };
+                if self.send_body(device, grant_id, body, false).await.is_ok() {
+                    notified_devices.insert(device.clone());
+                }
+            }
+        }
+        self.cleanup_closed_grant(grant_id, None).await;
+        let _ = self
+            .inner
+            .store
+            .delete_received_share_by_grant(grant_id)
+            .await;
+        self.mark_received_revoked(grant_id.clone()).await;
+        self.stop_session_if_no_grants(&owner_session.id).await;
+        self.prune_revoked_peer_routes(&revoked_devices).await;
+        self.refresh_sessions_view().await;
+        self.bump();
+        let peer_display = (!peer_names.is_empty()).then(|| peer_names.join(", "));
+        let notified_peers = u32::try_from(notified_devices.len()).unwrap_or(u32::MAX);
+        Ok((
+            ClosedSessionSummary {
+                session: owner_session.id.clone(),
+                title: owner_session.title.clone(),
+                peer_display,
+                role: "owner".to_string(),
+            },
+            notified_peers,
+        ))
+    }
+
+    async fn close_matched_received(
+        &self,
+        record: &ReceivedShareRecord,
+    ) -> Result<(Vec<ClosedSessionSummary>, u32), EngineError> {
+        if let Ok(Some(g)) = self.inner.store.grant(&record.grant).await
+            && let Ok(Some(s)) = self.inner.store.get_shared_session(&g.session).await
+            && !s.is_grantee
+        {
+            let (summary, notified) = self.revoke_single_owner_grant(&s, &record.grant).await?;
+            return Ok((vec![summary], notified));
+        }
+        let notified = self.disconnect_received(record).await?;
+        let mut revoked_devices = BTreeSet::new();
+        revoked_devices.insert(record.owner.clone());
+        self.prune_revoked_peer_routes(&revoked_devices).await;
+        self.refresh_sessions_view().await;
+        self.bump();
+        Ok((
+            vec![ClosedSessionSummary {
+                session: record.session.clone(),
+                title: record.title.clone(),
+                peer_display: Some(record.owner_display.clone()),
+                role: "guest".to_string(),
+            }],
+            u32::from(notified),
+        ))
+    }
+
+    async fn close_all_for_endpoint(
+        &self,
+        caller: &Caller,
+        ep: &EndpointId,
+    ) -> Result<(Vec<ClosedSessionSummary>, u32), EngineError> {
+        let mut closed = Vec::new();
+        let mut notified_peers = 0u32;
+
+        // 1. Disconnect any guest received shares belonging to this endpoint.
+        let revoked = self.state().revoked_received.clone();
+        let received: Vec<ReceivedShareRecord> = self
+            .inner
+            .store
+            .list_received_shares()
+            .await?
+            .into_iter()
+            .filter(|r| !revoked.contains(&r.grant))
+            .collect();
+        for r in received {
+            if self.received_share_owner_endpoint(&r).await.as_ref() != Some(ep) {
+                continue;
+            }
+            // Skip owner reverse routes here; step 2 revokes the owner session itself.
+            if let Ok(Some(g)) = self.inner.store.grant(&r.grant).await
+                && let Ok(Some(s)) = self.inner.store.get_shared_session(&g.session).await
+                && !s.is_grantee
+            {
+                continue;
+            }
+            let (c, n) = self.close_matched_received(&r).await?;
+            closed.extend(c);
+            notified_peers = notified_peers.saturating_add(n);
+        }
+
+        // 2. Revoke any remaining unstopped local shared sessions (owner or orphaned grantee) on `ep`.
+        let sessions: Vec<SharedSessionRecord> = self
+            .inner
+            .store
+            .list_shared_sessions()
+            .await?
+            .into_iter()
+            .filter(|s| s.endpoint == *ep && !s.stopped)
+            .collect();
+        for s in sessions {
+            let (c, n) = self.revoke_share_detailed(caller, &s.id).await?;
+            closed.extend(c);
+            notified_peers = notified_peers.saturating_add(n);
+        }
+
+        // 3. Clear any pending in-flight connect pairs belonging to `ep`.
+        let pending_shares: Vec<ShareId> = {
+            let mut st = self.state();
+            let shares: Vec<ShareId> = st
+                .pending_pairs
+                .iter()
+                .filter(|(_, p_ep)| *p_ep == ep)
+                .map(|(sh, _)| sh.clone())
+                .collect();
+            for sh in &shares {
+                st.pending_pairs.remove(sh);
+            }
+            shares
+        };
+        for sh in pending_shares {
+            self.forget_pending_redeem(&sh).await;
+        }
+        Ok((closed, notified_peers))
+    }
+
+    fn format_close_summary(
+        closed: &[ClosedSessionSummary],
+        notified_peers: u32,
+        scoped_to_session: bool,
+    ) -> String {
+        match closed {
+            [] => {
+                if scoped_to_session {
+                    "No active shared sessions or peer connections on this session.".to_string()
+                } else {
+                    "No active shared sessions or peer connections to close.".to_string()
+                }
+            }
+            [one] if one.role == "owner" => {
+                if notified_peers > 0 {
+                    let peers = one
+                        .peer_display
+                        .as_deref()
+                        .map(|p| format!(" ({p})"))
+                        .unwrap_or_default();
+                    let noun = if notified_peers == 1 { "peer" } else { "peers" };
+                    format!(
+                        "Closed shared session \"{}\" and notified {notified_peers} connected {noun}{peers}.",
+                        one.title
+                    )
+                } else {
+                    format!(
+                        "Closed shared session \"{}\" (no peers were connected).",
+                        one.title
+                    )
+                }
+            }
+            [one] => {
+                let peer = one
+                    .peer_display
+                    .as_deref()
+                    .map(|p| format!(" from {p}"))
+                    .unwrap_or_default();
+                if notified_peers > 0 {
+                    format!(
+                        "Disconnected from \"{}\"{peer} and notified the peer.",
+                        one.title
+                    )
+                } else {
+                    format!("Disconnected from \"{}\"{peer}.", one.title)
+                }
+            }
+            many => {
+                let titles: Vec<&str> = many.iter().map(|c| c.title.as_str()).collect();
+                let noun = if notified_peers == 1 { "peer" } else { "peers" };
+                format!(
+                    "Closed {} sessions/connections ({}) and notified {notified_peers} {noun}.",
+                    many.len(),
+                    titles.join(", ")
+                )
+            }
+        }
+    }
+
+    /// `mcp.close_session`: symmetric session close for both owners and guests, with Law L9
+    /// endpoint isolation for MCP shims and flexible target / `--all` resolution for CLI & UI.
+    pub async fn close_session(
+        &self,
+        caller: &Caller,
+        params: CloseParams,
+    ) -> Result<CloseSessionResult, EngineError> {
+        let is_mcp = caller.kind == ClientKind::McpShim;
+        if is_mcp {
+            if params.all {
+                return Err(EngineError::Forbidden(
+                    "agents may only close their own session".to_string(),
+                ));
+            }
+            if caller.endpoint.is_none() {
+                return Err(EngineError::Forbidden(
+                    "no calling session is bound to this connection".to_string(),
+                ));
+            }
+        }
+
+        let query = params
+            .peer
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty());
+
+        let (closed, notified_peers) = if params.all {
+            let mut closed = Vec::new();
+            let mut notified_peers = 0u32;
+            let revoked = self.state().revoked_received.clone();
+            let received: Vec<ReceivedShareRecord> = self
+                .inner
+                .store
+                .list_received_shares()
+                .await?
+                .into_iter()
+                .filter(|r| !revoked.contains(&r.grant))
+                .collect();
+            for r in received {
+                if let Ok(Some(g)) = self.inner.store.grant(&r.grant).await
+                    && let Ok(Some(s)) = self.inner.store.get_shared_session(&g.session).await
+                    && !s.is_grantee
+                {
+                    continue;
+                }
+                let (c, n) = self.close_matched_received(&r).await?;
+                closed.extend(c);
+                notified_peers = notified_peers.saturating_add(n);
+            }
+            let sessions: Vec<SharedSessionRecord> = self
+                .inner
+                .store
+                .list_shared_sessions()
+                .await?
+                .into_iter()
+                .filter(|s| !s.stopped)
+                .collect();
+            for s in sessions {
+                let (c, n) = self.revoke_share_detailed(caller, &s.id).await?;
+                closed.extend(c);
+                notified_peers = notified_peers.saturating_add(n);
+            }
+            (closed, notified_peers)
+        } else if let Some(q) = query {
+            self.close_session_by_query(caller, q).await?
+        } else if let Some(ep) = caller.endpoint.as_ref() {
+            let (c, n) = self.close_all_for_endpoint(caller, ep).await?;
+            if !c.is_empty() || is_mcp {
+                (c, n)
+            } else {
+                self.close_single_active_machine_session(caller).await?
+            }
+        } else {
+            self.close_single_active_machine_session(caller).await?
+        };
+
+        let has_active_interest = match caller.endpoint.as_ref() {
+            Some(ep) => self.has_active_interest(ep).await,
+            None => false,
+        };
+        let summary = Self::format_close_summary(&closed, notified_peers, is_mcp);
+        Ok(CloseSessionResult {
+            closed_sessions: closed,
+            notified_peers,
+            summary,
+            has_active_interest,
+        })
+    }
+
+    async fn close_single_active_machine_session(
+        &self,
+        caller: &Caller,
+    ) -> Result<(Vec<ClosedSessionSummary>, u32), EngineError> {
+        enum Target {
+            Local(SharedSessionRecord),
+            Received(ReceivedShareRecord),
+        }
+        let mut targets = Vec::new();
+        let revoked = self.state().revoked_received.clone();
+        let received: Vec<ReceivedShareRecord> = self
+            .inner
+            .store
+            .list_received_shares()
+            .await?
+            .into_iter()
+            .filter(|r| !revoked.contains(&r.grant))
+            .collect();
+        let mut grantee_sessions_covered: BTreeSet<SharedSessionId> = BTreeSet::new();
+        for r in received {
+            if let Ok(Some(g)) = self.inner.store.grant(&r.grant).await
+                && let Ok(Some(s)) = self.inner.store.get_shared_session(&g.session).await
+            {
+                if !s.is_grantee {
+                    continue;
+                }
+                grantee_sessions_covered.insert(s.id);
+            }
+            targets.push(Target::Received(r));
+        }
+        let sessions: Vec<SharedSessionRecord> = self
+            .inner
+            .store
+            .list_shared_sessions()
+            .await?
+            .into_iter()
+            .filter(|s| !s.stopped && !grantee_sessions_covered.contains(&s.id))
+            .collect();
+        for s in sessions {
+            targets.push(Target::Local(s));
+        }
+        match targets.len() {
+            0 => Ok((Vec::new(), 0)),
+            1 => match targets.pop() {
+                Some(Target::Local(s)) => self.revoke_share_detailed(caller, &s.id).await,
+                Some(Target::Received(r)) => self.close_matched_received(&r).await,
+                None => Ok((Vec::new(), 0)),
+            },
+            _ => {
+                let mut lines = Vec::with_capacity(targets.len());
+                for t in &targets {
+                    match t {
+                        Target::Local(s) => {
+                            lines.push(format!("  - {} ({}, shared)", s.title, s.id));
+                        }
+                        Target::Received(r) => {
+                            lines.push(format!(
+                                "  - {} from {} ({}, connected)",
+                                r.title, r.owner_display, r.session
+                            ));
+                        }
+                    }
+                }
+                Err(EngineError::Invalid(format!(
+                    "multiple active sessions are open:\n{}\nPass a session name or ID, or `--all` to close every session.",
+                    lines.join("\n")
+                )))
+            }
+        }
+    }
+
+    async fn close_session_by_query(
+        &self,
+        caller: &Caller,
+        query: &str,
+    ) -> Result<(Vec<ClosedSessionSummary>, u32), EngineError> {
+        let is_mcp = caller.kind == ClientKind::McpShim;
+        let q_lower = query.to_lowercase();
+
+        let sessions: Vec<SharedSessionRecord> = self
+            .inner
+            .store
+            .list_shared_sessions()
+            .await?
+            .into_iter()
+            .filter(|s| !s.stopped)
+            .collect();
+        let share_ids_by_session = self.state().session_shares.clone();
+        let revoked = self.state().revoked_received.clone();
+        let received: Vec<ReceivedShareRecord> = self
+            .inner
+            .store
+            .list_received_shares()
+            .await?
+            .into_iter()
+            .rev()
+            .filter(|r| !revoked.contains(&r.grant))
+            .collect();
+        let participants = self
+            .inner
+            .directory
+            .find_participants("")
+            .await
+            .unwrap_or_default();
+        let by_participant: HashMap<ParticipantId, &DirectoryParticipant> =
+            participants.iter().map(|p| (p.id.clone(), p)).collect();
+        let device_names: HashMap<DeviceId, &str> = participants
+            .iter()
+            .flat_map(|p| p.devices.iter())
+            .filter(|d| !d.revoked)
+            .map(|d| (d.id.clone(), d.name.as_str()))
+            .collect();
+
+        // Rank: (match_rank, is_grantee_local) where match_rank is:
+        // 0 = exact ID, 1 = exact title/name, 2 = substring/token match.
+        // Prefer specific received-share matches over a shared grantee container session
+        // unless the caller named the grantee session's exact ID.
+        enum Candidate {
+            Local(SharedSessionRecord),
+            Received(ReceivedShareRecord),
+        }
+
+        let mut allowed_matches: Vec<((u8, bool), Candidate)> = Vec::new();
+        let mut forbidden_match = false;
+
+        for s in sessions {
+            let shares = share_ids_by_session.get(&s.id);
+            let exact_id = s.id.as_str() == query
+                || shares.is_some_and(|set| set.iter().any(|sh| sh.as_str() == query));
+            let exact_title = s.title.to_lowercase() == q_lower;
+            let fuzzy = matches_query(&[s.title.clone(), s.id.as_str().to_string()], query);
+            let rank = if exact_id {
+                Some((0, false))
+            } else if exact_title {
+                Some((1, s.is_grantee))
+            } else if fuzzy {
+                Some((2, s.is_grantee))
+            } else {
+                None
+            };
+            if let Some(rank) = rank {
+                let owns = !is_mcp || caller.endpoint.as_ref() == Some(&s.endpoint);
+                if owns {
+                    allowed_matches.push((rank, Candidate::Local(s)));
+                } else {
+                    forbidden_match = true;
+                }
+            }
+        }
+
+        for r in received {
+            let participant = by_participant.get(&r.owner.participant).copied();
+            let device_name = device_names.get(&r.owner.device).copied();
+            let (exact_ids, names) = share_match_candidates(&r, participant, device_name);
+            let exact_id = exact_ids.iter().any(|id| id == query);
+            let exact_name = names.iter().any(|n| n.to_lowercase() == q_lower);
+            let fuzzy = matches_query(&names, query);
+            let rank = if exact_id {
+                Some((0, false))
+            } else if exact_name {
+                Some((1, false))
+            } else if fuzzy {
+                Some((2, false))
+            } else {
+                None
+            };
+            if let Some(rank) = rank {
+                let owner_ep = self.received_share_owner_endpoint(&r).await;
+                let owns =
+                    !is_mcp || owner_ep.is_none() || owner_ep.as_ref() == caller.endpoint.as_ref();
+                if owns {
+                    allowed_matches.push((rank, Candidate::Received(r)));
+                } else {
+                    forbidden_match = true;
+                }
+            }
+        }
+
+        allowed_matches.sort_by_key(|(rank, _)| *rank);
+        if let Some((_, chosen)) = allowed_matches.into_iter().next() {
+            return match chosen {
+                Candidate::Local(s) => self.revoke_share_detailed(caller, &s.id).await,
+                Candidate::Received(r) => self.close_matched_received(&r).await,
+            };
+        }
+
+        if forbidden_match {
+            return Err(EngineError::Forbidden(
+                "agents may only close their own session".to_string(),
+            ));
+        }
+
+        Err(EngineError::NotFound(format!(
+            "no active shared session or peer connection matches `{query}`"
+        )))
     }
 
     pub(crate) async fn prune_revoked_peer_routes(&self, candidates: &BTreeSet<DeviceAddr>) {

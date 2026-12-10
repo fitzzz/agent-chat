@@ -36,16 +36,13 @@ pub const CEILING: [Capability; 5] = [
 ];
 
 /// Non-secret variables the `paseo` CLI may see.
-const CLI_ENV: [&str; 9] = [
+const CLI_ENV: [&str; 6] = [
     "PATH",
     "HOME",
     "USERPROFILE",
     "APPDATA",
     "LANG",
     "XDG_CONFIG_HOME",
-    "XDG_RUNTIME_DIR",
-    "WAYLAND_DISPLAY",
-    "DISPLAY",
 ];
 
 /// Prefers the bundled headless CLI wrapper (`<appdir>/resources/bin/paseo`) when the configured

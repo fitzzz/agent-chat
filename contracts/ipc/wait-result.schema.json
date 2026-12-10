@@ -130,6 +130,11 @@
           "const": "action_approved",
           "description": "The owner approved a parked action escalation; the agent may proceed with it.",
           "type": "string"
+        },
+        {
+          "const": "session_closed",
+          "description": "The remote peer closed or disconnected the shared session.",
+          "type": "string"
         }
       ]
     },

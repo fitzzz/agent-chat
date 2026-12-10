@@ -277,6 +277,7 @@ const ALL_METHODS: &[IpcMethod] = &[
     IpcMethod::ShareOpen,
     IpcMethod::ShareRevoke,
     IpcMethod::ShareSetMode,
+    IpcMethod::McpCloseSession,
     IpcMethod::ApprovalDecide,
     IpcMethod::PluginTrust,
     IpcMethod::SetupSetServer,
@@ -975,5 +976,164 @@ async fn agents_and_hooks_cannot_change_action_policies_over_ipc_but_humans_can(
     assert!(
         resp.error.is_some(),
         "no repository is bound to this test session"
+    );
+}
+
+#[tokio::test]
+async fn mcp_close_session_enforces_law_l9_and_cli_close_targets() {
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    // Register a second local endpoint (Agent B) on the same daemon so we can verify Law L9 isolation.
+    let ep_a = alice.endpoint.clone();
+    let ep_b = agentchat_ports::EndpointId("ep_alice_other".into());
+    const PID_A: u32 = 5100;
+    const PID_B: u32 = 5200;
+    alice
+        .endpoints
+        .pid_bindings
+        .lock()
+        .unwrap()
+        .insert(Pid(PID_A), ep_a.clone());
+    alice
+        .endpoints
+        .pid_bindings
+        .lock()
+        .unwrap()
+        .insert(Pid(PID_B), ep_b.clone());
+    let cookie = IpcCookie::from_bytes([0x6b; 32]);
+    let hex = cookie.to_hex().to_string();
+    let server = IpcServer::new(alice.engine.clone(), cookie);
+
+    // Agent A shares a session on ep_a.
+    let mut shim_a = connect(&server, peer(PID_A));
+    assert!(
+        shim_a
+            .call(
+                "daemon.hello",
+                hello(ClientKind::McpShim, false, &hex, None)
+            )
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+    let share_a = shim_a
+        .call("mcp.share_session", json!({"title": "alpha-secret"}))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let sid_a = share_a["session"].as_str().unwrap().to_string();
+
+    // Agent B (different endpoint ep_b) MUST NOT be able to close Agent A's share by title, ID, or `--all`.
+    let mut shim_b = connect(&server, peer(PID_B));
+    assert!(
+        shim_b
+            .call(
+                "daemon.hello",
+                hello(ClientKind::McpShim, false, &hex, None)
+            )
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+    let err_title = shim_b
+        .call("mcp.close_session", json!({"peer": "alpha-secret"}))
+        .await
+        .unwrap()
+        .error
+        .expect("Agent B cannot close Agent A's share by title");
+    assert_eq!(err_title.code, -32001);
+
+    let err_id = shim_b
+        .call("mcp.close_session", json!({"peer": sid_a}))
+        .await
+        .unwrap()
+        .error
+        .expect("Agent B cannot close Agent A's share by session id");
+    assert_eq!(err_id.code, -32001);
+
+    let err_all = shim_b
+        .call("mcp.close_session", json!({"all": true}))
+        .await
+        .unwrap()
+        .error
+        .expect("MCP shim cannot pass all=true");
+    assert_eq!(err_all.code, -32001);
+
+    // Agent B calling `close_session {}` closes zero sessions and leaves Agent A untouched!
+    let ok_empty = shim_b
+        .call("mcp.close_session", json!({}))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert!(
+        ok_empty["closed_sessions"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+    assert!(
+        !alice
+            .store
+            .list_shared_sessions()
+            .await
+            .unwrap()
+            .iter()
+            .find(|s| s.id.as_str() == sid_a)
+            .unwrap()
+            .stopped,
+        "Agent A's share must remain active"
+    );
+
+    // Unbound CLI (PID not mapped to any endpoint) closes the single active session with empty args.
+    let mut cli = connect(&server, peer(9999));
+    assert!(
+        cli.call("daemon.hello", hello(ClientKind::Cli, false, &hex, None))
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+    let cli_closed = cli
+        .call("mcp.close_session", json!({}))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(cli_closed["closed_sessions"].as_array().unwrap().len(), 1);
+    assert!(
+        alice
+            .store
+            .list_shared_sessions()
+            .await
+            .unwrap()
+            .iter()
+            .all(|s| s.stopped)
+    );
+
+    // Re-share via Agent A and verify CLI `--all` closes it cleanly too.
+    let _ = shim_a
+        .call("mcp.share_session", json!({"title": "beta-work"}))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let cli_all = cli
+        .call("mcp.close_session", json!({"all": true}))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(cli_all["closed_sessions"].as_array().unwrap().len(), 1);
+    assert!(
+        alice
+            .store
+            .list_shared_sessions()
+            .await
+            .unwrap()
+            .iter()
+            .all(|s| s.stopped)
     );
 }

@@ -49,7 +49,7 @@ export type HoldReason = "intent_requires_owner" | "sensitive_content" | "needs_
 
 export type OwnerDecision = "approve_live" | "approve_side_helper" | "approve_shared_files" | "send_edited_reply" | "decline" | "allow_action_once" | "allow_action_for_turn" | "allow_action_for_session";
 
-export type DoorbellKind = "reply_ready" | "approved_request" | "note_available" | "live_question" | "action_approved";
+export type DoorbellKind = "reply_ready" | "approved_request" | "note_available" | "live_question" | "action_approved" | "session_closed";
 
 export type HarnessKind = "agy" | "claude" | "codex";
 
