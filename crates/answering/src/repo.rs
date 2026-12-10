@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use agentchat_policy::confine::is_self_protected_path;
+use agentchat_policy::confine::{is_read_protected_path, is_self_protected_path};
 use agentchat_ports::{AnswerError, GrepMatch, RepoFile, RepoReader};
 use agentchat_protocol::{ActionPolicy, AnsweringMode, RepoPolicy};
 use agentchat_scanner::{PathPolicy, Scanner};
@@ -320,7 +320,6 @@ impl FsRepoInner {
             || raw.starts_with('~')
             || raw.starts_with('$')
             || raw.starts_with("%")
-            || is_self_protected_path(raw)
         {
             return false;
         }
@@ -376,9 +375,12 @@ impl FsRepoInner {
             // The workspace root itself (e.g. `LS .`): allowed for listing.
             return true;
         }
-        !(self.fence.path_is_denied(&rel)
-            || is_self_protected_path(&rel)
-            || is_self_protected_path(&full.to_string_lossy()))
+        if self.fence.path_is_denied(&rel) || is_read_protected_path(&rel) {
+            return false;
+        }
+        // Only check ancestor components outside the repo root for self-protection so a workspace
+        // nested inside a user home never blocks repo-local `.codex/skills/...` reads.
+        !is_self_protected_path(&self.root.to_string_lossy())
     }
 
     fn remaining_budget(&self) -> u64 {
@@ -860,6 +862,14 @@ pub(crate) mod tests {
         let repo = TempRepo::new("symlink");
         repo.write("src/ok.rs", "fn ok() {}\n");
         std::fs::create_dir_all(repo.root.join("src")).unwrap();
+        repo.write(".codex/skills/ask-meta/SKILL.md", "# ask-meta\n");
+        repo.write(".codex/config.toml", "model = \"x\"\n");
+        std::fs::create_dir_all(repo.root.join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink(
+            repo.root.join(".codex/skills/ask-meta"),
+            repo.root.join(".agents/skills/ask-meta"),
+        )
+        .unwrap();
         std::os::unix::fs::symlink(
             outside.root.join("secret.txt"),
             repo.root.join("src/link.rs"),
@@ -966,6 +976,14 @@ pub(crate) mod tests {
             ".agentchat/policy.toml",
             "extra_denied_globs = [\"**/billing/**\"]\n",
         );
+        repo.write(".codex/skills/ask-meta/SKILL.md", "# ask-meta\n");
+        repo.write(".codex/config.toml", "model = \"x\"\n");
+        std::fs::create_dir_all(repo.root.join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink(
+            repo.root.join(".codex/skills/ask-meta"),
+            repo.root.join(".agents/skills/ask-meta"),
+        )
+        .unwrap();
         std::os::unix::fs::symlink(
             outside.root.join("secret.txt"),
             repo.root.join("src/link.rs"),
@@ -982,11 +1000,27 @@ pub(crate) mod tests {
             "./src/lib.rs",
             "src/new_file.rs",
             "src/new_dir/deeper/file.rs",
+            ".codex/skills/ask-meta/SKILL.md",
+            ".agents/skills/ask-meta/SKILL.md",
             ".",
         ] {
             assert!(reader.check_path(ok), "{ok}");
         }
         assert!(reader.check_path(&root.join("src/lib.rs").to_string_lossy()));
+        assert!(
+            reader.check_path(
+                &root
+                    .join(".codex/skills/ask-meta/SKILL.md")
+                    .to_string_lossy()
+            )
+        );
+        assert!(
+            reader.check_path(
+                &root
+                    .join(".agents/skills/ask-meta/SKILL.md")
+                    .to_string_lossy()
+            )
+        );
         for denied in [
             "",
             "../outside.txt",
@@ -996,6 +1030,7 @@ pub(crate) mod tests {
             ".git/hooks/pre-commit",
             ".agentchat/policy.toml",
             ".claude/settings.json",
+            ".codex/config.toml",
             "src/billing/rates.rs",
             "src/link.rs",
             "src/out/secret.txt",

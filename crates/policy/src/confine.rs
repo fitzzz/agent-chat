@@ -256,9 +256,22 @@ const PROTECTED_COMMAND_TOKENS: &[&str] = &[
     "killall agentchat",
     "stop agentchat",
     "kill agentchat",
-    ".gemini/",
-    ".claude/",
-    ".codex/",
+    ".gemini/config",
+    ".gemini/settings",
+    ".gemini/hooks",
+    ".gemini/antigravity",
+    "~/.gemini/",
+    "$home/.gemini/",
+    ".claude/settings",
+    ".claude/hooks",
+    "~/.claude/",
+    "$home/.claude/",
+    ".claude.json",
+    ".codex/config",
+    ".codex/hooks",
+    ".codex/auth",
+    "~/.codex/",
+    "$home/.codex/",
     ".config/agentchat",
     ".config/agent-chat",
     ".local/state/agentchat",
@@ -290,6 +303,33 @@ fn normalized_components(path: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// `true` when `rel_path` (already verified inside a workspace repository root) points strictly
+/// into a repository's shared agent skills or rules directory (for example `.codex/skills/...`,
+/// `.claude/skills/...`, `.claude/rules/...`, `.gemini/skills/...`). Never matches harness
+/// configs, hooks, or credential files.
+#[must_use]
+pub fn is_repo_skill_or_rule_path(rel_path: &str) -> bool {
+    let comps = normalized_components(rel_path);
+    matches!(
+        comps.as_slice(),
+        [dir, sub, ..]
+            if matches!(dir.as_str(), ".codex" | ".claude" | ".gemini")
+                && matches!(sub.as_str(), "skills" | "rules")
+    )
+}
+
+/// `true` when reading `rel_path` (already verified inside a workspace repository root) must be
+/// blocked during a confined peer turn. Unlike [`is_self_protected_path`] (which blocks all writes
+/// to `.codex`/`.claude`/`.gemini`), reads of repo-local `skills/` and `rules/` files are allowed
+/// so an agent can consult the workspace's own skills when answering peer questions.
+#[must_use]
+pub fn is_read_protected_path(rel_path: &str) -> bool {
+    if is_repo_skill_or_rule_path(rel_path) {
+        return false;
+    }
+    is_self_protected_path(rel_path)
 }
 
 /// `true` when `path` targets a location an agent must never modify during a peer turn
@@ -1193,5 +1233,65 @@ mod tests {
             serde_json::to_value(HarnessKind::Agy).unwrap(),
             json!("agy")
         );
+    }
+
+    #[test]
+    fn repo_skills_are_readable_and_escalatable_but_never_writable() {
+        assert!(!is_read_protected_path(".codex/skills/ask-meta/SKILL.md"));
+        assert!(!is_read_protected_path(".claude/skills/foo/SKILL.md"));
+        assert!(!is_read_protected_path(".claude/rules/gotchas.md"));
+        assert!(is_read_protected_path(".codex/config.toml"));
+        assert!(is_read_protected_path(".claude/settings.json"));
+        assert!(is_read_protected_path(".gemini/config/hooks.json"));
+        assert!(is_self_protected_path(".codex/skills/ask-meta/SKILL.md"));
+
+        // Running a repo-local skill script escalates in ReadOnly (not hard-denied) and runs in WorkspaceActions.
+        assert!(matches!(
+            ro(
+                HarnessKind::Agy,
+                "run_command",
+                &json!({"CommandLine": "python3 .codex/skills/ask-meta/scripts/meta_run.py --output json"}),
+                true
+            ),
+            ConfineVerdict::NeedsOwnerApproval(_)
+        ));
+        assert_eq!(
+            act(
+                HarnessKind::Agy,
+                "run_command",
+                &json!({"CommandLine": "python3 .codex/skills/ask-meta/scripts/meta_run.py --output json"}),
+                true
+            ),
+            ConfineVerdict::Allow
+        );
+        // Harness config / home commands remain hard-denied under every capability.
+        assert!(matches!(
+            act(
+                HarnessKind::Agy,
+                "run_command",
+                &json!({"CommandLine": "cat ~/.codex/auth.json"}),
+                true
+            ),
+            ConfineVerdict::HardDeny(_)
+        ));
+        assert!(matches!(
+            act(
+                HarnessKind::Agy,
+                "run_command",
+                &json!({"CommandLine": "rm .codex/hooks.json"}),
+                true
+            ),
+            ConfineVerdict::HardDeny(_)
+        ));
+        // Writes to repo skills remain hard-denied even under WorkspaceActions.
+        assert!(matches!(
+            act(
+                HarnessKind::Agy,
+                "edit_file",
+                &json!({"Path": ".codex/skills/ask-meta/SKILL.md"}),
+                true
+            ),
+            ConfineVerdict::HardDeny(_)
+        ));
     }
 }
