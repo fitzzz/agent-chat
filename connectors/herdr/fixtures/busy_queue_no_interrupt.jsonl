@@ -1,3 +1,4 @@
-{"scenario":"busy_queue_no_interrupt","op":"ring","session":"t7","expect":{"outcome":"refused","state":"busy"}}
-# A working program is never typed into; the host ladder falls back to the MCP pull floor (queued).
-{"door":"host_rpc","method":"terminal.get","params":{"terminal":"t7"},"result":{"address":"t7","state":"live","status":{"state":"working","progress":40}}}
+{"scenario":"busy_queue_no_interrupt","op":"ring","session":"t7","expect":{"outcome":"delivered","native_turn":"43"}}
+# Working programs are steered directly through terminal.send (force=false still protects blocked dialogs and human drafts).
+{"door":"host_rpc","method":"terminal.get","params":{"terminal":"t7"},"result":{"address":"t7","state":"live","status":{"state":"working","progress":40},"turn":42}}
+{"door":"host_rpc","method":"terminal.send","params":{"terminal":"t7","text":"${DOORBELL}","force":false,"timeout":60},"result":{"turn":43,"status":"working","started":true}}

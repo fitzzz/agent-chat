@@ -1,3 +1,3 @@
 {"scenario":"idle_wake_doorbell_only","op":"ring","session":"t7","expect":{"outcome":"delivered","native_turn":"42"}}
-{"door":"host_rpc","method":"terminal.get","params":{"terminal":"t7"},"result":{"address":"t7","state":"live","status":{"state":"idle"},"turn":41}}
-{"door":"host_rpc","method":"terminal.send","params":{"terminal":"t7","text":"${DOORBELL}","force":false,"if":"idle","timeout":60},"result":{"turn":42,"status":"idle","started":true}}
+{"door":"host_rpc","method":"terminal.get","params":{"terminal":"t7"},"result":{"address":"t7","state":"live","status":{"state":"done"},"turn":41}}
+{"door":"host_rpc","method":"terminal.send","params":{"terminal":"t7","text":"${DOORBELL}","force":false,"timeout":60},"result":{"turn":42,"status":"done","started":true}}

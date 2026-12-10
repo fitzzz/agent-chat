@@ -7,7 +7,8 @@
 //! - **60 s draft guard**: `terminal.send` passes `timeout = params.draft_wait_s` (default 60) so
 //!   `hc` waits for a person's unfinished draft; a draft that outlasts it is `Refused`;
 //! - `blocked` terminals (permission/question dialogs) are `Refused` before any write;
-//! - busy terminals are never typed into (`if: "idle"`), so the host ladder queues instead;
+//! - working and `done` terminals are steered directly via `terminal.send` (never `"if": "idle"`,
+//!   which rejects `done` and `working` turns in `hc`);
 //! - `terminal.label` pins durable share labels; bare `herdr` / `herdr-app` CLIs are never run.
 
 mod door;
@@ -20,7 +21,7 @@ use agentchat_connector_api::{
     BoxStream, Capability, Connector, ConnectorEnv, ConnectorError, ConnectorEvent,
     ConnectorFactory, ConnectorManifest, ConnectorRole, ContextExcerpt, DeliveryOutcome,
     DetectedSession, IntegrationPlan, IntegrationStep, NativeSessionId, ProbeReport, ProcessRef,
-    RingOptions, RungProbe, SessionContext, SessionState,
+    RingMode, RingOptions, RungProbe, SessionContext, SessionState,
 };
 use agentchat_policy::{Cleared, Doorbell, QuietNote};
 use async_trait::async_trait;
@@ -180,12 +181,18 @@ impl HerdrConnector {
         }))
     }
 
-    /// Doorbell wake through `terminal.send` (zero peer free text; never `--force`).
+    /// Doorbell wake/steer through `terminal.send` (zero peer free text; never `--force`).
+    ///
+    /// Never passes `"if": "idle"`: `hc` reports finished agent turns as `status.state = "done"`
+    /// (and silent terminals as `status = null`), both of which `"if": "idle"` rejects with
+    /// `status_mismatch`. Under default delivery (`RingMode::IdleOrQueue`), working terminals are
+    /// steered directly through `terminal.send` (`"force": false` still refuses `blocked` dialogs
+    /// and waits for any unfinished human draft).
     pub(crate) async fn ring_doorbell(
         &self,
         session: &NativeSessionId,
         doorbell: &Doorbell,
-        _options: RingOptions,
+        options: RingOptions,
     ) -> Result<DeliveryOutcome, ConnectorError> {
         self.require_rung()?;
         let state = Connector::state(self, session).await?;
@@ -193,15 +200,15 @@ impl HerdrConnector {
             SessionState::Blocked | SessionState::HumanDrafting => {
                 return Ok(DeliveryOutcome::Refused { state });
             }
-            // Never type into a working program; the host ladder queues via MCP pull instead.
-            SessionState::Busy => return Ok(DeliveryOutcome::Refused { state }),
-            SessionState::Idle | SessionState::Unknown => {}
+            SessionState::Busy if options.mode == RingMode::IdleOnly => {
+                return Ok(DeliveryOutcome::Refused { state });
+            }
+            SessionState::Idle | SessionState::Busy | SessionState::Unknown => {}
         }
         let params = json!({
             "terminal": session.0,
             "text": doorbell.render(),
             "force": false,
-            "if": "idle",
             "timeout": param_u64(&self.manifest, "draft_wait_s", 60),
         });
         match self
@@ -581,6 +588,7 @@ mod tests {
     async fn never_force() {
         for stem in [
             "idle_wake_doorbell_only",
+            "busy_queue_no_interrupt",
             "draft_collision_refused",
             "uncertain_mid_call_timeout",
         ] {
@@ -591,7 +599,10 @@ mod tests {
                     json!(false),
                     "{stem}: force must be explicit false"
                 );
-                assert_eq!(call.params["if"], json!("idle"));
+                assert!(
+                    call.params.get("if").is_none(),
+                    "{stem}: must not pass `if: idle` (rejects `done` and `working` turns in hc)"
+                );
                 assert_eq!(call.params["timeout"], json!(60), "60 s draft guard");
             }
         }
