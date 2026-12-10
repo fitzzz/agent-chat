@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`account.set_read_scope` (local human surfaces only).\n\n`false` (default, 1a): delegate non-fenced external reads to the host harness's permission\npolicy while keeping hard fences on secrets, credentials, harness configs, and Agent Chat state.\n`true` (opt-in, 1b): restrict peer-turn reads strictly to the active workspace (plus verified\nharness tool-output spill files).",
+  "properties": {
+    "restrict_reads_to_workspace": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "restrict_reads_to_workspace"
+  ],
+  "title": "AccountSetReadScopeParams",
+  "type": "object"
+}

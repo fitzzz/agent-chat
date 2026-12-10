@@ -19,3 +19,7 @@ Design and build as part of (or right alongside) the first real release:
 
 ### 2. Retire Temporary Tailscale Alpha Distribution Server (`L-007`) *(Stated by Fitz, 2026-12-10)*
 - Once the real signed release pipeline and self-update strategy ship, remove `agentchat-alpha-dist.service` (via `console@workstation` / Dotfiles), remove the temporary Tailscale ACL rule (`alex@example.com -> 192.0.2.10 tcp:8765`), and retire `~/.local/share/agent-work/agent-chat-alpha-dist/`.
+
+### 3. Surface Opt-In "Workspace-Only Peer Reads" (`1b`) in Web Settings, Tray & Charm Installer *(Stated by Fitz, 2026-12-10)*
+- Daemon IPC (`account.set_read_scope`) and CLI (`agentchat settings workspace-only-reads on|off`) ship first with `1a` as default (`off`).
+- Next: wire the same opt-in toggle into the Web Settings page (`apps/server/resources/js/pages/Settings.tsx` + user settings sync), the Linux tray panel, and the Charm installer's Safety screen so users can toggle strict workspace-only reads from every settings surface.

@@ -13,8 +13,9 @@
 use std::path::{Path, PathBuf};
 
 use agentchat_policy::confine::{
-    ConfineCapability, ConfinePhase, ConfineVerdict, HarnessKind, evaluate_tool,
-    is_self_protected_path, tool_paths,
+    ConfineCapability, ConfinePhase, ConfineScope, ConfineVerdict, HarnessKind, ReadScope,
+    evaluate_tool_with_scope, is_external_read_protected_path, is_harness_spill_read_path,
+    is_read_tool, is_self_protected_path, tool_paths,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -157,6 +158,8 @@ struct MarkerFile {
     phase: ConfinePhase,
     capability: ConfineCapability,
     #[serde(default)]
+    restrict_reads_to_workspace: bool,
+    #[serde(default)]
     repo_root: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
@@ -186,6 +189,41 @@ fn lexically_inside(raw: &str, roots: &[PathBuf]) -> bool {
     } else {
         true
     }
+}
+
+fn canonical_or_raw(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('~')
+        || trimmed.starts_with('$')
+        || trimmed.starts_with('%')
+    {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    match p.canonicalize() {
+        Ok(c) => Some(c.to_string_lossy().into_owned()),
+        Err(_) => (!trimmed.contains("..")).then(|| trimmed.to_string()),
+    }
+}
+
+fn offline_read_allowed(raw: &str, roots: &[PathBuf], restrict_to_workspace: bool) -> bool {
+    if let Some(canon) = canonical_or_raw(raw)
+        && is_harness_spill_read_path(&canon)
+    {
+        return true;
+    }
+    if lexically_inside(raw, roots) {
+        return true;
+    }
+    if restrict_to_workspace {
+        return false;
+    }
+    let Some(canon) = canonical_or_raw(raw) else {
+        return false;
+    };
+    !is_external_read_protected_path(raw) && !is_external_read_protected_path(&canon)
 }
 
 /// Fail-closed check against `<runtime>/confine/*.json` markers when `agentchatd` is
@@ -231,13 +269,30 @@ pub fn marker_denies(
             if !covers {
                 continue;
             }
-            let path_ok = tool_paths(tool_input)
-                .iter()
-                .all(|p| lexically_inside(p, &roots));
-            let verdict = evaluate_tool(
-                marker.harness,
-                marker.phase,
-                marker.capability,
+            let read_scope = if marker.restrict_reads_to_workspace {
+                ReadScope::WorkspaceOnly
+            } else {
+                ReadScope::HarnessWithFences
+            };
+            let is_read = is_read_tool(marker.harness, tool_name);
+            let restrict_reads = marker.capability == ConfineCapability::ReadOnly
+                || read_scope == ReadScope::WorkspaceOnly;
+            let path_ok = if is_read {
+                tool_paths(tool_input)
+                    .iter()
+                    .all(|p| offline_read_allowed(p, &roots, restrict_reads))
+            } else {
+                tool_paths(tool_input)
+                    .iter()
+                    .all(|p| lexically_inside(p, &roots))
+            };
+            let verdict = evaluate_tool_with_scope(
+                ConfineScope {
+                    harness: marker.harness,
+                    phase: marker.phase,
+                    capability: marker.capability,
+                    read_scope,
+                },
                 tool_name,
                 tool_input,
                 false,

@@ -30,8 +30,8 @@ use agentchat_connector_api::ProcessRef;
 use agentchat_ipc_contract::ClientKind;
 use agentchat_platform_api::{Pid, ProcessInfo, ProcessInspector};
 use agentchat_policy::confine::{
-    ActionRequestPreview, ConfineCapability, ConfinePhase, ConfineVerdict, HarnessKind,
-    evaluate_tool, extract_hook_tool, tool_paths,
+    ActionRequestPreview, ConfineCapability, ConfinePhase, ConfineScope, ConfineVerdict,
+    HarnessKind, ReadScope, evaluate_tool_with_scope, extract_hook_tool, is_read_tool, tool_paths,
 };
 use agentchat_policy::{
     Cleared, GuardStatus, HoldReason, InboundDelivery, OwnerDecision, PeerOrigin, authorize_action,
@@ -60,6 +60,8 @@ use crate::origin::{OriginEvidence, PeerRouteKey};
 
 /// `local_settings` key of the account-wide "Actions from my other computers" default.
 pub const ACCOUNT_OWN_COMPUTERS_KEY: &str = "account_allow_own_computer_actions";
+/// `local_settings` key of the opt-in "Restrict peer reads to active workspace" setting (1b).
+pub const ACCOUNT_RESTRICT_READS_TO_WORKSPACE_KEY: &str = "account_restrict_reads_to_workspace";
 /// Encrypted `SecretStore` key persisting process-attested proof-of-hook records across restarts.
 pub const HOOK_PROOFS_SECRET_KEY: &str = "agentchat/hook-proofs";
 const HOOK_PROOFS_AAD: &[u8] = b"agentchat/v1/hook-proofs";
@@ -135,6 +137,8 @@ pub struct ConfineMarker {
     pub harness: HarnessKind,
     pub phase: ConfinePhase,
     pub capability: ConfineCapability,
+    #[serde(default)]
+    pub restrict_reads_to_workspace: bool,
     #[serde(default)]
     pub repo_root: Option<String>,
     #[serde(default)]
@@ -585,7 +589,17 @@ impl Engine {
         }
     }
 
-    /// Loads the locally authoritative account default (missing = OFF).
+    /// Current peer-turn read scope (`HarnessWithFences` default 1a, or `WorkspaceOnly` opt-in 1b).
+    #[must_use]
+    pub fn account_read_scope(&self) -> ReadScope {
+        if self.state().restrict_reads_to_workspace {
+            ReadScope::WorkspaceOnly
+        } else {
+            ReadScope::HarnessWithFences
+        }
+    }
+
+    /// Loads the locally authoritative account defaults (both missing = OFF).
     pub(crate) async fn load_account_action_policy(&self) {
         let on = matches!(
             self.inner
@@ -594,12 +608,66 @@ impl Engine {
                 .await,
             Ok(Some(v)) if v == "true"
         );
-        self.state().allow_own_computer_actions = on;
+        let restrict_reads = matches!(
+            self.inner
+                .store
+                .get_local_setting(ACCOUNT_RESTRICT_READS_TO_WORKSPACE_KEY)
+                .await,
+            Ok(Some(v)) if v == "true"
+        );
+        {
+            let mut st = self.state();
+            st.allow_own_computer_actions = on;
+            st.restrict_reads_to_workspace = restrict_reads;
+        }
         self.inner
             .views
             .emit(&DomainEvent::AccountActionPolicyChanged {
                 allow_own_computer_actions: on,
             });
+    }
+
+    /// `account.set_read_scope` (local human surfaces only, Law L8).
+    ///
+    /// `true` (opt-in 1b) restricts peer-turn reads to the active workspace (plus verified harness
+    /// tool-output spill files). `false` (default 1a) allows non-fenced external reads under the
+    /// host harness's permission policy while keeping all secret/config fences active.
+    pub async fn set_account_read_scope(
+        &self,
+        caller: &Caller,
+        restrict_reads_to_workspace: bool,
+    ) -> Result<bool, EngineError> {
+        if matches!(caller.kind, ClientKind::McpShim | ClientKind::Hook) {
+            return Err(EngineError::Forbidden(
+                "agents can never change read scope settings".to_string(),
+            ));
+        }
+        if !caller.is_local_human() {
+            return Err(EngineError::Forbidden(
+                "changing read scope needs a local human".to_string(),
+            ));
+        }
+        self.inner
+            .store
+            .put_local_setting(
+                ACCOUNT_RESTRICT_READS_TO_WORKSPACE_KEY,
+                if restrict_reads_to_workspace {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .await?;
+        let active_turns: Vec<ConfinedTurn> = {
+            let mut st = self.state();
+            st.restrict_reads_to_workspace = restrict_reads_to_workspace;
+            st.turns.values().cloned().collect()
+        };
+        for turn in &active_turns {
+            self.write_marker(turn).await;
+        }
+        self.bump();
+        Ok(restrict_reads_to_workspace)
     }
 
     pub(crate) async fn verify_presence(&self, reason: &str) -> Result<(), EngineError> {
@@ -920,6 +988,7 @@ impl Engine {
             harness: turn.harness,
             phase: turn.phase,
             capability: turn.capability,
+            restrict_reads_to_workspace: self.state().restrict_reads_to_workspace,
             repo_root: endpoint
                 .as_ref()
                 .and_then(|e| e.repo_root.as_ref())
@@ -1540,6 +1609,11 @@ impl Engine {
             Some(s) => self.session_record(s).await.ok(),
             None => None,
         };
+        let mut capability = turn.capability;
+        let read_scope = self.account_read_scope();
+        let is_read = is_read_tool(turn.harness, &tool_name);
+        let restrict_reads =
+            capability == ConfineCapability::ReadOnly || read_scope == ReadScope::WorkspaceOnly;
         let path_allowed = {
             let paths = tool_paths(&tool_input);
             if paths.is_empty() {
@@ -1550,7 +1624,13 @@ impl Engine {
                         let mut own = record.clone();
                         own.shared_paths = vec![".".to_string()];
                         let reader = self.repo_access(&own).reader;
-                        paths.iter().all(|p| reader.check_path(p))
+                        if is_read {
+                            paths
+                                .iter()
+                                .all(|p| reader.check_read_path(p, restrict_reads))
+                        } else {
+                            paths.iter().all(|p| reader.check_path(p))
+                        }
                     }
                     None => false,
                 }
@@ -1564,11 +1644,13 @@ impl Engine {
                 .is_ok_and(|r| self.peer_route_key(&r.owner, Some(&r.grant)) == turn_route),
             None => false,
         };
-        let mut capability = turn.capability;
-        let verdict = evaluate_tool(
-            turn.harness,
-            turn.phase,
-            capability,
+        let verdict = evaluate_tool_with_scope(
+            ConfineScope {
+                harness: turn.harness,
+                phase: turn.phase,
+                capability,
+                read_scope,
+            },
             &tool_name,
             &tool_input,
             same_peer_target,
@@ -1606,10 +1688,13 @@ impl Engine {
             if authorize_action(self.guard_status(endpoint), policy, own, repo.as_ref()).is_some() {
                 capability = ConfineCapability::WorkspaceActions;
                 self.upgrade_turn(endpoint).await;
-                return match evaluate_tool(
-                    turn.harness,
-                    turn.phase,
-                    capability,
+                return match evaluate_tool_with_scope(
+                    ConfineScope {
+                        harness: turn.harness,
+                        phase: turn.phase,
+                        capability,
+                        read_scope,
+                    },
                     &tool_name,
                     &tool_input,
                     same_peer_target,

@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use agentchat_brand::Brand;
 use agentchat_ipc_contract::{
-    AccountSetActionPolicyParams, ApprovalDecideParams, CloseParams, CloseSessionResult,
-    DaemonStatusResult, DeviceConfirmOwnParams, DeviceForgetOwnParams, DeviceListResult,
-    HookEventParams, InboxParams, InboxResult, OwnDeviceSummary, ShareOpenParams,
+    AccountSetActionPolicyParams, AccountSetReadScopeParams, ApprovalDecideParams, CloseParams,
+    CloseSessionResult, DaemonStatusResult, DeviceConfirmOwnParams, DeviceForgetOwnParams,
+    DeviceListResult, HookEventParams, InboxParams, InboxResult, OwnDeviceSummary, ShareOpenParams,
     ShareSessionParams, ShareSessionResult, ShareSetActionPolicyParams, ViewDispatchParams,
     ViewSubscribeParams,
 };
@@ -969,6 +969,38 @@ pub async fn own_computer_actions(target: &Target, on: bool) -> Result<(), CliEr
         "Actions from my other computers: {}",
         if now_on { "On" } else { "Off" }
     );
+    Ok(())
+}
+
+/// `agentchat settings workspace-only-reads <on|off>` (interactive).
+///
+/// # Errors
+/// Not a TTY or the daemon refused.
+pub async fn workspace_only_reads(target: &Target, on: bool) -> Result<(), CliError> {
+    require_tty("agentchat settings workspace-only-reads")?;
+    let client = connect(target, None).await?;
+    let result: Value = client
+        .request(
+            "account.set_read_scope",
+            &AccountSetReadScopeParams {
+                restrict_reads_to_workspace: on,
+            },
+        )
+        .await
+        .map_err(daemon)?;
+    let now_on = result
+        .get("restrict_reads_to_workspace")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if now_on {
+        println!(
+            "Workspace-only peer reads: On (peer turns can only read files inside the active workspace)"
+        );
+    } else {
+        println!(
+            "Workspace-only peer reads: Off (default; non-secret external reads follow your harness permissions while secrets and configs stay fenced)"
+        );
+    }
     Ok(())
 }
 

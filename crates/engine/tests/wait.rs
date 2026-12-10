@@ -938,7 +938,9 @@ async fn sharer_close_session_notifies_grantee_cleans_up_and_exits_parked_listen
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].kind, DoorbellKind::SessionClosed);
     assert!(
-        notices[0].text.contains("@alice (Alice) closed the shared session"),
+        notices[0]
+            .text
+            .contains("@alice (Alice) closed the shared session"),
         "{}",
         notices[0].text
     );
@@ -1080,7 +1082,9 @@ async fn grantee_close_session_notifies_sharer_cleans_up_and_exits_parked_listen
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].kind, DoorbellKind::SessionClosed);
     assert!(
-        notices[0].text.contains("@bob (Bob) closed the shared session"),
+        notices[0]
+            .text
+            .contains("@bob (Bob) closed the shared session"),
         "{}",
         notices[0].text
     );

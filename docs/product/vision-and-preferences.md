@@ -55,6 +55,9 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
     - *"and messages sent to a herdr-app agent should use 'steer' not queue...."*
     - *"i need to get this fixed asap so i can work with Lum on a project. After its stabilized spawn a background neon xhigh worker to ensure that 'steer' is the default across all interactions... i dont want queuing at all. we'll figure out if i want to support it and how later on."*
     - Default delivery across all agent-chat interactions and connectors steers active sessions immediately through each harness's non-interrupting steer door (never queuing by default and never `--force` / `interrupt`, while still protecting `Blocked` permission dialogs and `HumanDrafting`), until queuing is explicitly designed later.
+28. **Cross-Repo Reads During Peer Turns Default to Harness Permissions + Secret Fences, With Workspace-Only as User Option (Stated by Fitz via Ops Hub `p-17-p-17-cross-repo-reads-during-peer-turn`, 2026-12-10):**
+    - Default (`1a`): normal live peer turns allow non-fenced external file reads (such as sibling repos) under the host harness's permission policy while keeping hard fences on secrets, credentials, harness configs, and Agent Chat state, and always allowing verified read-only access to Antigravity's tool-output spill files (`output.txt`).
+    - User setting (`1b`): *"Let 1a be deafult, then 1b can be an option the user congigures laterr.... so we dont force them you know what i mean???"* / *"1b can be configured in user settings / options surfaces"* — expose strict workspace-only peer reads as an opt-in toggle across user settings surfaces (`agentchat settings workspace-only-reads on|off`, plus Web Settings / tray / installer settings surfaces).
 
 ## Agent / Reviewer / Console Operational Decisions
 

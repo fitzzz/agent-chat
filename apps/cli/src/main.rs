@@ -190,6 +190,11 @@ enum SettingsCommand {
         /// on | off
         state: String,
     },
+    /// Restrict peer-turn file reads strictly to the active workspace (off by default).
+    WorkspaceOnlyReads {
+        /// on | off
+        state: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -287,12 +292,16 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let policy = commands::parse_action_policy(&policy)?;
             commands::session_policy(&target()?, &session, policy).await
         }
-        Command::Settings {
-            command: SettingsCommand::OwnComputerActions { state },
-        } => {
-            let on = commands::parse_on_off(&state)?;
-            commands::own_computer_actions(&target()?, on).await
-        }
+        Command::Settings { command } => match command {
+            SettingsCommand::OwnComputerActions { state } => {
+                let on = commands::parse_on_off(&state)?;
+                commands::own_computer_actions(&target()?, on).await
+            }
+            SettingsCommand::WorkspaceOnlyReads { state } => {
+                let on = commands::parse_on_off(&state)?;
+                commands::workspace_only_reads(&target()?, on).await
+            }
+        },
         Command::Devices { command } => match command.unwrap_or(DevicesCommand::List) {
             DevicesCommand::List => commands::devices_list(&target()?).await,
             DevicesCommand::Confirm {

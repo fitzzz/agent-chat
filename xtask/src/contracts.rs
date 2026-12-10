@@ -60,6 +60,7 @@ fn generate_ts_contracts() -> String {
         agentchat_policy::confine::HarnessKind::decl(&cfg),
         agentchat_policy::confine::ConfinePhase::decl(&cfg),
         agentchat_policy::confine::ConfineCapability::decl(&cfg),
+        agentchat_policy::confine::ReadScope::decl(&cfg),
         // ViewModel
         agentchat_viewmodel::ActionToken::decl(&cfg),
         agentchat_viewmodel::Screen::decl(&cfg),
@@ -191,6 +192,12 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
             "contracts/ipc/account-set-action-policy.schema.json",
             serde_json::to_value(schema_for!(
                 agentchat_ipc_contract::AccountSetActionPolicyParams
+            ))?,
+        ),
+        (
+            "contracts/ipc/account-set-read-scope.schema.json",
+            serde_json::to_value(schema_for!(
+                agentchat_ipc_contract::AccountSetReadScopeParams
             ))?,
         ),
         (

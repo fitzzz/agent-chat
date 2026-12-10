@@ -99,6 +99,8 @@ pub enum IpcMethod {
     ShareSetActionPolicy,
     #[serde(rename = "account.set_action_policy")]
     AccountSetActionPolicy,
+    #[serde(rename = "account.set_read_scope")]
+    AccountSetReadScope,
     #[serde(rename = "mcp.close_session")]
     McpCloseSession,
     #[serde(rename = "device.list")]
@@ -159,7 +161,9 @@ pub const fn method_allowed(client: ClientKind, method: IpcMethod, is_tty: bool)
         IpcMethod::McpReadShared | IpcMethod::McpSearchShared => {
             matches!(client, ClientKind::McpShim)
         }
-        IpcMethod::ShareSetActionPolicy | IpcMethod::AccountSetActionPolicy => match client {
+        IpcMethod::ShareSetActionPolicy
+        | IpcMethod::AccountSetActionPolicy
+        | IpcMethod::AccountSetReadScope => match client {
             ClientKind::Shell | ClientKind::View | ClientKind::Popup => true,
             ClientKind::Cli => is_tty,
             ClientKind::McpShim | ClientKind::Hook => false,
@@ -719,6 +723,17 @@ pub struct AccountSetActionPolicyParams {
     pub allow_own_computer_actions: bool,
 }
 
+/// `account.set_read_scope` (local human surfaces only).
+///
+/// `false` (default, 1a): delegate non-fenced external reads to the host harness's permission
+/// policy while keeping hard fences on secrets, credentials, harness configs, and Agent Chat state.
+/// `true` (opt-in, 1b): restrict peer-turn reads strictly to the active workspace (plus verified
+/// harness tool-output spill files).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AccountSetReadScopeParams {
+    pub restrict_reads_to_workspace: bool,
+}
+
 /// `device.confirm_own` (local human surfaces / TTY CLI only, Law L8 & L9).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct DeviceConfirmOwnParams {
@@ -839,6 +854,7 @@ mod tests {
         for method in [
             IpcMethod::ShareSetActionPolicy,
             IpcMethod::AccountSetActionPolicy,
+            IpcMethod::AccountSetReadScope,
         ] {
             for tty in [false, true] {
                 assert!(!method_allowed(ClientKind::McpShim, method, tty));

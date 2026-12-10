@@ -749,6 +749,15 @@ pub trait RepoReader: Send + Sync {
         let _ = raw_path;
         false
     }
+
+    /// `true` iff `raw_path` is permitted for a peer-turn read when `restrict_reads_to_workspace`
+    /// is `false` (default 1a: harness permission delegation with hard fences) or `true` (opt-in
+    /// 1b: workspace-only reads). Always allows verified canonical harness tool-output spill reads
+    /// (`output.txt`) while canonicalizing symlinks and enforcing scanner/repo/secret fences.
+    fn check_read_path(&self, raw_path: &str, restrict_reads_to_workspace: bool) -> bool {
+        let _ = restrict_reads_to_workspace;
+        self.check_path(raw_path)
+    }
 }
 
 pub struct AnswerScope<'a> {

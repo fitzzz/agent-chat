@@ -8,7 +8,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use agentchat_policy::confine::{is_read_protected_path, is_self_protected_path};
+use agentchat_policy::confine::{
+    is_external_read_protected_path, is_harness_spill_read_path, is_read_protected_path,
+    is_self_protected_path,
+};
 use agentchat_ports::{AnswerError, GrepMatch, RepoFile, RepoReader};
 use agentchat_protocol::{ActionPolicy, AnsweringMode, RepoPolicy};
 use agentchat_scanner::{PathPolicy, Scanner};
@@ -308,20 +311,15 @@ impl FsRepoInner {
         Ok((rel, canonical, file, meta.len()))
     }
 
-    /// Confinement path gate for live turns (`RepoReader::check_path`): the target (absolute or
-    /// root-relative, existing or about to be created) must canonicalize INSIDE the repository
-    /// root, must not hit a hard-deny or `.agentchat/policy.toml` glob, and must not be a
-    /// self-protected location. Unlike `open_checked` it does not require git tracking or a
-    /// shared root (the live agent works in its own workspace), and it never reads content.
-    fn check_path(&self, raw: &str) -> bool {
+    fn canonicalize_candidate(&self, raw: &str) -> Option<PathBuf> {
         let raw = raw.trim();
         if raw.is_empty()
             || raw.contains('\0')
             || raw.starts_with('~')
             || raw.starts_with('$')
-            || raw.starts_with("%")
+            || raw.starts_with('%')
         {
-            return false;
+            return None;
         }
         let candidate = {
             let p = Path::new(raw);
@@ -339,38 +337,49 @@ impl FsRepoInner {
             match existing.canonicalize() {
                 Ok(c) => break c,
                 Err(_) => {
-                    let Some(name) = existing.file_name() else {
-                        return false;
-                    };
+                    let name = existing.file_name()?;
                     tail.push(name.to_os_string());
-                    let Some(parent) = existing.parent() else {
-                        return false;
-                    };
-                    existing = parent;
+                    existing = existing.parent()?;
                 }
             }
         };
         if tail.iter().any(|t| t == ".." || t == "." || t.is_empty()) {
-            return false;
+            return None;
         }
         let mut full = canonical_base;
         for part in tail.iter().rev() {
             full.push(part);
         }
+        Some(full)
+    }
+
+    fn normalized_rel_parts(path: &Path) -> Option<String> {
+        let mut parts = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::Normal(part) => parts.push(part.to_str()?),
+                Component::RootDir | Component::Prefix(_) => {}
+                _ => return None,
+            }
+        }
+        Some(parts.join("/"))
+    }
+
+    /// Confinement path gate for live turns (`RepoReader::check_path`): the target (absolute or
+    /// root-relative, existing or about to be created) must canonicalize INSIDE the repository
+    /// root, must not hit a hard-deny or `.agentchat/policy.toml` glob, and must not be a
+    /// self-protected location. Unlike `open_checked` it does not require git tracking or a
+    /// shared root (the live agent works in its own workspace), and it never reads content.
+    fn check_path(&self, raw: &str) -> bool {
+        let Some(full) = self.canonicalize_candidate(raw) else {
+            return false;
+        };
         let Ok(stripped) = full.strip_prefix(&self.root) else {
             return false;
         };
-        let mut parts = Vec::new();
-        for comp in stripped.components() {
-            match comp {
-                Component::Normal(part) => match part.to_str() {
-                    Some(s) => parts.push(s),
-                    None => return false,
-                },
-                _ => return false,
-            }
-        }
-        let rel = parts.join("/");
+        let Some(rel) = Self::normalized_rel_parts(stripped) else {
+            return false;
+        };
         if rel.is_empty() {
             // The workspace root itself (e.g. `LS .`): allowed for listing.
             return true;
@@ -381,6 +390,37 @@ impl FsRepoInner {
         // Only check ancestor components outside the repo root for self-protection so a workspace
         // nested inside a user home never blocks repo-local `.codex/skills/...` reads.
         !is_self_protected_path(&self.root.to_string_lossy())
+    }
+
+    /// Peer-turn read gate (`RepoReader::check_read_path`): canonicalizes symlinks and enforces
+    /// all workspace/repo deny globs for in-workspace targets. For out-of-workspace targets:
+    /// - Verified canonical harness tool-output spill files (`output.txt`) are always allowed.
+    /// - When `restrict_reads_to_workspace` is `true` (opt-in 1b), all other external paths are
+    ///   denied.
+    /// - When `restrict_reads_to_workspace` is `false` (default 1a), external reads are allowed
+    ///   (delegating to the host harness's permission policy) only if neither the raw path nor its
+    ///   canonical target hits any secret/config fence or scanner deny glob.
+    fn check_read_path(&self, raw: &str, restrict_reads_to_workspace: bool) -> bool {
+        let Some(full) = self.canonicalize_candidate(raw) else {
+            return false;
+        };
+        if full.strip_prefix(&self.root).is_ok() {
+            return self.check_path(raw);
+        }
+        let full_str = full.to_string_lossy();
+        if is_harness_spill_read_path(&full_str) {
+            return true;
+        }
+        if restrict_reads_to_workspace {
+            return false;
+        }
+        if is_external_read_protected_path(raw) || is_external_read_protected_path(&full_str) {
+            return false;
+        }
+        let Some(rel_like) = Self::normalized_rel_parts(&full) else {
+            return false;
+        };
+        !self.fence.path_is_denied(&rel_like)
     }
 
     fn remaining_budget(&self) -> u64 {
@@ -649,6 +689,11 @@ impl RepoReader for FsRepoReader {
 
     fn check_path(&self, raw_path: &str) -> bool {
         self.inner.check_path(raw_path)
+    }
+
+    fn check_read_path(&self, raw_path: &str, restrict_reads_to_workspace: bool) -> bool {
+        self.inner
+            .check_read_path(raw_path, restrict_reads_to_workspace)
     }
 }
 
@@ -1045,6 +1090,78 @@ pub(crate) mod tests {
         assert!(!reader.check_path(&outside.root.join("secret.txt").to_string_lossy()));
         // Default trait implementation fails closed.
         assert!(!EmptyRepoReader.check_path("src/lib.rs"));
+    }
+
+    #[tokio::test]
+    async fn check_read_path_allows_sibling_docs_and_agy_spill_while_blocking_symlinks_to_secrets()
+    {
+        let sibling = TempRepo::new("sibling-docs");
+        sibling.write("connect-3.0-calm-flow.html", "<html>calm</html>\n");
+        sibling.write(".env", "SECRET=1\n");
+        sibling.write(".ssh/id_ed25519", "PRIVATE\n");
+        sibling.write(
+            ".gemini/antigravity-cli/brain/conv-1/.system_generated/steps/42/output.txt",
+            "truncated inbox output\n",
+        );
+        sibling.write(".gemini/config/hooks.json", "{}\n");
+        std::os::unix::fs::symlink(
+            sibling.root.join(".ssh/id_ed25519"),
+            sibling.root.join("disguised.html"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            sibling
+                .root
+                .join(".gemini/antigravity-cli/brain/conv-1/.system_generated/steps/99"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            sibling.root.join(".env"),
+            sibling
+                .root
+                .join(".gemini/antigravity-cli/brain/conv-1/.system_generated/steps/99/output.txt"),
+        )
+        .unwrap();
+        let repo = TempRepo::new("active-worktree");
+        repo.write("src/lib.rs", "lib\n");
+        repo.write(".env.production", "KEY=1\n");
+        repo.write(
+            ".agentchat/policy.toml",
+            "extra_denied_globs = [\"**/billing/**\"]\n",
+        );
+        repo.write("src/billing/rates.rs", "rates\n");
+
+        let (reader, _policy) =
+            FsRepoReader::open_with_policy(&repo.root, &[], TrackedFiles::Listed(Vec::new()))
+                .unwrap();
+
+        let html = sibling.root.join("connect-3.0-calm-flow.html");
+        let spill = sibling
+            .root
+            .join(".gemini/antigravity-cli/brain/conv-1/.system_generated/steps/42/output.txt");
+        let evil_spill = sibling
+            .root
+            .join(".gemini/antigravity-cli/brain/conv-1/.system_generated/steps/99/output.txt");
+        let disguised = sibling.root.join("disguised.html");
+        let hooks = sibling.root.join(".gemini/config/hooks.json");
+        let sibling_env = sibling.root.join(".env");
+
+        // Default 1a (restrict = false): sibling HTML and real spill allowed; secrets, symlinks,
+        // and inside-repo denied paths stay blocked.
+        assert!(reader.check_read_path(&html.to_string_lossy(), false));
+        assert!(reader.check_read_path(&spill.to_string_lossy(), false));
+        assert!(!reader.check_read_path(&evil_spill.to_string_lossy(), false));
+        assert!(!reader.check_read_path(&disguised.to_string_lossy(), false));
+        assert!(!reader.check_read_path(&hooks.to_string_lossy(), false));
+        assert!(!reader.check_read_path(&sibling_env.to_string_lossy(), false));
+        assert!(!reader.check_read_path(".env.production", false));
+        assert!(!reader.check_read_path("src/billing/rates.rs", false));
+
+        // Opt-in 1b (restrict = true): sibling HTML blocked, real spill still allowed.
+        assert!(!reader.check_read_path(&html.to_string_lossy(), true));
+        assert!(reader.check_read_path(&spill.to_string_lossy(), true));
+        assert!(!reader.check_read_path(&evil_spill.to_string_lossy(), true));
+        assert!(reader.check_read_path("src/lib.rs", true));
     }
 
     #[test]

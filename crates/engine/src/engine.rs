@@ -486,6 +486,9 @@ pub struct State {
     pub thread_turns_used: BTreeMap<ThreadId, u16>,
     /// Account-wide "Actions from my other computers" (locally authoritative, OFF by default).
     pub allow_own_computer_actions: bool,
+    /// Opt-in 1b setting: restrict peer-turn file reads strictly to the active workspace
+    /// (`false` by default = 1a, allowing non-fenced external reads under harness permissions).
+    pub restrict_reads_to_workspace: bool,
     /// Cleared live deliveries awaiting reply (for `NoAnswer` escalation and wake doorbells).
     pub live_deliveries: BTreeMap<TaskId, Cleared<InboundDelivery>>,
     /// Shares opened by `connect` from an agent session, paired as soon as `ShareAccept` lands.

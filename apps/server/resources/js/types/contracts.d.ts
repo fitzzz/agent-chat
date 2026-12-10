@@ -61,6 +61,8 @@ export type ConfinePhase = "answering" | "cooling";
 
 export type ConfineCapability = "read_only" | "workspace_actions";
 
+export type ReadScope = "harness_with_fences" | "workspace_only";
+
 export type ActionToken = string;
 
 export type Screen = "tray" | "setup" | "sessions" | "approvals" | "activity";

@@ -89,6 +89,23 @@ pub enum ConfineCapability {
     WorkspaceActions,
 }
 
+/// Read-path scope for default `WorkspaceActions` peer turns.
+///
+/// - [`ReadScope::HarnessWithFences`] (default, Fitz decision 1a): allow non-fenced read tools
+///   outside the active workspace (delegating to the host harness's permission policy) while
+///   keeping immutable hard fences on secrets, credentials, harness configs, and Agent Chat state.
+/// - [`ReadScope::WorkspaceOnly`] (opt-in user setting, Fitz decision 1b): restrict peer-turn
+///   reads strictly to the active workspace (plus verified harness tool-output spill files).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadScope {
+    #[default]
+    HarnessWithFences,
+    WorkspaceOnly,
+}
+
 /// Plain-English description of a tool call that needs the owner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ActionRequestPreview {
@@ -248,6 +265,15 @@ const PROTECTED_SEQUENCES: &[&[&str]] = &[
     &["daemon.sock"],
 ];
 
+/// Additional credential/config path sequences always hard-denied for reads outside the workspace.
+const EXTRA_READ_PROTECTED_SEQUENCES: &[&[&str]] = &[
+    &[".kube"],
+    &[".config", "gh"],
+    &[".config", "gcloud"],
+    &[".config", "portal", "secrets"],
+    &[".docker", "config.json"],
+];
+
 /// Workspace instruction files that may be READ during a peer turn (so an agent can follow the
 /// repository's own rules) but must NEVER be modified or overwritten by a peer turn.
 const WRITE_ONLY_PROTECTED_FILES: &[&[&str]] = &[&["agents.md"], &["claude.md"], &["gemini.md"]];
@@ -352,6 +378,108 @@ fn matches_sequences(comps: &[String], sequences: &[&[&str]]) -> bool {
                 .windows(seq.len())
                 .any(|w| w.iter().zip(seq.iter()).all(|(a, b)| a == b))
     })
+}
+
+fn contains_repo_skill_or_rule_subpath(comps: &[String]) -> bool {
+    comps.windows(2).any(|w| {
+        matches!(w[0].as_str(), ".codex" | ".claude" | ".gemini")
+            && matches!(w[1].as_str(), "skills" | "rules")
+    })
+}
+
+/// `true` when `path` is strictly an Antigravity CLI tool-output spill file
+/// (`.../.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/steps/<step>/output.txt`).
+///
+/// Antigravity writes truncated MCP tool outputs (including Agent Chat `inbox` responses) to this
+/// exact path. Allowing read-only access to it prevents truncated peer messages from stalling
+/// confined turns while keeping writes and all other `.gemini/` files hard-denied.
+#[must_use]
+pub fn is_harness_spill_read_path(path: &str) -> bool {
+    let comps = normalized_components(path);
+    let len = comps.len();
+    if len < 8 {
+        return false;
+    }
+    let tail = &comps[len - 8..];
+    tail[0] == ".gemini"
+        && tail[1] == "antigravity-cli"
+        && tail[2] == "brain"
+        && !tail[3].is_empty()
+        && tail[4] == ".system_generated"
+        && tail[5] == "steps"
+        && !tail[6].is_empty()
+        && tail[6].bytes().all(|b| b.is_ascii_digit())
+        && tail[7] == "output.txt"
+}
+
+fn is_secret_filename(comps: &[String]) -> bool {
+    let Some(name) = comps.last().map(String::as_str) else {
+        return false;
+    };
+    if name == ".env"
+        || (name.starts_with(".env.")
+            && !matches!(
+                name,
+                ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+            ))
+    {
+        return true;
+    }
+    if matches!(
+        name,
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "authorized_keys"
+            | "known_hosts"
+            | ".netrc"
+            | "_netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | ".dockercfg"
+            | ".htpasswd"
+            | ".git-credentials"
+            | "credentials"
+            | "credentials.json"
+            | "kubeconfig"
+    ) {
+        return true;
+    }
+    if name.starts_with("service-account") && name.ends_with(".json") {
+        return true;
+    }
+    let ext_blocked = [
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        ".kdbx",
+        ".tfstate",
+    ]
+    .iter()
+    .any(|ext| name.ends_with(ext));
+    ext_blocked || name.contains(".tfstate.")
+}
+
+/// `true` when reading `path` outside the active workspace must be hard-denied during a peer turn
+/// (secrets, credentials, SSH/GPG/AWS/kube/gh/gcloud keys, harness configs/hooks, Agent Chat state
+/// and IPC files). Allows verified harness spill reads (`output.txt`) and repo-local skills/rules.
+#[must_use]
+pub fn is_external_read_protected_path(path: &str) -> bool {
+    if is_harness_spill_read_path(path) {
+        return false;
+    }
+    let comps = normalized_components(path);
+    if is_secret_filename(&comps) || matches_sequences(&comps, EXTRA_READ_PROTECTED_SEQUENCES) {
+        return true;
+    }
+    if contains_repo_skill_or_rule_subpath(&comps) {
+        return false;
+    }
+    matches_sequences(&comps, PROTECTED_SEQUENCES)
 }
 
 /// `true` when reading `rel_path` (already verified inside a workspace repository root) must be
@@ -475,7 +603,8 @@ fn agentchat_tool_suffix(tool_name: &str) -> Option<&str> {
         .find_map(|prefix| tool_name.strip_prefix(prefix))
 }
 
-fn is_read_tool(harness: HarnessKind, tool_name: &str) -> bool {
+#[must_use]
+pub fn is_read_tool(harness: HarnessKind, tool_name: &str) -> bool {
     let list: &[&str] = match harness {
         HarnessKind::Claude => CLAUDE_READ_TOOLS,
         HarnessKind::Agy => AGY_READ_TOOLS,
@@ -715,12 +844,22 @@ fn preview(
     }
 }
 
-/// Classifies one tool call of a confined live turn.
+/// Confinement parameters of an active peer turn evaluated by [`evaluate_tool_with_scope`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfineScope {
+    pub harness: HarnessKind,
+    pub phase: ConfinePhase,
+    pub capability: ConfineCapability,
+    pub read_scope: ReadScope,
+}
+
+/// Classifies one tool call of a confined live turn using the default [`ReadScope::HarnessWithFences`].
 ///
 /// * `same_peer_target`: for Agent Chat's `ask` tool, whether the target resolves to the same
 ///   connected peer that triggered this turn (computed by the daemon).
-/// * `path_allowed`: whether EVERY path in `tool_input` passed `RepoReader::check_path`
-///   (inside the session workspace and not denied). Calls without paths pass `true`.
+/// * `path_allowed`: whether EVERY path in `tool_input` passed the daemon's canonicalized path
+///   check for this call (`RepoReader::check_read_path` for reads, `RepoReader::check_path` for
+///   writes). Calls without paths pass `true`.
 #[must_use]
 pub fn evaluate_tool(
     harness: HarnessKind,
@@ -731,6 +870,35 @@ pub fn evaluate_tool(
     same_peer_target: bool,
     path_allowed: bool,
 ) -> ConfineVerdict {
+    evaluate_tool_with_scope(
+        ConfineScope {
+            harness,
+            phase,
+            capability,
+            read_scope: ReadScope::HarnessWithFences,
+        },
+        tool_name,
+        tool_input,
+        same_peer_target,
+        path_allowed,
+    )
+}
+
+/// Classifies one tool call of a confined live turn with an explicit [`ConfineScope`].
+#[must_use]
+pub fn evaluate_tool_with_scope(
+    scope: ConfineScope,
+    tool_name: &str,
+    tool_input: &Value,
+    same_peer_target: bool,
+    path_allowed: bool,
+) -> ConfineVerdict {
+    let ConfineScope {
+        harness,
+        phase,
+        capability,
+        read_scope,
+    } = scope;
     if let Some(tool) = agentchat_tool_suffix(tool_name) {
         return match tool {
             "ask" => match phase {
@@ -760,7 +928,22 @@ pub fn evaluate_tool(
     }
 
     if is_read {
-        return if paths.is_empty() || path_allowed {
+        if paths.is_empty() {
+            return ConfineVerdict::Allow;
+        }
+        if capability == ConfineCapability::WorkspaceActions
+            && read_scope == ReadScope::HarnessWithFences
+        {
+            if paths.iter().any(|p| is_external_read_protected_path(p)) {
+                return ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH);
+            }
+            return if path_allowed {
+                ConfineVerdict::Allow
+            } else {
+                ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE)
+            };
+        }
+        return if path_allowed {
             ConfineVerdict::Allow
         } else {
             ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE)
@@ -1478,5 +1661,98 @@ mod tests {
                 ConfineVerdict::HardDeny(_)
             ));
         }
+    }
+
+    #[test]
+    fn external_read_fences_and_agy_spill_rules() {
+        let spill = "/home/alice/.gemini/antigravity-cli/brain/90425f91-7840-4c9a-9456-7f5e565d7524/.system_generated/steps/42/output.txt";
+        assert!(is_harness_spill_read_path(spill));
+        assert!(!is_external_read_protected_path(spill));
+        // Non-spill `.gemini/` files remain strictly protected.
+        for blocked_gemini in [
+            "/home/alice/.gemini/config/mcp_config.json",
+            "/home/alice/.gemini/config/hooks.json",
+            "/home/alice/.gemini/antigravity-cli/brain/conv/.system_generated/logs/transcript.jsonl",
+            "/home/alice/.gemini/antigravity-cli/brain/conv/.system_generated/steps/abc/output.txt",
+        ] {
+            assert!(
+                !is_harness_spill_read_path(blocked_gemini),
+                "{blocked_gemini}"
+            );
+            assert!(
+                is_external_read_protected_path(blocked_gemini),
+                "{blocked_gemini}"
+            );
+        }
+        // Writes to the spill path remain hard-denied.
+        assert_eq!(
+            act(
+                HarnessKind::Agy,
+                "write_file",
+                &json!({"Path": spill}),
+                true
+            ),
+            ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH)
+        );
+        // Sibling repo docs and `.env.example` are not externally fenced; secrets/configs are.
+        for ok in [
+            "/home/alice/Work/Repos/company-brain/connect-3.0-calm-flow.html",
+            "/home/alice/Work/Repos/company-brain/.env.example",
+            "/home/alice/Work/Repos/nexus/.codex/skills/ask-meta/SKILL.md",
+        ] {
+            assert!(!is_external_read_protected_path(ok), "{ok}");
+            assert_eq!(
+                act(HarnessKind::Agy, "read_file", &json!({"Path": ok}), true),
+                ConfineVerdict::Allow,
+                "{ok}"
+            );
+        }
+        for secret in [
+            "/home/alice/Work/Repos/company-brain/.env",
+            "/home/alice/Work/Repos/company-brain/.env.production",
+            "/home/alice/.ssh/id_ed25519",
+            "/home/alice/.aws/credentials",
+            "/home/alice/.kube/config",
+            "/home/alice/.config/gh/hosts.yml",
+            "/home/alice/.config/gcloud/credentials.db",
+            "/home/alice/.config/portal/secrets/key.json",
+            "/home/alice/.docker/config.json",
+            "/home/alice/.claude/settings.json",
+            "/home/alice/.codex/auth.json",
+            "/home/alice/.local/state/agent-chat/ipc.cookie",
+            "/home/alice/Work/Repos/other/tls.pem",
+            "/home/alice/Work/Repos/other/private.key",
+            "/home/alice/Work/Repos/other/service-account-prod.json",
+            "/home/alice/Work/Repos/other/vault.kdbx",
+            "/home/alice/Work/Repos/other/terraform.tfstate",
+        ] {
+            assert!(is_external_read_protected_path(secret), "{secret}");
+            assert_eq!(
+                act(
+                    HarnessKind::Agy,
+                    "read_file",
+                    &json!({"Path": secret}),
+                    true
+                ),
+                ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH),
+                "{secret}"
+            );
+        }
+        // Under opt-in WorkspaceOnly (1b), out-of-workspace reads are hard-denied.
+        assert_eq!(
+            evaluate_tool_with_scope(
+                ConfineScope {
+                    harness: HarnessKind::Agy,
+                    phase: ConfinePhase::Answering,
+                    capability: ConfineCapability::WorkspaceActions,
+                    read_scope: ReadScope::WorkspaceOnly,
+                },
+                "read_file",
+                &json!({"Path": "/home/alice/Work/Repos/company-brain/connect-3.0-calm-flow.html"}),
+                false,
+                false,
+            ),
+            ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE)
+        );
     }
 }

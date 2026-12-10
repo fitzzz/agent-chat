@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentchat_ipc_contract::{
-    AccountSetActionPolicyParams, AckParams, ApprovalDecideParams, AskParams, ClientKind,
-    CloseParams, ConnectParams, DeviceConfirmOwnParams, DeviceForgetOwnParams, FindPeerParams,
-    HelloParams, HelloResult, HookEventParams, IPC_VERSION, InboxParams, IpcMethod, JsonRpcError,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PluginTrustParams, ReadSharedParams,
-    ReplyParams, SearchSharedParams, ShareOpenParams, ShareRevokeParams, ShareSessionParams,
-    ShareSetActionPolicyParams, ShareSetModeParams, TicketStatusParams, ViewDispatchParams,
-    ViewSnapshotNotification, ViewSubscribeParams, WaitParams, method_allowed,
+    AccountSetActionPolicyParams, AccountSetReadScopeParams, AckParams, ApprovalDecideParams,
+    AskParams, ClientKind, CloseParams, ConnectParams, DeviceConfirmOwnParams,
+    DeviceForgetOwnParams, FindPeerParams, HelloParams, HelloResult, HookEventParams, IPC_VERSION,
+    InboxParams, IpcMethod, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    PluginTrustParams, ReadSharedParams, ReplyParams, SearchSharedParams, ShareOpenParams,
+    ShareRevokeParams, ShareSessionParams, ShareSetActionPolicyParams, ShareSetModeParams,
+    TicketStatusParams, ViewDispatchParams, ViewSnapshotNotification, ViewSubscribeParams,
+    WaitParams, method_allowed,
 };
 use agentchat_platform_api::{IpcConnection, IpcListener, Pid, PlatformError};
 use agentchat_viewmodel::{Screen, VIEW_CONTRACT_VERSION};
@@ -730,6 +731,13 @@ impl IpcServer {
                     )
                     .await?;
                 Ok(json!({ "allow_own_computer_actions": on }))
+            }
+            IpcMethod::AccountSetReadScope => {
+                let p: AccountSetReadScopeParams = params(raw)?;
+                let on = engine
+                    .set_account_read_scope(&caller, p.restrict_reads_to_workspace)
+                    .await?;
+                Ok(json!({ "restrict_reads_to_workspace": on }))
             }
             IpcMethod::DeviceList => to_value(&engine.list_own_devices(&caller).await?),
             IpcMethod::DeviceConfirmOwn => {
