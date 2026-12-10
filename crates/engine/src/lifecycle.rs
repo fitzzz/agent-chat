@@ -75,6 +75,8 @@ impl Engine {
         self.load_inbox().await;
         self.load_dirty_session_sync().await;
         self.load_account_action_policy().await;
+        self.load_hook_proofs().await;
+        self.load_confined_turns().await;
         let _ = self.inner.store.prune(self.now()).await;
         if let Ok(Some(url)) = self
             .inner
@@ -281,6 +283,7 @@ impl Engine {
                     self.retry_outbox().await;
                     let _ = self.maybe_rotate_kem().await;
                     if n % DISCOVERY_EVERY_TICKS == 1 {
+                        self.prune_stale_hook_proofs().await;
                         self.refresh_sessions_view().await;
                     }
                     if n % SETTINGS_EVERY_TICKS == 1 {

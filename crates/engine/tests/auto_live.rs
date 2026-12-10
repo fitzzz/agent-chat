@@ -12,18 +12,26 @@
 
 mod support;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agentchat_engine::live::{ACTION_WAIT_REASON, REPLY_FIRST_REASON};
-use agentchat_engine::{Caller, ChangeOrigin, ConnId, DaemonConfig, EngineError, RepoAccess};
-use agentchat_ipc_contract::{
-    AckParams, AskParams, ClientKind, HookEventParams, InboxParams, ReplyParams,
+use agentchat_connector_api::ProcessRef;
+use agentchat_engine::live::{
+    ACTION_WAIT_REASON, CONFINED_TURNS_SECRET_KEY, HOOK_PROOFS_SECRET_KEY, REPLY_FIRST_REASON,
 };
+use agentchat_engine::{
+    Caller, ChangeOrigin, ConnId, DaemonConfig, EngineError, IpcCookie, IpcServer, RepoAccess,
+};
+use agentchat_ipc_contract::{
+    AckParams, AskParams, ClientKind, HelloParams, HookEventParams, IPC_VERSION, InboxParams,
+    ReplyParams,
+};
+use agentchat_platform_api::{IpcConnection, PeerProcess, Pid, ProcessInfo, SecretStore as _};
 use agentchat_policy::confine::{ConfineCapability, ConfinePhase};
-use agentchat_policy::{DoorbellKind, HoldReason, OwnerDecision};
+use agentchat_policy::{DoorbellKind, GuardStatus, HoldReason, OwnerDecision};
 use agentchat_ports::{AnswerError, GrepMatch, RepoFile, RepoReader, Store as _};
 use agentchat_protocol::{
     ActionPolicy, AnsweringMode, Intent, ParticipantId, ReasonCode, TaskState, ThreadId, Timestamp,
@@ -1304,5 +1312,490 @@ async fn connect_share_creates_one_grantee_session_and_routes_both_ways() {
             .is_empty())
         .await,
         "grantee must receive owner's ask zero-click over the paired tunnel"
+    );
+}
+
+fn insert_paseo_claude_hook_tree(node: &Node, claude_pid: u32, claude_started_ms: u64) -> Pid {
+    let hook_pid = claude_pid + 2;
+    let sh_pid = claude_pid + 1;
+    node.processes.insert(
+        ProcessInfo {
+            pid: Pid(1),
+            parent: None,
+            started_at_ms: 10,
+            name: "systemd".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec!["systemd".into()],
+        },
+        BTreeMap::new(),
+    );
+    node.processes.insert(
+        ProcessInfo {
+            pid: Pid(50),
+            parent: Some(Pid(1)),
+            started_at_ms: 100,
+            name: "paseo".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec!["paseo".into(), "daemon".into()],
+        },
+        BTreeMap::new(),
+    );
+    node.processes.insert(
+        ProcessInfo {
+            pid: Pid(claude_pid),
+            parent: Some(Pid(50)),
+            started_at_ms: claude_started_ms,
+            name: "claude".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec!["claude".into()],
+        },
+        BTreeMap::new(),
+    );
+    node.processes.insert(
+        ProcessInfo {
+            pid: Pid(sh_pid),
+            parent: Some(Pid(claude_pid)),
+            started_at_ms: claude_started_ms + 50,
+            name: "sh".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec![
+                "sh".into(),
+                "-c".into(),
+                "agentchat hook claude SessionStart".into(),
+            ],
+        },
+        BTreeMap::new(),
+    );
+    node.processes.insert(
+        ProcessInfo {
+            pid: Pid(hook_pid),
+            parent: Some(Pid(sh_pid)),
+            started_at_ms: claude_started_ms + 55,
+            name: "agentchat".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec![
+                "agentchat".into(),
+                "hook".into(),
+                "claude".into(),
+                "SessionStart".into(),
+            ],
+        },
+        BTreeMap::new(),
+    );
+    Pid(hook_pid)
+}
+
+async fn prove_hook_with_peer(node: &Node, peer_pid: Pid) {
+    node.engine
+        .hook_event_from_peer(
+            &hook_caller(node),
+            Some(peer_pid),
+            &HookEventParams {
+                harness: "claude".into(),
+                event: "SessionStart".into(),
+                payload: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn hook_proof_persists_across_daemon_restart_with_live_process_and_routes_zero_click() {
+    let world = World::new();
+    let (mut alice, _root) = live_node(&world, "Alice", 2).await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+
+    let hook_pid = insert_paseo_claude_hook_tree(&alice, 4_000, 1_000);
+    prove_hook_with_peer(&alice, hook_pid).await;
+    assert_eq!(
+        alice.engine.guard_status(&alice.endpoint),
+        GuardStatus::Enforced
+    );
+    assert_eq!(
+        alice.engine.hook_proofs()[&alice.endpoint].process,
+        Some(ProcessRef {
+            pid: Pid(4_000),
+            started_at_ms: 1_000,
+        })
+    );
+
+    // Ephemeral `agentchat hook` and `sh` exit immediately; only `claude` + `paseo` stay alive.
+    alice.processes.remove(hook_pid);
+    alice.processes.remove(Pid(4_001));
+
+    // Restart agentchatd against the same store + secrets without firing any new hook!
+    world.restart(&mut alice).await;
+    assert_eq!(
+        alice.engine.guard_status(&alice.endpoint),
+        GuardStatus::Enforced,
+        "persisted proof-of-hook must survive daemon restart while harness process is live"
+    );
+
+    // Inbound clean Ask immediately after restart must route zero-click with ZERO approval hold.
+    bob.engine
+        .ask(
+            &bob.me_mcp(),
+            ask(&share.title, "Which field is the idempotency key?", 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .len()
+            == 1)
+        .await
+    );
+    assert!(
+        alice.engine.pending_holds().is_empty(),
+        "must not pop Read-only lock unavailable hold after daemon restart"
+    );
+    let (_, bell) = alice
+        .endpoints
+        .rings
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    assert_eq!(bell.kind, DoorbellKind::LiveQuestion);
+}
+
+#[tokio::test]
+async fn hook_proof_rejected_and_pruned_after_process_exit_or_pid_reuse() {
+    let world = World::new();
+    let (mut alice, _root) = live_node(&world, "Alice", 2).await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+
+    // 1. Process exits before daemon restart -> rejected & pruned, inbound Ask fails closed.
+    let hook_pid = insert_paseo_claude_hook_tree(&alice, 4_100, 1_000);
+    prove_hook_with_peer(&alice, hook_pid).await;
+    alice.processes.remove(hook_pid);
+    alice.processes.remove(Pid(4_101));
+    alice.processes.remove(Pid(4_100));
+
+    world.restart(&mut alice).await;
+    assert_eq!(
+        alice.engine.guard_status(&alice.endpoint),
+        GuardStatus::Unverified
+    );
+    assert!(alice.engine.hook_proofs().is_empty());
+
+    bob.engine
+        .ask(&bob.me_mcp(), ask(&share.title, "Still there?", 0))
+        .await
+        .unwrap();
+    assert!(eventually(2_000, || !alice.engine.pending_holds().is_empty()).await);
+    assert_eq!(
+        alice.engine.pending_holds()[0].1,
+        HoldReason::LiveConfinementUnavailable
+    );
+
+    // 2. PID reused with a different `started_at_ms` before restart -> rejected & pruned.
+    let hook_pid2 = insert_paseo_claude_hook_tree(&alice, 5_100, 2_000);
+    prove_hook_with_peer(&alice, hook_pid2).await;
+    assert_eq!(
+        alice.engine.guard_status(&alice.endpoint),
+        GuardStatus::Enforced
+    );
+    alice.processes.remove(hook_pid2);
+    alice.processes.remove(Pid(5_101));
+    alice.processes.insert(
+        ProcessInfo {
+            pid: Pid(5_100),
+            parent: Some(Pid(1)),
+            started_at_ms: 9_999,
+            name: "unhooked-agent".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec!["unhooked-agent".into()],
+        },
+        BTreeMap::new(),
+    );
+
+    world.restart(&mut alice).await;
+    assert_eq!(
+        alice.engine.guard_status(&alice.endpoint),
+        GuardStatus::Unverified,
+        "PID reuse with different started_at_ms must fail closed"
+    );
+    assert!(alice.engine.hook_proofs().is_empty());
+
+    // 3. PID reuse while daemon is still running -> lazy guard_status check fails closed.
+    let hook_pid3 = insert_paseo_claude_hook_tree(&alice, 6_100, 3_000);
+    prove_hook_with_peer(&alice, hook_pid3).await;
+    assert_eq!(
+        alice.engine.guard_status(&alice.endpoint),
+        GuardStatus::Enforced
+    );
+    alice.processes.insert(
+        ProcessInfo {
+            pid: Pid(6_100),
+            parent: Some(Pid(1)),
+            started_at_ms: 8_888,
+            name: "other-proc".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec!["other-proc".into()],
+        },
+        BTreeMap::new(),
+    );
+    assert_eq!(
+        alice.engine.guard_status(&alice.endpoint),
+        GuardStatus::Unverified,
+        "runtime PID reuse must immediately fail closed"
+    );
+    assert!(alice.engine.hook_proofs().is_empty());
+}
+
+#[tokio::test]
+async fn hook_proof_fails_closed_without_private_marker_writer_even_after_restore() {
+    let world = World::new();
+    let (mut alice, _root) = live_node(&world, "Alice", 2).await;
+
+    let hook_pid = insert_paseo_claude_hook_tree(&alice, 4_200, 1_500);
+    prove_hook_with_peer(&alice, hook_pid).await;
+    assert_eq!(
+        alice.engine.guard_status(&alice.endpoint),
+        GuardStatus::Enforced
+    );
+
+    // Disable private marker writer and restart while process is still live.
+    alice.cfg.write_private_file = None;
+    world.restart(&mut alice).await;
+    assert_eq!(
+        alice.engine.guard_status(&alice.endpoint),
+        GuardStatus::Unverified,
+        "guard_status must still fail closed without write_private_file"
+    );
+}
+
+#[tokio::test]
+async fn corrupted_persisted_hook_proof_and_turn_blobs_degrade_safely() {
+    let world = World::new();
+    let (mut alice, _root) = live_node(&world, "Alice", 2).await;
+
+    for corrupt in [
+        b"short".as_slice(),
+        b"0123456789012345678901234567890123456789-corrupted-ciphertext".as_slice(),
+    ] {
+        alice
+            .secrets
+            .put(HOOK_PROOFS_SECRET_KEY, corrupt)
+            .await
+            .unwrap();
+        alice
+            .secrets
+            .put(CONFINED_TURNS_SECRET_KEY, corrupt)
+            .await
+            .unwrap();
+        world.restart(&mut alice).await;
+        assert_eq!(
+            alice.engine.guard_status(&alice.endpoint),
+            GuardStatus::Unverified
+        );
+        assert!(alice.engine.hook_proofs().is_empty());
+        assert!(alice.engine.confined_turn(&alice.endpoint).is_none());
+    }
+}
+
+#[tokio::test]
+async fn active_confined_turn_survives_daemon_restart_and_cleans_up_marker_on_stop_or_death() {
+    let world = World::new();
+    let (mut alice, root) = live_node(&world, "Alice", 1).await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+
+    let hook_pid = insert_paseo_claude_hook_tree(&alice, 7_000, 4_000);
+    prove_hook_with_peer(&alice, hook_pid).await;
+    alice.processes.remove(hook_pid);
+    alice.processes.remove(Pid(7_001));
+
+    let res = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            ask(&share.title, "Which field is the idempotency key?", 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .len()
+            == 1)
+        .await
+    );
+    let items = release_live(&alice, 10).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(marker_files(&root).len(), 1);
+
+    // Restart agentchatd right in the middle of the active Answering turn!
+    world.restart(&mut alice).await;
+    assert_eq!(
+        alice.engine.guard_status(&alice.endpoint),
+        GuardStatus::Enforced
+    );
+    let restored = alice
+        .engine
+        .confined_turn(&alice.endpoint)
+        .expect("confined turn must be restored across daemon restart");
+    assert_eq!(restored.phase, ConfinePhase::Answering);
+    assert_eq!(restored.capability, ConfineCapability::ReadOnly);
+    assert_eq!(marker_files(&root).len(), 1);
+
+    // Mutating tools MUST remain blocked after restart (no bypass when daemon comes back up).
+    let blocked = pre_tool(&alice, "Bash", json!({"command": "rm -rf /tmp/x"})).await;
+    assert_eq!(blocked["decision"], "block");
+    assert_eq!(
+        pre_tool(&alice, "Read", json!({"file_path": "src/lib.rs"})).await["decision"],
+        "allow"
+    );
+
+    // Agent can still reply to Bob after restart, transitioning to Cooling, and Stop cleans up.
+    alice
+        .engine
+        .reply(
+            &alice.me_mcp(),
+            ReplyParams {
+                ticket: res.ticket.clone(),
+                text: "Use `event_id`.".into(),
+                refs: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.engine.confined_turn(&alice.endpoint).unwrap().phase,
+        ConfinePhase::Cooling
+    );
+    assert!(
+        eventually(2_000, || bob.engine.ticket(&res.ticket).unwrap().state
+            == TaskState::Completed)
+        .await
+    );
+    assert_eq!(hook(&alice, "Stop", json!({})).await["decision"], "allow");
+    assert!(alice.engine.confined_turn(&alice.endpoint).is_none());
+    assert!(marker_files(&root).is_empty());
+
+    // Start another Answering turn, then kill the harness process before restart -> marker cleaned!
+    bob.engine
+        .ask(&bob.me_mcp(), ask(&share.title, "Second question?", 0))
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .len()
+            == 1)
+        .await
+    );
+    release_live(&alice, 11).await;
+    assert_eq!(marker_files(&root).len(), 1);
+
+    alice.processes.remove(Pid(7_000));
+    world.restart(&mut alice).await;
+    assert!(alice.engine.confined_turn(&alice.endpoint).is_none());
+    assert!(
+        marker_files(&root).is_empty(),
+        "stale 0600 confine marker must be removed when harness process exited before restart"
+    );
+}
+
+#[tokio::test]
+async fn ipc_hook_event_captures_kernel_peer_pid_and_persists_proof_across_restart() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let world = World::new();
+    let (mut alice, _root) = live_node(&world, "Alice", 2).await;
+    let hook_pid = insert_paseo_claude_hook_tree(&alice, 7_500, 5_000);
+    alice
+        .endpoints
+        .pid_bindings
+        .lock()
+        .unwrap()
+        .insert(hook_pid, alice.endpoint.clone());
+
+    let cookie = IpcCookie::from_bytes([9u8; 32]);
+    let server = IpcServer::new(alice.engine.clone(), cookie.clone());
+    let (client_io, server_io) = tokio::io::duplex(8_192);
+    let serve_task = tokio::spawn(async move {
+        server
+            .serve_connection(IpcConnection {
+                stream: Box::new(server_io),
+                peer: PeerProcess {
+                    pid: Some(hook_pid),
+                    same_user: true,
+                },
+            })
+            .await;
+    });
+
+    let (rd, mut wr) = tokio::io::split(client_io);
+    let mut lines = BufReader::new(rd).lines();
+    let hello = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "daemon.hello",
+        "params": HelloParams {
+            ipc_version: IPC_VERSION,
+            view_contract: None,
+            cookie: cookie.to_hex().to_string(),
+            client: ClientKind::Hook,
+            tty: false,
+            popup_token: None,
+            shim: None,
+        }
+    });
+    wr.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+    let hello_resp: Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(hello_resp["result"]["bound_endpoint"], alice.endpoint.0);
+
+    let hook_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "hook.event",
+        "params": HookEventParams {
+            harness: "claude".into(),
+            event: "SessionStart".into(),
+            payload: json!({}),
+        }
+    });
+    wr.write_all(format!("{hook_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let hook_resp: Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(hook_resp["result"]["decision"], "allow");
+    drop(wr);
+    drop(lines);
+    serve_task.await.unwrap();
+
+    // Ephemeral hook + shell exit; daemon restarts; proof stays Enforced via live claude PID.
+    alice.processes.remove(hook_pid);
+    alice.processes.remove(Pid(7_501));
+    world.restart(&mut alice).await;
+    assert_eq!(
+        alice.engine.guard_status(&alice.endpoint),
+        GuardStatus::Enforced
+    );
+    assert_eq!(
+        alice.engine.hook_proofs()[&alice.endpoint].process,
+        Some(ProcessRef {
+            pid: Pid(7_500),
+            started_at_ms: 5_000,
+        })
     );
 }

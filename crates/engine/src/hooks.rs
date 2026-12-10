@@ -6,6 +6,7 @@
 //!   `Stop` fires a one-shot nudge per undelivered pull-floor ticket (`last_ring_floor && !nudged`).
 
 use agentchat_ipc_contract::{HookEventParams, WakePath};
+use agentchat_platform_api::Pid;
 use agentchat_policy::{Doorbell, DoorbellKind, SafeLabel};
 use agentchat_protocol::Intent;
 use serde_json::{Value, json};
@@ -147,17 +148,28 @@ impl Engine {
         Ok(json!({ "decision": "allow" }))
     }
 
-    /// Async IPC entrypoint for `hook.event`: adds daemon-authored wake-path hint on
-    /// `SessionStart` / `UserPromptSubmit` / `PreInvocation` when no unread inbox items exist yet.
+    /// Async IPC entrypoint for `hook.event` without a kernel peer PID (unit tests / direct calls).
     pub async fn hook_event_async(
         &self,
         caller: &Caller,
         params: &HookEventParams,
     ) -> Result<Value, EngineError> {
+        self.hook_event_from_peer(caller, None, params).await
+    }
+
+    /// Async IPC entrypoint for `hook.event` carrying the kernel-attested `peer_pid` so
+    /// proof-of-hook heartbeats anchor to the live harness process `(pid, started_at_ms)` across
+    /// daemon restarts, and adds daemon-authored wake-path hints on prompt hooks.
+    pub async fn hook_event_from_peer(
+        &self,
+        caller: &Caller,
+        peer_pid: Option<Pid>,
+        params: &HookEventParams,
+    ) -> Result<Value, EngineError> {
         let event = params.event.to_ascii_lowercase();
         if let Some(endpoint) = caller.endpoint.as_ref()
             && let Some(resp) = self
-                .confined_hook_event(endpoint, &params.harness, &event, &params.payload)
+                .confined_hook_event(endpoint, peer_pid, &params.harness, &event, &params.payload)
                 .await
         {
             return Ok(resp);

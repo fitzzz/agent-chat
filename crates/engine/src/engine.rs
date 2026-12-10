@@ -457,7 +457,7 @@ pub struct State {
     pub tampered_holds: u32,
     pub server_url: Option<String>,
     pub connection: Option<ConnectionState>,
-    /// AUTO-LIVE-001: proof-of-hook heartbeats (this daemon run only).
+    /// AUTO-LIVE-001: proof-of-hook heartbeats (process-attested entries persisted encrypted across restarts).
     pub hooks: BTreeMap<EndpointId, crate::live::HookProof>,
     /// AUTO-LIVE-001: active confined live turns per endpoint.
     pub turns: BTreeMap<EndpointId, crate::live::ConfinedTurn>,

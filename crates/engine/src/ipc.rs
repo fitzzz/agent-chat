@@ -689,7 +689,9 @@ impl IpcServer {
             }
             IpcMethod::HookEvent => {
                 let p: HookEventParams = params(raw)?;
-                engine.hook_event_async(&caller, &p).await
+                engine
+                    .hook_event_from_peer(&caller, session.peer_pid, &p)
+                    .await
             }
             IpcMethod::McpConnect => {
                 let p: ConnectParams = params(raw)?;
