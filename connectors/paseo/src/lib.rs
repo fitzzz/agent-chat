@@ -106,6 +106,19 @@ fn expand_home_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// Reads the live Paseo daemon PID from `$PASEO_HOME/paseo.pid` (or `$HOME/.paseo/paseo.pid`)
+/// when `paseo ls -g --json` does not include per-agent PIDs, so `SessionGraph` can verify
+/// kernel process ancestry for nested `agy`/`claude`/`codex` agents launched by Paseo.
+fn read_paseo_daemon_pid() -> Option<u64> {
+    let dir = std::env::var_os("PASEO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".paseo")))?;
+    let raw = std::fs::read_to_string(dir.join("paseo.pid")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.get("pid").and_then(Value::as_u64)
+}
+
 mod door {
     use async_trait::async_trait;
     use serde_json::Value;
@@ -366,6 +379,7 @@ impl Connector for PaseoConnector {
     async fn discover(&self) -> Result<Vec<DetectedSession>, ConnectorError> {
         self.require_rung()?;
         let mut out = Vec::new();
+        let fallback_daemon_pid = read_paseo_daemon_pid();
         for agent in self.agents().await? {
             let id = agent
                 .get("id")
@@ -374,6 +388,7 @@ impl Connector for PaseoConnector {
             let process = agent
                 .get("pid")
                 .and_then(Value::as_u64)
+                .or(fallback_daemon_pid)
                 .and_then(|p| serde_json::from_value(json!(p)).ok())
                 .and_then(|pid| self.env.processes.info(pid))
                 .map(|i| ProcessRef {
