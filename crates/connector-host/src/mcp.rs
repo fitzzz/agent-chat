@@ -142,6 +142,7 @@ fn is_host_or_init(proc: &ProcessInfo) -> bool {
         lower.as_str(),
         "hc" | "herdr"
             | "paseo"
+            | "paseo.bin"
             | "t3code"
             | "tmux"
             | "zellij"

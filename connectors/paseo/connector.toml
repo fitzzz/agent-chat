@@ -25,7 +25,7 @@ cli_timeout_ms = 10000
 single_writer = true
 
 [used_surface]
-commands = ["paseo ls --json", "paseo send --behavior queue --json", "paseo logs --json", "paseo --version"]
+commands = ["paseo ls -g --json", "paseo send --behavior queue --no-wait --json", "paseo logs --json", "paseo --version"]
 env_vars = ["PASEO_AGENT_ID"]
 
 [[rungs]]

@@ -54,7 +54,7 @@ The built-in `mcp` Live Door (`crates/connector-host/src/mcp.rs` + `listeners.rs
 | Crate | Role | Doors | Key behaviour |
 | --- | --- | --- | --- |
 | `herdr` | Host | `hc` OpenRPC NDJSON over `LocalIpc` (socket from `HC_TERMINAL_SOCKET` of a live process, or `params.socket_path`) | `terminal.get` guard, then `terminal.send {force:false, if:"idle", timeout: draft_wait_s=60}`. Draft and blocked are refused. `terminal.label` pins shares (`pin_label`). `terminal.read` provides context. `hello` probes the required methods. |
-| `paseo` | Host, single writer | `paseo` CLI via `SpawnPort` | Every wake is `send --behavior queue --json <agent> <doorbell>`, even when idle. Fixture-first, `preview` rung until spike S-5. |
+| `paseo` | Host, single writer | `paseo` CLI via `SpawnPort` (auto-prefers bundled headless `resources/bin/paseo` over Electron `AppRun`) | Discovers across all workspaces via `ls -g --json` (top-level array or `{agents}`, `name`/`title`, `permission` status, `~/` cwd expansion, leading startup logs stripped). Every wake is `send --behavior queue --no-wait --json <agent> <doorbell>`, even when idle. |
 | `t3code` | Host, single writer | Minimal RFC 6455 loopback WS (`ws_url`, optional local bearer from `<state_dir>/t3code/token`) | `orchestration.dispatchCommand` with `message.dispatch` and `dispatchMode.type = "queue_after_active"`. Worktree is reported as `repo_root`. `preview` rung. |
 | `claude-code` | Agent | Inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`) + hooks state dir | Unix: tokenless `params.inbound_line`; the token is never read. Windows (`requires_daemon_claude_hold`): daemon-side hold first (only `reply_ready`/`approved_request` doorbells, idle sessions only), then `inbound_line_with_token`. Notes go to the `UserPromptSubmit` queue. Native ids are `pid@started_at_ms`. |
 | `codex` | Agent | `codex app-server` control socket (JSON-RPC lite, `initialize`/`initialized` per connection) | `thread/loaded/list` + `thread/read` for discovery, `turn/start` to wake, `thread/inject_items` for notes, `thread/fork {ephemeral:true}` for read-only forks. `--no-daemon` processes and `!supports_codex_control_socket` platforms are reported with `wake_suppressed`, so the host routes through Herdr, hooks, or MCP. |
@@ -71,6 +71,6 @@ Each external connector bundles `connector.toml` (`include_str!`) with hot-patch
 
 ## Known limits (tracked for Phase 4 / spike S-5)
 
-- Paseo CLI and T3 Code WS shapes are fixture-first assumptions (`preview` rungs) until spike S-5 records live traffic. The same applies to OpenCode's `permission`/`input` status words and Claude's inbox ack line (`params.ack_expected`).
+- T3 Code WS shapes are fixture-first assumptions (`preview` rung) until live traffic is recorded; Paseo 0.20.3 CLI shapes (`ls -g --json`, `send --behavior queue --no-wait --json`, `logs --json` items, headless `resources/bin/paseo`) are verified against live Paseo 0.20.3. The same applies to OpenCode's `permission`/`input` status words and Claude's inbox ack line (`params.ack_expected`).
 - Claude hook state files (`<state_dir>/claude-code/sessions/<id>.json`) are written by the daemon's hook handlers.
 - `Connector::events()` returns an empty stream for all pilots. Discovery is pull-based through `ConnectorHost::refresh`, and `Endpoints::changes` emits on every graph diff.

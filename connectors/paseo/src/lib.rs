@@ -36,14 +36,75 @@ pub const CEILING: [Capability; 5] = [
 ];
 
 /// Non-secret variables the `paseo` CLI may see.
-const CLI_ENV: [&str; 6] = [
+const CLI_ENV: [&str; 9] = [
     "PATH",
     "HOME",
     "USERPROFILE",
     "APPDATA",
     "LANG",
     "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
 ];
+
+/// Prefers the bundled headless CLI wrapper (`<appdir>/resources/bin/paseo`) when the configured
+/// `paseo` binary resolves to a Linux/macOS Electron desktop launcher (`AppRun` / `Paseo`), which
+/// otherwise prints startup logs to stdout and crashes without `$DISPLAY`.
+fn resolve_paseo_binary(configured: &str) -> PathBuf {
+    let candidate = PathBuf::from(configured);
+    let resolved = if candidate.components().count() == 1 {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(configured))
+                .find(|p| p.is_file())
+        })
+    } else if candidate.is_file() {
+        Some(candidate.clone())
+    } else {
+        None
+    };
+    if let Some(path) = resolved
+        && let Ok(canon) = std::fs::canonicalize(&path)
+        && let Some(app_dir) = canon.parent()
+    {
+        let headless = app_dir.join("resources").join("bin").join("paseo");
+        if headless.is_file() {
+            return headless;
+        }
+    }
+    candidate
+}
+
+/// Parses JSON from Paseo stdout, tolerating leading desktop startup log lines emitted by the
+/// Electron wrapper before the trailing JSON array/object.
+fn parse_json_stdout(trimmed: &str) -> Result<Value, serde_json::Error> {
+    match serde_json::from_str(trimmed) {
+        Ok(v) => Ok(v),
+        Err(first_err) => {
+            let mut offset = 0;
+            for line in trimmed.split_inclusive('\n') {
+                let t = line.trim_start();
+                if (t.starts_with('[') || t.starts_with('{'))
+                    && let Ok(v) = serde_json::from_str::<Value>(trimmed[offset..].trim())
+                {
+                    return Ok(v);
+                }
+                offset += line.len();
+            }
+            Err(first_err)
+        }
+    }
+}
+
+fn expand_home_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
 
 mod door {
     use async_trait::async_trait;
@@ -90,7 +151,7 @@ impl Door for CliDoor {
             .env
             .spawner
             .run(SpawnRequest {
-                program: PathBuf::from(&self.binary),
+                program: resolve_paseo_binary(&self.binary),
                 args,
                 cwd: None,
                 env_allowlist: CLI_ENV.iter().map(|s| (*s).to_string()).collect(),
@@ -118,9 +179,17 @@ impl Door for CliDoor {
         if trimmed.is_empty() {
             return Ok(Value::Null);
         }
-        match serde_json::from_str(trimmed) {
+        match parse_json_stdout(trimmed) {
             Ok(v) => Ok(v),
-            Err(_) if method == "--version" => Ok(json!({ "version": trimmed })),
+            Err(_) if method == "--version" => {
+                let ver = trimmed
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or(trimmed);
+                Ok(json!({ "version": ver }))
+            }
             Err(e) => Err(DoorError::Drift(format!("paseo output is not JSON: {e}"))),
         }
     }
@@ -132,7 +201,9 @@ pub fn map_status(raw: Option<&str>) -> SessionState {
     match raw {
         Some("idle" | "ready" | "done") => SessionState::Idle,
         Some("running" | "busy" | "working") => SessionState::Busy,
-        Some("waiting_permission" | "needs_permission" | "blocked") => SessionState::Blocked,
+        Some("permission" | "waiting_permission" | "needs_permission" | "blocked") => {
+            SessionState::Blocked
+        }
         Some("awaiting_input" | "drafting") => SessionState::HumanDrafting,
         _ => SessionState::Unknown,
     }
@@ -186,11 +257,14 @@ impl PaseoConnector {
     }
 
     async fn agents(&self) -> Result<Vec<Value>, ConnectorError> {
-        let v = self.run(&["ls", "--json"]).await.map_err(map_err)?;
+        let v = self.run(&["ls", "-g", "--json"]).await.map_err(map_err)?;
+        if let Some(arr) = v.as_array() {
+            return Ok(arr.clone());
+        }
         v.get("agents")
             .and_then(Value::as_array)
             .cloned()
-            .ok_or_else(|| ConnectorError::Drift("`paseo ls --json` lacks `agents`".to_string()))
+            .ok_or_else(|| ConnectorError::Drift("`paseo ls -g --json` lacks `agents`".to_string()))
     }
 
     pub(crate) async fn ring_doorbell(
@@ -214,11 +288,13 @@ impl PaseoConnector {
             _ => {}
         }
         let text = doorbell.render();
-        // ALWAYS explicit queue: external callers default to `interrupt`.
+        // ALWAYS explicit queue + --no-wait: external callers default to `interrupt`, and
+        // omitting `--no-wait` blocks until the entire turn finishes (tripping the CLI timeout).
         let args = [
             "send",
             "--behavior",
             "queue",
+            "--no-wait",
             "--json",
             session.0.as_str(),
             text.as_str(),
@@ -309,18 +385,24 @@ impl Connector for PaseoConnector {
             if let Some(provider) = agent.get("provider").and_then(Value::as_str) {
                 metadata.insert("provider".to_string(), json!(provider));
             }
+            let title = agent
+                .get("title")
+                .or_else(|| agent.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && *s != "-")
+                .unwrap_or(id)
+                .to_string();
             out.push(DetectedSession {
                 native_id: NativeSessionId(id.to_string()),
-                title: agent
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or(id)
-                    .to_string(),
+                title,
                 connector_id: CONNECTOR_ID.to_string(),
                 role: ConnectorRole::Host,
                 state: map_status(agent.get("status").and_then(Value::as_str)),
                 process,
-                cwd: agent.get("cwd").and_then(Value::as_str).map(PathBuf::from),
+                cwd: agent
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(expand_home_path),
                 repo_root: None,
                 harness_version: None,
                 metadata,
@@ -368,10 +450,23 @@ impl Connector for PaseoConnector {
             .run(&["logs", session.0.as_str(), "--json"])
             .await
             .map_err(map_err)?;
-        let text = v
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ConnectorError::Drift("`paseo logs` lacks `text`".to_string()))?;
+        let text: String = if let Some(s) = v.get("text").and_then(Value::as_str) {
+            s.to_string()
+        } else if let Some(items) = v.get("items").and_then(Value::as_array) {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.get("text")
+                        .or_else(|| item.get("content"))
+                        .and_then(Value::as_str)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            return Err(ConnectorError::Drift(
+                "`paseo logs` lacks `text` or `items`".to_string(),
+            ));
+        };
         let mut start = text.len().saturating_sub(max_bytes);
         while !text.is_char_boundary(start) {
             start += 1;
@@ -581,7 +676,7 @@ mod tests {
         .await
         .unwrap();
         let call = spawner.calls.lock().unwrap()[0].clone();
-        assert_eq!(call.program, PathBuf::from("paseo"));
+        assert_eq!(call.program, resolve_paseo_binary("paseo"));
         assert_eq!(call.args[3], "a1");
         assert_eq!(
             call.args[4], text,
@@ -602,10 +697,10 @@ mod tests {
             door.call("send", json!({"args": []})).await,
             Err(DoorError::Timeout)
         );
-        // Plain-text `--version` banner is accepted cleanly by probe.
+        // Plain-text `--version` banner with leading Electron startup logs is accepted cleanly.
         *spawner.next_output.lock().unwrap() = Some(SpawnOutput {
             exit_code: 0,
-            stdout: b"paseo 0.4.2\n".to_vec(),
+            stdout: b"13:10:55.119 > [desktop] app startup\n0.20.3\n".to_vec(),
             stderr: Vec::new(),
             timed_out: false,
         });
@@ -613,7 +708,29 @@ mod tests {
             door.call("--version", json!({"args": ["--version"]}))
                 .await
                 .unwrap(),
-            json!({"version": "paseo 0.4.2"})
+            json!({"version": "0.20.3"})
+        );
+        // Startup log lines before trailing JSON array are tolerated cleanly.
+        *spawner.next_output.lock().unwrap() = Some(SpawnOutput {
+            exit_code: 0,
+            stdout: b"13:10:55.119 > [desktop] app startup\n[{\"id\":\"a1\",\"name\":\"demo\",\"status\":\"idle\"}]\n".to_vec(),
+            stderr: Vec::new(),
+            timed_out: false,
+        });
+        assert_eq!(
+            door.call("ls", json!({"args": ["ls", "-g", "--json"]}))
+                .await
+                .unwrap(),
+            json!([{"id": "a1", "name": "demo", "status": "idle"}])
+        );
+    }
+
+    #[test]
+    fn paseo_020_array_and_permission_status_parse_cleanly() {
+        assert_eq!(map_status(Some("permission")), SessionState::Blocked);
+        assert_eq!(
+            parse_json_stdout("13:10:55 [desktop] startup\n[]").unwrap(),
+            json!([])
         );
     }
 
