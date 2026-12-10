@@ -1,5 +1,5 @@
 ---
-read_when: Implementing the daemon engine, IPC, live turns, or answering
+read_when: Implementing daemon engine, IPC, live turns, or answering
 paths:
   - "crates/engine/**"
 checks: []

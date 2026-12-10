@@ -1,0 +1,9 @@
+{
+  // Synthetic Gemini CLI 0.64.0 fixture: // comments allowed, trailing commas rejected
+  "mcpServers": {
+    "example-sibling": {
+      "command": "/usr/local/bin/example-mcp",
+      "args": []
+    }
+  }
+}

@@ -2,14 +2,16 @@
 
 //! WP-4 OpenCode agent connector over `opencode serve` REST.
 //!
-//! The `/doc` OpenAPI document is verified BEFORE every `prompt_async`; if the experimental
-//! routes shift, the connector reports `Drift` cleanly instead of guessing. Doorbells use
-//! `POST /session/{id}/prompt_async`; quiet notes use the same route with `noReply: true`
-//! (recorded in history, no model turn); context is read from `GET /session/{id}/message`.
+//! Probes `/openapi.json` (OpenCode v2: `/api/session`, `/api/session/active`,
+//! `POST /api/session/{id}/prompt`, `GET /api/session/{id}/message`) with automatic fallback to
+//! `/doc` (OpenCode v1: `/session`, `/session/status`, `POST /session/{id}/prompt_async`,
+//! `GET /session/{id}/message`) BEFORE every wake. If required routes are missing for both
+//! generations, the connector fails closed to `Drift` instead of guessing. Quiet notes set
+//! `noReply: true` (recorded in history, no model turn).
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentchat_connector_api::{
@@ -27,13 +29,59 @@ pub const CONNECTOR_ID: &str = "opencode";
 pub const RUNG_ID: &str = "opencode-http";
 const MANIFEST_TOML: &str = include_str!("../connector.toml");
 
-/// Routes (normalized `{id}` form) the connector depends on.
+/// OpenCode v1 routes (normalized `{id}` form) the connector falls back to when `/openapi.json`
+/// is unavailable.
 pub const REQUIRED_ROUTES: [&str; 4] = [
     "/session",
     "/session/status",
     "/session/{id}/prompt_async",
     "/session/{id}/message",
 ];
+
+/// OpenCode v2 routes (normalized `{id}` form) verified against `opencode 2.5.1`.
+pub const REQUIRED_ROUTES_V2: [&str; 4] = [
+    "/api/session",
+    "/api/session/active",
+    "/api/session/{id}/prompt",
+    "/api/session/{id}/message",
+];
+
+/// Detected OpenCode REST API generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiVersion {
+    V1,
+    V2,
+}
+
+impl ApiVersion {
+    const fn sessions_route(self) -> &'static str {
+        match self {
+            Self::V1 => "/session",
+            Self::V2 => "/api/session",
+        }
+    }
+
+    const fn status_route(self) -> &'static str {
+        match self {
+            Self::V1 => "/session/status",
+            Self::V2 => "/api/session/active",
+        }
+    }
+
+    const fn prompt_method(self) -> &'static str {
+        match self {
+            Self::V1 => "POST /session/{id}/prompt_async",
+            Self::V2 => "POST /api/session/{id}/prompt",
+        }
+    }
+
+    const fn message_route(self) -> &'static str {
+        match self {
+            Self::V1 => "/session/{id}/message",
+            Self::V2 => "/api/session/{id}/message",
+        }
+    }
+}
 
 /// Compiled capability ceiling (Law L8).
 pub const CEILING: [Capability; 6] = [
@@ -174,9 +222,72 @@ pub fn map_status(status: Option<&Value>) -> SessionState {
     }
 }
 
+/// Normalizes a v2 `/api/session/active` payload into the same `session_id -> status object` map
+/// accepted by [`map_status`]. Supports object maps, `{ "sessions" | "active": [...] }` wrappers,
+/// and arrays of session objects or active session ID strings.
+fn parse_v2_active_statuses(val: Value) -> Result<Map<String, Value>, ConnectorError> {
+    let normalize_list = |arr: &[Value]| -> Result<Map<String, Value>, ConnectorError> {
+        let mut out = Map::new();
+        for item in arr {
+            if let Some(id) = item.as_str() {
+                out.insert(id.to_string(), json!({ "type": "busy" }));
+                continue;
+            }
+            let Some(obj) = item.as_object() else {
+                return Err(ConnectorError::Drift(
+                    "/api/session/active contains invalid entry".to_string(),
+                ));
+            };
+            let Some(id) = obj.get("id").and_then(Value::as_str) else {
+                return Err(ConnectorError::Drift(
+                    "/api/session/active entry lacks `id`".to_string(),
+                ));
+            };
+            let status_val = if let Some(s) = obj.get("status") {
+                if let Some(word) = s.as_str() {
+                    json!({ "type": word })
+                } else if s.is_object() {
+                    s.clone()
+                } else {
+                    Value::Null
+                }
+            } else if let Some(t) = obj.get("type") {
+                if let Some(word) = t.as_str() {
+                    json!({ "type": word })
+                } else {
+                    Value::Null
+                }
+            } else {
+                json!({ "type": "busy" })
+            };
+            out.insert(id.to_string(), status_val);
+        }
+        Ok(out)
+    };
+
+    match val {
+        Value::Array(arr) => normalize_list(&arr),
+        Value::Object(obj) => {
+            if obj.len() == 1
+                && let Some(arr) = obj
+                    .get("sessions")
+                    .or_else(|| obj.get("active"))
+                    .and_then(Value::as_array)
+            {
+                return normalize_list(arr);
+            }
+            Ok(obj)
+        }
+        _ => Err(ConnectorError::Drift(
+            "/api/session/active has unexpected shape".to_string(),
+        )),
+    }
+}
+
 pub struct OpenCodeConnector {
     manifest: ConnectorManifest,
     door: Arc<dyn Door>,
+    api_version: Mutex<Option<ApiVersion>>,
 }
 
 impl core::fmt::Debug for OpenCodeConnector {
@@ -198,7 +309,25 @@ fn map_err(e: DoorError) -> ConnectorError {
 
 impl OpenCodeConnector {
     fn with_door(manifest: ConnectorManifest, door: Arc<dyn Door>) -> Self {
-        Self { manifest, door }
+        Self {
+            manifest,
+            door,
+            api_version: Mutex::new(None),
+        }
+    }
+
+    fn cached_api_version(&self) -> Option<ApiVersion> {
+        *self
+            .api_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_api_version(&self, version: ApiVersion) {
+        *self
+            .api_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(version);
     }
 
     fn require_rung(&self) -> Result<(), ConnectorError> {
@@ -211,38 +340,105 @@ impl OpenCodeConnector {
         }
     }
 
-    async fn get(&self, route: &str, id: &str) -> Result<Value, ConnectorError> {
+    async fn get_raw(&self, route: &str, id: &str) -> Result<Value, DoorError> {
         self.door
             .call(&format!("GET {route}"), json!({ "id": id }))
             .await
-            .map_err(map_err)
     }
 
-    /// Verifies the `/doc` OpenAPI surface; returns missing routes.
-    async fn missing_routes(&self) -> Result<Vec<&'static str>, ConnectorError> {
-        let doc = self.get("/doc", "").await?;
+    async fn get(&self, route: &str, id: &str) -> Result<Value, ConnectorError> {
+        self.get_raw(route, id).await.map_err(map_err)
+    }
+
+    fn classify_openapi(doc: &Value, spec_path: &str) -> Result<ApiVersion, ConnectorError> {
         let paths = doc
             .get("paths")
             .and_then(Value::as_object)
-            .ok_or_else(|| ConnectorError::Drift("/doc lacks OpenAPI `paths`".to_string()))?;
+            .ok_or_else(|| ConnectorError::Drift(format!("{spec_path} lacks OpenAPI `paths`")))?;
         let have: Vec<String> = paths.keys().map(|k| normalize_route(k)).collect();
-        Ok(REQUIRED_ROUTES
+        let missing_v2: Vec<&str> = REQUIRED_ROUTES_V2
             .iter()
             .copied()
             .filter(|r| !have.iter().any(|h| h == r))
-            .collect())
+            .collect();
+        if missing_v2.is_empty() {
+            return Ok(ApiVersion::V2);
+        }
+        let missing_v1: Vec<&str> = REQUIRED_ROUTES
+            .iter()
+            .copied()
+            .filter(|r| !have.iter().any(|h| h == r))
+            .collect();
+        if missing_v1.is_empty() {
+            return Ok(ApiVersion::V1);
+        }
+        let missing = if spec_path == "/openapi.json" {
+            missing_v2
+        } else {
+            missing_v1
+        };
+        Err(ConnectorError::Drift(format!(
+            "opencode {spec_path} lacks {}",
+            missing.join(", ")
+        )))
+    }
+
+    /// Probes `/openapi.json` first (OpenCode v2), falling back to `/doc` (OpenCode v1) on 404/405.
+    /// Fails closed to `ConnectorError::Drift` if required routes are missing for both generations.
+    async fn detect_api_version(&self) -> Result<ApiVersion, ConnectorError> {
+        match self.get_raw("/openapi.json", "").await {
+            Ok(doc) => {
+                let version = Self::classify_openapi(&doc, "/openapi.json")?;
+                self.set_api_version(version);
+                Ok(version)
+            }
+            Err(DoorError::Rejected {
+                code: 404 | 405, ..
+            }) => {
+                let doc = self.get("/doc", "").await?;
+                let version = Self::classify_openapi(&doc, "/doc")?;
+                self.set_api_version(version);
+                Ok(version)
+            }
+            Err(e) => Err(map_err(e)),
+        }
+    }
+
+    async fn statuses_for(
+        &self,
+        version: ApiVersion,
+    ) -> Result<Map<String, Value>, ConnectorError> {
+        let raw = self.get(version.status_route(), "").await?;
+        match version {
+            ApiVersion::V1 => raw.as_object().cloned().ok_or_else(|| {
+                ConnectorError::Drift("/session/status is not an object".to_string())
+            }),
+            ApiVersion::V2 => parse_v2_active_statuses(raw),
+        }
     }
 
     async fn statuses(&self) -> Result<Map<String, Value>, ConnectorError> {
-        self.get("/session/status", "")
-            .await?
-            .as_object()
-            .cloned()
-            .ok_or_else(|| ConnectorError::Drift("/session/status is not an object".to_string()))
+        if let Some(version) = self.cached_api_version() {
+            return self.statuses_for(version).await;
+        }
+        match self.get_raw("/session/status", "").await {
+            Ok(raw) => raw.as_object().cloned().ok_or_else(|| {
+                ConnectorError::Drift("/session/status is not an object".to_string())
+            }),
+            Err(DoorError::Rejected {
+                code: 404 | 405, ..
+            }) => {
+                let raw = self.get("/api/session/active", "").await?;
+                self.set_api_version(ApiVersion::V2);
+                parse_v2_active_statuses(raw)
+            }
+            Err(e) => Err(map_err(e)),
+        }
     }
 
-    async fn prompt(
+    async fn prompt_for(
         &self,
+        version: ApiVersion,
         session: &NativeSessionId,
         text: &str,
         no_reply: bool,
@@ -253,7 +449,7 @@ impl OpenCodeConnector {
         }
         self.door
             .call(
-                "POST /session/{id}/prompt_async",
+                version.prompt_method(),
                 json!({ "id": session.0, "body": body }),
             )
             .await
@@ -266,14 +462,8 @@ impl OpenCodeConnector {
         options: RingOptions,
     ) -> Result<DeliveryOutcome, ConnectorError> {
         self.require_rung()?;
-        let missing = self.missing_routes().await?;
-        if !missing.is_empty() {
-            return Err(ConnectorError::Drift(format!(
-                "opencode /doc lacks {}",
-                missing.join(", ")
-            )));
-        }
-        let state = map_status(self.statuses().await?.get(&session.0));
+        let version = self.detect_api_version().await?;
+        let state = map_status(self.statuses_for(version).await?.get(&session.0));
         match state {
             SessionState::Blocked | SessionState::HumanDrafting | SessionState::Unknown => {
                 return Ok(DeliveryOutcome::Refused { state });
@@ -283,7 +473,10 @@ impl OpenCodeConnector {
             }
             SessionState::Idle | SessionState::Busy => {}
         }
-        match self.prompt(session, &doorbell.render(), false).await {
+        match self
+            .prompt_for(version, session, &doorbell.render(), false)
+            .await
+        {
             Ok(_) => Ok(DeliveryOutcome::Delivered { native_turn: None }),
             Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
             Err(e) => Err(map_err(e)),
@@ -296,7 +489,24 @@ impl OpenCodeConnector {
         note: &QuietNote,
     ) -> Result<DeliveryOutcome, ConnectorError> {
         self.require_rung()?;
-        match self.prompt(session, &note.render(), true).await {
+        let text = note.render();
+        let res = if let Some(version) = self.cached_api_version() {
+            self.prompt_for(version, session, &text, true).await
+        } else {
+            match self.prompt_for(ApiVersion::V1, session, &text, true).await {
+                Err(DoorError::Rejected {
+                    code: 404 | 405, ..
+                }) => {
+                    let retry = self.prompt_for(ApiVersion::V2, session, &text, true).await;
+                    if retry.is_ok() {
+                        self.set_api_version(ApiVersion::V2);
+                    }
+                    retry
+                }
+                other => other,
+            }
+        };
+        match res {
             Ok(_) => Ok(DeliveryOutcome::Queued),
             Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
             Err(e) => Err(map_err(e)),
@@ -315,9 +525,8 @@ impl Connector for OpenCodeConnector {
     }
 
     async fn probe(&self) -> Result<ProbeReport, ConnectorError> {
-        let (available, detail) = match self.missing_routes().await {
-            Ok(m) if m.is_empty() => (true, None),
-            Ok(m) => (false, Some(format!("/doc lacks {}", m.join(", ")))),
+        let (available, detail) = match self.detect_api_version().await {
+            Ok(_) => (true, None),
             Err(e) => (false, Some(e.to_string())),
         };
         Ok(ProbeReport {
@@ -339,11 +548,24 @@ impl Connector for OpenCodeConnector {
 
     async fn discover(&self) -> Result<Vec<DetectedSession>, ConnectorError> {
         self.require_rung()?;
-        let list = self.get("/session", "").await?;
-        let mut sessions = list
-            .as_array()
-            .cloned()
-            .ok_or_else(|| ConnectorError::Drift("/session is not a list".to_string()))?;
+        let (version, list) = if let Some(version) = self.cached_api_version() {
+            (version, self.get(version.sessions_route(), "").await?)
+        } else {
+            match self.get_raw("/session", "").await {
+                Ok(list) => (ApiVersion::V1, list),
+                Err(DoorError::Rejected {
+                    code: 404 | 405, ..
+                }) => {
+                    let list = self.get("/api/session", "").await?;
+                    self.set_api_version(ApiVersion::V2);
+                    (ApiVersion::V2, list)
+                }
+                Err(e) => return Err(map_err(e)),
+            }
+        };
+        let mut sessions = list.as_array().cloned().ok_or_else(|| {
+            ConnectorError::Drift(format!("{} is not a list", version.sessions_route()))
+        })?;
         sessions.sort_by_key(|s| {
             std::cmp::Reverse(
                 s.pointer("/time/updated")
@@ -358,7 +580,7 @@ impl Connector for OpenCodeConnector {
             .and_then(Value::as_u64)
             .and_then(|m| usize::try_from(m).ok())
             .unwrap_or(5);
-        let statuses = self.statuses().await?;
+        let statuses = self.statuses_for(version).await?;
         let mut out = Vec::new();
         for s in sessions.iter().take(max) {
             let id = s
@@ -415,7 +637,21 @@ impl Connector for OpenCodeConnector {
         max_bytes: usize,
     ) -> Result<SessionContext, ConnectorError> {
         self.require_rung()?;
-        let messages = self.get("/session/{id}/message", &session.0).await?;
+        let messages = if let Some(version) = self.cached_api_version() {
+            self.get(version.message_route(), &session.0).await?
+        } else {
+            match self.get_raw("/session/{id}/message", &session.0).await {
+                Ok(m) => m,
+                Err(DoorError::Rejected {
+                    code: 404 | 405, ..
+                }) => {
+                    let m = self.get("/api/session/{id}/message", &session.0).await?;
+                    self.set_api_version(ApiVersion::V2);
+                    m
+                }
+                Err(e) => return Err(map_err(e)),
+            }
+        };
         let list = messages
             .as_array()
             .ok_or_else(|| ConnectorError::Drift("messages is not a list".to_string()))?;
@@ -643,13 +879,15 @@ mod tests {
             build,
         )
         .await;
-        assert_eq!(observed[0].method, "GET /doc");
+        assert_eq!(observed[0].method, "GET /openapi.json");
+        assert_eq!(observed[1].method, "GET /doc");
         assert_eq!(
             observed.last().unwrap().method,
             "POST /session/{id}/prompt_async"
         );
         let script = crate::harness::replay::ReplayScript::parse(
             r#"{"scenario":"x","op":"ring","session":"ses_1","expect":{"error":"drift"}}
+{"door":"http","method":"GET /openapi.json","params":{},"error":{"code":404,"message":"not found"}}
 {"door":"http","method":"GET /doc","params":{},"result":{"openapi":"3.1.0","paths":{"/session":{},"/session/status":{},"/session/{sessionID}/message":{},"/session/{sessionID}/prompt":{}}}}"#,
         )
         .unwrap();
@@ -773,6 +1011,7 @@ mod tests {
         for status_entry in [r#"{}"#, r#"{"type":"mystery"}"#, r#"{"type":123}"#] {
             let script = crate::harness::replay::ReplayScript::parse(&format!(
                 r#"{{"scenario":"malformed","op":"ring","session":"ses_1","expect":{{"outcome":"refused","state":"unknown"}}}}
+{{"door":"http","method":"GET /openapi.json","params":{{}},"error":{{"code":404,"message":"not found"}}}}
 {{"door":"http","method":"GET /doc","params":{{}},"result":{{"openapi":"3.1.0","paths":{{"/session":{{}},"/session/status":{{}},"/session/{{sessionID}}/message":{{}},"/session/{{sessionID}}/prompt_async":{{}}}}}}}}
 {{"door":"http","method":"GET /session/status","params":{{}},"result":{{"ses_1":{status_entry}}}}}"#
             ))
@@ -804,5 +1043,117 @@ mod tests {
                 "must not POST prompt_async when status is Unknown ({status_entry})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn v2_api_discovery_wake_quiet_note_and_drift() {
+        // 1. v2 OpenAPI probe + v2 discovery (array shape in /api/session/active)
+        let v2_openapi = r#"{"openapi":"3.1.1","info":{"title":"opencode","version":"2.5.1"},"paths":{"/api/session":{},"/api/session/active":{},"/api/session/{sessionID}/prompt":{},"/api/session/{sessionID}/message":{}}}"#;
+        let script = crate::harness::replay::ReplayScript::parse(&format!(
+            r#"{{"scenario":"v2_flow","op":"probe","expect":{{}}}}
+{{"door":"http","method":"GET /openapi.json","params":{{}},"result":{v2_openapi}}}
+{{"door":"http","method":"GET /api/session","params":{{}},"result":[{{"id":"ses_1","title":"idle-task","directory":"/work/a","version":"2.5.1","time":{{"updated":10}}}},{{"id":"ses_2","title":"busy-task","directory":"/work/b","version":"2.5.1","time":{{"updated":20}}}},{{"id":"ses_3","title":"perm-task","directory":"/work/c","version":"2.5.1","time":{{"updated":15}}}}]}}
+{{"door":"http","method":"GET /api/session/active","params":{{}},"result":[{{"id":"ses_2","status":"busy"}},{{"id":"ses_3","status":"permission"}}]}}
+{{"door":"http","method":"GET /openapi.json","params":{{}},"result":{v2_openapi}}}
+{{"door":"http","method":"GET /api/session/active","params":{{}},"result":[{{"id":"ses_2","status":"busy"}}]}}
+{{"door":"http","method":"POST /api/session/{{id}}/prompt","params":{{"id":"ses_1","body":{{"parts":[{{"type":"text","text":"$ANY"}}],"noReply":"$ABSENT"}}}},"result":null}}
+{{"door":"http","method":"POST /api/session/{{id}}/prompt","params":{{"id":"ses_1","body":{{"parts":[{{"type":"text","text":"$ANY"}}],"noReply":true}}}},"result":null}}"#
+        ))
+        .unwrap();
+        let replay = Replay::new(script);
+        let c = OpenCodeConnector::with_door(
+            bundled_manifest().unwrap(),
+            Arc::new(ReplayDoor::new(replay.clone(), "http")),
+        );
+
+        let probe = Connector::probe(&c).await.unwrap();
+        assert!(probe.available);
+
+        let sessions = Connector::discover(&c).await.unwrap();
+        assert_eq!(sessions.len(), 3);
+        assert_eq!(sessions[0].native_id.0, "ses_2");
+        assert_eq!(sessions[0].state, SessionState::Busy);
+        assert_eq!(sessions[1].native_id.0, "ses_3");
+        assert_eq!(sessions[1].state, SessionState::Blocked);
+        assert_eq!(sessions[2].native_id.0, "ses_1");
+        assert_eq!(sessions[2].state, SessionState::Idle);
+
+        let outcome = c
+            .ring_doorbell(
+                &NativeSessionId("ses_1".into()),
+                &doorbell(),
+                RingOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Delivered { native_turn: None });
+
+        let note_outcome = c
+            .note_plain(
+                &NativeSessionId("ses_1".into()),
+                &crate::harness::quiet_note(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(note_outcome, DeliveryOutcome::Queued);
+        replay.check(&json!({})).unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_api_drift_fails_closed_without_posting() {
+        let script = crate::harness::replay::ReplayScript::parse(
+            r#"{"scenario":"v2_drift","op":"ring","session":"ses_1","expect":{"error":"drift"}}
+{"door":"http","method":"GET /openapi.json","params":{},"result":{"openapi":"3.1.1","paths":{"/api/session":{},"/api/session/active":{},"/api/session/{sessionID}/message":{}}}}"#,
+        )
+        .unwrap();
+        let replay = Replay::new(script);
+        let c = OpenCodeConnector::with_door(
+            bundled_manifest().unwrap(),
+            Arc::new(ReplayDoor::new(replay.clone(), "http")),
+        );
+        let err = c
+            .ring_doorbell(
+                &NativeSessionId("ses_1".into()),
+                &doorbell(),
+                RingOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ConnectorError::Drift(ref m) if m.contains("/api/session/{id}/prompt"))
+        );
+        assert!(
+            replay
+                .observed()
+                .iter()
+                .all(|o| !o.method.starts_with("POST"))
+        );
+    }
+
+    #[test]
+    fn v2_active_status_mapping_handles_lists_wrappers_and_malformed_shapes() {
+        let from_ids = parse_v2_active_statuses(json!(["ses_1"])).unwrap();
+        assert_eq!(map_status(from_ids.get("ses_1")), SessionState::Busy);
+        assert_eq!(map_status(from_ids.get("ses_idle")), SessionState::Idle);
+
+        let from_wrapper = parse_v2_active_statuses(json!({
+            "sessions": [
+                {"id": "a", "status": "input"},
+                {"id": "b", "status": {"type": "permission"}},
+                {"id": "c", "status": 99}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            map_status(from_wrapper.get("a")),
+            SessionState::HumanDrafting
+        );
+        assert_eq!(map_status(from_wrapper.get("b")), SessionState::Blocked);
+        assert_eq!(map_status(from_wrapper.get("c")), SessionState::Unknown);
+
+        assert!(matches!(
+            parse_v2_active_statuses(json!(42)),
+            Err(ConnectorError::Drift(_))
+        ));
     }
 }

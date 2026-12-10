@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! WP-4 shared ACP connector — the ONLY crate allowed to depend on the quarantined
+//! WP-4 shared ACP connector: the ONLY crate allowed to depend on the quarantined
 //! `agent-client-protocol = "5.7.0"` (Rule A7).
 //!
 //! - **Spawn-owned sessions**: [`AcpConnector::spawn_session`] starts an agent from a
-//!   `params.agents` descriptor (Gemini CLI, Claude Code ACP, Goose, ...), performs
-//!   `initialize` + `session/new`, and rings sessions it owns. It REFUSES to spawn a second
-//!   stdio process over an agent TUI already running in the same directory — those are reached
-//!   through the live MCP channel or `agentchat acp-proxy -- <cmd>` (see [`proxy::ProxyTap`]).
+//!   `params.agents` descriptor (Antigravity, Gemini CLI, OpenCode, Claude Code ACP, Goose),
+//!   performs `initialize` + `session/new`, and rings sessions it owns. It REFUSES to spawn a
+//!   second stdio process over an agent TUI already running in the same directory; reach live
+//!   interactive sessions through the built-in live MCP plane or an enclosing host door
+//!   (see also [`proxy::ProxyTap`]).
 //! - Doorbells are ACP `session/prompt` text blocks carrying ONLY the daemon-authored rendering.
 //! - Agent permission requests on daemon-spawned ACP sessions are answered `cancelled`; never approved.
 
@@ -255,10 +256,9 @@ impl AcpConnector {
             })?;
         if self.live_tui_in(&desc.command, cwd) {
             return Err(ConnectorError::Unavailable(format!(
-                "`{}` is already running in {}; wrap it with `agentchat acp-proxy -- {}` instead of spawning a second process",
+                "`{}` is already running in {}; connect to the active session via MCP or an enclosing host door instead of spawning a second ACP process",
                 desc.command,
                 cwd.display(),
-                desc.command
             )));
         }
         let door = AcpProcessDoor::spawn(
@@ -594,7 +594,11 @@ mod tests {
             .spawn_session("gemini", Path::new("/work/live"))
             .await
             .unwrap_err();
-        assert!(matches!(err, ConnectorError::Unavailable(ref m) if m.contains("acp-proxy")));
+        assert!(matches!(
+            err,
+            ConnectorError::Unavailable(ref m)
+                if m.contains("already running") && !m.contains("acp-proxy")
+        ));
         assert!(
             c.spawn_session("no-such-agent", Path::new("/work"))
                 .await
@@ -681,11 +685,128 @@ mod tests {
     fn bundled_manifest_lists_reusable_agent_descriptors() {
         let m = bundled_manifest().unwrap();
         validate(&m).unwrap();
+        assert!(
+            !m.used_surface
+                .commands
+                .iter()
+                .any(|c| c.contains("acp-proxy")),
+            "used_surface must not reference non-existent acp-proxy command"
+        );
         let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
         let c = AcpConnector::new(m, env);
-        let names: Vec<String> = c.agents().into_iter().map(|a| a.name).collect();
-        assert!(names.contains(&"gemini".to_string()));
+        let agents = c.agents();
+        let names: Vec<String> = agents.iter().map(|a| a.name.clone()).collect();
+        for expected in [
+            "antigravity",
+            "gemini",
+            "opencode",
+            "claude-code-acp",
+            "goose",
+        ] {
+            assert!(names.contains(&expected.to_string()), "missing {expected}");
+        }
+        assert!(
+            !names.contains(&"crush".to_string()),
+            "crush 1.0.0 has no acp command"
+        );
+        assert!(
+            !names.contains(&"pi".to_string()),
+            "pi 1.9.0 has no --acp flag"
+        );
         assert!(names.len() >= 5);
+        let gemini = agents.iter().find(|a| a.name == "gemini").unwrap();
+        assert_eq!(gemini.args, vec!["--acp"]);
+        let opencode = agents.iter().find(|a| a.name == "opencode").unwrap();
+        assert_eq!(opencode.command, "opencode");
+        assert_eq!(opencode.args, vec!["acp"]);
+    }
+
+    #[test]
+    fn upstream_schemas_registry_parses_and_enforces_valid_provenance() {
+        fn collect_toml_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    if path.file_name().is_some_and(|n| n == "fixtures") {
+                        continue;
+                    }
+                    collect_toml_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "toml") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../upstream-schemas");
+        assert!(root.join("README.md").is_file(), "missing README.md");
+
+        let registry_raw = std::fs::read_to_string(root.join("registry.toml")).unwrap();
+        let registry: toml::Value = toml::from_str(&registry_raw).unwrap();
+        assert_eq!(registry["schema_format"].as_integer(), Some(1));
+        assert!(registry["sequence"].as_integer().unwrap_or(0) >= 1);
+        assert_eq!(
+            registry["signing_domain"].as_str(),
+            Some("agentchat/v1/harness-registry")
+        );
+        for id in registry["harnesses"].as_array().unwrap() {
+            let id = id.as_str().unwrap();
+            assert!(
+                root.join("harnesses")
+                    .join(id)
+                    .join("harness.toml")
+                    .is_file(),
+                "missing harness.toml for {id}"
+            );
+        }
+        for id in registry["acp_agents"].as_array().unwrap() {
+            let id = id.as_str().unwrap();
+            assert!(
+                root.join("acp/agents").join(format!("{id}.toml")).is_file(),
+                "missing acp agent descriptor for {id}"
+            );
+        }
+        for id in registry["hosts"].as_array().unwrap() {
+            let id = id.as_str().unwrap();
+            assert!(
+                root.join("hosts").join(id).join("host.toml").is_file(),
+                "missing host.toml for {id}"
+            );
+        }
+
+        let mut toml_files = Vec::new();
+        collect_toml_files(&root, &mut toml_files);
+        toml_files.sort();
+        assert!(
+            toml_files.len() >= 25,
+            "expected complete upstream-schemas registry, found {}",
+            toml_files.len()
+        );
+
+        let valid_statuses = [
+            "verified_live",
+            "verified_binary",
+            "verified_docs",
+            "unverified",
+        ];
+        for path in &toml_files {
+            let raw = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let parsed: toml::Value = toml::from_str(&raw)
+                .unwrap_or_else(|e| panic!("invalid TOML in {}: {e}", path.display()));
+            if path.file_name().is_some_and(|n| n == "registry.toml") {
+                continue;
+            }
+            let status = parsed
+                .get("provenance")
+                .and_then(|p| p.get("status"))
+                .and_then(toml::Value::as_str)
+                .unwrap_or_else(|| panic!("{} missing provenance.status", path.display()));
+            assert!(
+                valid_statuses.contains(&status),
+                "{} has invalid provenance.status `{status}`",
+                path.display()
+            );
+        }
     }
 
     #[tokio::test]

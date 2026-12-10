@@ -1,0 +1,23 @@
+id = "t3code"
+display_name = "T3 Code"
+profiles = ["preview-unverified"]
+
+[provenance]
+status = "unverified"
+verified_versions = []
+verified_oses = []
+verified_date = "2026-12-10"
+evidence = [
+  "t3 / t3code binary was not installed on the verification host (2026-12-10); preview fixture-first contract pending spike S-5",
+]
+
+[detection]
+binary_aliases = ["t3", "t3code"]
+env_overrides = ["T3CODE_THREAD_ID"]
+
+[detection.version_probe]
+argv = ["--version"]
+stdin = "null"
+preserve_mise_home = true
+timeout_ms = 2000
+regex = '(\d+\.\d+\.\d+)'

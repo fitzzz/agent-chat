@@ -1,5 +1,5 @@
 ---
-read_when: Implementing the Laravel Rust web control plane, directory, or ciphertext relay (WP-6)
+read_when: Implementing Laravel Rust web control plane, directory, or relay (WP-6)
 paths:
   - "apps/server/**"
 checks: []

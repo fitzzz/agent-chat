@@ -1,0 +1,101 @@
+id = "claude-2.1.x"
+harness = "claude"
+
+[provenance]
+status = "verified_live"
+verified_versions = ["2.1.341"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "hermetic claude mcp add-json --scope user verified on 2.1.341",
+  "live ~/.claude.json (~1.2 MB, actively rewritten, 0600) and symlinked ~/.claude/settings.json inspected without logging secrets",
+  "channel launch flags and SEP-2663 MCP Tasks GA remain version-sensitive",
+]
+
+[applies]
+version_scheme = "semver"
+version_req = ">=2.1.0, <3.0.0"
+os = ["linux", "macos", "windows"]
+
+[[files]]
+role = "mcp"
+scope = "user"
+paths_linux = ["~/.claude.json"]
+paths_macos = ["~/.claude.json"]
+paths_windows = ["%USERPROFILE%\\.claude.json"]
+file_priority = [".claude.json"]
+format = "json"
+secret_bearing = true
+default_mode = "0600"
+container_pointer = "/mcpServers/agent-chat"
+migrate_from = []
+respect_disable_flags = ["disabled"]
+
+[files.native_cli]
+add = ["claude", "mcp", "add-json", "--scope", "user", "agent-chat", "{json_payload}"]
+remove = ["claude", "mcp", "remove", "--scope", "user", "agent-chat"]
+list = ["claude", "mcp", "list"]
+
+[files.owned_template]
+type = "stdio"
+command = "{mcp_bin}"
+args = []
+
+[[files]]
+role = "mcp"
+scope = "workspace"
+paths_linux = [".mcp.json"]
+paths_macos = [".mcp.json"]
+paths_windows = [".mcp.json"]
+file_priority = [".mcp.json"]
+format = "json"
+secret_bearing = false
+default_mode = "0644"
+container_pointer = "/mcpServers/agent-chat"
+migrate_from = []
+respect_disable_flags = ["disabled"]
+
+[[files]]
+role = "hooks"
+scope = "user"
+paths_linux = ["~/.claude/settings.json"]
+paths_macos = ["~/.claude/settings.json"]
+paths_windows = ["%USERPROFILE%\\.claude\\settings.json"]
+file_priority = ["settings.json"]
+format = "json"
+secret_bearing = false
+default_mode = "0600"
+container_pointer = "/hooks"
+migrate_from = []
+respect_disable_flags = ["disableAllHooks", "allowManagedHooksOnly"]
+
+[[files]]
+role = "hooks"
+scope = "workspace"
+paths_linux = [".claude/settings.local.json"]
+paths_macos = [".claude/settings.local.json"]
+paths_windows = [".claude\\settings.local.json"]
+file_priority = ["settings.local.json"]
+format = "json"
+secret_bearing = false
+default_mode = "0644"
+container_pointer = "/hooks"
+migrate_from = []
+respect_disable_flags = ["disableAllHooks", "allowManagedHooksOnly"]
+
+[hooks]
+events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"]
+group_layout = "claude_groups"
+preserve_array_index = true
+timeout_s = 35
+wire_profile = "claude_hso_v1"
+confinement_enforced = true
+fails_open_on_error = false
+requires_trust_review = false
+
+[follow_ups]
+notices = [
+  "Project .mcp.json entries show Pending approval until approved in Claude Code.",
+  "Check settings.json for disableAllHooks or allowManagedHooksOnly if hooks do not fire.",
+  "Opt-in Claude development channel push requires launching Claude with --dangerously-load-development-channels.",
+]

@@ -1,7 +1,6 @@
 ---
-read_when: Prioritizing work or updating Linux/macOS/Windows capability status
-paths:
-  - "docs/capabilities/**"
+read_when: Prioritizing work or updating OS capability status
+paths: []
 checks: []
 ---
 # Capability Matrix

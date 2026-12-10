@@ -1,5 +1,5 @@
 ---
-read_when: Introducing domain terms, naming crates/APIs, or brand.toml tokens
+read_when: Domain terms, crate/API naming, or brand.toml tokens
 paths:
   - "brand.toml"
 checks: []

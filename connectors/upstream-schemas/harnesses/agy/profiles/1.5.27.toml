@@ -1,0 +1,86 @@
+id = "agy-1.5.27"
+harness = "agy"
+
+[provenance]
+status = "verified_binary"
+verified_versions = ["1.5.27", "1.5.28"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "agy --version -> 1.5.28 on Linux x86_64",
+  "embedded changelog: >=1.5.25 fails open on hook error/timeout/bad JSON; >=1.5.27 enforces PreToolUse deny on tools without static permission resources",
+  "agy mcp add lacks timeoutSeconds and tools.listen flags, requiring surgical JSONC edits",
+]
+
+[applies]
+version_scheme = "semver"
+version_req = ">=1.5.27, <2.0.0"
+os = ["linux", "macos", "windows"]
+
+[[files]]
+role = "mcp"
+scope = "user"
+paths_linux = ["~/.gemini/config/mcp_config.json"]
+paths_macos = ["~/.gemini/config/mcp_config.json"]
+paths_windows = ["%USERPROFILE%\\.gemini\\config\\mcp_config.json"]
+file_priority = ["mcp_config.json"]
+format = "jsonc"
+cli_format = "json"
+secret_bearing = true
+default_mode = "0600"
+container_pointer = "/mcpServers/agent-chat"
+migrate_from = ["~/.gemini/antigravity/mcp_config.json"]
+respect_disable_flags = ["disabled"]
+
+[files.owned_template]
+command = "{mcp_bin}"
+args = ["--park", "background"]
+timeoutSeconds = 60
+
+[files.owned_template.tools.listen]
+background = "always"
+
+[[files]]
+role = "hooks"
+scope = "user"
+paths_linux = ["~/.gemini/config/hooks.json"]
+paths_macos = ["~/.gemini/config/hooks.json"]
+paths_windows = ["%USERPROFILE%\\.gemini\\config\\hooks.json"]
+file_priority = ["hooks.json"]
+format = "jsonc"
+secret_bearing = false
+default_mode = "0600"
+container_pointer = "/agentchat"
+migrate_from = ["/hooks"]
+respect_disable_flags = []
+
+[[files]]
+role = "hooks"
+scope = "workspace"
+paths_linux = [".agents/hooks.json"]
+paths_macos = [".agents/hooks.json"]
+paths_windows = [".agents\\hooks.json"]
+file_priority = [".agents/hooks.json"]
+format = "jsonc"
+secret_bearing = false
+default_mode = "0644"
+container_pointer = "/agentchat"
+migrate_from = []
+respect_disable_flags = []
+
+[hooks]
+events = ["SessionStart", "PreInvocation", "PreToolUse", "Stop"]
+group_layout = "agy_owner_keyed"
+owner_key = "agentchat"
+preserve_array_index = true
+timeout_s = 35
+default_harness_timeout_s = 30
+wire_profile = "agy_protojson_v1"
+confinement_enforced = true
+fails_open_on_error = true
+requires_trust_review = false
+
+[follow_ups]
+notices = [
+  "Workspace .agents/mcp_config.json remains unverified; prefer user-scope ~/.gemini/config/mcp_config.json.",
+]

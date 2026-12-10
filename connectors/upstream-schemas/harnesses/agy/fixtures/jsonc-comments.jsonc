@@ -1,0 +1,10 @@
+{
+  // Synthetic Antigravity MCP config fixture (zero secrets)
+  "mcpServers": {
+    /* Sibling user server must stay untouched */
+    "example-sibling": {
+      "command": "/usr/local/bin/example-mcp",
+      "args": [],
+    },
+  },
+}

@@ -1,0 +1,28 @@
+id = "herdr-hc-0.1.x"
+host = "herdr"
+
+[provenance]
+status = "verified_live"
+verified_versions = ["0.1.23"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "hc schema OpenRPC 1.3.2 verified live on Linux x86_64",
+  "terminal.send must omit `if: idle` and pass `force: false`",
+]
+
+[applies]
+version_scheme = "prerelease_stripped"
+version_req = ">=0.1.0, <1.0.0"
+os = ["linux", "macos"]
+
+[transport]
+kind = "openrpc_local_ipc"
+socket_env = "HC_TERMINAL_SOCKET"
+marker_env_precedence = ["HC_TERMINAL_ID", "HERDR_PANE_ID"]
+rpc_methods = ["hello", "terminal.list", "terminal.get", "terminal.send", "terminal.read", "terminal.label"]
+
+[follow_ups]
+notices = [
+  "Do not pass `if: idle` to terminal.send because finished (`done`), working, and silent (`status: null`) terminals are rejected with status_mismatch.",
+]

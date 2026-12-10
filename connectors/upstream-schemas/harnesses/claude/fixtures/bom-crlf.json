@@ -1,0 +1,9 @@
+﻿{
+  "mcpServers": {
+    "example-sibling": {
+      "type": "stdio",
+      "command": "/usr/local/bin/example-mcp",
+      "args": []
+    }
+  }
+}

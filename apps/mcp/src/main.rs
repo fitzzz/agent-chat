@@ -19,7 +19,7 @@ use agentchat_platform_portable::{PortableIpc, PortablePaths};
 use rmcp::ServiceExt as _;
 
 use crate::daemon::{DaemonClient, DaemonTarget, shim_context};
-use crate::profile::{CliOptions, ParkMode};
+use crate::profile::{CliOptions, ParkMode, USAGE};
 use crate::tools::{ALL_TOOL_NAMES, AgentChatMcp, TOOL_NAMES};
 
 async fn serve(opts: CliOptions) -> Result<(), String> {
@@ -50,6 +50,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if opts.show_help {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if opts.show_version {
+        println!("agentchat-mcp {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if opts.list_tools {
         let park = if opts.park_background {
             ParkMode::Background

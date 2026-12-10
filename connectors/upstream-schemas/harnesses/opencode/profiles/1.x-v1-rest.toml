@@ -1,0 +1,63 @@
+id = "opencode-1.x-v1-rest"
+harness = "opencode"
+
+[provenance]
+status = "verified_docs"
+verified_versions = ["1.x", "2.5.0-fixture"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "Tier-1 replay fixtures in connectors/opencode/fixtures/ cover v1 REST endpoints (/doc, /session, /session/status, /session/{id}/prompt_async, /session/{id}/message)",
+  "legacy mcp.<name> config shape normalized by OpenCode 2.5.1 shim",
+]
+
+[applies]
+version_scheme = "semver"
+version_req = "<2.5.0"
+os = ["linux", "macos", "windows"]
+
+[[files]]
+role = "mcp"
+scope = "user"
+paths_linux = [
+  "$XDG_CONFIG_HOME/opencode/opencode.jsonc",
+  "$XDG_CONFIG_HOME/opencode/opencode.json",
+  "$XDG_CONFIG_HOME/opencode/config.json",
+]
+paths_macos = [
+  "~/.config/opencode/opencode.jsonc",
+  "~/.config/opencode/opencode.json",
+]
+paths_windows = ["%USERPROFILE%\\.config\\opencode\\opencode.json"]
+file_priority = ["opencode.jsonc", "opencode.json", "config.json"]
+format = "jsonc"
+secret_bearing = true
+default_mode = "0644"
+container_pointer = "/mcp/agent-chat"
+migrate_from = []
+respect_disable_flags = ["enabled"]
+
+[hooks]
+events = []
+group_layout = "none"
+preserve_array_index = false
+timeout_s = 35
+wire_profile = "none"
+confinement_enforced = false
+fails_open_on_error = false
+requires_trust_review = false
+
+[http_api]
+generation = "v1"
+openapi_paths = ["/doc"]
+routes = [
+  "GET /session",
+  "GET /session/status",
+  "POST /session/{id}/prompt_async",
+  "GET /session/{id}/message",
+]
+
+[follow_ups]
+notices = [
+  "Legacy OpenCode v1 REST endpoints are supported via /doc fallback when /openapi.json returns 404.",
+]

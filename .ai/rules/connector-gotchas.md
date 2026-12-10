@@ -47,7 +47,7 @@ Real integration traps verified against live hosts and harnesses (`agy`, `claude
 ## G-C6 · Hook Schema Drift, Ephemeral Hook PID Self-Matching & Restart Amnesia
 
 - **Symptom:** Harness hook payloads differ from assumptions (silently blocking or failing open), `resolve_anchor` matches the harness name inside `agentchat hook <harness>`'s own `argv`, hooks launched from a global config dir overwrite session titles (`"config"`), or in-memory hook proof is wiped when `agentchatd` restarts on updates (`Read-only lock unavailable`).
-- **Verified examples:** **`agy 1.5.27`** (`toolCall.{name,args}` nesting, `call_mcp_tool`, `argv[2]` self-match, `PreInvocation(0)` releasing `Answering` early, global `~/.gemini/config` cwd); in-memory `EngineState.hooks` lost on daemon restart.
+- **Verified examples:** **`agy 1.5.27+`** (`1.5.28` live-probed; `<1.5.27` silently allowed `PreToolUse` `deny` on tools without static permission resources; `toolCall.{name,args}` nesting, `call_mcp_tool`, `argv[2]` self-match, `PreInvocation(0)` releasing `Answering` early, global `~/.gemini/config` cwd; see [docs/rules/harness-configs.md](../../docs/rules/harness-configs.md)); in-memory `EngineState.hooks` lost on daemon restart.
 - **Class fix / check:** Skip our own binary and shell wrappers in `resolve_anchor`; clear global config `shim.cwd` on hook connects; test real harness hook JSON payloads end-to-end; persist verified hook check-ins bound to `(pid, started_at_ms)`.
 
 ## G-C7 · MCP Capability Divergence & Shared-Process / Multi-Window Collisions
@@ -55,7 +55,12 @@ Real integration traps verified against live hosts and harnesses (`agy`, `claude
 - **Symptom:** Harnesses differ in MCP push support (`agy` background `listen`, `claude` `2026-07-28` MCP Tasks vs opt-in legacy `--claude-channel`, `codex` no MCP Tasks yet), and multi-window IDEs or shared-MCP daemons route multiple conversations through one `agentchat-mcp` process.
 - **Class fix / check:** Negotiate MCP capabilities per request; disambiguate shared-process callers strictly within kernel-attested ancestry (Law L9) using canonical `cwd` or runtime thread hints; report `WakePath` honestly.
 
-## G-C8 · Dotfile Symlinks & Environment Overrides
+## G-C8 · Dotfile Symlinks, Lossless Config Preservation, `0600` Mode & `mise` Shims
 
-- **Symptom:** Atomic `rename` replaces a symlinked config file (`~/.claude/settings.json`, `~/.codex/config.toml` under Dotfiles/Stow/Nix) with a regular file, breaking the user's dotfile manager; or setup ignores `CODEX_HOME`/`XDG_CONFIG_HOME`.
-- **Class fix / check:** Always check `lstat` before writing user configs, respect `*HOME` / XDG env vars, and preserve symlink targets safely (or surface a clear preview/badge).
+- **Symptom:** Atomic `rename` replaces a symlinked config file (`~/.claude/settings.json`, `~/.codex/config.toml` under Dotfiles/Stow/Nix) with a regular file or resets `0600` mode to `0644`; whole-file JSON/TOML serialization strips JSONC comments, UTF-8 BOMs, CRLF endings, or `#` TOML comments; 0-byte files fail `doctor` vs `setup`; shifting hook array indices invalidates Codex's positional `hooks.state."<abs_path>:<event>:<group_idx>:<handler_idx>".trusted_hash`; `which::which` misclassifies inactive `mise`/`asdf` shims as installed; or scrubbing `HOME`/`XDG_STATE_HOME` breaks `mise` shim trust during `--version` probes.
+- **Class fix / check:** Follow [docs/rules/harness-configs.md](../../docs/rules/harness-configs.md) Section 3: use `lstat` + bounded symlink resolution and write temp files in the resolved target's parent directory while copying permissions (`0600` stays `0600`); preserve JSONC comments, BOM, 0-byte empty state, and TOML comments (`toml_edit`); update hook handlers in-place to preserve Codex `trusted_hash` indices; honor all verified `*HOME`/XDG/config env overrides; and run shim-safe `--version` probes with closed stdin while preserving `HOME`/`XDG_STATE_HOME` for `mise` shims.
+
+## G-C9 · OpenCode v2 REST API Drift & `5000` ms Default MCP Timeout
+
+- **Symptom:** OpenCode `2.5.1` removed v1 REST routes (`/doc`, `/session/status`, `POST /session/{id}/prompt_async`) in favor of v2 (`/openapi.json` and `/docs` + `/api/session`, `/api/session/active`, `POST /api/session/{id}/prompt`, `GET /api/session/{id}/message`), changed `opencode mcp add --global` to write `mcp.servers.<name>`, and defaults `McpLocalConfig.timeout` to `5000` ms (which kills 25 s `ask` calls unless `"timeout": 60000` or higher is configured).
+- **Class fix / check:** Probe `GET /openapi.json` first with `GET /doc` fallback and fail closed to `ConnectorError::Drift` when required routes are absent for both generations; always configure `"timeout": 60000` (or higher) in OpenCode MCP local server entries; and check `opencode.jsonc` > `opencode.json` > `config.json` precedence.

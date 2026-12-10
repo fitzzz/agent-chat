@@ -1,0 +1,66 @@
+id = "cursor-2026-cli"
+harness = "cursor"
+
+[provenance]
+status = "verified_binary"
+verified_versions = ["2026.12.10-878bda3"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "cursor-agent 2026.12.10-878bda3 inspected via --version and mcp --help",
+  "GUI cursor binary absent; Cursor hooks remain unverified and must not be installed automatically",
+]
+
+[applies]
+version_scheme = "date_sha"
+version_req = ">=2026.01.01"
+os = ["linux", "macos", "windows"]
+
+[[files]]
+role = "mcp"
+scope = "user"
+paths_linux = ["~/.cursor/mcp.json"]
+paths_macos = ["~/.cursor/mcp.json"]
+paths_windows = ["%USERPROFILE%\\.cursor\\mcp.json"]
+file_priority = ["mcp.json"]
+format = "jsonc"
+secret_bearing = true
+default_mode = "0600"
+container_pointer = "/mcpServers/agent-chat"
+migrate_from = []
+respect_disable_flags = ["disabled"]
+
+[files.owned_template]
+command = "{mcp_bin}"
+args = []
+
+[[files]]
+role = "mcp"
+scope = "workspace"
+paths_linux = [".cursor/mcp.json"]
+paths_macos = [".cursor/mcp.json"]
+paths_windows = [".cursor\\mcp.json"]
+file_priority = ["mcp.json"]
+format = "jsonc"
+secret_bearing = false
+default_mode = "0644"
+container_pointer = "/mcpServers/agent-chat"
+migrate_from = []
+respect_disable_flags = ["disabled"]
+
+[hooks]
+events = []
+group_layout = "cursor_native"
+preserve_array_index = false
+timeout_s = 35
+wire_profile = "none"
+confinement_enforced = false
+fails_open_on_error = false
+requires_trust_review = false
+hook_surface_provenance = "unverified"
+
+[follow_ups]
+notices = [
+  "Approve the MCP server in Cursor CLI with `cursor-agent mcp enable agent-chat` or launch with `--approve-mcps`.",
+  "Cursor hooks use distinct events (beforeSubmitPrompt, beforeShellExecution, beforeMCPExecution, afterFileEdit, stop) and are not installed until live-verified.",
+]

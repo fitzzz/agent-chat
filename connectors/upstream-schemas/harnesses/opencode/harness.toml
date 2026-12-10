@@ -1,0 +1,32 @@
+id = "opencode"
+display_name = "OpenCode"
+profiles = ["2.5.x", "1.x-v1-rest"]
+
+[provenance]
+status = "verified_live"
+verified_versions = ["2.5.1"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "opencode --version -> 2.5.1 on Linux x86_64",
+  "hermetic opencode mcp add --global and opencode debug paths verified on Linux x86_64",
+  "v2 REST routes and 5000 ms default MCP timeout verified via binary inspection",
+  "opencode --version opens its log file and fails if XDG_DATA_HOME is read-only",
+]
+
+[detection]
+binary_aliases = ["opencode"]
+env_overrides = [
+  "OPENCODE_CONFIG",
+  "OPENCODE_CONFIG_DIR",
+  "OPENCODE_CONFIG_CONTENT",
+  "OPENCODE_CONFIG_PROJECT_DISABLE",
+]
+
+[detection.version_probe]
+argv = ["--version"]
+stdin = "null"
+preserve_mise_home = true
+requires_writable_xdg_data_home = true
+timeout_ms = 2000
+regex = '(\d+\.\d+\.\d+)'

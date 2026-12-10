@@ -1,5 +1,5 @@
 ---
-read_when: Implementing presenter reducers, shell IPC view loop, or Round-2 UI fixtures (WP-5)
+read_when: Implementing presenter reducers, shell IPC loop, or UI fixtures (WP-5)
 paths:
   - "crates/presenter/**"
 checks: []

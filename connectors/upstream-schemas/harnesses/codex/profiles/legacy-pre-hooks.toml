@@ -1,0 +1,45 @@
+id = "codex-legacy-pre-hooks"
+harness = "codex"
+
+[provenance]
+status = "unverified"
+verified_versions = []
+verified_oses = []
+verified_date = "2026-12-10"
+evidence = [
+  "earlier Codex releases feature-gated hooks before 0.175.0 marked hooks stable: true; exact lower cutoff is unverified",
+]
+
+[applies]
+version_scheme = "semver"
+version_req = "<0.175.0"
+os = ["linux", "macos", "windows"]
+
+[[files]]
+role = "mcp"
+scope = "user"
+paths_linux = ["~/.codex/config.toml"]
+paths_macos = ["~/.codex/config.toml"]
+paths_windows = ["%USERPROFILE%\\.codex\\config.toml"]
+file_priority = ["config.toml"]
+format = "toml"
+secret_bearing = true
+default_mode = "0600"
+container_pointer = "/mcp_servers/agent-chat"
+migrate_from = []
+respect_disable_flags = ["enabled"]
+
+[hooks]
+events = []
+group_layout = "none"
+preserve_array_index = true
+timeout_s = 35
+wire_profile = "none"
+confinement_enforced = false
+fails_open_on_error = false
+requires_trust_review = true
+
+[follow_ups]
+notices = [
+  "Codex <0.175.0 may require enabling the hooks feature flag or upgrading to >=0.175.0 before installing hooks.",
+]

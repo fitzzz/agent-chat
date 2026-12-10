@@ -1,0 +1,25 @@
+id = "codex"
+display_name = "Codex"
+profiles = ["0.175.x", "legacy-pre-hooks"]
+
+[provenance]
+status = "verified_live"
+verified_versions = ["0.175.0"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "codex --version -> codex-cli 0.175.0",
+  "hermetic codex mcp add/remove and codex features list verified on Linux x86_64",
+  "macOS and Windows native runtime paths remain unverified",
+]
+
+[detection]
+binary_aliases = ["codex"]
+env_overrides = ["CODEX_HOME"]
+
+[detection.version_probe]
+argv = ["--version"]
+stdin = "null"
+preserve_mise_home = true
+timeout_ms = 2000
+regex = '(\d+\.\d+\.\d+)'

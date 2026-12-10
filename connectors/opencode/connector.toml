@@ -1,4 +1,5 @@
-# OpenCode agent connector (`opencode serve` REST). `/doc` is verified before every wake.
+# OpenCode agent connector (`opencode serve` REST).
+# Probes `/openapi.json` (v2) with `/doc` (v1) fallback before every wake.
 schema = 1
 id = "opencode"
 name = "OpenCode"
@@ -20,7 +21,18 @@ max_sessions = 5
 
 [used_surface]
 commands = ["opencode serve"]
-http_routes = ["GET /doc", "GET /session", "GET /session/status", "POST /session/{id}/prompt_async", "GET /session/{id}/message"]
+http_routes = [
+  "GET /openapi.json",
+  "GET /api/session",
+  "GET /api/session/active",
+  "POST /api/session/{id}/prompt",
+  "GET /api/session/{id}/message",
+  "GET /doc",
+  "GET /session",
+  "GET /session/status",
+  "POST /session/{id}/prompt_async",
+  "GET /session/{id}/message",
+]
 
 [[rungs]]
 id = "opencode-http"

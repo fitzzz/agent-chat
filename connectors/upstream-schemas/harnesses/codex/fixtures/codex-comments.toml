@@ -1,0 +1,10 @@
+# Synthetic Codex config.toml fixture (zero secrets)
+model = "gpt-5"
+
+[mcp_servers.example-sibling]
+command = "/usr/local/bin/example-mcp"
+args = ["--stdio"]
+
+# Positional hook trust hashes must not be invalidated by shifting hook array indices
+[hooks.state]
+"/home/user/.codex/hooks.json:PreToolUse:0:0" = { trusted_hash = "0000000000000000000000000000000000000000000000000000000000000000" }

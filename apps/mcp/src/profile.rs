@@ -13,6 +13,19 @@ pub enum ParkMode {
     Inline,
 }
 
+/// Concise usage string printed by `--help` / `-h`.
+pub const USAGE: &str = "\
+agentchat-mcp: stdio MCP server for Agent Chat
+
+Usage: agentchat-mcp [OPTIONS]
+
+Options:
+      --park <MODE>       Parking mode: background or inline (env: AGENTCHAT_MCP_PARK)
+      --claude-channel    Enable opt-in Claude development channel push (env: AGENTCHAT_MCP_CLAUDE_CHANNEL=1)
+      --list-tools        Print advertised MCP tool definitions as JSON and exit
+  -V, --version           Print version and exit
+  -h, --help              Print help and exit";
+
 /// CLI and environment configuration for `agentchat-mcp`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CliOptions {
@@ -22,6 +35,10 @@ pub struct CliOptions {
     pub claude_channel: bool,
     /// `--list-tools`: print tool JSON and exit.
     pub list_tools: bool,
+    /// `--version` / `-V`: print version string and exit.
+    pub show_version: bool,
+    /// `--help` / `-h`: print usage text and exit.
+    pub show_help: bool,
 }
 
 impl CliOptions {
@@ -57,6 +74,8 @@ impl CliOptions {
             match a {
                 "--list-tools" => opts.list_tools = true,
                 "--claude-channel" => opts.claude_channel = true,
+                "-V" | "--version" => opts.show_version = true,
+                "-h" | "--help" => opts.show_help = true,
                 "--park" => {
                     let Some(val) = iter.next() else {
                         return Err("--park requires a value (`background` or `inline`)".into());
@@ -117,6 +136,8 @@ mod tests {
                 park_background: true,
                 claude_channel: true,
                 list_tools: false,
+                show_version: false,
+                show_help: false,
             }
         );
         assert_eq!(
@@ -130,8 +151,26 @@ mod tests {
                 park_background: false,
                 claude_channel: true,
                 list_tools: true,
+                show_version: false,
+                show_help: false,
             }
         );
+        for flag in ["--version", "-V"] {
+            let parsed = CliOptions::parse([flag], none).unwrap();
+            assert!(parsed.show_version, "{flag} must set show_version");
+            assert!(!parsed.show_help);
+        }
+        for flag in ["--help", "-h"] {
+            let parsed = CliOptions::parse([flag], none).unwrap();
+            assert!(parsed.show_help, "{flag} must set show_help");
+            assert!(!parsed.show_version);
+        }
+        assert!(
+            !USAGE.contains('\u{2014}'),
+            "USAGE must contain zero em dashes"
+        );
+        assert!(USAGE.contains("--version"));
+        assert!(USAGE.contains("--help"));
         assert!(CliOptions::parse(["--park", "invalid"], none).is_err());
         assert!(CliOptions::parse(["--unknown"], none).is_err());
     }

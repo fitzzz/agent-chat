@@ -20,6 +20,6 @@ working_name: agent-chat
 
 ## Commands
 
-- `mise run docs:build` — Regenerate `AGENTS.md` and `.ai/rules/index.md`.
-- `mise run docs:check` — Validate front matter, internal links, symlinks, `AGENTS.md` size cap, absence of `CLAUDE.md`, and generated file freshness.
-- `mise run verify` — Run the full repository verification gate.
+- `mise run docs:build`: Regenerate `AGENTS.md` and `.ai/rules/index.md`.
+- `mise run docs:check`: Validate front matter, links, symlinks, `AGENTS.md` cap, zero `CLAUDE.md`, and freshness.
+- `mise run verify`: Run the full repository verification gate.

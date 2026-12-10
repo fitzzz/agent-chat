@@ -1,7 +1,6 @@
 ---
-read_when: Designing modules, adding dependencies, or checking Laws L1-L12
-paths:
-  - "docs/rules/architecture.md"
+read_when: Designing modules, dependencies, or checking Laws L1-L12
+paths: []
 checks:
   - "tools/check-boundaries.mjs"
 ---
