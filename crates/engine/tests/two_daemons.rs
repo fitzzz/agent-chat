@@ -301,7 +301,7 @@ async fn mode2_side_helper_is_silent_and_leaves_a_quiet_note() {
     let (ep, note) = alice.endpoints.notes.lock().unwrap()[0].clone();
     assert_eq!(ep, alice.endpoint);
     assert_eq!(note.kind, QuietNoteKind::SideHelperAnswered);
-    assert!(note.render().contains("Side-helper answered Bob"));
+    assert!(note.render().contains("Side-helper answered @bob (Bob)"));
     assert!(
         !note.render().contains("dedupe"),
         "quiet note has zero peer free text"
@@ -3605,7 +3605,7 @@ async fn popup_token_lifecycle_and_content_free_reply_and_answer_activity_toasts
         alice_activity
             .items
             .iter()
-            .any(|i| i.summary.starts_with("Your agent answered Bob on ")),
+            .any(|i| i.summary.starts_with("Your agent answered @bob (Bob) on ")),
         "items={:?}",
         alice_activity.items
     );
@@ -3640,7 +3640,7 @@ async fn popup_token_lifecycle_and_content_free_reply_and_answer_activity_toasts
         bob_activity
             .items
             .iter()
-            .any(|i| i.summary.starts_with("Alice replied on ")),
+            .any(|i| i.summary.starts_with("@alice (Alice) replied on ")),
         "items={:?}",
         bob_activity.items
     );

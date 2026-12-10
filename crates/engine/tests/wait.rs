@@ -938,7 +938,7 @@ async fn sharer_close_session_notifies_grantee_cleans_up_and_exits_parked_listen
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].kind, DoorbellKind::SessionClosed);
     assert!(
-        notices[0].text.contains("Alice closed the shared session"),
+        notices[0].text.contains("@alice (Alice) closed the shared session"),
         "{}",
         notices[0].text
     );
@@ -946,7 +946,7 @@ async fn sharer_close_session_notifies_grantee_cleans_up_and_exits_parked_listen
     assert!(
         items[0]
             .framed_text
-            .contains("Alice closed the shared session")
+            .contains("@alice (Alice) closed the shared session")
     );
 
     // Bob's reciprocal grantee session, mirror grant, received share, and Sessions view are cleaned up.
@@ -1080,7 +1080,7 @@ async fn grantee_close_session_notifies_sharer_cleans_up_and_exits_parked_listen
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].kind, DoorbellKind::SessionClosed);
     assert!(
-        notices[0].text.contains("Bob closed the shared session"),
+        notices[0].text.contains("@bob (Bob) closed the shared session"),
         "{}",
         notices[0].text
     );
@@ -1088,7 +1088,7 @@ async fn grantee_close_session_notifies_sharer_cleans_up_and_exits_parked_listen
     assert!(
         items[0]
             .framed_text
-            .contains("Bob closed the shared session")
+            .contains("@bob (Bob) closed the shared session")
     );
 
     // Alice's share, reverse route, grant, server share links, and Sessions view are all cleaned up.

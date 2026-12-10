@@ -78,7 +78,7 @@ impl<T> Cleared<T> {
 /// Maximum length of a [`SafeLabel`] in characters.
 pub const SAFE_LABEL_MAX_CHARS: usize = 60;
 
-/// Sanitized safe display label (`[\p{L}\p{N} ._'-]{1,60}`), NFC-normalized, zero
+/// Sanitized safe display label (`[\p{L}\p{N} ._'-@()]{1,60}`), NFC-normalized, zero
 /// controls/bidi/tags/markup. Deserialization re-sanitizes, so a persisted or received
 /// label can never smuggle free text past the constructor.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, JsonSchema, TS)]
@@ -114,7 +114,7 @@ impl SafeLabel {
         for ch in raw.chars() {
             let ch = if ch.is_whitespace() { ' ' } else { ch };
             let allowed = (ch.is_alphanumeric() && !sanitize::is_forbidden_code_point(ch))
-                || matches!(ch, ' ' | '.' | '_' | '\'' | '-');
+                || matches!(ch, ' ' | '.' | '_' | '\'' | '-' | '@' | '(' | ')');
             if allowed {
                 filtered.push(ch);
             }
@@ -127,7 +127,7 @@ impl SafeLabel {
                 break;
             }
             let allowed = (ch.is_alphanumeric() && !sanitize::is_forbidden_code_point(ch))
-                || matches!(ch, ' ' | '.' | '_' | '\'' | '-');
+                || matches!(ch, ' ' | '.' | '_' | '\'' | '-' | '@' | '(' | ')');
             if !allowed || (ch == ' ' && last_space) {
                 continue;
             }
@@ -1976,6 +1976,20 @@ fn clean_opt_label(raw: Option<&str>) -> Option<String> {
     }
     let safe = SafeLabel::new(s);
     (safe.as_str() != "unnamed").then(|| safe.as_str().to_string())
+}
+
+/// Formats a participant identity for external peer labels: `@handle (Full Name)` when both
+/// are present, `@handle` when only the handle is set, or the full name alone.
+#[must_use]
+pub fn format_participant_label(handle: &str, full_name: &str) -> Option<String> {
+    let clean_handle = handle.trim().trim_start_matches('@').trim();
+    let clean_name = full_name.trim();
+    match (clean_handle.is_empty(), clean_name.is_empty()) {
+        (false, false) => Some(format!("@{clean_handle} ({clean_name})")),
+        (false, true) => Some(format!("@{clean_handle}")),
+        (true, false) => Some(clean_name.to_string()),
+        (true, true) => None,
+    }
 }
 
 /// Formats a non-spoofable [`SafeLabel`] for the `from="..."` frame attribute and doorbells

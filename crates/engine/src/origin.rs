@@ -359,12 +359,21 @@ impl Engine {
                 (label.as_str().to_string(), dev_label)
             }
             PeerOrigin::Peer => {
-                let (display, _) = self.peer_display(addr).await;
+                let participant_label = if same_participant {
+                    None
+                } else {
+                    self.peer_participant_label(&addr.participant).await
+                };
+                let (pinned_display, _) = self.peer_display(addr).await;
                 let dev_label = self.peer_device_label(addr).await;
+                let (display, device_for_label) = match participant_label {
+                    Some(p) => (p, None),
+                    None => (pinned_display, dev_label.as_deref()),
+                };
                 let label = sender_label(
                     PeerOrigin::Peer,
                     &display,
-                    dev_label.as_deref(),
+                    device_for_label,
                     None,
                     &own_display,
                     same_participant,
@@ -372,6 +381,16 @@ impl Engine {
                 (label.as_str().to_string(), dev_label)
             }
         }
+    }
+
+    /// Resolves `@handle (Full Name)` for an external participant from the directory.
+    pub(crate) async fn peer_participant_label(
+        &self,
+        participant: &agentchat_protocol::ParticipantId,
+    ) -> Option<String> {
+        let people = self.inner.directory.find_participants("").await.ok()?;
+        let person = people.into_iter().find(|p| &p.id == participant)?;
+        agentchat_policy::format_participant_label(&person.handle, &person.display_name)
     }
 
     /// Re-evaluates origin downgrade-only at async content release (`inbox_leased`, `wait`).

@@ -76,15 +76,23 @@ pub(crate) fn matches_query(haystacks: &[String], query: &str) -> bool {
     if q.is_empty() {
         return true;
     }
+    let q_no_at = q.trim_start_matches('@');
     let lowered: Vec<String> = haystacks
         .iter()
         .filter(|h| !h.trim().is_empty())
         .map(|h| h.to_lowercase())
         .collect();
-    if lowered.iter().any(|h| h.contains(&q)) {
+    if lowered
+        .iter()
+        .any(|h| h.contains(&q) || (!q_no_at.is_empty() && h.contains(q_no_at)))
+    {
         return true;
     }
-    let tokens: Vec<&str> = q.split_whitespace().collect();
+    let tokens: Vec<&str> = q
+        .split_whitespace()
+        .map(|t| t.trim_start_matches('@'))
+        .filter(|t| !t.is_empty())
+        .collect();
     !tokens.is_empty()
         && tokens
             .iter()
@@ -93,6 +101,9 @@ pub(crate) fn matches_query(haystacks: &[String], query: &str) -> bool {
 
 fn peer_haystacks(peer: &PeerSummary) -> Vec<String> {
     let mut out = vec![peer.handle.clone(), peer.display_name.clone()];
+    if !peer.handle.is_empty() {
+        out.push(format!("@{}", peer.handle));
+    }
     for d in &peer.devices {
         out.push(d.name.clone());
         if !peer.handle.is_empty() {
@@ -137,6 +148,7 @@ pub(crate) fn share_match_candidates(
     if let Some(p) = participant {
         if !p.handle.is_empty() {
             names.push(p.handle.clone());
+            names.push(format!("@{}", p.handle));
             names.push(format!("{}/{}", p.handle, share.title));
         }
         if !p.display_name.is_empty() {

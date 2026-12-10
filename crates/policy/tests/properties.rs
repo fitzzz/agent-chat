@@ -145,7 +145,7 @@ fn safe_labels_are_bounded_and_clean() {
         assert!(
             s.chars()
                 .all(|c| (c.is_alphanumeric() && !is_forbidden_code_point(c))
-                    || matches!(c, ' ' | '.' | '_' | '\'' | '-')),
+                    || matches!(c, ' ' | '.' | '_' | '\'' | '-' | '@' | '(' | ')')),
             "case {case}: {s:?}"
         );
         assert_eq!(

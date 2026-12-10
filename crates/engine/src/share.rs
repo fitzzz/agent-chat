@@ -1034,13 +1034,20 @@ impl Engine {
             },
         };
 
+        let pinned_display = if header.from.participant == self.me().participant {
+            device.name.clone()
+        } else {
+            self.peer_participant_label(&header.from.participant)
+                .await
+                .unwrap_or_else(|| device.name.clone())
+        };
         self.inner
             .store
             .put_pinned_device(&PinnedPeerDevice {
                 addr: header.from.clone(),
                 keys: claimed_keys.clone(),
                 trust: pin_trust,
-                display_name: sanitize_label(&device.name, MAX_LABEL_CHARS, "Unknown sender"),
+                display_name: sanitize_label(&pinned_display, MAX_LABEL_CHARS, "Unknown sender"),
                 revoked: false,
             })
             .await?;
@@ -1146,13 +1153,24 @@ impl Engine {
             .map_or(TrustLevel::VerifiedByLink, |p| {
                 p.trust.max(TrustLevel::VerifiedByLink)
             });
+        let owner_pinned_display = if pending.owner.participant == self.me().participant {
+            pending.owner_display.clone()
+        } else {
+            self.peer_participant_label(&pending.owner.participant)
+                .await
+                .unwrap_or_else(|| pending.owner_display.clone())
+        };
         self.inner
             .store
             .put_pinned_device(&PinnedPeerDevice {
                 addr: pending.owner.clone(),
                 keys: pending.owner_keys.clone(),
                 trust,
-                display_name: pending.owner_display.clone(),
+                display_name: sanitize_label(
+                    &owner_pinned_display,
+                    MAX_LABEL_CHARS,
+                    "Unknown sender",
+                ),
                 revoked: false,
             })
             .await?;
