@@ -106,8 +106,8 @@ an open surface or drops a half-typed reply.
   dismissing on `follow_mouse` hover):
   1. Header: product name, calm status (`Ready`, `Answering…`, `Paused`, `Offline`, or the presenter
      headline when something needs you), and a `Sharing` switch (`SetPaused`).
-  2. Live-turn strip (`view.active_turn`): `Answering <peer> · Read-only` (or `· Can make changes`)
-     with `Stop` (`StopActiveTurn`).
+  2. Live-turn strip (`view.active_turn`): `Answering <peer> · Harness permissions` (or `· Read-only`
+     when explicitly clamped) with `Stop` (`StopActiveTurn`).
   3. Needs you: Law L8 setting confirmations (`Allow this change` / `Keep my setting` tokens) and every
      waiting request as a full inline card (all presenter choices, inline `Reply`, `.decline-right`).
   4. Shared sessions: title, harness, connected peers (`Fitz · office-pc`) or `Waiting for someone

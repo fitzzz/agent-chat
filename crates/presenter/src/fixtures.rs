@@ -217,7 +217,7 @@ fn active_turn() -> DomainEvent {
     DomainEvent::ActiveTurnChanged(Some(ActiveTurnBanner {
         session: session_id(1),
         peer_display: "Alice Moreau (office-pc)".to_string(),
-        read_only: true,
+        read_only: false,
         started_at: at(29),
     }))
 }
@@ -374,7 +374,7 @@ pub fn scenarios() -> Vec<FixtureScenario> {
         FixtureScenario {
             name: "tray-active-turn",
             screen: Screen::Tray,
-            description: "Your open agent is answering a teammate's question in read-only mode.",
+            description: "Your open agent is answering a teammate's question using its normal harness permissions.",
             events: with(base(), [active_turn()]),
         },
         FixtureScenario {

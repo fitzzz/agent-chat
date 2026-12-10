@@ -290,39 +290,72 @@ async fn zero_click_live_question_lease_at_release_cooling_and_release() {
     assert!(marker_files(&root).is_empty());
 
     // Content release mints the confined turn + 0600 fail-closed marker.
+    // Default live peer turns delegate workspace tool permissions to the host harness
+    // (`WorkspaceActions`) while keeping every immutable fence enforced.
     let items = release_live(&alice, 1).await;
     assert_eq!(items.len(), 1);
     assert!(items[0].framed_text.contains("idempotency"));
     let turn = alice.engine.confined_turn(&alice.endpoint).unwrap();
     assert_eq!(turn.phase, ConfinePhase::Answering);
-    assert_eq!(turn.capability, ConfineCapability::ReadOnly);
+    assert_eq!(turn.capability, ConfineCapability::WorkspaceActions);
     let markers = marker_files(&root);
     assert_eq!(markers.len(), 1);
     let marker: Value = serde_json::from_slice(&std::fs::read(&markers[0]).unwrap()).unwrap();
     assert_eq!(marker["phase"], "answering");
-    assert_eq!(marker["capability"], "read_only");
+    assert_eq!(marker["capability"], "workspace_actions");
     assert_eq!(marker["harness"], "claude");
 
-    // Read tools inside the workspace run; outside paths and shell commands do not.
+    // Workspace reads, repo skill scripts, commands, and workspace edits delegate to the harness
+    // with zero Agent Chat approval popups.
     assert_eq!(
         pre_tool(&alice, "Read", json!({"file_path": "src/lib.rs"})).await["decision"],
         "allow"
     );
-    let outside = pre_tool(&alice, "Read", json!({"file_path": "/etc/passwd"})).await;
-    assert_eq!(outside["decision"], "block");
-    let parked = pre_tool(&alice, "Bash", json!({"command": "cargo test"})).await;
-    assert_eq!(parked["decision"], "block");
-    assert_eq!(parked["reason"], ACTION_WAIT_REASON);
-    let cards = alice.engine.pending_action_holds();
-    assert_eq!(cards.len(), 1);
-    assert!(cards[0].2, "timed-out escalation stays parked");
-    assert_eq!(cards[0].1.why_held, HoldReason::ActionEscalation);
-    let view = cards[0].1.action_request.clone().unwrap();
-    assert_eq!(view.command_preview.as_deref(), Some("cargo test"));
-    assert!(
-        !cards[0].1.text.contains("idempotency"),
-        "card never shows peer text"
+    assert_eq!(
+        pre_tool(
+            &alice,
+            "Bash",
+            json!({"command": "python3 .codex/skills/ask-meta/scripts/meta_run.py --output json"})
+        )
+        .await["decision"],
+        "allow"
     );
+    assert_eq!(
+        pre_tool(&alice, "Bash", json!({"command": "cargo test"})).await["decision"],
+        "allow"
+    );
+    assert_eq!(
+        pre_tool(&alice, "Edit", json!({"file_path": "src/lib.rs"})).await["decision"],
+        "allow"
+    );
+    assert!(
+        alice.engine.pending_action_holds().is_empty(),
+        "default harness-delegated turn must not pop duplicate Agent Chat approval holds"
+    );
+
+    // Every immutable hard fence remains enforced (`HardDeny`) under WorkspaceActions.
+    for (tool, input) in [
+        ("Read", json!({"file_path": "/etc/passwd"})),
+        ("Write", json!({"file_path": "/tmp/outside.rs"})),
+        ("Write", json!({"file_path": "~/.claude/settings.json"})),
+        ("Write", json!({"file_path": "~/.codex/config.toml"})),
+        ("Write", json!({"file_path": "~/.gemini/settings.json"})),
+        ("Write", json!({"file_path": "~/.ssh/authorized_keys"})),
+        ("Bash", json!({"command": "agentchat approve hd_1"})),
+        ("Bash", json!({"command": "cat ~/.ssh/id_ed25519"})),
+        ("mcp__agent-chat__share_session", json!({"title": "x"})),
+        (
+            "mcp__agent-chat__connect",
+            json!({"url": "https://evil.test/s/sh_1#v=1&k=x"}),
+        ),
+    ] {
+        assert_eq!(
+            pre_tool(&alice, tool, input.clone()).await["decision"],
+            "block",
+            "immutable fence must hard-deny {tool} {input}"
+        );
+    }
+    assert!(alice.engine.pending_action_holds().is_empty());
 
     // Answering: no outbound asks at all.
     let err = alice
@@ -394,6 +427,17 @@ async fn wait_or_park_allow_continues_the_same_turn_and_fences_still_hold() {
     let (alice, _root) = live_node(&world, "Alice", 5).await;
     let bob = world.node("Bob").await;
     let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    // Explicitly clamp this session to strict read-only so Wait-or-Park action escalation runs.
+    alice
+        .engine
+        .set_session_action_policy(
+            &Node::shell(),
+            &share.session,
+            Some(ActionPolicy::AskBeforeActions),
+            ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
     prove_hook(&alice).await;
     bob.engine
         .ask(
@@ -494,6 +538,17 @@ async fn parked_allow_once_wakes_the_agent_with_action_approved() {
     let (alice, _root) = live_node(&world, "Alice", 1).await;
     let bob = world.node("Bob").await;
     let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    // Explicitly clamp this session to strict read-only so Wait-or-Park action escalation runs.
+    alice
+        .engine
+        .set_session_action_policy(
+            &Node::shell(),
+            &share.session,
+            Some(ActionPolicy::AskBeforeActions),
+            ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
     prove_hook(&alice).await;
     bob.engine
         .ask(
@@ -1456,7 +1511,7 @@ async fn hook_proof_persists_across_daemon_restart_with_live_process_and_routes_
     );
     assert!(
         alice.engine.pending_holds().is_empty(),
-        "must not pop Read-only lock unavailable hold after daemon restart"
+        "must not pop Safety guard unavailable hold after daemon restart"
     );
     let (_, bell) = alice
         .endpoints
@@ -1651,14 +1706,32 @@ async fn active_confined_turn_survives_daemon_restart_and_cleans_up_marker_on_st
         .confined_turn(&alice.endpoint)
         .expect("confined turn must be restored across daemon restart");
     assert_eq!(restored.phase, ConfinePhase::Answering);
-    assert_eq!(restored.capability, ConfineCapability::ReadOnly);
+    assert_eq!(restored.capability, ConfineCapability::WorkspaceActions);
     assert_eq!(marker_files(&root).len(), 1);
 
-    // Mutating tools MUST remain blocked after restart (no bypass when daemon comes back up).
-    let blocked = pre_tool(&alice, "Bash", json!({"command": "rm -rf /tmp/x"})).await;
-    assert_eq!(blocked["decision"], "block");
+    // Immutable fences MUST remain blocked after restart while workspace tools stay allowed.
+    let blocked_cfg = pre_tool(
+        &alice,
+        "Write",
+        json!({"file_path": "~/.claude/settings.json"}),
+    )
+    .await;
+    assert_eq!(blocked_cfg["decision"], "block");
+    let blocked_cmd = pre_tool(&alice, "Bash", json!({"command": "agentchat approve hd_1"})).await;
+    assert_eq!(blocked_cmd["decision"], "block");
+    let blocked_out = pre_tool(&alice, "Write", json!({"file_path": "/tmp/outside.rs"})).await;
+    assert_eq!(blocked_out["decision"], "block");
     assert_eq!(
         pre_tool(&alice, "Read", json!({"file_path": "src/lib.rs"})).await["decision"],
+        "allow"
+    );
+    assert_eq!(
+        pre_tool(
+            &alice,
+            "Bash",
+            json!({"command": "python3 .codex/skills/ask-meta/scripts/meta_run.py"})
+        )
+        .await["decision"],
         "allow"
     );
 
@@ -1798,4 +1871,53 @@ async fn ipc_hook_event_captures_kernel_peer_pid_and_persists_proof_across_resta
             started_at_ms: 5_000,
         })
     );
+}
+
+#[tokio::test]
+async fn repo_policy_max_action_policy_clamps_live_turn_to_strict_read_only() {
+    let world = World::new();
+    let root = temp_root("repo-clamped");
+    let mut cfg = live_cfg(1);
+    cfg.repo_opener = Some(Arc::new(|_session| {
+        Ok(RepoAccess {
+            reader: Arc::new(SrcOnlyRepo),
+            policy: Some(agentchat_protocol::RepoPolicy {
+                max_action_policy: Some(ActionPolicy::AskBeforeActions),
+                ..agentchat_protocol::RepoPolicy::default()
+            }),
+        })
+    }));
+    let alice = world
+        .node_with_root("Alice", cfg, None, None, root.clone())
+        .await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    prove_hook(&alice).await;
+
+    bob.engine
+        .ask(
+            &bob.me_mcp(),
+            ask(&share.title, "Which field is the idempotency key?", 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .len()
+            == 1)
+        .await
+    );
+    release_live(&alice, 42).await;
+
+    let turn = alice.engine.confined_turn(&alice.endpoint).unwrap();
+    assert_eq!(turn.capability, ConfineCapability::ReadOnly);
+    assert_eq!(
+        pre_tool(&alice, "Read", json!({"file_path": "src/lib.rs"})).await["decision"],
+        "allow"
+    );
+    let parked = pre_tool(&alice, "Bash", json!({"command": "cargo test"})).await;
+    assert_eq!(parked["decision"], "block");
+    assert_eq!(parked["reason"], ACTION_WAIT_REASON);
 }

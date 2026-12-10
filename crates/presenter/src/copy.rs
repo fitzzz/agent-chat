@@ -122,7 +122,7 @@ pub fn hold_reason_text(reason: HoldReason) -> &'static str {
         HoldReason::Paused => "It arrived while sharing was paused.",
         HoldReason::BudgetExceeded => "This session hit today's request limit.",
         HoldReason::LiveConfinementUnavailable => {
-            "Your open agent couldn't be locked to read-only, so it waited for you."
+            "Your open agent's safety guard wasn't active, so it waited for you."
         }
         HoldReason::ActionEscalation => "Your agent wants to change files or run a command.",
         HoldReason::NoAnswer => "Your open agent stopped before it answered.",
@@ -161,7 +161,7 @@ pub fn derived_risk_chips(reason: HoldReason, intent: Intent, verified: bool) ->
         HoldReason::BudgetExceeded => chips.push(chip("Over daily limit", false)),
         HoldReason::ActionEscalation => chips.push(chip("Changes files or runs a command", true)),
         HoldReason::LiveConfinementUnavailable => {
-            chips.push(chip("Read-only lock unavailable", false));
+            chips.push(chip("Safety guard unavailable", false));
         }
         HoldReason::NoAnswer => chips.push(chip("No answer sent", false)),
         HoldReason::IntentRequiresOwner
@@ -199,7 +199,7 @@ pub fn mode_description(mode: AnsweringMode) -> &'static str {
             "A separate read-only helper answers using your session's context."
         }
         AnsweringMode::LiveReadOnly => {
-            "Clean questions go straight to your open agent in read-only mode. Actions still ask you first."
+            "Clean questions go straight to your open agent under its normal harness permissions, with hard fences protecting secrets and configs."
         }
     }
 }
@@ -238,7 +238,7 @@ pub fn inherit_policy_label(account_default: ActionPolicy) -> String {
     )
 }
 
-/// Calm live-turn strip text: `"Answering Fitz (office-pc) · Read-only"`.
+/// Calm live-turn strip text: `"Answering Fitz (office-pc) · Harness permissions"`.
 #[must_use]
 pub fn active_turn_text(peer_display: &str, read_only: bool) -> String {
     format!(
@@ -247,7 +247,7 @@ pub fn active_turn_text(peer_display: &str, read_only: bool) -> String {
         if read_only {
             "Read-only"
         } else {
-            "Can make changes"
+            "Harness permissions"
         }
     )
 }
@@ -511,6 +511,10 @@ mod tests {
         assert_eq!(
             active_turn_text("Fitz (office-pc)", true),
             "Answering Fitz (office-pc) · Read-only"
+        );
+        assert_eq!(
+            active_turn_text("Fitz (office-pc)", false),
+            "Answering Fitz (office-pc) · Harness permissions"
         );
         assert_eq!(
             action_headline("Fitz", Some("office-pc"), "Edit `src/auth.rs`"),

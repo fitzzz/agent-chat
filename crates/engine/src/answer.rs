@@ -101,7 +101,7 @@ impl Engine {
                     disable_auto_answer: true,
                     max_mode: Some(AnsweringMode::AskMeFirst),
                     extra_denied_globs: Vec::new(),
-                    max_action_policy: None,
+                    max_action_policy: Some(agentchat_protocol::ActionPolicy::AskBeforeActions),
                 });
                 RepoAccess {
                     reader: Arc::new(NoRepo),

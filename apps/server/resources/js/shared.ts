@@ -19,7 +19,7 @@ export const MODE_LABELS: Record<AnsweringMode, string> = {
 
 export const MODE_DESCRIPTIONS: Record<AnsweringMode, string> = {
   live_read_only:
-    'Clean questions go straight to your open agent in read-only mode. Actions still ask you first.',
+    'Clean questions go straight to your open agent under its normal harness permissions, with hard fences protecting secrets and configs.',
   ask_me_first: 'Pauses every teammate question in your system tray until you click Allow.',
   shared_context_only: 'Answers from files and notes you share. Asks before reading your private chat.',
   read_only_side_helper: 'A read-only copy of your live chat answers without interrupting your terminal.',

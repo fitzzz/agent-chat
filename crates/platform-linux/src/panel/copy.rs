@@ -14,7 +14,7 @@ pub const STATUS_OFFLINE: &str = "Offline";
 pub const PAUSE_SWITCH: &str = "Sharing";
 pub const STOP_TURN: &str = "Stop";
 pub const LIVE_READ_ONLY: &str = "Read-only";
-pub const LIVE_CAN_EDIT: &str = "Can make changes";
+pub const LIVE_CAN_EDIT: &str = "Harness permissions";
 
 pub const SECTION_NEEDS_YOU: &str = "Needs you";
 pub const SECTION_SESSIONS: &str = "Shared sessions";
@@ -174,6 +174,10 @@ mod tests {
             "Chris' agent wants to take an action"
         );
         assert_eq!(live_turn("Fitz", true), "Answering Fitz · Read-only");
+        assert_eq!(
+            live_turn("Fitz", false),
+            "Answering Fitz · Harness permissions"
+        );
         assert_eq!(
             request_title("Bob", Intent::Ask),
             "Bob is asking a question"

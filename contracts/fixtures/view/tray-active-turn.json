@@ -3,7 +3,7 @@
   "rev": 5,
   "screen": "tray",
   "state": {
-    "headline": "Answering Alice Moreau (office-pc) · Read-only",
+    "headline": "Answering Alice Moreau (office-pc) · Harness permissions",
     "tone": "active",
     "waiting": [],
     "sessions": [
@@ -87,7 +87,7 @@
     "active_turn": {
       "session": "ss_01M9D0FWM0040G2081040G2081",
       "peer_display": "Alice Moreau (office-pc)",
-      "read_only": true,
+      "read_only": false,
       "started_at": 1796808540000
     },
     "allow_own_computer_actions": false

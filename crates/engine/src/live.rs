@@ -553,6 +553,26 @@ impl Engine {
             .unwrap_or_else(|| self.account_action_policy())
     }
 
+    /// Confinement capability for an automatic live `Ask` turn (`Route::AutoLiveReadOnly`).
+    ///
+    /// By default, peer-turn workspace tool permissions are delegated to the host harness
+    /// (`ConfineCapability::WorkspaceActions`) while Agent Chat keeps every immutable fence
+    /// enforced in `PreToolUse`. A session explicitly clamped to strict read-only (by
+    /// `.agentchat/policy.toml` setting `max_action_policy = "ask_before_actions"` or by an
+    /// explicit per-session `ActionPolicy::AskBeforeActions` override) stays in
+    /// `ConfineCapability::ReadOnly` (Agent Chat Wait-or-Park).
+    pub(crate) fn live_ask_capability(&self, session: &SharedSessionRecord) -> ConfineCapability {
+        let repo_clamped = self
+            .repo_policy_fail_closed(session)
+            .is_some_and(|p| p.max_action_policy == Some(ActionPolicy::AskBeforeActions));
+        let session_clamped = session.action_policy == Some(ActionPolicy::AskBeforeActions);
+        if repo_clamped || session_clamped {
+            ConfineCapability::ReadOnly
+        } else {
+            ConfineCapability::WorkspaceActions
+        }
+    }
+
     /// `true` iff `addr` is another device of THIS participant, pinned locally with
     /// `trust >= VerifiedByLink` (never trusting a server claim alone).
     pub async fn sender_is_verified_own_device(&self, addr: &DeviceAddr) -> bool {
@@ -995,8 +1015,17 @@ impl Engine {
                             | TaskState::Canceled
                             | TaskState::Failed,
                         ) => {
+                            let base_cap = match &turn.session {
+                                Some(sid) => self
+                                    .session_record(sid)
+                                    .await
+                                    .map_or(ConfineCapability::ReadOnly, |s| {
+                                        self.live_ask_capability(&s)
+                                    }),
+                                None => ConfineCapability::ReadOnly,
+                            };
                             turn.phase = ConfinePhase::Cooling;
-                            turn.capability = ConfineCapability::ReadOnly;
+                            turn.capability = base_cap;
                             turn.allow_once = 0;
                             pruned = true;
                         }
@@ -1160,13 +1189,29 @@ impl Engine {
 
     /// Moves the turn to `Cooling` after a successful `reply` to its ticket.
     pub(crate) async fn cool_confined_turn(&self, endpoint: &EndpointId, ticket: &TaskId) {
+        let session_id = {
+            let st = self.state();
+            st.turns
+                .get(endpoint)
+                .filter(|t| &t.ticket == ticket)
+                .and_then(|t| t.session.clone())
+        };
+        let base_cap = match &session_id {
+            Some(sid) => self
+                .session_record(sid)
+                .await
+                .map_or(ConfineCapability::ReadOnly, |s| {
+                    self.live_ask_capability(&s)
+                }),
+            None => ConfineCapability::ReadOnly,
+        };
         let updated = {
             let mut st = self.state();
             st.live_deliveries.remove(ticket);
             match st.turns.get_mut(endpoint) {
                 Some(turn) if &turn.ticket == ticket => {
                     turn.phase = ConfinePhase::Cooling;
-                    turn.capability = ConfineCapability::ReadOnly;
+                    turn.capability = base_cap;
                     turn.allow_once = 0;
                     Some(turn.clone())
                 }

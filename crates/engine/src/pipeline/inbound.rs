@@ -1032,12 +1032,10 @@ impl Engine {
                 }
             }
             Route::AutoLiveReadOnly => {
-                self.on_auto_live(&opened, delivery, ConfineCapability::ReadOnly)
-                    .await;
+                self.on_auto_live(&opened, delivery, false).await;
             }
             Route::AutoLiveAct => {
-                self.on_auto_live(&opened, delivery, ConfineCapability::WorkspaceActions)
-                    .await;
+                self.on_auto_live(&opened, delivery, true).await;
             }
             // Unreachable from `evaluate_inbound` by construction (only `policy::release`).
             Route::LiveSession => {}
@@ -1086,7 +1084,7 @@ impl Engine {
         &self,
         opened: &Opened,
         delivery: Cleared<InboundDelivery>,
-        capability: ConfineCapability,
+        act_grant_authorized: bool,
     ) {
         let header = opened.header().clone();
         let d = delivery.get().clone();
@@ -1122,6 +1120,11 @@ impl Engine {
                 .await;
             return;
         }
+        let capability = if act_grant_authorized {
+            ConfineCapability::WorkspaceActions
+        } else {
+            self.live_ask_capability(&session)
+        };
         self.open_inbound_ticket(&header, &d.body).await;
         if let Some(t) = self.state().tickets.get_mut(&d.body.task) {
             t.live_approved = true;

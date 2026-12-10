@@ -360,7 +360,7 @@ function renderLiveTurn(view) {
   const turn = view.active_turn;
   strip.hidden = !turn;
   if (!turn) return;
-  const scope = turn.read_only ? 'Read-only' : 'Can make changes';
+  const scope = turn.read_only ? 'Read-only' : 'Harness permissions';
   document.getElementById('tray-live-label').textContent =
     `Answering ${turn.peer_display} · ${scope}`;
 }

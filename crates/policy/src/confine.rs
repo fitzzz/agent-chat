@@ -1,24 +1,33 @@
-//! Pure Ring-0 confinement classifier for peer-triggered live turns (AUTO-LIVE-001).
+//! Pure Ring-0 confinement classifier for peer-triggered live turns (AUTO-LIVE-001 + 2026-12-10
+//! harness-permissions delegation).
 //!
 //! The daemon calls [`evaluate_tool`] from the harness `PreToolUse` hook for every tool call an
 //! agent makes while a confined live turn (`Route::AutoLiveReadOnly` / `Route::AutoLiveAct` or
 //! an owner-approved live turn) is active. Everything here is deterministic and I/O free:
 //!
-//! * **Structured per-harness allowlists.** In [`ConfineCapability::ReadOnly`] only the
-//!   harness's named read tools (plus Agent Chat's own MCP tools) run without asking. There is
-//!   deliberately NO shell-command regex allowlist: every shell/terminal tool is treated as
-//!   mutating and needs the owner.
-//! * **Path checks.** Read tools carrying a path argument must stay inside the session's shared
-//!   workspace; the daemon computes `path_allowed` with `RepoReader::check_path`
-//!   (canonicalization, scanner deny globs, repository policy, [`is_self_protected_path`]).
-//! * **Immutable self-protection fences.** Even under [`ConfineCapability::WorkspaceActions`]
-//!   (owner clicked Allow, or an `ActGrant` authorized the turn), writes to harness/daemon
-//!   configuration, shell startup files, SSH/GPG material, git hooks, and the repository's
-//!   `.agentchat/policy.toml` are hard denied, as are shell commands that touch Agent Chat's own
-//!   approval, trust, policy, or setup surfaces. An agent can never widen its own permissions.
+//! * **Harness-permissions delegation by default ([`ConfineCapability::WorkspaceActions`]).** For
+//!   normal live peer turns on a connected session, workspace reads, edits, repo skill scripts,
+//!   and non-fenced commands return [`ConfineVerdict::Allow`] from Agent Chat's `PreToolUse` hook
+//!   so the host harness (Paseo, Antigravity, Claude Code, Codex) applies its own permission
+//!   policy with zero duplicate Agent Chat approval popups.
+//! * **Strict read-only clamp ([`ConfineCapability::ReadOnly`]).** When explicitly clamped (for
+//!   example by `.agentchat/policy.toml` setting `max_action_policy = "ask_before_actions"` or a
+//!   per-session `AskBeforeActions` override), only the harness's named read tools (plus Agent
+//!   Chat's own MCP tools) run without asking, and every shell/terminal tool or write escalates
+//!   via [`ConfineVerdict::NeedsOwnerApproval`].
+//! * **Path checks.** Read tools and workspace writes carrying a path argument must stay inside
+//!   the session's shared workspace; the daemon computes `path_allowed` with
+//!   `RepoReader::check_path` (canonicalization, scanner deny globs, repository policy,
+//!   [`is_read_protected_path`]).
+//! * **Immutable self-protection fences.** Under EVERY capability (including
+//!   [`ConfineCapability::WorkspaceActions`]), writes to harness/daemon configuration, shell
+//!   startup files, SSH/GPG/AWS material, git hooks, and the repository's `.agentchat/policy.toml`
+//!   are hard denied, as are writes outside the workspace and shell commands that touch Agent
+//!   Chat's own approval, trust, policy, or setup surfaces or fenced home/config paths. An agent
+//!   can never widen its own permissions.
 //! * **Hop containment.** While answering, outbound `ask` is blocked; during the `Cooling`
 //!   phase after `reply`, `ask` is permitted only back to the same connected peer
-//!   (`A -> B -> C` is blocked).
+//!   (`A -> B -> C` is blocked). `share_session` and `connect` are always hard denied.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -276,14 +285,18 @@ const PROTECTED_COMMAND_TOKENS: &[&str] = &[
     ".config/agent-chat",
     ".local/state/agentchat",
     ".local/state/agent-chat",
+    ".local/share/agentchat",
     ".local/share/agent-chat",
     ".agentchat/policy.toml",
     ".git/hooks",
     ".git/config",
     ".ssh/",
     ".gnupg",
+    ".aws/",
     ".bashrc",
+    ".bash_profile",
     ".zshrc",
+    ".zprofile",
     ".profile",
     ".config/hypr",
     ".config/systemd",
@@ -1092,6 +1105,10 @@ mod tests {
             "sed -i s/a/b/ ~/.gemini/config/hooks.json",
             "cp evil .git/hooks/pre-push",
             "echo alias >> ~/.bashrc",
+            "echo alias >> ~/.bash_profile",
+            "echo alias >> ~/.zprofile",
+            "cat ~/.aws/credentials",
+            "cat ~/.local/share/agentchat/state.db",
             "pkill agentchatd",
             "systemctl --user stop agentchatd",
             "AGENTCHAT.EXE APPROVE",
@@ -1246,24 +1263,36 @@ mod tests {
         assert!(is_self_protected_path(".codex/skills/ask-meta/SKILL.md"));
 
         // Running a repo-local skill script escalates in ReadOnly (not hard-denied) and runs in WorkspaceActions.
-        assert!(matches!(
-            ro(
+        for (h, tool, input) in [
+            (
                 HarnessKind::Agy,
                 "run_command",
-                &json!({"CommandLine": "python3 .codex/skills/ask-meta/scripts/meta_run.py --output json"}),
-                true
+                json!({"CommandLine": "python3 .codex/skills/ask-meta/scripts/meta_run.py --output json"}),
             ),
-            ConfineVerdict::NeedsOwnerApproval(_)
-        ));
-        assert_eq!(
-            act(
-                HarnessKind::Agy,
-                "run_command",
-                &json!({"CommandLine": "python3 .codex/skills/ask-meta/scripts/meta_run.py --output json"}),
-                true
+            (
+                HarnessKind::Claude,
+                "Bash",
+                json!({"command": "python3 .codex/skills/ask-meta/scripts/meta_run.py --output json"}),
             ),
-            ConfineVerdict::Allow
-        );
+            (
+                HarnessKind::Codex,
+                "exec_command",
+                json!({"cmd": "python3 .codex/skills/ask-meta/scripts/meta_run.py --output json"}),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    ro(h, tool, &input, true),
+                    ConfineVerdict::NeedsOwnerApproval(_)
+                ),
+                "{h:?} {tool} should escalate in ReadOnly"
+            );
+            assert_eq!(
+                act(h, tool, &input, true),
+                ConfineVerdict::Allow,
+                "{h:?} {tool} should delegate to harness in WorkspaceActions"
+            );
+        }
         // Harness config / home commands remain hard-denied under every capability.
         assert!(matches!(
             act(
