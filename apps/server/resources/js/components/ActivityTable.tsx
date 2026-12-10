@@ -157,7 +157,9 @@ export function ActivityTable({
                   ? 'Paused for your review in the system tray on your computer. Approval controls stay in your local tray.'
                   : selected.kind === 'blocked_by_policy'
                     ? 'Stopped automatically by the safety guard on your computer before any reply left.'
-                    : selected.answering_mode
+                    : selected.kind === 'request_sent'
+                      ? 'Your agent asked the peer on the other end of this session.'
+                      : selected.answering_mode
                       ? `Handled using ${MODE_LABELS[selected.answering_mode]} in ${selected.duration_ms} ms.`
                       : `Completed in ${selected.duration_ms} ms.`}
               </p>

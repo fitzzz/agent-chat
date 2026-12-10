@@ -25,12 +25,14 @@ use crate::domain::limits::{
 };
 use crate::domain::now_ms;
 use crate::domain::secrets::normalize_user_code;
-use crate::domain::settings::{ModeChange, classify_mode_change, parse_mode};
-use crate::http::handlers::api::sync::{WidenModePayload, managed_sessions};
-use crate::http::support::{
-    directory_entry, install_commands, notify_device, notify_user, server_url,
+use crate::domain::settings::{
+    ModeChange, ROLE_GRANTEE, classify_mode_change, parse_mode, parse_policy_choice,
 };
+use crate::http::handlers::api::policy;
+use crate::http::handlers::api::sync::{WidenModePayload, managed_sessions, notify_stopped};
+use crate::http::support::{directory_entry, install_commands, notify_device, server_url};
 use crate::relay::hub::{Hub, HubEvent, Signal};
+use crate::store::settings::MODE_KINDS;
 use crate::store::shares::SessionRow;
 use crate::store::users::{UserRow, UserSettings};
 use crate::store::{activity, devices, logins, settings, shares, users};
@@ -80,36 +82,46 @@ fn connector_catalog(active_sessions: &[SessionRow]) -> Vec<ConnectorInfoDto> {
         .collect()
 }
 
-/// Batched web map metadata (peers + answered/needs-you counts) for a slice of sessions in
-/// constant query count (2 queries total, zero N+1).
+/// Batched web map metadata for a slice of the viewer's sessions in constant query count (zero
+/// N+1): peers on BOTH ends of every tunnel (owner side and paired grantee side, with device names
+/// and own-device flags), viewer-relative `sent` / `received` traffic, and answered / needs-you
+/// counts.
 async fn session_web_meta(
+    viewer_user_id: i64,
     active: &[SessionRow],
     managed: &[ManagedSessionDto],
 ) -> laravel::Result<BTreeMap<String, SessionWebMetaDto>> {
     if active.is_empty() {
         return Ok(BTreeMap::new());
     }
+    let now = now_ms();
     let session_ids: Vec<i64> = active.iter().map(|s| s.id).collect();
-    let grantees_by_session = shares::active_grantees_for_sessions(&session_ids).await?;
+    let peers_by_session = shares::session_peers(active).await?;
     let counts_by_session = activity::counts_for_sessions(&session_ids).await?;
+    let traffic_by_session = activity::session_traffic_counts(viewer_user_id).await?;
 
-    let pending_widening_ids: HashSet<&str> = managed
+    let pending_ids: HashSet<&str> = managed
         .iter()
-        .filter(|s| s.pending_widening_request.is_some())
+        .filter(|s| {
+            s.pending_widening_request.is_some() || s.pending_action_policy_request.is_some()
+        })
         .map(|s| s.id.as_str())
         .collect();
 
     let mut out = BTreeMap::new();
     for session in active {
         let mut peers = Vec::new();
-        if let Some(rows) = grantees_by_session.get(&session.id) {
+        if let Some(rows) = peers_by_session.get(&session.id) {
             for row in rows {
                 if let Ok(participant) = ParticipantId::parse(&row.user_public_id) {
                     peers.push(SessionPeerDto {
                         participant,
                         display_name: row.display_name.clone(),
                         handle: row.handle.clone(),
-                        online: row.online,
+                        online: row.online(now),
+                        device_name: row.device_name.clone().unwrap_or_default(),
+                        session_title: row.session_title.clone(),
+                        own_device: row.user_id == viewer_user_id,
                     });
                 }
             }
@@ -118,13 +130,19 @@ async fn session_web_meta(
             .get(&session.id)
             .copied()
             .unwrap_or_default();
-        let extra_pending = u32::from(pending_widening_ids.contains(session.public_id.as_str()));
+        let traffic = traffic_by_session
+            .get(&session.id)
+            .copied()
+            .unwrap_or_default();
+        let extra_pending = u32::from(pending_ids.contains(session.public_id.as_str()));
         out.insert(
             session.public_id.clone(),
             SessionWebMetaDto {
                 peers,
                 answered_count: counts.answered,
                 needs_you_count: counts.needs_you.saturating_add(extra_pending),
+                sent_count: traffic.sent,
+                received_count: traffic.received,
             },
         );
     }
@@ -193,7 +211,7 @@ pub async fn dashboard(Authenticated(user): Authenticated<UserRow>) -> laravel::
         .collect();
     let active_sessions = active.len();
     let managed = managed_sessions(&active).await?;
-    let session_meta = session_web_meta(&active, &managed).await?;
+    let session_meta = session_web_meta(user.id, &active, &managed).await?;
     let online_devices = devices::for_user(user.id, false)
         .await?
         .iter()
@@ -221,19 +239,25 @@ pub async fn dashboard(Authenticated(user): Authenticated<UserRow>) -> laravel::
 /// `GET /people`
 pub async fn people(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
     let mut participants = Vec::new();
+    let mut includes_self = false;
     for entry_user in users::search("", crate::domain::limits::DIRECTORY_LIMIT).await? {
+        includes_self |= entry_user.id == user.id;
         participants.push(directory_entry(&entry_user).await?);
+    }
+    // Your own row (with every linked computer) is always listed, even past the directory
+    // limit, so same-account cross-device sessions are visible on `/people`.
+    if !includes_self {
+        participants.push(directory_entry(&user).await?);
     }
     let active: Vec<_> = shares::sessions_for_user(user.id)
         .await?
         .into_iter()
         .filter(|s| s.stopped_at.is_none())
         .collect();
-    let session_ids: Vec<i64> = active.iter().map(|s| s.id).collect();
-    let grantees = shares::active_grantees_for_sessions(&session_ids).await?;
+    let peers = shares::session_peers(&active).await?;
     let mut shared_sessions_by_peer: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for session in &active {
-        if let Some(rows) = grantees.get(&session.id) {
+        if let Some(rows) = peers.get(&session.id) {
             for row in rows {
                 let list = shared_sessions_by_peer
                     .entry(row.user_public_id.clone())
@@ -248,7 +272,7 @@ pub async fn people(Authenticated(user): Authenticated<UserRow>) -> laravel::Res
         "People",
         PeoplePage {
             participants,
-            current_user_handle: user.handle,
+            current_user_handle: user.handle.clone(),
             shared_sessions_by_peer,
             own_shared_session_count: u32::try_from(active.len()).unwrap_or(u32::MAX),
             server_url: server_url(),
@@ -264,7 +288,7 @@ pub async fn sessions(Authenticated(user): Authenticated<UserRow>) -> laravel::R
         .filter(|session| session.stopped_at.is_none())
         .collect();
     let out = managed_sessions(&active).await?;
-    let session_meta = session_web_meta(&active, &out).await?;
+    let session_meta = session_web_meta(user.id, &active, &out).await?;
     Ok(inertia::render(
         "Sessions",
         SessionsPage {
@@ -320,7 +344,7 @@ pub async fn change_mode(
         ModeChange::Unchanged => Ok(ModeOutcome::Unchanged),
         ModeChange::Tighten => {
             shares::set_session_mode(session.id, requested).await?;
-            settings::expire_pending_for_session(session.id).await?;
+            settings::expire_pending_for_session_kinds(session.id, &MODE_KINDS).await?;
             notify_device(hub, device.id, "sessions").await;
             Ok(ModeOutcome::Tightened)
         }
@@ -361,6 +385,50 @@ pub async fn update_mode(
     Ok(Redirect::back().with("status", status))
 }
 
+#[laravel::input]
+#[validate(authenticated)]
+#[derive(Debug)]
+pub struct SessionActionPolicyForm {
+    /// `ask_before_actions`, `allow_own_computers`, `allow_everyone_here`, or `default` (inherit
+    /// the account-wide setting).
+    pub action_policy: Option<String>,
+}
+
+/// `POST /sessions/{id}/action-policy`: "Actions in this session". Tighten freely, widen only via
+/// one `SetSessionActionPolicy` confirmation on the session's computer (Law L8).
+pub async fn update_session_action_policy(
+    Authenticated(user): Authenticated<UserRow>,
+    hub: Inject<Hub>,
+    Params(id): Params<String>,
+    Valid(form): Valid<SessionActionPolicyForm>,
+) -> laravel::Result<Redirect> {
+    let requested = parse_policy_choice(form.action_policy.as_deref().unwrap_or_default())
+        .ok_or_else(|| laravel::abort_with(422, "unknown action policy"))?;
+    let outcome = policy::change_session_action_policy(&hub, user.id, &id, requested).await?;
+    Ok(Redirect::back().with("status", policy::outcome_status(outcome)))
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+#[derive(Debug)]
+pub struct AccountActionPolicyForm {
+    pub allow_own_computer_actions: Option<bool>,
+}
+
+/// `POST /settings/action-policy`: "Actions from my other computers". Turning it off applies at
+/// once; turning it on asks for one confirmation on your computer (Law L8).
+pub async fn update_account_action_policy(
+    Authenticated(user): Authenticated<UserRow>,
+    hub: Inject<Hub>,
+    Valid(form): Valid<AccountActionPolicyForm>,
+) -> laravel::Result<Redirect> {
+    let requested = form
+        .allow_own_computer_actions
+        .ok_or_else(|| laravel::abort_with(422, "`allow_own_computer_actions` is required"))?;
+    let outcome = policy::change_account_action_policy(&hub, user.id, requested).await?;
+    Ok(Redirect::back().with("status", policy::outcome_status(outcome)))
+}
+
 /// `POST /sessions/{id}/stop`: stopping a share is a tightening, applied immediately.
 pub async fn stop_session(
     Authenticated(user): Authenticated<UserRow>,
@@ -374,13 +442,17 @@ pub async fn stop_session(
         .await?
         .filter(|device| device.user_id == user.id)
         .ok_or_else(|| laravel::abort(404))?;
-    let grantees = shares::stop_session(session.id).await?;
+    let is_grantee = session.role() == ROLE_GRANTEE;
+    let stopped = shares::stop_session(session.id).await?;
     settings::expire_pending_for_session(session.id).await?;
     notify_device(&hub, device.id, "sessions").await;
-    for grantee in grantees {
-        notify_user(&hub, grantee, "grants").await?;
-    }
-    Ok(Redirect::back().with("status", "Sharing stopped."))
+    notify_stopped(&hub, &stopped).await?;
+    let status = if is_grantee {
+        "Session disconnected."
+    } else {
+        "Sharing stopped."
+    };
+    Ok(Redirect::back().with("status", status))
 }
 
 /// `GET /activity`
@@ -444,16 +516,14 @@ pub async fn revoke_device(
         .filter(|device| device.user_id == user.id)
         .ok_or_else(|| laravel::abort(404))?;
     if devices::revoke(device.id, user.id).await? {
-        let grantees = shares::stop_all_for_device(device.id).await?;
+        let stopped = shares::stop_all_for_device(device.id).await?;
         settings::expire_pending_for_device(device.id).await?;
         hub.notify(HubEvent {
             device: device.id,
             signal: Signal::Revoked,
         })
         .await;
-        for grantee in grantees {
-            notify_user(&hub, grantee, "grants").await?;
-        }
+        notify_stopped(&hub, &stopped).await?;
     }
     Ok(Redirect::back().with("status", "Device removed."))
 }
@@ -591,6 +661,20 @@ pub async fn settings_page(
         .collect();
     let sessions = managed_sessions(&active).await?;
     let prefs = users::get_settings(user.id).await?;
+    let pending_account_policy_request = match settings::pending_account_request(
+        user.id,
+        SettingRequestKind::EnableOwnComputerActions,
+    )
+    .await?
+    {
+        Some(row) => {
+            let device = devices::find(row.device_id)
+                .await?
+                .ok_or_else(|| laravel::abort_with(500, "setting request device vanished"))?;
+            Some(row.dto(device.device_id()?)?)
+        }
+        None => None,
+    };
     Ok(inertia::render(
         "Settings",
         SettingsPage {
@@ -601,6 +685,8 @@ pub async fn settings_page(
             notifications_enabled: prefs.notifications_enabled,
             tray_count_enabled: prefs.tray_count_enabled,
             start_at_login: prefs.start_at_login,
+            allow_own_computer_actions: prefs.allow_own_computer_actions,
+            pending_account_policy_request,
         },
     ))
 }
@@ -641,6 +727,7 @@ pub async fn update_settings(
             notifications_enabled: current.notifications_enabled,
             tray_count_enabled: current.tray_count_enabled,
             start_at_login: current.start_at_login,
+            allow_own_computer_actions: current.allow_own_computer_actions,
         },
     )
     .await?;

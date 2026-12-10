@@ -2,7 +2,7 @@ import { Link, router } from '@inertiajs/react';
 import { useEffect, useState } from 'react';
 import { Layout } from '../components/Layout';
 import { CheckIcon, ChevronRightIcon } from '../components/Icons';
-import { MODE_DESCRIPTIONS, MODE_LABELS, MODE_ORDER } from '../shared';
+import { MODE_DESCRIPTIONS, MODE_LABELS, MODE_ORDER, RECOMMENDED_MODE } from '../shared';
 import type { AnsweringMode, SettingsPage } from '../types/contracts';
 
 type LocalPrefs = {
@@ -90,6 +90,16 @@ export default function Settings(props: SettingsPage) {
     );
   };
 
+  // Law L8: OFF applies at once; ON waits for one confirmation on a linked computer, so the
+  // switch keeps showing the server's value until that confirmation lands.
+  const setOwnComputerActions = (next: boolean) => {
+    router.post(
+      '/settings/action-policy',
+      { allow_own_computer_actions: next },
+      { preserveScroll: true },
+    );
+  };
+
   const copyServer = async () => {
     try {
       await navigator.clipboard.writeText(props.server_url);
@@ -157,7 +167,12 @@ export default function Settings(props: SettingsPage) {
                   onClick={() => saveSettings(mode, prefs)}
                 >
                   <span className="radio-card-top">
-                    <span className="radio-card-title">{MODE_LABELS[mode]}</span>
+                    <span className="radio-card-title">
+                      {MODE_LABELS[mode]}
+                      {mode === RECOMMENDED_MODE && (
+                        <span className="pill pill-you radio-card-badge">Recommended</span>
+                      )}
+                    </span>
                     <span className="radio-circle" aria-hidden="true">
                       {selected && <CheckIcon size={11} />}
                     </span>
@@ -185,7 +200,40 @@ export default function Settings(props: SettingsPage) {
         </div>
       </section>
 
-      {/* 3. Notifications and tray THIRD (generous vertical gap between title and description) */}
+      {/* 3. Account-wide action policy (OFF by default; widening asks once on a computer) */}
+      <section className="settings-band" aria-labelledby="heading-actions">
+        <div className="settings-band-head">
+          <h2 id="heading-actions" className="settings-band-title">
+            Actions
+          </h2>
+          <p className="settings-band-desc">
+            What a connected agent may change on this account's computers without asking.
+          </p>
+        </div>
+
+        <div className="settings-band-body">
+          <div>
+            <ToggleControl
+              title="Actions from my other computers"
+              description="Allow your other linked computers to edit files and run commands in your shared sessions without asking each time. Off by default. Turning this on asks for one confirmation on your computer."
+              value={props.allow_own_computer_actions ?? false}
+              onChange={setOwnComputerActions}
+            />
+          </div>
+          {props.pending_account_policy_request && (
+            <div className="flash-banner" style={{ margin: 0 }}>
+              <span>
+                Waiting for your confirmation on one of your computers. Open the Agent Chat panel there and choose Allow.
+              </span>
+            </div>
+          )}
+          <p className="muted">
+            Each shared session can still choose its own setting from Shared sessions.
+          </p>
+        </div>
+      </section>
+
+      {/* 4. Notifications and tray FOURTH (generous vertical gap between title and description) */}
       <section className="settings-band" aria-labelledby="heading-notifications">
         <div className="settings-band-head">
           <h2 id="heading-notifications" className="settings-band-title">

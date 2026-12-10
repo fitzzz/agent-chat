@@ -175,6 +175,131 @@ pub async fn counts_for_sessions(
     Ok(accumulate_counts(&rows))
 }
 
+/// Viewer-relative tunnel traffic for one session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrafficCounts {
+    /// Requests this side's agent sent to the peer (`request_sent`).
+    pub sent: u32,
+    /// Requests this side answered for the peer (`request_received`, plus the pre-tunnel
+    /// `auto_answered` and `owner_approved` kinds so existing rows keep counting).
+    pub received: u32,
+    /// Requests answered automatically or after approval (`auto_answered` + `owner_approved`).
+    pub answered: u32,
+}
+
+/// The activity kinds that feed [`TrafficCounts`].
+const TRAFFIC_KINDS: [&str; 4] = [
+    "request_sent",
+    "request_received",
+    "auto_answered",
+    "owner_approved",
+];
+
+#[derive(Clone, Copy, Debug, db::FromRow)]
+struct TrafficScopeRow {
+    id: i64,
+    device_id: i64,
+}
+
+#[derive(Clone, Copy, Debug, db::FromRow)]
+struct PairingRow {
+    grantee_session_id: i64,
+    owner_session_id: i64,
+}
+
+#[derive(Clone, Debug, db::FromRow)]
+struct TrafficRow {
+    shared_session_id: i64,
+    device_id: i64,
+    kind: String,
+    cnt: i64,
+}
+
+fn add(target: &mut u32, count: i64) {
+    *target = target.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
+}
+
+/// Pure aggregation behind [`session_traffic_counts`].
+///
+/// A session's own device is the only poster that speaks for that side of the tunnel, so every
+/// session counts the events its own device recorded against it. A grantee session also counts
+/// the events its device recorded against the paired owner session (daemons that predate the
+/// paired `S_B` tagged their traffic with the owner's session id), which never double counts
+/// because the owner session only counts its own device's events.
+fn accumulate_traffic(
+    sessions: &[TrafficScopeRow],
+    pairings: &[PairingRow],
+    rows: &[TrafficRow],
+) -> HashMap<i64, TrafficCounts> {
+    let mut by_scope: HashMap<(i64, i64), TrafficCounts> = HashMap::new();
+    for row in rows {
+        let entry = by_scope
+            .entry((row.shared_session_id, row.device_id))
+            .or_default();
+        match row.kind.as_str() {
+            "request_sent" => add(&mut entry.sent, row.cnt),
+            "request_received" => add(&mut entry.received, row.cnt),
+            "auto_answered" | "owner_approved" => {
+                add(&mut entry.received, row.cnt);
+                add(&mut entry.answered, row.cnt);
+            }
+            _ => {}
+        }
+    }
+    let mut out: HashMap<i64, TrafficCounts> = HashMap::new();
+    for session in sessions {
+        let mut total = by_scope
+            .get(&(session.id, session.device_id))
+            .copied()
+            .unwrap_or_default();
+        for pairing in pairings
+            .iter()
+            .filter(|p| p.grantee_session_id == session.id && p.owner_session_id != session.id)
+        {
+            if let Some(legacy) = by_scope.get(&(pairing.owner_session_id, session.device_id)) {
+                total.sent = total.sent.saturating_add(legacy.sent);
+                total.received = total.received.saturating_add(legacy.received);
+                total.answered = total.answered.saturating_add(legacy.answered);
+            }
+        }
+        out.insert(session.id, total);
+    }
+    out
+}
+
+/// Viewer-relative `sent` / `received` / `answered` counts for every shared session hosted on one
+/// of `user_id`'s devices, keyed by `shared_sessions.id` (three queries, zero N+1). Both ends of a
+/// connected tunnel exist in `shared_sessions` (`S_A` owner, `S_B` grantee), so each side shows
+/// its own "X sent · Y received".
+pub async fn session_traffic_counts(user_id: i64) -> laravel::Result<HashMap<i64, TrafficCounts>> {
+    let sessions = db::query!(
+        "SELECT s.id, s.device_id FROM shared_sessions s JOIN devices d ON d.id = s.device_id \
+         WHERE d.user_id = {user_id}"
+    )
+    .select_as::<TrafficScopeRow>()
+    .await?;
+    if sessions.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let session_ids: Vec<i64> = sessions.iter().map(|s| s.id).collect();
+    let pairings = db::query!(
+        "SELECT gs.id AS grantee_session_id, g.shared_session_id AS owner_session_id \
+         FROM grants g JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
+         WHERE gs.id IN ({...session_ids})"
+    )
+    .select_as::<PairingRow>()
+    .await?;
+    let kinds: Vec<&str> = TRAFFIC_KINDS.to_vec();
+    let rows = db::query!(
+        "SELECT shared_session_id, device_id, kind, COUNT(*) AS cnt FROM activity \
+         WHERE user_id = {user_id} AND shared_session_id IS NOT NULL AND kind IN ({...kinds}) \
+         GROUP BY shared_session_id, device_id, kind"
+    )
+    .select_as::<TrafficRow>()
+    .await?;
+    Ok(accumulate_traffic(&sessions, &pairings, &rows))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +348,90 @@ mod tests {
         assert_eq!(counts[&1].needs_you, 0);
         assert_eq!(counts[&2].answered, 1);
         assert_eq!(counts[&2].needs_you, 1);
+    }
+
+    fn traffic(shared_session_id: i64, device_id: i64, kind: &str, cnt: i64) -> TrafficRow {
+        TrafficRow {
+            shared_session_id,
+            device_id,
+            kind: kind.to_owned(),
+            cnt,
+        }
+    }
+
+    #[test]
+    fn traffic_is_viewer_relative_on_both_ends_of_a_tunnel() {
+        // S_A = 1 on device 10 (owner); S_B = 2 on device 20 (grantee, paired to S_A).
+        let sessions = [
+            TrafficScopeRow {
+                id: 1,
+                device_id: 10,
+            },
+            TrafficScopeRow {
+                id: 2,
+                device_id: 20,
+            },
+        ];
+        let pairings = [PairingRow {
+            grantee_session_id: 2,
+            owner_session_id: 1,
+        }];
+        let rows = [
+            traffic(1, 10, "request_sent", 2),
+            traffic(1, 10, "request_received", 3),
+            traffic(1, 10, "auto_answered", 1),
+            traffic(1, 10, "held_for_owner", 9),
+            traffic(2, 20, "request_sent", 3),
+            traffic(2, 20, "request_received", 2),
+            // A pre-tunnel grantee daemon tagged its send with the owner's session id.
+            traffic(1, 20, "request_sent", 1),
+        ];
+        let counts = accumulate_traffic(&sessions, &pairings, &rows);
+        assert_eq!(
+            counts[&1],
+            TrafficCounts {
+                sent: 2,
+                received: 4,
+                answered: 1,
+            }
+        );
+        assert_eq!(
+            counts[&2],
+            TrafficCounts {
+                sent: 4,
+                received: 2,
+                answered: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn same_account_devices_never_double_count() {
+        // One participant owns both ends (desktop device 10 shares S_A = 1 to laptop device 11,
+        // which paired S_B = 2). Each side counts only what its own device recorded.
+        let sessions = [
+            TrafficScopeRow {
+                id: 1,
+                device_id: 10,
+            },
+            TrafficScopeRow {
+                id: 2,
+                device_id: 11,
+            },
+        ];
+        let pairings = [PairingRow {
+            grantee_session_id: 2,
+            owner_session_id: 1,
+        }];
+        let rows = [
+            traffic(1, 10, "request_sent", 5),
+            traffic(1, 10, "owner_approved", 1),
+            traffic(2, 11, "request_received", 5),
+        ];
+        let counts = accumulate_traffic(&sessions, &pairings, &rows);
+        assert_eq!((counts[&1].sent, counts[&1].received), (5, 1));
+        assert_eq!((counts[&2].sent, counts[&2].received), (0, 5));
+        let empty = accumulate_traffic(&sessions[..1], &[], &[]);
+        assert_eq!(empty[&1], TrafficCounts::default());
     }
 }

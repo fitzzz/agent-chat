@@ -293,6 +293,7 @@ async fn canaries_never_reach_traffic_frames_tables_or_logs(app: Application) {
             path: PATH.into(),
             lines: Some((1, 9)),
         }],
+        turn_budget: None,
     }));
     let (_, sealed_ask) = seal(&bob, &alice, &grant, &request, 3_600, 50);
     let post = json!({ "envelope": sealed_ask });

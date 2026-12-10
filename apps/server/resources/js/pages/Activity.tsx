@@ -6,7 +6,7 @@ export default function Activity(props: ActivityPage) {
   return (
     <Layout
       title="Activity"
-      subtitle="Everything teammates asked your agents, newest first."
+      subtitle="Everything your agents asked and answered, newest first."
     >
       <ActivityTable
         events={props.events}

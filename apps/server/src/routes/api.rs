@@ -4,7 +4,7 @@ use laravel::auth::Authenticate;
 use laravel::prelude::*;
 
 use crate::http::guards::DeviceTokens;
-use crate::http::handlers::api::{account, shares, sync};
+use crate::http::handlers::api::{account, policy, shares, sync};
 use crate::relay::fallback;
 
 pub fn routes(route: &mut Router) {
@@ -26,12 +26,19 @@ pub fn routes(route: &mut Router) {
             route.get("/shares/{id}", shares::show);
             route.post("/shares/{id}/redeem", shares::redeem);
             route.delete("/shares/{id}", shares::revoke);
+            route.post("/grants/{grant}/connect", shares::connect);
 
             route.get("/sessions", sync::sessions);
             route.put("/sessions/{id}/mode", sync::set_session_mode);
+            route.put(
+                "/sessions/{id}/action-policy",
+                policy::set_session_action_policy,
+            );
             route.delete("/sessions/{id}", sync::stop_session);
             route.get("/setting-requests", sync::setting_requests);
             route.post("/setting-requests/{id}/ack", sync::ack_setting_request);
+            route.get("/settings", policy::settings);
+            route.put("/settings/action-policy", policy::set_account_action_policy);
             route.post("/activity", sync::post_activity);
             route.get("/connectors/feed", sync::connector_feed);
 

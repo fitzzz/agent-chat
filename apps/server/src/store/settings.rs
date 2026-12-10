@@ -22,6 +22,16 @@ pub struct SettingRequestRow {
     pub decided_at: Option<i64>,
 }
 
+/// Kinds that widen a session's answering mode or intents (shown as `pending_widening_request`).
+pub const MODE_KINDS: [SettingRequestKind; 2] = [
+    SettingRequestKind::WidenAnsweringMode,
+    SettingRequestKind::AllowIntent,
+];
+
+/// Kinds that widen a session's action policy (shown as `pending_action_policy_request`).
+pub const ACTION_POLICY_KINDS: [SettingRequestKind; 1] =
+    [SettingRequestKind::SetSessionActionPolicy];
+
 fn enum_str<T: serde::Serialize>(value: T) -> String {
     serde_json::to_value(value)
         .ok()
@@ -134,19 +144,22 @@ pub async fn pending_for_session(
     .await
 }
 
-/// The latest pending widening request for each session in `shared_session_ids` in one query.
+/// The latest pending request of one of `kinds` for each session in `shared_session_ids`, in one
+/// query.
 pub async fn pending_for_sessions(
     shared_session_ids: &[i64],
+    kinds: &[SettingRequestKind],
 ) -> laravel::Result<HashMap<i64, SettingRequestRow>> {
-    if shared_session_ids.is_empty() {
+    if shared_session_ids.is_empty() || kinds.is_empty() {
         return Ok(HashMap::new());
     }
     let pending = enum_str(SettingRequestStatus::Pending);
+    let kinds: Vec<String> = kinds.iter().copied().map(enum_str).collect();
     let rows = db::query!(
         "SELECT id, public_id, user_id, device_id, shared_session_id, kind, payload_json, status, \
          created_at, decided_at FROM setting_requests \
-         WHERE shared_session_id IN ({...shared_session_ids}) AND status = {pending} \
-         ORDER BY id ASC"
+         WHERE shared_session_id IN ({...shared_session_ids}) AND kind IN ({...kinds}) \
+         AND status = {pending} ORDER BY id ASC"
     )
     .select_as::<SettingRequestRow>()
     .await?;
@@ -159,14 +172,42 @@ pub async fn pending_for_sessions(
     Ok(map)
 }
 
+/// The latest pending account-wide request of `kind` for a participant (any of their devices).
+pub async fn pending_account_request(
+    user_id: i64,
+    kind: SettingRequestKind,
+) -> laravel::Result<Option<SettingRequestRow>> {
+    let pending = enum_str(SettingRequestStatus::Pending);
+    let kind = enum_str(kind);
+    db::query!(
+        "SELECT id, public_id, user_id, device_id, shared_session_id, kind, payload_json, status, \
+         created_at, decided_at FROM setting_requests WHERE user_id = {user_id} \
+         AND kind = {kind} AND shared_session_id IS NULL AND status = {pending} \
+         ORDER BY id DESC LIMIT 1"
+    )
+    .select_one_as()
+    .await
+}
+
+/// Pending requests waiting for this participant's local confirmation. Account-wide requests are
+/// fanned out to every device but count once.
 pub async fn count_pending_for_user(user_id: i64) -> laravel::Result<i64> {
     let pending = enum_str(SettingRequestStatus::Pending);
-    Ok(db::query!(
-        "SELECT COUNT(*) FROM setting_requests WHERE user_id = {user_id} AND status = {pending}"
+    let per_session = db::query!(
+        "SELECT COUNT(*) FROM setting_requests WHERE user_id = {user_id} AND status = {pending} \
+         AND shared_session_id IS NOT NULL"
     )
     .scalar::<i64>()
     .await?
-    .unwrap_or(0))
+    .unwrap_or(0);
+    let account_kinds = db::query!(
+        "SELECT COUNT(DISTINCT kind) FROM setting_requests WHERE user_id = {user_id} \
+         AND status = {pending} AND shared_session_id IS NULL"
+    )
+    .scalar::<i64>()
+    .await?
+    .unwrap_or(0);
+    Ok(per_session.saturating_add(account_kinds))
 }
 
 /// Records the local human's decision; `false` if the request was no longer pending.
@@ -195,6 +236,48 @@ pub async fn expire_pending_for_session(shared_session_id: i64) -> laravel::Resu
     db::query!(
         "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
          WHERE shared_session_id = {shared_session_id} AND status = {pending}"
+    )
+    .update()
+    .await?;
+    Ok(())
+}
+
+/// Supersedes pending requests of `kinds` for one session (a tightening of that dial).
+pub async fn expire_pending_for_session_kinds(
+    shared_session_id: i64,
+    kinds: &[SettingRequestKind],
+) -> laravel::Result<()> {
+    if kinds.is_empty() {
+        return Ok(());
+    }
+    let pending = enum_str(SettingRequestStatus::Pending);
+    let expired = enum_str(SettingRequestStatus::Expired);
+    let kinds: Vec<String> = kinds.iter().copied().map(enum_str).collect();
+    let now = now_ms();
+    db::query!(
+        "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
+         WHERE shared_session_id = {shared_session_id} AND kind IN ({...kinds}) \
+         AND status = {pending}"
+    )
+    .update()
+    .await?;
+    Ok(())
+}
+
+/// Supersedes a participant's pending account-wide requests of `kind` on every device (another
+/// device decided, or the web tightened the same setting).
+pub async fn expire_pending_account_requests(
+    user_id: i64,
+    kind: SettingRequestKind,
+) -> laravel::Result<()> {
+    let pending = enum_str(SettingRequestStatus::Pending);
+    let expired = enum_str(SettingRequestStatus::Expired);
+    let kind = enum_str(kind);
+    let now = now_ms();
+    db::query!(
+        "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
+         WHERE user_id = {user_id} AND kind = {kind} AND shared_session_id IS NULL \
+         AND status = {pending}"
     )
     .update()
     .await?;

@@ -71,6 +71,8 @@ test('the JSON vector decodes to a ShareDescriptor', async () => {
   const descriptor = await openDescriptor(subtle, b64urlDecode(vector.secret_b64url), vector.share_id, b64urlDecode(vector.sealed_b64url));
   assert.equal(descriptor.session_label, 'billing-api refactor');
   assert.equal(describeMode(descriptor.answering_hint), 'Answers from shared context only');
+  assert.equal(describeMode('live_read_only'), 'My open agent (read-only)');
+  assert.equal(describeMode('ask_me_first'), 'Asks the owner before every answer');
 });
 
 test('fragments must be version 1 with a 32-byte key', () => {

@@ -327,6 +327,7 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
             intent: Intent::Ask,
             text: ask_text.to_owned(),
             refs: Vec::new(),
+            turn_budget: None,
         }),
     };
     let cleared_ask = match evaluate_outbound(
@@ -549,6 +550,7 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
             intent: Intent::Ask,
             text: offline_text.to_owned(),
             refs: Vec::new(),
+            turn_budget: None,
         }),
     };
     let offline_hdr = EnvelopeHeader {
