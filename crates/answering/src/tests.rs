@@ -98,6 +98,7 @@ fn delivery(text: &str, intent: Intent, mode: AnsweringMode) -> InboundDelivery 
                 intent,
                 text: text.to_string(),
                 refs: Vec::new(),
+                turn_budget: None,
             }),
         },
         route: Route::AutoAnswer(mode),
@@ -118,6 +119,8 @@ fn session() -> SharedSessionRecord {
         shared_paths: vec!["src".into(), "docs".into()],
         repo_root: None,
         stopped: false,
+        action_policy: None,
+        is_grantee: false,
     }
 }
 

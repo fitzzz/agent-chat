@@ -39,6 +39,7 @@ fn generate_ts_contracts() -> String {
         agentchat_protocol::ContentRef::decl(&cfg),
         agentchat_protocol::AnsweredBy::decl(&cfg),
         agentchat_protocol::AnsweringMode::decl(&cfg),
+        agentchat_protocol::ActionPolicy::decl(&cfg),
         agentchat_protocol::Provenance::decl(&cfg),
         agentchat_protocol::Request::decl(&cfg),
         agentchat_protocol::Reply::decl(&cfg),
@@ -53,6 +54,10 @@ fn generate_ts_contracts() -> String {
         // Policy
         agentchat_policy::HoldReason::decl(&cfg),
         agentchat_policy::OwnerDecision::decl(&cfg),
+        agentchat_policy::DoorbellKind::decl(&cfg),
+        agentchat_policy::confine::HarnessKind::decl(&cfg),
+        agentchat_policy::confine::ConfinePhase::decl(&cfg),
+        agentchat_policy::confine::ConfineCapability::decl(&cfg),
         // ViewModel
         agentchat_viewmodel::ActionToken::decl(&cfg),
         agentchat_viewmodel::Screen::decl(&cfg),
@@ -61,6 +66,8 @@ fn generate_ts_contracts() -> String {
         agentchat_viewmodel::ActionStyle::decl(&cfg),
         agentchat_viewmodel::ActionButton::decl(&cfg),
         agentchat_viewmodel::RiskChip::decl(&cfg),
+        agentchat_viewmodel::ActionRequestView::decl(&cfg),
+        agentchat_viewmodel::ActiveTurnBanner::decl(&cfg),
         agentchat_viewmodel::ApprovalCard::decl(&cfg),
         agentchat_viewmodel::SharedState::decl(&cfg),
         agentchat_viewmodel::SessionRow::decl(&cfg),
@@ -83,6 +90,10 @@ fn generate_ts_contracts() -> String {
         agentchat_server_contract::SettingRequestDto::decl(&cfg),
         agentchat_server_contract::ActivityEventKind::decl(&cfg),
         agentchat_server_contract::ActivityEventDto::decl(&cfg),
+        agentchat_server_contract::ConnectGrantRequest::decl(&cfg),
+        agentchat_server_contract::UpdateSessionActionPolicyRequest::decl(&cfg),
+        agentchat_server_contract::UpdateAccountActionPolicyRequest::decl(&cfg),
+        agentchat_server_contract::UserSettingsDto::decl(&cfg),
         agentchat_server_contract::web::SessionPeerDto::decl(&cfg),
         agentchat_server_contract::web::SessionWebMetaDto::decl(&cfg),
         agentchat_server_contract::web::ConnectorInfoDto::decl(&cfg),
@@ -141,6 +152,42 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         (
             "contracts/ipc/listen.schema.json",
             serde_json::to_value(schema_for!(agentchat_ipc_contract::ListenParams))?,
+        ),
+        (
+            "contracts/ipc/connect.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::ConnectParams))?,
+        ),
+        (
+            "contracts/ipc/connect-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::ConnectResult))?,
+        ),
+        (
+            "contracts/ipc/read-shared.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::ReadSharedParams))?,
+        ),
+        (
+            "contracts/ipc/search-shared.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::SearchSharedParams))?,
+        ),
+        (
+            "contracts/ipc/share-set-action-policy.schema.json",
+            serde_json::to_value(schema_for!(
+                agentchat_ipc_contract::ShareSetActionPolicyParams
+            ))?,
+        ),
+        (
+            "contracts/ipc/account-set-action-policy.schema.json",
+            serde_json::to_value(schema_for!(
+                agentchat_ipc_contract::AccountSetActionPolicyParams
+            ))?,
+        ),
+        (
+            "contracts/server/connect-grant.schema.json",
+            serde_json::to_value(schema_for!(agentchat_server_contract::ConnectGrantRequest))?,
+        ),
+        (
+            "contracts/server/user-settings.schema.json",
+            serde_json::to_value(schema_for!(agentchat_server_contract::UserSettingsDto))?,
         ),
         (
             "contracts/server/relay-client.schema.json",

@@ -525,11 +525,92 @@ async fn create_share_with_id_public_descriptor_and_list_sessions() {
             wakes_by_itself: false,
             active_grants: 1,
             pending_widening_request: None,
+            action_policy: None,
+            effective_action_policy: Default::default(),
+            role: String::new(),
+            pending_action_policy_request: None,
         });
     let sessions = owner.list_sessions().await.unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].id, session_id);
     assert_eq!(sessions[0].answering_mode, AnsweringMode::AskMeFirst);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bidirectional_connect_and_action_policy_endpoints() {
+    use agentchat_protocol::ActionPolicy;
+    use agentchat_server_contract::{
+        ConnectGrantRequest, UpdateAccountActionPolicyRequest, UpdateSessionActionPolicyRequest,
+    };
+
+    let server = FakeServer::start().await;
+    let (grantee, grantee_addr) = enrolled(&server, 31, 31);
+    let anon = client(&server);
+    let grant = GrantId::from_timestamp_and_random(NOW, [31; 10]);
+    let s_b = SharedSessionId::from_timestamp_and_random(NOW, [32; 10]);
+    let req = ConnectGrantRequest {
+        grantee_shared_session: s_b.clone(),
+        title: "billing-api".into(),
+        runs_in: "Codex".into(),
+        answering_mode: AnsweringMode::LiveReadOnly,
+        wakes_by_itself: true,
+    };
+    grantee.connect_grant(&grant, &req).await.unwrap();
+    {
+        let st = server.state.lock().unwrap();
+        assert_eq!(st.connected_grants.len(), 1);
+        assert_eq!(st.connected_grants[0].0, grant);
+        assert_eq!(st.connected_grants[0].1, grantee_addr.device);
+        assert_eq!(st.connected_grants[0].2, req);
+    }
+    // Unauthenticated callers are rejected.
+    assert_eq!(
+        anon.connect_grant(&grant, &req).await,
+        Err(DirectoryError::Unauthorized)
+    );
+
+    grantee
+        .set_session_action_policy(
+            &s_b,
+            &UpdateSessionActionPolicyRequest {
+                action_policy: Some(ActionPolicy::AllowEveryoneHere),
+            },
+        )
+        .await
+        .unwrap();
+    grantee
+        .set_session_action_policy(
+            &s_b,
+            &UpdateSessionActionPolicyRequest {
+                action_policy: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        server.state.lock().unwrap().session_action_policies,
+        vec![
+            (s_b.clone(), Some(ActionPolicy::AllowEveryoneHere)),
+            (s_b, None)
+        ]
+    );
+
+    assert!(
+        !grantee
+            .fetch_user_settings()
+            .await
+            .unwrap()
+            .allow_own_computer_actions
+    );
+    grantee
+        .set_account_action_policy(&UpdateAccountActionPolicyRequest {
+            allow_own_computer_actions: true,
+        })
+        .await
+        .unwrap();
+    let settings = grantee.fetch_user_settings().await.unwrap();
+    assert!(settings.allow_own_computer_actions);
+    assert_eq!(settings.default_answering_mode, AnsweringMode::LiveReadOnly);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

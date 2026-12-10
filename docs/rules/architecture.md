@@ -1,5 +1,5 @@
 ---
-read_when: Designing modules, adding dependencies, or checking architectural Laws L1-L12
+read_when: Designing modules, adding dependencies, or checking Laws L1-L12
 paths:
   - "docs/rules/architecture.md"
 checks:
@@ -18,8 +18,8 @@ The monorepo architecture is locked in [PLAN.md](../architecture/PLAN.md) (39 Ca
 5. **L5 — Interchangeable Views Over Process IPC:** Desktop tray, notifications, review TUI, CLI, and Round-2 UI winners are IPC clients rendering `ViewSnapshot` JSON and emitting `ViewIntent`/`ActionToken`. Web views render generated `contracts.d.ts` Inertia props. Zero business logic lives in any view.
 6. **L6 — Type-Enforced Custody (`Opened`, `Cleared<T>`) & Doorbell-Not-Delivery:** Only `crypto::open_envelope` mints `Opened`. Only `policy` mints `Cleared<T>`. Peer free text never enters a live harness's user-authority door: `Connector::ring` accepts ONLY `Cleared<Doorbell>` (zero free-text field).
 7. **L7 — Server Blindness (True E2EE & `#fragment` Isolation):** `apps/server` (`laravel-rust 0.3.0`) stores and routes ciphertext and coarse metadata only. Its allowed workspace dependencies are strictly `{brand, protocol, crypto, server-contract}`.
-8. **L8 — Asymmetric Privilege (Tighten Freely, Widen Locally):** Remote compat feeds, `.agentchat/policy.toml`, and web settings can tighten or step down immediately, but never widen capabilities or switch a share to `ReadOnlySideHelper` without local human confirmation or a signed binary release.
-9. **L9 — IPC Authority Separation (`ClientKind` + `ipc.cookie`):** MCP shims (`ClientKind::McpShim`) bind strictly via kernel PID (`SO_PEERCRED`), accept zero caller-session arguments, and are hard-blocked from `approval.decide`, `plugin.trust`, and mode elevation.
+8. **L8 — Asymmetric Privilege (Tighten Freely, Widen Locally):** Remote compat feeds, `.agentchat/policy.toml`, and web settings can tighten or step down immediately, but never widen capabilities or switch a share to `ReadOnlySideHelper` without local human confirmation or a signed binary release. Both dials of ICR AUTO-LIVE-001 follow the same rule: `AnsweringMode` (`Ord` = privilege, `LiveReadOnly` last) and `ActionPolicy` (`AskBeforeActions` < `AllowOwnComputers` < `AllowEveryoneHere`); the account default "Actions from my other computers" is OFF and turning it (or a session override) wider needs one local confirmation with user presence.
+9. **L9 — IPC Authority Separation (`ClientKind` + `ipc.cookie`):** MCP shims (`ClientKind::McpShim`) bind strictly via kernel PID (`SO_PEERCRED`), accept zero caller-session arguments, and are hard-blocked from `approval.decide`, `plugin.trust`, and mode elevation. `ClientKind::McpShim` and `ClientKind::Hook` can never call `share.set_action_policy` or `account.set_action_policy`: an agent can never widen its own permissions.
 10. **L10 — Single Seal/Send Call Sites & Derived Limits:** `crypto::seal_envelope` is called solely from `crates/engine/src/pipeline/outbound.rs`; `Link::send` solely from `crates/transport/src/router.rs`. Every numeric limit lives in `policy::Limits` and is justified in [limits.md](limits.md).
 11. **L11 — Schema-Driven Contract Freshness:** Committed schemas and TypeScript definitions in `contracts/` and `apps/server/resources/js/types/contracts.d.ts` are generated from Rust types and checked by `mise run contracts:check`.
 12. **L12 — Autonomous Agent-Managed Repository:** Never hand-edit `AGENTS.md` or `.ai/rules/index.md`; zero `CLAUDE.md` or nested `AGENTS.md` anywhere; update governing docs in the same commit as code.
@@ -27,6 +27,7 @@ The monorepo architecture is locked in [PLAN.md](../architecture/PLAN.md) (39 Ca
 ## Live Wakeup Invariants (I1–I2)
 
 - **I1 — No Hidden Turns:** Never spawn a hidden second agent process (`session/resume`, `session/load`, `session/fork`, `thread/resume`, `--conversation`, `--resume`, `--continue`) against a user's live open conversation. Enforced statically by `cargo xtask arch-check` across `connectors/**` and `crates/connector-host/**` (narrow allowlist solely for Codex ephemeral read-only `thread/fork` in `connectors/codex/`).
+- **I3 — Confined Live Turns (AUTO-LIVE-001):** A peer request reaches a live session without an owner click ONLY through `Route::AutoLiveReadOnly` / `Route::AutoLiveAct`, which require verified proof-of-hook confinement (`GuardStatus::Enforced`) and fail closed to a hold otherwise. The confined turn starts at content release, never at doorbell time; every tool call goes through `policy::confine::evaluate_tool` (structured read allowlists, zero shell regexes in `ReadOnly`, immutable self-protection fences in every capability), and `agentchat hook` fails closed under a live `0600` confine marker when the daemon is unreachable.
 - **I2 — Unified Live Door:** Live cross-client MCP wakeup (`McpSessionConnector` `id = "mcp"`, `mcp.wait` / `mcp.ack` on dedicated IPC #2) is integrated directly into `ConnectorHost`'s single 6-step delivery ladder alongside native agent and host doors, with per-endpoint serialization and truthful `WakePath` reporting.
 
 ## Five-Ring Dependency DAG

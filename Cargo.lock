@@ -464,6 +464,7 @@ name = "agentchat-platform-api"
 version = "0.1.0"
 dependencies = [
  "agentchat-protocol",
+ "agentchat-viewmodel",
  "async-trait",
  "schemars 1.2.3",
  "serde",

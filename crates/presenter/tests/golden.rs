@@ -54,7 +54,7 @@ fn committed_fixtures_match_presenter_output() {
 }
 
 #[test]
-fn fixture_directory_holds_exactly_the_fifteen_scenarios() {
+fn fixture_directory_holds_exactly_the_seventeen_scenarios() {
     let mut on_disk: Vec<String> = std::fs::read_dir(fixture_dir())
         .expect("fixture dir exists")
         .filter_map(Result::ok)
@@ -67,7 +67,7 @@ fn fixture_directory_holds_exactly_the_fifteen_scenarios() {
         .map(|s| format!("{}.json", s.name))
         .collect();
     expected.sort();
-    assert_eq!(on_disk.len(), 15);
+    assert_eq!(on_disk.len(), 17);
     assert_eq!(on_disk, expected);
 }
 

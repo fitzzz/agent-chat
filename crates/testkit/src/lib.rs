@@ -19,10 +19,11 @@ use agentchat_crypto::audit_chain_next;
 use agentchat_ipc_contract::{ListenerKind, ShimContext, WakePath};
 use agentchat_platform_api::{
     AppPaths, AutostartStatus, DaemonPlatform, IpcConnection, IpcListener, IpcStream, Lifecycle,
-    LocalIpc, Notification, NotificationEvent, Notifier, NotifierCapabilities, Os, PeerProcess,
-    Pid, PlatformCapabilities, PlatformError, PresenceProof, ProcessInfo, ProcessInspector,
-    Sandbox, SandboxPolicy, SandboxStrength, SandboxedCommand, SecretStore, SecretStoreStatus,
-    ShellPlatform, SurfaceLauncher, SurfaceRequest, TrayEvent, TrayHost, TrayModel, UserPresence,
+    LocalIpc, Notification, NotificationEvent, Notifier, NotifierCapabilities, Os, PanelCommand,
+    PanelEvent, PanelHost, PeerProcess, Pid, PlatformCapabilities, PlatformError, PresenceProof,
+    ProcessInfo, ProcessInspector, Sandbox, SandboxPolicy, SandboxStrength, SandboxedCommand,
+    SecretStore, SecretStoreStatus, ShellPlatform, SurfaceLauncher, SurfaceRequest, TrayEvent,
+    TrayHost, TrayModel, UserPresence,
 };
 use agentchat_policy::{
     Cleared, Doorbell, GrantSnapshot, HeldRecord, InboundDelivery, OutboundMessage, QuietNote,
@@ -37,15 +38,17 @@ use agentchat_ports::{
     SharedSessionRecord, Store, StoreError, WorkerJob, WorkerOutput, WorkerRuntime,
 };
 use agentchat_protocol::{
-    AnsweringMode, B64, DeviceAddr, DeviceId, EnvelopeId, GrantId, HoldId, ParticipantId,
-    ReasonCode, SealedEnvelope, ShareId, SharedSessionId, TaskId, TaskState, Timestamp,
+    ActionPolicy, AnsweringMode, B64, DeviceAddr, DeviceId, EnvelopeId, GrantId, HoldId,
+    ParticipantId, ReasonCode, SealedEnvelope, ShareId, SharedSessionId, TaskId, TaskState,
+    Timestamp,
 };
 use agentchat_server_contract::{
-    ActivityEventDto, CreateShareRequest, DeviceLoginPollRequest, DeviceLoginPollResponse,
-    DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord, DirectoryParticipant,
-    PeerPresence, PresenceUpdate, RedeemShareRequest, RedeemShareResponse, ServerInfo,
-    SettingRequestDto, ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto,
-    UpdateDeviceKeysRequest,
+    ActivityEventDto, ConnectGrantRequest, CreateShareRequest, DeviceLoginPollRequest,
+    DeviceLoginPollResponse, DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord,
+    DirectoryParticipant, PeerPresence, PresenceUpdate, RedeemShareRequest, RedeemShareResponse,
+    ServerInfo, SettingRequestDto, ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto,
+    UpdateAccountActionPolicyRequest, UpdateDeviceKeysRequest, UpdateSessionActionPolicyRequest,
+    UserSettingsDto,
 };
 use async_trait::async_trait;
 use futures_util::stream;
@@ -181,6 +184,7 @@ struct StoreState {
     notes: Vec<SharedNote>,
     audit: Vec<([u8; 32], Vec<u8>)>,
     attempt_seq: u64,
+    local_settings: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default)]
@@ -394,13 +398,41 @@ impl Store for InMemoryStore {
 
     async fn put_received_share(&self, share: &ReceivedShareRecord) -> Result<(), StoreError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.received_shares.push(share.clone());
+        // Schema v3 semantics: keyed by grant (upsert keeps the original insertion order).
+        if let Some(existing) = guard
+            .received_shares
+            .iter_mut()
+            .find(|r| r.grant == share.grant)
+        {
+            *existing = share.clone();
+        } else {
+            guard.received_shares.push(share.clone());
+        }
         Ok(())
     }
 
     async fn list_received_shares(&self) -> Result<Vec<ReceivedShareRecord>, StoreError> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard.received_shares.clone())
+    }
+
+    async fn delete_received_share_by_grant(&self, grant: &GrantId) -> Result<(), StoreError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.received_shares.retain(|r| &r.grant != grant);
+        Ok(())
+    }
+
+    async fn get_local_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.local_settings.get(key).cloned())
+    }
+
+    async fn put_local_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .local_settings
+            .insert(key.to_string(), value.to_string());
+        Ok(())
     }
 
     async fn hold_put(&self, id: &HoldId, record: &HeldRecord) -> Result<(), StoreError> {
@@ -678,6 +710,9 @@ struct DirectoryState {
     setting_requests: Vec<SettingRequestDto>,
     activity: Vec<ActivityEventDto>,
     feed: Option<SignedConnectorFeedDto>,
+    connected_grants: Vec<(GrantId, ConnectGrantRequest)>,
+    session_action_policies: BTreeMap<SharedSessionId, Option<ActionPolicy>>,
+    allow_own_computer_actions: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -916,6 +951,71 @@ impl Directory for FakeDirectory {
     async fn fetch_connector_feed(&self) -> Result<Option<SignedConnectorFeedDto>, DirectoryError> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard.feed.clone())
+    }
+
+    async fn connect_grant(
+        &self,
+        grant: &GrantId,
+        req: &ConnectGrantRequest,
+    ) -> Result<(), DirectoryError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.connected_grants.push((grant.clone(), req.clone()));
+        Ok(())
+    }
+
+    async fn set_session_action_policy(
+        &self,
+        session: &SharedSessionId,
+        req: &UpdateSessionActionPolicyRequest,
+    ) -> Result<(), DirectoryError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .session_action_policies
+            .insert(session.clone(), req.action_policy);
+        Ok(())
+    }
+
+    async fn set_account_action_policy(
+        &self,
+        req: &UpdateAccountActionPolicyRequest,
+    ) -> Result<(), DirectoryError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.allow_own_computer_actions = req.allow_own_computer_actions;
+        Ok(())
+    }
+
+    async fn fetch_user_settings(&self) -> Result<UserSettingsDto, DirectoryError> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(UserSettingsDto {
+            default_answering_mode: AnsweringMode::LiveReadOnly,
+            allow_own_computer_actions: guard.allow_own_computer_actions,
+            notifications_enabled: true,
+            tray_count_enabled: true,
+            start_at_login: true,
+        })
+    }
+}
+
+impl FakeDirectory {
+    /// Grants registered through `connect_grant` (bidirectional pairing).
+    #[must_use]
+    pub fn connected_grants(&self) -> Vec<(GrantId, ConnectGrantRequest)> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.connected_grants.clone()
+    }
+
+    /// Per-session action policies synced through `set_session_action_policy`.
+    #[must_use]
+    pub fn session_action_policy(&self, session: &SharedSessionId) -> Option<Option<ActionPolicy>> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.session_action_policies.get(session).copied()
+    }
+
+    /// Activity events posted through `post_activity_meta`.
+    #[must_use]
+    pub fn activity(&self) -> Vec<ActivityEventDto> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.activity.clone()
     }
 }
 
@@ -1473,6 +1573,66 @@ impl Notifier for FakeNotifier {
     }
 }
 
+/// Records every `PanelCommand` and reports a configurable availability.
+#[derive(Debug, Default)]
+pub struct FakePanelHost {
+    pub available: bool,
+    pub commands: Mutex<Vec<PanelCommand>>,
+    pub events: Mutex<Option<mpsc::Sender<PanelEvent>>>,
+}
+
+impl FakePanelHost {
+    #[must_use]
+    pub fn available() -> Self {
+        Self {
+            available: true,
+            ..Self::default()
+        }
+    }
+
+    /// Snapshot of commands received so far.
+    #[must_use]
+    pub fn commands(&self) -> Vec<PanelCommand> {
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Emits a panel event to the started shell (no-op before `start`).
+    pub async fn emit(&self, event: PanelEvent) {
+        let tx = self
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(tx) = tx {
+            let _ = tx.send(event).await;
+        }
+    }
+}
+
+#[async_trait]
+impl PanelHost for FakePanelHost {
+    fn available(&self) -> bool {
+        self.available
+    }
+    async fn start(&self, events: mpsc::Sender<PanelEvent>) -> Result<(), PlatformError> {
+        *self.events.lock().unwrap_or_else(|e| e.into_inner()) = Some(events);
+        Ok(())
+    }
+    async fn send(&self, cmd: PanelCommand) -> Result<(), PlatformError> {
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(cmd);
+        Ok(())
+    }
+    async fn stop(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FakeSurfaceLauncher;
 
@@ -1562,6 +1722,7 @@ pub fn fake_shell_platform(root: PathBuf) -> ShellPlatform {
         notifier: Arc::new(FakeNotifier),
         surfaces: Arc::new(FakeSurfaceLauncher),
         lifecycle: Arc::new(FakeLifecycle),
+        panel: Arc::new(FakePanelHost::default()),
     }
 }
 

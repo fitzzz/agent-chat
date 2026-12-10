@@ -12,6 +12,9 @@ use agentchat_viewmodel::VIEW_CONTRACT_VERSION;
 
 use crate::CliError;
 
+/// `agentchat hook` IPC read timeout: longer than `Limits::inbox_wait_max_s` (25 s Wait-or-Park).
+pub const HOOK_IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(28);
+
 /// Allowlisted host environment markers forwarded to the daemon's `SessionGraph`.
 pub const MARKER_ALLOWLIST: &[&str] = &[
     "HC_TERMINAL_ID",
@@ -189,6 +192,8 @@ pub async fn connect_or_start(
 /// Daemon unreachable or handshake refused.
 pub async fn connect_hook(target: &Target) -> Result<DaemonClient, CliError> {
     let (client, cookie) = connect_and_cookie(target).await?;
+    // Covers the daemon's 25 s Wait-or-Park action escalation plus IPC slack.
+    let client = client.with_request_timeout(HOOK_IPC_TIMEOUT);
     client
         .hello_with(&HelloParams {
             client: ClientKind::Hook,

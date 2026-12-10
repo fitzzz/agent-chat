@@ -1,11 +1,11 @@
 ---
-read_when: Checking derived protocol/policy numeric limits (WP-1)
+read_when: Checking derived protocol/policy numeric limits
 paths: []
 checks: []
 ---
 # Derived Limits Ledger
 
-Every numeric constant in `agentchat_policy::Limits` MUST have a recorded derivation here (Law L10). Defaults mirror [PLAN.md](../architecture/PLAN.md) §5.4.
+Every numeric constant in `agentchat_policy::Limits` MUST have a recorded derivation here (Law L10). Defaults mirror [PLAN.md](../architecture/PLAN.md) §5.4, as amended by [ICR AUTO-LIVE-001](../architecture/icr/AUTO-LIVE-001.md) (`grant_requests_per_window` 30 -> 60, `max_auto_round_trips_per_thread` 6 -> 20).
 
 **Enforcement (WP-1):**
 
@@ -22,19 +22,19 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 | `max_refs` | `32` | Matches `side_helper_max_tool_calls` (1 citation per read). |
 | `max_clock_skew_s` | `300` | 5-minute tolerance for laptops waking from sleep before NTP sync (G1 `sent_at <= now + skew`). |
 | `max_ttl_s` | `259,200` | 72 hours (Friday-to-Monday offline mailbox window, `D-4`). G1 rejects `ttl_s == 0` or `ttl_s > max_ttl_s`. |
-| `grant_requests_per_window` | `30` | Pilot per-grant sliding window cap (`D-5`). G8 rejects when the count of earlier requests in the window is `>= 30`. |
+| `grant_requests_per_window` | `60` | Per-grant sliding window cap (`D-5`, raised by ICR AUTO-LIVE-001 so a 20-turn bidirectional tunnel plus status/receipt traffic never trips the rate gate). G8 rejects when the count of earlier requests in the window is `>= 60`. |
 | `rate_window_s` | `600` | 10-minute sliding rate window (`D-5`). |
-| `max_auto_round_trips_per_thread` | `6` | Autonomous conversation cap before human check-in (`D-5`). G9 holds an `Ask` once 6 automatic turns happened. |
+| `max_auto_round_trips_per_thread` | `20` | Autonomous conversation cap before human check-in (`D-5`, raised by ICR AUTO-LIVE-001 for zero-click multi-turn coordination: "you have up to 15 turns" fits with headroom). G9 holds an `Ask` (or an `ActGrant`-carrying `RequestAction`) once 20 automatic turns happened on the same `(grant, thread)`. Counted per thread only (never conflated with the per-grant window). `Request.turn_budget` is clamped to this value. |
 | `max_identical_repeats` | `2` | Loop breaker threshold for repeated identical peer prompts. G9 drops the third identical request silently. |
 | `direct_connect_timeout_ms` | `1,500` | 5x margin over LAN QUIC + Wi-Fi wake before relay failover. |
-| `inbox_wait_max_s` | `25` | Below shortest default MCP tool timeout across pilot harnesses. |
+| `inbox_wait_max_s` | `25` | Below shortest default MCP tool timeout across pilot harnesses. Also the Wait-or-Park window a `PreToolUse` action escalation holds the hook open for a one-click owner decision (the CLI hook uses a 28 s IPC read timeout). |
 | `min_secret_fingerprint_len` | `12` | Prevents collisions with short IDs/ports while catching custom passwords/keys. Equals `agentchat_scanner::MIN_SECRET_LEN`. |
 | `side_helper_max_tool_calls` | `32` | Bounds side-helper latency and inference cost. |
 | `answer_concurrency` | `2` | Keeps recipient laptop responsive and caps burst spend. |
 | `ipc_max_frame_bytes` | `1,048,576` | 1 MiB NDJSON frame limit (fits 4 x 256 KiB decrypted inbox items). |
 | `listen_max_s` | `28,800` | 8-hour work-session ceiling for parked `mcp.wait` / SEP-2663 `listen` calls so idle sessions never burn tokens. |
 | `listener_accept_timeout_ms` | `3,000` | 3-second local IPC write+handoff confirmation timeout before `ConnectorHost::ring` marks delivery `Uncertain`. |
-| `wake_grace_s` | `120` | 2-minute coalescing window after a live MCP wake (`Waking` state) so burst arrivals do not double-wake an active turn. |
+| `wake_grace_s` | `120` | 2-minute coalescing window after a live MCP wake (`Waking` state) so burst arrivals do not double-wake an active turn. Also the confined-turn `NoAnswer` shadow-hold timer (renewed by each `PreToolUse` heartbeat): a live turn that dies without `reply` escalates to the owner instead of disappearing. |
 | `park_progress_interval_s` | `20` | 20-second MCP progress keepalive interval while a backgrounded `listen` call is parked (under typical client idle timeouts). |
 | `ipc_max_connections` | `256` | Concurrent local IPC connection ceiling supporting 2+ connections (command + wake) per session across multi-tab workstations and Fleet runs. |
 

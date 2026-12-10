@@ -1133,7 +1133,32 @@ impl World {
         last_seen_at: Timestamp,
         m1: Option<ScriptedAnswerer>,
     ) -> Node {
-        let mut cfg = DaemonConfig::default();
+        self.node_device_with(
+            participant,
+            handle,
+            display_name,
+            device_name,
+            last_seen_at,
+            m1,
+            DaemonConfig::default(),
+            PathBuf::from("/nonexistent/agentchat-test"),
+        )
+        .await
+    }
+
+    /// [`World::node_device`] with an explicit config and platform paths root.
+    #[allow(clippy::too_many_arguments, reason = "test harness constructor")]
+    pub async fn node_device_with(
+        &self,
+        participant: ParticipantId,
+        handle: &str,
+        display_name: &str,
+        device_name: &str,
+        last_seen_at: Timestamp,
+        m1: Option<ScriptedAnswerer>,
+        mut cfg: DaemonConfig,
+        paths_root: PathBuf,
+    ) -> Node {
         let seed = self.seed.fetch_add(17, Ordering::SeqCst);
         let ids = IdGen::new(self.clock.clone(), Arc::new(SeededEntropy::new(seed)));
         let secrets = Arc::new(FakeSecretStore::default());
@@ -1214,9 +1239,9 @@ impl World {
         let mut node = Node {
             name: device_name.to_string(),
             engine: Engine::new(
-                dummy_parts(
+                dummy_parts_with_root(
                     self, &secrets, &presence, &store, &link, &endpoints, &m1, &m2, &directory,
-                    seed,
+                    seed, paths_root,
                 ),
                 cfg.clone(),
                 identity,
@@ -1373,11 +1398,16 @@ pub async fn eventually(ms: u64, mut cond: impl FnMut() -> bool) -> bool {
 }
 
 /// Owner `owner` shares its session; `grantee` opens the link and completes mutual pinning.
+///
+/// `None` pins the pre-AUTO-LIVE-001 default (`SharedContextOnly`) so legacy scenarios keep
+/// exercising automatic answerers; live-mode tests pass `Some(AnsweringMode::LiveReadOnly)`
+/// (or call `share_session` directly to exercise the new `LiveReadOnly` default).
 pub async fn share_between(
     owner: &Node,
     grantee: &Node,
     mode: Option<AnsweringMode>,
 ) -> agentchat_ports::ReceivedShareRecord {
+    let mode = mode.or(Some(AnsweringMode::SharedContextOnly));
     let shared = owner
         .engine
         .share_session(
@@ -1393,11 +1423,41 @@ pub async fn share_between(
         .await
         .unwrap();
     let opened = grantee.engine.open_share(&shared.share_url).await.unwrap();
-    grantee
+    let record = grantee
         .engine
         .wait_share_accepted(&opened.share, 3_000)
         .await
-        .expect("share accepted")
+        .expect("share accepted");
+    // AUTO-LIVE-001: every accepted link pairs back (bidirectional tunnel) before scenarios run.
+    grantee
+        .engine
+        .upgrade_unpaired_shares(&grantee.endpoint, None)
+        .await;
+    let owner_store = owner.store.clone();
+    let grant = record.grant.clone();
+    for _ in 0..400 {
+        if agentchat_ports::Store::list_received_shares(owner_store.as_ref())
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.grant == grant)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Let the SessionConnect receipt settle so outbox assertions only see scenario traffic.
+    for _ in 0..400 {
+        let due =
+            agentchat_ports::Store::outbox_due(grantee.store.as_ref(), Timestamp(T0 + 86_400_000))
+                .await
+                .unwrap();
+        if due.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    record
 }
 
 pub fn named_secret(label: &str, value: &str) -> NamedSecret {

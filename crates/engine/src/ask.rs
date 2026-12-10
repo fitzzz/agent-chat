@@ -141,9 +141,10 @@ fn share_match_candidates(
             names.push(format!("{}/{}", p.display_name, share.title));
         }
     }
-    if let Some(dev) = device_name
-        && !dev.is_empty()
-    {
+    let device_name = device_name
+        .filter(|d| !d.is_empty())
+        .or_else(|| Some(share.peer_device_name.as_str()).filter(|d| !d.is_empty()));
+    if let Some(dev) = device_name {
         names.push(dev.to_string());
         names.push(format!("{dev}/{}", share.title));
         if !share.owner_display.is_empty() {
@@ -225,7 +226,10 @@ impl Engine {
                 })
                 .map(|s| PeerSharedSessionSummary {
                     title: s.title.clone(),
-                    device: device_names.get(&s.owner.device).cloned(),
+                    device: device_names
+                        .get(&s.owner.device)
+                        .cloned()
+                        .or_else(|| Some(s.peer_device_name.clone()).filter(|d| !d.is_empty())),
                     session: s.session.clone(),
                 })
                 .collect();
@@ -274,9 +278,18 @@ impl Engine {
             {
                 entry.shared_sessions.push(PeerSharedSessionSummary {
                     title: s.title.clone(),
-                    device: None,
+                    device: Some(s.peer_device_name.clone()).filter(|d| !d.is_empty()),
                     session: s.session.clone(),
                 });
+                if !s.peer_device_name.is_empty()
+                    && !entry.devices.iter().any(|d| d.name == s.peer_device_name)
+                {
+                    entry.devices.push(PeerDeviceSummary {
+                        name: s.peer_device_name.clone(),
+                        os: String::new(),
+                        online: false,
+                    });
+                }
             }
         }
         peers.extend(fallback_by_owner.into_values());
@@ -288,7 +301,13 @@ impl Engine {
         Ok(FindPeerResult { peers: matched })
     }
 
-    async fn resolve_peer(&self, query: &str) -> Result<ReceivedShareRecord, EngineError> {
+    /// Resolves an `ask` target by display name, handle, device name (`office-pc`),
+    /// session title, compound forms, or `SharedSessionId`, across owner-shared and
+    /// bidirectionally connected peer sessions.
+    pub(crate) async fn resolve_peer(
+        &self,
+        query: &str,
+    ) -> Result<ReceivedShareRecord, EngineError> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Err(EngineError::NotFound(
@@ -371,12 +390,55 @@ impl Engine {
                 "ask is blocked during a tainted turn (max_hops = 1)".to_string(),
             ));
         }
+        let confined = caller
+            .endpoint
+            .as_ref()
+            .and_then(|ep| self.confined_turn(ep));
+        if confined
+            .as_ref()
+            .is_some_and(|t| t.phase == agentchat_policy::confine::ConfinePhase::Answering)
+        {
+            return Err(EngineError::Forbidden(
+                "answer the current peer request with `reply` before asking anyone".to_string(),
+            ));
+        }
         let share = self.resolve_peer(&params.peer).await?;
+        if let Some(turn) = &confined
+            && share.owner != turn.peer
+        {
+            // Cooling: only the same connected peer (A -> B -> C stays blocked).
+            return Err(EngineError::Forbidden(
+                "during a peer turn you can only ask the same connected peer (max_hops = 1)"
+                    .to_string(),
+            ));
+        }
+        if let Some(ep) = &caller.endpoint {
+            // In-place upgrade: pair this accepted link back so the peer can ask us too.
+            self.upgrade_unpaired_shares(ep, Some(&share.grant)).await;
+        }
         let thread = params
             .thread
             .clone()
             .unwrap_or_else(|| self.inner.ids.thread());
+        let turn_budget = params
+            .turn_budget
+            .map(|b| self.clamp_turn_budget(b))
+            .or_else(|| self.thread_budget(&thread));
         let task = self.inner.ids.task();
+        if self.turns_remaining(&thread) == Some(0) {
+            let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+            return Ok(AskResult {
+                ticket: task,
+                thread,
+                state: TaskState::Rejected,
+                reply_text: None,
+                provenance: None,
+                reason: Some(ReasonCode::RateLimited),
+                wake,
+                has_active_interest: false,
+                turns_remaining: Some(0),
+            });
+        }
         let body = EnvelopeBody {
             thread: thread.clone(),
             task: task.clone(),
@@ -388,6 +450,7 @@ impl Engine {
                 intent: params.intent,
                 text: params.text.clone(),
                 refs: params.refs.clone(),
+                turn_budget,
             }),
         };
         let wait_s = params
@@ -444,7 +507,29 @@ impl Engine {
             .send_body(&share.owner, &share.grant, body, tainted)
             .await;
         match outcome {
-            Ok(SendOutcome::Sent { .. }) => {}
+            Ok(SendOutcome::Sent { .. }) => {
+                self.note_thread_request(&thread, turn_budget);
+                let local_session = self
+                    .inner
+                    .store
+                    .grant(&share.grant)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|g| g.session);
+                let title = sanitize_label(&share.title, MAX_LABEL_CHARS, "a shared session");
+                self.record_activity(
+                    agentchat_server_contract::ActivityEventKind::RequestSent,
+                    format!(
+                        "Asked {} on {title}",
+                        sanitize_label(&share.owner_display, MAX_LABEL_CHARS, "a teammate")
+                    ),
+                    None,
+                    0,
+                    Some(&share.owner),
+                    local_session.as_ref(),
+                );
+            }
             Ok(SendOutcome::Held { .. }) => {
                 // Our own outgoing text tripped the DLP scanner: never sent.
                 self.state().outbound_tickets.remove(&task);
@@ -467,13 +552,14 @@ impl Engine {
                 };
                 return Ok(AskResult {
                     ticket: task,
-                    thread,
+                    thread: thread.clone(),
                     state: TaskState::Rejected,
                     reply_text: None,
                     provenance: None,
                     reason: Some(ReasonCode::HeldForOwner),
                     wake,
                     has_active_interest,
+                    turns_remaining: self.turns_remaining(&thread),
                 });
             }
             Ok(SendOutcome::Blocked(code)) => {
@@ -492,13 +578,14 @@ impl Engine {
                 };
                 return Ok(AskResult {
                     ticket: task,
-                    thread,
+                    thread: thread.clone(),
                     state: TaskState::Rejected,
                     reply_text: None,
                     provenance: None,
                     reason: Some(code),
                     wake,
                     has_active_interest,
+                    turns_remaining: self.turns_remaining(&thread),
                 });
             }
             Err(e) => {
@@ -519,7 +606,13 @@ impl Engine {
             }
         }
         let ticket = if wait_s > 0 {
-            self.wait_settled(&task, u64::from(wait_s) * 1_000).await
+            self.wait_settled_or_crossing(
+                &task,
+                caller.endpoint.as_ref(),
+                &share.owner,
+                u64::from(wait_s) * 1_000,
+            )
+            .await
         } else {
             self.ticket(&task)
         }
@@ -531,14 +624,38 @@ impl Engine {
         };
         Ok(AskResult {
             ticket: task,
-            thread,
+            thread: thread.clone(),
             state: ticket.state,
             reply_text: ticket.reply_text,
             provenance: ticket.provenance,
             reason: ticket.reason,
             wake,
             has_active_interest,
+            turns_remaining: self.turns_remaining(&thread),
         })
+    }
+
+    /// Inline `ask` wait that also returns early when the SAME peer's crossing request is
+    /// waiting for this session (no deadlock: the agent answers it, then checks `status`).
+    async fn wait_settled_or_crossing(
+        &self,
+        task: &agentchat_protocol::TaskId,
+        endpoint: Option<&agentchat_ports::EndpointId>,
+        peer: &agentchat_protocol::DeviceAddr,
+        timeout_ms: u64,
+    ) -> Option<Ticket> {
+        let settled = |e: &Self| {
+            let t = e.state().tickets.get(task).cloned()?;
+            if !matches!(t.state, TaskState::Submitted | TaskState::Working) {
+                return Some(t);
+            }
+            endpoint
+                .is_some_and(|ep| e.has_crossing_request(ep, peer))
+                .then_some(t)
+        };
+        self.wait_until(timeout_ms, settled)
+            .await
+            .or_else(|| self.ticket(task))
     }
 
     async fn wait_settled(
@@ -591,6 +708,14 @@ impl Engine {
                 if !ticket.live_approved || caller.endpoint != ticket.endpoint {
                     return Err(EngineError::Forbidden(
                         "only the owner session the request was approved for may reply".to_string(),
+                    ));
+                }
+                if self.confined_turn(ep).is_some_and(|t| {
+                    t.phase == agentchat_policy::confine::ConfinePhase::Answering
+                        && t.ticket != params.ticket
+                }) {
+                    return Err(EngineError::Forbidden(
+                        "a peer turn may only reply to its own request".to_string(),
                     ));
                 }
                 if let Some(lease) = self.active_lease(ep)
@@ -662,22 +787,32 @@ impl Engine {
                     .task_set(&ticket.task, TaskState::Completed, None, None)
                     .await;
                 self.set_ticket_state(&ticket.task, TaskState::Completed, None);
-                if caller.kind == ClientKind::McpShim {
-                    let (peer_display, _) = self.peer_display(&ticket.peer).await;
-                    let session_title = match &ticket.session {
-                        Some(s) => match self.session_record(s).await {
-                            Ok(r) => sanitize_label(&r.title, MAX_LABEL_CHARS, "a shared session"),
-                            Err(_) => "a shared session".to_string(),
-                        },
-                        None => "a shared session".to_string(),
-                    };
-                    self.record_local_activity(
-                        format!("Your agent answered {peer_display} on {session_title}"),
-                        Some(peer_display),
-                        None,
-                        redactions,
-                    );
+                if let Some(ep) = &ticket.endpoint {
+                    self.cool_confined_turn(ep, &ticket.task).await;
                 }
+                let (peer_display, _) = self.peer_display(&ticket.peer).await;
+                let session_title = match &ticket.session {
+                    Some(s) => match self.session_record(s).await {
+                        Ok(r) => sanitize_label(&r.title, MAX_LABEL_CHARS, "a shared session"),
+                        Err(_) => "a shared session".to_string(),
+                    },
+                    None => "a shared session".to_string(),
+                };
+                let who = if caller.kind == ClientKind::McpShim {
+                    "Your agent"
+                } else {
+                    "You"
+                };
+                // Content-free counter for the Shared Sessions map (`mcp.reply` previously only
+                // recorded local activity and never reached the server).
+                self.record_activity(
+                    agentchat_server_contract::ActivityEventKind::RequestReceived,
+                    format!("{who} answered {peer_display} on {session_title}"),
+                    None,
+                    redactions,
+                    Some(&ticket.peer),
+                    ticket.session.as_ref(),
+                );
                 let ep = caller.endpoint.as_ref().or(ticket.endpoint.as_ref());
                 let wake = self.endpoint_wake_path(ep).await;
                 let has_active_interest = match ep {
@@ -726,6 +861,10 @@ impl Engine {
         } else {
             None
         };
+        let filter = caller
+            .endpoint
+            .as_ref()
+            .map_or(crate::live::LiveFilter::Open, |ep| self.live_filter(ep));
         let mut st = self.state();
         if !scoped_drain {
             // Interactive TTY CLI / human surfaces peek without stealing items from agents.
@@ -749,6 +888,8 @@ impl Engine {
             };
         }
         let mut items = Vec::new();
+        let mut released = Vec::new();
+        let mut live_taken = false;
         let mut keep = Vec::with_capacity(st.inbox.len());
         for entry in std::mem::take(&mut st.inbox) {
             let note_ok = params.include_notes || !entry.is_note;
@@ -764,8 +905,13 @@ impl Engine {
                 && lease_ok
                 && entry.lease.is_none()
                 && caller.endpoint.is_some()
-                && entry.endpoint == caller.endpoint;
-            if visible && items.len() < limit {
+                && entry.endpoint == caller.endpoint
+                && items.len() < limit
+                && crate::live::live_entry_visible(&filter, &entry, &mut live_taken);
+            if visible {
+                if let Some(cap) = entry.live_capability {
+                    released.push((entry.item.ticket.clone(), cap));
+                }
                 items.push(entry.item);
             } else {
                 keep.push(entry);
@@ -774,6 +920,15 @@ impl Engine {
         let changed = !items.is_empty();
         st.inbox = keep;
         drop(st);
+        if !released.is_empty()
+            && let Some(ep) = caller.endpoint.clone()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let engine = self.clone();
+            self.inner.tasks.spawn(async move {
+                engine.begin_confined_turns(&ep, released).await;
+            });
+        }
         if changed && tokio::runtime::Handle::try_current().is_ok() {
             let engine = self.clone();
             self.inner.tasks.spawn(async move {
@@ -845,6 +1000,12 @@ impl Engine {
         };
         let delivery = self.next_delivery_id();
         let mut items = Vec::new();
+        let mut released = Vec::new();
+        let filter = caller
+            .endpoint
+            .as_ref()
+            .map_or(crate::live::LiveFilter::Open, |ep| self.live_filter(ep));
+        let mut live_taken = false;
         {
             let mut st = self.state();
             for entry in &mut st.inbox {
@@ -864,12 +1025,22 @@ impl Engine {
                     && lease_ok
                     && entry.lease.is_none()
                     && caller.endpoint.is_some()
-                    && entry.endpoint == caller.endpoint;
+                    && entry.endpoint == caller.endpoint
+                    && crate::live::live_entry_visible(&filter, entry, &mut live_taken);
                 if visible {
                     entry.lease = Some((delivery.clone(), conn));
+                    if let Some(cap) = entry.live_capability {
+                        released.push((entry.item.ticket.clone(), cap));
+                    }
                     items.push(entry.item.clone());
                 }
             }
+        }
+        if let Some(ep) = &caller.endpoint
+            && !released.is_empty()
+        {
+            // Content release: the confined live turn starts NOW (never at doorbell time).
+            self.begin_confined_turns(ep, released).await;
         }
         let delivery_opt = (!items.is_empty()).then_some(delivery);
         (

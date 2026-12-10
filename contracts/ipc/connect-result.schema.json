@@ -1,0 +1,40 @@
+{
+  "$defs": {
+    "SharedSessionId": {
+      "description": "Explicitly shared session identifier (`ss_<ULID>`).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "bidirectional": {
+      "description": "`true` once this side registered its paired session and sent `SessionConnect`.",
+      "type": "boolean"
+    },
+    "peer_device": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "peer_display": {
+      "type": "string"
+    },
+    "peer_session": {
+      "$ref": "#/$defs/SharedSessionId",
+      "description": "The owner's shared session (`S_A`)."
+    },
+    "session": {
+      "$ref": "#/$defs/SharedSessionId",
+      "description": "This device's paired local session (`S_B`)."
+    }
+  },
+  "required": [
+    "session",
+    "peer_session",
+    "peer_display",
+    "bidirectional"
+  ],
+  "title": "ConnectResult",
+  "type": "object"
+}

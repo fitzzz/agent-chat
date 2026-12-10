@@ -8,6 +8,7 @@ mod clients;
 mod commands;
 mod confirm;
 mod fixtures;
+mod hookwire;
 mod ipc;
 mod links;
 mod review;
@@ -134,6 +135,16 @@ enum Command {
         /// Hook event name (for example `PreToolUse`, `SessionStart`, `UserPromptSubmit`, `Stop`).
         event: String,
     },
+    /// Per-session settings.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
+    /// Account-wide settings for this computer.
+    Settings {
+        #[command(subcommand)]
+        command: SettingsCommand,
+    },
     /// Developer tools.
     Dev {
         #[command(subcommand)]
@@ -142,8 +153,28 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+enum SessionCommand {
+    /// Set what teammates' agents may change in a shared session without asking.
+    Policy {
+        /// Shared session id (from `agentchat sessions`).
+        session: String,
+        /// ask | own-computers | everyone | default
+        policy: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SettingsCommand {
+    /// Let your other linked computers make changes without asking (off by default).
+    OwnComputerActions {
+        /// on | off
+        state: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum DevCommand {
-    /// Replay the 15 golden view snapshots over local IPC for UI work (no daemon needed).
+    /// Replay the 17 golden view snapshots over local IPC for UI work (no daemon needed).
     ServeFixtures {
         /// Endpoint to listen on (defaults to `<runtime dir>/fixtures.sock`).
         #[arg(long = "listen")]
@@ -208,6 +239,18 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Command::Doctor => commands::doctor(&target()?).await,
         Command::Hook { harness, event } => commands::hook(&target()?, harness, event).await,
+        Command::Session {
+            command: SessionCommand::Policy { session, policy },
+        } => {
+            let policy = commands::parse_action_policy(&policy)?;
+            commands::session_policy(&target()?, &session, policy).await
+        }
+        Command::Settings {
+            command: SettingsCommand::OwnComputerActions { state },
+        } => {
+            let on = commands::parse_on_off(&state)?;
+            commands::own_computer_actions(&target()?, on).await
+        }
         Command::Dev { command } => match command {
             DevCommand::Fixtures => {
                 for line in fixtures::index() {
@@ -323,6 +366,28 @@ mod tests {
                 dry_run: true,
                 ..
             } if c == "agy"
+        ));
+        let policy = Cli::try_parse_from([
+            "agentchat",
+            "session",
+            "policy",
+            "ss_01M9D0FWM0040G2081040G2081",
+            "own-computers",
+        ])
+        .unwrap();
+        assert!(matches!(
+            policy.command,
+            Command::Session {
+                command: SessionCommand::Policy { ref policy, .. }
+            } if policy == "own-computers"
+        ));
+        let settings =
+            Cli::try_parse_from(["agentchat", "settings", "own-computer-actions", "off"]).unwrap();
+        assert!(matches!(
+            settings.command,
+            Command::Settings {
+                command: SettingsCommand::OwnComputerActions { ref state }
+            } if state == "off"
         ));
         let connect_cmd =
             Cli::try_parse_from(["agentchat", "connect", "agentchat://share/abc#key"]).unwrap();

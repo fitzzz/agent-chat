@@ -130,6 +130,16 @@
         }
       ]
     },
+    "turn_budget": {
+      "description": "Optional shared turn budget for this conversation (\"up to 15 turns between the two of\nyou\"), clamped to `Limits::max_auto_round_trips_per_thread`.",
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "wait_s": {
       "format": "uint32",
       "minimum": 0,

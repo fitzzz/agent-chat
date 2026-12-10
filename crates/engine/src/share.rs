@@ -88,10 +88,14 @@ struct StoredPendingRedeem {
     expires_at: Timestamp,
 }
 
-/// Default intents granted on redemption (request_action/handoff need a local widening).
+/// Default intents granted on redemption. `RequestAction` passes G4 and is decided at G11
+/// (held for the owner unless an unforgeable `ActGrant` authorizes it); `Handoff` stays
+/// opt-in and always needs the owner.
 #[must_use]
 pub fn default_intents() -> BTreeSet<Intent> {
-    [Intent::Ask, Intent::Inform].into_iter().collect()
+    [Intent::Ask, Intent::Inform, Intent::RequestAction]
+        .into_iter()
+        .collect()
 }
 
 /// Normalizes a server URL to its canonical ASCII origin (`scheme://host[:port]`) using
@@ -142,7 +146,7 @@ impl Engine {
         let requested = match (params.mode, prev_mode) {
             (Some(m), _) => m,
             (None, Some(cur)) => cur,
-            (None, None) => AnsweringMode::SharedContextOnly,
+            (None, None) => AnsweringMode::DEFAULT_SHARED,
         };
         if !caller.is_local_human()
             && ((requested == AnsweringMode::ReadOnlySideHelper
@@ -161,13 +165,16 @@ impl Engine {
             title: params
                 .title
                 .clone()
-                .unwrap_or_else(|| endpoint.title.clone()),
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| crate::tunnel::derive_session_title(&endpoint)),
             runs_in: endpoint.runs_in.clone(),
             mode: requested,
             binding_generation: 0,
             shared_paths: params.shared_paths.clone(),
             repo_root: endpoint.repo_root.clone(),
             stopped: false,
+            action_policy: None,
+            is_grantee: false,
         });
         if let Some(title) = &params.title {
             session.title.clone_from(title);
@@ -1015,6 +1022,7 @@ impl Engine {
                 expires_at: Some(owner_share.expires_at),
                 revoked: false,
                 muted: false,
+                action_policy: None,
             },
         };
 
@@ -1029,6 +1037,8 @@ impl Engine {
             })
             .await?;
         self.inner.store.put_grant(&grant).await?;
+        self.persist_grant_key(&grant.id, &owner_share.key_auth)
+            .await;
         self.state()
             .session_grants
             .entry(owner_share.session.clone())
@@ -1124,6 +1134,15 @@ impl Engine {
                 revoked: false,
             })
             .await?;
+        let peer_device_name = self
+            .inner
+            .directory
+            .devices(&pending.owner.participant)
+            .await
+            .ok()
+            .and_then(|devices| devices.into_iter().find(|d| d.id == pending.owner.device))
+            .map(|d| sanitize_label(&d.name, MAX_LABEL_CHARS, ""))
+            .unwrap_or_default();
         self.inner
             .store
             .put_received_share(&ReceivedShareRecord {
@@ -1134,12 +1153,15 @@ impl Engine {
                 owner_display: pending.owner_display.clone(),
                 title: pending.title.clone(),
                 created_at: self.now(),
+                peer_device_name,
             })
             .await?;
+        self.persist_grant_key(grant, &pending.key_auth).await;
         self.forget_pending_redeem(share).await;
         self.sync_pinned_peer_presence(&pending.owner).await;
         self.refresh_sessions_view().await;
         self.bump();
+        self.complete_pending_pair(share).await;
         Ok(())
     }
 
@@ -1243,9 +1265,18 @@ impl Engine {
                 }
             }
             for grant_id in &grants {
-                let mut st = self.state();
-                st.thread_auto_turns.retain(|(g, _), _| g != grant_id);
-                st.thread_auto_turns_order.retain(|(g, _)| g != grant_id);
+                {
+                    let mut st = self.state();
+                    st.thread_auto_turns.retain(|(g, _), _| g != grant_id);
+                    st.thread_auto_turns_order.retain(|(g, _)| g != grant_id);
+                }
+                // Bidirectional tunnel: the reverse route over the same grant ends too.
+                let _ = self
+                    .inner
+                    .store
+                    .delete_received_share_by_grant(grant_id)
+                    .await;
+                self.mark_received_revoked(grant_id.clone()).await;
             }
             for share in shares {
                 let _ = self.inner.directory.revoke_share(&share).await;
@@ -1289,15 +1320,16 @@ impl Engine {
             .into_iter()
             .find(|r| &r.session == session_id)
             .ok_or_else(|| EngineError::NotFound(format!("session {session_id}")))?;
-        self.mark_received_revoked(received.grant).await;
+        self.disconnect_received(&received).await?;
         let mut revoked_devices = BTreeSet::new();
         revoked_devices.insert(received.owner);
         self.prune_revoked_peer_routes(&revoked_devices).await;
+        self.refresh_sessions_view().await;
         self.bump();
         Ok(())
     }
 
-    async fn prune_revoked_peer_routes(&self, candidates: &BTreeSet<DeviceAddr>) {
+    pub(crate) async fn prune_revoked_peer_routes(&self, candidates: &BTreeSet<DeviceAddr>) {
         if candidates.is_empty() {
             return;
         }

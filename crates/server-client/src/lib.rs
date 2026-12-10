@@ -25,18 +25,19 @@ use agentchat_ports::{
     Reachability,
 };
 use agentchat_protocol::{
-    AnsweringMode, DeviceAddr, DeviceId, EnvelopeHeader, ParticipantId, ReasonCode, SealedEnvelope,
-    ShareId, SharedSessionId,
+    AnsweringMode, DeviceAddr, DeviceId, EnvelopeHeader, GrantId, ParticipantId, ReasonCode,
+    SealedEnvelope, ShareId, SharedSessionId,
 };
 use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
 use agentchat_server_contract::web::ManagedSessionDto;
 use agentchat_server_contract::{
-    ActivityEventDto, CreateShareRequest, DeviceLoginPollRequest, DeviceLoginPollResponse,
-    DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord, DirectoryParticipant,
-    MailboxPostOutcome, MailboxPostRequest, PeerPresence, PresenceUpdate, RedeemShareRequest,
-    RedeemShareResponse, ServerInfo, SettingRequestAckRequest, SettingRequestDto,
-    ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto, UpdateDeviceKeysRequest,
-    UpdateSessionModeRequest,
+    ActivityEventDto, ConnectGrantRequest, CreateShareRequest, DeviceLoginPollRequest,
+    DeviceLoginPollResponse, DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord,
+    DirectoryParticipant, MailboxPostOutcome, MailboxPostRequest, PeerPresence, PresenceUpdate,
+    RedeemShareRequest, RedeemShareResponse, ServerInfo, SettingRequestAckRequest,
+    SettingRequestDto, ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto,
+    UpdateAccountActionPolicyRequest, UpdateDeviceKeysRequest, UpdateSessionActionPolicyRequest,
+    UpdateSessionModeRequest, UserSettingsDto,
 };
 use async_trait::async_trait;
 use futures_util::stream;
@@ -964,6 +965,57 @@ impl Directory for ServerClient {
                 &["api", "v1", "sessions", session.as_str()],
                 None,
             )
+            .await
+    }
+
+    async fn connect_grant(
+        &self,
+        grant: &GrantId,
+        req: &ConnectGrantRequest,
+    ) -> Result<(), DirectoryError> {
+        self.inner
+            .core
+            .send_empty(
+                Method::POST,
+                &["api", "v1", "grants", grant.as_str(), "connect"],
+                Some(req),
+            )
+            .await
+    }
+
+    async fn set_session_action_policy(
+        &self,
+        session: &SharedSessionId,
+        req: &UpdateSessionActionPolicyRequest,
+    ) -> Result<(), DirectoryError> {
+        self.inner
+            .core
+            .send_empty(
+                Method::PUT,
+                &["api", "v1", "sessions", session.as_str(), "action-policy"],
+                Some(req),
+            )
+            .await
+    }
+
+    async fn set_account_action_policy(
+        &self,
+        req: &UpdateAccountActionPolicyRequest,
+    ) -> Result<(), DirectoryError> {
+        self.inner
+            .core
+            .send_empty(
+                Method::PUT,
+                &["api", "v1", "settings", "action-policy"],
+                Some(req),
+            )
+            .await
+    }
+
+    async fn fetch_user_settings(&self) -> Result<UserSettingsDto, DirectoryError> {
+        self.inner
+            .core
+            .send_json::<(), _>(Method::GET, &["api", "v1", "settings"], None, true)
             .await
     }
 

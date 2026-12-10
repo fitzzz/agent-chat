@@ -373,6 +373,10 @@ pub struct Request {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<ContentRef>,
+    /// Optional human-stated turn budget for this thread ("you have up to 15 turns"), clamped
+    /// by the receiver to `Limits::max_auto_round_trips_per_thread` (AUTO-LIVE-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_budget: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -413,6 +417,45 @@ pub enum AnsweringMode {
     AskMeFirst,
     SharedContextOnly,
     ReadOnlySideHelper,
+    /// "My open agent": clean questions go straight to the live session under a verified,
+    /// fail-closed read-only confinement lease (AUTO-LIVE-001). Kept LAST so `Ord` stays the
+    /// privilege order relied on by Law L8 widening checks and `RepoPolicy::max_mode` caps.
+    LiveReadOnly,
+}
+
+impl AnsweringMode {
+    /// Account-wide default for newly shared and connected sessions (AUTO-LIVE-001).
+    pub const DEFAULT_SHARED: Self = Self::LiveReadOnly;
+}
+
+/// `Ord` == privilege order (Law L8: remote widening requires local confirmation).
+///
+/// Orthogonal to [`AnsweringMode`]: governs whether file edits and commands attempted during a
+/// peer-triggered live turn need a one-click owner decision.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    TS,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionPolicy {
+    /// Strict default (OFF account-wide): every action asks the owner once.
+    #[default]
+    AskBeforeActions,
+    /// Auto-allow workspace actions only from this participant's own, locally verified devices.
+    AllowOwnComputers,
+    /// Per-session override: auto-allow workspace actions for anyone connected to the session.
+    AllowEveryoneHere,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -488,6 +531,22 @@ pub enum Control {
     GrantRevoked {
         grant: GrantId,
     },
+    /// Grantee -> owner: pairs the grantee's own local shared session with the owner's grant so
+    /// both sides can initiate requests over ONE `GrantId` (bidirectional tunnel, AUTO-LIVE-001).
+    SessionConnect {
+        share: ShareId,
+        grant: GrantId,
+        grantee_session: SharedSessionId,
+        grantee_device_name: String,
+        grantee_session_title: String,
+        grantee_runs_in: String,
+        proof: B64,
+    },
+    /// Either side: tears down a paired session route without revoking the whole grant.
+    SessionDisconnect {
+        grant: GrantId,
+        session: SharedSessionId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
@@ -536,6 +595,9 @@ pub struct RepoPolicy {
     pub extra_denied_globs: Vec<String>,
     #[serde(default)]
     pub disable_auto_answer: bool,
+    /// Tighten-only cap on the effective [`ActionPolicy`] for sessions in this repository.
+    #[serde(default)]
+    pub max_action_policy: Option<ActionPolicy>,
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -696,5 +758,65 @@ mod tests {
     fn answering_mode_privilege_order() {
         assert!(AnsweringMode::AskMeFirst < AnsweringMode::SharedContextOnly);
         assert!(AnsweringMode::SharedContextOnly < AnsweringMode::ReadOnlySideHelper);
+        assert!(AnsweringMode::ReadOnlySideHelper < AnsweringMode::LiveReadOnly);
+        assert_eq!(AnsweringMode::DEFAULT_SHARED, AnsweringMode::LiveReadOnly);
+        assert_eq!(
+            serde_json::to_value(AnsweringMode::LiveReadOnly).unwrap(),
+            serde_json::json!("live_read_only")
+        );
+    }
+
+    #[test]
+    fn action_policy_defaults_off_and_orders_by_privilege() {
+        assert_eq!(ActionPolicy::default(), ActionPolicy::AskBeforeActions);
+        assert!(ActionPolicy::AskBeforeActions < ActionPolicy::AllowOwnComputers);
+        assert!(ActionPolicy::AllowOwnComputers < ActionPolicy::AllowEveryoneHere);
+        assert_eq!(
+            serde_json::to_value(ActionPolicy::AllowEveryoneHere).unwrap(),
+            serde_json::json!("allow_everyone_here")
+        );
+    }
+
+    #[test]
+    fn request_turn_budget_is_optional_and_back_compatible() {
+        let legacy: Request =
+            serde_json::from_value(serde_json::json!({"intent": "ask", "text": "hi"})).unwrap();
+        assert_eq!(legacy.turn_budget, None);
+        let encoded = serde_json::to_value(&legacy).unwrap();
+        assert!(encoded.get("turn_budget").is_none());
+        let with_budget = Request {
+            turn_budget: Some(15),
+            ..legacy
+        };
+        let encoded = serde_json::to_value(&with_budget).unwrap();
+        assert_eq!(encoded["turn_budget"], 15);
+    }
+
+    #[test]
+    fn session_connect_and_disconnect_controls_roundtrip() {
+        let grant = GrantId::from_timestamp_and_random(1, [1; 10]);
+        let session = SharedSessionId::from_timestamp_and_random(1, [2; 10]);
+        let connect = Control::SessionConnect {
+            share: ShareId::from_timestamp_and_random(1, [3; 10]),
+            grant: grant.clone(),
+            grantee_session: session.clone(),
+            grantee_device_name: "office-pc".into(),
+            grantee_session_title: "billing".into(),
+            grantee_runs_in: "Claude Code".into(),
+            proof: B64(vec![1, 2, 3]),
+        };
+        let v = serde_json::to_value(&connect).unwrap();
+        assert_eq!(v["control"], "session_connect");
+        assert_eq!(serde_json::from_value::<Control>(v).unwrap(), connect);
+        let disconnect = Control::SessionDisconnect { grant, session };
+        let v = serde_json::to_value(&disconnect).unwrap();
+        assert_eq!(v["control"], "session_disconnect");
+        assert_eq!(serde_json::from_value::<Control>(v).unwrap(), disconnect);
+    }
+
+    #[test]
+    fn repo_policy_max_action_policy_defaults_to_none() {
+        let p: RepoPolicy = serde_json::from_value(serde_json::json!({"max_mode": null})).unwrap();
+        assert_eq!(p.max_action_policy, None);
     }
 }

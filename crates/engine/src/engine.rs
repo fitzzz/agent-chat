@@ -9,7 +9,7 @@ use agentchat_connector_api::{DeliveryOutcome, RingMode};
 use agentchat_crypto::{CryptoError, DeviceKeys, Opened, open_at_rest, seal_at_rest};
 use agentchat_ipc_contract::{ClientKind, DaemonStatusResult, DeliveryId, InboxItem, WakePath};
 use agentchat_platform_api::DaemonPlatform;
-use agentchat_policy::{Cleared, Doorbell, HeldRequest, HoldReason, Limits};
+use agentchat_policy::{Cleared, Doorbell, HeldRequest, HoldReason, InboundDelivery, Limits};
 use agentchat_ports::{
     Answerer, Clock, Directory, DirectoryError, EndpointId, Endpoints, Entropy, Link, LinkError,
     RingAttemptStatus, SharedNote, SharedSessionRecord, Store, StoreError,
@@ -69,6 +69,8 @@ pub const fn activity_outcome_token(kind: ActivityEventKind) -> &'static str {
         ActivityEventKind::OwnerDeclined => "owner_declined",
         ActivityEventKind::BlockedByPolicy => "blocked_by_policy",
         ActivityEventKind::RedactedOutbound => "redacted_outbound",
+        ActivityEventKind::RequestSent => "request_sent",
+        ActivityEventKind::RequestReceived => "request_received",
     }
 }
 
@@ -288,6 +290,13 @@ pub struct InboxEntry {
     pub nudged: bool,
     #[serde(default)]
     pub last_ring_floor: bool,
+    /// Sender device (for crossing-ask detection and same-peer Cooling visibility).
+    #[serde(default)]
+    pub peer: Option<DeviceAddr>,
+    /// Set for auto-routed live peer requests: releasing this item mints a confined turn with
+    /// this capability (AUTO-LIVE-001 "lease at content release").
+    #[serde(default)]
+    pub live_capability: Option<agentchat_policy::confine::ConfineCapability>,
 }
 
 /// Time- and turn-bounded lease after an owner approves a live turn on a tainted request.
@@ -388,6 +397,13 @@ pub enum PendingSetting {
         session: SharedSessionId,
         intent: Intent,
     },
+    /// Turn ON the account-wide "Actions from my other computers" default.
+    EnableOwnComputerActions,
+    /// Widen one session's action policy override.
+    SetSessionActionPolicy {
+        session: SharedSessionId,
+        policy: Option<agentchat_protocol::ActionPolicy>,
+    },
 }
 
 /// Content-free activity record (pilot comparison metrics + owner alerts).
@@ -441,6 +457,21 @@ pub struct State {
     pub tampered_holds: u32,
     pub server_url: Option<String>,
     pub connection: Option<ConnectionState>,
+    /// AUTO-LIVE-001: proof-of-hook heartbeats (this daemon run only).
+    pub hooks: BTreeMap<EndpointId, crate::live::HookProof>,
+    /// AUTO-LIVE-001: active confined live turns per endpoint.
+    pub turns: BTreeMap<EndpointId, crate::live::ConfinedTurn>,
+    /// AUTO-LIVE-001: pending action escalations (Wait-or-Park decision cards).
+    pub action_holds: BTreeMap<HoldId, crate::live::ActionHold>,
+    /// AUTO-LIVE-001: per-thread human turn budgets and turns used (both directions).
+    pub thread_budgets: BTreeMap<ThreadId, u16>,
+    pub thread_turns_used: BTreeMap<ThreadId, u16>,
+    /// Account-wide "Actions from my other computers" (locally authoritative, OFF by default).
+    pub allow_own_computer_actions: bool,
+    /// Cleared live deliveries awaiting reply (for `NoAnswer` escalation and wake doorbells).
+    pub live_deliveries: BTreeMap<TaskId, Cleared<InboundDelivery>>,
+    /// Shares opened by `connect` from an agent session, paired as soon as `ShareAccept` lands.
+    pub pending_pairs: BTreeMap<ShareId, EndpointId>,
 }
 
 /// Shared engine internals (all ports are injected; zero concrete adapters, Law L4).
@@ -844,6 +875,40 @@ impl Engine {
             .await
             .unwrap_or_default();
         let grants = self.active_grants_by_session().await;
+        let received = self
+            .inner
+            .store
+            .list_received_shares()
+            .await
+            .unwrap_or_default();
+        let revoked = self.state().revoked_received.clone();
+        // Plain-English connected peers per local session ("Fitz · office-pc").
+        let mut peers: BTreeMap<SharedSessionId, Vec<String>> = BTreeMap::new();
+        for (session, ids) in &grants {
+            for id in ids {
+                let Ok(Some(g)) = self.inner.store.grant(id).await else {
+                    continue;
+                };
+                for device in &g.grantee_devices {
+                    let (display, _) = self.peer_display(device).await;
+                    let device_name = received
+                        .iter()
+                        .find(|r| &r.grant == id && &r.owner == device && !revoked.contains(id))
+                        .map(|r| r.peer_device_name.clone())
+                        .filter(|d| !d.is_empty());
+                    let label = match device_name {
+                        Some(d) => {
+                            format!("{display} · {}", sanitize_label(&d, MAX_LABEL_CHARS, ""))
+                        }
+                        None => display,
+                    };
+                    let list = peers.entry(session.clone()).or_default();
+                    if !list.contains(&label) {
+                        list.push(label);
+                    }
+                }
+            }
+        }
         let rows = endpoints
             .iter()
             .map(|ep| {
@@ -858,6 +923,10 @@ impl Engine {
                         share_url: None,
                         active_grants: u32::try_from(grants.get(&s.id).map_or(0, BTreeSet::len))
                             .unwrap_or(u32::MAX),
+                        action_policy: s.action_policy,
+                        effective_action_policy: self.effective_action_policy(s),
+                        connected_peers: peers.get(&s.id).cloned().unwrap_or_default(),
+                        is_grantee: s.is_grantee,
                     }),
                     wakes_by_itself: ep.wakes_by_itself,
                 }

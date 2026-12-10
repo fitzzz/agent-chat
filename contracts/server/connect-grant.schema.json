@@ -1,0 +1,54 @@
+{
+  "$defs": {
+    "AnsweringMode": {
+      "description": "`Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).",
+      "oneOf": [
+        {
+          "enum": [
+            "ask_me_first",
+            "shared_context_only",
+            "read_only_side_helper"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "live_read_only",
+          "description": "\"My open agent\": clean questions go straight to the live session under a verified,\nfail-closed read-only confinement lease (AUTO-LIVE-001). Kept LAST so `Ord` stays the\nprivilege order relied on by Law L8 widening checks and `RepoPolicy::max_mode` caps.",
+          "type": "string"
+        }
+      ]
+    },
+    "SharedSessionId": {
+      "description": "Explicitly shared session identifier (`ss_<ULID>`).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /api/v1/grants/{grant}/connect`: the grantee registers its paired local session so\nboth sides of one grant appear (and count traffic) on the Shared Sessions map.",
+  "properties": {
+    "answering_mode": {
+      "$ref": "#/$defs/AnsweringMode"
+    },
+    "grantee_shared_session": {
+      "$ref": "#/$defs/SharedSessionId"
+    },
+    "runs_in": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "wakes_by_itself": {
+      "default": false,
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "grantee_shared_session",
+    "title",
+    "runs_in",
+    "answering_mode"
+  ],
+  "title": "ConnectGrantRequest",
+  "type": "object"
+}

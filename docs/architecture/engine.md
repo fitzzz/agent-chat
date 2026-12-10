@@ -1,5 +1,5 @@
 ---
-read_when: Implementing the ports-only daemon engine, IPC server, or dual answering modes (WP-3)
+read_when: Implementing the daemon engine, IPC, live turns, or answering
 paths:
   - "crates/engine/**"
 checks: []
@@ -73,18 +73,22 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
    - sends E2EE `Control::ShareRedeem { proof = HMAC(k_auth, "redeem" ‖ owner ‖ grantee) }`.
 3. **Owner.** The owner enforces any `for_participant` restriction locally, fetches the grantee's keys from the directory, and requires them to equal the keys in the envelope. It then recomputes the proof with its **true** keys, so a server that substituted keys fails here. On success the owner:
    - pins the grantee at `VerifiedByLink`;
-   - creates the `Grant` (default intents `{ask, inform}`; `request_action`/`handoff` need a local `allow_intent`) and persists the session-grant index in the `SecretStore`;
+   - creates the `Grant` (default intents `{ask, inform, request_action}`: action requests pass G4 and are decided at G11; `handoff` needs a local `allow_intent`), persists the session-grant index and the link's `k_auth` by grant in the `SecretStore`;
    - replies `Control::ShareAccept`.
 
    The grantee verifies the accept proof and upgrades the owner to `VerifiedByLink`.
-4. **Revoke.** `revoke_share` stops the session, bumps its binding generation, cancels in-flight jobs, rejects pending holds for that session, revokes server links and grants, sends `Control::GrantRevoked` to grantees (persisting received revocations across restarts), and calls `Engine::bump()` so any parked `mcp.wait` listener with no remaining active interest exits cleanly with `WaitResult::Idle`.
+4. **Bidirectional pairing (`tunnel.rs`, ICR AUTO-LIVE-001).** As soon as the grantee has a local agent endpoint (`mcp.connect` / view `ConnectShareUrl`, or in place on the next `ask` / `listen` for an older accepted link) it creates or reuses its local session `S_B` (`is_grantee = true`, `LiveReadOnly`), stores a mirror `GrantSnapshot` with the SAME grant id authorizing the owner's device, registers `S_B` best effort (`Directory::connect_grant`), and sends `Control::SessionConnect` (proof = `share_link_proof(k_auth, Grantee, grantee_keys, owner_keys)`). The owner verifies the grant, the pinned `VerifiedByLink` sender, and the proof (when it still holds `k_auth`), then stores a `ReceivedShareRecord` keyed by the grant pointing at `S_B`, so either side can `ask` the other with no reverse link. `sync_server_sessions` never stops grantee sessions the server does not list.
+5. **Revoke.** `revoke_share` stops the session, bumps its binding generation, cancels in-flight jobs, rejects pending holds for that session, revokes server links and grants, sends `Control::GrantRevoked` to grantees (persisting received revocations across restarts, and dropping the reverse routes of every revoked grant), and calls `Engine::bump()` so any parked `mcp.wait` listener with no remaining active interest exits cleanly with `WaitResult::Idle`.
 
 ## State machines
 
+- **Symmetric teardown.** `Control::GrantRevoked` from either paired end revokes the mirror grant, deletes the reverse route, and stops an orphaned grantee session. A grantee "Disconnect" on a received session sends `Control::SessionDisconnect { grant, session }`: the owner removes that device's route and drops it from the grant (revoking the grant when no device remains).
 - **Tickets & Discovery** (`Ticket`, `ask.rs`):
   - `mcp.find_peer` queries the team directory and merges locally accepted shared sessions so each `PeerSummary` includes active peer devices (computer names, OS, per-device online status using the 90 s server window, excluding self's own device) and accepted `shared_sessions` (title, owning device name, session id). Matching is case-insensitive substring or multi-token across handle, display name, computer name, `handle/device`, and shared session title; empty query `""` lists all known peers and shares.
-  - `mcp.ask` resolves its `peer` target against active received shares enriched with directory handle/display/device names (exact match first on session/share ID, computer name, title, handle, display name, or compound `handle/device` / `device/title` / `handle/title`, then substring/token fallback).
-  - `mcp.reply` emits a content-free local `ActivityRecorded` summary (`Your agent answered <Peer> on <session>`) for MCP agent replies, matching Mode 1/2 auto-answers (`answer.rs`).
+  - `mcp.ask` resolves its `peer` target against active received shares (owner-shared AND bidirectionally connected peer sessions) enriched with directory handle/display/device names and the record's `peer_device_name` (exact match first on session/share ID, computer name, title, handle, display name, or compound `handle/device` / `device/title` / `handle/title`, then substring/token fallback).
+  - `mcp.ask` posts a content-free `ActivityEventKind::RequestSent` with the local paired `shared_session`; `mcp.reply` (agent or human) posts `ActivityEventKind::RequestReceived` with the local session (previously it only recorded local activity), so both computers' Shared Sessions maps show `X sent · Y received`.
+  - **Turn budgets.** `AskParams.turn_budget` (clamped to `max_auto_round_trips_per_thread = 20`) travels in `Request.turn_budget`; both sides count every request on the thread and report `turns_remaining` in `AskResult` / `InboxItem`. An exhausted budget refuses the next local `ask` (`Rejected`/`RateLimited`) and holds inbound requests as `LoopBreaker`. G9 counts per `(grant, thread)` only (the per-grant window feeds G8).
+  - **Crossing asks.** An inline `ask(wait_s)` returns early (still open) when the same peer's live request is waiting for this session, so two agents asking each other never deadlock.
   - Outbound: `Submitted → InputRequired/HeldForOwner → Completed | Rejected | Failed | DeliveryUncertain`.
   - Inbound: `Working → InputRequired → Completed | Rejected | Canceled | DeliveryUncertain`.
   - `ask(wait_s)` waits at most `Limits::inbox_wait_max_s`.
@@ -93,7 +97,7 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
   - When `write_private_file` is configured, registering/restoring a hold writes a single-use `0600` popup token to `<runtime_dir>/popups/<hold>.token` (refreshed when a human surface dispatches `ViewIntent::Open { screen: Approvals }`, revoked and deleted when the hold resolves or its share is revoked).
   - Approval cards carry risk chips, a redacted draft, and a 6-digit confirm code. A TTY CLI must echo the code.
   - Only local human surfaces can call `decide`:
-    - `ApproveLive` requires `UserPresence::verify` when presence is available (a desktop surface or a TTY CLI with the confirm code otherwise).
+    - Per-request decisions (`ApproveLive`, `AllowActionOnce`, `AllowActionForTurn`, `Decline`, …) clicked on a desktop surface (`Shell | View | Popup`) never call `UserPresence::verify` (AUTO-LIVE-001 polkit rule). Standing widenings (`AllowActionForSession`) and CLI approvals require `UserPresence::verify` when presence is available (a TTY CLI with the confirm code otherwise). `AllowAction*` on a held request releases it like `ApproveLive`; `AllowActionForSession` also sets the session's action policy to `AllowEveryoneHere`.
     - `ApproveSharedFiles` and `ApproveSideHelper` re-dispatch the request to an answerer (the unforgeable `owner_release:*` receipt allows the answerer to answer safely from shared files without re-escalating the pre-approval sensitivity gate).
     - `SendEditedReply` goes back through `evaluate_outbound` and is refused while a secret remains.
     - `Decline` rejects the request.
@@ -103,6 +107,13 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
   - `ask`, `share_session`, and `set_mode` are refused, which enforces `max_hops = 1` in both directions;
   - `hook.event` `PreToolUse` blocks shell egress, destructive git, and secret reads.
 - **BindingGeneration / GrantEpoch** (`answer.rs`). Answer jobs record the session's generation and mode. Narrowing the mode cancels every in-flight job wider than the new mode, and revoking a share cancels every job. A job that finishes after a narrowing is voided. The request is then re-dispatched under the narrower mode, held under `AskMeFirst`, or rejected with `NotAuthorized` after a revocation.
+- **Confined live turns (`live.rs`, ICR AUTO-LIVE-001).**
+  - `Route::AutoLiveReadOnly` / `AutoLiveAct` queue a framed inbox entry (`live_capability`) for the session's endpoint, open an inbound ticket the live session may `reply` to, count one automatic turn, and ring a `DoorbellKind::LiveQuestion` doorbell only when the endpoint is free (FIFO: one confined turn per endpoint; `Cooling` admits same-peer follow-ups; the next queued request rings when the turn ends).
+  - **Proof of hook.** Every `hook.event` records a heartbeat for the PID-bound endpoint in this run; `GuardStatus::Enforced` also requires the private marker writer. Policy gets `live_confinement_active` from the target session's endpoint and, for `RequestAction`, an `ActGrant` from the effective action policy (session override or account default, locally verified own device for `AllowOwnComputers`).
+  - **Lease at content release.** `mcp.inbox` / `mcp.wait(ToolResult)` release at most one live request per call and mint the `ConfinedTurn` (`Answering`, capability from the route) plus a `0600` marker `<runtime>/confine/<hash>.json`. `reply` moves to `Cooling` (read-only, same-peer `ask` only). `UserPromptSubmit`, the first `PreInvocation`, the second `Stop` (the first nudges "reply first"), owner `StopActiveTurn`, or the `wake_grace_s` shadow timer (renewed by `PreToolUse`) release it; an unanswered turn escalates `HoldReason::NoAnswer`. `mcp.wait` returns `Busy { ticket }` while an `Answering` turn's request is already released.
+  - **`PreToolUse` Wait-or-Park.** The daemon runs `policy::confine::evaluate_tool` with `RepoReader::check_path` (own workspace, `shared_paths = ["."]`). `NeedsOwnerApproval` first tries an `ActGrant` (upgrading the turn to `WorkspaceActions`), else registers an `ActionHold` card (`HoldReason::ActionEscalation`, `ActionRequestView` with a 25 s `wait_deadline_ms`) and awaits a oneshot up to `Limits::inbox_wait_max_s`. Allow/Allow once/Allow this session resolve inline; a timeout parks the card ("Waiting for owner approval in Agent Chat; do not retry until resumed."); a later Allow records a one-shot allowance or upgrades the turn and rings `DoorbellKind::ActionApproved`.
+  - **Action policies (Law L8/L9).** `share.set_action_policy` / `account.set_action_policy` (and the matching view intents) are refused for `McpShim` and `Hook`; tightening applies at once from anywhere, widening needs a local human plus `UserPresence::verify`, and web widenings arrive as `SettingRequestKind::{EnableOwnComputerActions, SetSessionActionPolicy}` confirmations. The account default lives in the store's `local_settings` (`account_allow_own_computer_actions`, OFF by default) and syncs to the server best effort.
+  - **`read_shared` / `search_shared`.** Read-only inspection of the calling agent's OWN workspace through the jailed `RepoReader` (hard-deny globs and repository policy still apply), so Codex can answer without shell access.
 - **Live MCP Wakeup & Leased Encrypted Inbox (`wait.rs`, `ask.rs`, `ipc.rs`):**
   - `mcp.wait` (`WaitParams`) supports two branches on a dedicated IPC #2 connection: (A) ticket-scoped wait for an owned outbound ticket (`WaitGuard` suppresses redundant rings while a SEP-2663 `ask` Task is awaiting the reply), and (B) endpoint-wide live listener attaching to `Endpoints::attach_listener` **before** scanning `State.inbox` (level-triggered zero-lost-wakeup ordering).
   - **Law L6 two-channel-class boundary:** `ListenerKind::Channel` and `ListenerKind::HookRewake` ALWAYS receive `items: []` and ONLY daemon-authored `Doorbell::render()` notices; `ListenerKind::ToolResult` returns leased framed `InboxItem`s alongside `WakeNotice`s.
@@ -121,7 +132,7 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
 ## Tighten-only settings (Law L8, `settings.rs`)
 
 - **Narrowing** applies immediately from any surface, including MCP shims for their own session. This covers `set_mode`, web `setting_request`s, and repository policy.
-- **Widening** requires a local human surface. A web-origin widening (`WidenAnsweringMode` to a higher mode, or `AllowIntent`) becomes a pending `SettingRequestBanner`. It is applied and acknowledged to the server only after one local `ConfirmServerRequest` click.
+- **Widening** requires a local human surface. A web-origin widening (`WidenAnsweringMode` to a higher mode, `AllowIntent`, `EnableOwnComputerActions`, or a wider `SetSessionActionPolicy`) becomes a pending `SettingRequestBanner`. It is applied and acknowledged to the server only after one local `ConfirmServerRequest` click (action-policy widenings additionally verify user presence).
 
 ## Local IPC authority (Law L9, `ipc.rs`)
 
@@ -133,7 +144,7 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
   4. `Popup` clients must present a single-use token from `Engine::issue_popup_token`.
 - **Session binding.** MCP shim, hook, and CLI sessions are bound with `Endpoints::bind_client(peer.pid, shim_markers)`. Callers never pass a session id.
 - **Connections & cancellation (`ipc.rs`).** Maximum concurrent connections defaults to `Limits::ipc_max_connections` (256, accommodating 2+ IPC connections per MCP session across multi-tab and Fleet setups). `mcp.wait` races inside `tokio::select!` against `read_frame_into` EOF and shutdown so a dropped client immediately detaches its `LiveListener` and releases all leases via RAII `ConnLeaseGuard`.
-- **Authorization.** Every call runs `ipc_contract::method_allowed` (`mcp.wait` and `mcp.ack` are restricted strictly to `McpShim | Hook`). The engine adds ownership rules:
+- **Authorization.** Every call runs `ipc_contract::method_allowed` (`mcp.wait` and `mcp.ack` are restricted strictly to `McpShim | Hook`; `mcp.read_shared` / `mcp.search_shared` to `McpShim`; `mcp.connect` to everything but `Hook`; `share.set_action_policy` / `account.set_action_policy` to human surfaces and a TTY CLI, never `McpShim` or `Hook`). The engine adds ownership rules:
   - MCP shims act only on their bound session.
   - Shims may only lower the mode, and only an approved owner session may reply.
 - **View push.** `view.subscribe` pushes a `view.snapshot` notification on every presenter revision.
@@ -218,6 +229,8 @@ These are filed here because a new `docs/architecture/icr/*.md` file would chang
 - the tainted-turn A→B→C ask blocked, and web escalation needing a local click while tightening is immediate;
 - narrowing and revocation cancelling in-flight jobs, and the offline mailbox;
 - crash boundaries 1–4, `DeliveryUncertain`, and MAC'd holds surviving a restart (tampering discarded).
+
+**`crates/engine/tests/auto_live.rs`** (ICR AUTO-LIVE-001). Covers fail-closed `LiveReadOnly` without proof of hook; the zero-click lifecycle (`LiveQuestion` doorbell, lease and `0600` marker only at content release, read allowed / outside read denied / shell parked, no `ask` while answering, `reply` -> `Cooling`, same-peer `ask` allowed and third-peer blocked, `RequestSent`/`RequestReceived` counters, `Stop` releases and removes the marker); inline Allow continuing the same turn with fences intact; parked `Allow once` ringing `ActionApproved`; own-computer `ActGrant` (`AutoLiveAct`) after a presence-confirmed account toggle; bidirectional tunnel ask-back by device name plus `SessionDisconnect` and owner-stop teardown; `NoAnswer` escalation on `Stop` and on the shadow timer; FIFO live queueing; shared turn budgets; crossing asks; Law L8/L9 action-policy rules; and the biased SIGTERM supervisor.
 
 **`crates/engine/tests/ipc.rs`.** Covers:
 - bad cookie, wrong user, missing hello, and popup token handling;

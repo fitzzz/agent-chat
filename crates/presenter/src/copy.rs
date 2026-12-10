@@ -4,7 +4,7 @@
 //! invent wording and never show raw identifiers. Pure functions only (Ring 0).
 
 use agentchat_policy::HoldReason;
-use agentchat_protocol::{AnsweringMode, Intent};
+use agentchat_protocol::{ActionPolicy, AnsweringMode, Intent};
 use agentchat_viewmodel::{ConnectionState, RiskChip};
 
 /// Shown instead of a teammate name that is missing or looks like a raw identifier.
@@ -29,6 +29,23 @@ pub const CHOICE_PASS_TO_SESSION: &str = "Pass to my session";
 pub const CHOICE_LET_SESSION_ACT: &str = "Let my session do this";
 pub const CHOICE_DECLINE: &str = "Decline";
 pub const CHOICE_MUTE: &str = "Mute this sender";
+/// Action escalation: allow workspace actions for the rest of this peer turn.
+pub const CHOICE_ALLOW: &str = "Allow";
+/// Action escalation: allow exactly the one pending action.
+pub const CHOICE_ALLOW_ONCE: &str = "Allow once";
+/// Action escalation: standing allow for this session (asks for user presence once).
+pub const CHOICE_ALLOW_SESSION: &str = "Allow this session";
+/// Inline reply (views open a text box and send a typed `Decide` intent).
+pub const CHOICE_REPLY: &str = "Reply";
+/// Stops the live turn currently answering a peer.
+pub const CHOICE_STOP_TURN: &str = "Stop";
+/// In-place completion state after an action is allowed.
+pub const ALLOWED_CONTINUING: &str = "Allowed · continuing";
+pub const ACCOUNT_ALLOW_OWN_COMPUTERS: &str = "Allow actions from my other computers";
+pub const ACCOUNT_ASK_OWN_COMPUTERS: &str = "Ask before actions from my other computers";
+/// Section titles for the two plain-English dials.
+pub const DIAL_QUESTIONS: &str = "Questions go to";
+pub const DIAL_ACTIONS: &str = "Actions without asking";
 
 // --- Desktop shell (tray menu and notifications) ---
 
@@ -43,13 +60,21 @@ pub const NOTIFY_DECLINE: &str = "Decline";
 pub const NOTIFY_SHARED_FILES: &str = "Shared files only";
 pub const NOTIFY_REPLY_BODY: &str = "Open your agent session or check inbox to read it.";
 pub const NOTIFY_REPLY_DELIVERED_BODY: &str = "Delivered to your open agent session.";
-pub const NOTIFY_ANSWERED_BODY: &str = "Reply sent — check Activity for details.";
+pub const NOTIFY_ANSWERED_BODY: &str = "Reply sent. Check Activity for details.";
 
 /// Every answering mode, least privileged first (for mode pickers).
-pub const ANSWERING_MODES: [AnsweringMode; 3] = [
+pub const ANSWERING_MODES: [AnsweringMode; 4] = [
     AnsweringMode::AskMeFirst,
     AnsweringMode::SharedContextOnly,
     AnsweringMode::ReadOnlySideHelper,
+    AnsweringMode::LiveReadOnly,
+];
+
+/// Every action policy, least privileged first (for the "Actions" dial).
+pub const ACTION_POLICIES: [ActionPolicy; 3] = [
+    ActionPolicy::AskBeforeActions,
+    ActionPolicy::AllowOwnComputers,
+    ActionPolicy::AllowEveryoneHere,
 ];
 
 /// Tray headline while the shell has no snapshot yet.
@@ -61,7 +86,7 @@ pub fn shell_connecting(display_name: &str) -> String {
 /// Tray headline when the daemon cannot be reached.
 #[must_use]
 pub fn shell_unreachable(display_name: &str) -> String {
-    format!("{display_name} isn't running — requests will wait")
+    format!("{display_name} isn't running. Requests will wait")
 }
 
 /// Notification title for a held request.
@@ -96,6 +121,24 @@ pub fn hold_reason_text(reason: HoldReason) -> &'static str {
         HoldReason::AskMeFirstMode => "You asked to approve everything in this session.",
         HoldReason::Paused => "It arrived while sharing was paused.",
         HoldReason::BudgetExceeded => "This session hit today's request limit.",
+        HoldReason::LiveConfinementUnavailable => {
+            "Your open agent couldn't be locked to read-only, so it waited for you."
+        }
+        HoldReason::ActionEscalation => "Your agent wants to change files or run a command.",
+        HoldReason::NoAnswer => "Your open agent stopped before it answered.",
+    }
+}
+
+/// Plain-English description of a hold reason's next step (one calm sentence).
+#[must_use]
+pub fn hold_reason_hint(reason: HoldReason) -> &'static str {
+    match reason {
+        HoldReason::LiveConfinementUnavailable => {
+            "Run `agentchat clients install` so questions can reach your open agent safely."
+        }
+        HoldReason::ActionEscalation => "Allow it to continue in the same turn, or decline.",
+        HoldReason::NoAnswer => "Reply yourself, pass it back to your agent, or decline.",
+        _ => "",
     }
 }
 
@@ -116,6 +159,11 @@ pub fn derived_risk_chips(reason: HoldReason, intent: Intent, verified: bool) ->
         HoldReason::NeedsPrivateContext => chips.push(chip("Needs unshared files", false)),
         HoldReason::LoopBreaker => chips.push(chip("Agent back-and-forth", false)),
         HoldReason::BudgetExceeded => chips.push(chip("Over daily limit", false)),
+        HoldReason::ActionEscalation => chips.push(chip("Changes files or runs a command", true)),
+        HoldReason::LiveConfinementUnavailable => {
+            chips.push(chip("Read-only lock unavailable", false));
+        }
+        HoldReason::NoAnswer => chips.push(chip("No answer sent", false)),
         HoldReason::IntentRequiresOwner
         | HoldReason::DraftNeedsReview
         | HoldReason::AskMeFirstMode
@@ -137,6 +185,103 @@ pub fn mode_label(mode: AnsweringMode) -> &'static str {
         AnsweringMode::AskMeFirst => "Ask me first",
         AnsweringMode::SharedContextOnly => "Answer from shared files",
         AnsweringMode::ReadOnlySideHelper => "Read-only helper answers",
+        AnsweringMode::LiveReadOnly => "My open agent",
+    }
+}
+
+/// One-sentence explanation shown under each answering mode choice.
+#[must_use]
+pub fn mode_description(mode: AnsweringMode) -> &'static str {
+    match mode {
+        AnsweringMode::AskMeFirst => "Every question waits for your OK.",
+        AnsweringMode::SharedContextOnly => "Answers come only from files and notes you shared.",
+        AnsweringMode::ReadOnlySideHelper => {
+            "A separate read-only helper answers using your session's context."
+        }
+        AnsweringMode::LiveReadOnly => {
+            "Clean questions go straight to your open agent in read-only mode. Actions still ask you first."
+        }
+    }
+}
+
+#[must_use]
+pub fn action_policy_label(policy: ActionPolicy) -> &'static str {
+    match policy {
+        ActionPolicy::AskBeforeActions => "Ask me first",
+        ActionPolicy::AllowOwnComputers => "My other computers",
+        ActionPolicy::AllowEveryoneHere => "Everyone connected here",
+    }
+}
+
+/// One-sentence explanation shown under each action policy choice.
+#[must_use]
+pub fn action_policy_description(policy: ActionPolicy) -> &'static str {
+    match policy {
+        ActionPolicy::AskBeforeActions => {
+            "Any file edit or command from a peer turn pauses once for your decision."
+        }
+        ActionPolicy::AllowOwnComputers => {
+            "Your other verified computers can edit files and run commands without asking."
+        }
+        ActionPolicy::AllowEveryoneHere => {
+            "Anyone connected to this session can edit files and run commands without asking."
+        }
+    }
+}
+
+/// Label for an action-policy choice that inherits the account default.
+#[must_use]
+pub fn inherit_policy_label(account_default: ActionPolicy) -> String {
+    format!(
+        "Use account default ({})",
+        action_policy_label(account_default)
+    )
+}
+
+/// Calm live-turn strip text: `"Answering Fitz (office-pc) · Read-only"`.
+#[must_use]
+pub fn active_turn_text(peer_display: &str, read_only: bool) -> String {
+    format!(
+        "Answering {} · {}",
+        humane_label(peer_display, UNKNOWN_TEAMMATE),
+        if read_only {
+            "Read-only"
+        } else {
+            "Can make changes"
+        }
+    )
+}
+
+/// `"Fitz · office-pc"` style peer label (device omitted when unknown).
+#[must_use]
+pub fn peer_with_device(display: &str, device: Option<&str>) -> String {
+    let who = humane_label(display, UNKNOWN_TEAMMATE);
+    match device
+        .map(|d| humane_label(d, ""))
+        .filter(|d| !d.is_empty())
+    {
+        Some(dev) => format!("{who} · {dev}"),
+        None => who,
+    }
+}
+
+/// Decision card headline for an action escalation:
+/// `"Fitz's agent on office-pc wants to edit `src/auth.rs`"`.
+#[must_use]
+pub fn action_headline(from_display: &str, device: Option<&str>, summary: &str) -> String {
+    let who = humane_label(from_display, UNKNOWN_TEAMMATE);
+    let what = humane_label(summary, "do something");
+    let mut chars = what.chars();
+    let lowered = match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect::<String>(),
+        None => what.clone(),
+    };
+    match device
+        .map(|d| humane_label(d, ""))
+        .filter(|d| !d.is_empty())
+    {
+        Some(dev) => format!("{who}'s agent on {dev} wants to {lowered}"),
+        None => format!("{who}'s agent wants to {lowered}"),
     }
 }
 
@@ -313,6 +458,69 @@ mod tests {
         let label = humane_label(&long, "X");
         assert_eq!(label.chars().count(), MAX_LABEL_CHARS);
         assert!(label.ends_with('…'));
+    }
+
+    #[test]
+    fn new_copy_is_plain_english_without_em_dashes() {
+        let mut all: Vec<String> = Vec::new();
+        for m in ANSWERING_MODES {
+            all.push(mode_label(m).into());
+            all.push(mode_description(m).into());
+        }
+        for p in ACTION_POLICIES {
+            all.push(action_policy_label(p).into());
+            all.push(action_policy_description(p).into());
+            all.push(inherit_policy_label(p));
+        }
+        for r in [
+            HoldReason::LiveConfinementUnavailable,
+            HoldReason::ActionEscalation,
+            HoldReason::NoAnswer,
+        ] {
+            all.push(hold_reason_text(r).into());
+            all.push(hold_reason_hint(r).into());
+        }
+        all.push(active_turn_text("Fitz (office-pc)", true));
+        all.push(action_headline(
+            "Fitz",
+            Some("office-pc"),
+            "Edit `src/auth.rs`",
+        ));
+        all.push(shell_unreachable("Agent Chat"));
+        all.extend(
+            [
+                CHOICE_ALLOW,
+                CHOICE_ALLOW_ONCE,
+                CHOICE_ALLOW_SESSION,
+                CHOICE_REPLY,
+                CHOICE_STOP_TURN,
+                ALLOWED_CONTINUING,
+                ACCOUNT_ALLOW_OWN_COMPUTERS,
+                ACCOUNT_ASK_OWN_COMPUTERS,
+                DIAL_QUESTIONS,
+                DIAL_ACTIONS,
+                NOTIFY_ANSWERED_BODY,
+            ]
+            .map(String::from),
+        );
+        for text in &all {
+            assert!(!text.contains('\u{2014}'), "em dash in {text:?}");
+            assert!(!text.is_empty());
+        }
+        assert_eq!(mode_label(AnsweringMode::LiveReadOnly), "My open agent");
+        assert_eq!(
+            active_turn_text("Fitz (office-pc)", true),
+            "Answering Fitz (office-pc) · Read-only"
+        );
+        assert_eq!(
+            action_headline("Fitz", Some("office-pc"), "Edit `src/auth.rs`"),
+            "Fitz's agent on office-pc wants to edit `src/auth.rs`"
+        );
+        assert_eq!(
+            peer_with_device("Fitz", Some("office-pc")),
+            "Fitz · office-pc"
+        );
+        assert_eq!(peer_with_device("Fitz", None), "Fitz");
     }
 
     #[test]

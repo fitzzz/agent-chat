@@ -74,6 +74,7 @@ impl Engine {
         self.load_outbound_tickets().await;
         self.load_inbox().await;
         self.load_dirty_session_sync().await;
+        self.load_account_action_policy().await;
         let _ = self.inner.store.prune(self.now()).await;
         if let Ok(Some(url)) = self
             .inner
@@ -276,6 +277,7 @@ impl Engine {
                 },
                 _ = tick.tick() => {
                     n = n.wrapping_add(1);
+                    self.expire_confined_turns().await;
                     self.retry_outbox().await;
                     let _ = self.maybe_rotate_kem().await;
                     if n % DISCOVERY_EVERY_TICKS == 1 {

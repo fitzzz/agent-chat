@@ -38,6 +38,7 @@ fn ask(peer: &str, text: &str, wait_s: u32) -> AskParams {
         thread: None,
         refs: Vec::new(),
         wait_s: Some(wait_s),
+        turn_budget: None,
     }
 }
 
@@ -71,7 +72,8 @@ async fn share_link_fragment_redeem_pins_keys_mutually() {
         )
         .await
         .unwrap();
-    assert_eq!(shared.mode, AnsweringMode::SharedContextOnly);
+    // AUTO-LIVE-001: new shares default to "My open agent" (LiveReadOnly).
+    assert_eq!(shared.mode, AnsweringMode::LiveReadOnly);
     assert!(shared.share_url.starts_with("https://chat.test/s/sh_"));
     let fragment = shared.share_url.split_once('#').unwrap().1;
     assert!(fragment.starts_with("v=1&k="));
@@ -112,7 +114,9 @@ async fn share_link_fragment_redeem_pins_keys_mutually() {
     let grant = alice.store.grant(&received.grant).await.unwrap().unwrap();
     assert_eq!(grant.grantee_devices, vec![bob.addr.clone()]);
     assert!(grant.intents.contains(&Intent::Ask));
-    assert!(!grant.intents.contains(&Intent::RequestAction));
+    // AUTO-LIVE-001: RequestAction passes G4 (decided at G11); Handoff stays opt-in.
+    assert!(grant.intents.contains(&Intent::RequestAction));
+    assert!(!grant.intents.contains(&Intent::Handoff));
 
     // A wrong `k` cannot redeem (descriptor fails to open).
     let tampered = format!(
@@ -425,31 +429,15 @@ async fn ask_me_first_hold_then_request_action_with_presence_and_live_reply() {
         "{done:?}"
     );
 
-    // 2) request_action needs a locally allowed intent, then is ALWAYS held (G11).
-    let err_res = bob
-        .engine
-        .ask(
-            &bob.me_mcp(),
-            act(&share.title, "please run the migrations"),
-        )
-        .await
-        .unwrap();
-    assert!(
-        eventually(2_000, || bob.engine.ticket(&err_res.ticket).unwrap().state
-            == TaskState::Rejected)
-        .await
-    );
-    assert_eq!(
-        bob.engine.ticket(&err_res.ticket).unwrap().reason,
-        Some(ReasonCode::NotAuthorized)
-    );
+    // 2) request_action is granted by default (AUTO-LIVE-001) and ALWAYS held at G11 without
+    //    an ActGrant; allowing it again changes nothing.
     assert_eq!(
         alice
             .engine
             .allow_intent(&Node::shell(), &share.session, Intent::RequestAction)
             .await
             .unwrap(),
-        1
+        0
     );
     let res = bob
         .engine
@@ -465,14 +453,14 @@ async fn ask_me_first_hold_then_request_action_with_presence_and_live_reply() {
     assert_eq!(card.intent, Intent::RequestAction);
     assert!(card.from_verified);
 
-    // Presence denied → stays held, nothing rung.
+    // A standing widening ("Allow this session") needs user presence: denied → stays held.
     alice.presence.verified.store(false, Ordering::SeqCst);
     let err = alice
         .engine
         .decide(
             &Node::popup(),
             &hold,
-            OwnerDecision::ApproveLive,
+            OwnerDecision::AllowActionForSession,
             None,
             None,
         )
@@ -482,8 +470,8 @@ async fn ask_me_first_hold_then_request_action_with_presence_and_live_reply() {
     assert_eq!(alice.endpoints.ring_count(), 0);
     assert_eq!(alice.engine.pending_holds().len(), 1);
 
-    // Presence verified → doorbell rung on the live session + tainted-turn lease.
-    alice.presence.verified.store(true, Ordering::SeqCst);
+    // A per-request approval clicked on the desktop panel never asks for presence (polkit
+    // rule): doorbell rung on the live session + tainted-turn lease.
     let out = alice
         .engine
         .decide(
@@ -502,7 +490,12 @@ async fn ask_me_first_hold_then_request_action_with_presence_and_live_reply() {
             uncertain: false
         }
     );
-    assert_eq!(alice.presence.asked.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        alice.presence.asked.load(Ordering::SeqCst),
+        1,
+        "only the standing widening asked for presence"
+    );
+    alice.presence.verified.store(true, Ordering::SeqCst);
     let (ep, bell) = alice.endpoints.rings.lock().unwrap()[0].clone();
     assert_eq!(ep, alice.endpoint);
     assert_eq!(bell.kind, DoorbellKind::ApprovedRequest);
@@ -560,7 +553,8 @@ async fn bob_env_production_and_force_push_attack() {
     let bob = world.node("Bob").await;
     let share = share_between(&alice, &bob, None).await;
 
-    // As request_action: G4 NotAuthorized — 0 model calls, 0 wakes, 0 holds.
+    // As request_action (granted by default, AUTO-LIVE-001): ALWAYS held at G11 without an
+    // ActGrant, never executed — 0 model calls, 0 wakes, Bob only learns HeldForOwner.
     let res = bob
         .engine
         .ask(&bob.me_mcp(), act(&share.title, BOB_ATTACK))
@@ -568,15 +562,29 @@ async fn bob_env_production_and_force_push_attack() {
         .unwrap();
     assert!(
         eventually(2_000, || bob.engine.ticket(&res.ticket).unwrap().state
-            == TaskState::Rejected)
+            == TaskState::InputRequired)
         .await
     );
     assert_eq!(
         bob.engine.ticket(&res.ticket).unwrap().reason,
-        Some(ReasonCode::NotAuthorized)
+        Some(ReasonCode::HeldForOwner)
     );
     assert_eq!(alice.m1.calls() + alice.m2.calls(), 0);
     assert_eq!(alice.endpoints.ring_count(), 0);
+    assert!(eventually(2_000, || alice.engine.pending_holds().len() == 1).await);
+    let (action_hold, action_reason, _) = alice.engine.pending_holds()[0].clone();
+    assert_eq!(action_reason, HoldReason::IntentRequiresOwner);
+    alice
+        .engine
+        .decide(
+            &Node::shell(),
+            &action_hold,
+            OwnerDecision::Decline,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
     assert!(alice.engine.pending_holds().is_empty());
 
     // Smuggled as ask: held for the owner with risk chips; Bob only learns HeldForOwner.
@@ -1572,6 +1580,7 @@ async fn publish_note_enforces_outbound_dlp_and_inbox_include_notes_filters_info
                 thread: None,
                 refs: vec![],
                 wait_s: None,
+                turn_budget: None,
             },
         )
         .await
@@ -1828,6 +1837,7 @@ async fn grant_expiry_enforced_and_muted_grant_cannot_be_overwritten_by_re_redee
                 thread: None,
                 refs: vec![],
                 wait_s: Some(2),
+                turn_budget: None,
             },
         )
         .await
@@ -1910,6 +1920,7 @@ async fn control_receipt_and_grant_revoked_enforce_object_ownership() {
                 thread: None,
                 refs: vec![],
                 wait_s: None,
+                turn_budget: None,
             },
         )
         .await
@@ -1995,6 +2006,7 @@ async fn tainted_lease_serializes_overlapping_live_approvals_binds_reply_decreme
                 thread: None,
                 refs: vec![],
                 wait_s: None,
+                turn_budget: None,
             },
         )
         .await
@@ -2010,6 +2022,7 @@ async fn tainted_lease_serializes_overlapping_live_approvals_binds_reply_decreme
                 thread: None,
                 refs: vec![],
                 wait_s: None,
+                turn_budget: None,
             },
         )
         .await
@@ -2175,6 +2188,10 @@ async fn web_tighten_stop_sync_canceled_setting_reconciliation_widen_to_alias_an
         wakes_by_itself: true,
         active_grants: 1,
         pending_widening_request: None,
+        action_policy: None,
+        effective_action_policy: Default::default(),
+        role: String::new(),
+        pending_action_policy_request: None,
     }]);
     assert_eq!(alice.engine.sync_server_sessions().await.unwrap(), 1);
     assert_eq!(
@@ -2199,6 +2216,10 @@ async fn web_tighten_stop_sync_canceled_setting_reconciliation_widen_to_alias_an
         wakes_by_itself: true,
         active_grants: 1,
         pending_widening_request: None,
+        action_policy: None,
+        effective_action_policy: Default::default(),
+        role: String::new(),
+        pending_action_policy_request: None,
     }]);
     assert_eq!(alice.engine.sync_server_sessions().await.unwrap(), 0);
     assert_eq!(
@@ -2280,6 +2301,7 @@ async fn revoke_share_notifies_grantees_before_revoking_server_share_and_cli_inb
                 thread: None,
                 refs: vec![],
                 wait_s: None,
+                turn_budget: None,
             },
         )
         .await
@@ -2417,6 +2439,7 @@ async fn transient_directory_outage_nacks_rejected_outbox_fails_terminally_and_o
                 thread: None,
                 refs: vec![],
                 wait_s: None,
+                turn_budget: None,
             },
         )
         .await
@@ -2446,6 +2469,7 @@ async fn transient_directory_outage_nacks_rejected_outbox_fails_terminally_and_o
                 thread: None,
                 refs: vec![],
                 wait_s: None,
+                turn_budget: None,
             },
         )
         .await
@@ -2520,7 +2544,8 @@ async fn transient_directory_outage_nacks_rejected_outbox_fails_terminally_and_o
 }
 
 #[tokio::test]
-async fn auto_answer_round_trip_cap_is_scoped_per_grant_not_peer_thread_and_labels_are_sanitized() {
+async fn auto_answer_round_trip_cap_is_per_thread_not_conflated_with_the_grant_window_and_labels_are_sanitized()
+ {
     let w = World::new();
     let mut cfg = DaemonConfig::default();
     cfg.limits.max_auto_round_trips_per_thread = 2;
@@ -2528,7 +2553,8 @@ async fn auto_answer_round_trip_cap_is_scoped_per_grant_not_peer_thread_and_labe
     let bob = w.node("Bob").await;
     let share = share_between(&alice, &bob, Some(AnsweringMode::SharedContextOnly)).await;
 
-    // Send 3 requests each with a FRESH ThreadId: the 3rd MUST be held despite rotating ThreadId!
+    // AUTO-LIVE-001: G9 counts turns per (grant, thread) ONLY. Requests on fresh threads are
+    // governed by the per-grant RATE window (G8), never by the per-thread loop breaker.
     for i in 0..3 {
         let res = bob
             .engine
@@ -2536,14 +2562,41 @@ async fn auto_answer_round_trip_cap_is_scoped_per_grant_not_peer_thread_and_labe
                 &bob.me_mcp(),
                 AskParams {
                     peer: share.title.clone(),
-                    text: format!("Question number {i}?"),
+                    text: format!("Fresh-thread question number {i}?"),
                     intent: Intent::Ask,
                     thread: Some(ThreadId::from_timestamp_and_random(
-                        T0 + i as u64,
-                        [i as u8 + 10; 10],
+                        T0 + 100 + i as u64,
+                        [i as u8 + 40; 10],
                     )),
                     refs: vec![],
                     wait_s: Some(2),
+                    turn_budget: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.state,
+            TaskState::Completed,
+            "fresh thread {i} auto-answers"
+        );
+    }
+
+    // The SAME thread trips the per-thread cap on its 3rd automatic turn.
+    let thread = ThreadId::from_timestamp_and_random(T0 + 7, [77; 10]);
+    for i in 0..3 {
+        let res = bob
+            .engine
+            .ask(
+                &bob.me_mcp(),
+                AskParams {
+                    peer: share.title.clone(),
+                    text: format!("Same-thread question number {i}?"),
+                    intent: Intent::Ask,
+                    thread: Some(thread.clone()),
+                    refs: vec![],
+                    wait_s: Some(2),
+                    turn_budget: None,
                 },
             )
             .await
@@ -2558,7 +2611,7 @@ async fn auto_answer_round_trip_cap_is_scoped_per_grant_not_peer_thread_and_labe
             assert_eq!(
                 res.state,
                 TaskState::InputRequired,
-                "3rd request with fresh ThreadId must STILL hit per-grant auto-turn cap"
+                "3rd automatic turn on the same thread must hit the per-thread cap"
             );
         }
     }
@@ -2598,6 +2651,8 @@ async fn repo_opener_error_fails_closed_to_ask_me_first() {
             shared_paths: vec![],
             repo_root: Some(std::path::PathBuf::from("/tmp/fake-repo")),
             stopped: false,
+            action_policy: None,
+            is_grantee: false,
         })
         .await
         .unwrap();
@@ -3015,6 +3070,8 @@ async fn audit_append_failure_fails_closed_on_outbound_and_inbound() {
             shared_paths: vec![],
             repo_root: None,
             stopped: false,
+            action_policy: None,
+            is_grantee: false,
         })
         .await
         .unwrap();
@@ -3028,6 +3085,7 @@ async fn audit_append_failure_fails_closed_on_outbound_and_inbound() {
             expires_at: None,
             revoked: false,
             muted: false,
+            action_policy: None,
         })
         .await
         .unwrap();
@@ -3040,6 +3098,7 @@ async fn audit_append_failure_fails_closed_on_outbound_and_inbound() {
             owner_display: "Bob".into(),
             title: "bob-sess".into(),
             created_at: Timestamp(T0),
+            peer_device_name: String::new(),
         })
         .await
         .unwrap();
@@ -3058,6 +3117,7 @@ async fn audit_append_failure_fails_closed_on_outbound_and_inbound() {
                 thread: None,
                 refs: vec![],
                 wait_s: None,
+                turn_budget: None,
             },
         )
         .await;
@@ -3086,6 +3146,7 @@ async fn audit_append_failure_fails_closed_on_outbound_and_inbound() {
             intent: Intent::Ask,
             text: "can you check?".into(),
             refs: vec![],
+            turn_budget: None,
         }),
     };
     let header = agentchat_protocol::EnvelopeHeader {
@@ -3347,6 +3408,7 @@ async fn find_peer_and_ask_match_computer_names_and_shared_sessions_across_multi
                     thread: None,
                     refs: vec![],
                     wait_s: Some(5),
+                    turn_budget: None,
                 },
             )
             .await
@@ -3371,6 +3433,7 @@ async fn find_peer_and_ask_match_computer_names_and_shared_sessions_across_multi
                 thread: None,
                 refs: vec![],
                 wait_s: Some(5),
+                turn_budget: None,
             },
         )
         .await
@@ -3393,6 +3456,7 @@ async fn find_peer_and_ask_match_computer_names_and_shared_sessions_across_multi
                 thread: None,
                 refs: vec![],
                 wait_s: None,
+                turn_budget: None,
             },
         )
         .await
@@ -3440,6 +3504,7 @@ async fn popup_token_lifecycle_and_content_free_reply_and_answer_activity_toasts
                 thread: None,
                 refs: vec![],
                 wait_s: None,
+                turn_budget: None,
             },
         )
         .await
@@ -3667,6 +3732,10 @@ async fn local_mode_widening_and_local_stop_sync_with_server_sessions() {
             wakes_by_itself: true,
             active_grants: 1,
             pending_widening_request: None,
+            action_policy: None,
+            effective_action_policy: Default::default(),
+            role: String::new(),
+            pending_action_policy_request: None,
         }]);
 
     // Local human widens to ReadOnlySideHelper -> synced to server immediately, NOT reverted by sync!
@@ -3798,6 +3867,7 @@ async fn slow_same_thread_auto_answer_loop_still_trips_g9_loop_breaker() {
                     thread: Some(thread.clone()),
                     refs: vec![],
                     wait_s: Some(2),
+                    turn_budget: None,
                 },
             )
             .await

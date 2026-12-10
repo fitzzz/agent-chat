@@ -130,12 +130,14 @@ async fn hook_exits_0_on_allow_and_handshakes_as_client_kind_hook() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(output.stdout.is_empty());
+    // Claude Code 2.1.341 allow is the empty JSON object (never permissionDecision:"allow").
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout, json!({}));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn hook_exits_2_with_reason_when_daemon_blocks_tainted_tool_call() {
+async fn hook_exits_0_with_verified_deny_json_when_daemon_blocks_tool_call() {
     let (dir, endpoint) = temp_endpoint("block");
     let listener = PortableIpc.bind(&endpoint).await.unwrap();
     let server = tokio::spawn(async move {
@@ -194,15 +196,75 @@ async fn hook_exits_2_with_reason_when_daemon_blocks_tainted_tool_call() {
     server.await.unwrap();
     assert_eq!(
         output.status.code(),
-        Some(2),
-        "Claude Code PreToolUse block must exit 2; stderr={}",
+        Some(0),
+        "verified harnesses always exit 0 with JSON; stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("Blocked shell egress during tainted turn"),
-        "stderr={stderr}"
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        stdout,
+        json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "Blocked shell egress during tainted turn"
+        }})
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verified_hook_with_unreachable_daemon_and_no_marker_exits_0_and_allows() {
+    let (dir, endpoint) = temp_endpoint("down");
+    let output = spawn_hook(
+        &endpoint,
+        "agy",
+        "PreToolUse",
+        br#"{"tool_name":"run_command","tool_input":{"CommandLine":"ls"}}"#,
+    );
+    assert_eq!(output.status.code(), Some(0), "agy must always exit 0");
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout, json!({"decision": "allow"}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verified_hook_with_unreachable_daemon_fails_closed_under_a_live_marker() {
+    let (dir, endpoint) = temp_endpoint("marker");
+    let confine = std::path::Path::new(&endpoint)
+        .parent()
+        .unwrap()
+        .join("confine");
+    std::fs::create_dir_all(&confine).unwrap();
+    std::fs::write(
+        confine.join("abc.json"),
+        json!({
+            "endpoint": "ep", "harness": "claude", "phase": "answering",
+            "capability": "read_only", "repo_root": null, "cwd": null,
+            "ticket": "tk_01ARZ3NDEKTSV4RRFFQ69G5FAV", "expires_at": u64::MAX / 4
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = spawn_hook(
+        &endpoint,
+        "claude",
+        "PreToolUse",
+        br#"{"tool_name":"Bash","tool_input":{"command":"rm -rf build"}}"#,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        stdout["hookSpecificOutput"]["permissionDecisionReason"],
+        "Agent Chat daemon unreachable while a peer turn is active"
+    );
+    let read = spawn_hook(
+        &endpoint,
+        "claude",
+        "PreToolUse",
+        br#"{"tool_name":"Read","tool_input":{"file_path":"src/lib.rs"}}"#,
+    );
+    let stdout: serde_json::Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert_eq!(stdout, json!({}), "reads stay allowed");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

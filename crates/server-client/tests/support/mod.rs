@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentchat_crypto::{DeviceKeys, DeviceSecret, verify_detached_ed25519};
+use agentchat_protocol::{ActionPolicy, AnsweringMode, SharedSessionId};
 use agentchat_protocol::{
     B64, DeviceAddr, DeviceId, EnvelopeHeader, GrantId, KemKeyId, ParticipantId, SealedEnvelope,
     ShareId, Timestamp,
@@ -22,11 +23,13 @@ use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
 use agentchat_server_contract::sse::MailboxEvent;
 use agentchat_server_contract::web::ManagedSessionDto;
 use agentchat_server_contract::{
-    ActivityEventDto, CreateShareRequest, DeviceLoginPollRequest, DeviceLoginPollResponse,
-    DeviceLoginStartRequest, DeviceLoginStartResponse, DirectoryParticipant, MailboxAckRequest,
-    MailboxEnvelopeItem, MailboxPage, MailboxPostOutcome, MailboxPostRequest, PeerPresence,
-    PresenceUpdate, RedeemShareRequest, RedeemShareResponse, ServerInfo, SettingRequestAckRequest,
-    SettingRequestDto, ShareDescriptorResponse, ShareRecord, UpdateDeviceKeysRequest,
+    ActivityEventDto, ConnectGrantRequest, CreateShareRequest, DeviceLoginPollRequest,
+    DeviceLoginPollResponse, DeviceLoginStartRequest, DeviceLoginStartResponse,
+    DirectoryParticipant, MailboxAckRequest, MailboxEnvelopeItem, MailboxPage, MailboxPostOutcome,
+    MailboxPostRequest, PeerPresence, PresenceUpdate, RedeemShareRequest, RedeemShareResponse,
+    ServerInfo, SettingRequestAckRequest, SettingRequestDto, ShareDescriptorResponse, ShareRecord,
+    UpdateAccountActionPolicyRequest, UpdateDeviceKeysRequest, UpdateSessionActionPolicyRequest,
+    UserSettingsDto,
 };
 use agentchat_testkit::SeededRng;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -56,6 +59,9 @@ pub struct ServerState {
     pub shares: HashMap<ShareId, ShareRecord>,
     pub sessions: Vec<ManagedSessionDto>,
     pub setting_requests: Vec<SettingRequestDto>,
+    pub connected_grants: Vec<(GrantId, DeviceId, ConnectGrantRequest)>,
+    pub session_action_policies: Vec<(SharedSessionId, Option<ActionPolicy>)>,
+    pub allow_own_computer_actions: bool,
     presence: HashMap<ParticipantId, Vec<PeerPresence>>,
     participants: Vec<DirectoryParticipant>,
     changed_live: HashMap<DeviceId, Vec<mpsc::UnboundedSender<String>>>,
@@ -121,6 +127,13 @@ impl FakeServer {
             .route("/api/v1/shares/{id}/redeem", post(share_redeem))
             .route("/api/v1/s/{id}/descriptor", get(share_descriptor))
             .route("/api/v1/sessions", get(list_sessions))
+            .route(
+                "/api/v1/sessions/{id}/action-policy",
+                put(session_action_policy),
+            )
+            .route("/api/v1/grants/{id}/connect", post(grant_connect))
+            .route("/api/v1/settings", get(user_settings))
+            .route("/api/v1/settings/action-policy", put(account_action_policy))
             .route("/api/v1/presence", put(presence_put).get(presence_get))
             .route("/api/v1/connectors/feed", get(connector_feed))
             .route("/api/v1/setting-requests", get(setting_list))
@@ -454,6 +467,68 @@ async fn list_sessions(State(s): State<FakeServer>, headers: HeaderMap) -> Respo
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(lock(&s.state).sessions.clone()).into_response()
+}
+
+async fn grant_connect(
+    State(s): State<FakeServer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ConnectGrantRequest>,
+) -> StatusCode {
+    let Some(device) = s.device_for(&headers) else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    let Ok(grant) = GrantId::parse(&id) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    lock(&s.state)
+        .connected_grants
+        .push((grant, device.device, req));
+    StatusCode::NO_CONTENT
+}
+
+async fn session_action_policy(
+    State(s): State<FakeServer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateSessionActionPolicyRequest>,
+) -> StatusCode {
+    if s.device_for(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Ok(session) = SharedSessionId::parse(&id) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    lock(&s.state)
+        .session_action_policies
+        .push((session, req.action_policy));
+    StatusCode::NO_CONTENT
+}
+
+async fn account_action_policy(
+    State(s): State<FakeServer>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateAccountActionPolicyRequest>,
+) -> StatusCode {
+    if s.device_for(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    lock(&s.state).allow_own_computer_actions = req.allow_own_computer_actions;
+    StatusCode::NO_CONTENT
+}
+
+async fn user_settings(State(s): State<FakeServer>, headers: HeaderMap) -> Response {
+    if s.device_for(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(UserSettingsDto {
+        default_answering_mode: AnsweringMode::LiveReadOnly,
+        allow_own_computer_actions: lock(&s.state).allow_own_computer_actions,
+        notifications_enabled: true,
+        tray_count_enabled: true,
+        start_at_login: false,
+    })
+    .into_response()
 }
 
 async fn share_get(

@@ -363,12 +363,12 @@ fn g7_size_and_refs() {
 fn g8_rate_and_budget() {
     let w = World::new();
     let mut ctx = Ctx::new(&w);
-    ctx.window_requests = 29;
+    ctx.window_requests = 59;
     assert!(matches!(
         eval(&w, &ctx, &request(Intent::Ask, "q")),
         InboundVerdict::Deliver(_)
     ));
-    ctx.window_requests = 30;
+    ctx.window_requests = 60;
     let v = eval(&w, &ctx, &request(Intent::Ask, "q"));
     assert_eq!(label(&v), "reject:rate_limited");
     assert_eq!(last_stage(&v).0, Stage::RateAndBudget);
@@ -392,10 +392,10 @@ fn g9_loop_breaker() {
     assert_eq!(label(&v), "drop");
     assert_eq!(last_stage(&v).0, Stage::LoopBreaker);
     let mut ctx = Ctx::new(&w);
-    ctx.thread_auto_turns = 6;
+    ctx.thread_auto_turns = 20;
     let v = eval(&w, &ctx, &request(Intent::Ask, "next question"));
     assert_eq!(label(&v), "hold:loop_breaker");
-    ctx.thread_auto_turns = 5;
+    ctx.thread_auto_turns = 19;
     assert!(matches!(
         eval(&w, &ctx, &request(Intent::Ask, "next question")),
         InboundVerdict::Deliver(_)
@@ -531,4 +531,80 @@ fn g13_routing_and_repo_clamp() {
         "deliver:note_no_wake"
     );
     let _ = ReasonCode::HeldForOwner;
+}
+
+#[test]
+fn g13_live_read_only_routes_only_with_confinement() {
+    let w = World::new();
+    let mut ctx = Ctx::new(&w);
+    ctx.grant_mut().mode = agentchat_protocol::AnsweringMode::LiveReadOnly;
+    let ask = request(Intent::Ask, "Which field is the idempotency key?");
+    assert_eq!(
+        label(&eval(&w, &ctx, &ask)),
+        "hold:live_confinement_unavailable"
+    );
+    ctx.live_confinement_active = true;
+    let v = eval(&w, &ctx, &ask);
+    assert_eq!(label(&v), "deliver:auto_live_read_only");
+    assert_eq!(last_stage(&v).0, Stage::Route);
+    // A repository cap below live clamps to an automatic answerer instead.
+    ctx.repo_policy = Some(agentchat_protocol::RepoPolicy {
+        max_mode: Some(agentchat_protocol::AnsweringMode::SharedContextOnly),
+        ..agentchat_protocol::RepoPolicy::default()
+    });
+    assert_eq!(
+        label(&eval(&w, &ctx, &ask)),
+        "deliver:auto_answer:shared_context_only"
+    );
+    // Inform never wakes the live session.
+    ctx.repo_policy = None;
+    assert_eq!(
+        label(&eval(&w, &ctx, &request(Intent::Inform, "fyi"))),
+        "deliver:note_no_wake"
+    );
+}
+
+#[test]
+fn g11_request_action_needs_an_act_grant_and_handoff_always_holds() {
+    use agentchat_policy::{GuardStatus, authorize_action};
+    use agentchat_protocol::{ActionPolicy, AnsweringMode};
+    let w = World::new();
+    let mut ctx = Ctx::new(&w);
+    ctx.grant_mut().mode = AnsweringMode::LiveReadOnly;
+    ctx.grant_mut().intents.insert(Intent::RequestAction);
+    ctx.grant_mut().intents.insert(Intent::Handoff);
+    ctx.live_confinement_active = true;
+    let act = request(Intent::RequestAction, "please run the formatter");
+    assert_eq!(label(&eval(&w, &ctx, &act)), "hold:intent_requires_owner");
+    ctx.act_grant = authorize_action(
+        GuardStatus::Enforced,
+        ActionPolicy::AllowEveryoneHere,
+        false,
+        None,
+    );
+    assert_eq!(label(&eval(&w, &ctx, &act)), "deliver:auto_live_act");
+    // Without confinement the grant alone is not enough.
+    ctx.live_confinement_active = false;
+    assert_eq!(
+        label(&eval(&w, &ctx, &act)),
+        "hold:live_confinement_unavailable"
+    );
+    // Not in live mode: the owner decides.
+    ctx.live_confinement_active = true;
+    ctx.grant_mut().mode = AnsweringMode::SharedContextOnly;
+    assert_eq!(label(&eval(&w, &ctx, &act)), "hold:intent_requires_owner");
+    // Handoff ALWAYS holds, grant or not; tripwires always hold.
+    ctx.grant_mut().mode = AnsweringMode::LiveReadOnly;
+    assert_eq!(
+        label(&eval(&w, &ctx, &request(Intent::Handoff, "take over"))),
+        "hold:intent_requires_owner"
+    );
+    assert_eq!(
+        label(&eval(
+            &w,
+            &ctx,
+            &request(Intent::RequestAction, "run git push --force now")
+        )),
+        "hold:sensitive_content"
+    );
 }

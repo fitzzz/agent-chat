@@ -1,5 +1,5 @@
 ---
-read_when: Implementing connectors, SessionGraph dedupe, compat feeds, or $0 MockModel tests (WP-4)
+read_when: Implementing connectors, SessionGraph, compat feeds, or hooks
 paths:
   - "connectors/**"
 checks: []
@@ -17,6 +17,18 @@ Baseline specification: [PLAN.md](PLAN.md) §4.10 and §7. This document records
 - **Rule A9.** Connectors depend only on `connector-api`, `policy`, and external crates. The shared Tier-1 harness is source-included in tests (see below), not a dependency. `agent-client-protocol` is used only by `connectors/acp` (Rule A7).
 - **Never `--force`, never answer foreign approvals, never interrupt.** Herdr sends `"force": false` explicitly. The host `ScrubbedSpawner`, descriptor drivers, and plugin argv refuse `--force`. Codex ignores server→client approval requests. ACP answers permission requests on its own spawned sessions with `cancelled`. Busy sessions are only reached through a native queue (Paseo `--behavior queue`, T3 `queue_after_active`, Claude/OpenCode native queueing). Otherwise the connector refuses and the host falls to the pull floor.
 - **Uncertain is terminal.** A timeout after a wake request is sent returns `DeliveryOutcome::Uncertain`. The host ladder never rings a second rung after `Uncertain`.
+
+## Harness hooks for confined live turns (ICR AUTO-LIVE-001)
+
+`agentchat clients install` / `agentchat setup --client <harness>` (`apps/cli/src/clients.rs`) installs hooks that run `agentchat hook <harness> <event>`; `apps/cli/src/hookwire.rs` emits the exact verified wire JSON and every verified harness exits `0`:
+
+| Harness | Config | Events | `PreToolUse` allow / deny | Context / `Stop` |
+| --- | --- | --- | --- | --- |
+| `agy 1.5.27` | `~/.gemini/config/hooks.json`, top-level `"agentchat"` set (the legacy broken `"hooks"` wrapper's Agent Chat entries are removed; other owners' hooks are preserved) | `SessionStart`, `PreInvocation`, `Stop` (flat command lists), `PreToolUse` (`[{"matcher":"*","hooks":[...]}]`) | `{"decision":"allow"}` / `{"decision":"deny","reason":"<non-empty>"}` (agy fails OPEN on non-zero exit, timeout, or bad JSON) | `{"injectSteps":[{"systemMessage":{"systemMessage":...}}]}` (+ `"terminationBehavior":""` only on `invocationNum == 0`); `Stop` -> `{"decision":"continue","reason":...}` unless `continuationActive` |
+| `claude 2.1.341` | `~/.claude/settings.json` `"hooks"` | `SessionStart`, `UserPromptSubmit`, `PreToolUse` (`matcher: "*"`), `Stop` | `{}` / `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":...}}` | `{"hookSpecificOutput":{"hookEventName":...,"additionalContext":...}}`; `Stop` -> `{"decision":"block","reason":...}` unless `stop_hook_active` |
+| `codex 0.175.0` | `~/.codex/hooks.json` `"hooks"` | same as Claude | `{}` (NEVER `permissionDecision:"allow"`, `"ask"`, or `updatedInput`: the binary rejects them) / same deny shape with a non-empty reason | same as Claude |
+
+Every hook event is also the endpoint's proof-of-hook heartbeat. `agentchat hook` uses a 28 s IPC read timeout (25 s Wait-or-Park). When `agentchatd` is unreachable it allows everything except mutating tools inside a workspace covered by a live `0600` confine marker (`<runtime>/confine/*.json`, found next to the recorded daemon socket), which it denies with "Agent Chat daemon unreachable while a peer turn is active".
 
 ## `agentchat-connector-host`
 

@@ -16,15 +16,15 @@ use agentchat_brand::Brand;
 use agentchat_policy::OwnerDecision;
 use agentchat_protocol::Intent;
 use agentchat_viewmodel::{
-    ActionButton, ActionStyle, ActionToken, ActivityItem, ActivityView, ApprovalCard,
-    ApprovalsView, ConnectionState, DomainEvent, RiskChip, Screen, ScreenState, SessionRow,
-    SessionsView, SettingRequestBanner, SetupView, Tone, TrayView, VIEW_CONTRACT_VERSION,
-    ViewIntent, ViewSnapshot,
+    ActionButton, ActionRequestView, ActionStyle, ActionToken, ActiveTurnBanner, ActivityItem,
+    ActivityView, ApprovalCard, ApprovalsView, ConnectionState, DomainEvent, RiskChip, Screen,
+    ScreenState, SessionRow, SessionsView, SettingRequestBanner, SetupView, SharedState, Tone,
+    TrayView, VIEW_CONTRACT_VERSION, ViewIntent, ViewSnapshot,
 };
 
 use crate::copy::{
-    UNKNOWN_HOST, UNKNOWN_TEAMMATE, UNTITLED_SESSION, card_text, connection_phrase,
-    derived_risk_chips, humane_label, plural,
+    UNKNOWN_HOST, UNKNOWN_TEAMMATE, UNTITLED_SESSION, active_turn_text, card_text,
+    connection_phrase, derived_risk_chips, humane_label, plural,
 };
 use crate::tokens::{TokenMint, TokenTable};
 
@@ -58,6 +58,8 @@ pub struct Presenter {
     waiting: Vec<ApprovalCard>,
     activity: Vec<ActivityItem>,
     setting_requests: Vec<SettingRequest>,
+    active_turn: Option<ActiveTurnBanner>,
+    allow_own_computer_actions: bool,
     tokens: TokenTable,
 }
 
@@ -78,6 +80,8 @@ impl Presenter {
             waiting: Vec::new(),
             activity: Vec::new(),
             setting_requests: Vec::new(),
+            active_turn: None,
+            allow_own_computer_actions: false,
             tokens: TokenTable::default(),
         };
         presenter.rebuild_tokens();
@@ -126,6 +130,12 @@ impl Presenter {
             DomainEvent::SettingRequestResolved { request_id } => {
                 self.setting_requests.retain(|r| &r.id != request_id);
             }
+            DomainEvent::ActiveTurnChanged(banner) => {
+                self.active_turn = banner.as_ref().map(humane_banner);
+            }
+            DomainEvent::AccountActionPolicyChanged {
+                allow_own_computer_actions,
+            } => self.allow_own_computer_actions = *allow_own_computer_actions,
         }
         self.rebuild_tokens();
     }
@@ -183,6 +193,8 @@ impl Presenter {
             )
         {
             Tone::Offline
+        } else if self.active_turn.is_some() {
+            Tone::Active
         } else {
             Tone::Idle
         }
@@ -202,16 +214,19 @@ impl Presenter {
             return format!("Finish setting up {name}");
         }
         if self.paused {
-            return "Paused — teammates' agents will wait".to_string();
+            return "Paused. Teammates' agents will wait".to_string();
         }
         match self.connection {
             ConnectionState::Disconnected => {
-                "Offline — messages will wait until you're back".to_string()
+                "Offline. Messages will wait until you're back".to_string()
             }
             ConnectionState::Reconnecting => "Reconnecting…".to_string(),
             ConnectionState::Connected
             | ConnectionState::DirectLan
             | ConnectionState::RelayOnly => {
+                if let Some(turn) = &self.active_turn {
+                    return active_turn_text(&turn.peer_display, turn.read_only);
+                }
                 let shared = self.sessions.iter().filter(|s| s.shared.is_some()).count();
                 if shared == 0 {
                     format!("{name} is ready")
@@ -249,6 +264,8 @@ impl Presenter {
                     token: self.mint.mint(self.rev, &binding.label),
                 })
                 .collect(),
+            active_turn: self.active_turn.clone(),
+            allow_own_computer_actions: self.allow_own_computer_actions,
         }
     }
 
@@ -302,6 +319,12 @@ impl Presenter {
                 out.session_title = humane_label(&card.session_title, UNTITLED_SESSION);
                 out.text = card_text(&card.text);
                 out.draft = card.draft.as_deref().map(card_text);
+                out.peer_device = card
+                    .peer_device
+                    .as_deref()
+                    .map(|d| humane_label(d, ""))
+                    .filter(|d| !d.is_empty());
+                out.action_request = card.action_request.as_ref().map(humane_action_request);
                 out.risk_chips = merge_chips(
                     &card.risk_chips,
                     derived_risk_chips(card.why_held, card.intent, card.from_verified),
@@ -321,6 +344,18 @@ impl Presenter {
 
     fn tray_actions(&self) -> Vec<(&'static str, ActionStyle, Binding)> {
         let mut actions = Vec::new();
+        if let Some(turn) = &self.active_turn {
+            actions.push((
+                copy::CHOICE_STOP_TURN,
+                ActionStyle::Subtle,
+                Binding {
+                    label: format!("stop_turn|{}", turn.session),
+                    intent: ViewIntent::StopActiveTurn {
+                        session: turn.session.clone(),
+                    },
+                },
+            ));
+        }
         if !self.waiting.is_empty() {
             actions.push((
                 "Review requests",
@@ -359,6 +394,21 @@ impl Presenter {
             open_binding(Screen::Activity),
         ));
         if self.setup_ready() {
+            let next = !self.allow_own_computer_actions;
+            actions.push((
+                if next {
+                    copy::ACCOUNT_ALLOW_OWN_COMPUTERS
+                } else {
+                    copy::ACCOUNT_ASK_OWN_COMPUTERS
+                },
+                ActionStyle::Subtle,
+                Binding {
+                    label: format!("account_actions|{next}"),
+                    intent: ViewIntent::SetAccountActionPolicy {
+                        allow_own_computer_actions: next,
+                    },
+                },
+            ));
             actions.push((
                 "Open web dashboard",
                 ActionStyle::Subtle,
@@ -434,6 +484,9 @@ fn decision_slug(decision: OwnerDecision) -> &'static str {
         OwnerDecision::ApproveSharedFiles => "approve_shared_files",
         OwnerDecision::SendEditedReply => "send_edited_reply",
         OwnerDecision::Decline => "decline",
+        OwnerDecision::AllowActionOnce => "allow_action_once",
+        OwnerDecision::AllowActionForTurn => "allow_action_for_turn",
+        OwnerDecision::AllowActionForSession => "allow_action_for_session",
     }
 }
 
@@ -461,6 +514,30 @@ fn card_choices(card: &ApprovalCard) -> Vec<(&'static str, ActionStyle, Binding)
         ActionStyle::Primary
     };
     let mut choices = Vec::new();
+    if card.action_request.is_some() {
+        // Floating decision card for a live action escalation: Allow continues the same turn.
+        choices.push((
+            copy::CHOICE_ALLOW,
+            ActionStyle::Primary,
+            decide(card, OwnerDecision::AllowActionForTurn, None),
+        ));
+        choices.push((
+            copy::CHOICE_ALLOW_ONCE,
+            ActionStyle::Secondary,
+            decide(card, OwnerDecision::AllowActionOnce, None),
+        ));
+        choices.push((
+            copy::CHOICE_ALLOW_SESSION,
+            ActionStyle::Subtle,
+            decide(card, OwnerDecision::AllowActionForSession, None),
+        ));
+        choices.push((
+            copy::CHOICE_DECLINE,
+            ActionStyle::Danger,
+            decide(card, OwnerDecision::Decline, None),
+        ));
+        return choices;
+    }
     if card.draft.is_some() {
         // Pass `edited_reply: None` so the engine re-validates and sends the full un-truncated
         // raw draft (never the 2,000-char truncated / `[REDACTED]` UI display preview).
@@ -543,9 +620,44 @@ fn humane_session(row: &SessionRow) -> SessionRow {
         key: row.key.clone(),
         title: humane_label(&row.title, UNTITLED_SESSION),
         runs_in: humane_label(&row.runs_in, UNKNOWN_HOST),
-        shared: row.shared.clone(),
+        shared: row.shared.as_ref().map(|s| SharedState {
+            connected_peers: s
+                .connected_peers
+                .iter()
+                .map(|p| humane_label(p, UNKNOWN_TEAMMATE))
+                .collect(),
+            ..s.clone()
+        }),
         wakes_by_itself: row.wakes_by_itself,
     }
+}
+
+fn humane_banner(banner: &ActiveTurnBanner) -> ActiveTurnBanner {
+    ActiveTurnBanner {
+        session: banner.session.clone(),
+        peer_display: humane_label(&banner.peer_display, UNKNOWN_TEAMMATE),
+        read_only: banner.read_only,
+        started_at: banner.started_at,
+    }
+}
+
+fn humane_action_request(view: &ActionRequestView) -> ActionRequestView {
+    ActionRequestView {
+        verb: humane_label(&view.verb, "do"),
+        summary: humane_label(&view.summary, "Change something in your workspace"),
+        target: view.target.as_deref().map(truncate_plain),
+        command_preview: view.command_preview.as_deref().map(truncate_plain),
+        wait_deadline_ms: view.wait_deadline_ms,
+    }
+}
+
+/// Paths and command previews are quoted data: controls stripped and length capped, but never
+/// scrubbed of identifier-looking words (a file name is what the human must see).
+fn truncate_plain(raw: &str) -> String {
+    copy::truncate_chars(
+        copy::strip_controls(raw, false).trim(),
+        copy::MAX_LABEL_CHARS * 2,
+    )
 }
 
 fn humane_activity(item: &ActivityItem) -> ActivityItem {
@@ -587,6 +699,8 @@ mod tests {
             draft: None,
             choices: Vec::new(),
             received_at: Timestamp(1_765_000_000_000 + u64::from(n)),
+            peer_device: None,
+            action_request: None,
         }
     }
 
@@ -772,6 +886,126 @@ mod tests {
         };
         assert_eq!(view.items.len(), MAX_ACTIVITY_ITEMS);
         assert_eq!(view.items[0].at, Timestamp(MAX_ACTIVITY_ITEMS as u64 + 4));
+    }
+
+    #[test]
+    fn action_request_card_offers_allow_choices_and_resolves_tokens() {
+        let mut p = Presenter::new(Brand::CURRENT, [5u8; 32]);
+        let mut c = card(7, Intent::RequestAction, HoldReason::ActionEscalation);
+        c.peer_device = Some("office-pc".into());
+        c.action_request = Some(ActionRequestView {
+            verb: "edit".into(),
+            summary: "Edit `src/auth.rs`".into(),
+            target: Some("src/auth.rs".into()),
+            command_preview: None,
+            wait_deadline_ms: Some(Timestamp(1_765_000_025_000)),
+        });
+        p.reduce(&DomainEvent::HoldAdded(c.clone()));
+        let shown = tray(&p).waiting[0].clone();
+        let labels: Vec<&str> = shown.choices.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Allow", "Allow once", "Allow this session", "Decline"]
+        );
+        assert_eq!(shown.choices[0].style, ActionStyle::Primary);
+        assert_eq!(shown.peer_device.as_deref(), Some("office-pc"));
+        assert_eq!(
+            shown
+                .action_request
+                .as_ref()
+                .and_then(|a| a.target.as_deref()),
+            Some("src/auth.rs")
+        );
+        for (button, decision) in shown.choices.iter().zip([
+            OwnerDecision::AllowActionForTurn,
+            OwnerDecision::AllowActionOnce,
+            OwnerDecision::AllowActionForSession,
+            OwnerDecision::Decline,
+        ]) {
+            assert_eq!(
+                p.resolve_token(&button.token),
+                Some(ViewIntent::Decide {
+                    hold: c.hold.clone(),
+                    decision,
+                    edited_reply: None
+                })
+            );
+        }
+        assert!(shown.choices.iter().all(|b| !b.label.contains('\u{2014}')));
+    }
+
+    #[test]
+    fn active_turn_sets_tone_headline_and_stop_token() {
+        let mut p = Presenter::new(Brand::CURRENT, [6u8; 32]);
+        p.reduce(&DomainEvent::SetupUpdated(SetupView::Ready {
+            account: "Alice".into(),
+            server: "https://chat.example.com".into(),
+            device_fp: "4821".into(),
+        }));
+        p.reduce(&DomainEvent::ConnectionChanged {
+            state: ConnectionState::Connected,
+        });
+        let session = agentchat_protocol::SharedSessionId::from_timestamp_and_random(1, [4; 10]);
+        p.reduce(&DomainEvent::ActiveTurnChanged(Some(ActiveTurnBanner {
+            session: session.clone(),
+            peer_display: "Fitz (office-pc)".into(),
+            read_only: true,
+            started_at: Timestamp(1),
+        })));
+        let view = tray(&p);
+        assert_eq!(view.tone, Tone::Active);
+        assert_eq!(view.headline, "Answering Fitz (office-pc) · Read-only");
+        assert!(view.active_turn.is_some());
+        let stop = view
+            .actions
+            .iter()
+            .find(|a| a.label == "Stop")
+            .expect("stop action");
+        assert_eq!(
+            p.resolve_token(&stop.token),
+            Some(ViewIntent::StopActiveTurn { session })
+        );
+        // A waiting request still dominates the tone.
+        p.reduce(&DomainEvent::HoldAdded(card(
+            1,
+            Intent::Ask,
+            HoldReason::NoAnswer,
+        )));
+        assert_eq!(tray(&p).tone, Tone::NeedsAttention);
+        p.reduce(&DomainEvent::ActiveTurnChanged(None));
+        assert!(tray(&p).active_turn.is_none());
+    }
+
+    #[test]
+    fn account_action_policy_toggle_is_tokenized_and_off_by_default() {
+        let mut p = Presenter::new(Brand::CURRENT, [2u8; 32]);
+        p.reduce(&DomainEvent::SetupUpdated(SetupView::Ready {
+            account: "Alice".into(),
+            server: "https://chat.example.com".into(),
+            device_fp: "4821".into(),
+        }));
+        assert!(!tray(&p).allow_own_computer_actions);
+        let turn_on = tray(&p)
+            .actions
+            .into_iter()
+            .find(|a| a.label == copy::ACCOUNT_ALLOW_OWN_COMPUTERS)
+            .expect("toggle");
+        assert_eq!(
+            p.resolve_token(&turn_on.token),
+            Some(ViewIntent::SetAccountActionPolicy {
+                allow_own_computer_actions: true
+            })
+        );
+        p.reduce(&DomainEvent::AccountActionPolicyChanged {
+            allow_own_computer_actions: true,
+        });
+        assert!(tray(&p).allow_own_computer_actions);
+        assert!(
+            tray(&p)
+                .actions
+                .iter()
+                .any(|a| a.label == copy::ACCOUNT_ASK_OWN_COMPUTERS)
+        );
     }
 
     #[test]

@@ -19,6 +19,65 @@
       ],
       "type": "object"
     },
+    "ActionPolicy": {
+      "description": "`Ord` == privilege order (Law L8: remote widening requires local confirmation).\n\nOrthogonal to [`AnsweringMode`]: governs whether file edits and commands attempted during a\npeer-triggered live turn need a one-click owner decision.",
+      "oneOf": [
+        {
+          "const": "ask_before_actions",
+          "description": "Strict default (OFF account-wide): every action asks the owner once.",
+          "type": "string"
+        },
+        {
+          "const": "allow_own_computers",
+          "description": "Auto-allow workspace actions only from this participant's own, locally verified devices.",
+          "type": "string"
+        },
+        {
+          "const": "allow_everyone_here",
+          "description": "Per-session override: auto-allow workspace actions for anyone connected to the session.",
+          "type": "string"
+        }
+      ]
+    },
+    "ActionRequestView": {
+      "description": "Plain-English preview of a file edit or command a confined live turn wants to perform.",
+      "properties": {
+        "command_preview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verb": {
+          "type": "string"
+        },
+        "wait_deadline_ms": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When a live hook is waiting (Wait-or-Park), the moment it stops waiting."
+        }
+      },
+      "required": [
+        "verb",
+        "summary"
+      ],
+      "type": "object"
+    },
     "ActionStyle": {
       "enum": [
         "primary",
@@ -31,6 +90,30 @@
     "ActionToken": {
       "description": "HMAC(view_key, rev || target || intent) — rejects stale or forged UI clicks.",
       "type": "string"
+    },
+    "ActiveTurnBanner": {
+      "description": "Calm strip shown while an agent answers a live peer turn.",
+      "properties": {
+        "peer_display": {
+          "type": "string"
+        },
+        "read_only": {
+          "type": "boolean"
+        },
+        "session": {
+          "$ref": "#/$defs/SharedSessionId"
+        },
+        "started_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "session",
+        "peer_display",
+        "read_only",
+        "started_at"
+      ],
+      "type": "object"
     },
     "ActivityItem": {
       "properties": {
@@ -89,15 +172,34 @@
     },
     "AnsweringMode": {
       "description": "`Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).",
-      "enum": [
-        "ask_me_first",
-        "shared_context_only",
-        "read_only_side_helper"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "ask_me_first",
+            "shared_context_only",
+            "read_only_side_helper"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "live_read_only",
+          "description": "\"My open agent\": clean questions go straight to the live session under a verified,\nfail-closed read-only confinement lease (AUTO-LIVE-001). Kept LAST so `Ord` stays the\nprivilege order relied on by Law L8 widening checks and `RepoPolicy::max_mode` caps.",
+          "type": "string"
+        }
+      ]
     },
     "ApprovalCard": {
       "properties": {
+        "action_request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActionRequestView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "choices": {
           "items": {
             "$ref": "#/$defs/ActionButton"
@@ -121,6 +223,12 @@
         },
         "intent": {
           "$ref": "#/$defs/Intent"
+        },
+        "peer_device": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "received_at": {
           "$ref": "#/$defs/Timestamp"
@@ -187,17 +295,36 @@
       "type": "string"
     },
     "HoldReason": {
-      "enum": [
-        "intent_requires_owner",
-        "sensitive_content",
-        "needs_private_context",
-        "loop_breaker",
-        "draft_needs_review",
-        "ask_me_first_mode",
-        "paused",
-        "budget_exceeded"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "intent_requires_owner",
+            "sensitive_content",
+            "needs_private_context",
+            "loop_breaker",
+            "draft_needs_review",
+            "ask_me_first_mode",
+            "paused",
+            "budget_exceeded"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "live_confinement_unavailable",
+          "description": "Effective mode is `LiveReadOnly` but no verified proof-of-hook confinement is active.",
+          "type": "string"
+        },
+        {
+          "const": "action_escalation",
+          "description": "A confined live turn attempted a file edit or command that needs the owner.",
+          "type": "string"
+        },
+        {
+          "const": "no_answer",
+          "description": "A confined live turn ended (or timed out) without calling `reply`.",
+          "type": "string"
+        }
+      ]
     },
     "Intent": {
       "enum": [
@@ -375,10 +502,37 @@
     },
     "SharedState": {
       "properties": {
+        "action_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActionPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "active_grants": {
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "connected_peers": {
+          "default": [],
+          "description": "Plain-English connected peers (`\"Fitz · office-pc\"`), never raw identifiers.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "effective_action_policy": {
+          "$ref": "#/$defs/ActionPolicy",
+          "default": "ask_before_actions"
+        },
+        "is_grantee": {
+          "default": false,
+          "type": "boolean"
         },
         "mode": {
           "$ref": "#/$defs/AnsweringMode"
@@ -407,14 +561,23 @@
       "type": "integer"
     },
     "Tone": {
-      "enum": [
-        "idle",
-        "needs_attention",
-        "paused",
-        "offline",
-        "problem"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "idle",
+            "needs_attention",
+            "paused",
+            "offline",
+            "problem"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "active",
+          "description": "An agent is currently answering a live peer turn.",
+          "type": "string"
+        }
+      ]
     },
     "TrayView": {
       "properties": {
@@ -423,6 +586,21 @@
             "$ref": "#/$defs/ActionButton"
           },
           "type": "array"
+        },
+        "active_turn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActiveTurnBanner"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "allow_own_computer_actions": {
+          "default": false,
+          "type": "boolean"
         },
         "connection": {
           "$ref": "#/$defs/ConnectionState"

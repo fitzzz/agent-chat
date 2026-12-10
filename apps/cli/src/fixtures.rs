@@ -1,4 +1,4 @@
-//! `agentchat dev serve-fixtures`: a stand-in daemon that replays the 15 golden
+//! `agentchat dev serve-fixtures`: a stand-in daemon that replays the 17 golden
 //! `contracts/fixtures/view/*.json` snapshots over real local IPC, so Round-2 UI entries (and the
 //! tray) can be designed and demoed with zero daemon or server setup. Dispatched intents are
 //! printed, never acted on.
@@ -28,9 +28,10 @@ macro_rules! fixture {
 }
 
 /// The committed golden snapshots, embedded at build time.
-pub const FIXTURES: [(&str, &str); 15] = [
+pub const FIXTURES: [(&str, &str); 17] = [
     fixture!("activity-paused"),
     fixture!("activity-recent"),
+    fixture!("approvals-action-request"),
     fixture!("approvals-ask-with-draft"),
     fixture!("approvals-empty"),
     fixture!("approvals-risky-action"),
@@ -39,6 +40,7 @@ pub const FIXTURES: [(&str, &str); 15] = [
     fixture!("setup-confirm-in-browser"),
     fixture!("setup-enter-server"),
     fixture!("setup-ready"),
+    fixture!("tray-active-turn"),
     fixture!("tray-idle"),
     fixture!("tray-needs-you"),
     fixture!("tray-offline"),
@@ -271,10 +273,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_fifteen_fixtures_parse() {
+    fn all_seventeen_fixtures_parse() {
         let all = load().unwrap();
-        assert_eq!(all.len(), 15);
-        assert_eq!(index().len(), 15);
+        assert_eq!(all.len(), 17);
+        assert_eq!(index().len(), 17);
     }
 
     #[tokio::test]

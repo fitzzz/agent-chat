@@ -28,7 +28,8 @@ use agentchat_platform_api::{
 
 pub use crate::caps::headless_capabilities;
 pub use crate::desktop::{
-    BrowserSurfaceLauncher, HeadlessLifecycle, NoPresence, UnsupportedNotifier, UnsupportedTray,
+    BrowserSurfaceLauncher, HeadlessLifecycle, NoPanel, NoPresence, UnsupportedNotifier,
+    UnsupportedTray,
 };
 pub use crate::entropy::{fill_random, random_32, to_hex};
 pub use crate::inspector::SysinfoInspector;
@@ -159,6 +160,7 @@ impl HeadlessPlatform {
             notifier: Arc::new(UnsupportedNotifier),
             surfaces: Arc::new(BrowserSurfaceLauncher),
             lifecycle: Arc::new(HeadlessLifecycle),
+            panel: Arc::new(NoPanel),
         }
     }
 }

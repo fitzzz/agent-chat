@@ -195,6 +195,8 @@ impl Engine {
             draft: draft_display,
             choices: Vec::new(),
             received_at: h.received_at,
+            peer_device: self.peer_device_label(&h.from).await,
+            action_request: None,
         };
         HoldEntry {
             held,
@@ -285,6 +287,9 @@ impl Engine {
                 "only a local human surface can decide a hold".to_string(),
             ));
         }
+        if self.state().action_holds.contains_key(hold) {
+            return self.decide_action(caller, hold, decision).await;
+        }
         let entry = self
             .state()
             .holds
@@ -301,7 +306,14 @@ impl Engine {
                 EngineError::Forbidden("confirm code mismatch".to_string()),
             );
         }
-        if decision == OwnerDecision::ApproveLive {
+        let live_release = matches!(
+            decision,
+            OwnerDecision::ApproveLive
+                | OwnerDecision::AllowActionOnce
+                | OwnerDecision::AllowActionForTurn
+                | OwnerDecision::AllowActionForSession
+        );
+        if live_release {
             // Serialize overlapping live approvals per endpoint BEFORE verifying presence or
             // taking the hold so the hold stays intact if another tainted turn is still active.
             if let Some(session_id) = &entry.session
@@ -318,7 +330,11 @@ impl Engine {
                 );
             }
             let presence = &self.inner.platform.presence;
-            if presence.available().await {
+            // AUTO-LIVE-001 polkit rule: a per-request approval clicked on an authenticated
+            // local desktop surface never asks for user presence; standing widenings
+            // ("Allow this session") and CLI approvals still do.
+            let needs_presence = !(caller.kind.is_human_surface() && decision.is_per_request());
+            if needs_presence && presence.available().await {
                 match presence
                     .verify("Approve a teammate's request in your live session")
                     .await
@@ -444,10 +460,25 @@ impl Engine {
                 self.dispatch_answer(delivery, opened, mode).await;
                 DecideOutcome::Answering { mode }
             }
-            OwnerDecision::ApproveLive => {
-                let Some(delivery) = release(held, OwnerDecision::ApproveLive, now) else {
+            OwnerDecision::ApproveLive
+            | OwnerDecision::AllowActionOnce
+            | OwnerDecision::AllowActionForTurn
+            | OwnerDecision::AllowActionForSession => {
+                let Some(delivery) = release(held, decision, now) else {
                     return Err(EngineError::Internal("release refused".to_string()));
                 };
+                if decision == OwnerDecision::AllowActionForSession
+                    && let Some(s) = &session
+                {
+                    let _ = self
+                        .inner
+                        .store
+                        .set_session_action_policy(
+                            s,
+                            Some(agentchat_protocol::ActionPolicy::AllowEveryoneHere),
+                        )
+                        .await;
+                }
                 self.approve_live(delivery, session.as_ref()).await?
             }
         };
@@ -530,11 +561,14 @@ impl Engine {
                     intent,
                     framed_text: frame_for_model(d, &from_display, trust_label),
                     received_at: now,
+                    turns_remaining: None,
                 },
                 is_note: false,
                 lease: None,
                 nudged: false,
                 last_ring_floor: false,
+                live_capability: None,
+                peer: Some(d.from.clone()),
             });
         }
         self.persist_leases().await;

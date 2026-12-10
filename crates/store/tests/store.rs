@@ -82,6 +82,7 @@ fn body(text: &str) -> EnvelopeBody {
             intent: Intent::Ask,
             text: text.to_owned(),
             refs: Vec::new(),
+            turn_budget: None,
         }),
     }
 }
@@ -126,6 +127,8 @@ fn session(id_seed: u8, title: &str) -> SharedSessionRecord {
         shared_paths: vec!["src/".into()],
         repo_root: None,
         stopped: false,
+        action_policy: None,
+        is_grantee: false,
     }
 }
 
@@ -139,6 +142,7 @@ fn grant_for(session: &SharedSessionId, seed: u8) -> GrantSnapshot {
         expires_at: None,
         revoked: false,
         muted: false,
+        action_policy: None,
     }
 }
 
@@ -359,6 +363,7 @@ async fn at_rest_encryption_leaves_no_plaintext_in_db_or_wal_bytes() {
             owner_display: "Owner".into(),
             title: canaries[7].into(),
             created_at: NOW,
+            peer_device_name: String::new(),
         })
         .await
         .unwrap();
@@ -781,6 +786,7 @@ async fn sessions_grants_mode_changes_and_shares_roundtrip() {
         owner_display: "Fitz".into(),
         title: "billing-api".into(),
         created_at: NOW,
+        peer_device_name: String::new(),
     };
     store.put_received_share(&share).await.unwrap();
     store.put_received_share(&share).await.unwrap();

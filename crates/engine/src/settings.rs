@@ -44,6 +44,13 @@ struct AllowIntentPayload {
     intent: Intent,
 }
 
+#[derive(Debug, Deserialize)]
+struct SessionActionPolicyPayload {
+    session: SharedSessionId,
+    #[serde(alias = "policy", alias = "to", default)]
+    action_policy: Option<agentchat_protocol::ActionPolicy>,
+}
+
 /// Validates and normalizes a team server URL.
 ///
 /// Allows `https://` for any valid host, and `http://` ONLY for exact loopback hosts
@@ -377,6 +384,9 @@ impl Engine {
                 continue;
             }
             match server_map.get(&local.id) {
+                // Grantee-side paired sessions are registered best effort; a server that does
+                // not list them must never stop a working peer-to-peer tunnel.
+                None if local.is_grantee => {}
                 Some(&server_mode) => {
                     let has_unflushed_local_mode =
                         self.state().dirty_session_modes.contains_key(&local.id);
@@ -487,6 +497,76 @@ impl Engine {
                         );
                     }
                 }
+                SettingRequestKind::EnableOwnComputerActions => {
+                    if self.state().allow_own_computer_actions {
+                        let _ = self
+                            .inner
+                            .directory
+                            .ack_setting_request(&req.id, true)
+                            .await;
+                        continue;
+                    }
+                    self.queue_setting(
+                        &req.id,
+                        PendingSetting::EnableOwnComputerActions,
+                        "Web request: let your other computers make changes without asking"
+                            .to_string(),
+                    );
+                }
+                SettingRequestKind::SetSessionActionPolicy => {
+                    let Ok(payload) =
+                        serde_json::from_value::<SessionActionPolicyPayload>(req.payload.clone())
+                    else {
+                        let _ = self
+                            .inner
+                            .directory
+                            .ack_setting_request(&req.id, false)
+                            .await;
+                        continue;
+                    };
+                    let Some(session) = self
+                        .session_record(&payload.session)
+                        .await
+                        .ok()
+                        .filter(|s| !s.stopped)
+                    else {
+                        let _ = self
+                            .inner
+                            .directory
+                            .ack_setting_request(&req.id, false)
+                            .await;
+                        continue;
+                    };
+                    let before = self.effective_action_policy(&session);
+                    let after = payload
+                        .action_policy
+                        .unwrap_or_else(|| self.account_action_policy());
+                    if after <= before {
+                        let system = Caller::human(ClientKind::Shell);
+                        let ok = self
+                            .set_session_action_policy(
+                                &system,
+                                &payload.session,
+                                payload.action_policy,
+                                ChangeOrigin::Web,
+                            )
+                            .await
+                            .is_ok();
+                        let _ = self.inner.directory.ack_setting_request(&req.id, ok).await;
+                    } else {
+                        self.queue_setting(
+                            &req.id,
+                            PendingSetting::SetSessionActionPolicy {
+                                session: payload.session,
+                                policy: payload.action_policy,
+                            },
+                            format!(
+                                "Web request: let teammates' agents make changes in {}",
+                                session.title
+                            ),
+                        );
+                    }
+                }
                 SettingRequestKind::AllowIntent => {
                     let Ok(payload) =
                         serde_json::from_value::<AllowIntentPayload>(req.payload.clone())
@@ -563,6 +643,14 @@ impl Engine {
                     .map(|_| ()),
                 PendingSetting::AllowIntent { session, intent } => self
                     .allow_intent(caller, &session, intent)
+                    .await
+                    .map(|_| ()),
+                PendingSetting::EnableOwnComputerActions => self
+                    .set_account_action_policy(caller, true, ChangeOrigin::Local)
+                    .await
+                    .map(|_| ()),
+                PendingSetting::SetSessionActionPolicy { session, policy } => self
+                    .set_session_action_policy(caller, &session, policy, ChangeOrigin::Local)
                     .await
                     .map(|_| ()),
             }
@@ -658,6 +746,30 @@ impl Engine {
             ViewIntent::OpenWeb { path } => {
                 let base = self.state().server_url.clone().unwrap_or_default();
                 Ok(serde_json::json!({ "url": format!("{}{}", base.trim_end_matches('/'), path) }))
+            }
+            ViewIntent::SetSessionActionPolicy { session, policy } => {
+                let effective = self
+                    .set_session_action_policy(caller, &session, policy, ChangeOrigin::Local)
+                    .await?;
+                serde_json::to_value(effective).map_err(|e| EngineError::Internal(e.to_string()))
+            }
+            ViewIntent::SetAccountActionPolicy {
+                allow_own_computer_actions,
+            } => self
+                .set_account_action_policy(caller, allow_own_computer_actions, ChangeOrigin::Local)
+                .await
+                .map(Value::Bool),
+            ViewIntent::ConnectShareUrl { url } => {
+                if !caller.is_local_human() {
+                    return Err(EngineError::Forbidden(
+                        "connecting from a view needs a local human".to_string(),
+                    ));
+                }
+                let result = self.connect_share(caller, &url).await?;
+                serde_json::to_value(result).map_err(|e| EngineError::Internal(e.to_string()))
+            }
+            ViewIntent::StopActiveTurn { session } => {
+                self.stop_active_turn(caller, &session).await.map(|()| ok)
             }
         }
     }

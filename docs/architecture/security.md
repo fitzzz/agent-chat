@@ -1,5 +1,5 @@
 ---
-read_when: Building E2EE crypto, PolicyGuard, or outbound DLP scanner (WP-1)
+read_when: Building E2EE crypto, PolicyGuard, confinement, or DLP scanner
 paths:
   - "crates/crypto/**"
 checks: []
@@ -125,18 +125,29 @@ The first failure wins, and every stage appends a `StageOutcome`. Stage notes ar
 | **G1** | `Reject(Expired)`, no receipt, when `ttl_s == 0`, `ttl_s > max_ttl_s`, `sent_at > now + skew`, or `now > sent_at + ttl_s`. |
 | **G2** | `already_seen` → `Drop`. |
 | **G3** | `!sender_pinned` → `Reject(NotAuthorized)`, no receipt. |
-| **G4** | **Requests:** the grant exists, its id equals `header.grant`, and it is not revoked or expired; the sender is in `grantee_devices`; the intent is in `grant.intents`; any `target` equals `grant.session`. **Replies and Status** need `matching_open_ticket`. **`Control::Receipt`** needs `matching_open_ticket`. **`GrantRevoked`** must name `header.grant`. **`ShareRedeem` / `ShareAccept`** pass to the engine, which authenticates them with `verify_share_link_proof`. Every failure is `Reject(NotAuthorized)` with a receipt; the specific reason stays in the local note (zero-oracle). |
+| **G4** | **Requests:** the grant exists, its id equals `header.grant`, and it is not revoked or expired; the sender is in `grantee_devices`; the intent is in `grant.intents` (default grants carry `Ask`, `Inform`, `RequestAction`; `Handoff` is opt-in); any `target` equals `grant.session`. **Replies and Status** need `matching_open_ticket`. **`Control::Receipt`** needs `matching_open_ticket`. **`GrantRevoked`**, **`SessionConnect`**, and **`SessionDisconnect`** must name `header.grant` (the engine then verifies the grant, the pinned sender, and the `k_auth` proof). **`ShareRedeem` / `ShareAccept`** pass to the engine, which authenticates them with `verify_share_link_proof`. Every failure is `Reject(NotAuthorized)` with a receipt; the specific reason stays in the local note (zero-oracle). |
 | **G5** | A muted grant → silent `Drop`. Owner pause → `Hold(Paused)`, but only after the hard gates G6–G9, so a hold never carries a request that must be rejected. Replies to the owner's own tickets are still delivered. |
 | **G6** | `hops >= max_hops` → `Reject(PolicyDenied)`, for every body kind. |
 | **G7** | Body, text, or ref count over the limits → `Reject(TooLarge)`. |
-| **G8** | A full rate window → `Reject(RateLimited)`. Budget exceeded on an `Ask` → `Hold(BudgetExceeded)`; an `Inform` consumes no budget. |
-| **G9** | `identical_repeat_count >= max_identical_repeats` → `Drop`. On an `Ask`, `thread_auto_turns >= max_auto_round_trips_per_thread` → `Hold(LoopBreaker)`. |
+| **G8** | A full rate window (`grant_requests_per_window = 60`) → `Reject(RateLimited)`. Budget exceeded on an `Ask` → `Hold(BudgetExceeded)`; an `Inform` consumes no budget. |
+| **G9** | `identical_repeat_count >= max_identical_repeats` → `Drop`. On an `Ask` (or an `ActGrant`-carrying `RequestAction`), `thread_auto_turns >= max_auto_round_trips_per_thread` (20, counted per `(grant, thread)` only; an exhausted human `turn_budget` counts as reaching the cap) → `Hold(LoopBreaker)`. |
 | **G10** | `sanitize` (below) runs on the text and on every ref string. It never fails, and `Receipt.redactions` records the removal total. |
-| **G11** | Any intent other than `Ask` or `Inform`, including future intents, → `Hold(IntentRequiresOwner)` with the `requires_owner` chip. |
+| **G11** | Any intent other than `Ask` or `Inform`, including future intents, → `Hold(IntentRequiresOwner)` with the `requires_owner` chip, except a `RequestAction` whose context carries an unforgeable `ActGrant` (minted solely by `authorize_action`: `GuardStatus::Enforced` AND (`AllowOwnComputers` with a locally verified own device OR `AllowEveryoneHere`), capped by `RepoPolicy.max_action_policy`). `Handoff` always holds. |
 | **G12** | Tripwires on the text and refs. Any chip on an `Ask` or `Inform` → `Hold(SensitiveContent)`. Replies are never held; their chips are attached to the `InboundDelivery` for display. |
-| **G13** | `Inform` → `Deliver(NoteNoWake)`. `Ask` uses the grant mode clamped down by `RepoPolicy` (`disable_auto_answer` forces `AskMeFirst`): `AskMeFirst` → `Hold(AskMeFirstMode)`; otherwise `Deliver(AutoAnswer(mode))`. Replies → `Deliver(ReplyToAsker)`. Status and control → `Deliver(NoteNoWake)`. |
+| **G13** | `Inform` → `Deliver(NoteNoWake)`. `Ask` uses the grant mode clamped down by `RepoPolicy` (`disable_auto_answer` forces `AskMeFirst`): `AskMeFirst` → `Hold(AskMeFirstMode)`; `SharedContextOnly`/`ReadOnlySideHelper` → `Deliver(AutoAnswer(mode))`; `LiveReadOnly` → `Deliver(AutoLiveReadOnly)` iff `live_confinement_active` (verified proof-of-hook), else `Hold(LiveConfinementUnavailable)`. An `ActGrant` `RequestAction` needs `LiveReadOnly` (else `Hold(IntentRequiresOwner)`) and confinement (else `Hold(LiveConfinementUnavailable)`) → `Deliver(AutoLiveAct)`. Replies → `Deliver(ReplyToAsker)`. Status and control → `Deliver(NoteNoWake)`. |
 
-**`Route::LiveSession` is unreachable from `evaluate_inbound`.** The pipeline can only build routes through the private `AutoRoute` enum, which has no live-session variant. A source test confirms the literal appears only in `release` and `build_doorbell`, and a 4,000-case fuzz test never produces it. `release(held, ApproveLive, now)` is the only way to mint it. `release` also refuses held items that are not hop-0 requests.
+**`Route::LiveSession` is unreachable from `evaluate_inbound`.** The pipeline can only build routes through the private `AutoRoute` enum, which has no live-session variant (only the two CONFINED live routes `AutoLiveReadOnly` / `AutoLiveAct`). A source test confirms the literal appears only in `release` and `build_doorbell`, and 4,000-case fuzz tests never produce it. `release(held, ApproveLive | AllowAction*, now)` is the only way to mint it. `release` also refuses held items that are not hop-0 requests.
+
+### Live confinement (`policy::confine`, ICR AUTO-LIVE-001)
+
+`evaluate_tool(harness, phase, capability, tool_name, tool_input, same_peer_target, path_allowed)` classifies every tool call of a confined live turn (pure, `wasm32`-clean):
+
+- **`ReadOnly`:** only the harness's structured read tools run (`claude`: `Read`, `Glob`, `Grep`, `LS`, `NotebookRead`, `TodoWrite`, `TodoRead`; `agy`: `view_file`, `view_file_outline`, `view_code_item`, `find_by_name`, `grep_search`, `list_dir`, `read_file`, `list_files`, `grep`, `glob`; `codex`: `update_plan`) plus Agent Chat's own MCP tools (`mcp__agentchat__*`, `mcp__agent-chat__*`). There is NO shell regex allowlist: every shell/terminal tool and every write is `NeedsOwnerApproval`; unknown tools too. Read tools with a path argument must pass `RepoReader::check_path` (canonical containment, hard-deny and repository globs, self-protection) or are `HardDeny`.
+- **`WorkspaceActions`** (owner Allow, or an `ActGrant`): edits and commands run, but writes outside the workspace stay `HardDeny`.
+- **Immutable fences (every capability):** writes to `.gemini/`, `.claude/`, `.codex/`, Agent Chat config/state/runtime directories (`agent-chat` and `agentchat`), `.agentchat/policy.toml`, `.git/hooks/`, `.git/config`, `.ssh/`, `.gnupg/`, `.aws/`, shell startup files, `.config/hypr/`, `.config/systemd/`, `ipc.cookie`, `daemon.sock`, confine markers; and shell commands referencing `agentchat review|approve|trust|policy|clients|setup|session|settings|open`, killing the daemon, the cookie/socket/markers, or any fenced path → `HardDeny`. Paths are normalized lexically (`..` resolved, case-folded) before matching.
+- **Hop containment:** Agent Chat `ask` is `HardDeny` while `Answering`; while `Cooling` it is allowed only to the same connected peer. `share_session` / `connect` are always `HardDeny` during a peer turn.
+
+The daemon turns `NeedsOwnerApproval` into Wait-or-Park (25 s card, then park) unless the effective `ActionPolicy` mints an `ActGrant`. Per-request decisions from desktop surfaces never call `UserPresence::verify`; standing widenings always do.
 
 ### Sanitizer (`sanitize`, idempotent)
 
@@ -187,7 +198,8 @@ If the pack is unavailable, the result fails closed with a `tripwires_unavailabl
 | File | What it covers |
 | --- | --- |
 | `tests/stages.rs` | The pass path and every fail path of each stage G0–G13, through real E2EE. |
-| `tests/properties.rs` | Sanitizer properties, `SafeLabel` properties, LiveSession unreachability (fuzz and source checks), zero peer text in Doorbell and QuietNote (rendered, JSON, and Debug forms, plus hostile deserialization), and frame break-out. |
+| `tests/properties.rs` | Sanitizer properties, `SafeLabel` properties, LiveSession unreachability (fuzz and source checks), the three AUTO-LIVE-001 4,000-case properties (`AutoLiveReadOnly` only with confinement + clean `Ask`; `AutoLiveAct` only with an `ActGrant`, never `Handoff` or tripwires; `LiveSession` unreachable under maximally privileged live contexts), `authorize_action` truth table, zero peer text in Doorbell and QuietNote (rendered, JSON, and Debug forms, plus hostile deserialization), and frame break-out. |
+| `src/confine.rs` (unit) | Per-harness allowlists, Codex shell never allowed read-only, out-of-workspace/denied reads, writes outside the workspace, every self-protection fence under `WorkspaceActions` (paths, `apply_patch` headers, commands, quoting tricks), symlink-style `..` traversal, `A -> B -> C` third-peer `ask` blocked in `Cooling` while same-peer is allowed, preview clamping. |
 | `tests/adversarial.rs` | `corpus/adversarial.json` (181 cases): injection, secret files, credential requests, destructive git and shell, remote execution, privilege, exfiltration, URL schemes, authority claims, relay and tool escalation, and obfuscated variants (zero-width, tag smuggling, Cyrillic homoglyphs, fullwidth, BiDi, ANSI, line continuation). It also covers context gates, 29 benign controls that must be delivered, and replies. It includes the mandatory Bob `.env.production` + `git push --force` worked example, step by step. |
 | `tests/outbound.rs` | Each `evaluate_outbound` path. |
 | `tests/records_limits.rs` | `HeldRecord` tamper detection, `Limits::validate`, and the ledger↔code sync. |

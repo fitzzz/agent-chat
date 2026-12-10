@@ -63,6 +63,7 @@ async fn law_l6_channel_and_hook_rewake_return_zero_items_even_with_hostile_peer
                 thread: None,
                 refs: vec![],
                 wait_s: Some(0),
+                turn_budget: None,
             },
         )
         .await
@@ -131,6 +132,7 @@ async fn law_l6_channel_and_hook_rewake_return_zero_items_even_with_hostile_peer
                 thread: None,
                 refs: vec![],
                 wait_s: Some(0),
+                turn_budget: None,
             },
         )
         .await
@@ -203,6 +205,7 @@ async fn leased_inbox_survives_disconnect_before_ack_and_commits_on_ack() {
                 thread: None,
                 refs: vec![],
                 wait_s: Some(0),
+                turn_budget: None,
             },
         )
         .await
@@ -322,6 +325,7 @@ async fn lease_scoped_drain_and_busy_wait_during_tainted_turn() {
                 thread: None,
                 refs: vec![],
                 wait_s: Some(0),
+                turn_budget: None,
             },
         )
         .await
@@ -359,6 +363,7 @@ async fn lease_scoped_drain_and_busy_wait_during_tainted_turn() {
                 thread: None,
                 refs: vec![],
                 wait_s: Some(0),
+                turn_budget: None,
             },
         )
         .await
@@ -440,6 +445,7 @@ async fn encrypted_inbox_persists_across_engine_restart() {
                 thread: None,
                 refs: vec![],
                 wait_s: Some(0),
+                turn_budget: None,
             },
         )
         .await
@@ -540,6 +546,7 @@ async fn stop_nudge_fires_once_for_pull_floor_and_never_during_active_lease() {
                 thread: None,
                 refs: vec![],
                 wait_s: Some(0),
+                turn_budget: None,
             },
         )
         .await
@@ -630,6 +637,7 @@ async fn end_to_end_two_daemon_live_mcp_round_trip_and_ipc_disconnect_release() 
                 thread: None,
                 refs: vec![],
                 wait_s: Some(0),
+                turn_budget: None,
             },
         )
         .await

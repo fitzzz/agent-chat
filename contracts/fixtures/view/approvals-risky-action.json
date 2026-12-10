@@ -39,7 +39,8 @@
             "token": "v1.6.c99cf189a133cfe4240645cb1df46388"
           }
         ],
-        "received_at": 1796807520000
+        "received_at": 1796807520000,
+        "peer_device": "bob-laptop"
       },
       {
         "hold": "hd_01M9D0FWM0081040G2081040G2",

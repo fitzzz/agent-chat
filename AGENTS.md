@@ -31,23 +31,24 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | Reviewing the completed build report, verification status, security triage, or UI handoff | [docs/architecture/BUILD-REPORT.md](docs/architecture/BUILD-REPORT.md) |
 | Consolidating, scaffolding, implementing, or reviewing the agent-chat Rust monorepo | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
 | Checking mechanical rules A1-A14, clippy allowlist, or arch.toml/deny.toml lock hash | [docs/architecture/boundaries.md](docs/architecture/boundaries.md) |
-| Implementing connectors, SessionGraph dedupe, compat feeds, or $0 MockModel tests (WP-4) | [docs/architecture/connectors.md](docs/architecture/connectors.md) |
-| Proposing ICRs or updating frozen Ring 0/1 contracts and schemas | [docs/architecture/contracts.md](docs/architecture/contracts.md) |
-| Implementing the ports-only daemon engine, IPC server, or dual answering modes (WP-3) | [docs/architecture/engine.md](docs/architecture/engine.md) |
+| Implementing connectors, SessionGraph, compat feeds, or hooks | [docs/architecture/connectors.md](docs/architecture/connectors.md) |
+| Proposing ICRs or updating Ring 0/1 contracts and schemas | [docs/architecture/contracts.md](docs/architecture/contracts.md) |
+| Implementing the daemon engine, IPC, live turns, or answering | [docs/architecture/engine.md](docs/architecture/engine.md) |
 | Reviewing AUDIT-001 Ring 0/1 additions (sync, prune, doctor) | [docs/architecture/icr/AUDIT-001.md](docs/architecture/icr/AUDIT-001.md) |
+| Reviewing ICR AUTO-LIVE-001 | [docs/architecture/icr/AUTO-LIVE-001.md](docs/architecture/icr/AUTO-LIVE-001.md) |
 | Reviewing Ring 0/1 contract additions for live cross-client 2-way MCP wakeup | [docs/architecture/icr/LIVE-001-live-mcp-wakeup.md](docs/architecture/icr/LIVE-001-live-mcp-wakeup.md) |
 | Building platform crates, Omarchy tray/notifications, or local binaries (WP-5) | [docs/architecture/platform.md](docs/architecture/platform.md) |
-| Building E2EE crypto, PolicyGuard, or outbound DLP scanner (WP-1) | [docs/architecture/security.md](docs/architecture/security.md) |
+| Building E2EE crypto, PolicyGuard, confinement, or DLP scanner | [docs/architecture/security.md](docs/architecture/security.md) |
 | Implementing the Laravel Rust web control plane, directory, or ciphertext relay (WP-6) | [docs/architecture/server.md](docs/architecture/server.md) |
-| Building SQLite store, iroh LAN, WS/SSE relay, or HybridRouter (WP-2) | [docs/architecture/transport.md](docs/architecture/transport.md) |
+| Building SQLite store, iroh LAN, WS/SSE relay, or HybridRouter | [docs/architecture/transport.md](docs/architecture/transport.md) |
 | Implementing presenter reducers, shell IPC view loop, or Round-2 UI fixtures (WP-5) | [docs/architecture/views.md](docs/architecture/views.md) |
 | Prioritizing work or updating Linux/macOS/Windows capability status | [docs/capabilities/matrix.md](docs/capabilities/matrix.md) |
 | Auditing open/closed loops or reserved human-authority decisions | [docs/operations/human-in-the-loop.md](docs/operations/human-in-the-loop.md) |
 | Diagnosing failing verification gates, ownership checks, or CI | [docs/operations/verification.md](docs/operations/verification.md) |
 | Checking locked human requirements and strict provenance boundaries | [docs/product/vision-and-preferences.md](docs/product/vision-and-preferences.md) |
-| Designing modules, adding dependencies, or checking architectural Laws L1-L12 | [docs/rules/architecture.md](docs/rules/architecture.md) |
-| Checking derived protocol/policy numeric limits (WP-1) | [docs/rules/limits.md](docs/rules/limits.md) |
-| Introducing domain terms, naming crates/APIs, or checking brand.toml tokens | [docs/rules/naming.md](docs/rules/naming.md) |
+| Designing modules, adding dependencies, or checking Laws L1-L12 | [docs/rules/architecture.md](docs/rules/architecture.md) |
+| Checking derived protocol/policy numeric limits | [docs/rules/limits.md](docs/rules/limits.md) |
+| Introducing domain terms, naming crates/APIs, or brand.toml tokens | [docs/rules/naming.md](docs/rules/naming.md) |
 
 ### By the path you are editing
 

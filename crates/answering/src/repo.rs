@@ -8,8 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use agentchat_policy::confine::is_self_protected_path;
 use agentchat_ports::{AnswerError, GrepMatch, RepoFile, RepoReader};
-use agentchat_protocol::{AnsweringMode, RepoPolicy};
+use agentchat_protocol::{ActionPolicy, AnsweringMode, RepoPolicy};
 use agentchat_scanner::{PathPolicy, Scanner};
 use async_trait::async_trait;
 
@@ -92,6 +93,7 @@ fn fail_closed_policy() -> RepoPolicy {
         max_mode: Some(AnsweringMode::AskMeFirst),
         disable_auto_answer: true,
         extra_denied_globs: vec!["**".to_string()],
+        max_action_policy: Some(ActionPolicy::AskBeforeActions),
     }
 }
 
@@ -116,9 +118,28 @@ pub fn parse_repo_policy_strict(text: &str) -> Result<RepoPolicy, AnswerError> {
                     "ask_me_first" => Some(AnsweringMode::AskMeFirst),
                     "shared_context_only" => Some(AnsweringMode::SharedContextOnly),
                     "read_only_side_helper" => Some(AnsweringMode::ReadOnlySideHelper),
+                    "live_read_only" => Some(AnsweringMode::LiveReadOnly),
                     other => {
                         return Err(AnswerError::PathDenied(format!(
                             "invalid .agentchat/policy.toml: unknown `max_mode` `{other}`"
+                        )));
+                    }
+                };
+            }
+            "max_action_policy" => {
+                let Some(raw) = value.as_str() else {
+                    return Err(AnswerError::PathDenied(
+                        "invalid .agentchat/policy.toml: `max_action_policy` must be a string"
+                            .to_string(),
+                    ));
+                };
+                policy.max_action_policy = match raw {
+                    "ask_before_actions" => Some(ActionPolicy::AskBeforeActions),
+                    "allow_own_computers" => Some(ActionPolicy::AllowOwnComputers),
+                    "allow_everyone_here" => Some(ActionPolicy::AllowEveryoneHere),
+                    other => {
+                        return Err(AnswerError::PathDenied(format!(
+                            "invalid .agentchat/policy.toml: unknown `max_action_policy` `{other}`"
                         )));
                     }
                 };
@@ -285,6 +306,79 @@ impl FsRepoInner {
             return Err(AnswerError::PathDenied(format!("file too large: {rel}")));
         }
         Ok((rel, canonical, file, meta.len()))
+    }
+
+    /// Confinement path gate for live turns (`RepoReader::check_path`): the target (absolute or
+    /// root-relative, existing or about to be created) must canonicalize INSIDE the repository
+    /// root, must not hit a hard-deny or `.agentchat/policy.toml` glob, and must not be a
+    /// self-protected location. Unlike `open_checked` it does not require git tracking or a
+    /// shared root (the live agent works in its own workspace), and it never reads content.
+    fn check_path(&self, raw: &str) -> bool {
+        let raw = raw.trim();
+        if raw.is_empty()
+            || raw.contains('\0')
+            || raw.starts_with('~')
+            || raw.starts_with('$')
+            || raw.starts_with("%")
+            || is_self_protected_path(raw)
+        {
+            return false;
+        }
+        let candidate = {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.root.join(p)
+            }
+        };
+        // Canonicalize the deepest existing ancestor (resolving symlinks), then re-append the
+        // not-yet-existing tail, which may not contain `..` or rooted components.
+        let mut existing = candidate.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let canonical_base = loop {
+            match existing.canonicalize() {
+                Ok(c) => break c,
+                Err(_) => {
+                    let Some(name) = existing.file_name() else {
+                        return false;
+                    };
+                    tail.push(name.to_os_string());
+                    let Some(parent) = existing.parent() else {
+                        return false;
+                    };
+                    existing = parent;
+                }
+            }
+        };
+        if tail.iter().any(|t| t == ".." || t == "." || t.is_empty()) {
+            return false;
+        }
+        let mut full = canonical_base;
+        for part in tail.iter().rev() {
+            full.push(part);
+        }
+        let Ok(stripped) = full.strip_prefix(&self.root) else {
+            return false;
+        };
+        let mut parts = Vec::new();
+        for comp in stripped.components() {
+            match comp {
+                Component::Normal(part) => match part.to_str() {
+                    Some(s) => parts.push(s),
+                    None => return false,
+                },
+                _ => return false,
+            }
+        }
+        let rel = parts.join("/");
+        if rel.is_empty() {
+            // The workspace root itself (e.g. `LS .`): allowed for listing.
+            return true;
+        }
+        !(self.fence.path_is_denied(&rel)
+            || is_self_protected_path(&rel)
+            || is_self_protected_path(&full.to_string_lossy()))
     }
 
     fn remaining_budget(&self) -> u64 {
@@ -549,6 +643,10 @@ impl RepoReader for FsRepoReader {
         tokio::task::spawn_blocking(move || inner.grep_sync(&needle, cap))
             .await
             .map_err(|e| AnswerError::Unavailable(format!("repo worker failed: {e}")))
+    }
+
+    fn check_path(&self, raw_path: &str) -> bool {
+        self.inner.check_path(raw_path)
     }
 }
 
@@ -853,6 +951,77 @@ pub(crate) mod tests {
         let closed = parse_repo_policy("disable_auto_answer = yes\nmax_mode = \"bogus\"");
         assert!(closed.disable_auto_answer);
         assert_eq!(closed.max_mode, Some(AnsweringMode::AskMeFirst));
+    }
+
+    #[tokio::test]
+    async fn check_path_confines_live_turns_to_the_workspace() {
+        let outside = TempRepo::new("cp-outside");
+        outside.write("secret.txt", "TOP SECRET\n");
+        let repo = TempRepo::new("check-path");
+        repo.write("src/lib.rs", "lib\n");
+        repo.write("src/billing/rates.rs", "rates\n");
+        repo.write(".env.production", "KEY=1\n");
+        repo.write(".git/hooks/pre-commit", "#!/bin/sh\n");
+        repo.write(
+            ".agentchat/policy.toml",
+            "extra_denied_globs = [\"**/billing/**\"]\n",
+        );
+        std::os::unix::fs::symlink(
+            outside.root.join("secret.txt"),
+            repo.root.join("src/link.rs"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside.root, repo.root.join("src/out")).unwrap();
+        // Shared paths and git tracking do NOT matter for confinement (own workspace).
+        let (reader, _policy) =
+            FsRepoReader::open_with_policy(&repo.root, &[], TrackedFiles::Listed(Vec::new()))
+                .unwrap();
+        let root = repo.root.canonicalize().unwrap();
+        for ok in [
+            "src/lib.rs",
+            "./src/lib.rs",
+            "src/new_file.rs",
+            "src/new_dir/deeper/file.rs",
+            ".",
+        ] {
+            assert!(reader.check_path(ok), "{ok}");
+        }
+        assert!(reader.check_path(&root.join("src/lib.rs").to_string_lossy()));
+        for denied in [
+            "",
+            "../outside.txt",
+            "src/../../escape.rs",
+            "src/new_dir/../../../x",
+            ".env.production",
+            ".git/hooks/pre-commit",
+            ".agentchat/policy.toml",
+            ".claude/settings.json",
+            "src/billing/rates.rs",
+            "src/link.rs",
+            "src/out/secret.txt",
+            "src/out/new.txt",
+            "~/.ssh/id_rsa",
+            "$HOME/.bashrc",
+            "/etc/passwd",
+            "/tmp",
+        ] {
+            assert!(!reader.check_path(denied), "{denied} must be denied");
+        }
+        assert!(!reader.check_path(&outside.root.join("secret.txt").to_string_lossy()));
+        // Default trait implementation fails closed.
+        assert!(!EmptyRepoReader.check_path("src/lib.rs"));
+    }
+
+    #[test]
+    fn repo_policy_accepts_live_mode_and_action_policy_caps() {
+        let p = parse_repo_policy_strict(
+            "max_mode = \"live_read_only\"\nmax_action_policy = \"allow_own_computers\"\n",
+        )
+        .unwrap();
+        assert_eq!(p.max_mode, Some(AnsweringMode::LiveReadOnly));
+        assert_eq!(p.max_action_policy, Some(ActionPolicy::AllowOwnComputers));
+        assert!(parse_repo_policy_strict("max_action_policy = \"yolo\"\n").is_err());
+        assert!(parse_repo_policy_strict("max_action_policy = 3\n").is_err());
     }
 
     #[tokio::test]

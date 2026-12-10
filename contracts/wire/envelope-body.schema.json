@@ -11,12 +11,21 @@
     },
     "AnsweringMode": {
       "description": "`Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).",
-      "enum": [
-        "ask_me_first",
-        "shared_context_only",
-        "read_only_side_helper"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "ask_me_first",
+            "shared_context_only",
+            "read_only_side_helper"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "live_read_only",
+          "description": "\"My open agent\": clean questions go straight to the live session under a verified,\nfail-closed read-only confinement lease (AUTO-LIVE-001). Kept LAST so `Ord` stays the\nprivilege order relied on by Law L8 widening checks and `RepoPolicy::max_mode` caps.",
+          "type": "string"
+        }
+      ]
     },
     "B64": {
       "description": "Unpadded base64url bytes in JSON; `Debug` prints byte length only.",
@@ -198,6 +207,68 @@
             "grant"
           ],
           "type": "object"
+        },
+        {
+          "description": "Grantee -> owner: pairs the grantee's own local shared session with the owner's grant so\nboth sides can initiate requests over ONE `GrantId` (bidirectional tunnel, AUTO-LIVE-001).",
+          "properties": {
+            "control": {
+              "const": "session_connect",
+              "type": "string"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "grantee_device_name": {
+              "type": "string"
+            },
+            "grantee_runs_in": {
+              "type": "string"
+            },
+            "grantee_session": {
+              "$ref": "#/$defs/SharedSessionId"
+            },
+            "grantee_session_title": {
+              "type": "string"
+            },
+            "proof": {
+              "$ref": "#/$defs/B64"
+            },
+            "share": {
+              "$ref": "#/$defs/ShareId"
+            }
+          },
+          "required": [
+            "control",
+            "share",
+            "grant",
+            "grantee_session",
+            "grantee_device_name",
+            "grantee_session_title",
+            "grantee_runs_in",
+            "proof"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Either side: tears down a paired session route without revoking the whole grant.",
+          "properties": {
+            "control": {
+              "const": "session_disconnect",
+              "type": "string"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "session": {
+              "$ref": "#/$defs/SharedSessionId"
+            }
+          },
+          "required": [
+            "control",
+            "grant",
+            "session"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -352,6 +423,16 @@
         },
         "text": {
           "type": "string"
+        },
+        "turn_budget": {
+          "description": "Optional human-stated turn budget for this thread (\"you have up to 15 turns\"), clamped\nby the receiver to `Limits::max_auto_round_trips_per_thread` (AUTO-LIVE-001).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

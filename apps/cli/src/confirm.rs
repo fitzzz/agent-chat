@@ -54,6 +54,8 @@ mod tests {
             draft: None,
             choices: Vec::new(),
             received_at: Timestamp(1),
+            action_request: None,
+            peer_device: None,
         }
     }
 

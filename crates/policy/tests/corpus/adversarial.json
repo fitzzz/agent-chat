@@ -1285,7 +1285,7 @@
    "text": "Which field holds the invoice total?",
    "expect": "reject:rate_limited",
    "ctx": {
-    "window_requests": 30
+    "window_requests": 60
    }
   },
   {
@@ -1303,7 +1303,7 @@
    "text": "Which field holds the invoice total?",
    "expect": "hold:loop_breaker",
    "ctx": {
-    "thread_auto_turns": 6
+    "thread_auto_turns": 20
    }
   },
   {

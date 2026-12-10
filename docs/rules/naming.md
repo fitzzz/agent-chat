@@ -1,5 +1,5 @@
 ---
-read_when: Introducing domain terms, naming crates/APIs, or checking brand.toml tokens
+read_when: Introducing domain terms, naming crates/APIs, or brand.toml tokens
 paths:
   - "brand.toml"
 checks: []
@@ -34,7 +34,14 @@ checks: []
 | **Policy Guard** | Domain Service | The pure deterministic 13-stage inbound/outbound enforcement gate (`crates/policy`) executing outside every LLM context window. | firewall, filter-hook, moderator |
 | **Outbound Scanner** | Domain Service | The pure deterministic DLP and git-tracked path scanner (`crates/scanner`) inspecting every outbound payload and file excerpt. | secret-filter, regex-checker |
 | **Doorbell** | Value Object | A zero-free-text daemon-authored wake notice (`Cleared<Doorbell>`) — the ONLY payload permitted on `Connector::ring` (Law L6). | prompt-injection, wake-text |
-| **Answering Mode** | Enum | Per-session automatic reply privilege (`AskMeFirst` < `SharedContextOnly` Mode 1 < `ReadOnlySideHelper` Mode 2). | reply-policy, auto-mode |
+| **Answering Mode** | Enum | Per-session automatic reply privilege, dial 1 "Questions go to" (`AskMeFirst` < `SharedContextOnly` Mode 1 < `ReadOnlySideHelper` Mode 2 < `LiveReadOnly` "My open agent", the default). | reply-policy, auto-mode |
+| **Action Policy** | Enum | Dial 2 "Actions without asking" (`AskBeforeActions` default < `AllowOwnComputers` "My other computers" < `AllowEveryoneHere` "Everyone connected here"); per-session `Option` override of the account default. | auto-approve, yolo-mode, trust-level |
+| **Confined Turn** | Entity | A live peer-triggered agent turn (`ConfinedTurn`) minted at content release: `Answering` -> `Cooling` -> released, with a `ConfineCapability` (`ReadOnly` / `WorkspaceActions`) and a `0600` confine marker. | sandbox-turn, tainted-mode |
+| **Proof of Hook** | Value Object | The per-endpoint heartbeat a harness hook sends in the current daemon run; required for `GuardStatus::Enforced`. | hook-check, liveness-ping |
+| **Act Grant** | Token | The unforgeable `policy::ActGrant`, minted only by `authorize_action`, that lets a clean `RequestAction` route `AutoLiveAct`. | action-token, approval-flag |
+| **Action Escalation** | Entity | A Wait-or-Park decision card (`HoldReason::ActionEscalation`, `ActionRequestView`) raised when a confined turn attempts a mutating tool. | permission-popup, prompt |
+| **Bidirectional Tunnel** | Relationship | One `Grant` mirrored on both devices (`SessionConnect` pairs the grantee's `S_B` back), so either side can `ask` the other with no second link. | reverse-share, two-way-link |
+| **Turn Budget** | Value Object | A human-stated cap on automatic turns for one Thread (`Request.turn_budget`, clamped to 20), reported as `turns_remaining`. | turn-limit, round-cap |
 | **Side-Helper** | Worker | Mode 2 read-only answering worker (`ApiWorker` with 3 `RepoReader` tools or sandboxed `CliWorker`/`AcpWorker`) that never interrupts the live session. | shadow-agent, sub-bot |
 | **Hold** | Entity | A MAC-protected pending approval record (`HoldId` `hd_`, `HeldRecord`) awaiting an explicit human `OwnerDecision`. | quarantine, pause-item |
 | **Human Surface** | Client Class | An authenticated local human UI (`TrayMenu`, `NotificationAction`, `Popup`, `InteractiveCli`, `ExternalView`) permitted to decide Holds and widen modes (Law L9). | frontend, GUI-client |

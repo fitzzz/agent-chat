@@ -18,6 +18,7 @@ conformance = []
 
 [dependencies]
 agentchat-protocol.workspace = true
+agentchat-viewmodel.workspace = true
 async-trait.workspace = true
 schemars.workspace = true
 serde.workspace = true

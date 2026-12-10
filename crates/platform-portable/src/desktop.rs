@@ -3,8 +3,8 @@
 
 use agentchat_platform_api::{
     AutostartStatus, Lifecycle, Notification, NotificationEvent, Notifier, NotifierCapabilities,
-    PlatformError, PresenceProof, SurfaceLauncher, SurfaceRequest, TrayEvent, TrayHost, TrayModel,
-    UserPresence,
+    PanelCommand, PanelEvent, PanelHost, PlatformError, PresenceProof, SurfaceLauncher,
+    SurfaceRequest, TrayEvent, TrayHost, TrayModel, UserPresence,
 };
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -48,6 +48,30 @@ impl Notifier for UnsupportedNotifier {
         Err(unsupported("desktop notifications"))
     }
     async fn dismiss(&self, _key: &str) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+/// Portable "no native panel" host for headless sessions, macOS, Windows, and tests.
+///
+/// `available()` is always `false`, so the shell falls back to tray menus, notifications, and
+/// the web portal. `start`/`stop` succeed (nothing to do) and `send` quietly drops commands so a
+/// shell never fails just because no panel exists.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoPanel;
+
+#[async_trait]
+impl PanelHost for NoPanel {
+    fn available(&self) -> bool {
+        false
+    }
+    async fn start(&self, _events: mpsc::Sender<PanelEvent>) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    async fn send(&self, _cmd: PanelCommand) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    async fn stop(&self) -> Result<(), PlatformError> {
         Ok(())
     }
 }
@@ -147,5 +171,17 @@ mod tests {
             AutostartStatus::Unsupported
         );
         assert!(!UnsupportedNotifier.capabilities().await.actions);
+    }
+
+    #[tokio::test]
+    async fn no_panel_is_unavailable_and_never_fails_the_shell() {
+        let panel = NoPanel;
+        assert!(!panel.available());
+        let (tx, _rx) = mpsc::channel(1);
+        panel.start(tx).await.unwrap();
+        panel.send(PanelCommand::TogglePopover).await.unwrap();
+        panel.send(PanelCommand::ShowPopover).await.unwrap();
+        panel.send(PanelCommand::HidePopover).await.unwrap();
+        panel.stop().await.unwrap();
     }
 }

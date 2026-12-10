@@ -1,0 +1,50 @@
+{
+  "$defs": {
+    "AnsweringMode": {
+      "description": "`Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).",
+      "oneOf": [
+        {
+          "enum": [
+            "ask_me_first",
+            "shared_context_only",
+            "read_only_side_helper"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "live_read_only",
+          "description": "\"My open agent\": clean questions go straight to the live session under a verified,\nfail-closed read-only confinement lease (AUTO-LIVE-001). Kept LAST so `Ord` stays the\nprivilege order relied on by Law L8 widening checks and `RepoPolicy::max_mode` caps.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /api/v1/settings`.",
+  "properties": {
+    "allow_own_computer_actions": {
+      "type": "boolean"
+    },
+    "default_answering_mode": {
+      "$ref": "#/$defs/AnsweringMode"
+    },
+    "notifications_enabled": {
+      "type": "boolean"
+    },
+    "start_at_login": {
+      "type": "boolean"
+    },
+    "tray_count_enabled": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "default_answering_mode",
+    "allow_own_computer_actions",
+    "notifications_enabled",
+    "tray_count_enabled",
+    "start_at_login"
+  ],
+  "title": "UserSettingsDto",
+  "type": "object"
+}

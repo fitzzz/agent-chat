@@ -18,17 +18,29 @@ use agentchat_ipc_contract::{
     WakeNotice,
 };
 use agentchat_platform_api::Pid;
+use agentchat_policy::confine::{ConfineCapability, ConfinePhase};
 use agentchat_policy::{Doorbell, DoorbellKind, SafeLabel};
 use agentchat_ports::ListenerWake;
-use agentchat_protocol::Intent;
+use agentchat_protocol::{Intent, TaskId};
 use futures_util::StreamExt as _;
 
 use crate::ask::WaitGuard;
 use crate::engine::{Caller, ConnId, Direction, Engine, EngineError, InboxEntry};
+use crate::live::live_entry_visible;
+
+/// Items collected for one wait response plus the live tickets released by it.
+type Collected = (
+    DeliveryId,
+    Vec<WakeNotice>,
+    Vec<InboxItem>,
+    Vec<(TaskId, ConfineCapability)>,
+);
 
 fn notice_for_entry(entry: &InboxEntry) -> WakeNotice {
     let kind = if entry.is_note {
         DoorbellKind::NoteAvailable
+    } else if entry.live_capability.is_some() {
+        DoorbellKind::LiveQuestion
     } else if entry.item.intent == Intent::Inform {
         DoorbellKind::ReplyReady
     } else {
@@ -163,6 +175,26 @@ impl Engine {
         }
 
         // Branch B: endpoint-wide live listener.
+        // In-place upgrade: a listening session pairs accepted links back (bidirectional).
+        self.upgrade_unpaired_shares(&ep, None).await;
+        if let Some(turn) = self.confined_turn(&ep)
+            && turn.phase == ConfinePhase::Answering
+        {
+            let unreleased = self.state().inbox.iter().any(|e| {
+                e.endpoint.as_ref() == Some(&ep)
+                    && e.item.ticket == turn.ticket
+                    && e.lease.is_none()
+            });
+            if !unreleased {
+                return Ok((
+                    WaitResult::Busy {
+                        ticket: turn.ticket,
+                    },
+                    None,
+                    None,
+                ));
+            }
+        }
         if let Some(lease) = self.active_lease(&ep) {
             return Ok((
                 WaitResult::Busy {
@@ -188,9 +220,10 @@ impl Engine {
             .map_err(|e| EngineError::Unavailable(e.to_string()))?;
 
         // Level-triggered catchup check immediately after attach.
-        if let Some((delivery, notices, items)) =
+        if let Some((delivery, notices, items, released)) =
             self.collect_ready_for_wait(&ep, conn, params.kind, params.include_notes, None)
         {
+            self.begin_confined_turns(&ep, released).await;
             let has_active_interest = self.has_active_interest(&ep).await;
             return Ok((
                 WaitResult::Ready {
@@ -215,7 +248,7 @@ impl Engine {
                     Some(ListenerWake::Doorbell { bell, accept }) => {
                         // Wrap immediately so any cancellation before IPC write flushes sends `false`.
                         let guard = WakeAcceptGuard::new(accept);
-                        let (delivery, notices, items) = match self.collect_ready_for_wait(
+                        let (delivery, notices, items, released) = match self.collect_ready_for_wait(
                             &ep,
                             conn,
                             params.kind,
@@ -230,9 +263,10 @@ impl Engine {
                                     ticket: bell.get().ticket.clone(),
                                     text: bell.get().render(),
                                 };
-                                (d, vec![notice], Vec::new())
+                                (d, vec![notice], Vec::new(), Vec::new())
                             }
                         };
+                        self.begin_confined_turns(&ep, released).await;
                         let has_active_interest = self.has_active_interest(&ep).await;
                         return Ok((
                             WaitResult::Ready {
@@ -252,7 +286,7 @@ impl Engine {
                 },
                 () = notified => {
                     if params.include_notes
-                        && let Some((delivery, notices, items)) = self.collect_ready_for_wait(
+                        && let Some((delivery, notices, items, released)) = self.collect_ready_for_wait(
                             &ep,
                             conn,
                             params.kind,
@@ -260,6 +294,7 @@ impl Engine {
                             None,
                         )
                     {
+                        self.begin_confined_turns(&ep, released).await;
                         let has_active_interest = self.has_active_interest(&ep).await;
                         return Ok((
                             WaitResult::Ready {
@@ -293,7 +328,9 @@ impl Engine {
         include_notes: bool,
     ) -> bool {
         let lease_ticket = self.active_lease(ep).map(|l| l.ticket);
+        let filter = self.live_filter(ep);
         let st = self.state();
+        let mut live_taken = false;
         st.inbox.iter().any(|entry| {
             entry.endpoint.as_ref() == Some(ep)
                 && entry.lease.is_none()
@@ -302,6 +339,7 @@ impl Engine {
                 && lease_ticket
                     .as_ref()
                     .is_none_or(|tk| entry.item.ticket == *tk)
+                && live_entry_visible(&filter, entry, &mut live_taken)
         })
     }
 
@@ -312,11 +350,14 @@ impl Engine {
         kind: ListenerKind,
         include_notes: bool,
         explicit_bell: Option<&Doorbell>,
-    ) -> Option<(DeliveryId, Vec<WakeNotice>, Vec<InboxItem>)> {
+    ) -> Option<Collected> {
         let lease_ticket = self.active_lease(ep).map(|l| l.ticket);
+        let filter = self.live_filter(ep);
         let delivery = self.next_delivery_id();
         let mut notices = Vec::new();
         let mut items = Vec::new();
+        let mut released = Vec::new();
+        let mut live_taken = false;
         let mut matched_any = false;
 
         {
@@ -333,9 +374,15 @@ impl Engine {
                 {
                     continue;
                 }
+                if !live_entry_visible(&filter, entry, &mut live_taken) {
+                    continue;
+                }
                 match kind {
                     ListenerKind::ToolResult => {
                         matched_any = true;
+                        if let Some(cap) = entry.live_capability {
+                            released.push((entry.item.ticket.clone(), cap));
+                        }
                         entry.lease = Some((delivery.clone(), conn));
                         if explicit_bell.is_none() {
                             notices.push(notice_for_entry(entry));
@@ -362,11 +409,11 @@ impl Engine {
                 ticket: bell.ticket.clone(),
                 text: bell.render(),
             });
-            return Some((delivery, notices, items));
+            return Some((delivery, notices, items, released));
         }
 
         if matched_any {
-            Some((delivery, notices, items))
+            Some((delivery, notices, items, released))
         } else {
             None
         }
@@ -481,6 +528,8 @@ mod tests {
                 shared_paths: vec![],
                 repo_root: None,
                 stopped: false,
+                action_policy: None,
+                is_grantee: false,
             })
             .await
             .unwrap();
@@ -526,11 +575,14 @@ mod tests {
                         intent: Intent::Inform,
                         framed_text: format!("msg-{i}"),
                         received_at: Timestamp(10_000),
+                        turns_remaining: None,
                     },
                     is_note: true,
                     lease: None,
                     nudged: false,
                     last_ring_floor: false,
+                    live_capability: None,
+                    peer: None,
                 });
                 eng_p.bump();
             });

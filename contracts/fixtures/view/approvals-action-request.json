@@ -1,0 +1,55 @@
+{
+  "v": 1,
+  "rev": 6,
+  "screen": "approvals",
+  "state": {
+    "waiting": [
+      {
+        "hold": "hd_01M9D0FWM00G2081040G208104",
+        "from_display": "Alice Moreau",
+        "from_verified": true,
+        "session_title": "payments-api",
+        "intent": "ask",
+        "why_held": "action_escalation",
+        "text": "Can you fix the off-by-one in the retry counter and run the tests?",
+        "risk_chips": [
+          {
+            "label": "Changes files or runs a command",
+            "severe": true
+          }
+        ],
+        "choices": [
+          {
+            "label": "Allow",
+            "style": "primary",
+            "token": "v1.6.4610b01196b802ee49c96456b2a08420"
+          },
+          {
+            "label": "Allow once",
+            "style": "secondary",
+            "token": "v1.6.6243bb15ebdc9fd692cf72697c25181e"
+          },
+          {
+            "label": "Allow this session",
+            "style": "subtle",
+            "token": "v1.6.40e55b8bdadb8532ae5de283de5111c3"
+          },
+          {
+            "label": "Decline",
+            "style": "danger",
+            "token": "v1.6.c55737cf7f08a98aee88864d6df84942"
+          }
+        ],
+        "received_at": 1796808600000,
+        "peer_device": "office-pc",
+        "action_request": {
+          "verb": "edit",
+          "summary": "Edit `src/retry.rs`",
+          "target": "src/retry.rs",
+          "wait_deadline_ms": 1796808625000
+        }
+      }
+    ],
+    "empty_message": "Nothing needs you right now."
+  }
+}

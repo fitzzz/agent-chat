@@ -390,6 +390,7 @@ async fn mcp_shim_is_blocked_from_decide_trust_and_side_helper_escalation() {
                 thread: None,
                 refs: vec![],
                 wait_s: Some(5),
+                turn_budget: None,
             },
         )
         .await
@@ -479,7 +480,7 @@ async fn shim_share_session_uses_bound_endpoint_and_status_works() {
         .unwrap();
     let result = resp.result.unwrap();
     assert!(result["share_url"].as_str().unwrap().contains("#v=1&k="));
-    assert_eq!(result["mode"], "shared_context_only");
+    assert_eq!(result["mode"], "live_read_only");
     let sessions = f.alice.store.list_shared_sessions().await.unwrap();
     assert_eq!(sessions[0].endpoint, f.alice.endpoint);
     let status = shim
@@ -528,6 +529,7 @@ async fn hook_events_block_tool_use_only_during_a_tainted_turn() {
                 thread: None,
                 refs: vec![],
                 wait_s: None,
+                turn_budget: None,
             },
         )
         .await
@@ -882,4 +884,96 @@ async fn daemon_doctor_ipc_method_returns_report_for_cli_and_denies_mcp_shim() {
     let mut shim = authed(&f, ClientKind::McpShim, false).await;
     let denied = shim.call("daemon.doctor", json!({})).await.unwrap();
     assert_eq!(denied.error.unwrap().code, -32001);
+}
+
+#[tokio::test]
+async fn agents_and_hooks_cannot_change_action_policies_over_ipc_but_humans_can() {
+    let f = fixture().await;
+    let mut shim = authed(&f, ClientKind::McpShim, false).await;
+    let shared = shim
+        .call("mcp.share_session", json!({"title": "billing-api"}))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let session = shared["session"].clone();
+    // Law L9: the agent's own shim and its hook are refused before reaching the engine.
+    let resp = shim
+        .call(
+            "share.set_action_policy",
+            json!({"session": session, "policy": "allow_everyone_here"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.error.unwrap().code, -32001);
+    let resp = shim
+        .call(
+            "account.set_action_policy",
+            json!({"allow_own_computer_actions": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.error.unwrap().code, -32001);
+    let mut hook = authed(&f, ClientKind::Hook, false).await;
+    let resp = hook
+        .call(
+            "account.set_action_policy",
+            json!({"allow_own_computer_actions": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.error.unwrap().code, -32001);
+    let resp = hook
+        .call(
+            "mcp.connect",
+            json!({"url": "https://chat.test/s/x#v=1&k=y"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.error.unwrap().code, -32001);
+    // Non-interactive CLI is refused; a desktop surface may tighten or widen.
+    let mut cli = authed(&f, ClientKind::Cli, false).await;
+    let resp = cli
+        .call(
+            "share.set_action_policy",
+            json!({"session": session, "policy": null}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.error.unwrap().code, -32001);
+    let mut shell = authed(&f, ClientKind::Shell, false).await;
+    let resp = shell
+        .call(
+            "share.set_action_policy",
+            json!({"session": session, "policy": "allow_everyone_here"}),
+        )
+        .await
+        .unwrap();
+    assert!(resp.error.is_none(), "{resp:?}");
+    assert_eq!(
+        resp.result.unwrap()["effective_action_policy"],
+        "allow_everyone_here"
+    );
+    let resp = shell
+        .call(
+            "account.set_action_policy",
+            json!({"allow_own_computer_actions": false}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.result.unwrap()["allow_own_computer_actions"], false);
+    // read_shared is shim-only and reads the caller's own workspace (no repository here).
+    let resp = shell
+        .call("mcp.read_shared", json!({"path": "src/lib.rs"}))
+        .await
+        .unwrap();
+    assert_eq!(resp.error.unwrap().code, -32001);
+    let resp = shim
+        .call("mcp.read_shared", json!({"path": "src/lib.rs"}))
+        .await
+        .unwrap();
+    assert!(
+        resp.error.is_some(),
+        "no repository is bound to this test session"
+    );
 }

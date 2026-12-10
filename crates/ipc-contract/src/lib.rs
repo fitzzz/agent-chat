@@ -4,13 +4,16 @@
 //!
 //! Enforces zero caller-session parameters on all MCP tool request structs (`FindPeerParams`,
 //! `ShareSessionParams`, `AskParams`, `ReplyParams`, `InboxParams`, `TicketStatusParams`,
-//! `ListenParams`) and live wake IPC params (`WaitParams`, `AckParams`).
+//! `ListenParams`, `ConnectParams`, `ReadSharedParams`, `SearchSharedParams`) and live wake IPC
+//! params (`WaitParams`, `AckParams`). Action-policy changes are reserved for local human
+//! surfaces: `McpShim` and `Hook` can never call `share.set_action_policy` or
+//! `account.set_action_policy` (an agent can never widen its own permissions).
 
 use std::collections::BTreeMap;
 
 use agentchat_policy::{DoorbellKind, OwnerDecision};
 use agentchat_protocol::{
-    AnsweringMode, ContentRef, HoldId, Intent, ParticipantId, Provenance, ReasonCode,
+    ActionPolicy, AnsweringMode, ContentRef, HoldId, Intent, ParticipantId, Provenance, ReasonCode,
     SharedSessionId, TaskId, TaskState, ThreadId, Timestamp,
 };
 use agentchat_viewmodel::{Screen, ViewIntent, ViewSnapshot};
@@ -86,6 +89,16 @@ pub enum IpcMethod {
     SetupSignOut,
     #[serde(rename = "hook.event")]
     HookEvent,
+    #[serde(rename = "mcp.connect")]
+    McpConnect,
+    #[serde(rename = "mcp.read_shared")]
+    McpReadShared,
+    #[serde(rename = "mcp.search_shared")]
+    McpSearchShared,
+    #[serde(rename = "share.set_action_policy")]
+    ShareSetActionPolicy,
+    #[serde(rename = "account.set_action_policy")]
+    AccountSetActionPolicy,
 }
 
 /// Pure Law L9 capability check matching PLAN.md §4.7.
@@ -134,6 +147,15 @@ pub const fn method_allowed(client: ClientKind, method: IpcMethod, is_tty: bool)
             ClientKind::McpShim | ClientKind::Hook => false,
         },
         IpcMethod::HookEvent => matches!(client, ClientKind::Hook),
+        IpcMethod::McpConnect => !matches!(client, ClientKind::Hook),
+        IpcMethod::McpReadShared | IpcMethod::McpSearchShared => {
+            matches!(client, ClientKind::McpShim)
+        }
+        IpcMethod::ShareSetActionPolicy | IpcMethod::AccountSetActionPolicy => match client {
+            ClientKind::Shell | ClientKind::View | ClientKind::Popup => true,
+            ClientKind::Cli => is_tty,
+            ClientKind::McpShim | ClientKind::Hook => false,
+        },
     }
 }
 
@@ -310,6 +332,10 @@ pub struct AskParams {
     pub refs: Vec<ContentRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_s: Option<u32>,
+    /// Optional shared turn budget for this conversation ("up to 15 turns between the two of
+    /// you"), clamped to `Limits::max_auto_round_trips_per_thread`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_budget: Option<u16>,
 }
 
 const fn default_ask_intent() -> Intent {
@@ -331,6 +357,9 @@ pub struct AskResult {
     pub wake: WakePath,
     #[serde(default)]
     pub has_active_interest: bool,
+    /// Automatic turns left on this thread's budget (when a budget applies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns_remaining: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -370,6 +399,9 @@ pub struct InboxItem {
     pub intent: Intent,
     pub framed_text: String,
     pub received_at: Timestamp,
+    /// Automatic turns left on this thread's budget (when a budget applies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns_remaining: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -524,6 +556,78 @@ pub struct PluginTrustParams {
     pub sha256_hex: String,
 }
 
+// --- AUTO-LIVE-001: bidirectional connect, read-only shared repo tools, action policies ---
+
+/// `connect` MCP tool / `mcp.connect`: opens a share link AND pairs this session back so both
+/// sides can start conversations over one grant. ZERO caller-session args (Law L9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ConnectParams {
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ConnectResult {
+    /// This device's paired local session (`S_B`).
+    pub session: SharedSessionId,
+    /// The owner's shared session (`S_A`).
+    pub peer_session: SharedSessionId,
+    pub peer_display: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_device: Option<String>,
+    /// `true` once this side registered its paired session and sent `SessionConnect`.
+    pub bidirectional: bool,
+}
+
+/// `read_shared` MCP tool: read-only file read through the session's jailed `RepoReader`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ReadSharedParams {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ReadSharedResult {
+    pub path: String,
+    pub content: String,
+    pub commit: String,
+}
+
+/// `search_shared` MCP tool: read-only literal search through the jailed `RepoReader`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SearchSharedParams {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_matches: Option<u16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SearchSharedMatch {
+    pub path: String,
+    pub line: u32,
+    pub excerpt: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SearchSharedResult {
+    pub matches: Vec<SearchSharedMatch>,
+}
+
+/// `share.set_action_policy` (local human surfaces only). `None` = inherit account default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ShareSetActionPolicyParams {
+    pub session: SharedSessionId,
+    pub policy: Option<ActionPolicy>,
+}
+
+/// `account.set_action_policy` (local human surfaces only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AccountSetActionPolicyParams {
+    pub allow_own_computer_actions: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct HookEventParams {
     pub harness: String,
@@ -591,6 +695,121 @@ mod tests {
                 );
             }
         }
+    }
+
+    const ALL_CLIENTS: [ClientKind; 6] = [
+        ClientKind::McpShim,
+        ClientKind::Cli,
+        ClientKind::Shell,
+        ClientKind::View,
+        ClientKind::Popup,
+        ClientKind::Hook,
+    ];
+
+    #[test]
+    fn agents_and_hooks_can_never_change_action_policies() {
+        for method in [
+            IpcMethod::ShareSetActionPolicy,
+            IpcMethod::AccountSetActionPolicy,
+        ] {
+            for tty in [false, true] {
+                assert!(!method_allowed(ClientKind::McpShim, method, tty));
+                assert!(!method_allowed(ClientKind::Hook, method, tty));
+                assert!(method_allowed(ClientKind::Shell, method, tty));
+                assert!(method_allowed(ClientKind::View, method, tty));
+                assert!(method_allowed(ClientKind::Popup, method, tty));
+                assert_eq!(method_allowed(ClientKind::Cli, method, tty), tty);
+            }
+        }
+    }
+
+    #[test]
+    fn connect_and_shared_repo_tools_capability_matrix() {
+        for client in ALL_CLIENTS {
+            for tty in [false, true] {
+                assert_eq!(
+                    method_allowed(client, IpcMethod::McpConnect, tty),
+                    client != ClientKind::Hook,
+                    "{client:?} connect"
+                );
+                for m in [IpcMethod::McpReadShared, IpcMethod::McpSearchShared] {
+                    assert_eq!(
+                        method_allowed(client, m, tty),
+                        client == ClientKind::McpShim,
+                        "{client:?} {m:?}"
+                    );
+                }
+            }
+        }
+        for (method, wire) in [
+            (IpcMethod::McpConnect, "mcp.connect"),
+            (IpcMethod::McpReadShared, "mcp.read_shared"),
+            (IpcMethod::McpSearchShared, "mcp.search_shared"),
+            (IpcMethod::ShareSetActionPolicy, "share.set_action_policy"),
+            (
+                IpcMethod::AccountSetActionPolicy,
+                "account.set_action_policy",
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(method).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn new_mcp_param_schemas_have_zero_caller_session_fields() {
+        let forbidden = [
+            "session",
+            "endpoint",
+            "caller",
+            "pid",
+            "from_session",
+            "source_session",
+            "endpoint_id",
+            "my_session",
+            "caller_session",
+        ];
+        for (name, schema) in [
+            ("ConnectParams", schemars::schema_for!(ConnectParams)),
+            ("ReadSharedParams", schemars::schema_for!(ReadSharedParams)),
+            (
+                "SearchSharedParams",
+                schemars::schema_for!(SearchSharedParams),
+            ),
+            ("AskParams", schemars::schema_for!(AskParams)),
+        ] {
+            let val = serde_json::to_value(schema).unwrap_or_default();
+            if let Some(props) = val.get("properties").and_then(|v| v.as_object()) {
+                for key in props.keys() {
+                    assert!(
+                        !forbidden.iter().any(|bad| key.eq_ignore_ascii_case(bad)),
+                        "{name} must not carry caller-session field `{key}`"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn turn_budget_fields_are_optional_on_the_wire() {
+        let ask: AskParams =
+            serde_json::from_value(serde_json::json!({"peer": "bob", "text": "hi"})).unwrap();
+        assert_eq!(ask.turn_budget, None);
+        assert!(
+            serde_json::to_value(&ask)
+                .unwrap()
+                .get("turn_budget")
+                .is_none()
+        );
+        let item: InboxItem = serde_json::from_value(serde_json::json!({
+            "ticket": TaskId::from_timestamp_and_random(1, [1; 10]),
+            "thread": ThreadId::from_timestamp_and_random(1, [2; 10]),
+            "from_display": "Bob",
+            "intent": "ask",
+            "framed_text": "x",
+            "received_at": 1
+        }))
+        .unwrap();
+        assert_eq!(item.turns_remaining, None);
     }
 
     #[test]

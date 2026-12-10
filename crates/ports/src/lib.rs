@@ -19,17 +19,18 @@ use agentchat_policy::{
     QuietNote, Receipt,
 };
 use agentchat_protocol::{
-    AnsweringMode, ContentRef, DeviceAddr, DeviceId, DevicePublicKeys, EnvelopeId, GrantId, HoldId,
-    Intent, NoteId, ParticipantId, ReasonCode, SealedEnvelope, ShareId, SharedSessionId, TaskId,
-    TaskState, Timestamp, TrustLevel,
+    ActionPolicy, AnsweringMode, ContentRef, DeviceAddr, DeviceId, DevicePublicKeys, EnvelopeId,
+    GrantId, HoldId, Intent, NoteId, ParticipantId, ReasonCode, SealedEnvelope, ShareId,
+    SharedSessionId, TaskId, TaskState, Timestamp, TrustLevel,
 };
 use agentchat_server_contract::web::ManagedSessionDto;
 use agentchat_server_contract::{
-    ActivityEventDto, CreateShareRequest, DeviceLoginPollRequest, DeviceLoginPollResponse,
-    DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord, DirectoryParticipant,
-    PeerPresence, PresenceUpdate, RedeemShareRequest, RedeemShareResponse, ServerInfo,
-    SettingRequestDto, ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto,
-    UpdateDeviceKeysRequest,
+    ActivityEventDto, ConnectGrantRequest, CreateShareRequest, DeviceLoginPollRequest,
+    DeviceLoginPollResponse, DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord,
+    DirectoryParticipant, PeerPresence, PresenceUpdate, RedeemShareRequest, RedeemShareResponse,
+    ServerInfo, SettingRequestDto, ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto,
+    UpdateAccountActionPolicyRequest, UpdateDeviceKeysRequest, UpdateSessionActionPolicyRequest,
+    UserSettingsDto,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -386,6 +387,39 @@ pub trait Directory: Send + Sync {
     async fn clear_credentials(&self) -> Result<(), DirectoryError> {
         Ok(())
     }
+    /// Registers the grantee's paired local session for a grant
+    /// (`POST /api/v1/grants/{grant}/connect`, AUTO-LIVE-001 bidirectional tunnels).
+    async fn connect_grant(
+        &self,
+        grant: &GrantId,
+        req: &ConnectGrantRequest,
+    ) -> Result<(), DirectoryError> {
+        let _ = (grant, req);
+        Err(DirectoryError::NotImplemented("connect_grant"))
+    }
+    /// Syncs a locally authoritative per-session action policy
+    /// (`PUT /api/v1/sessions/{id}/action-policy`).
+    async fn set_session_action_policy(
+        &self,
+        session: &SharedSessionId,
+        req: &UpdateSessionActionPolicyRequest,
+    ) -> Result<(), DirectoryError> {
+        let _ = (session, req);
+        Err(DirectoryError::NotImplemented("set_session_action_policy"))
+    }
+    /// Syncs the locally authoritative account-wide action default
+    /// (`PUT /api/v1/settings/action-policy`).
+    async fn set_account_action_policy(
+        &self,
+        req: &UpdateAccountActionPolicyRequest,
+    ) -> Result<(), DirectoryError> {
+        let _ = req;
+        Err(DirectoryError::NotImplemented("set_account_action_policy"))
+    }
+    /// Fetches the signed-in user's settings (`GET /api/v1/settings`).
+    async fn fetch_user_settings(&self) -> Result<UserSettingsDto, DirectoryError> {
+        Err(DirectoryError::NotImplemented("fetch_user_settings"))
+    }
 }
 
 // --- Local Durable Store ---
@@ -452,12 +486,19 @@ pub struct PinnedPeerDevice {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceivedShareRecord {
     pub share: ShareId,
+    /// Primary key (schema v3): one record per redemption grant, so an untargeted link redeemed
+    /// by several peers never collides.
     pub grant: GrantId,
     pub session: SharedSessionId,
+    /// The device this side sends requests to (the share owner, or the connected grantee
+    /// when this record was created by an inbound `Control::SessionConnect`).
     pub owner: DeviceAddr,
     pub owner_display: String,
     pub title: String,
     pub created_at: Timestamp,
+    /// Human device name of `owner` (`office-pc`), for device-aware peer matching.
+    #[serde(default)]
+    pub peer_device_name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +512,12 @@ pub struct SharedSessionRecord {
     pub shared_paths: Vec<String>,
     pub repo_root: Option<PathBuf>,
     pub stopped: bool,
+    /// Per-session action policy override (`None` = inherit the account default).
+    #[serde(default)]
+    pub action_policy: Option<ActionPolicy>,
+    /// `true` for a grantee-side paired session (`S_B`) created by `connect`.
+    #[serde(default)]
+    pub is_grantee: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -591,6 +638,35 @@ pub trait Store: Send + Sync {
 
     async fn put_received_share(&self, share: &ReceivedShareRecord) -> Result<(), StoreError>;
     async fn list_received_shares(&self) -> Result<Vec<ReceivedShareRecord>, StoreError>;
+    /// Removes the received-share route keyed by `grant` (symmetric disconnect/revocation).
+    async fn delete_received_share_by_grant(&self, grant: &GrantId) -> Result<(), StoreError> {
+        let _ = grant;
+        Err(StoreError::NotImplemented("delete_received_share_by_grant"))
+    }
+
+    /// Sets (or clears with `None`) a session's action policy override.
+    async fn set_session_action_policy(
+        &self,
+        session: &SharedSessionId,
+        policy: Option<ActionPolicy>,
+    ) -> Result<(), StoreError> {
+        let mut record = self
+            .get_shared_session(session)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(session.to_string()))?;
+        record.action_policy = policy;
+        self.put_shared_session(&record).await
+    }
+
+    /// Locally authoritative settings (`local_settings` table in schema v3).
+    async fn get_local_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let _ = key;
+        Err(StoreError::NotImplemented("get_local_setting"))
+    }
+    async fn put_local_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let _ = (key, value);
+        Err(StoreError::NotImplemented("put_local_setting"))
+    }
 
     async fn hold_put(&self, id: &HoldId, record: &HeldRecord) -> Result<(), StoreError>;
     async fn hold_take(&self, id: &HoldId) -> Result<Option<HeldRecord>, StoreError>;
@@ -666,6 +742,13 @@ pub trait RepoReader: Send + Sync {
         end_line: Option<u32>,
     ) -> Result<RepoFile, AnswerError>;
     async fn grep(&self, query: &str, max_matches: usize) -> Result<Vec<GrepMatch>, AnswerError>;
+    /// `true` iff `raw_path` (absolute or workspace-relative) canonicalizes inside this reader's
+    /// root and is not denied by scanner globs, repository policy, or self-protection fences.
+    /// Fails closed (`false`) by default.
+    fn check_path(&self, raw_path: &str) -> bool {
+        let _ = raw_path;
+        false
+    }
 }
 
 pub struct AnswerScope<'a> {

@@ -408,7 +408,8 @@ impl AnswerRouter {
     #[must_use]
     pub fn for_mode(&self, mode: AnsweringMode) -> Option<Arc<dyn Answerer>> {
         match mode {
-            AnsweringMode::AskMeFirst => None,
+            // The live session answers `LiveReadOnly` turns itself (never an automatic answerer).
+            AnsweringMode::AskMeFirst | AnsweringMode::LiveReadOnly => None,
             AnsweringMode::SharedContextOnly => Some(Arc::clone(&self.shared)),
             AnsweringMode::ReadOnlySideHelper => Some(Arc::clone(&self.side)),
         }

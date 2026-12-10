@@ -42,8 +42,9 @@ use agentchat_ports::{
     StoreError,
 };
 use agentchat_protocol::{
-    AnsweringMode, DeviceAddr, DeviceId, EnvelopeHeader, EnvelopeId, GrantId, HoldId, NoteId,
-    ParticipantId, ReasonCode, SealedEnvelope, SharedSessionId, TaskId, TaskState, Timestamp,
+    ActionPolicy, AnsweringMode, DeviceAddr, DeviceId, EnvelopeHeader, EnvelopeId, GrantId, HoldId,
+    NoteId, ParticipantId, ReasonCode, SealedEnvelope, SharedSessionId, TaskId, TaskState,
+    Timestamp,
 };
 use async_trait::async_trait;
 use getrandom::SysRng;
@@ -204,7 +205,21 @@ fn header_of(sealed: &SealedEnvelope) -> Result<EnvelopeHeader, StoreError> {
 }
 
 /// Row-bound associated data: `domain || 0 || table || 0 || column || 0 || row-id`.
-fn aad(table: &str, column: &str, row: &str) -> Vec<u8> {
+/// Grant-bound AAD for schema v3 `received_shares` rows.
+pub(crate) fn received_share_aad(grant: &str) -> Vec<u8> {
+    aad("received_shares", "grant_record", grant)
+}
+
+/// Plaintext `shared_sessions.action_policy` column token (enum tag only, never prose).
+fn action_policy_token(policy: Option<ActionPolicy>) -> Option<&'static str> {
+    policy.map(|p| match p {
+        ActionPolicy::AskBeforeActions => "ask_before_actions",
+        ActionPolicy::AllowOwnComputers => "allow_own_computers",
+        ActionPolicy::AllowEveryoneHere => "allow_everyone_here",
+    })
+}
+
+pub(crate) fn aad(table: &str, column: &str, row: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(AAD_DOMAIN.len() + table.len() + column.len() + row.len() + 3);
     out.extend_from_slice(AAD_DOMAIN);
     out.push(0);
@@ -217,7 +232,7 @@ fn aad(table: &str, column: &str, row: &str) -> Vec<u8> {
 }
 
 /// At-rest sealing helper bound to the 32-byte `StoreKey`.
-struct AtRest {
+pub(crate) struct AtRest {
     key: Zeroizing<[u8; 32]>,
 }
 
@@ -238,7 +253,7 @@ impl AtRest {
             .map_err(|_| StoreError::Integrity("at-rest ciphertext failed authentication".into()))
     }
 
-    fn seal_json<T: Serialize>(
+    pub(crate) fn seal_json<T: Serialize>(
         &self,
         aad: &[u8],
         value: &T,
@@ -247,7 +262,7 @@ impl AtRest {
         self.seal(aad, &plaintext)
     }
 
-    fn open_json<T: DeserializeOwned>(
+    pub(crate) fn open_json<T: DeserializeOwned>(
         &self,
         aad: &[u8],
         ct: &[u8],
@@ -331,7 +346,7 @@ impl SqliteStore {
             .map_err(sql_err)?;
         conn.pragma_update(None, "secure_delete", "ON")
             .map_err(sql_err)?;
-        schema::migrate(&mut conn)?;
+        schema::migrate(&mut conn, None, schema::PRE_KEY_VERSION)?;
 
         let inner = Arc::new(SqliteInner {
             conn: Mutex::new(conn),
@@ -341,6 +356,10 @@ impl SqliteStore {
             audit_key,
         });
         inner.check_or_init_key()?;
+        {
+            let mut conn = inner.lock();
+            schema::migrate(&mut conn, Some(&inner.at_rest), SCHEMA_VERSION)?;
+        }
         inner.upgrade_legacy_audit_chain_if_needed()?;
         Ok(Self { inner })
     }
@@ -724,10 +743,23 @@ impl SqliteInner {
             session,
         )?;
         conn.execute(
-            "INSERT INTO shared_sessions (id, record_ct, record_nonce) VALUES (?1, ?2, ?3)
+            "INSERT INTO shared_sessions (id, record_ct, record_nonce, action_policy, role)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO UPDATE SET record_ct = excluded.record_ct,
-                                           record_nonce = excluded.record_nonce",
-            params![session.id.as_str(), ct, nonce],
+                                           record_nonce = excluded.record_nonce,
+                                           action_policy = excluded.action_policy,
+                                           role = excluded.role",
+            params![
+                session.id.as_str(),
+                ct,
+                nonce,
+                action_policy_token(session.action_policy),
+                if session.is_grantee {
+                    "grantee"
+                } else {
+                    "owner"
+                }
+            ],
         )
         .map_err(sql_err)?;
         Ok(())
@@ -1236,18 +1268,20 @@ impl SqliteInner {
     }
 
     fn put_received_share(&self, share: &ReceivedShareRecord) -> Result<(), StoreError> {
-        let (ct, nonce) = self.at_rest.seal_json(
-            &aad("received_shares", "record", share.share.as_str()),
-            share,
-        )?;
+        let (ct, nonce) = self
+            .at_rest
+            .seal_json(&received_share_aad(share.grant.as_str()), share)?;
         self.lock()
             .execute(
-                "INSERT INTO received_shares (share, created_at, record_ct, record_nonce)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(share) DO UPDATE SET created_at = excluded.created_at,
+                "INSERT INTO received_shares
+                     (grant, share, created_at, peer_device_name, record_ct, record_nonce)
+                 VALUES (?1, ?2, ?3, '', ?4, ?5)
+                 ON CONFLICT(grant) DO UPDATE SET share = excluded.share,
+                                                  created_at = excluded.created_at,
                                                   record_ct = excluded.record_ct,
                                                   record_nonce = excluded.record_nonce",
                 params![
+                    share.grant.as_str(),
                     share.share.as_str(),
                     ts_to_sql(share.created_at)?,
                     ct,
@@ -1258,11 +1292,43 @@ impl SqliteInner {
         Ok(())
     }
 
+    fn delete_received_share_by_grant(&self, grant: &GrantId) -> Result<(), StoreError> {
+        self.lock()
+            .execute(
+                "DELETE FROM received_shares WHERE grant = ?1",
+                params![grant.as_str()],
+            )
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    fn get_local_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        self.lock()
+            .query_row(
+                "SELECT value FROM local_settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)
+    }
+
+    fn put_local_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.lock()
+            .execute(
+                "INSERT INTO local_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
     fn list_received_shares(&self) -> Result<Vec<ReceivedShareRecord>, StoreError> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT share, record_ct, record_nonce FROM received_shares ORDER BY created_at, share",
+                "SELECT grant, record_ct, record_nonce FROM received_shares ORDER BY created_at, grant",
             )
             .map_err(sql_err)?;
         let rows = stmt
@@ -1276,12 +1342,16 @@ impl SqliteInner {
             .map_err(sql_err)?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, ct, nonce) = row.map_err(sql_err)?;
-            out.push(self.at_rest.open_json(
-                &aad("received_shares", "record", &id),
-                &ct,
-                &nonce,
-            )?);
+            let (grant, ct, nonce) = row.map_err(sql_err)?;
+            let record: ReceivedShareRecord =
+                self.at_rest
+                    .open_json(&received_share_aad(&grant), &ct, &nonce)?;
+            if record.grant.as_str() != grant {
+                return Err(StoreError::Integrity(
+                    "received share row does not match its sealed grant".to_string(),
+                ));
+            }
+            out.push(record);
         }
         Ok(out)
     }
@@ -1852,6 +1922,25 @@ impl Store for SqliteStore {
         self.run_blocking(SqliteInner::list_received_shares).await
     }
 
+    async fn delete_received_share_by_grant(&self, grant: &GrantId) -> Result<(), StoreError> {
+        let grant = grant.clone();
+        self.run_blocking(move |inner| inner.delete_received_share_by_grant(&grant))
+            .await
+    }
+
+    async fn get_local_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let key = key.to_string();
+        self.run_blocking(move |inner| inner.get_local_setting(&key))
+            .await
+    }
+
+    async fn put_local_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let key = key.to_string();
+        let value = value.to_string();
+        self.run_blocking(move |inner| inner.put_local_setting(&key, &value))
+            .await
+    }
+
     async fn hold_put(&self, id: &HoldId, record: &HeldRecord) -> Result<(), StoreError> {
         let id = id.clone();
         let record = record.clone();
@@ -1918,7 +2007,205 @@ impl Store for SqliteStore {
 
 #[cfg(test)]
 mod tests {
+    use agentchat_protocol::ShareId;
+
     use super::*;
+
+    fn addr(seed: u8) -> DeviceAddr {
+        DeviceAddr {
+            participant: ParticipantId::from_timestamp_and_random(1, [seed; 10]),
+            device: DeviceId::from_timestamp_and_random(1, [seed.wrapping_add(1); 10]),
+        }
+    }
+
+    fn received(
+        share: &ShareId,
+        grant_seed: u8,
+        created: u64,
+        device: &str,
+    ) -> ReceivedShareRecord {
+        ReceivedShareRecord {
+            share: share.clone(),
+            grant: GrantId::from_timestamp_and_random(1, [grant_seed; 10]),
+            session: SharedSessionId::from_timestamp_and_random(1, [grant_seed; 10]),
+            owner: addr(grant_seed),
+            owner_display: format!("Peer {grant_seed}"),
+            title: format!("CANARY-TITLE-{grant_seed}"),
+            created_at: Timestamp(created),
+            peer_device_name: device.to_string(),
+        }
+    }
+
+    /// Builds a schema-v2 database with v2-shaped (share-keyed, share-bound AAD) rows.
+    fn build_v2(path: &Path, key: [u8; 32], rows: &[ReceivedShareRecord]) {
+        let mut conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        assert_eq!(schema::migrate(&mut conn, None, 2).unwrap(), 2);
+        let inner = SqliteInner {
+            conn: Mutex::new(conn),
+            at_rest: AtRest {
+                key: Zeroizing::new(key),
+            },
+            audit_key: None,
+        };
+        inner.check_or_init_key().unwrap();
+        for r in rows {
+            let (ct, nonce) = inner
+                .at_rest
+                .seal_json(&aad("received_shares", "record", r.share.as_str()), r)
+                .unwrap();
+            inner
+                .lock()
+                .execute(
+                    "INSERT INTO received_shares (share, created_at, record_ct, record_nonce)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        r.share.as_str(),
+                        ts_to_sql(r.created_at).unwrap(),
+                        ct,
+                        nonce
+                    ],
+                )
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_to_v3_rekeys_received_shares_by_grant_and_keeps_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.db");
+        let key = [0x42; 32];
+        let share_a = ShareId::from_timestamp_and_random(1, [0xA; 10]);
+        let share_b = ShareId::from_timestamp_and_random(1, [0xB; 10]);
+        let legacy = vec![received(&share_a, 1, 10, ""), received(&share_b, 2, 20, "")];
+        build_v2(&path, key, &legacy);
+
+        let store = SqliteStore::open(&path, key).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 3);
+        let migrated = store.list_received_shares().await.unwrap();
+        assert_eq!(migrated, legacy, "every v2 row survives the table swap");
+
+        // An untargeted link redeemed by a second peer under a NEW grant no longer collides.
+        let second = received(&share_a, 3, 30, "office-pc");
+        store.put_received_share(&second).await.unwrap();
+        let all = store.list_received_shares().await.unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all.iter().filter(|r| r.share == share_a).count(), 2);
+        assert_eq!(all[2].peer_device_name, "office-pc");
+
+        // Upsert by grant (e.g. in-place SessionConnect upgrade) replaces, never duplicates.
+        let mut upgraded = second.clone();
+        upgraded.title = "billing-api".into();
+        store.put_received_share(&upgraded).await.unwrap();
+        let all = store.list_received_shares().await.unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().any(|r| r.title == "billing-api"));
+
+        store
+            .delete_received_share_by_grant(&second.grant)
+            .await
+            .unwrap();
+        assert_eq!(store.list_received_shares().await.unwrap(), legacy);
+
+        // Device labels stay sealed: the plaintext column is always empty.
+        store.put_received_share(&second).await.unwrap();
+        let plain: Vec<String> = {
+            let conn = store.inner.lock();
+            let mut stmt = conn
+                .prepare("SELECT peer_device_name FROM received_shares")
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert!(plain.iter().all(String::is_empty));
+
+        // Reopening is idempotent and preserves everything.
+        drop(store);
+        let reopened = SqliteStore::open(&path, key).unwrap();
+        assert_eq!(reopened.list_received_shares().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn v3_migration_with_wrong_key_fails_closed_and_keeps_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2-wrong.db");
+        let share = ShareId::from_timestamp_and_random(1, [0xC; 10]);
+        build_v2(&path, [0x11; 32], &[received(&share, 4, 10, "")]);
+        assert!(matches!(
+            SqliteStore::open(&path, [0x22; 32]),
+            Err(StoreError::Integrity(_))
+        ));
+        let store = SqliteStore::open(&path, [0x11; 32]).unwrap();
+        assert_eq!(store.list_received_shares().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn local_settings_and_session_action_policy_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("v3.db"), [0x33; 32]).unwrap();
+        assert_eq!(
+            store
+                .get_local_setting("account_allow_own_computer_actions")
+                .await
+                .unwrap(),
+            None
+        );
+        store
+            .put_local_setting("account_allow_own_computer_actions", "false")
+            .await
+            .unwrap();
+        store
+            .put_local_setting("account_allow_own_computer_actions", "true")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_local_setting("account_allow_own_computer_actions")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+        let session = SharedSessionRecord {
+            id: SharedSessionId::from_timestamp_and_random(1, [7; 10]),
+            endpoint: EndpointId("ep".into()),
+            title: "s".into(),
+            runs_in: "Claude Code".into(),
+            mode: AnsweringMode::LiveReadOnly,
+            binding_generation: 0,
+            shared_paths: Vec::new(),
+            repo_root: None,
+            stopped: false,
+            action_policy: None,
+            is_grantee: true,
+        };
+        store.put_shared_session(&session).await.unwrap();
+        store
+            .set_session_action_policy(&session.id, Some(ActionPolicy::AllowEveryoneHere))
+            .await
+            .unwrap();
+        let back = store
+            .get_shared_session(&session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(back.action_policy, Some(ActionPolicy::AllowEveryoneHere));
+        assert!(back.is_grantee);
+        let (policy_col, role_col): (Option<String>, String) = store
+            .inner
+            .lock()
+            .query_row(
+                "SELECT action_policy, role FROM shared_sessions WHERE id = ?1",
+                params![session.id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(policy_col.as_deref(), Some("allow_everyone_here"));
+        assert_eq!(role_col, "grantee");
+    }
 
     #[test]
     fn aad_is_row_bound_and_unambiguous() {

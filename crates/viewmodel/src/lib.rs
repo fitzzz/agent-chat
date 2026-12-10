@@ -7,7 +7,7 @@
 //! `ViewSnapshot` and emit `ViewIntent` / HMAC-bound `ActionToken`.
 
 use agentchat_policy::{HoldReason, OwnerDecision};
-use agentchat_protocol::{AnsweringMode, HoldId, Intent, SharedSessionId, Timestamp};
+use agentchat_protocol::{ActionPolicy, AnsweringMode, HoldId, Intent, SharedSessionId, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -55,6 +55,8 @@ pub enum Tone {
     Paused,
     Offline,
     Problem,
+    /// An agent is currently answering a live peer turn.
+    Active,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
@@ -89,6 +91,29 @@ pub struct RiskChip {
     pub severe: bool,
 }
 
+/// Plain-English preview of a file edit or command a confined live turn wants to perform.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ActionRequestView {
+    pub verb: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_preview: Option<String>,
+    /// When a live hook is waiting (Wait-or-Park), the moment it stops waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_deadline_ms: Option<Timestamp>,
+}
+
+/// Calm strip shown while an agent answers a live peer turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ActiveTurnBanner {
+    pub session: SharedSessionId,
+    pub peer_display: String,
+    pub read_only: bool,
+    pub started_at: Timestamp,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ApprovalCard {
     pub hold: HoldId,
@@ -104,6 +129,10 @@ pub struct ApprovalCard {
     pub draft: Option<String>,
     pub choices: Vec<ActionButton>,
     pub received_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_request: Option<ActionRequestView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -113,6 +142,15 @@ pub struct SharedState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_url: Option<String>,
     pub active_grants: u32,
+    #[serde(default)]
+    pub action_policy: Option<ActionPolicy>,
+    #[serde(default)]
+    pub effective_action_policy: ActionPolicy,
+    /// Plain-English connected peers (`"Fitz · office-pc"`), never raw identifiers.
+    #[serde(default)]
+    pub connected_peers: Vec<String>,
+    #[serde(default)]
+    pub is_grantee: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -144,6 +182,10 @@ pub struct TrayView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setting_requests: Vec<SettingRequestBanner>,
     pub actions: Vec<ActionButton>,
+    #[serde(default)]
+    pub active_turn: Option<ActiveTurnBanner>,
+    #[serde(default)]
+    pub allow_own_computer_actions: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -233,9 +275,26 @@ pub enum ViewIntent {
     OpenWeb {
         path: String,
     },
+    SetSessionActionPolicy {
+        session: SharedSessionId,
+        policy: Option<ActionPolicy>,
+    },
+    SetAccountActionPolicy {
+        allow_own_computer_actions: bool,
+    },
+    ConnectShareUrl {
+        url: String,
+    },
+    StopActiveTurn {
+        session: SharedSessionId,
+    },
 }
 
 /// Pure domain events consumed by `agentchat-presenter` to maintain `ViewSnapshot` state.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "frozen Ring-0 contract variant shapes; events are reduced one at a time in-process"
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum DomainEvent {
@@ -248,4 +307,6 @@ pub enum DomainEvent {
     ActivityRecorded(ActivityItem),
     SettingRequestAdded { request_id: String, summary: String },
     SettingRequestResolved { request_id: String },
+    ActiveTurnChanged(Option<ActiveTurnBanner>),
+    AccountActionPolicyChanged { allow_own_computer_actions: bool },
 }

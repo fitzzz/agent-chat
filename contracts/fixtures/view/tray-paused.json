@@ -3,7 +3,7 @@
   "rev": 5,
   "screen": "tray",
   "state": {
-    "headline": "Paused — teammates' agents will wait",
+    "headline": "Paused. Teammates' agents will wait",
     "tone": "paused",
     "waiting": [],
     "sessions": [
@@ -15,7 +15,14 @@
           "session": "ss_01M9D0FWM0040G2081040G2081",
           "mode": "shared_context_only",
           "share_url": "https://chat.example.com/s/demo-payments#v=1&k=DEMO-FIXTURE-KEY",
-          "active_grants": 2
+          "active_grants": 2,
+          "action_policy": null,
+          "effective_action_policy": "ask_before_actions",
+          "connected_peers": [
+            "Bob Tanaka · bob-laptop",
+            "Alice Moreau · office-pc"
+          ],
+          "is_grantee": false
         },
         "wakes_by_itself": true
       },
@@ -26,7 +33,13 @@
         "shared": {
           "session": "ss_01M9D0FWM0081040G2081040G2",
           "mode": "read_only_side_helper",
-          "active_grants": 1
+          "active_grants": 1,
+          "action_policy": "allow_own_computers",
+          "effective_action_policy": "allow_own_computers",
+          "connected_peers": [
+            "Chen Wei · chen-workstation"
+          ],
+          "is_grantee": true
         },
         "wakes_by_itself": false
       },
@@ -56,10 +69,17 @@
         "token": "v1.5.4919bf881f641c2a620e60f5b8a9d65c"
       },
       {
+        "label": "Allow actions from my other computers",
+        "style": "subtle",
+        "token": "v1.5.e669e485b34f468624c524056d87e246"
+      },
+      {
         "label": "Open web dashboard",
         "style": "subtle",
         "token": "v1.5.7118fa4b0461ce60c3c1b935e74fac35"
       }
-    ]
+    ],
+    "active_turn": null,
+    "allow_own_computer_actions": false
   }
 }

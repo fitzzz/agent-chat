@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use agentchat_crypto::rand_core::{TryCryptoRng, TryRng};
 use agentchat_crypto::{DeviceKeys, DeviceSecret, Opened, open_envelope, seal_envelope};
-use agentchat_policy::{GrantSnapshot, InboundContext, InboundVerdict, Limits, Route};
+use agentchat_policy::{ActGrant, GrantSnapshot, InboundContext, InboundVerdict, Limits, Route};
 use agentchat_protocol::{
     AnsweredBy, AnsweringMode, BodyKind, CipherSuite, ContentRef, DeviceAddr, DeviceId,
     EnvelopeBody, EnvelopeHeader, EnvelopeId, GrantId, Intent, KemKeyId, ParticipantId, Provenance,
@@ -112,6 +112,7 @@ pub fn request(intent: Intent, text: &str) -> EnvelopeBody {
         intent,
         text: text.to_string(),
         refs: Vec::new(),
+        turn_budget: None,
     }))
 }
 
@@ -120,6 +121,7 @@ pub fn request_with_refs(intent: Intent, text: &str, refs: Vec<ContentRef>) -> E
         intent,
         text: text.to_string(),
         refs,
+        turn_budget: None,
     }))
 }
 
@@ -218,6 +220,8 @@ pub struct Ctx {
     pub thread_auto_turns: u32,
     pub identical_repeat_count: u32,
     pub repo_policy: Option<RepoPolicy>,
+    pub live_confinement_active: bool,
+    pub act_grant: Option<ActGrant>,
 }
 
 impl Ctx {
@@ -237,6 +241,7 @@ impl Ctx {
                 expires_at: Some(NOW.saturating_add_secs(86_400)),
                 revoked: false,
                 muted: false,
+                action_policy: None,
             }),
             matching_open_ticket: false,
             owner_paused: false,
@@ -245,6 +250,8 @@ impl Ctx {
             thread_auto_turns: 0,
             identical_repeat_count: 0,
             repo_policy: None,
+            live_confinement_active: false,
+            act_grant: None,
         }
     }
 
@@ -262,6 +269,8 @@ impl Ctx {
             thread_auto_turns: self.thread_auto_turns,
             identical_repeat_count: self.identical_repeat_count,
             repo_policy: self.repo_policy.as_ref(),
+            live_confinement_active: self.live_confinement_active,
+            act_grant: self.act_grant,
         }
     }
 
@@ -283,6 +292,11 @@ pub fn label(v: &InboundVerdict) -> String {
             Route::AutoAnswer(AnsweringMode::ReadOnlySideHelper) => {
                 "deliver:auto_answer:read_only_side_helper".into()
             }
+            Route::AutoAnswer(AnsweringMode::LiveReadOnly) => {
+                "deliver:auto_answer:live_read_only".into()
+            }
+            Route::AutoLiveReadOnly => "deliver:auto_live_read_only".into(),
+            Route::AutoLiveAct => "deliver:auto_live_act".into(),
             Route::NoteNoWake => "deliver:note_no_wake".into(),
             Route::LiveSession => "deliver:live_session".into(),
             Route::ReplyToAsker => "deliver:reply_to_asker".into(),

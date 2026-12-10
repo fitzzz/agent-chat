@@ -15,7 +15,14 @@
           "session": "ss_01M9D0FWM0040G2081040G2081",
           "mode": "shared_context_only",
           "share_url": "https://chat.example.com/s/demo-payments#v=1&k=DEMO-FIXTURE-KEY",
-          "active_grants": 2
+          "active_grants": 2,
+          "action_policy": null,
+          "effective_action_policy": "ask_before_actions",
+          "connected_peers": [
+            "Bob Tanaka · bob-laptop",
+            "Alice Moreau · office-pc"
+          ],
+          "is_grantee": false
         },
         "wakes_by_itself": true
       },
@@ -26,7 +33,13 @@
         "shared": {
           "session": "ss_01M9D0FWM0081040G2081040G2",
           "mode": "read_only_side_helper",
-          "active_grants": 1
+          "active_grants": 1,
+          "action_policy": "allow_own_computers",
+          "effective_action_policy": "allow_own_computers",
+          "connected_peers": [
+            "Chen Wei · chen-workstation"
+          ],
+          "is_grantee": true
         },
         "wakes_by_itself": false
       },
@@ -56,10 +69,17 @@
         "token": "v1.4.56fa304da819956f09cea7faf58fd395"
       },
       {
+        "label": "Allow actions from my other computers",
+        "style": "subtle",
+        "token": "v1.4.40bb003c2138c600e309d635a5ffe7d5"
+      },
+      {
         "label": "Open web dashboard",
         "style": "subtle",
         "token": "v1.4.3eeff3b2c047c0f41bd218a8d8a9dae9"
       }
-    ]
+    ],
+    "active_turn": null,
+    "allow_own_computer_actions": false
   }
 }

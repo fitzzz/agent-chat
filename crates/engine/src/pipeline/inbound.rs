@@ -7,9 +7,11 @@
 
 use agentchat_crypto::{Opened, audit_chain_next, open_envelope};
 use agentchat_ipc_contract::InboxItem;
+use agentchat_policy::confine::ConfineCapability;
 use agentchat_policy::{
-    Cleared, GrantSnapshot, InboundContext, InboundDelivery, InboundVerdict, QuietNoteKind, Route,
-    build_doorbell, build_quiet_note, evaluate_inbound, frame_for_model,
+    Cleared, GrantSnapshot, GuardStatus, InboundContext, InboundDelivery, InboundVerdict,
+    QuietNoteKind, Route, authorize_action, build_doorbell, build_quiet_note, evaluate_inbound,
+    frame_for_model,
 };
 use agentchat_ports::{Accepted, DirectoryError, Incoming};
 use agentchat_protocol::{
@@ -19,7 +21,8 @@ use agentchat_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
-    Direction, Engine, InboxEntry, MAX_LABEL_CHARS, MAX_TRACKED_GRANTS, Ticket, sanitize_label,
+    Direction, Engine, InboxEntry, MAX_LABEL_CHARS, MAX_TRACKED_GRANTS, MAX_TRACKED_THREADS,
+    Ticket, sanitize_label,
 };
 use crate::tripwire;
 
@@ -458,8 +461,8 @@ impl Engine {
             }
             Control::GrantRevoked { grant } if sender_pinned => {
                 // Authorize by object ownership: only the owner of a received share with `grant`
-                // may revoke it.
-                let authorized = self
+                // (or, for a paired tunnel, the peer our mirror grant authorizes) may revoke it.
+                let owns_route = self
                     .inner
                     .store
                     .list_received_shares()
@@ -467,7 +470,11 @@ impl Engine {
                     .unwrap_or_default()
                     .into_iter()
                     .any(|r| r.grant == grant && r.owner == header.from);
-                if !authorized {
+                let mirrored = matches!(
+                    self.inner.store.grant(&grant).await,
+                    Ok(Some(g)) if g.grantee_devices.contains(&header.from)
+                );
+                if !owns_route && !mirrored {
                     tracing::warn!(
                         target: "agentchat::inbound",
                         %grant,
@@ -476,10 +483,54 @@ impl Engine {
                     );
                     return InboundOutcome::Dropped("grant revocation not authorized by owner");
                 }
-                self.mark_received_revoked(grant).await;
+                if owns_route {
+                    self.mark_received_revoked(grant.clone()).await;
+                }
+                self.teardown_mirrored_grant(&header.from, &grant).await;
                 self.refresh_sessions_view().await;
                 self.bump();
                 InboundOutcome::Processed
+            }
+            Control::SessionConnect {
+                share,
+                grant,
+                grantee_session,
+                grantee_device_name,
+                grantee_session_title,
+                grantee_runs_in,
+                proof,
+            } if sender_pinned => {
+                match self
+                    .owner_accept_session_connect(
+                        header,
+                        &share,
+                        &grant,
+                        &grantee_session,
+                        &grantee_device_name,
+                        &grantee_session_title,
+                        &grantee_runs_in,
+                        proof.as_bytes(),
+                    )
+                    .await
+                {
+                    Ok(()) => InboundOutcome::Processed,
+                    Err(e) => {
+                        tracing::warn!(target: "agentchat::tunnel", %e, "session connect rejected");
+                        InboundOutcome::Dropped("session connect rejected")
+                    }
+                }
+            }
+            Control::SessionDisconnect { grant, session } if sender_pinned => {
+                match self
+                    .handle_session_disconnect(header, &grant, &session)
+                    .await
+                {
+                    Ok(()) => InboundOutcome::Processed,
+                    Err(e) => {
+                        tracing::warn!(target: "agentchat::tunnel", %e, "session disconnect rejected");
+                        InboundOutcome::Dropped("session disconnect rejected")
+                    }
+                }
             }
             _ => InboundOutcome::Dropped("control from unpinned sender"),
         }
@@ -568,12 +619,22 @@ impl Engine {
                 }
                 u32::try_from(q.len()).unwrap_or(u32::MAX)
             });
+            let _ = grant_window_turns;
             let per_thread_turns = st
                 .thread_auto_turns
                 .get(&(header.grant.clone(), body.thread.clone()))
                 .copied()
                 .unwrap_or(0);
-            let turns = grant_window_turns.max(per_thread_turns);
+            // Per-thread only (AUTO-LIVE-001): the per-grant window feeds G8, never G9. A human
+            // turn budget that ran out trips the loop breaker exactly like the hard cap.
+            let budget_spent = st.thread_budgets.get(&body.thread).is_some_and(|b| {
+                st.thread_turns_used.get(&body.thread).copied().unwrap_or(0) >= *b
+            });
+            let turns = if budget_spent {
+                per_thread_turns.max(self.limits().max_auto_round_trips_per_thread)
+            } else {
+                per_thread_turns
+            };
             let repeats = req_digest.map_or(0, |digest| {
                 st.repeats
                     .get(&header.grant)
@@ -582,6 +643,9 @@ impl Engine {
             });
             (st.paused, open_ticket, window, turns, repeats)
         };
+        let (live_confinement_active, act_grant) = self
+            .live_context(grant.as_ref(), body, &header.from, repo_policy.as_ref())
+            .await;
         let ctx = InboundContext {
             now,
             limits: self.limits(),
@@ -595,8 +659,40 @@ impl Engine {
             thread_auto_turns: if force_hold { 0 } else { turns },
             identical_repeat_count: if force_hold { 0 } else { repeats },
             repo_policy: repo_policy.as_ref(),
+            live_confinement_active,
+            act_grant,
         };
         evaluate_inbound(opened, body, &ctx)
+    }
+
+    /// Proof-of-hook confinement for the target session's endpoint and, for action requests,
+    /// the unforgeable `ActGrant` from the effective action policy.
+    async fn live_context(
+        &self,
+        grant: Option<&GrantSnapshot>,
+        body: &EnvelopeBody,
+        from: &DeviceAddr,
+        repo_policy: Option<&RepoPolicy>,
+    ) -> (bool, Option<agentchat_policy::ActGrant>) {
+        let BodyKind::Request(req) = &body.kind else {
+            return (false, None);
+        };
+        let Some(g) = grant else {
+            return (false, None);
+        };
+        let Ok(Some(session)) = self.inner.store.get_shared_session(&g.session).await else {
+            return (false, None);
+        };
+        let guard = self.guard_status(&session.endpoint);
+        let active = guard == GuardStatus::Enforced;
+        if req.intent != Intent::RequestAction {
+            return (active, None);
+        }
+        let policy = g
+            .action_policy
+            .unwrap_or_else(|| self.effective_action_policy(&session));
+        let own = self.sender_is_verified_own_device(from).await;
+        (active, authorize_action(guard, policy, own, repo_policy))
     }
 
     /// After a restart the in-memory ticket table is empty; a reply/status for a still-open
@@ -841,6 +937,9 @@ impl Engine {
             Route::AutoAnswer(mode) => {
                 self.open_inbound_ticket(&header, &delivery.get().body)
                     .await;
+                if let BodyKind::Request(req) = &delivery.get().body.kind {
+                    self.note_thread_request(&delivery.get().body.thread, req.turn_budget);
+                }
                 let chips = tripwire::scan(&delivery.get().sanitized_text);
                 if chips.is_empty() {
                     self.dispatch_answer(delivery, Some(opened), mode).await;
@@ -856,9 +955,147 @@ impl Engine {
                     .await;
                 }
             }
+            Route::AutoLiveReadOnly => {
+                self.on_auto_live(&opened, delivery, ConfineCapability::ReadOnly)
+                    .await;
+            }
+            Route::AutoLiveAct => {
+                self.on_auto_live(&opened, delivery, ConfineCapability::WorkspaceActions)
+                    .await;
+            }
             // Unreachable from `evaluate_inbound` by construction (only `policy::release`).
             Route::LiveSession => {}
         }
+    }
+
+    /// Counts one automatic turn on `(grant, thread)` (G9 loop breaker input, bounded maps).
+    pub(crate) fn count_auto_turn(&self, grant: &GrantId, thread: &agentchat_protocol::ThreadId) {
+        let now = self.now();
+        let window_start = now.saturating_sub_secs(u64::from(self.limits().rate_window_s));
+        let mut st = self.state();
+        if !st.grant_auto_turns.contains_key(grant)
+            && st.grant_auto_turns.len() >= MAX_TRACKED_GRANTS
+            && let Some(oldest) = st.grant_auto_turns.keys().next().cloned()
+        {
+            st.grant_auto_turns.remove(&oldest);
+        }
+        let cap = (self.limits().max_auto_round_trips_per_thread as usize + 8).max(32);
+        let q = st.grant_auto_turns.entry(grant.clone()).or_default();
+        while q.front().is_some_and(|t| *t < window_start) {
+            q.pop_front();
+        }
+        if q.len() >= cap {
+            q.pop_front();
+        }
+        q.push_back(now);
+        let key = (grant.clone(), thread.clone());
+        if let Some(count) = st.thread_auto_turns.get_mut(&key) {
+            *count = count.saturating_add(1);
+        } else {
+            while st.thread_auto_turns.len() >= MAX_TRACKED_THREADS {
+                if let Some(oldest) = st.thread_auto_turns_order.pop_front() {
+                    st.thread_auto_turns.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            st.thread_auto_turns.insert(key.clone(), 1);
+            st.thread_auto_turns_order.push_back(key);
+        }
+    }
+
+    /// `Route::AutoLiveReadOnly` / `Route::AutoLiveAct`: queue the framed request for the live
+    /// session and ring it (FIFO: only when no other confined turn is running there).
+    async fn on_auto_live(
+        &self,
+        opened: &Opened,
+        delivery: Cleared<InboundDelivery>,
+        capability: ConfineCapability,
+    ) {
+        let header = opened.header().clone();
+        let d = delivery.get().clone();
+        let BodyKind::Request(req) = &d.body.kind else {
+            return;
+        };
+        // Defense in depth behind policy G12: never auto-route secret/action asks.
+        let chips = tripwire::scan(&d.sanitized_text);
+        if !chips.is_empty() {
+            self.open_inbound_ticket(&header, &d.body).await;
+            self.escalate(
+                opened,
+                &delivery,
+                agentchat_policy::HoldReason::SensitiveContent,
+                chips,
+                None,
+            )
+            .await;
+            return;
+        }
+        let Some(session_id) = d.body.target.clone() else {
+            self.reject_request(&delivery, ReasonCode::PolicyDenied)
+                .await;
+            return;
+        };
+        let Ok(session) = self.session_record(&session_id).await else {
+            self.reject_request(&delivery, ReasonCode::NotAuthorized)
+                .await;
+            return;
+        };
+        if session.stopped {
+            self.reject_request(&delivery, ReasonCode::NotAuthorized)
+                .await;
+            return;
+        }
+        self.open_inbound_ticket(&header, &d.body).await;
+        if let Some(t) = self.state().tickets.get_mut(&d.body.task) {
+            t.live_approved = true;
+            t.endpoint = Some(session.endpoint.clone());
+        }
+        self.count_auto_turn(&d.grant, &d.body.thread);
+        let turns_remaining = self.note_thread_request(&d.body.thread, req.turn_budget);
+        let (from_display, _, trust_label) = self.peer_trust_label(&d.from).await;
+        {
+            let mut st = self.state();
+            st.live_deliveries
+                .insert(d.body.task.clone(), delivery.clone());
+            st.inbox.push(InboxEntry {
+                endpoint: Some(session.endpoint.clone()),
+                item: InboxItem {
+                    ticket: d.body.task.clone(),
+                    thread: d.body.thread.clone(),
+                    from_display: from_display.clone(),
+                    intent: req.intent,
+                    framed_text: frame_for_model(&d, &from_display, trust_label),
+                    received_at: self.now(),
+                    turns_remaining,
+                },
+                is_note: false,
+                lease: None,
+                nudged: false,
+                last_ring_floor: false,
+                peer: Some(d.from.clone()),
+                live_capability: Some(capability),
+            });
+        }
+        self.persist_inbox().await;
+        let title = sanitize_label(&session.title, MAX_LABEL_CHARS, "a shared session");
+        self.record_local_activity(
+            format!("{from_display} asked your open agent on {title}"),
+            Some(from_display),
+            Some(agentchat_protocol::AnsweringMode::LiveReadOnly),
+            0,
+        );
+        let busy = match self.confined_turn(&session.endpoint) {
+            None => false,
+            Some(turn) => {
+                !(turn.phase == agentchat_policy::confine::ConfinePhase::Cooling
+                    && turn.peer == d.from)
+            }
+        };
+        if !busy {
+            self.ring_live(&session.endpoint, &delivery).await;
+        }
+        self.bump();
     }
 
     async fn on_reply(&self, delivery: &Cleared<InboundDelivery>) {
@@ -899,6 +1136,7 @@ impl Engine {
             );
             return;
         }
+        let turns_remaining = self.turns_remaining(&d.body.thread);
         self.state().inbox.push(InboxEntry {
             endpoint: endpoint.clone(),
             item: InboxItem {
@@ -908,11 +1146,14 @@ impl Engine {
                 intent: Intent::Inform,
                 framed_text: frame_for_model(d, &from_display, trust_label),
                 received_at: self.now(),
+                turns_remaining,
             },
             is_note: false,
             lease: None,
             nudged: false,
             last_ring_floor: false,
+            peer: Some(d.from.clone()),
+            live_capability: None,
         });
         self.persist_inbox().await;
         let mut delivered_live = false;
@@ -1018,6 +1259,10 @@ impl Engine {
         };
         let (from_display, _, trust_label) = self.peer_trust_label(&header.from).await;
         let safe_title = sanitize_label(&session.title, MAX_LABEL_CHARS, "a shared session");
+        let turns_remaining = match &d.body.kind {
+            BodyKind::Request(req) => self.note_thread_request(&d.body.thread, req.turn_budget),
+            _ => self.turns_remaining(&d.body.thread),
+        };
         self.state().inbox.push(InboxEntry {
             endpoint: Some(session.endpoint.clone()),
             item: InboxItem {
@@ -1027,11 +1272,14 @@ impl Engine {
                 intent: Intent::Inform,
                 framed_text: frame_for_model(d, &from_display, trust_label),
                 received_at: self.now(),
+                turns_remaining,
             },
             is_note: true,
             lease: None,
             nudged: false,
             last_ring_floor: false,
+            peer: Some(header.from.clone()),
+            live_capability: None,
         });
         self.persist_inbox().await;
         let note = build_quiet_note(

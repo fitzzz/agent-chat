@@ -11,12 +11,21 @@
     },
     "AnsweringMode": {
       "description": "`Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).",
-      "enum": [
-        "ask_me_first",
-        "shared_context_only",
-        "read_only_side_helper"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "ask_me_first",
+            "shared_context_only",
+            "read_only_side_helper"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "live_read_only",
+          "description": "\"My open agent\": clean questions go straight to the live session under a verified,\nfail-closed read-only confinement lease (AUTO-LIVE-001). Kept LAST so `Ord` stays the\nprivilege order relied on by Law L8 widening checks and `RepoPolicy::max_mode` caps.",
+          "type": "string"
+        }
+      ]
     },
     "ContentRef": {
       "oneOf": [
@@ -103,12 +112,26 @@
       ]
     },
     "DoorbellKind": {
-      "enum": [
-        "reply_ready",
-        "approved_request",
-        "note_available"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "reply_ready",
+            "approved_request",
+            "note_available"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "live_question",
+          "description": "A clean peer question auto-routed to the live session under read-only confinement.",
+          "type": "string"
+        },
+        {
+          "const": "action_approved",
+          "description": "The owner approved a parked action escalation; the agent may proceed with it.",
+          "type": "string"
+        }
+      ]
     },
     "InboxItem": {
       "properties": {
@@ -129,6 +152,16 @@
         },
         "ticket": {
           "$ref": "#/$defs/TaskId"
+        },
+        "turns_remaining": {
+          "description": "Automatic turns left on this thread's budget (when a budget applies).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

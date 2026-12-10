@@ -1,31 +1,79 @@
 {
   "$defs": {
+    "ActionPolicy": {
+      "description": "`Ord` == privilege order (Law L8: remote widening requires local confirmation).\n\nOrthogonal to [`AnsweringMode`]: governs whether file edits and commands attempted during a\npeer-triggered live turn need a one-click owner decision.",
+      "oneOf": [
+        {
+          "const": "ask_before_actions",
+          "description": "Strict default (OFF account-wide): every action asks the owner once.",
+          "type": "string"
+        },
+        {
+          "const": "allow_own_computers",
+          "description": "Auto-allow workspace actions only from this participant's own, locally verified devices.",
+          "type": "string"
+        },
+        {
+          "const": "allow_everyone_here",
+          "description": "Per-session override: auto-allow workspace actions for anyone connected to the session.",
+          "type": "string"
+        }
+      ]
+    },
     "ActionToken": {
       "description": "HMAC(view_key, rev || target || intent) — rejects stale or forged UI clicks.",
       "type": "string"
     },
     "AnsweringMode": {
       "description": "`Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).",
-      "enum": [
-        "ask_me_first",
-        "shared_context_only",
-        "read_only_side_helper"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "ask_me_first",
+            "shared_context_only",
+            "read_only_side_helper"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "live_read_only",
+          "description": "\"My open agent\": clean questions go straight to the live session under a verified,\nfail-closed read-only confinement lease (AUTO-LIVE-001). Kept LAST so `Ord` stays the\nprivilege order relied on by Law L8 widening checks and `RepoPolicy::max_mode` caps.",
+          "type": "string"
+        }
+      ]
     },
     "HoldId": {
       "description": "Owner approval hold identifier (`hd_<ULID>`).",
       "type": "string"
     },
     "OwnerDecision": {
-      "enum": [
-        "approve_live",
-        "approve_side_helper",
-        "approve_shared_files",
-        "send_edited_reply",
-        "decline"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "approve_live",
+            "approve_side_helper",
+            "approve_shared_files",
+            "send_edited_reply",
+            "decline"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "allow_action_once",
+          "description": "Allow exactly one pending action (the tool call that escalated).",
+          "type": "string"
+        },
+        {
+          "const": "allow_action_for_turn",
+          "description": "Allow workspace actions for the rest of the current live turn.",
+          "type": "string"
+        },
+        {
+          "const": "allow_action_for_session",
+          "description": "Standing widening: allow workspace actions for this session (needs user presence).",
+          "type": "string"
+        }
+      ]
     },
     "Screen": {
       "enum": [
@@ -243,6 +291,80 @@
       "required": [
         "intent",
         "path"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "intent": {
+          "const": "set_session_action_policy",
+          "type": "string"
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActionPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "$ref": "#/$defs/SharedSessionId"
+        }
+      },
+      "required": [
+        "intent",
+        "session"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "allow_own_computer_actions": {
+          "type": "boolean"
+        },
+        "intent": {
+          "const": "set_account_action_policy",
+          "type": "string"
+        }
+      },
+      "required": [
+        "intent",
+        "allow_own_computer_actions"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "intent": {
+          "const": "connect_share_url",
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "intent",
+        "url"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "intent": {
+          "const": "stop_active_turn",
+          "type": "string"
+        },
+        "session": {
+          "$ref": "#/$defs/SharedSessionId"
+        }
+      },
+      "required": [
+        "intent",
+        "session"
       ],
       "type": "object"
     }

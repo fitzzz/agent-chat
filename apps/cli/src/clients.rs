@@ -310,11 +310,17 @@ fn upsert_hook_file(
         if !remove {
             let quoted = quote_hook_bin(cli_bin);
             let cmd = format!("{quoted} hook {harness} {event}");
-            list.push(json!({
+            let mut entry = json!({
                 "hooks": [
                     { "type": "command", "command": cmd }
                 ]
-            }));
+            });
+            if *event == "PreToolUse"
+                && let Some(obj) = entry.as_object_mut()
+            {
+                obj.insert("matcher".to_string(), json!("*"));
+            }
+            list.push(entry);
         }
     }
     if remove {
@@ -329,6 +335,70 @@ fn upsert_hook_file(
         before,
         after,
         notes: Vec::new(),
+    }))
+}
+
+/// Hook events Agent Chat installs for `agy 1.5.27` (`~/.gemini/config/hooks.json`).
+pub const AGY_HOOK_EVENTS: [&str; 4] = ["SessionStart", "PreInvocation", "PreToolUse", "Stop"];
+
+/// `agy 1.5.27` hook sets live under a top-level key per owner (`"agentchat": {...}`):
+/// `SessionStart`, `PreInvocation`, and `Stop` are flat command lists, `PreToolUse` uses
+/// `[{"matcher":"*","hooks":[...]}]`. Earlier releases wrote a broken `"hooks"` wrapper; its
+/// Agent Chat entries are removed while every other owner's hooks stay untouched.
+fn upsert_agy_hook_file(
+    path: PathBuf,
+    cli_bin: &str,
+    remove: bool,
+) -> Result<Option<PlannedEdit>, CliError> {
+    let before = read_existing(&path)?;
+    if remove && before.is_none() {
+        return Ok(None);
+    }
+    let mut root = parse_json_object(&path, before.as_deref())?;
+    let mut notes = Vec::new();
+    // Legacy cleanup: strip Agent Chat entries from the old `"hooks"` wrapper.
+    let mut drop_legacy = false;
+    if let Some(legacy) = root.get_mut("hooks").and_then(Value::as_object_mut) {
+        let mut removed = false;
+        for list in legacy.values_mut().filter_map(Value::as_array_mut) {
+            let before_len = list.len();
+            list.retain(|entry| !is_agentchat_hook_entry(entry, "agy"));
+            removed |= list.len() != before_len;
+        }
+        legacy.retain(|_, v| !v.as_array().is_some_and(Vec::is_empty));
+        drop_legacy = legacy.is_empty();
+        if removed {
+            notes.push("Removed Agent Chat entries from the legacy `hooks` wrapper.".to_string());
+        }
+    }
+    if drop_legacy {
+        root.remove("hooks");
+    }
+    if remove {
+        root.remove("agentchat");
+    } else {
+        let quoted = quote_hook_bin(cli_bin);
+        let command = |event: &str| json!({ "type": "command", "command": format!("{quoted} hook agy {event}") });
+        let mut set = Map::new();
+        for event in AGY_HOOK_EVENTS {
+            let entry = if event == "PreToolUse" {
+                json!([{ "matcher": "*", "hooks": [command(event)] }])
+            } else {
+                json!([command(event)])
+            };
+            set.insert(event.to_string(), entry);
+        }
+        root.insert("agentchat".to_string(), Value::Object(set));
+    }
+    let after = pretty_json(&root)?;
+    if before.as_deref() == Some(after.as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(PlannedEdit {
+        path,
+        before,
+        after,
+        notes,
     }))
 }
 
@@ -472,13 +542,8 @@ pub fn plan_edits(
                     edits.push(e);
                 }
                 if !opts.workspace
-                    && let Some(e) = upsert_hook_file(
-                        ctx.agy_hooks_path(),
-                        "agy",
-                        &ctx.cli_bin,
-                        &["SessionStart", "PreInvocation", "PreToolUse"],
-                        opts.remove,
-                    )?
+                    && let Some(e) =
+                        upsert_agy_hook_file(ctx.agy_hooks_path(), &ctx.cli_bin, opts.remove)?
                 {
                     edits.push(e);
                 }
@@ -761,10 +826,59 @@ fn check_agy_config(path: &Path, checks: &mut Vec<CoherenceCheck>) {
     }
 }
 
+fn check_agy_hooks(path: &Path, checks: &mut Vec<CoherenceCheck>) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        checks.push(CoherenceCheck {
+            ok: false,
+            message: format!("agy hooks {}: invalid JSON", path.display()),
+        });
+        return;
+    };
+    let legacy = val
+        .get("hooks")
+        .and_then(Value::as_object)
+        .is_some_and(|h| {
+            h.values()
+                .filter_map(Value::as_array)
+                .flatten()
+                .any(|e| is_agentchat_hook_entry(e, "agy"))
+        });
+    let installed = val
+        .get("agentchat")
+        .and_then(Value::as_object)
+        .is_some_and(|set| AGY_HOOK_EVENTS.iter().all(|e| set.contains_key(*e)));
+    checks.push(if legacy {
+        CoherenceCheck {
+            ok: false,
+            message: format!(
+                "agy hooks {}: legacy `hooks` wrapper found (run `agentchat setup --client agy`)",
+                path.display()
+            ),
+        }
+    } else if installed {
+        CoherenceCheck {
+            ok: true,
+            message: format!("agy hooks {} installed", path.display()),
+        }
+    } else {
+        CoherenceCheck {
+            ok: false,
+            message: format!(
+                "agy hooks {}: Agent Chat hooks missing (run `agentchat setup --client agy`)",
+                path.display()
+            ),
+        }
+    });
+}
+
 /// Checks local MCP client configs for coherence issues (used by `agentchat doctor`).
 #[must_use]
 pub fn check_client_configs(ctx: &ClientContext) -> Vec<CoherenceCheck> {
     let mut checks = Vec::new();
+    check_agy_hooks(&ctx.agy_hooks_path(), &mut checks);
     check_agy_config(&ctx.agy_mcp_path(false), &mut checks);
     check_agy_config(&ctx.agy_mcp_path(true), &mut checks);
     if let Ok(raw) = std::fs::read_to_string(ctx.claude_mcp_path())
@@ -872,17 +986,29 @@ mod tests {
         assert_eq!(ac["tools"]["listen"]["background"], "always");
         assert!(PathBuf::from(format!("{}.bak", mcp_path.display())).is_file());
 
-        // Doctor coherence check passes on generated config.
+        // Doctor coherence checks (agy hooks + agy MCP config) pass on generated config.
         let checks = check_client_configs(&ctx);
-        assert_eq!(checks.len(), 1);
-        assert!(checks[0].ok, "{checks:?}");
+        assert_eq!(checks.len(), 2);
+        assert!(checks.iter().all(|c| c.ok), "{checks:?}");
 
-        // Hooks file wired PreToolUse, SessionStart, PreInvocation.
+        // agy 1.5.27 schema: top-level `agentchat` set; flat lists + matcher for PreToolUse.
         let hooks: Value =
             serde_json::from_str(&std::fs::read_to_string(ctx.agy_hooks_path()).unwrap()).unwrap();
-        assert!(hooks["hooks"]["PreToolUse"].as_array().unwrap().len() == 1);
-        assert!(hooks["hooks"]["SessionStart"].as_array().unwrap().len() == 1);
-        assert!(hooks["hooks"]["PreInvocation"].as_array().unwrap().len() == 1);
+        let set = &hooks["agentchat"];
+        assert_eq!(
+            set["PreToolUse"],
+            json!([{"matcher": "*", "hooks": [{"type": "command", "command": "/opt/bin/agentchat hook agy PreToolUse"}]}])
+        );
+        assert_eq!(
+            set["SessionStart"],
+            json!([{"type": "command", "command": "/opt/bin/agentchat hook agy SessionStart"}])
+        );
+        assert_eq!(set["PreInvocation"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            set["Stop"],
+            json!([{"type": "command", "command": "/opt/bin/agentchat hook agy Stop"}])
+        );
+        assert!(hooks.get("hooks").is_none(), "no legacy wrapper");
 
         // --remove cleanly strips only agent-chat entries.
         let mut out = Vec::new();
@@ -904,6 +1030,102 @@ mod tests {
         assert_eq!(after_rm["unrelated"], true);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agy_hooks_migrate_legacy_wrapper_and_preserve_other_owners() {
+        let (root, ctx) = temp_ctx("agy-legacy");
+        let path = ctx.agy_hooks_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({
+                "hooks": {
+                    "PreToolUse": [
+                        {"hooks": [{"type": "command", "command": "/opt/bin/agentchat hook agy PreToolUse"}]},
+                        {"hooks": [{"type": "command", "command": "other-linter --check"}]}
+                    ],
+                    "SessionStart": [
+                        {"hooks": [{"type": "command", "command": "/opt/bin/agentchat hook agy SessionStart"}]}
+                    ]
+                },
+                "someone-else": {"Stop": [{"type": "command", "command": "notify-me"}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let edit = upsert_agy_hook_file(path.clone(), "/opt/bin/agentchat", false)
+            .unwrap()
+            .unwrap();
+        assert!(!edit.notes.is_empty());
+        let after: Value = serde_json::from_str(&edit.after).unwrap();
+        // Legacy Agent Chat entries gone, other owners untouched.
+        assert_eq!(
+            after["hooks"]["PreToolUse"],
+            json!([{"hooks": [{"type": "command", "command": "other-linter --check"}]}])
+        );
+        assert!(after["hooks"].get("SessionStart").is_none());
+        assert_eq!(after["someone-else"]["Stop"][0]["command"], "notify-me");
+        // Key order depends on serde_json feature unification; compare as a set.
+        let mut keys: Vec<String> = after["agentchat"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["PreInvocation", "PreToolUse", "SessionStart", "Stop"]
+        );
+        // Idempotent and removable.
+        std::fs::write(&path, &edit.after).unwrap();
+        assert!(
+            upsert_agy_hook_file(path.clone(), "/opt/bin/agentchat", false)
+                .unwrap()
+                .is_none()
+        );
+        let removed = upsert_agy_hook_file(path.clone(), "/opt/bin/agentchat", true)
+            .unwrap()
+            .unwrap();
+        let removed: Value = serde_json::from_str(&removed.after).unwrap();
+        assert!(removed.get("agentchat").is_none());
+        assert_eq!(removed["someone-else"]["Stop"][0]["command"], "notify-me");
+        let mut checks = Vec::new();
+        check_agy_hooks(&path, &mut checks);
+        assert!(checks.iter().all(|c| c.ok), "{checks:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_and_codex_hooks_install_all_four_events_with_pre_tool_matcher() {
+        for (event_list, harness) in [
+            (
+                ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"],
+                "claude",
+            ),
+            (
+                ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"],
+                "codex",
+            ),
+        ] {
+            let (root, _ctx) = temp_ctx(harness);
+            let path = root.join(format!("{harness}-hooks.json"));
+            let edit = upsert_hook_file(path, harness, "/opt/bin/agentchat", &event_list, false)
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(&edit.after).unwrap();
+            for event in event_list {
+                let entry = &v["hooks"][event][0];
+                assert_eq!(
+                    entry["hooks"][0]["command"],
+                    format!("/opt/bin/agentchat hook {harness} {event}")
+                );
+                assert_eq!(entry.get("matcher").is_some(), event == "PreToolUse");
+            }
+            assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "*");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]

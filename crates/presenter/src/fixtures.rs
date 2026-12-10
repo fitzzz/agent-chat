@@ -1,4 +1,4 @@
-//! The 15 canonical view scenarios behind `contracts/fixtures/view/*.json`.
+//! The 17 canonical view scenarios behind `contracts/fixtures/view/*.json`.
 //!
 //! Each scenario is a deterministic list of `DomainEvent`s reduced by a presenter keyed with
 //! [`FIXTURE_VIEW_KEY`]. The golden test in `tests/golden.rs` renders every scenario and requires
@@ -7,10 +7,10 @@
 
 use agentchat_brand::Brand;
 use agentchat_policy::HoldReason;
-use agentchat_protocol::{AnsweringMode, HoldId, Intent, SharedSessionId, Timestamp};
+use agentchat_protocol::{ActionPolicy, AnsweringMode, HoldId, Intent, SharedSessionId, Timestamp};
 use agentchat_viewmodel::{
-    ActivityItem, ApprovalCard, ConnectionState, DomainEvent, RiskChip, Screen, SessionRow,
-    SetupView, SharedState, ViewSnapshot,
+    ActionRequestView, ActiveTurnBanner, ActivityItem, ApprovalCard, ConnectionState, DomainEvent,
+    RiskChip, Screen, SessionRow, SetupView, SharedState, ViewSnapshot,
 };
 
 use crate::Presenter;
@@ -92,6 +92,13 @@ fn sessions() -> DomainEvent {
                     "https://chat.example.com/s/demo-payments#v=1&k=DEMO-FIXTURE-KEY".to_string(),
                 ),
                 active_grants: 2,
+                action_policy: None,
+                effective_action_policy: ActionPolicy::AskBeforeActions,
+                connected_peers: vec![
+                    "Bob Tanaka · bob-laptop".to_string(),
+                    "Alice Moreau · office-pc".to_string(),
+                ],
+                is_grantee: false,
             }),
             wakes_by_itself: true,
         },
@@ -104,6 +111,10 @@ fn sessions() -> DomainEvent {
                 mode: AnsweringMode::ReadOnlySideHelper,
                 share_url: None,
                 active_grants: 1,
+                action_policy: Some(ActionPolicy::AllowOwnComputers),
+                effective_action_policy: ActionPolicy::AllowOwnComputers,
+                connected_peers: vec!["Chen Wei · chen-workstation".to_string()],
+                is_grantee: true,
             }),
             wakes_by_itself: false,
         },
@@ -130,6 +141,8 @@ fn ask_card() -> ApprovalCard {
         draft: None,
         choices: Vec::new(),
         received_at: at(12),
+        peer_device: Some("bob-laptop".to_string()),
+        action_request: None,
     }
 }
 
@@ -150,6 +163,8 @@ fn action_card() -> ApprovalCard {
         draft: None,
         choices: Vec::new(),
         received_at: at(14),
+        peer_device: None,
+        action_request: None,
     }
 }
 
@@ -169,7 +184,42 @@ fn draft_card() -> ApprovalCard {
         ),
         choices: Vec::new(),
         received_at: at(20),
+        peer_device: None,
+        action_request: None,
     }
+}
+
+fn escalation_card() -> ApprovalCard {
+    ApprovalCard {
+        hold: hold(4),
+        from_display: "Alice Moreau".to_string(),
+        from_verified: true,
+        session_title: "payments-api".to_string(),
+        intent: Intent::Ask,
+        why_held: HoldReason::ActionEscalation,
+        text: "Can you fix the off-by-one in the retry counter and run the tests?".to_string(),
+        risk_chips: Vec::new(),
+        draft: None,
+        choices: Vec::new(),
+        received_at: at(30),
+        peer_device: Some("office-pc".to_string()),
+        action_request: Some(ActionRequestView {
+            verb: "edit".to_string(),
+            summary: "Edit `src/retry.rs`".to_string(),
+            target: Some("src/retry.rs".to_string()),
+            command_preview: None,
+            wait_deadline_ms: Some(Timestamp(at(30).as_millis() + 25_000)),
+        }),
+    }
+}
+
+fn active_turn() -> DomainEvent {
+    DomainEvent::ActiveTurnChanged(Some(ActiveTurnBanner {
+        session: session_id(1),
+        peer_display: "Alice Moreau (office-pc)".to_string(),
+        read_only: true,
+        started_at: at(29),
+    }))
 }
 
 fn activity(
@@ -233,7 +283,7 @@ fn with(
     events
 }
 
-/// All 15 canonical scenarios, in file-name order.
+/// All 17 canonical scenarios, in file-name order.
 #[must_use]
 pub fn scenarios() -> Vec<FixtureScenario> {
     vec![
@@ -251,6 +301,15 @@ pub fn scenarios() -> Vec<FixtureScenario> {
             screen: Screen::Activity,
             description: "Recent answers, a blocked secret, and a declined request (newest first).",
             events: with(base(), activity_feed()),
+        },
+        FixtureScenario {
+            name: "approvals-action-request",
+            screen: Screen::Approvals,
+            description: "A live peer turn wants to edit a file; Allow continues the same turn.",
+            events: with(
+                base(),
+                [active_turn(), DomainEvent::HoldAdded(escalation_card())],
+            ),
         },
         FixtureScenario {
             name: "approvals-ask-with-draft",
@@ -313,6 +372,12 @@ pub fn scenarios() -> Vec<FixtureScenario> {
             events: vec![ready(), connected()],
         },
         FixtureScenario {
+            name: "tray-active-turn",
+            screen: Screen::Tray,
+            description: "Your open agent is answering a teammate's question in read-only mode.",
+            events: with(base(), [active_turn()]),
+        },
+        FixtureScenario {
             name: "tray-idle",
             screen: Screen::Tray,
             description: "Everything is fine; two sessions are shared.",
@@ -367,9 +432,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exactly_fifteen_unique_sorted_scenarios() {
+    fn exactly_seventeen_unique_sorted_scenarios() {
         let all = scenarios();
-        assert_eq!(all.len(), 15);
+        assert_eq!(all.len(), 17);
         let names: Vec<&str> = all.iter().map(|s| s.name).collect();
         let mut sorted = names.clone();
         sorted.sort_unstable();

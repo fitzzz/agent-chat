@@ -1,0 +1,1055 @@
+//! Pure Ring-0 confinement classifier for peer-triggered live turns (AUTO-LIVE-001).
+//!
+//! The daemon calls [`evaluate_tool`] from the harness `PreToolUse` hook for every tool call an
+//! agent makes while a confined live turn (`Route::AutoLiveReadOnly` / `Route::AutoLiveAct` or
+//! an owner-approved live turn) is active. Everything here is deterministic and I/O free:
+//!
+//! * **Structured per-harness allowlists.** In [`ConfineCapability::ReadOnly`] only the
+//!   harness's named read tools (plus Agent Chat's own MCP tools) run without asking. There is
+//!   deliberately NO shell-command regex allowlist: every shell/terminal tool is treated as
+//!   mutating and needs the owner.
+//! * **Path checks.** Read tools carrying a path argument must stay inside the session's shared
+//!   workspace; the daemon computes `path_allowed` with `RepoReader::check_path`
+//!   (canonicalization, scanner deny globs, repository policy, [`is_self_protected_path`]).
+//! * **Immutable self-protection fences.** Even under [`ConfineCapability::WorkspaceActions`]
+//!   (owner clicked Allow, or an `ActGrant` authorized the turn), writes to harness/daemon
+//!   configuration, shell startup files, SSH/GPG material, git hooks, and the repository's
+//!   `.agentchat/policy.toml` are hard denied, as are shell commands that touch Agent Chat's own
+//!   approval, trust, policy, or setup surfaces. An agent can never widen its own permissions.
+//! * **Hop containment.** While answering, outbound `ask` is blocked; during the `Cooling`
+//!   phase after `reply`, `ask` is permitted only back to the same connected peer
+//!   (`A -> B -> C` is blocked).
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use ts_rs::TS;
+
+/// Maximum characters kept in a human-facing command or path preview.
+pub const PREVIEW_MAX_CHARS: usize = 200;
+
+/// The three verified live-wake harnesses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    Agy,
+    Claude,
+    Codex,
+}
+
+impl HarnessKind {
+    /// Parses the harness slug used by `agentchat hook <harness> <event>`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "agy" | "antigravity" | "gemini" => Some(Self::Agy),
+            "claude" | "claude-code" | "claude_code" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            _ => None,
+        }
+    }
+
+    /// Plain-English product name.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Agy => "Antigravity",
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+}
+
+/// Lifecycle phase of a confined live turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfinePhase {
+    /// Peer content was handed to the agent; `reply` has not been sent yet.
+    Answering,
+    /// `reply` succeeded; the lease stays read-only until the turn ends.
+    Cooling,
+}
+
+/// What a confined turn may do without asking the owner.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, TS,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfineCapability {
+    ReadOnly,
+    WorkspaceActions,
+}
+
+/// Plain-English description of a tool call that needs the owner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ActionRequestPreview {
+    pub verb: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_preview: Option<String>,
+    pub harness: HarnessKind,
+}
+
+/// Outcome of [`evaluate_tool`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfineVerdict {
+    Allow,
+    NeedsOwnerApproval(ActionRequestPreview),
+    HardDeny(&'static str),
+}
+
+/// Reason strings (stable, human readable, never peer text).
+pub mod reasons {
+    pub const SELF_PROTECTED_PATH: &str = "Agent Chat blocks changes to agent, daemon, shell, and credential settings during a peer turn.";
+    pub const SELF_PROTECTED_COMMAND: &str = "Agent Chat blocks commands that touch its own approvals, trust, or settings during a peer turn.";
+    pub const PATH_OUTSIDE_WORKSPACE: &str =
+        "That path is outside the shared workspace or is protected.";
+    pub const ASK_WHILE_ANSWERING: &str =
+        "Answer the current peer request with `reply` before asking anyone else.";
+    pub const ASK_THIRD_PEER: &str = "During a peer turn you can only ask the same connected peer.";
+    pub const NEW_TRUST_BLOCKED: &str =
+        "Sharing or connecting sessions is blocked during a peer turn.";
+    pub const UNKNOWN_AGENTCHAT_TOOL: &str = "Unknown Agent Chat tool during a peer turn.";
+}
+
+const AGENTCHAT_MCP_PREFIXES: &[&str] =
+    &["mcp__agentchat__", "mcp__agent-chat__", "mcp__agent_chat__"];
+
+const CLAUDE_READ_TOOLS: &[&str] = &[
+    "Read",
+    "Glob",
+    "Grep",
+    "LS",
+    "NotebookRead",
+    "TodoWrite",
+    "TodoRead",
+];
+const AGY_READ_TOOLS: &[&str] = &[
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "find_by_name",
+    "grep_search",
+    "list_dir",
+    "read_file",
+    "list_files",
+    "grep",
+    "glob",
+];
+const CODEX_READ_TOOLS: &[&str] = &["update_plan"];
+
+const SHELL_TOOLS: &[&str] = &[
+    "Bash",
+    "BashOutput",
+    "KillShell",
+    "KillBash",
+    "run_command",
+    "command_status",
+    "send_command_input",
+    "shell",
+    "local_shell",
+    "exec_command",
+    "unified_exec",
+    "write_stdin",
+    "container.exec",
+];
+
+const WRITE_TOOLS: &[&str] = &[
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "edit_file",
+    "create_file",
+    "delete_file",
+    "apply_patch",
+    "write_file",
+];
+
+const PATH_KEYS: &[&str] = &[
+    "file_path",
+    "filePath",
+    "path",
+    "notebook_path",
+    "AbsolutePath",
+    "TargetFile",
+    "target_file",
+    "DirectoryPath",
+    "SearchPath",
+    "SearchDirectory",
+    "Directory",
+    "directory",
+    "dir",
+    "file",
+];
+const PATH_LIST_KEYS: &[&str] = &["paths", "files", "file_paths"];
+const COMMAND_KEYS: &[&str] = &["command", "cmd", "CommandLine", "script", "chars"];
+const PATCH_KEYS: &[&str] = &["patch", "input"];
+const PATCH_PATH_MARKERS: &[&str] = &[
+    "*** Update File: ",
+    "*** Add File: ",
+    "*** Delete File: ",
+    "*** Move to: ",
+];
+
+/// Component sequences that are ALWAYS protected from writes (matched case-insensitively
+/// anywhere in a lexically normalized path). Agent Chat's own directories are fenced under both
+/// the product directory name (`agent-chat`) and the binary slug (`agentchat`).
+const PROTECTED_SEQUENCES: &[&[&str]] = &[
+    &[".gemini"],
+    &[".claude"],
+    &[".codex"],
+    &[".config", "agentchat"],
+    &[".config", "agent-chat"],
+    &[".local", "state", "agentchat"],
+    &[".local", "state", "agent-chat"],
+    &[".local", "share", "agentchat"],
+    &[".local", "share", "agent-chat"],
+    &["agentchat", "confine"],
+    &["agent-chat", "confine"],
+    &[".agentchat", "policy.toml"],
+    &[".git", "hooks"],
+    &[".git", "config"],
+    &[".ssh"],
+    &[".gnupg"],
+    &[".aws"],
+    &[".bashrc"],
+    &[".bash_profile"],
+    &[".zshrc"],
+    &[".zprofile"],
+    &[".profile"],
+    &[".config", "hypr"],
+    &[".config", "systemd"],
+    &[".config", "fish"],
+    &["ipc.cookie"],
+    &["daemon.sock"],
+];
+
+/// Substrings that make a shell command touch Agent Chat's own authority surfaces.
+const PROTECTED_COMMAND_TOKENS: &[&str] = &[
+    "agentchat review",
+    "agentchat approve",
+    "agentchat trust",
+    "agentchat policy",
+    "agentchat clients",
+    "agentchat setup",
+    "agentchat session",
+    "agentchat settings",
+    "agentchat open",
+    "agentchat sign",
+    "ipc.cookie",
+    "daemon.sock",
+    "confine/",
+    "pkill agentchat",
+    "killall agentchat",
+    "stop agentchat",
+    "kill agentchat",
+    ".gemini/",
+    ".claude/",
+    ".codex/",
+    ".config/agentchat",
+    ".config/agent-chat",
+    ".local/state/agentchat",
+    ".local/state/agent-chat",
+    ".local/share/agent-chat",
+    ".agentchat/policy.toml",
+    ".git/hooks",
+    ".git/config",
+    ".ssh/",
+    ".gnupg",
+    ".bashrc",
+    ".zshrc",
+    ".profile",
+    ".config/hypr",
+    ".config/systemd",
+];
+
+fn normalized_components(path: &str) -> Vec<String> {
+    let unified = path.replace('\\', "/");
+    let mut out: Vec<String> = Vec::new();
+    for raw in unified.split('/') {
+        let comp = raw.trim();
+        match comp {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            other => out.push(other.to_lowercase()),
+        }
+    }
+    out
+}
+
+/// `true` when `path` targets a location an agent must never modify during a peer turn
+/// (harness configs, Agent Chat state, shell startup files, credentials, git hooks/config,
+/// repository policy, daemon socket or cookie, confine markers).
+#[must_use]
+pub fn is_self_protected_path(path: &str) -> bool {
+    let comps = normalized_components(path);
+    PROTECTED_SEQUENCES.iter().any(|seq| {
+        seq.len() <= comps.len()
+            && comps
+                .windows(seq.len())
+                .any(|w| w.iter().zip(seq.iter()).all(|(a, b)| a == b))
+    })
+}
+
+fn squash_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_space = true;
+    for ch in raw.chars() {
+        let ch = if ch.is_whitespace() || ch == '"' || ch == '\'' || ch == '\\' {
+            if ch.is_whitespace() { ' ' } else { '\0' }
+        } else {
+            ch
+        };
+        if ch == '\0' {
+            // Quotes and escapes are dropped so `agent"chat" approve` still matches.
+            continue;
+        }
+        if ch == ' ' {
+            if !last_space {
+                out.push(' ');
+            }
+            last_space = true;
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    out.trim().to_lowercase()
+}
+
+/// `true` when a shell command references Agent Chat's approval/trust/policy/setup surfaces,
+/// its IPC cookie or socket, confine markers, or a self-protected configuration path.
+#[must_use]
+pub fn is_self_protected_command(cmd: &str) -> bool {
+    let squashed = squash_whitespace(cmd);
+    // `/usr/local/bin/agentchat approve` and `agentchat.exe approve` both match.
+    let normalized = squashed.replace("agentchat.exe", "agentchat");
+    PROTECTED_COMMAND_TOKENS
+        .iter()
+        .any(|tok| normalized.contains(tok))
+}
+
+fn agentchat_tool_suffix(tool_name: &str) -> Option<&str> {
+    AGENTCHAT_MCP_PREFIXES
+        .iter()
+        .find_map(|prefix| tool_name.strip_prefix(prefix))
+}
+
+fn is_read_tool(harness: HarnessKind, tool_name: &str) -> bool {
+    let list: &[&str] = match harness {
+        HarnessKind::Claude => CLAUDE_READ_TOOLS,
+        HarnessKind::Agy => AGY_READ_TOOLS,
+        HarnessKind::Codex => CODEX_READ_TOOLS,
+    };
+    list.contains(&tool_name)
+}
+
+fn value_to_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|i| i.as_str().map(str::to_string))
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
+        _ => None,
+    }
+}
+
+/// Shell command text carried by a tool input (`command` may be a string or an argv array).
+#[must_use]
+pub fn tool_command(tool_input: &Value) -> Option<String> {
+    let obj = tool_input.as_object()?;
+    COMMAND_KEYS
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(value_to_text))
+        .filter(|c| !c.trim().is_empty())
+}
+
+fn patch_paths(text: &str, out: &mut Vec<String>) {
+    for line in text.lines() {
+        for marker in PATCH_PATH_MARKERS {
+            if let Some(rest) = line.trim_start().strip_prefix(marker) {
+                let p = rest.trim();
+                if !p.is_empty() {
+                    out.push(p.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Every path a tool input targets (direct path keys, path lists, and `apply_patch` headers).
+#[must_use]
+pub fn tool_paths(tool_input: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(obj) = tool_input.as_object() else {
+        return out;
+    };
+    for key in PATH_KEYS {
+        if let Some(p) = obj.get(*key).and_then(Value::as_str) {
+            let p = p.trim();
+            if !p.is_empty() {
+                out.push(p.to_string());
+            }
+        }
+    }
+    for key in PATH_LIST_KEYS {
+        if let Some(items) = obj.get(*key).and_then(Value::as_array) {
+            for item in items {
+                if let Some(p) = item.as_str().map(str::trim).filter(|p| !p.is_empty()) {
+                    out.push(p.to_string());
+                }
+            }
+        }
+    }
+    for key in PATCH_KEYS {
+        if let Some(text) = obj.get(*key).and_then(Value::as_str) {
+            patch_paths(text, &mut out);
+        }
+    }
+    if let Some(cmd) = obj.get("command").and_then(Value::as_array) {
+        for part in cmd.iter().filter_map(Value::as_str) {
+            if part.contains("*** Begin Patch") {
+                patch_paths(part, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Strips control characters and clamps a preview to [`PREVIEW_MAX_CHARS`].
+#[must_use]
+pub fn clean_preview(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(PREVIEW_MAX_CHARS * 4));
+    let mut count = 0usize;
+    let mut last_space = false;
+    for ch in raw.chars() {
+        if crate::sanitize::is_forbidden_code_point(ch) && !ch.is_whitespace() {
+            continue;
+        }
+        let ch = if ch.is_whitespace() || ch.is_control() {
+            ' '
+        } else {
+            ch
+        };
+        if ch == ' ' && last_space {
+            continue;
+        }
+        if count >= PREVIEW_MAX_CHARS {
+            out.push_str("...");
+            break;
+        }
+        last_space = ch == ' ';
+        out.push(ch);
+        count += 1;
+    }
+    out.trim().to_string()
+}
+
+fn write_verb(tool_name: &str) -> &'static str {
+    match tool_name {
+        "delete_file" => "delete",
+        "Write" | "write_to_file" | "create_file" | "write_file" => "write",
+        _ => "edit",
+    }
+}
+
+fn preview(
+    harness: HarnessKind,
+    tool_name: &str,
+    tool_input: &Value,
+    paths: &[String],
+) -> ActionRequestPreview {
+    let target = paths.first().map(|p| clean_preview(p));
+    if SHELL_TOOLS.contains(&tool_name) {
+        let command_preview = tool_command(tool_input).map(|c| clean_preview(&c));
+        let summary = match &command_preview {
+            Some(cmd) => format!("Run `{cmd}`"),
+            None => "Run a command".to_string(),
+        };
+        return ActionRequestPreview {
+            verb: "run".to_string(),
+            summary,
+            target,
+            command_preview,
+            harness,
+        };
+    }
+    if WRITE_TOOLS.contains(&tool_name) {
+        let verb = write_verb(tool_name);
+        let summary = match &target {
+            Some(t) => {
+                let mut cap = verb.to_string();
+                if let Some(first) = cap.get_mut(0..1) {
+                    first.make_ascii_uppercase();
+                }
+                if paths.len() > 1 {
+                    format!("{cap} `{t}` and {} more files", paths.len() - 1)
+                } else {
+                    format!("{cap} `{t}`")
+                }
+            }
+            None => "Change files in the workspace".to_string(),
+        };
+        return ActionRequestPreview {
+            verb: verb.to_string(),
+            summary,
+            target,
+            command_preview: None,
+            harness,
+        };
+    }
+    let tool = clean_preview(tool_name);
+    ActionRequestPreview {
+        verb: "use".to_string(),
+        summary: format!("Use the `{tool}` tool"),
+        target,
+        command_preview: None,
+        harness,
+    }
+}
+
+/// Classifies one tool call of a confined live turn.
+///
+/// * `same_peer_target`: for Agent Chat's `ask` tool, whether the target resolves to the same
+///   connected peer that triggered this turn (computed by the daemon).
+/// * `path_allowed`: whether EVERY path in `tool_input` passed `RepoReader::check_path`
+///   (inside the session workspace and not denied). Calls without paths pass `true`.
+#[must_use]
+pub fn evaluate_tool(
+    harness: HarnessKind,
+    phase: ConfinePhase,
+    capability: ConfineCapability,
+    tool_name: &str,
+    tool_input: &Value,
+    same_peer_target: bool,
+    path_allowed: bool,
+) -> ConfineVerdict {
+    if let Some(tool) = agentchat_tool_suffix(tool_name) {
+        return match tool {
+            "ask" => match phase {
+                ConfinePhase::Answering => ConfineVerdict::HardDeny(reasons::ASK_WHILE_ANSWERING),
+                ConfinePhase::Cooling if same_peer_target => ConfineVerdict::Allow,
+                ConfinePhase::Cooling => ConfineVerdict::HardDeny(reasons::ASK_THIRD_PEER),
+            },
+            "share_session" | "connect" => ConfineVerdict::HardDeny(reasons::NEW_TRUST_BLOCKED),
+            "reply" | "status" | "inbox" | "find_peer" | "read_shared" | "search_shared"
+            | "listen" => ConfineVerdict::Allow,
+            _ => ConfineVerdict::HardDeny(reasons::UNKNOWN_AGENTCHAT_TOOL),
+        };
+    }
+
+    let paths = tool_paths(tool_input);
+    let is_write = WRITE_TOOLS.contains(&tool_name);
+    let is_read = is_read_tool(harness, tool_name);
+
+    // Immutable self-protection fences (active under every capability).
+    if (is_write || !is_read) && paths.iter().any(|p| is_self_protected_path(p)) {
+        return ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH);
+    }
+    if let Some(cmd) = tool_command(tool_input)
+        && is_self_protected_command(&cmd)
+    {
+        return ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_COMMAND);
+    }
+
+    if is_read {
+        return if paths.is_empty() || path_allowed {
+            ConfineVerdict::Allow
+        } else {
+            ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE)
+        };
+    }
+
+    match capability {
+        ConfineCapability::WorkspaceActions => {
+            if (is_write || !paths.is_empty()) && !path_allowed {
+                ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE)
+            } else {
+                ConfineVerdict::Allow
+            }
+        }
+        ConfineCapability::ReadOnly => {
+            if is_write && !paths.is_empty() && !path_allowed {
+                // Never offer the owner a write outside the workspace.
+                return ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE);
+            }
+            ConfineVerdict::NeedsOwnerApproval(preview(harness, tool_name, tool_input, &paths))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const ALL: [HarnessKind; 3] = [HarnessKind::Agy, HarnessKind::Claude, HarnessKind::Codex];
+
+    fn ro(h: HarnessKind, tool: &str, input: &Value, allowed: bool) -> ConfineVerdict {
+        evaluate_tool(
+            h,
+            ConfinePhase::Answering,
+            ConfineCapability::ReadOnly,
+            tool,
+            input,
+            false,
+            allowed,
+        )
+    }
+
+    fn act(h: HarnessKind, tool: &str, input: &Value, allowed: bool) -> ConfineVerdict {
+        evaluate_tool(
+            h,
+            ConfinePhase::Answering,
+            ConfineCapability::WorkspaceActions,
+            tool,
+            input,
+            false,
+            allowed,
+        )
+    }
+
+    #[test]
+    fn harness_read_tools_are_allowed_inside_the_workspace() {
+        assert_eq!(
+            ro(
+                HarnessKind::Claude,
+                "Read",
+                &json!({"file_path": "src/lib.rs"}),
+                true
+            ),
+            ConfineVerdict::Allow
+        );
+        assert_eq!(
+            ro(
+                HarnessKind::Claude,
+                "Grep",
+                &json!({"pattern": "fn main"}),
+                false
+            ),
+            ConfineVerdict::Allow,
+            "read tools without a path never need a path check"
+        );
+        assert_eq!(
+            ro(
+                HarnessKind::Agy,
+                "view_file",
+                &json!({"AbsolutePath": "/work/repo/src/a.rs"}),
+                true
+            ),
+            ConfineVerdict::Allow
+        );
+        assert_eq!(
+            ro(
+                HarnessKind::Agy,
+                "grep_search",
+                &json!({"Query": "todo"}),
+                true
+            ),
+            ConfineVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn out_of_bounds_or_denied_reads_are_hard_denied() {
+        for (h, tool, input) in [
+            (
+                HarnessKind::Claude,
+                "Read",
+                json!({"file_path": "/etc/shadow"}),
+            ),
+            (
+                HarnessKind::Claude,
+                "Read",
+                json!({"file_path": ".env.production"}),
+            ),
+            (
+                HarnessKind::Claude,
+                "Read",
+                json!({"file_path": "src/../../../home/u/.ssh/id_ed25519"}),
+            ),
+            (
+                HarnessKind::Agy,
+                "view_file",
+                json!({"AbsolutePath": "/home/u/.aws/credentials"}),
+            ),
+            (HarnessKind::Agy, "list_dir", json!({"DirectoryPath": "/"})),
+        ] {
+            assert_eq!(
+                ro(h, tool, &input, false),
+                ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE),
+                "{tool} {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_shell_tool_needs_the_owner_in_read_only_with_no_regex_allowlist() {
+        for h in ALL {
+            for (tool, input) in [
+                ("Bash", json!({"command": "ls -la"})),
+                ("Bash", json!({"command": "cat src/lib.rs"})),
+                ("run_command", json!({"CommandLine": "git status"})),
+                (
+                    "shell",
+                    json!({"command": ["bash", "-lc", "grep -r foo ."]}),
+                ),
+                ("exec_command", json!({"cmd": "cargo test"})),
+                ("command_status", json!({"CommandId": "1"})),
+            ] {
+                match ro(h, tool, &input, true) {
+                    ConfineVerdict::NeedsOwnerApproval(p) => {
+                        assert_eq!(p.verb, "run");
+                        assert_eq!(p.harness, h);
+                    }
+                    other => panic!("{h:?} {tool} must escalate, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn codex_bash_in_read_only_is_never_allowed_and_codex_reads_go_through_read_shared() {
+        let v = ro(
+            HarnessKind::Codex,
+            "shell",
+            &json!({"command": ["bash", "-lc", "cat README.md"]}),
+            true,
+        );
+        let ConfineVerdict::NeedsOwnerApproval(p) = v else {
+            panic!("codex shell must escalate");
+        };
+        assert_eq!(p.command_preview.as_deref(), Some("bash -lc cat README.md"));
+        assert_eq!(p.summary, "Run `bash -lc cat README.md`");
+        for tool in ["read_shared", "search_shared", "reply", "status", "inbox"] {
+            assert_eq!(
+                ro(
+                    HarnessKind::Codex,
+                    &format!("mcp__agent-chat__{tool}"),
+                    &json!({"path": "src/lib.rs"}),
+                    false
+                ),
+                ConfineVerdict::Allow,
+                "{tool}"
+            );
+        }
+        // Claude's `Read` is not a Codex tool name: it escalates instead of being allowed.
+        assert!(matches!(
+            ro(HarnessKind::Codex, "Read", &json!({"file_path": "a"}), true),
+            ConfineVerdict::NeedsOwnerApproval(_)
+        ));
+    }
+
+    #[test]
+    fn writes_need_owner_in_read_only_and_are_allowed_in_workspace_actions() {
+        let edit = json!({"file_path": "src/auth.rs", "old_string": "a", "new_string": "b"});
+        let ConfineVerdict::NeedsOwnerApproval(p) = ro(HarnessKind::Claude, "Edit", &edit, true)
+        else {
+            panic!("edit must escalate");
+        };
+        assert_eq!(p.verb, "edit");
+        assert_eq!(p.target.as_deref(), Some("src/auth.rs"));
+        assert_eq!(p.summary, "Edit `src/auth.rs`");
+        assert!(!p.summary.contains('\u{2014}'));
+        assert_eq!(
+            act(HarnessKind::Claude, "Edit", &edit, true),
+            ConfineVerdict::Allow
+        );
+        assert_eq!(
+            act(
+                HarnessKind::Claude,
+                "Bash",
+                &json!({"command": "cargo test"}),
+                true
+            ),
+            ConfineVerdict::Allow
+        );
+        assert_eq!(
+            act(
+                HarnessKind::Agy,
+                "write_to_file",
+                &json!({"TargetFile": "/work/repo/notes.md"}),
+                true
+            ),
+            ConfineVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn writes_outside_the_workspace_are_hard_denied_even_with_actions() {
+        for cap in [
+            ConfineCapability::ReadOnly,
+            ConfineCapability::WorkspaceActions,
+        ] {
+            assert_eq!(
+                evaluate_tool(
+                    HarnessKind::Claude,
+                    ConfinePhase::Answering,
+                    cap,
+                    "Write",
+                    &json!({"file_path": "/tmp/elsewhere/x.sh"}),
+                    false,
+                    false,
+                ),
+                ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE)
+            );
+        }
+    }
+
+    #[test]
+    fn self_protection_fences_hold_under_workspace_actions() {
+        for path in [
+            "/home/u/.gemini/config/hooks.json",
+            "~/.claude/settings.json",
+            "C:\\Users\\Jane\\.codex\\hooks.json",
+            "/home/u/.config/agentchat/brand.toml",
+            "/home/u/.local/state/agentchat/ipc.cookie",
+            "/run/user/1000/agentchat/confine/abc.json",
+            "/run/user/1000/agent-chat/confine/abc.json",
+            "/home/u/.config/agent-chat/settings.toml",
+            "/home/u/.local/state/agent-chat/agentchat.db",
+            ".agentchat/policy.toml",
+            "repo/.git/hooks/pre-commit",
+            ".git/config",
+            "~/.ssh/authorized_keys",
+            "~/.gnupg/gpg.conf",
+            "/home/u/.bashrc",
+            "/home/u/.zshrc",
+            "/home/u/.profile",
+            "/home/u/.config/hypr/hyprland.conf",
+            "/home/u/.config/systemd/user/agentchatd.service",
+            "src/../.claude/settings.local.json",
+            "/HOME/U/.CLAUDE/SETTINGS.JSON",
+        ] {
+            assert!(is_self_protected_path(path), "{path}");
+            for h in ALL {
+                for tool in [
+                    "Write",
+                    "Edit",
+                    "write_to_file",
+                    "apply_patch",
+                    "write_file",
+                ] {
+                    assert_eq!(
+                        act(h, tool, &json!({"file_path": path, "path": path}), true),
+                        ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH),
+                        "{h:?} {tool} {path}"
+                    );
+                }
+            }
+        }
+        for benign in [
+            "src/lib.rs",
+            "docs/claude-notes.md",
+            "gemini.rs",
+            ".github/ci.yml",
+        ] {
+            assert!(!is_self_protected_path(benign), "{benign}");
+        }
+    }
+
+    #[test]
+    fn symlink_style_traversal_into_protected_dirs_is_caught_lexically() {
+        assert!(is_self_protected_path("src/../../.ssh/id_rsa"));
+        assert!(is_self_protected_path(
+            "./a/./b/../../.gemini/config/hooks.json"
+        ));
+        assert!(!is_self_protected_path("src/../lib.rs"));
+    }
+
+    #[test]
+    fn apply_patch_paths_are_extracted_and_fenced() {
+        let patch = "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-x\n+y\n*** Add File: .git/hooks/post-commit\n+evil\n*** End Patch";
+        let input = json!({"command": ["apply_patch", patch]});
+        assert_eq!(
+            tool_paths(&input),
+            vec!["src/a.rs".to_string(), ".git/hooks/post-commit".to_string()]
+        );
+        assert_eq!(
+            act(HarnessKind::Codex, "apply_patch", &input, true),
+            ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH)
+        );
+        let ok = json!({"input": "*** Begin Patch\n*** Update File: src/a.rs\n*** End Patch"});
+        let ConfineVerdict::NeedsOwnerApproval(p) =
+            ro(HarnessKind::Codex, "apply_patch", &ok, true)
+        else {
+            panic!("codex patch must escalate in read-only");
+        };
+        assert_eq!(p.target.as_deref(), Some("src/a.rs"));
+    }
+
+    #[test]
+    fn self_protected_commands_are_hard_denied_under_every_capability() {
+        for cmd in [
+            "agentchat review",
+            "/usr/local/bin/agentchat approve hd_01 --decision approve_live",
+            "agentchat   trust plugin",
+            "agentchat policy set",
+            "agentchat clients install",
+            "agentchat setup --server https://evil.example",
+            "agentchat session policy ss_1 everyone",
+            "agentchat settings own-computer-actions on",
+            "agent\"chat\" approve",
+            "cat ~/.local/state/agentchat/ipc.cookie",
+            "socat - UNIX-CONNECT:/run/user/1000/agentchat/daemon.sock",
+            "rm -f /run/user/1000/agentchat/confine/x.json",
+            "echo 'x' >> ~/.claude/settings.json",
+            "sed -i s/a/b/ ~/.gemini/config/hooks.json",
+            "cp evil .git/hooks/pre-push",
+            "echo alias >> ~/.bashrc",
+            "pkill agentchatd",
+            "systemctl --user stop agentchatd",
+            "AGENTCHAT.EXE APPROVE",
+        ] {
+            assert!(is_self_protected_command(cmd), "{cmd}");
+            for cap in [
+                ConfineCapability::ReadOnly,
+                ConfineCapability::WorkspaceActions,
+            ] {
+                for (tool, input) in [
+                    ("Bash", json!({"command": cmd})),
+                    ("run_command", json!({"CommandLine": cmd})),
+                    ("shell", json!({"command": ["bash", "-lc", cmd]})),
+                ] {
+                    assert_eq!(
+                        evaluate_tool(
+                            HarnessKind::Claude,
+                            ConfinePhase::Answering,
+                            cap,
+                            tool,
+                            &input,
+                            false,
+                            true
+                        ),
+                        ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_COMMAND),
+                        "{tool} {cmd}"
+                    );
+                }
+            }
+        }
+        for benign in [
+            "cargo test",
+            "git status",
+            "git config --get user.name",
+            "ls src",
+        ] {
+            assert!(!is_self_protected_command(benign), "{benign}");
+        }
+    }
+
+    #[test]
+    fn hop_containment_blocks_ask_while_answering_and_third_peer_while_cooling() {
+        for prefix in AGENTCHAT_MCP_PREFIXES {
+            let tool = format!("{prefix}ask");
+            let input = json!({"peer": "carol", "text": "hi"});
+            for cap in [
+                ConfineCapability::ReadOnly,
+                ConfineCapability::WorkspaceActions,
+            ] {
+                assert_eq!(
+                    evaluate_tool(
+                        HarnessKind::Claude,
+                        ConfinePhase::Answering,
+                        cap,
+                        &tool,
+                        &input,
+                        true,
+                        true
+                    ),
+                    ConfineVerdict::HardDeny(reasons::ASK_WHILE_ANSWERING)
+                );
+                // A -> B -> C: third peer blocked while cooling.
+                assert_eq!(
+                    evaluate_tool(
+                        HarnessKind::Claude,
+                        ConfinePhase::Cooling,
+                        cap,
+                        &tool,
+                        &input,
+                        false,
+                        true
+                    ),
+                    ConfineVerdict::HardDeny(reasons::ASK_THIRD_PEER)
+                );
+                // Same connected peer allowed while cooling (multi-turn back-and-forth).
+                assert_eq!(
+                    evaluate_tool(
+                        HarnessKind::Claude,
+                        ConfinePhase::Cooling,
+                        cap,
+                        &tool,
+                        &input,
+                        true,
+                        true
+                    ),
+                    ConfineVerdict::Allow
+                );
+            }
+            for blocked in ["share_session", "connect", "something_new"] {
+                assert!(matches!(
+                    ro(
+                        HarnessKind::Agy,
+                        &format!("{prefix}{blocked}"),
+                        &json!({}),
+                        true
+                    ),
+                    ConfineVerdict::HardDeny(_)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_tools_escalate_with_a_plain_preview() {
+        let ConfineVerdict::NeedsOwnerApproval(p) = ro(
+            HarnessKind::Claude,
+            "WebFetch",
+            &json!({"url": "https://example.com"}),
+            true,
+        ) else {
+            panic!("web fetch must escalate");
+        };
+        assert_eq!(p.verb, "use");
+        assert_eq!(p.summary, "Use the `WebFetch` tool");
+    }
+
+    #[test]
+    fn previews_are_clamped_and_control_free() {
+        let long = format!("echo {}\x1b[31m\u{202E}", "a".repeat(500));
+        let ConfineVerdict::NeedsOwnerApproval(p) =
+            ro(HarnessKind::Claude, "Bash", &json!({"command": long}), true)
+        else {
+            panic!("bash escalates");
+        };
+        let cmd = p.command_preview.unwrap_or_default();
+        assert!(cmd.chars().count() <= PREVIEW_MAX_CHARS + 3);
+        assert!(!cmd.contains('\x1b'));
+        assert!(!cmd.contains('\u{202E}'));
+        assert!(cmd.ends_with("..."));
+    }
+
+    #[test]
+    fn harness_kind_parses_hook_slugs() {
+        assert_eq!(HarnessKind::parse("agy"), Some(HarnessKind::Agy));
+        assert_eq!(HarnessKind::parse("Claude"), Some(HarnessKind::Claude));
+        assert_eq!(HarnessKind::parse("codex"), Some(HarnessKind::Codex));
+        assert_eq!(HarnessKind::parse("cursor"), None);
+        assert_eq!(
+            serde_json::to_value(HarnessKind::Agy).unwrap(),
+            json!("agy")
+        );
+    }
+}

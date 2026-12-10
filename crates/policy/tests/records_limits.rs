@@ -153,6 +153,10 @@ fn escalate_cleared_refuses_non_request_deliveries() {
 fn default_limits_validate_and_invariants_bite() {
     let l = Limits::default();
     l.validate().unwrap();
+    // ICR AUTO-LIVE-001: zero-click multi-turn coordination limits.
+    assert_eq!(l.grant_requests_per_window, 60);
+    assert_eq!(l.max_auto_round_trips_per_thread, 20);
+    assert!(l.grant_requests_per_window >= 2 * l.max_auto_round_trips_per_thread);
     assert_eq!(
         l.min_secret_fingerprint_len,
         agentchat_scanner::MIN_SECRET_LEN

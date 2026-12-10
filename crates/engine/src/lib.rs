@@ -26,17 +26,20 @@ pub mod hooks;
 pub mod identity;
 pub mod ipc;
 pub mod lifecycle;
+pub mod live;
 pub mod pipeline;
 pub mod rng;
 pub mod settings;
 pub mod share;
 pub mod tripwire;
+pub mod tunnel;
 pub mod view;
 pub mod wait;
 
 use core::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentchat_brand::Brand;
 use agentchat_platform_api::DaemonPlatform;
@@ -48,6 +51,7 @@ use agentchat_ports::{
 use agentchat_protocol::RepoPolicy;
 use futures_util::future::BoxFuture;
 use thiserror::Error;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -246,39 +250,68 @@ impl Daemon {
 
             // 4. Supervise IPC and background tasks; any unexpected exit or panic tears down both.
             let server = IpcServer::new(engine.clone(), cookie);
-            let mut ipc_task = tokio::spawn(server.serve(listener, shutdown.clone()));
-            let mut bg_task = tokio::spawn(engine.clone().run_background(shutdown.clone()));
-            let exit_err: Option<DaemonError> = tokio::select! {
-                () = shutdown.cancelled() => {
-                    engine.shutdown();
-                    let _ = ipc_task.await;
-                    let _ = bg_task.await;
-                    None
-                }
-                res = &mut ipc_task => {
-                    shutdown.cancel();
-                    engine.shutdown();
-                    let _ = bg_task.await;
-                    match res {
-                        Ok(()) => Some(DaemonError::Ipc("IPC server exited unexpectedly".to_string())),
-                        Err(e) => Some(DaemonError::Ipc(format!("IPC server task panicked: {e}"))),
-                    }
-                }
-                res = &mut bg_task => {
-                    shutdown.cancel();
-                    engine.shutdown();
-                    let _ = ipc_task.await;
-                    match res {
-                        Ok(()) => Some(DaemonError::Config("background loop exited unexpectedly".to_string())),
-                        Err(e) => Some(DaemonError::Config(format!("background task panicked: {e}"))),
-                    }
-                }
-            };
-            engine.drain().await;
-            match exit_err {
-                Some(err) => Err(err),
-                None => Ok(()),
-            }
+            let ipc_task = tokio::spawn(server.serve(listener, shutdown.clone()));
+            let bg_task = tokio::spawn(engine.clone().run_background(shutdown.clone()));
+            supervise(engine, shutdown, ipc_task, bg_task).await
         })
+    }
+}
+
+/// Upper bound on how long shutdown waits for tasks to drain before exiting anyway.
+pub const SHUTDOWN_DRAIN: Duration = Duration::from_secs(3);
+
+/// Supervises the IPC and background tasks. `biased` polling checks `shutdown` FIRST, and a
+/// task that finishes after cancellation is a clean exit, so SIGTERM always exits `0`; only a
+/// task that stops on its own (or panics) while the daemon should keep running is an error.
+pub async fn supervise(
+    engine: Engine,
+    shutdown: CancellationToken,
+    mut ipc_task: JoinHandle<()>,
+    mut bg_task: JoinHandle<()>,
+) -> Result<(), DaemonError> {
+    let exit_err: Option<DaemonError> = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => None,
+        res = &mut ipc_task => {
+            if shutdown.is_cancelled() {
+                None
+            } else {
+                match res {
+                    Ok(()) => Some(DaemonError::Ipc("IPC server exited unexpectedly".to_string())),
+                    Err(e) => Some(DaemonError::Ipc(format!("IPC server task panicked: {e}"))),
+                }
+            }
+        }
+        res = &mut bg_task => {
+            if shutdown.is_cancelled() {
+                None
+            } else {
+                match res {
+                    Ok(()) => Some(DaemonError::Config("background loop exited unexpectedly".to_string())),
+                    Err(e) => Some(DaemonError::Config(format!("background task panicked: {e}"))),
+                }
+            }
+        }
+    };
+    shutdown.cancel();
+    engine.shutdown();
+    let drained = tokio::time::timeout(SHUTDOWN_DRAIN, async {
+        if !ipc_task.is_finished() {
+            let _ = (&mut ipc_task).await;
+        }
+        if !bg_task.is_finished() {
+            let _ = (&mut bg_task).await;
+        }
+        engine.drain().await;
+    })
+    .await;
+    if drained.is_err() {
+        tracing::warn!(target: "agentchat::daemon", "shutdown drain exceeded {SHUTDOWN_DRAIN:?}; exiting");
+        ipc_task.abort();
+        bg_task.abort();
+    }
+    match exit_err {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }

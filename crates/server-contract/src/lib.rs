@@ -6,8 +6,8 @@
 //! Enforces Law L7 (Server Blindness): zero message plaintext or `#fragment` secret fields.
 
 use agentchat_protocol::{
-    AnsweringMode, B64, DeviceId, DevicePublicKeys, EnvelopeId, GrantId, ParticipantId, ReasonCode,
-    SealedEnvelope, ShareId, SharedSessionId, Timestamp,
+    ActionPolicy, AnsweringMode, B64, DeviceId, DevicePublicKeys, EnvelopeId, GrantId,
+    ParticipantId, ReasonCode, SealedEnvelope, ShareId, SharedSessionId, Timestamp,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -247,6 +247,10 @@ pub struct MailboxAckRequest {
 pub enum SettingRequestKind {
     WidenAnsweringMode,
     AllowIntent,
+    /// Law L8: turning ON the account-wide "Actions from my other computers" default.
+    EnableOwnComputerActions,
+    /// Law L8: widening one session's `ActionPolicy` override.
+    SetSessionActionPolicy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
@@ -279,6 +283,41 @@ pub struct UpdateSessionModeRequest {
     pub mode: AnsweringMode,
 }
 
+/// `POST /api/v1/grants/{grant}/connect`: the grantee registers its paired local session so
+/// both sides of one grant appear (and count traffic) on the Shared Sessions map.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ConnectGrantRequest {
+    pub grantee_shared_session: SharedSessionId,
+    pub title: String,
+    pub runs_in: String,
+    pub answering_mode: AnsweringMode,
+    #[serde(default)]
+    pub wakes_by_itself: bool,
+}
+
+/// `PUT /api/v1/sessions/{id}/action-policy` (device-authoritative).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct UpdateSessionActionPolicyRequest {
+    /// `None` resets session to inherit the account-wide default.
+    pub action_policy: Option<ActionPolicy>,
+}
+
+/// `PUT /api/v1/settings/action-policy` (device-authoritative).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct UpdateAccountActionPolicyRequest {
+    pub allow_own_computer_actions: bool,
+}
+
+/// `GET /api/v1/settings`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct UserSettingsDto {
+    pub default_answering_mode: AnsweringMode,
+    pub allow_own_computer_actions: bool,
+    pub notifications_enabled: bool,
+    pub tray_count_enabled: bool,
+    pub start_at_login: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityEventKind {
@@ -288,6 +327,10 @@ pub enum ActivityEventKind {
     OwnerDeclined,
     BlockedByPolicy,
     RedactedOutbound,
+    /// Content-free counter: this device sent a request to a connected peer session.
+    RequestSent,
+    /// Content-free counter: this device answered a request from a connected peer session.
+    RequestReceived,
 }
 
 /// Strictly content-free enum/counter metadata for `/activity` and Mode 1 vs Mode 2 pilot comparison.
@@ -402,6 +445,12 @@ pub mod web {
         pub display_name: String,
         pub handle: String,
         pub online: bool,
+        #[serde(default)]
+        pub device_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_title: Option<String>,
+        #[serde(default)]
+        pub own_device: bool,
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -412,6 +461,10 @@ pub mod web {
         pub answered_count: u32,
         #[serde(default)]
         pub needs_you_count: u32,
+        #[serde(default)]
+        pub sent_count: u32,
+        #[serde(default)]
+        pub received_count: u32,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -461,6 +514,15 @@ pub mod web {
         pub wakes_by_itself: bool,
         pub active_grants: u32,
         pub pending_widening_request: Option<SettingRequestDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub action_policy: Option<ActionPolicy>,
+        #[serde(default)]
+        pub effective_action_policy: ActionPolicy,
+        /// `"owner"` or `"grantee"`.
+        #[serde(default)]
+        pub role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub pending_action_policy_request: Option<SettingRequestDto>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -544,6 +606,10 @@ pub mod web {
         pub tray_count_enabled: bool,
         #[serde(default = "default_true")]
         pub start_at_login: bool,
+        #[serde(default)]
+        pub allow_own_computer_actions: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub pending_account_policy_request: Option<SettingRequestDto>,
     }
 }
 
@@ -586,6 +652,45 @@ mod tests {
         assert_eq!(format!("{:?}", DeviceLoginPollResponse::Pending), "Pending");
         assert_eq!(format!("{:?}", DeviceLoginPollResponse::Expired), "Expired");
         assert_eq!(format!("{:?}", DeviceLoginPollResponse::Denied), "Denied");
+    }
+
+    #[test]
+    fn auto_live_wire_tokens_and_back_compatible_defaults() {
+        assert_eq!(
+            serde_json::to_value(ActivityEventKind::RequestSent).unwrap(),
+            "request_sent"
+        );
+        assert_eq!(
+            serde_json::to_value(ActivityEventKind::RequestReceived).unwrap(),
+            "request_received"
+        );
+        assert_eq!(
+            serde_json::to_value(SettingRequestKind::EnableOwnComputerActions).unwrap(),
+            "enable_own_computer_actions"
+        );
+        assert_eq!(
+            serde_json::to_value(SettingRequestKind::SetSessionActionPolicy).unwrap(),
+            "set_session_action_policy"
+        );
+        // Old servers omit every new field.
+        let peer: web::SessionPeerDto = serde_json::from_value(serde_json::json!({
+            "participant": ParticipantId::from_timestamp_and_random(1, [1; 10]),
+            "display_name": "Fitz",
+            "handle": "fitz",
+            "online": true
+        }))
+        .unwrap();
+        assert!(!peer.own_device);
+        assert!(peer.device_name.is_empty());
+        let meta: web::SessionWebMetaDto = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!((meta.sent_count, meta.received_count), (0, 0));
+        let reset = UpdateSessionActionPolicyRequest {
+            action_policy: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&reset).unwrap(),
+            serde_json::json!({ "action_policy": null })
+        );
     }
 
     #[test]

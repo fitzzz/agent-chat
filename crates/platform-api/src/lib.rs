@@ -202,6 +202,8 @@ pub enum TrayIcon {
     Paused,
     Offline,
     Problem,
+    /// An agent is answering a live peer turn (calm active indicator).
+    Active,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +344,39 @@ pub trait UserPresence: Send + Sync {
     async fn verify(&self, reason: &str) -> Result<PresenceProof, PlatformError>;
 }
 
+// --- 11. PanelHost (native desktop popover + floating decision card) ---
+
+/// Commands the OS-agnostic shell sends to a native desktop panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PanelCommand {
+    UpdateTray(agentchat_viewmodel::TrayView),
+    TogglePopover,
+    ShowPopover,
+    HidePopover,
+    ShowDecision(agentchat_viewmodel::ApprovalCard),
+    HideDecision(HoldId),
+}
+
+/// Events a native desktop panel reports back to the shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PanelEvent {
+    Intent(agentchat_viewmodel::ViewIntent),
+    CopyText(String),
+    OpenWeb(String),
+    QuitRequested,
+    PopoverClosed,
+}
+
+/// Native desktop panel surface (Linux GTK4 layer-shell; `NoPanel` elsewhere or headless).
+#[async_trait]
+pub trait PanelHost: Send + Sync {
+    /// `false` when no native panel can be shown (headless, unsupported desktop).
+    fn available(&self) -> bool;
+    async fn start(&self, events: mpsc::Sender<PanelEvent>) -> Result<(), PlatformError>;
+    async fn send(&self, cmd: PanelCommand) -> Result<(), PlatformError>;
+    async fn stop(&self) -> Result<(), PlatformError>;
+}
+
 // --- Narrow Bundles (Rule A2 / Law L1) ---
 
 /// What `apps/daemon` receives — ZERO desktop/tray dependencies.
@@ -375,12 +410,14 @@ pub struct ShellPlatform {
     pub notifier: Arc<dyn Notifier>,
     pub surfaces: Arc<dyn SurfaceLauncher>,
     pub lifecycle: Arc<dyn Lifecycle>,
+    pub panel: Arc<dyn PanelHost>,
 }
 
 impl fmt::Debug for ShellPlatform {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShellPlatform")
             .field("caps", &self.caps)
+            .field("panel_available", &self.panel.available())
             .finish()
     }
 }

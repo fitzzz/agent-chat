@@ -1,0 +1,1129 @@
+//! ICR AUTO-LIVE-001 end-to-end engine scenarios: zero-click live Q&A under proof-of-hook
+//! confinement, Wait-or-Park action escalation, own-computer `ActGrant`s, bidirectional
+//! tunnels over one grant, `NoAnswer` escalation, FIFO live queueing, turn budgets, crossing
+//! asks, action-policy Law L8 rules, and the SIGTERM supervisor.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test code"
+)]
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use agentchat_engine::live::{ACTION_WAIT_REASON, REPLY_FIRST_REASON};
+use agentchat_engine::{Caller, ChangeOrigin, ConnId, DaemonConfig, EngineError, RepoAccess};
+use agentchat_ipc_contract::{
+    AckParams, AskParams, ClientKind, HookEventParams, InboxParams, ReplyParams,
+};
+use agentchat_policy::confine::{ConfineCapability, ConfinePhase};
+use agentchat_policy::{DoorbellKind, HoldReason, OwnerDecision};
+use agentchat_ports::{AnswerError, GrepMatch, RepoFile, RepoReader, Store as _};
+use agentchat_protocol::{
+    ActionPolicy, AnsweringMode, Intent, ParticipantId, ReasonCode, TaskState, ThreadId, Timestamp,
+};
+use agentchat_server_contract::ActivityEventKind;
+use futures_util::future::BoxFuture;
+use serde_json::{Value, json};
+use support::{Node, T0, World, eventually, share_between};
+use tokio_util::sync::CancellationToken;
+
+/// Workspace double: everything under `src/` is inside the shared workspace.
+#[derive(Debug)]
+struct SrcOnlyRepo;
+
+impl RepoReader for SrcOnlyRepo {
+    fn list<'a, 'b>(&'a self) -> BoxFuture<'b, Result<Vec<String>, AnswerError>>
+    where
+        'a: 'b,
+        Self: 'b,
+    {
+        Box::pin(async { Ok(vec!["src/lib.rs".to_string()]) })
+    }
+
+    fn read<'a, 'p, 'b>(
+        &'a self,
+        rel_path: &'p str,
+        _start_line: Option<u32>,
+        _end_line: Option<u32>,
+    ) -> BoxFuture<'b, Result<RepoFile, AnswerError>>
+    where
+        'a: 'b,
+        'p: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            if rel_path == "src/lib.rs" {
+                Ok(RepoFile {
+                    rel_path: rel_path.to_string(),
+                    content: "pub fn idempotency_key() -> &'static str { \"event_id\" }\n".into(),
+                    commit: "abc123".into(),
+                })
+            } else {
+                Err(AnswerError::PathDenied(rel_path.to_string()))
+            }
+        })
+    }
+
+    fn grep<'a, 'q, 'b>(
+        &'a self,
+        query: &'q str,
+        _max_matches: usize,
+    ) -> BoxFuture<'b, Result<Vec<GrepMatch>, AnswerError>>
+    where
+        'a: 'b,
+        'q: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            Ok(if "event_id".contains(query) {
+                vec![GrepMatch {
+                    rel_path: "src/lib.rs".into(),
+                    line: 1,
+                    excerpt: "event_id".into(),
+                }]
+            } else {
+                Vec::new()
+            })
+        })
+    }
+
+    fn check_path(&self, raw_path: &str) -> bool {
+        raw_path.starts_with("src/") && !raw_path.contains("..")
+    }
+}
+
+fn temp_root(tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "agentchat-autolive-{tag}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Live-capable daemon config: private marker writer + workspace reader + short Wait-or-Park.
+fn live_cfg(wait_s: u32) -> DaemonConfig {
+    let mut cfg = DaemonConfig {
+        write_private_file: Some(Arc::new(|path: &Path, bytes: &[u8]| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(path, bytes).map_err(|e| e.to_string())
+        })),
+        repo_opener: Some(Arc::new(|_session| {
+            Ok(RepoAccess {
+                reader: Arc::new(SrcOnlyRepo),
+                policy: None,
+            })
+        })),
+        ..DaemonConfig::default()
+    };
+    cfg.limits.inbox_wait_max_s = wait_s;
+    cfg
+}
+
+async fn live_node(world: &World, name: &str, wait_s: u32) -> (Node, PathBuf) {
+    let root = temp_root(name);
+    let node = world
+        .node_with_root(name, live_cfg(wait_s), None, None, root.clone())
+        .await;
+    (node, root)
+}
+
+fn hook_caller(node: &Node) -> Caller {
+    Caller {
+        kind: ClientKind::Hook,
+        tty: false,
+        endpoint: Some(node.endpoint.clone()),
+    }
+}
+
+async fn hook(node: &Node, event: &str, payload: Value) -> Value {
+    node.engine
+        .hook_event_async(
+            &hook_caller(node),
+            &HookEventParams {
+                harness: "claude".into(),
+                event: event.into(),
+                payload,
+            },
+        )
+        .await
+        .unwrap()
+}
+
+async fn prove_hook(node: &Node) {
+    hook(node, "SessionStart", json!({})).await;
+}
+
+async fn pre_tool(node: &Node, tool: &str, input: Value) -> Value {
+    hook(
+        node,
+        "PreToolUse",
+        json!({ "tool_name": tool, "tool_input": input }),
+    )
+    .await
+}
+
+fn ask(peer: &str, text: &str, wait_s: u32) -> AskParams {
+    AskParams {
+        peer: peer.to_string(),
+        text: text.to_string(),
+        intent: Intent::Ask,
+        thread: None,
+        refs: Vec::new(),
+        wait_s: Some(wait_s),
+        turn_budget: None,
+    }
+}
+
+/// Releases the oldest live request to the owner's agent (`mcp.inbox`) and acks it.
+async fn release_live(node: &Node, conn: u64) -> Vec<agentchat_ipc_contract::InboxItem> {
+    let (res, delivery) = node
+        .engine
+        .inbox_leased(&node.me_mcp(), ConnId(conn), &InboxParams::default())
+        .await;
+    if let Some(delivery) = delivery {
+        node.engine
+            .ack(&node.me_mcp(), ConnId(conn), &AckParams { delivery })
+            .await
+            .unwrap();
+    }
+    res.items
+}
+
+fn marker_files(root: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(root.join("run").join("confine"))
+        .map(|rd| rd.filter_map(Result::ok).map(|e| e.path()).collect())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn live_default_fails_closed_without_proof_of_hook() {
+    let world = World::new();
+    let (alice, _root) = live_node(&world, "Alice", 1).await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let res = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            ask(&share.title, "Which field is the key?", 0),
+        )
+        .await
+        .unwrap();
+    assert!(eventually(2_000, || !alice.engine.pending_holds().is_empty()).await);
+    let (_, reason, card) = alice.engine.pending_holds()[0].clone();
+    assert_eq!(reason, HoldReason::LiveConfinementUnavailable);
+    assert_eq!(card.intent, Intent::Ask);
+    assert_eq!(
+        alice.endpoints.ring_count(),
+        0,
+        "never rings an unconfined live agent"
+    );
+    assert!(
+        eventually(2_000, || bob.engine.ticket(&res.ticket).unwrap().state
+            == TaskState::InputRequired)
+        .await
+    );
+}
+
+#[tokio::test]
+async fn zero_click_live_question_lease_at_release_cooling_and_release() {
+    let world = World::new();
+    let (alice, root) = live_node(&world, "Alice", 1).await;
+    let bob = world.node("Bob").await;
+    let carol = world.node("Carol").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    // Alice is also a grantee of Carol's session (third peer for hop containment).
+    let carol_share = share_between(&carol, &alice, None).await;
+    prove_hook(&alice).await;
+
+    let res = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            ask(&share.title, "Which field is the idempotency key?", 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .len()
+            == 1)
+        .await
+    );
+    // Zero clicks: no hold, a content-free LiveQuestion doorbell, no lease before release.
+    assert!(alice.engine.pending_holds().is_empty());
+    let (ep, bell) = alice
+        .endpoints
+        .rings
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    assert_eq!(ep, alice.endpoint);
+    assert_eq!(bell.kind, DoorbellKind::LiveQuestion);
+    assert!(!bell.render().contains("idempotency"));
+    assert!(alice.engine.confined_turn(&alice.endpoint).is_none());
+    assert!(marker_files(&root).is_empty());
+
+    // Content release mints the confined turn + 0600 fail-closed marker.
+    let items = release_live(&alice, 1).await;
+    assert_eq!(items.len(), 1);
+    assert!(items[0].framed_text.contains("idempotency"));
+    let turn = alice.engine.confined_turn(&alice.endpoint).unwrap();
+    assert_eq!(turn.phase, ConfinePhase::Answering);
+    assert_eq!(turn.capability, ConfineCapability::ReadOnly);
+    let markers = marker_files(&root);
+    assert_eq!(markers.len(), 1);
+    let marker: Value = serde_json::from_slice(&std::fs::read(&markers[0]).unwrap()).unwrap();
+    assert_eq!(marker["phase"], "answering");
+    assert_eq!(marker["capability"], "read_only");
+    assert_eq!(marker["harness"], "claude");
+
+    // Read tools inside the workspace run; outside paths and shell commands do not.
+    assert_eq!(
+        pre_tool(&alice, "Read", json!({"file_path": "src/lib.rs"})).await["decision"],
+        "allow"
+    );
+    let outside = pre_tool(&alice, "Read", json!({"file_path": "/etc/passwd"})).await;
+    assert_eq!(outside["decision"], "block");
+    let parked = pre_tool(&alice, "Bash", json!({"command": "cargo test"})).await;
+    assert_eq!(parked["decision"], "block");
+    assert_eq!(parked["reason"], ACTION_WAIT_REASON);
+    let cards = alice.engine.pending_action_holds();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].2, "timed-out escalation stays parked");
+    assert_eq!(cards[0].1.why_held, HoldReason::ActionEscalation);
+    let view = cards[0].1.action_request.clone().unwrap();
+    assert_eq!(view.command_preview.as_deref(), Some("cargo test"));
+    assert!(
+        !cards[0].1.text.contains("idempotency"),
+        "card never shows peer text"
+    );
+
+    // Answering: no outbound asks at all.
+    let err = alice
+        .engine
+        .ask(&alice.me_mcp(), ask("Bob", "follow-up?", 0))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EngineError::Forbidden(_)));
+
+    // Reply -> Cooling; Bob gets the answer; both content-free counters reach the server.
+    alice
+        .engine
+        .reply(
+            &alice.me_mcp(),
+            ReplyParams {
+                ticket: res.ticket.clone(),
+                text: "Use `event_id`.".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.engine.confined_turn(&alice.endpoint).unwrap().phase,
+        ConfinePhase::Cooling
+    );
+    assert!(
+        eventually(2_000, || bob.engine.ticket(&res.ticket).unwrap().state
+            == TaskState::Completed)
+        .await
+    );
+    assert!(
+        eventually(2_000, || {
+            let team = world.team.lock();
+            team.activity.iter().any(|e| {
+                e.kind == ActivityEventKind::RequestReceived
+                    && e.shared_session.as_ref() == Some(&share.session)
+            }) && team
+                .activity
+                .iter()
+                .any(|e| e.kind == ActivityEventKind::RequestSent && e.shared_session.is_some())
+        })
+        .await
+    );
+
+    // Cooling: the same connected peer can be asked; a third peer cannot (A -> B -> C).
+    alice
+        .engine
+        .ask(&alice.me_mcp(), ask("Bob", "Anything else you need?", 0))
+        .await
+        .unwrap();
+    let err = alice
+        .engine
+        .ask(&alice.me_mcp(), ask(&carol_share.title, "relay this", 0))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EngineError::Forbidden(_)));
+
+    // Stop releases the turn and removes the marker.
+    assert_eq!(hook(&alice, "Stop", json!({})).await["decision"], "allow");
+    assert!(alice.engine.confined_turn(&alice.endpoint).is_none());
+    assert!(marker_files(&root).is_empty());
+    assert!(alice.engine.pending_action_holds().is_empty());
+}
+
+#[tokio::test]
+async fn wait_or_park_allow_continues_the_same_turn_and_fences_still_hold() {
+    let world = World::new();
+    let (alice, _root) = live_node(&world, "Alice", 5).await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    prove_hook(&alice).await;
+    bob.engine
+        .ask(
+            &bob.me_mcp(),
+            ask(&share.title, "Can you fix the retry bug?", 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || !alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .is_empty())
+        .await
+    );
+    release_live(&alice, 2).await;
+
+    let engine = alice.engine.clone();
+    let caller = hook_caller(&alice);
+    let waiting = tokio::spawn(async move {
+        engine
+            .hook_event_async(
+                &caller,
+                &HookEventParams {
+                    harness: "claude".into(),
+                    event: "PreToolUse".into(),
+                    payload: json!({"tool_name": "Edit", "tool_input": {"file_path": "src/auth.rs"}}),
+                },
+            )
+            .await
+            .unwrap()
+    });
+    assert!(eventually(3_000, || alice.engine.pending_action_holds().len() == 1).await);
+    let (hold, card, parked) = alice.engine.pending_action_holds()[0].clone();
+    assert!(!parked);
+    let view = card.action_request.clone().unwrap();
+    assert_eq!(view.target.as_deref(), Some("src/auth.rs"));
+    assert_eq!(view.summary, "Edit `src/auth.rs`");
+    assert!(view.wait_deadline_ms.is_some());
+    alice
+        .engine
+        .decide(
+            &Node::shell(),
+            &hold,
+            OwnerDecision::AllowActionForTurn,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(waiting.await.unwrap()["decision"], "allow");
+    assert_eq!(
+        alice.presence.asked.load(Ordering::SeqCst),
+        0,
+        "per-request Allow from the panel never asks for presence"
+    );
+    assert_eq!(
+        alice
+            .engine
+            .confined_turn(&alice.endpoint)
+            .unwrap()
+            .capability,
+        ConfineCapability::WorkspaceActions
+    );
+    // Same turn: further edits and commands run without another card.
+    assert_eq!(
+        pre_tool(&alice, "Bash", json!({"command": "cargo test"})).await["decision"],
+        "allow"
+    );
+    assert_eq!(
+        pre_tool(&alice, "Write", json!({"file_path": "src/new.rs"})).await["decision"],
+        "allow"
+    );
+    // Immutable fences still hold under WorkspaceActions.
+    assert_eq!(
+        pre_tool(
+            &alice,
+            "Write",
+            json!({"file_path": "~/.claude/settings.json"})
+        )
+        .await["decision"],
+        "block"
+    );
+    assert_eq!(
+        pre_tool(&alice, "Bash", json!({"command": "agentchat approve hd_1"})).await["decision"],
+        "block"
+    );
+    assert_eq!(
+        pre_tool(&alice, "Write", json!({"file_path": "/tmp/outside.rs"})).await["decision"],
+        "block"
+    );
+    assert!(alice.engine.pending_action_holds().is_empty());
+}
+
+#[tokio::test]
+async fn parked_allow_once_wakes_the_agent_with_action_approved() {
+    let world = World::new();
+    let (alice, _root) = live_node(&world, "Alice", 1).await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    prove_hook(&alice).await;
+    bob.engine
+        .ask(
+            &bob.me_mcp(),
+            ask(&share.title, "Please bump the version", 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || !alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .is_empty())
+        .await
+    );
+    release_live(&alice, 3).await;
+    let parked = pre_tool(&alice, "Edit", json!({"file_path": "src/version.rs"})).await;
+    assert_eq!(parked["reason"], ACTION_WAIT_REASON);
+    let (hold, _, was_parked) = alice.engine.pending_action_holds()[0].clone();
+    assert!(was_parked);
+    let rings_before = alice.endpoints.ring_count();
+    alice
+        .engine
+        .decide(
+            &Node::popup(),
+            &hold,
+            OwnerDecision::AllowActionOnce,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice.endpoints.ring_count(), rings_before + 1);
+    let (_, bell) = alice
+        .endpoints
+        .rings
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    assert_eq!(bell.kind, DoorbellKind::ActionApproved);
+    // Exactly one retry is allowed; the next action asks again.
+    assert_eq!(
+        pre_tool(&alice, "Edit", json!({"file_path": "src/version.rs"})).await["decision"],
+        "allow"
+    );
+    assert_eq!(
+        pre_tool(&alice, "Edit", json!({"file_path": "src/version.rs"})).await["reason"],
+        ACTION_WAIT_REASON
+    );
+}
+
+#[tokio::test]
+async fn own_computers_policy_mints_act_grant_for_verified_own_device_only() {
+    let world = World::new();
+    let fitz = ParticipantId::from_timestamp_and_random(T0, [42; 10]);
+    let root = temp_root("own");
+    let office = world
+        .node_device_with(
+            fitz.clone(),
+            "fitz",
+            "Fitz",
+            "office-pc",
+            Timestamp(T0),
+            None,
+            live_cfg(1),
+            root,
+        )
+        .await;
+    let threadripper = world
+        .node_device(
+            fitz,
+            "fitz",
+            "Fitz",
+            "workstation",
+            Timestamp(T0),
+            None,
+        )
+        .await;
+    let share = share_between(&office, &threadripper, Some(AnsweringMode::LiveReadOnly)).await;
+    prove_hook(&office).await;
+
+    // OFF by default: an action request from my other computer is held.
+    let act = AskParams {
+        intent: Intent::RequestAction,
+        ..ask(&share.title, "please run the formatter", 0)
+    };
+    threadripper
+        .engine
+        .ask(&threadripper.me_mcp(), act.clone())
+        .await
+        .unwrap();
+    assert!(eventually(2_000, || !office.engine.pending_holds().is_empty()).await);
+    assert_eq!(
+        office.engine.pending_holds()[0].1,
+        HoldReason::IntentRequiresOwner
+    );
+
+    // Turning ON needs one local confirmation (user presence) and is OFF -> ON only locally.
+    assert!(matches!(
+        office
+            .engine
+            .set_account_action_policy(&office.me_mcp(), true, ChangeOrigin::Local)
+            .await,
+        Err(EngineError::Forbidden(_))
+    ));
+    office
+        .engine
+        .set_account_action_policy(&Node::shell(), true, ChangeOrigin::Local)
+        .await
+        .unwrap();
+    assert_eq!(office.presence.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        office
+            .store
+            .get_local_setting("account_allow_own_computer_actions")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("true")
+    );
+
+    threadripper
+        .engine
+        .ask(&threadripper.me_mcp(), act)
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || !office
+            .engine
+            .queued_live_tickets(&office.endpoint)
+            .is_empty())
+        .await
+    );
+    release_live(&office, 4).await;
+    let turn = office.engine.confined_turn(&office.endpoint).unwrap();
+    assert_eq!(turn.capability, ConfineCapability::WorkspaceActions);
+    assert_eq!(
+        pre_tool(&office, "Edit", json!({"file_path": "src/fmt.rs"})).await["decision"],
+        "allow"
+    );
+    assert!(office.engine.pending_action_holds().is_empty());
+}
+
+#[tokio::test]
+async fn bidirectional_tunnel_lets_the_owner_ask_back_and_tears_down_symmetrically() {
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+
+    // Alice holds a reverse route to Bob's paired session keyed by the SAME grant.
+    let routes = alice.store.list_received_shares().await.unwrap();
+    let route = routes.iter().find(|r| r.grant == share.grant).unwrap();
+    assert_eq!(route.owner, bob.addr);
+    assert_eq!(route.peer_device_name, "Bob");
+    let mirror = bob.store.grant(&share.grant).await.unwrap().unwrap();
+    assert_eq!(mirror.grantee_devices, vec![alice.addr.clone()]);
+    assert!(mirror.intents.contains(&Intent::RequestAction));
+    let s_b = bob
+        .store
+        .get_shared_session(&mirror.session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(s_b.is_grantee);
+    assert_eq!(s_b.mode, AnsweringMode::LiveReadOnly);
+    assert_eq!(route.session, s_b.id);
+
+    // Alice asks Bob by device name with zero reverse share link: it reaches Bob's session
+    // (held only because Bob's agent has no verified hook yet).
+    let res = alice
+        .engine
+        .ask(&alice.me_mcp(), ask("Bob", "Which branch are you on?", 0))
+        .await
+        .unwrap();
+    assert!(eventually(2_000, || !bob.engine.pending_holds().is_empty()).await);
+    assert_eq!(
+        bob.engine.pending_holds()[0].1,
+        HoldReason::LiveConfinementUnavailable
+    );
+    assert!(
+        eventually(2_000, || alice.engine.ticket(&res.ticket).unwrap().state
+            == TaskState::InputRequired)
+        .await
+    );
+    let peers = alice.engine.find_peer("Bob").await.unwrap();
+    assert!(peers.peers.iter().any(|p| {
+        p.shared_sessions
+            .iter()
+            .any(|s| s.session == s_b.id && s.device.as_deref() == Some("Bob"))
+    }));
+
+    // Bob disconnects: Alice drops the reverse route and Bob's device from the grant.
+    bob.engine
+        .revoke_share(&Node::shell(), &share.session)
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || {
+            futures_util::FutureExt::now_or_never(alice.store.list_received_shares())
+                .and_then(Result::ok)
+                .is_some_and(|r| r.iter().all(|x| x.grant != share.grant))
+        })
+        .await
+    );
+    let g = alice.store.grant(&share.grant).await.unwrap().unwrap();
+    assert!(g.revoked && g.grantee_devices.is_empty());
+    assert!(
+        bob.store
+            .grant(&share.grant)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+}
+
+#[tokio::test]
+async fn owner_stop_revokes_the_mirrored_grant_on_the_grantee() {
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let owner_session = alice
+        .store
+        .list_shared_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| !s.is_grantee)
+        .unwrap();
+    alice
+        .engine
+        .revoke_share(&Node::shell(), &owner_session.id)
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || {
+            futures_util::FutureExt::now_or_never(bob.store.grant(&share.grant))
+                .and_then(Result::ok)
+                .flatten()
+                .is_some_and(|g| g.revoked)
+        })
+        .await
+    );
+    // Bob's grantee-only paired session is stopped once orphaned.
+    let s_b = bob
+        .store
+        .list_shared_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.is_grantee)
+        .unwrap();
+    assert!(s_b.stopped);
+    assert!(
+        alice
+            .store
+            .list_received_shares()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.grant != share.grant)
+    );
+}
+
+#[tokio::test]
+async fn unanswered_live_turn_escalates_no_answer_on_stop_and_on_shadow_timeout() {
+    let world = World::new();
+    let (alice, _root) = live_node(&world, "Alice", 1).await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    prove_hook(&alice).await;
+
+    bob.engine
+        .ask(&bob.me_mcp(), ask(&share.title, "First question?", 0))
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || !alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .is_empty())
+        .await
+    );
+    release_live(&alice, 5).await;
+    // First Stop nudges the agent to reply; the second ends the turn and escalates.
+    let first = hook(&alice, "Stop", json!({})).await;
+    assert_eq!(first["decision"], "block");
+    assert_eq!(first["reason"], REPLY_FIRST_REASON);
+    let second = hook(&alice, "Stop", json!({"stop_hook_active": true})).await;
+    assert_eq!(second["decision"], "allow");
+    assert!(alice.engine.confined_turn(&alice.endpoint).is_none());
+    assert!(
+        eventually(2_000, || alice
+            .engine
+            .pending_holds()
+            .iter()
+            .any(|h| h.1 == HoldReason::NoAnswer))
+        .await
+    );
+
+    // Shadow timer: an agent that dies mid-turn never leaves the request in limbo.
+    bob.engine
+        .ask(&bob.me_mcp(), ask(&share.title, "Second question?", 0))
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || !alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .is_empty())
+        .await
+    );
+    release_live(&alice, 6).await;
+    world.clock.advance_ms(121_000);
+    assert_eq!(alice.engine.expire_confined_turns().await, 1);
+    assert!(
+        eventually(2_000, || alice
+            .engine
+            .pending_holds()
+            .iter()
+            .filter(|h| h.1 == HoldReason::NoAnswer)
+            .count()
+            == 2)
+        .await
+    );
+}
+
+#[tokio::test]
+async fn concurrent_live_asks_queue_fifo_and_ring_after_release() {
+    let world = World::new();
+    let (alice, _root) = live_node(&world, "Alice", 1).await;
+    let bob = world.node("Bob").await;
+    let carol = world.node("Carol").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let link = alice
+        .engine
+        .share_session(
+            &alice.me_mcp(),
+            agentchat_ipc_contract::ShareSessionParams {
+                for_participant: None,
+                title: None,
+                mode: None,
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    let opened = carol.engine.open_share(&link.share_url).await.unwrap();
+    let carol_share = carol
+        .engine
+        .wait_share_accepted(&opened.share, 3_000)
+        .await
+        .unwrap();
+    prove_hook(&alice).await;
+
+    let first = bob
+        .engine
+        .ask(&bob.me_mcp(), ask(&share.title, "Bob's question?", 0))
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .len()
+            == 1)
+        .await
+    );
+    let items = release_live(&alice, 7).await;
+    assert_eq!(items[0].ticket, first.ticket);
+    let rings = alice.endpoints.ring_count();
+    let second = carol
+        .engine
+        .ask(
+            &carol.me_mcp(),
+            ask(&carol_share.title, "Carol's question?", 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .len()
+            == 1)
+        .await
+    );
+    assert_eq!(
+        alice.endpoints.ring_count(),
+        rings,
+        "busy endpoint: queued, not rung"
+    );
+    assert!(
+        release_live(&alice, 8).await.is_empty(),
+        "Carol waits behind Bob"
+    );
+    alice
+        .engine
+        .reply(
+            &alice.me_mcp(),
+            ReplyParams {
+                ticket: first.ticket.clone(),
+                text: "done".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        release_live(&alice, 9).await.is_empty(),
+        "Cooling admits only the same peer"
+    );
+    hook(&alice, "Stop", json!({})).await;
+    assert_eq!(
+        alice.endpoints.ring_count(),
+        rings + 1,
+        "next queued ask rung after release"
+    );
+    let items = release_live(&alice, 10).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].ticket, second.ticket);
+}
+
+#[tokio::test]
+async fn human_turn_budget_is_shared_and_stops_cleanly() {
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::SharedContextOnly)).await;
+    let thread = ThreadId::from_timestamp_and_random(T0, [9; 10]);
+    let with_budget = |text: &str, budget: Option<u16>| AskParams {
+        thread: Some(thread.clone()),
+        turn_budget: budget,
+        ..ask(&share.title, text, 2)
+    };
+    let one = bob
+        .engine
+        .ask(&bob.me_mcp(), with_budget("q1?", Some(2)))
+        .await
+        .unwrap();
+    assert_eq!(one.turns_remaining, Some(1));
+    assert_eq!(one.state, TaskState::Completed);
+    assert_eq!(
+        alice.engine.turns_remaining(&thread),
+        Some(1),
+        "budget propagated"
+    );
+    let two = bob
+        .engine
+        .ask(&bob.me_mcp(), with_budget("q2?", None))
+        .await
+        .unwrap();
+    assert_eq!(two.turns_remaining, Some(0));
+    let three = bob
+        .engine
+        .ask(&bob.me_mcp(), with_budget("q3?", None))
+        .await
+        .unwrap();
+    assert_eq!(three.state, TaskState::Rejected);
+    assert_eq!(three.reason, Some(ReasonCode::RateLimited));
+    // Clamped to the hard per-thread cap.
+    assert_eq!(bob.engine.clamp_turn_budget(500), 20);
+}
+
+#[tokio::test]
+async fn crossing_ask_returns_early_instead_of_deadlocking() {
+    let world = World::new();
+    let (alice, _root) = live_node(&world, "Alice", 1).await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    prove_hook(&alice).await;
+    bob.engine
+        .ask(&bob.me_mcp(), ask(&share.title, "Bob asks first?", 0))
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || !alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .is_empty())
+        .await
+    );
+    // Alice's own outbound ask cannot be delivered right now (relay down): without crossing
+    // detection it would block the full 5 s while Bob's question waits for her.
+    alice
+        .link
+        .fail_sends
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let res = tokio::time::timeout(
+        Duration::from_secs(3),
+        alice
+            .engine
+            .ask(&alice.me_mcp(), ask("Bob", "Alice asks too?", 5)),
+    )
+    .await
+    .expect("crossing ask returns early")
+    .unwrap();
+    assert!(matches!(
+        res.state,
+        TaskState::Submitted | TaskState::Working
+    ));
+}
+
+#[tokio::test]
+async fn action_policies_follow_law_l8_and_agents_can_never_widen() {
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    let bob = world.node("Bob").await;
+    share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let session = alice
+        .store
+        .list_shared_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| !s.is_grantee)
+        .unwrap();
+    assert_eq!(
+        alice.engine.account_action_policy(),
+        ActionPolicy::AskBeforeActions
+    );
+    // Agents and hooks can never change action policies.
+    for caller in [alice.me_mcp(), hook_caller(&alice)] {
+        assert!(matches!(
+            alice
+                .engine
+                .set_session_action_policy(
+                    &caller,
+                    &session.id,
+                    Some(ActionPolicy::AllowEveryoneHere),
+                    ChangeOrigin::Local
+                )
+                .await,
+            Err(EngineError::Forbidden(_))
+        ));
+    }
+    // Web widening must go through a setting request.
+    assert!(matches!(
+        alice
+            .engine
+            .set_session_action_policy(
+                &Node::shell(),
+                &session.id,
+                Some(ActionPolicy::AllowEveryoneHere),
+                ChangeOrigin::Web
+            )
+            .await,
+        Err(EngineError::Forbidden(_))
+    ));
+    // Presence denied: the widening is refused.
+    alice.presence.verified.store(false, Ordering::SeqCst);
+    assert!(
+        alice
+            .engine
+            .set_session_action_policy(
+                &Node::shell(),
+                &session.id,
+                Some(ActionPolicy::AllowEveryoneHere),
+                ChangeOrigin::Local
+            )
+            .await
+            .is_err()
+    );
+    alice.presence.verified.store(true, Ordering::SeqCst);
+    let effective = alice
+        .engine
+        .set_session_action_policy(
+            &Node::shell(),
+            &session.id,
+            Some(ActionPolicy::AllowEveryoneHere),
+            ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(effective, ActionPolicy::AllowEveryoneHere);
+    let asked = alice.presence.asked.load(Ordering::SeqCst);
+    // Tightening (including from the web) applies at once without presence.
+    alice
+        .engine
+        .set_session_action_policy(&Node::shell(), &session.id, None, ChangeOrigin::Web)
+        .await
+        .unwrap();
+    assert_eq!(alice.presence.asked.load(Ordering::SeqCst), asked);
+    let stored = alice
+        .store
+        .get_shared_session(&session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.action_policy, None);
+    // Account default: OFF applies immediately; web ON is refused.
+    assert!(matches!(
+        alice
+            .engine
+            .set_account_action_policy(&Node::shell(), true, ChangeOrigin::Web)
+            .await,
+        Err(EngineError::Forbidden(_))
+    ));
+    alice
+        .engine
+        .set_account_action_policy(&Node::shell(), false, ChangeOrigin::Web)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn supervisor_exits_cleanly_on_sigterm_even_when_tasks_finish_first() {
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    // Tasks that return Ok(()) the instant they observe cancellation (the old exit-1 race).
+    let shutdown = CancellationToken::new();
+    let a = shutdown.clone();
+    let b = shutdown.clone();
+    let ipc = tokio::spawn(async move { a.cancelled().await });
+    let bg = tokio::spawn(async move { b.cancelled().await });
+    shutdown.cancel();
+    tokio::task::yield_now().await;
+    assert!(
+        agentchat_engine::supervise(alice.engine.clone(), shutdown, ipc, bg)
+            .await
+            .is_ok()
+    );
+
+    // A background loop that stops on its own while the daemon should keep running is an error.
+    let shutdown = CancellationToken::new();
+    let a = shutdown.clone();
+    let ipc = tokio::spawn(async move { a.cancelled().await });
+    let bg = tokio::spawn(async {});
+    let err = agentchat_engine::supervise(alice.engine.clone(), shutdown, ipc, bg)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("background loop exited unexpectedly")
+    );
+}

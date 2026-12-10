@@ -16,6 +16,8 @@ use crate::tripwire::tainted_tool_block_reason;
 fn doorbell_for_entry(entry: &InboxEntry) -> String {
     let kind = if entry.is_note {
         DoorbellKind::NoteAvailable
+    } else if entry.live_capability.is_some() {
+        DoorbellKind::LiveQuestion
     } else if entry.item.intent == Intent::Inform {
         DoorbellKind::ReplyReady
     } else {
@@ -152,11 +154,18 @@ impl Engine {
         caller: &Caller,
         params: &HookEventParams,
     ) -> Result<Value, EngineError> {
+        let event = params.event.to_ascii_lowercase();
+        if let Some(endpoint) = caller.endpoint.as_ref()
+            && let Some(resp) = self
+                .confined_hook_event(endpoint, &params.harness, &event, &params.payload)
+                .await
+        {
+            return Ok(resp);
+        }
         let mut resp = self.hook_event(caller, params)?;
         let Some(endpoint) = caller.endpoint.as_ref() else {
             return Ok(resp);
         };
-        let event = params.event.to_ascii_lowercase();
         let is_prompt_hook = matches!(
             event.as_str(),
             "sessionstart"

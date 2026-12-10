@@ -11,11 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentchat_ipc_contract::{
-    AckParams, ApprovalDecideParams, AskParams, ClientKind, FindPeerParams, HelloParams,
-    HelloResult, HookEventParams, IPC_VERSION, InboxParams, IpcMethod, JsonRpcError,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PluginTrustParams, ReplyParams,
-    ShareOpenParams, ShareRevokeParams, ShareSessionParams, ShareSetModeParams, TicketStatusParams,
-    ViewDispatchParams, ViewSnapshotNotification, ViewSubscribeParams, WaitParams, method_allowed,
+    AccountSetActionPolicyParams, AckParams, ApprovalDecideParams, AskParams, ClientKind,
+    ConnectParams, FindPeerParams, HelloParams, HelloResult, HookEventParams, IPC_VERSION,
+    InboxParams, IpcMethod, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    PluginTrustParams, ReadSharedParams, ReplyParams, SearchSharedParams, ShareOpenParams,
+    ShareRevokeParams, ShareSessionParams, ShareSetActionPolicyParams, ShareSetModeParams,
+    TicketStatusParams, ViewDispatchParams, ViewSnapshotNotification, ViewSubscribeParams,
+    WaitParams, method_allowed,
 };
 use agentchat_platform_api::{IpcConnection, IpcListener, Pid, PlatformError};
 use agentchat_viewmodel::{Screen, VIEW_CONTRACT_VERSION};
@@ -688,6 +690,36 @@ impl IpcServer {
             IpcMethod::HookEvent => {
                 let p: HookEventParams = params(raw)?;
                 engine.hook_event_async(&caller, &p).await
+            }
+            IpcMethod::McpConnect => {
+                let p: ConnectParams = params(raw)?;
+                to_value(&engine.connect_share(&caller, &p.url).await?)
+            }
+            IpcMethod::McpReadShared => {
+                let p: ReadSharedParams = params(raw)?;
+                to_value(&engine.read_shared(&caller, &p).await?)
+            }
+            IpcMethod::McpSearchShared => {
+                let p: SearchSharedParams = params(raw)?;
+                to_value(&engine.search_shared(&caller, &p).await?)
+            }
+            IpcMethod::ShareSetActionPolicy => {
+                let p: ShareSetActionPolicyParams = params(raw)?;
+                let effective = engine
+                    .set_session_action_policy(&caller, &p.session, p.policy, ChangeOrigin::Local)
+                    .await?;
+                Ok(json!({ "effective_action_policy": effective }))
+            }
+            IpcMethod::AccountSetActionPolicy => {
+                let p: AccountSetActionPolicyParams = params(raw)?;
+                let on = engine
+                    .set_account_action_policy(
+                        &caller,
+                        p.allow_own_computer_actions,
+                        ChangeOrigin::Local,
+                    )
+                    .await?;
+                Ok(json!({ "allow_own_computer_actions": on }))
             }
         }
     }

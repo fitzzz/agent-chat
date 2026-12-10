@@ -101,6 +101,7 @@ impl Engine {
                     disable_auto_answer: true,
                     max_mode: Some(AnsweringMode::AskMeFirst),
                     extra_denied_globs: Vec::new(),
+                    max_action_policy: None,
                 });
                 RepoAccess {
                     reader: Arc::new(NoRepo),
@@ -527,11 +528,14 @@ impl Engine {
                     intent: Intent::Inform,
                     framed_text: rendered,
                     received_at: self.now(),
+                    turns_remaining: None,
                 },
                 is_note: true,
                 lease: None,
                 nudged: false,
                 last_ring_floor: false,
+                live_capability: None,
+                peer: None,
             });
             self.persist_inbox().await;
         }
