@@ -275,11 +275,114 @@ fn verified_hook_with_unreachable_daemon_fails_closed_under_a_live_marker() {
 }
 
 #[test]
-fn hook_rejects_malformed_json_on_stdin() {
-    let output = spawn_hook("unused-endpoint", "claude", "PreToolUse", b"{bad json");
+fn verified_harness_exits_0_with_fail_safe_json_on_malformed_or_oversized_stdin() {
+    let (dir, endpoint) = temp_endpoint("malformed-verified");
+    // No live confine marker: verified harness logs warning to stderr, outputs verified allow JSON, and exits 0.
+    let output = spawn_hook(&endpoint, "claude", "PreToolUse", b"{bad json");
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid hook JSON"), "stderr={stderr}");
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout, json!({}));
+
+    let agy_out = spawn_hook(&endpoint, "agy", "PreToolUse", b"{bad json");
+    assert_eq!(agy_out.status.code(), Some(0));
+    let agy_stdout: serde_json::Value = serde_json::from_slice(&agy_out.stdout).unwrap();
+    assert_eq!(agy_stdout, json!({ "decision": "allow" }));
+
+    // Oversized (> 512 KiB) stdin on verified harness without marker: exits 0 + allow.
+    let too_big = vec![b'x'; 512 * 1024 + 64];
+    let big_out = spawn_hook(&endpoint, "claude", "PreToolUse", &too_big);
+    assert_eq!(big_out.status.code(), Some(0));
+    let big_stdout: serde_json::Value = serde_json::from_slice(&big_out.stdout).unwrap();
+    assert_eq!(big_stdout, json!({}));
+
+    // With a live confine marker covering cwd: malformed AND oversized PreToolUse fail CLOSED with exit 0!
+    let confine = std::path::Path::new(&endpoint)
+        .parent()
+        .unwrap()
+        .join("confine");
+    std::fs::create_dir_all(&confine).unwrap();
+    std::fs::write(
+        confine.join("live.json"),
+        json!({
+            "endpoint": "ep", "harness": "claude", "phase": "answering",
+            "capability": "workspace_actions", "repo_root": null, "cwd": null,
+            "ticket": "tk_01ARZ3NDEKTSV4RRFFQ69G5FAV", "expires_at": u64::MAX / 4
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let denied_malformed = spawn_hook(&endpoint, "claude", "PreToolUse", b"{bad json");
+    assert_eq!(denied_malformed.status.code(), Some(0));
+    let denied_val: serde_json::Value = serde_json::from_slice(&denied_malformed.stdout).unwrap();
+    assert_eq!(
+        denied_val["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    let denied_oversized = spawn_hook(&endpoint, "agy", "PreToolUse", &too_big);
+    assert_eq!(denied_oversized.status.code(), Some(0));
+    let denied_agy: serde_json::Value = serde_json::from_slice(&denied_oversized.stdout).unwrap();
+    assert_eq!(denied_agy["decision"], "deny");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unverified_legacy_harness_still_exits_2_on_malformed_json() {
+    let output = spawn_hook(
+        "unused-endpoint",
+        "legacy-harness",
+        "PreToolUse",
+        b"{bad json",
+    );
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("invalid hook JSON"), "stderr={stderr}");
+}
+
+#[tokio::test]
+async fn hook_strips_utf8_bom_from_stdin_json() {
+    let (dir, endpoint) = temp_endpoint("bom");
+    let listener = PortableIpc.bind(&endpoint).await.unwrap();
+    let server = tokio::spawn(async move {
+        let conn = listener.accept().await.unwrap();
+        let (r, mut w) = tokio::io::split(conn.stream);
+        let mut r = BufReader::new(r);
+        let hello = read_request(&mut r).await;
+        write_response(
+            &mut w,
+            hello.id,
+            serde_json::to_value(HelloResult {
+                ipc_version: IPC_VERSION,
+                view_contract: VIEW_CONTRACT_VERSION,
+                bound_endpoint: None,
+            })
+            .unwrap(),
+        )
+        .await;
+        let hook = read_request(&mut r).await;
+        assert_eq!(hook.method, "hook.event");
+        assert_eq!(hook.params["payload"]["tool_name"], "Read");
+        write_response(&mut w, hook.id, json!({ "decision": "allow" })).await;
+    });
+
+    let ep = endpoint.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut payload = vec![0xEF, 0xBB, 0xBF];
+        payload
+            .extend_from_slice(br#"{"tool_name":"Read","tool_input":{"file_path":"README.md"}}"#);
+        spawn_hook(&ep, "claude", "PreToolUse", &payload)
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout, json!({}));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

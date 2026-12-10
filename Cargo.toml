@@ -110,6 +110,7 @@ agentchat-connector-acp          = { path = "connectors/acp" }
 serde              = { version = "1", features = ["derive"] }
 serde_json         = "1"
 toml               = "1"
+toml_edit          = "0.25"
 schemars           = { version = "1.2", features = ["derive"] }
 ts-rs              = { version = "12", features = ["no-serde-warnings"] }
 thiserror          = "2"

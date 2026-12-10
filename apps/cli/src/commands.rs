@@ -26,10 +26,12 @@ use serde_json::{Value, json};
 use crate::CliError;
 use crate::callback::{self, CallbackListener, CallbackOutcome};
 use crate::clients::{
-    ClientContext, ClientHarness, ClientSetupOptions, check_client_configs, run_client_setup,
+    CLIENTS_CONTRACT_VERSION, CheckSeverity, ClientContext, ClientHarness, ClientSetupOptions,
+    apply_edits_with_state, apply_plan_document, check_client_configs, list_clients,
+    plan_clients_delta, read_plan_document, render_diff, rollback_transaction, run_client_setup,
 };
 use crate::confirm::{extract_confirm_code, matches};
-use crate::hookwire::{HookEvent, marker_denies, verified_output};
+use crate::hookwire::{HookEvent, malformed_stdin_denies, marker_denies, verified_output};
 use crate::ipc::{
     Target, connect, connect_hook_for, connect_or_start, require_tty, take_popup_token,
 };
@@ -610,9 +612,27 @@ pub async fn setup(
     client_harness: Option<String>,
     client_opts: ClientSetupOptions,
 ) -> Result<(), CliError> {
+    let any_client_flag = client_opts.dry_run
+        || client_opts.remove
+        || client_opts.workspace
+        || client_opts.claude_channel
+        || client_opts.yes
+        || client_opts.json;
+    if client_harness.is_none() && any_client_flag {
+        return Err(CliError::Usage(
+            "`--dry-run`, `--remove`, `--workspace`, `--claude-channel`, `--yes`, and `--json` require `--client <harness>`"
+                .to_string(),
+        ));
+    }
     if let Some(client_arg) = client_harness {
+        if client_opts.dry_run && server.is_some() {
+            return Err(CliError::Usage(
+                "`--dry-run` cannot be combined with `--server` (remove `--server` to preview client edits)"
+                    .to_string(),
+            ));
+        }
         let harness = ClientHarness::parse(&client_arg)?;
-        if !client_opts.dry_run {
+        if !client_opts.dry_run && !client_opts.yes {
             require_tty("agentchat setup --client")?;
         }
         let ctx = ClientContext::detect()?;
@@ -620,7 +640,7 @@ pub async fn setup(
         let mut input = stdin.lock();
         let mut out = std::io::stdout();
         run_client_setup(&ctx, harness, &client_opts, &mut input, &mut out)?;
-        if server.is_none() {
+        if server.is_none() || client_opts.dry_run || client_opts.remove || client_opts.json {
             return Ok(());
         }
     }
@@ -636,6 +656,188 @@ pub async fn setup(
         |url| async move { callback::open_in_browser(&url).await },
     )
     .await
+}
+
+/// `agentchat clients list [--workspace] [--json]`.
+///
+/// # Errors
+/// Fails when user directories cannot be resolved or stdout fails.
+pub fn clients_list(workspace: bool, json_out: bool) -> Result<(), CliError> {
+    let ctx = ClientContext::detect()?;
+    let doc = list_clients(&ctx, workspace);
+    if json_out {
+        let text = serde_json::to_string_pretty(&doc).map_err(|e| CliError::Io(e.to_string()))?;
+        println!("{text}");
+        return Ok(());
+    }
+    for item in &doc.clients {
+        let status = if item.configured {
+            "configured"
+        } else if item.detected {
+            "detected"
+        } else {
+            "not detected"
+        };
+        let ver = item
+            .binary
+            .as_ref()
+            .map(|b| format!(" ({})", b.version))
+            .unwrap_or_default();
+        println!("  {} [{}]{ver}: {status}", item.display_name, item.id);
+        for w in &item.warnings {
+            println!("    warning: {w}");
+        }
+    }
+    Ok(())
+}
+
+/// `agentchat clients plan --enable <ids> --disable <ids> [--workspace] [--claude-channel] [--json]`.
+///
+/// # Errors
+/// Fails on invalid client IDs, overlapping flags, or invalid existing config files.
+pub fn clients_plan(
+    enable: Vec<String>,
+    disable: Vec<String>,
+    workspace: bool,
+    claude_channel: bool,
+    json_out: bool,
+) -> Result<(), CliError> {
+    if enable.is_empty() && disable.is_empty() {
+        return Err(CliError::Usage(
+            "provide at least one `--enable <ids>` or `--disable <ids>`".to_string(),
+        ));
+    }
+    let ctx = ClientContext::detect()?;
+    let (doc, edits) = plan_clients_delta(&ctx, &enable, &disable, workspace, claude_channel)?;
+    if json_out {
+        let text = serde_json::to_string_pretty(&doc).map_err(|e| CliError::Io(e.to_string()))?;
+        println!("{text}");
+        return Ok(());
+    }
+    if edits.is_empty() {
+        println!("No changes needed.");
+        return Ok(());
+    }
+    let mut out = std::io::stdout();
+    for edit in &edits {
+        render_diff(edit, &mut out)?;
+    }
+    Ok(())
+}
+
+/// `agentchat clients apply [--plan-stdin | --enable ... --disable ...] [--yes] [--json]`.
+///
+/// # Errors
+/// Fails on invalid plans, stale-plan CAS conflicts, blocked targets, or I/O errors.
+pub fn clients_apply(
+    plan_stdin: bool,
+    enable: Vec<String>,
+    disable: Vec<String>,
+    workspace: bool,
+    claude_channel: bool,
+    yes: bool,
+    json_out: bool,
+) -> Result<(), CliError> {
+    if plan_stdin && (!enable.is_empty() || !disable.is_empty()) {
+        return Err(CliError::Usage(
+            "`--plan-stdin` cannot be combined with `--enable` or `--disable`".to_string(),
+        ));
+    }
+    if !plan_stdin && enable.is_empty() && disable.is_empty() {
+        return Err(CliError::Usage(
+            "provide `--plan-stdin` or at least one `--enable` / `--disable` client id".to_string(),
+        ));
+    }
+    if !yes {
+        if plan_stdin {
+            return Err(CliError::Usage(
+                "`--plan-stdin` reads stdin for the plan and requires `--yes`".to_string(),
+            ));
+        }
+        require_tty("agentchat clients apply")?;
+    }
+    let ctx = ClientContext::detect()?;
+    let result = if plan_stdin {
+        let stdin = std::io::stdin();
+        let mut locked = stdin.lock();
+        let plan_doc = read_plan_document(&mut locked)?;
+        apply_plan_document(&ctx, &plan_doc)?
+    } else {
+        let (_, edits) = plan_clients_delta(&ctx, &enable, &disable, workspace, claude_channel)?;
+        if edits.is_empty() {
+            let empty = crate::clients::ApplyResult {
+                contract_version: CLIENTS_CONTRACT_VERSION,
+                tx_id: String::new(),
+                backup_dir: String::new(),
+                updated_paths: Vec::new(),
+                removed_paths: Vec::new(),
+            };
+            if json_out {
+                let text = serde_json::to_string_pretty(&empty)
+                    .map_err(|e| CliError::Io(e.to_string()))?;
+                println!("{text}");
+            } else {
+                println!("No changes needed.");
+            }
+            return Ok(());
+        }
+        if !yes {
+            use std::io::Write as _;
+            let mut out = std::io::stdout();
+            for edit in &edits {
+                render_diff(edit, &mut out)?;
+            }
+            write!(out, "Apply these changes? [y/N]: ").map_err(io_err)?;
+            out.flush().map_err(io_err)?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer).map_err(io_err)?;
+            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                println!("Cancelled; no files were modified.");
+                return Ok(());
+            }
+        }
+        apply_edits_with_state(&ctx.state_dir, &edits)?
+    };
+
+    if json_out {
+        let text =
+            serde_json::to_string_pretty(&result).map_err(|e| CliError::Io(e.to_string()))?;
+        println!("{text}");
+    } else {
+        for p in &result.updated_paths {
+            println!("Updated {p}");
+        }
+        for p in &result.removed_paths {
+            println!("Removed {p}");
+        }
+        println!(
+            "Backup saved: {} (rollback with `agentchat clients rollback {}`)",
+            result.backup_dir, result.tx_id
+        );
+    }
+    Ok(())
+}
+
+/// `agentchat clients rollback <tx_id> [--json]`.
+///
+/// # Errors
+/// Fails when the transaction does not exist or cannot be restored.
+pub fn clients_rollback(tx_id: &str, json_out: bool) -> Result<(), CliError> {
+    let ctx = ClientContext::detect()?;
+    let result = rollback_transaction(&ctx.state_dir, tx_id)?;
+    if json_out {
+        let text =
+            serde_json::to_string_pretty(&result).map_err(|e| CliError::Io(e.to_string()))?;
+        println!("{text}");
+    } else {
+        for p in &result.restored_paths {
+            println!("Restored {p}");
+        }
+        for p in &result.deleted_paths {
+            println!("Removed {p}");
+        }
+    }
+    Ok(())
 }
 
 /// Exit code used when `agentchatd` blocks a harness hook event.
@@ -668,10 +870,11 @@ pub fn parse_hook_stdin(reader: &mut dyn std::io::Read) -> Result<Value, CliErro
             "hook payload on stdin exceeds maximum size".into(),
         ));
     }
-    if raw.iter().all(u8::is_ascii_whitespace) {
+    let slice = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    if slice.iter().all(u8::is_ascii_whitespace) {
         return Ok(json!({}));
     }
-    serde_json::from_slice(&raw)
+    serde_json::from_slice(slice)
         .map_err(|e| CliError::Usage(format!("invalid hook JSON on stdin: {e}")))
 }
 
@@ -695,7 +898,11 @@ fn wall_clock_ms() -> u64 {
 /// recorded (its runtime dir) and the portable runtime dir.
 fn confine_marker_dirs(target: &Target) -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(parent) = Path::new(&target.endpoint).parent()
+    let is_device_namespace = target.endpoint.starts_with(r"\\.\")
+        || target.endpoint.starts_with(r"\\?\")
+        || target.endpoint.starts_with("//./");
+    if !is_device_namespace
+        && let Some(parent) = Path::new(&target.endpoint).parent()
         && parent.is_absolute()
     {
         dirs.push(parent.join("confine"));
@@ -728,6 +935,28 @@ fn unreachable_output(
         }
     }
     verified_output(harness, event, &json!({ "decision": "allow" }), payload)
+}
+
+/// Output for a verified harness when stdin JSON is malformed or oversized: fail closed on
+/// `PreToolUse` if a live confine marker covers cwd, otherwise allow, and always exit 0.
+fn malformed_stdin_output(
+    harness: HarnessKind,
+    event: HookEvent,
+    marker_dirs: &[std::path::PathBuf],
+    cwd: Option<&Path>,
+    now_ms: u64,
+) -> Value {
+    if event == HookEvent::PreToolUse
+        && let Some(reason) = malformed_stdin_denies(marker_dirs, cwd, now_ms)
+    {
+        return verified_output(
+            harness,
+            event,
+            &json!({ "decision": "block", "reason": reason }),
+            &json!({}),
+        );
+    }
+    verified_output(harness, event, &json!({ "decision": "allow" }), &json!({}))
 }
 
 async fn hook_with_client(
@@ -774,15 +1003,6 @@ async fn hook_with_client(
                 .filter(|r| !r.is_empty())
                 .unwrap_or("blocked by Agent Chat policy during tainted turn")
                 .to_string();
-            if harness_lc == "agy" && event == "PreToolUse" {
-                let line = serde_json::to_string(&json!({
-                    "decision": "deny",
-                    "reason": reason,
-                }))
-                .map_err(|e| CliError::Io(e.to_string()))?;
-                writeln!(out, "{line}").map_err(io_err)?;
-                return Ok(());
-            }
             if event == "Stop" {
                 let obj = if harness_lc == "cursor" {
                     json!({ "followup_message": reason })
@@ -848,9 +1068,27 @@ pub async fn hook(target: &Target, harness: String, event: String) -> Result<(),
     }
     let stdin = std::io::stdin();
     let mut locked = stdin.lock();
-    let payload = parse_hook_stdin(&mut locked)?;
     let mut out = std::io::stdout();
     let verified = HarnessKind::parse(&harness);
+    let payload = match parse_hook_stdin(&mut locked) {
+        Ok(p) => p,
+        Err(err) => {
+            if let Some(kind) = verified {
+                eprintln!("agentchat hook: {err}");
+                tracing::warn!(target: "agentchat::hook", %err, "invalid or oversized hook stdin; applying fail-safe output");
+                let cwd = std::env::current_dir().ok();
+                let value = malformed_stdin_output(
+                    kind,
+                    HookEvent::parse(&event),
+                    &confine_marker_dirs(target),
+                    cwd.as_deref(),
+                    wall_clock_ms(),
+                );
+                return write_json_line(&mut out, &value);
+            }
+            return Err(err);
+        }
+    };
     let result = match connect_hook_for(target, &harness, &payload).await {
         Ok(client) => {
             hook_with_client(
@@ -1112,20 +1350,90 @@ pub async fn devices_forget(target: &Target, device_query: &str) -> Result<(), C
     Ok(())
 }
 
-pub async fn doctor(target: &Target) -> Result<(), CliError> {
+#[derive(Debug, serde::Serialize)]
+struct DoctorFinding {
+    ok: bool,
+    severity: CheckSeverity,
+    category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harness: Option<String>,
+    code: String,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix_command: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct DoctorReport {
+    contract_version: u32,
+    healthy: bool,
+    findings: Vec<DoctorFinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sandbox: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    answerers: Vec<Value>,
+}
+
+pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
     let state = target.paths.state_dir();
     let mut healthy = true;
-    let mut check = |ok: bool, label: String| {
+    let mut findings: Vec<DoctorFinding> = Vec::new();
+    let mut sandbox_val: Option<Value> = None;
+    let mut answerers_val: Vec<Value> = Vec::new();
+    let mut session_lines: Vec<String> = Vec::new();
+
+    let mut push_finding = |ok: bool,
+                            severity: CheckSeverity,
+                            category: &str,
+                            harness: Option<String>,
+                            code: &str,
+                            message: String,
+                            path: Option<String>,
+                            fix_command: Option<String>| {
         healthy &= ok;
-        println!("{} {label}", if ok { "✓" } else { "✗" });
+        if !json_out {
+            let icon = match severity {
+                CheckSeverity::Ok => "✓",
+                CheckSeverity::Warn => "!",
+                CheckSeverity::Fail => "✗",
+            };
+            println!("{icon} {message}");
+        }
+        findings.push(DoctorFinding {
+            ok,
+            severity,
+            category: category.to_string(),
+            harness,
+            code: code.to_string(),
+            message,
+            path,
+            fix_command,
+        });
     };
+
+    let mut check = |ok: bool, category: &str, code: &str, label: String, fix: Option<String>| {
+        let sev = if ok {
+            CheckSeverity::Ok
+        } else {
+            CheckSeverity::Fail
+        };
+        push_finding(ok, sev, category, None, code, label, None, fix);
+    };
+
     check(
         state.is_dir(),
+        "state",
+        "state_dir",
         format!("state directory {}", state.display()),
+        Some("agentchat setup".to_string()),
     );
     let recorded = state.join(ENDPOINT_FILE).is_file();
     check(
         true,
+        "state",
+        "daemon_endpoint",
         format!(
             "daemon endpoint {}{}",
             target.endpoint,
@@ -1135,10 +1443,14 @@ pub async fn doctor(target: &Target) -> Result<(), CliError> {
                 " (default; daemon has not recorded one)"
             }
         ),
+        None,
     );
     check(
         target.cookie.is_some() || state.join("ipc.cookie").is_file(),
+        "state",
+        "ipc_cookie",
         "IPC cookie present".to_string(),
+        Some("agentchatd".to_string()),
     );
     match connect(target, None).await {
         Ok(mut client) => match client
@@ -1146,15 +1458,30 @@ pub async fn doctor(target: &Target) -> Result<(), CliError> {
             .await
         {
             Ok(s) => {
-                check(true, "agentchatd answers".to_string());
+                check(
+                    true,
+                    "daemon",
+                    "daemon_answers",
+                    "agentchatd answers".to_string(),
+                    None,
+                );
                 check(
                     s.server_url.is_some(),
+                    "daemon",
+                    "server_configured",
                     format!(
                         "server {}",
                         s.server_url.as_deref().unwrap_or("not configured")
                     ),
+                    Some("agentchat setup".to_string()),
                 );
-                check(s.connected, "connected to peers".to_string());
+                check(
+                    s.connected,
+                    "daemon",
+                    "peers_connected",
+                    "connected to peers".to_string(),
+                    None,
+                );
                 match client
                     .request::<_, Value>("daemon.doctor", &json!({}))
                     .await
@@ -1170,6 +1497,8 @@ pub async fn doctor(target: &Target) -> Result<(), CliError> {
                             .unwrap_or(0);
                         check(
                             audit_ok,
+                            "daemon",
+                            "audit_chain",
                             if audit_ok {
                                 format!("audit hash chain verified ({audit_entries} entries)")
                             } else {
@@ -1181,6 +1510,7 @@ pub async fn doctor(target: &Target) -> Result<(), CliError> {
                                         .map_or_else(String::new, |s| format!(" at entry {s}"))
                                 )
                             },
+                            None,
                         );
                         let tampered_holds = report
                             .get("tampered_holds")
@@ -1188,11 +1518,14 @@ pub async fn doctor(target: &Target) -> Result<(), CliError> {
                             .unwrap_or(0);
                         check(
                             tampered_holds == 0,
+                            "daemon",
+                            "persisted_holds",
                             if tampered_holds == 0 {
                                 "persisted holds intact".to_string()
                             } else {
                                 format!("{tampered_holds} tampered hold record(s) discarded")
                             },
+                            None,
                         );
                         let incomplete = report
                             .get("incomplete_ring_attempts")
@@ -1200,45 +1533,66 @@ pub async fn doctor(target: &Target) -> Result<(), CliError> {
                             .unwrap_or(0);
                         check(
                             incomplete == 0,
+                            "daemon",
+                            "session_wakes",
                             if incomplete == 0 {
                                 "no unconfirmed session wakes".to_string()
                             } else {
                                 format!("{incomplete} session wake(s) never confirmed")
                             },
+                            None,
                         );
                         if let Some(secret_store) = report.get("secret_store") {
                             let (ready, label) = secret_store_check(secret_store);
-                            check(ready, format!("secret store: {label}"));
+                            check(
+                                ready,
+                                "daemon",
+                                "secret_store",
+                                format!("secret store: {label}"),
+                                None,
+                            );
                         }
                         if let Some(sandbox) = report.get("sandbox") {
-                            println!("  sandbox strength: {sandbox}");
+                            sandbox_val = Some(sandbox.clone());
+                            if !json_out {
+                                println!("  sandbox strength: {sandbox}");
+                            }
                         }
                         if let Some(answerers) = report.get("answerers").and_then(Value::as_array) {
-                            for entry in answerers {
-                                if let Some(pair) = entry.as_array()
-                                    && pair.len() == 2
-                                {
-                                    let mode = pair[0].as_str().unwrap_or("unknown");
-                                    let state = pair[1]
-                                        .get("readiness")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("unknown");
-                                    let detail = pair[1]
-                                        .get("reason")
-                                        .and_then(Value::as_str)
-                                        .map_or_else(String::new, |r| format!(" ({r})"));
-                                    println!("  answerer [{mode}]: {state}{detail}");
+                            answerers_val.clone_from(answerers);
+                            if !json_out {
+                                for entry in answerers {
+                                    if let Some(pair) = entry.as_array()
+                                        && pair.len() == 2
+                                    {
+                                        let mode = pair[0].as_str().unwrap_or("unknown");
+                                        let state = pair[1]
+                                            .get("readiness")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("unknown");
+                                        let detail = pair[1]
+                                            .get("reason")
+                                            .and_then(Value::as_str)
+                                            .map_or_else(String::new, |r| format!(" ({r})"));
+                                        println!("  answerer [{mode}]: {state}{detail}");
+                                    }
                                 }
                             }
                         }
                     }
-                    Err(e) => check(false, format!("agentchatd doctor failed: {e}")),
+                    Err(e) => check(
+                        false,
+                        "daemon",
+                        "daemon_doctor_error",
+                        format!("agentchatd doctor failed: {e}"),
+                        None,
+                    ),
                 }
-                if let Ok(snap) = first_snapshot(&mut client, Screen::Sessions).await
+                if !json_out
+                    && let Ok(snap) = first_snapshot(&mut client, Screen::Sessions).await
                     && let ScreenState::Sessions(view) = snap.state
                     && !view.sessions.is_empty()
                 {
-                    println!("Sessions:");
                     for row in view.sessions {
                         let wake_label = if row.wakes_by_itself {
                             if row.runs_in.eq_ignore_ascii_case("mcp") {
@@ -1249,23 +1603,70 @@ pub async fn doctor(target: &Target) -> Result<(), CliError> {
                         } else {
                             "next turn only"
                         };
-                        println!("  {} ({}) — wake: {wake_label}", row.title, row.runs_in);
+                        session_lines.push(format!(
+                            "  {} ({}) - wake: {wake_label}",
+                            row.title, row.runs_in
+                        ));
                     }
                 }
             }
-            Err(e) => check(false, format!("agentchatd status failed: {e}")),
+            Err(e) => check(
+                false,
+                "daemon",
+                "daemon_status_error",
+                format!("agentchatd status failed: {e}"),
+                None,
+            ),
         },
-        Err(e) => check(false, format!("agentchatd unreachable: {e}")),
+        Err(e) => check(
+            false,
+            "daemon",
+            "daemon_unreachable",
+            format!("agentchatd unreachable: {e}"),
+            Some("agentchatd".to_string()),
+        ),
     }
-    if let Ok(ctx) = ClientContext::detect() {
-        for finding in check_client_configs(&ctx) {
-            check(finding.ok, finding.message);
+
+    if !json_out && !session_lines.is_empty() {
+        println!("Sessions:");
+        for line in session_lines {
+            println!("{line}");
         }
     }
+
+    if let Ok(ctx) = ClientContext::detect() {
+        for finding in check_client_configs(&ctx) {
+            push_finding(
+                finding.ok,
+                finding.severity,
+                "client",
+                Some(finding.harness),
+                &finding.code,
+                finding.message,
+                finding.path,
+                finding.fix_command,
+            );
+        }
+    }
+
     let bridge = target.paths.runtime_dir().join("ui-bridge.json");
-    if bridge.is_file() {
+    if !json_out && bridge.is_file() {
         println!("  view bridge details: {}", bridge.display());
     }
+
+    if json_out {
+        let report = DoctorReport {
+            contract_version: CLIENTS_CONTRACT_VERSION,
+            healthy,
+            findings,
+            sandbox: sandbox_val,
+            answerers: answerers_val,
+        };
+        let text =
+            serde_json::to_string_pretty(&report).map_err(|e| CliError::Io(e.to_string()))?;
+        println!("{text}");
+    }
+
     if healthy {
         Ok(())
     } else {
