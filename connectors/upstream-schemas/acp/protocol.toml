@@ -1,0 +1,16 @@
+id = "acp-protocol"
+crate_version = "5.7.0"
+protocol_version = "v1"
+supports_steer = false
+single_in_flight_prompt = true
+rpc_methods = ["initialize", "session/new", "session/prompt"]
+
+[provenance]
+status = "verified_docs"
+verified_versions = ["5.7.0"]
+verified_oses = ["linux", "macos", "windows"]
+verified_date = "2026-12-10"
+evidence = [
+  "Quarantined agent-client-protocol = 5.7.0 crate in connectors/acp",
+  "ProtocolVersion::V1 has no steer RPC; session/prompt is strictly single-in-flight and session/cancel aborts the active turn",
+]

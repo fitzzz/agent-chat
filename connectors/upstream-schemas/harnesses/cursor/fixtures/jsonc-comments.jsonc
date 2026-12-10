@@ -1,0 +1,9 @@
+{
+  // Synthetic Cursor MCP JSONC fixture (zero secrets)
+  "mcpServers": {
+    "example-sibling": {
+      "command": "/usr/local/bin/example-mcp",
+      "args": [],
+    },
+  },
+}

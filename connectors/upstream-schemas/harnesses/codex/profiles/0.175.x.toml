@@ -1,0 +1,101 @@
+id = "codex-0.175.x"
+harness = "codex"
+
+[provenance]
+status = "verified_live"
+verified_versions = ["0.175.0"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "codex mcp add/remove hermetic round-trip verified on 0.175.0",
+  "codex features list shows hooks stable: true; mcp_2026_07_28 and non_prefixed_mcp_tool_names false",
+  "verified positional hooks.state trust hashes in config.toml and statusMessage support",
+]
+
+[applies]
+version_scheme = "semver"
+version_req = ">=0.175.0, <1.0.0"
+os = ["linux", "macos", "windows"]
+
+[[files]]
+role = "mcp"
+scope = "user"
+paths_linux = ["~/.codex/config.toml"]
+paths_macos = ["~/.codex/config.toml"]
+paths_windows = ["%USERPROFILE%\\.codex\\config.toml"]
+file_priority = ["config.toml"]
+format = "toml"
+secret_bearing = true
+default_mode = "0600"
+container_pointer = "/mcp_servers/agent-chat"
+migrate_from = []
+respect_disable_flags = ["enabled"]
+
+[files.native_cli]
+add = ["codex", "mcp", "add", "agent-chat", "--", "{mcp_bin}"]
+remove = ["codex", "mcp", "remove", "agent-chat"]
+list = ["codex", "mcp", "list"]
+
+[files.owned_template]
+command = "{mcp_bin}"
+args = []
+
+[[files]]
+role = "mcp"
+scope = "workspace"
+paths_linux = [".codex/config.toml"]
+paths_macos = [".codex/config.toml"]
+paths_windows = [".codex\\config.toml"]
+file_priority = ["config.toml"]
+format = "toml"
+secret_bearing = false
+default_mode = "0644"
+container_pointer = "/mcp_servers/agent-chat"
+migrate_from = []
+respect_disable_flags = ["enabled"]
+
+[[files]]
+role = "hooks"
+scope = "user"
+paths_linux = ["~/.codex/hooks.json"]
+paths_macos = ["~/.codex/hooks.json"]
+paths_windows = ["%USERPROFILE%\\.codex\\hooks.json"]
+file_priority = ["hooks.json"]
+format = "json"
+secret_bearing = false
+default_mode = "0600"
+container_pointer = "/hooks"
+migrate_from = []
+respect_disable_flags = []
+
+[[files]]
+role = "hooks"
+scope = "workspace"
+paths_linux = [".codex/hooks.json"]
+paths_macos = [".codex/hooks.json"]
+paths_windows = [".codex\\hooks.json"]
+file_priority = ["hooks.json"]
+format = "json"
+secret_bearing = false
+default_mode = "0644"
+container_pointer = "/hooks"
+migrate_from = []
+respect_disable_flags = []
+
+[hooks]
+events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"]
+group_layout = "claude_groups"
+preserve_array_index = true
+timeout_s = 35
+wire_profile = "codex_hso_v1"
+confinement_enforced = true
+fails_open_on_error = false
+requires_trust_review = true
+supports_status_message = true
+
+[follow_ups]
+notices = [
+  "Codex prompts for startup hook trust review when new or modified hooks are installed in hooks.json.",
+  "Never shift hook array indices in hooks.json because config.toml stores positional hooks.state trusted_hash keys.",
+  "PreToolUse allow must return {} (Codex rejects permissionDecision allow/ask and updatedInput).",
+]

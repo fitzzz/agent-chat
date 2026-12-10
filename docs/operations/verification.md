@@ -1,5 +1,5 @@
 ---
-read_when: Diagnosing failing verification gates, ownership checks, or CI
+read_when: Diagnosing verification gates, ownership checks, or CI
 paths:
   - "mise.toml"
 checks:

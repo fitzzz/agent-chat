@@ -1,0 +1,19 @@
+id = "agy"
+descriptor_name = "antigravity"
+display_name = "Antigravity"
+
+[provenance]
+status = "verified_binary"
+verified_versions = ["1.5.28"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "agy --help confirms `agy acp --stdio` on 1.5.28",
+  "live ACP handshake over stdio remains unverified",
+]
+
+[acp]
+acp_supported = true
+command = "agy"
+args = ["acp", "--stdio"]
+version_req = ">=1.5.0"

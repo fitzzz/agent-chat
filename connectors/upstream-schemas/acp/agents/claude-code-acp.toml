@@ -1,0 +1,18 @@
+id = "claude-code-acp"
+descriptor_name = "claude-code-acp"
+display_name = "Claude Code"
+
+[provenance]
+status = "unverified"
+verified_versions = []
+verified_oses = []
+verified_date = "2026-12-10"
+evidence = [
+  "claude-code-acp adapter binary was not installed on the verification host (2026-12-10)",
+]
+
+[acp]
+acp_supported = true
+command = "claude-code-acp"
+args = []
+version_req = "*"

@@ -16,9 +16,9 @@
 
 ## Commands
 
-- `mise run docs:build` — Regenerate `AGENTS.md` and `.ai/rules/index.md`.
-- `mise run docs:check` — Validate front matter, internal links, symlinks, `AGENTS.md` size cap, absence of `CLAUDE.md`, and generated file freshness.
-- `mise run verify` — Run the full repository verification gate.
+- `mise run docs:build`: Regenerate `AGENTS.md` and `.ai/rules/index.md`.
+- `mise run docs:check`: Validate front matter, links, symlinks, `AGENTS.md` cap, zero `CLAUDE.md`, and freshness.
+- `mise run verify`: Run the full repository verification gate.
 
 ## Documentation Resolver
 
@@ -29,24 +29,25 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | You are | Read |
 | --- | --- |
 | Checking locked human build brief | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
-| Reviewing the completed build report, verification status, security triage, or UI handoff | [docs/architecture/BUILD-REPORT.md](docs/architecture/BUILD-REPORT.md) |
-| Consolidating, scaffolding, implementing, or reviewing the agent-chat Rust monorepo | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
-| Checking mechanical rules A1-A14, clippy allowlist, or arch.toml/deny.toml lock hash | [docs/architecture/boundaries.md](docs/architecture/boundaries.md) |
+| Reviewing build report, verification status, security triage, or UI handoff | [docs/architecture/BUILD-REPORT.md](docs/architecture/BUILD-REPORT.md) |
+| Implementing or reviewing the Rust monorepo architecture | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
+| Checking Rules A1-A14, clippy allowlist, or arch/deny lock hash | [docs/architecture/boundaries.md](docs/architecture/boundaries.md) |
 | Implementing connectors, SessionGraph, compat feeds, or hooks | [docs/architecture/connectors.md](docs/architecture/connectors.md) |
 | Proposing ICRs or updating Ring 0/1 contracts and schemas | [docs/architecture/contracts.md](docs/architecture/contracts.md) |
-| Implementing the daemon engine, IPC, live turns, or answering | [docs/architecture/engine.md](docs/architecture/engine.md) |
-| Building platform crates, Omarchy tray/notifications, or local binaries (WP-5) | [docs/architecture/platform.md](docs/architecture/platform.md) |
+| Implementing daemon engine, IPC, live turns, or answering | [docs/architecture/engine.md](docs/architecture/engine.md) |
+| Building platform crates, tray/notifications, or binaries (WP-5) | [docs/architecture/platform.md](docs/architecture/platform.md) |
 | Building E2EE crypto, PolicyGuard, confinement, or DLP scanner | [docs/architecture/security.md](docs/architecture/security.md) |
-| Implementing the Laravel Rust web control plane, directory, or ciphertext relay (WP-6) | [docs/architecture/server.md](docs/architecture/server.md) |
+| Implementing Laravel Rust web control plane, directory, or relay (WP-6) | [docs/architecture/server.md](docs/architecture/server.md) |
 | Building SQLite store, iroh LAN, WS/SSE relay, or HybridRouter | [docs/architecture/transport.md](docs/architecture/transport.md) |
-| Implementing presenter reducers, shell IPC view loop, or Round-2 UI fixtures (WP-5) | [docs/architecture/views.md](docs/architecture/views.md) |
-| Prioritizing work or updating Linux/macOS/Windows capability status | [docs/capabilities/matrix.md](docs/capabilities/matrix.md) |
+| Implementing presenter reducers, shell IPC loop, or UI fixtures (WP-5) | [docs/architecture/views.md](docs/architecture/views.md) |
+| Prioritizing work or updating OS capability status | [docs/capabilities/matrix.md](docs/capabilities/matrix.md) |
 | Auditing open/closed loops or reserved human-authority decisions | [docs/operations/human-in-the-loop.md](docs/operations/human-in-the-loop.md) |
-| Diagnosing failing verification gates, ownership checks, or CI | [docs/operations/verification.md](docs/operations/verification.md) |
-| Checking locked human requirements and strict provenance boundaries | [docs/product/vision-and-preferences.md](docs/product/vision-and-preferences.md) |
-| Designing modules, adding dependencies, or checking Laws L1-L12 | [docs/rules/architecture.md](docs/rules/architecture.md) |
+| Diagnosing verification gates, ownership checks, or CI | [docs/operations/verification.md](docs/operations/verification.md) |
+| Checking locked human requirements and provenance rules | [docs/product/vision-and-preferences.md](docs/product/vision-and-preferences.md) |
+| Designing modules, dependencies, or checking Laws L1-L12 | [docs/rules/architecture.md](docs/rules/architecture.md) |
+| Editing harness configs, MCP/hook setup, doctor checks, or schemas | [docs/rules/harness-configs.md](docs/rules/harness-configs.md) |
 | Checking derived protocol/policy numeric limits | [docs/rules/limits.md](docs/rules/limits.md) |
-| Introducing domain terms, naming crates/APIs, or brand.toml tokens | [docs/rules/naming.md](docs/rules/naming.md) |
+| Domain terms, crate/API naming, or brand.toml tokens | [docs/rules/naming.md](docs/rules/naming.md) |
 
 ### By the path you are editing
 
@@ -54,6 +55,7 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | --- | --- |
 | `**/*` | [.ai/rules/security-and-secrets.md](.ai/rules/security-and-secrets.md) |
 | `apps/**` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
+| `apps/cli/src/clients.rs` | [docs/rules/harness-configs.md](docs/rules/harness-configs.md) |
 | `apps/mcp/**` | [.ai/rules/connector-gotchas.md](.ai/rules/connector-gotchas.md) |
 | `apps/server/**` | [docs/architecture/server.md](docs/architecture/server.md) |
 | `arch.toml` | [docs/architecture/boundaries.md](docs/architecture/boundaries.md) |
@@ -61,6 +63,7 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | `Cargo.toml` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
 | `connectors/**` | [.ai/rules/connector-gotchas.md](.ai/rules/connector-gotchas.md) |
 | `connectors/**` | [docs/architecture/connectors.md](docs/architecture/connectors.md) |
+| `connectors/upstream-schemas/**` | [docs/rules/harness-configs.md](docs/rules/harness-configs.md) |
 | `contracts/**` | [docs/architecture/contracts.md](docs/architecture/contracts.md) |
 | `crates/**` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
 | `crates/connector-host/**` | [.ai/rules/connector-gotchas.md](.ai/rules/connector-gotchas.md) |
@@ -69,9 +72,6 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | `crates/platform-*/**` | [docs/architecture/platform.md](docs/architecture/platform.md) |
 | `crates/presenter/**` | [docs/architecture/views.md](docs/architecture/views.md) |
 | `crates/store/**` | [docs/architecture/transport.md](docs/architecture/transport.md) |
-| `docs/capabilities/**` | [docs/capabilities/matrix.md](docs/capabilities/matrix.md) |
-| `docs/product/**` | [docs/product/vision-and-preferences.md](docs/product/vision-and-preferences.md) |
-| `docs/rules/architecture.md` | [docs/rules/architecture.md](docs/rules/architecture.md) |
 | `mise.toml` | [docs/operations/verification.md](docs/operations/verification.md) |
 
 ### By the check that failed

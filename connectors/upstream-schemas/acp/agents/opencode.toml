@@ -1,0 +1,19 @@
+id = "opencode"
+descriptor_name = "opencode"
+display_name = "OpenCode"
+
+[provenance]
+status = "verified_binary"
+verified_versions = ["2.5.1"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "opencode --help on 2.5.1 confirms `opencode acp` subcommand",
+  "live ACP handshake over stdio remains unverified",
+]
+
+[acp]
+acp_supported = true
+command = "opencode"
+args = ["acp"]
+version_req = ">=2.5.0"

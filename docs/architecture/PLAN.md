@@ -1,5 +1,5 @@
 ---
-read_when: Consolidating, scaffolding, implementing, or reviewing the agent-chat Rust monorepo
+read_when: Implementing or reviewing the Rust monorepo architecture
 paths:
   - "Cargo.toml"
   - "crates/**"

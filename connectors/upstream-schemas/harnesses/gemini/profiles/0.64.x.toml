@@ -1,0 +1,78 @@
+id = "gemini-0.64.x"
+harness = "gemini"
+
+[provenance]
+status = "verified_binary"
+verified_versions = ["0.64.0"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "gemini 0.64.0 --help and mcp --help inspected on Linux x86_64",
+  "settings.json accepts // comments but rejects trailing commas in 0.64.0",
+  "ACP flag changed from deprecated --experimental-acp to --acp in 0.64.0",
+]
+
+[applies]
+version_scheme = "semver"
+version_req = ">=0.64.0, <1.0.0"
+os = ["linux", "macos", "windows"]
+
+[[files]]
+role = "mcp"
+scope = "user"
+paths_linux = ["~/.gemini/settings.json"]
+paths_macos = ["~/.gemini/settings.json"]
+paths_windows = ["%USERPROFILE%\\.gemini\\settings.json"]
+file_priority = ["settings.json"]
+format = "jsonc_no_trailing_comma"
+secret_bearing = true
+default_mode = "0644"
+container_pointer = "/mcpServers/agent-chat"
+migrate_from = []
+respect_disable_flags = ["disabled"]
+
+[files.native_cli]
+add = ["gemini", "mcp", "add", "--scope", "user", "agent-chat", "{mcp_bin}"]
+remove = ["gemini", "mcp", "remove", "--scope", "user", "agent-chat"]
+list = ["gemini", "mcp", "list"]
+
+[files.owned_template]
+command = "{mcp_bin}"
+args = []
+
+[[files]]
+role = "mcp"
+scope = "workspace"
+paths_linux = [".gemini/settings.json"]
+paths_macos = [".gemini/settings.json"]
+paths_windows = [".gemini\\settings.json"]
+file_priority = ["settings.json"]
+format = "jsonc_no_trailing_comma"
+secret_bearing = false
+default_mode = "0644"
+container_pointer = "/mcpServers/agent-chat"
+migrate_from = []
+respect_disable_flags = ["disabled"]
+
+[hooks]
+events = []
+group_layout = "gemini_native"
+preserve_array_index = false
+timeout_s = 35
+wire_profile = "none"
+confinement_enforced = false
+fails_open_on_error = false
+requires_trust_review = false
+hook_surface_provenance = "unverified"
+
+[acp]
+acp_supported = true
+command = "gemini"
+args = ["--acp"]
+legacy_args_below = { version = "0.64.0", args = ["--experimental-acp"] }
+
+[follow_ups]
+notices = [
+  "Gemini CLI is completely separate from Antigravity (agy) despite sharing ~/.gemini/; never install agy hooks for Gemini CLI.",
+  "Gemini CLI uses BeforeTool/AfterTool/BeforeAgent/AfterAgent/BeforeModel/SessionStart/SessionEnd hooks (unverified live).",
+]

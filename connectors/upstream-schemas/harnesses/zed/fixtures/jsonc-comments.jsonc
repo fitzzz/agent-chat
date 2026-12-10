@@ -1,0 +1,11 @@
+{
+  // Synthetic Zed settings.json JSONC fixture (zero secrets)
+  "theme": "One Dark",
+  "context_servers": {
+    "example-sibling": {
+      "source": "custom",
+      "command": "/usr/local/bin/example-mcp",
+      "args": [],
+    },
+  },
+}

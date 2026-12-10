@@ -1,0 +1,13 @@
+{
+  // Synthetic OpenCode 2.5.x JSONC fixture (zero secrets)
+  "mcp": {
+    "servers": {
+      "example-sibling": {
+        "type": "local",
+        "command": ["/usr/local/bin/example-mcp"],
+        "enabled": true,
+        "timeout": 60000,
+      },
+    },
+  },
+}

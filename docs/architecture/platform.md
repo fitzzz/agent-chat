@@ -1,5 +1,5 @@
 ---
-read_when: Building platform crates, Omarchy tray/notifications, or local binaries (WP-5)
+read_when: Building platform crates, tray/notifications, or binaries (WP-5)
 paths:
   - "crates/platform-*/**"
 checks: []

@@ -1,5 +1,7 @@
 # Shared ACP connector (agent-client-protocol 5.7.0, quarantined here by Rule A7).
-# Agent descriptors are data: add any ACP agent without new Rust code.
+# Agent descriptors are data: add any verified ACP agent without new Rust code.
+# Note: `crush` (1.0.0 has no `acp` subcommand) and `pi` (1.9.0 has no `--acp` flag) are
+# intentionally omitted; see connectors/upstream-schemas/acp/agents/{crush,pi}.toml.
 schema = 1
 id = "acp"
 name = "ACP Agents"
@@ -30,7 +32,13 @@ args = ["acp", "--stdio"]
 name = "gemini"
 display_name = "Gemini CLI"
 command = "gemini"
-args = ["--experimental-acp"]
+args = ["--acp"]
+
+[[params.agents]]
+name = "opencode"
+display_name = "OpenCode"
+command = "opencode"
+args = ["acp"]
 
 [[params.agents]]
 name = "claude-code-acp"
@@ -44,21 +52,9 @@ display_name = "Goose"
 command = "goose"
 args = ["acp"]
 
-[[params.agents]]
-name = "pi"
-display_name = "Pi"
-command = "pi"
-args = ["--acp"]
-
-[[params.agents]]
-name = "crush"
-display_name = "Crush"
-command = "crush"
-args = ["acp"]
-
 [used_surface]
 rpc_methods = ["initialize", "session/new", "session/prompt"]
-commands = ["agentchat acp-proxy -- <cmd>"]
+commands = ["agy acp --stdio", "gemini --acp", "opencode acp", "claude-code-acp", "goose acp"]
 
 [[rungs]]
 id = "acp-stdio"

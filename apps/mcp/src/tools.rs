@@ -2375,8 +2375,7 @@ mod tests {
         });
         let opts = CliOptions {
             park_background: true,
-            claude_channel: false,
-            list_tools: false,
+            ..CliOptions::default()
         };
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (server_r, server_w) = tokio::io::split(server_io);
@@ -2544,9 +2543,8 @@ mod tests {
             shim: ShimContext::default(),
         });
         let opts = CliOptions {
-            park_background: false,
             claude_channel: true,
-            list_tools: false,
+            ..CliOptions::default()
         };
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (server_r, server_w) = tokio::io::split(server_io);

@@ -1,0 +1,20 @@
+id = "crush"
+descriptor_name = "crush"
+display_name = "Crush"
+
+[provenance]
+status = "verified_binary"
+verified_versions = ["1.0.0"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "crush --version -> 1.0.0 on Linux x86_64",
+  "crush --help confirms shipping crush 1.0.0 has NO `acp` subcommand; removed from connectors/acp/connector.toml",
+]
+
+[acp]
+acp_supported = false
+command = "crush"
+args = []
+version_req = "=1.0.0"
+native_alternative = "Configure Crush via native MCP configuration instead of ACP."

@@ -1,5 +1,5 @@
 ---
-read_when: Reviewing the completed build report, verification status, security triage, or UI handoff
+read_when: Reviewing build report, verification status, security triage, or UI handoff
 paths: []
 checks: []
 ---

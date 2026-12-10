@@ -1,0 +1,31 @@
+# Canonical versioned registry index for harnesses, ACP agents, and enclosing hosts.
+schema_format = 1
+sequence = 1
+signing_domain = "agentchat/v1/harness-registry"
+updated_date = "2026-12-10"
+
+harnesses = [
+  "agy",
+  "claude",
+  "codex",
+  "opencode",
+  "cursor",
+  "zed",
+  "gemini",
+]
+
+acp_agents = [
+  "agy",
+  "gemini",
+  "opencode",
+  "claude-code-acp",
+  "goose",
+  "crush",
+  "pi",
+]
+
+hosts = [
+  "herdr",
+  "paseo",
+  "t3code",
+]

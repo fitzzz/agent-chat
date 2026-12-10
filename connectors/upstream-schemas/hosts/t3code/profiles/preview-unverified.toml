@@ -1,0 +1,28 @@
+id = "t3code-preview-unverified"
+host = "t3code"
+
+[provenance]
+status = "unverified"
+verified_versions = []
+verified_oses = []
+verified_date = "2026-12-10"
+evidence = [
+  "T3 Code WebSocket RPC shapes are fixture-first assumptions until spike S-5 live traffic is recorded",
+]
+
+[applies]
+version_scheme = "semver"
+version_req = "*"
+os = ["linux", "macos", "windows"]
+
+[transport]
+kind = "loopback_ws_jsonrpc"
+ws_url = "ws://127.0.0.1:3773/ws"
+token_path = "<state_dir>/t3code/token"
+marker_env = "T3CODE_THREAD_ID"
+preview = true
+
+[follow_ups]
+notices = [
+  "T3 Code connector remains preview=true and unverified until live traffic verifies dispatch_mode and binary naming (t3 vs t3code).",
+]

@@ -1,0 +1,24 @@
+id = "paseo"
+display_name = "Paseo"
+profiles = ["0.20.x"]
+
+[provenance]
+status = "verified_live"
+verified_versions = ["0.20.3"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "paseo 0.20.3 headless CLI (<appdir>/resources/bin/paseo) verified live on Linux x86_64",
+  "macOS and Windows native runtime paths remain unverified",
+]
+
+[detection]
+binary_aliases = ["paseo"]
+env_overrides = ["PASEO_HOME", "PASEO_AGENT_ID"]
+
+[detection.version_probe]
+argv = ["--version"]
+stdin = "null"
+preserve_mise_home = true
+timeout_ms = 2000
+regex = '(\d+\.\d+\.\d+)'

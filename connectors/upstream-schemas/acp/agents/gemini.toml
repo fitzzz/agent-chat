@@ -1,0 +1,20 @@
+id = "gemini"
+descriptor_name = "gemini"
+display_name = "Gemini CLI"
+
+[provenance]
+status = "verified_binary"
+verified_versions = ["0.64.0"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "gemini --help on 0.64.0 confirms --acp (replacing deprecated --experimental-acp)",
+  "live ACP handshake over stdio remains unverified",
+]
+
+[acp]
+acp_supported = true
+command = "gemini"
+args = ["--acp"]
+version_req = ">=0.64.0"
+legacy_below = { version = "0.64.0", args = ["--experimental-acp"] }

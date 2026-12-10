@@ -1,0 +1,23 @@
+id = "zed"
+display_name = "Zed"
+profiles = ["unverified"]
+
+[provenance]
+status = "unverified"
+verified_versions = []
+verified_oses = []
+verified_date = "2026-12-10"
+evidence = [
+  "Neither zed nor zeditor was installed on the verification host (2026-12-10); all config details require live verification",
+]
+
+[detection]
+binary_aliases = ["zed", "zeditor"]
+env_overrides = ["XDG_CONFIG_HOME", "APPDATA"]
+
+[detection.version_probe]
+argv = ["--version"]
+stdin = "null"
+preserve_mise_home = true
+timeout_ms = 2000
+regex = '(\d+\.\d+\.\d+)'

@@ -1,0 +1,25 @@
+id = "claude"
+display_name = "Claude Code"
+profiles = ["2.1.x"]
+
+[provenance]
+status = "verified_live"
+verified_versions = ["2.1.341"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "claude --version -> 2.1.341 (Claude Code)",
+  "hermetic claude mcp add-json --scope user round-trip verified on Linux x86_64",
+  "macOS and Windows native runtime paths remain unverified",
+]
+
+[detection]
+binary_aliases = ["claude"]
+env_overrides = ["CLAUDE_CONFIG_DIR"]
+
+[detection.version_probe]
+argv = ["--version"]
+stdin = "null"
+preserve_mise_home = true
+timeout_ms = 2000
+regex = '(\d+\.\d+\.\d+)'

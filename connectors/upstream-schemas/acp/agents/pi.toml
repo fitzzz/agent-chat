@@ -1,0 +1,20 @@
+id = "pi"
+descriptor_name = "pi"
+display_name = "Pi"
+
+[provenance]
+status = "verified_binary"
+verified_versions = ["1.9.0"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "pi --version -> 1.9.0 on Linux x86_64",
+  "pi --help confirms shipping pi 1.9.0 has NO `--acp` flag; removed from connectors/acp/connector.toml",
+]
+
+[acp]
+acp_supported = false
+command = "pi"
+args = []
+version_req = "=1.9.0"
+native_alternative = "Use native `pi mcp` configuration instead of ACP."

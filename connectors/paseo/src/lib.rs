@@ -37,13 +37,14 @@ pub const CEILING: [Capability; 5] = [
 ];
 
 /// Non-secret variables the `paseo` CLI may see.
-const CLI_ENV: [&str; 6] = [
+const CLI_ENV: [&str; 7] = [
     "PATH",
     "HOME",
     "USERPROFILE",
     "APPDATA",
     "LANG",
     "XDG_CONFIG_HOME",
+    "PASEO_HOME",
 ];
 
 /// Prefers the bundled headless CLI wrapper (`<appdir>/resources/bin/paseo`) when the configured
@@ -95,23 +96,38 @@ fn parse_json_stdout(trimmed: &str) -> Result<Value, serde_json::Error> {
     }
 }
 
-fn expand_home_path(raw: &str) -> PathBuf {
+fn expand_home_path_with(
+    raw: &str,
+    env_lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = env_lookup("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| env_lookup("USERPROFILE").filter(|v| !v.is_empty()))
     {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(raw)
 }
 
-/// Reads the live Paseo daemon PID from `$PASEO_HOME/paseo.pid` (or `$HOME/.paseo/paseo.pid`)
-/// when `paseo ls -g --json` does not include per-agent PIDs, so `SessionGraph` can verify
-/// kernel process ancestry for nested `agy`/`claude`/`codex` agents launched by Paseo.
+fn expand_home_path(raw: &str) -> PathBuf {
+    expand_home_path_with(raw, |k| std::env::var_os(k))
+}
+
+/// Reads the live Paseo daemon PID from `$PASEO_HOME/paseo.pid` (or `$HOME/.paseo/paseo.pid` /
+/// `%USERPROFILE%\.paseo\paseo.pid`) when `paseo ls -g --json` does not include per-agent PIDs,
+/// so `SessionGraph` can verify kernel process ancestry for nested `agy`/`claude`/`codex` agents
+/// launched by Paseo.
 fn read_paseo_daemon_pid() -> Option<u64> {
     let dir = std::env::var_os("PASEO_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".paseo")))?;
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+                .map(|h| PathBuf::from(h).join(".paseo"))
+        })?;
     let raw = std::fs::read_to_string(dir.join("paseo.pid")).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
     val.get("pid").and_then(Value::as_u64)
@@ -753,5 +769,42 @@ mod tests {
         let m = bundled_manifest().unwrap();
         validate(&m).unwrap();
         assert_eq!(m.params["single_writer"], true);
+    }
+
+    #[test]
+    fn cli_env_includes_paseo_home_and_expand_home_falls_back_to_userprofile() {
+        use std::ffi::OsString;
+
+        assert!(
+            CLI_ENV.contains(&"PASEO_HOME"),
+            "CLI_ENV must pass PASEO_HOME so CLI matches read_paseo_daemon_pid"
+        );
+        assert_eq!(
+            expand_home_path_with("~/work/repo", |k| match k {
+                "HOME" => Some(OsString::from("/home/alice")),
+                "USERPROFILE" => Some(OsString::from("C:\\Users\\alice")),
+                _ => None,
+            }),
+            PathBuf::from("/home/alice").join("work/repo")
+        );
+        assert_eq!(
+            expand_home_path_with("~/work/repo", |k| match k {
+                "USERPROFILE" => Some(OsString::from("C:\\Users\\alice")),
+                _ => None,
+            }),
+            PathBuf::from("C:\\Users\\alice").join("work/repo")
+        );
+        assert_eq!(
+            expand_home_path_with("~/work/repo", |k| match k {
+                "HOME" => Some(OsString::new()),
+                "USERPROFILE" => Some(OsString::from("C:\\Users\\bob")),
+                _ => None,
+            }),
+            PathBuf::from("C:\\Users\\bob").join("work/repo")
+        );
+        assert_eq!(
+            expand_home_path_with("/abs/path", |_| None),
+            PathBuf::from("/abs/path")
+        );
     }
 }

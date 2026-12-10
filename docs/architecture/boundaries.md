@@ -1,5 +1,5 @@
 ---
-read_when: Checking mechanical rules A1-A14, clippy allowlist, or arch.toml/deny.toml lock hash
+read_when: Checking Rules A1-A14, clippy allowlist, or arch/deny lock hash
 paths:
   - "arch.toml"
 checks: []

@@ -1,0 +1,25 @@
+id = "cursor"
+display_name = "Cursor"
+profiles = ["2026-cli"]
+
+[provenance]
+status = "verified_binary"
+verified_versions = ["2026.12.10-878bda3"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "cursor-agent --version -> 2026.12.10-878bda3 on Linux x86_64",
+  "cursor-agent mcp --help inspected on Linux x86_64",
+  "Cursor IDE GUI binary and hooks remain unverified on this host",
+]
+
+[detection]
+binary_aliases = ["cursor-agent", "cursor"]
+env_overrides = ["CURSOR_CONFIG_DIR", "XDG_CONFIG_HOME"]
+
+[detection.version_probe]
+argv = ["--version"]
+stdin = "null"
+preserve_mise_home = true
+timeout_ms = 2000
+regex = '(\d{4}\.\d{2}\.\d{2}-[0-9a-f]+|\d+\.\d+\.\d+)'

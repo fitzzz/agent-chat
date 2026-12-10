@@ -1,0 +1,93 @@
+id = "opencode-2.5.x"
+harness = "opencode"
+
+[provenance]
+status = "verified_live"
+verified_versions = ["2.5.1"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "opencode mcp add --global verified to write mcp.servers.<name> under XDG_CONFIG_HOME/opencode/opencode.jsonc",
+  "opencode binary inspection confirms McpLocalConfig.timeout defaults to 5000 ms (set timeout >= 60000)",
+  "opencode serve v2 exposes /openapi.json, /docs, /api/session, /api/session/active, /api/session/{id}/prompt, /api/session/{id}/message",
+]
+
+[applies]
+version_scheme = "semver"
+version_req = ">=2.5.0, <3.0.0"
+os = ["linux", "macos", "windows"]
+
+[[files]]
+role = "mcp"
+scope = "user"
+paths_linux = [
+  "$XDG_CONFIG_HOME/opencode/opencode.jsonc",
+  "$XDG_CONFIG_HOME/opencode/opencode.json",
+  "$XDG_CONFIG_HOME/opencode/config.json",
+]
+paths_macos = [
+  "~/.config/opencode/opencode.jsonc",
+  "~/.config/opencode/opencode.json",
+  "~/.config/opencode/config.json",
+]
+paths_windows = [
+  "%USERPROFILE%\\.config\\opencode\\opencode.jsonc",
+  "%USERPROFILE%\\.config\\opencode\\opencode.json",
+]
+file_priority = ["opencode.jsonc", "opencode.json", "config.json"]
+format = "jsonc"
+secret_bearing = true
+default_mode = "0644"
+container_pointer = "/mcp/servers/agent-chat"
+migrate_from = ["/mcp/agent-chat"]
+respect_disable_flags = ["enabled"]
+
+[files.native_cli]
+add = ["opencode", "mcp", "add", "--global"]
+list = ["opencode", "mcp", "list"]
+
+[files.owned_template]
+type = "local"
+command = ["{mcp_bin}"]
+enabled = true
+timeout = 60000
+
+[[files]]
+role = "mcp"
+scope = "workspace"
+paths_linux = ["opencode.jsonc", "opencode.json", ".opencode/opencode.jsonc"]
+paths_macos = ["opencode.jsonc", "opencode.json", ".opencode/opencode.jsonc"]
+paths_windows = ["opencode.jsonc", "opencode.json", ".opencode\\opencode.jsonc"]
+file_priority = ["opencode.jsonc", "opencode.json", ".opencode/opencode.jsonc"]
+format = "jsonc"
+secret_bearing = false
+default_mode = "0644"
+container_pointer = "/mcp/servers/agent-chat"
+migrate_from = ["/mcp/agent-chat"]
+respect_disable_flags = ["enabled"]
+
+[hooks]
+events = []
+group_layout = "none"
+preserve_array_index = false
+timeout_s = 35
+wire_profile = "none"
+confinement_enforced = false
+fails_open_on_error = false
+requires_trust_review = false
+
+[http_api]
+generation = "v2"
+openapi_paths = ["/openapi.json", "/docs"]
+routes = [
+  "GET /api/session",
+  "GET /api/session/active",
+  "POST /api/session/{id}/prompt",
+  "GET /api/session/{id}/message",
+]
+
+[follow_ups]
+notices = [
+  "Always set timeout >= 60000 ms in OpenCode local MCP config so 25 s ask calls do not hit the 5000 ms default.",
+  "opencode mcp CLI has list|add|auth|logout and no remove subcommand; removal uses surgical JSONC editing.",
+]

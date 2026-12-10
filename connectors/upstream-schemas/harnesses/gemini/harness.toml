@@ -1,0 +1,25 @@
+id = "gemini"
+display_name = "Gemini CLI"
+profiles = ["0.64.x"]
+
+[provenance]
+status = "verified_binary"
+verified_versions = ["0.64.0"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "gemini --version -> 0.64.0 (direct mise install; inactive PATH shim exited 1)",
+  "gemini --help, gemini mcp --help, and bundled docs inspected on Linux x86_64",
+  "live hook execution remains unverified",
+]
+
+[detection]
+binary_aliases = ["gemini"]
+env_overrides = ["GEMINI_CLI_HOME", "GEMINI_CLI_SYSTEM_SETTINGS_PATH"]
+
+[detection.version_probe]
+argv = ["--version"]
+stdin = "null"
+preserve_mise_home = true
+timeout_ms = 2000
+regex = '(\d+\.\d+\.\d+)'

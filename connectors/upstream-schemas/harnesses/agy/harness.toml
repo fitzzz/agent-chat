@@ -1,0 +1,30 @@
+id = "agy"
+display_name = "Antigravity"
+profiles = ["1.5.27", "legacy-pre-1.5.27"]
+
+[provenance]
+status = "verified_binary"
+verified_versions = ["1.5.27", "1.5.28"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "agy --version -> 1.5.28",
+  "agy mcp --help and embedded changelog inspection on Linux x86_64",
+  "macOS and Windows native runtime paths remain unverified",
+]
+
+[detection]
+binary_aliases = ["agy", "antigravity"]
+env_overrides = [
+  "ANTIGRAVITY_GEMINI_DIR",
+  "ANTIGRAVITY_CONFIG_REL_DIR",
+  "ANTIGRAVITY_APP_DATA_DIR",
+]
+cli_flag_overrides = ["--gemini-dir", "--app-data-dir"]
+
+[detection.version_probe]
+argv = ["--version"]
+stdin = "null"
+preserve_mise_home = true
+timeout_ms = 2000
+regex = '(\d+\.\d+\.\d+)'

@@ -1,0 +1,35 @@
+id = "paseo-0.20.x"
+host = "paseo"
+
+[provenance]
+status = "verified_live"
+verified_versions = ["0.20.3"]
+verified_oses = ["linux"]
+verified_date = "2026-12-10"
+evidence = [
+  "paseo ls -g --json and send --behavior steer --no-wait --json verified on Linux 0.20.3",
+  "$PASEO_HOME/paseo.pid fallback used for kernel ancestry merging",
+]
+
+[applies]
+version_scheme = "semver"
+version_req = ">=0.20.0, <1.0.0"
+os = ["linux", "macos", "windows"]
+
+[transport]
+kind = "cli_json"
+prefer_headless_wrapper = "resources/bin/paseo"
+pid_file = "$PASEO_HOME/paseo.pid"
+env_allowlist = ["PATH", "HOME", "USERPROFILE", "APPDATA", "LANG", "XDG_CONFIG_HOME", "PASEO_HOME"]
+commands = [
+  "paseo --version",
+  "paseo ls -g --json",
+  "paseo send --behavior steer --no-wait --json <id> <text>",
+  "paseo logs <id> --json",
+]
+
+[follow_ups]
+notices = [
+  "Prefer bundled headless <appdir>/resources/bin/paseo over Electron AppRun to avoid headless crashes and startup log noise on stdout.",
+  "Always pass explicit --behavior steer --no-wait --json because external callers without PASEO_AGENT_ID default to interrupt.",
+]

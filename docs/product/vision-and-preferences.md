@@ -1,7 +1,6 @@
 ---
-read_when: Checking locked human requirements and strict provenance boundaries
-paths:
-  - "docs/product/**"
+read_when: Checking locked human requirements and provenance rules
+paths: []
 checks: []
 ---
 # Vision and Preferences

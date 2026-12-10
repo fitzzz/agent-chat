@@ -1,0 +1,65 @@
+id = "zed-unverified"
+harness = "zed"
+
+[provenance]
+status = "unverified"
+verified_versions = []
+verified_oses = []
+verified_date = "2026-12-10"
+evidence = [
+  "Zed was absent on the verification host; context_servers shape has evolved across Zed releases and must be inspected before mutating",
+]
+
+[applies]
+version_scheme = "semver"
+version_req = "*"
+os = ["linux", "macos", "windows"]
+
+[[files]]
+role = "mcp"
+scope = "user"
+paths_linux = ["$XDG_CONFIG_HOME/zed/settings.json"]
+paths_macos = ["~/.config/zed/settings.json"]
+paths_windows = ["%APPDATA%\\Zed\\settings.json"]
+file_priority = ["settings.json"]
+format = "jsonc"
+secret_bearing = false
+default_mode = "0644"
+container_pointer = "/context_servers/agent-chat"
+migrate_from = []
+respect_disable_flags = ["enabled"]
+
+[files.owned_template]
+source = "custom"
+command = "{mcp_bin}"
+args = []
+
+[[files]]
+role = "mcp"
+scope = "workspace"
+paths_linux = [".zed/settings.json"]
+paths_macos = [".zed/settings.json"]
+paths_windows = [".zed\\settings.json"]
+file_priority = ["settings.json"]
+format = "jsonc"
+secret_bearing = false
+default_mode = "0644"
+container_pointer = "/context_servers/agent-chat"
+migrate_from = []
+respect_disable_flags = ["enabled"]
+
+[hooks]
+events = []
+group_layout = "none"
+preserve_array_index = false
+timeout_s = 35
+wire_profile = "none"
+confinement_enforced = false
+fails_open_on_error = false
+requires_trust_review = false
+
+[follow_ups]
+notices = [
+  "Zed settings.json uses JSONC with comments and trailing commas by default; never rewrite with plain JSON serialization.",
+  "Zed context_servers schema evolved between nested command objects and flat source=custom entries; refuse to clobber unrecognized shapes.",
+]
