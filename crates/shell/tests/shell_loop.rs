@@ -14,14 +14,14 @@ use std::time::Duration;
 use agentchat_ipc_contract::{HelloResult, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
 use agentchat_platform_api::{
     IpcConnection, LocalIpc, Notification, NotificationEvent, Notifier, NotifierCapabilities,
-    PlatformError, ShellPlatform, SurfaceLauncher, SurfaceRequest, TrayEvent, TrayHost, TrayIcon,
-    TrayMenuItem, TrayModel,
+    PanelCommand, PanelEvent, PanelHost, PlatformError, ShellPlatform, SurfaceLauncher,
+    SurfaceRequest, TrayEvent, TrayHost, TrayIcon, TrayMenuItem, TrayModel,
 };
 use agentchat_shell::bridge::BridgeInfo;
 use agentchat_shell::client::read_frame;
 use agentchat_shell::{ShellConfig, run_shell};
 use agentchat_testkit::{FakeLifecycle, FakeLocalIpc, FakePaths};
-use agentchat_viewmodel::{Screen, ScreenState, TrayView, ViewIntent, ViewSnapshot};
+use agentchat_viewmodel::{ScreenState, TrayView, ViewIntent, ViewSnapshot};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -118,20 +118,76 @@ impl SurfaceLauncher for RecordingSurfaces {
     }
 }
 
+#[derive(Default)]
+struct RecordingPanel {
+    available: bool,
+    fail_start: bool,
+    started: Mutex<bool>,
+    commands: Mutex<Vec<PanelCommand>>,
+    events: Mutex<Option<mpsc::Sender<PanelEvent>>>,
+    stopped: Mutex<bool>,
+}
+
+impl RecordingPanel {
+    fn commands(&self) -> Vec<PanelCommand> {
+        self.commands.lock().unwrap().clone()
+    }
+
+    fn has(&self, f: impl Fn(&PanelCommand) -> bool) -> bool {
+        self.commands.lock().unwrap().iter().any(f)
+    }
+}
+
+#[async_trait]
+impl PanelHost for RecordingPanel {
+    fn available(&self) -> bool {
+        self.available && !(self.fail_start && *self.started.lock().unwrap())
+    }
+    async fn start(&self, events: mpsc::Sender<PanelEvent>) -> Result<(), PlatformError> {
+        *self.started.lock().unwrap() = true;
+        if self.fail_start {
+            return Err(PlatformError::Unsupported("no GTK".into()));
+        }
+        *self.events.lock().unwrap() = Some(events);
+        Ok(())
+    }
+    async fn send(&self, cmd: PanelCommand) -> Result<(), PlatformError> {
+        self.commands.lock().unwrap().push(cmd);
+        Ok(())
+    }
+    async fn stop(&self) -> Result<(), PlatformError> {
+        *self.stopped.lock().unwrap() = true;
+        Ok(())
+    }
+}
+
 struct Harness {
     ipc: FakeLocalIpc,
     tray: Arc<RecordingTray>,
     notifier: Arc<RecordingNotifier>,
     surfaces: Arc<RecordingSurfaces>,
+    panel: Arc<RecordingPanel>,
     platform: ShellPlatform,
     _root: PathBuf,
 }
 
 fn harness() -> Harness {
+    harness_with(RecordingPanel::default())
+}
+
+fn panel_harness() -> Harness {
+    harness_with(RecordingPanel {
+        available: true,
+        ..RecordingPanel::default()
+    })
+}
+
+fn harness_with(panel: RecordingPanel) -> Harness {
     let ipc = FakeLocalIpc::default();
     let tray = Arc::new(RecordingTray::default());
     let notifier = Arc::new(RecordingNotifier::default());
     let surfaces = Arc::new(RecordingSurfaces::default());
+    let panel = Arc::new(panel);
     let root = std::env::temp_dir().join(format!("agentchat-shell-{}", std::process::id()));
     let platform = ShellPlatform {
         caps: agentchat_platform_api::PlatformCapabilities {
@@ -150,12 +206,14 @@ fn harness() -> Harness {
         notifier: notifier.clone(),
         surfaces: surfaces.clone(),
         lifecycle: Arc::new(FakeLifecycle),
+        panel: panel.clone(),
     };
     Harness {
         ipc,
         tray,
         notifier,
         surfaces,
+        panel,
         platform,
         _root: root,
     }
@@ -295,7 +353,7 @@ async fn tray_and_notifications_follow_snapshots_and_clicks_dispatch_tokens() {
     let shell = tokio::spawn(run_shell(h.platform.clone(), config(), shutdown.clone()));
 
     let mut daemon = FakeDaemon::new(listener.accept().await.unwrap());
-    daemon.handshake(2).await;
+    daemon.handshake(1).await;
 
     let needs_you = fixture("tray-needs-you");
     let view = tray_view(&needs_you);
@@ -397,17 +455,19 @@ async fn tray_and_notifications_follow_snapshots_and_clicks_dispatch_tokens() {
         other => panic!("unexpected intent {other:?}"),
     }
 
-    // Review refreshes popup tokens via `Open(Approvals)` then opens the popup surface for that
-    // hold; plain left-click `Activated` opens the web portal (never a raw terminal session dump).
+    // Without a panel, Review and a plain left click both open the web portal: never a
+    // terminal, never an `agentchat review` popup.
     let review = find_id(&model.items, "Review…").unwrap();
     tray_events
         .send(TrayEvent::MenuAction { id: review })
         .await
         .unwrap();
     assert_eq!(
-        daemon.expect_dispatch().await,
-        ViewIntent::Open {
-            screen: Screen::Approvals,
+        daemon
+            .expect_dispatch_with(json!({ "url": "https://chat.example.com/" }))
+            .await,
+        ViewIntent::OpenWeb {
+            path: "/".to_string(),
         }
     );
     tray_events.send(TrayEvent::Activated).await.unwrap();
@@ -420,16 +480,11 @@ async fn tray_and_notifications_follow_snapshots_and_clicks_dispatch_tokens() {
         }
     );
     eventually("surfaces", || h.surfaces.opened.lock().unwrap().len() == 2).await;
-    assert!(matches!(
-        &h.surfaces.opened.lock().unwrap()[0],
-        SurfaceRequest::Approval { hold, .. } if *hold == view.waiting[0].hold
-    ));
-    assert_eq!(
-        h.surfaces.opened.lock().unwrap()[1],
-        SurfaceRequest::Web {
+    assert!(h.surfaces.opened.lock().unwrap().iter().all(|r| *r
+        == SurfaceRequest::Web {
             url: "https://chat.example.com/".to_string(),
-        }
-    );
+        }));
+    assert!(h.panel.commands().is_empty(), "no panel on this host");
 
     // Resolved holds are withdrawn everywhere.
     daemon.push(&fixture("tray-idle")).await;
@@ -481,7 +536,7 @@ async fn shows_offline_then_reconnects() {
             .unwrap()
             .unwrap(),
     );
-    daemon.handshake(2).await;
+    daemon.handshake(1).await;
     daemon.push(&fixture("tray-paused")).await;
     eventually("paused icon", || {
         h.tray
@@ -647,7 +702,7 @@ async fn initial_subscribe_snapshots_envelope_renders_before_any_push() {
     let needs_you = fixture("tray-needs-you");
     // Reply with canonical daemon `{ "snapshots": [...] }` and send NO push notifications.
     daemon
-        .handshake_with(2, json!({ "snapshots": [&needs_you] }))
+        .handshake_with(1, json!({ "snapshots": [&needs_you] }))
         .await;
 
     eventually("initial needs-you model from view.subscribe", || {
@@ -675,81 +730,52 @@ async fn initial_subscribe_snapshots_envelope_renders_before_any_push() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn activity_toasts_fire_for_new_replies_and_answers_without_replaying_history() {
+async fn routine_replies_and_answers_never_toast() {
     let h = harness();
     let listener = h.ipc.bind(ENDPOINT).await.unwrap();
     let shutdown = CancellationToken::new();
     let shell = tokio::spawn(run_shell(h.platform.clone(), config(), shutdown.clone()));
 
     let mut daemon = FakeDaemon::new(listener.accept().await.unwrap());
-    let initial_activity: ViewSnapshot = serde_json::from_value(json!({
-        "v": 1,
-        "rev": 1,
-        "screen": "activity",
-        "state": {
-            "items": [{
-                "summary": "Fitz replied on old-session",
-                "peer_display": "Fitz",
-                "redactions": 0,
-                "at": 1_000
-            }],
-            "paused": false
-        }
-    }))
-    .unwrap();
     daemon
-        .handshake_with(
-            2,
-            json!({ "snapshots": [&fixture("tray-idle"), &initial_activity] }),
-        )
+        .handshake_with(1, json!({ "snapshots": [&fixture("tray-idle")] }))
         .await;
-
-    // Historical item in the initial subscribe snapshot must NOT toast.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(h.notifier.shown.lock().unwrap().is_empty());
-
-    // New reply + new agent answer emit clean, content-free toasts.
-    let updated_activity: ViewSnapshot = serde_json::from_value(json!({
-        "v": 1,
-        "rev": 2,
-        "screen": "activity",
-        "state": {
-            "items": [
-                {
-                    "summary": "Your agent answered Fitz on agent-chat",
+    // Even if a daemon pushes activity, a 15-turn exchange produces zero notifications.
+    for rev in 1..=15_u64 {
+        let activity: ViewSnapshot = serde_json::from_value(json!({
+            "v": 1,
+            "rev": rev,
+            "screen": "activity",
+            "state": {
+                "items": [{
+                    "summary": format!("Your agent answered Fitz on agent-chat ({rev})"),
                     "peer_display": "Fitz",
                     "redactions": 0,
-                    "at": 3_000
-                },
-                {
+                    "at": rev * 1_000
+                }, {
                     "summary": "Fitz replied on agent-chat",
                     "peer_display": "Fitz",
                     "redactions": 0,
-                    "at": 2_000
-                },
-                {
-                    "summary": "Fitz replied on old-session",
-                    "peer_display": "Fitz",
-                    "redactions": 0,
-                    "at": 1_000
-                }
-            ],
-            "paused": false
-        }
-    }))
-    .unwrap();
-    daemon.push(&updated_activity).await;
-    eventually("two activity toasts", || {
-        h.notifier.shown.lock().unwrap().len() == 2
+                    "at": rev * 1_000 + 1
+                }],
+                "paused": false
+            }
+        }))
+        .unwrap();
+        daemon.push(&activity).await;
+    }
+    daemon.push(&fixture("tray-idle")).await;
+    eventually("idle tray", || {
+        h.tray
+            .models
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|m| m.icon == TrayIcon::Idle)
     })
     .await;
-    let shown = h.notifier.shown.lock().unwrap().clone();
-    assert_eq!(shown[0].title, "Fitz replied on agent-chat");
-    assert!(!shown[0].urgent);
-    assert!(shown[0].actions.is_empty());
-    assert_eq!(shown[1].title, "Your agent answered Fitz on agent-chat");
-    assert!(!shown[1].urgent);
-    assert!(shown[1].actions.is_empty());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(h.notifier.shown.lock().unwrap().is_empty());
 
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(2), shell)
@@ -771,7 +797,7 @@ async fn tray_sessions_and_activity_actions_open_web_routes() {
     let sessions_snap = fixture("sessions-shared");
     let activity_snap = fixture("activity-recent");
     daemon
-        .handshake_with(2, json!({ "snapshots": [&tray_snap] }))
+        .handshake_with(1, json!({ "snapshots": [&tray_snap] }))
         .await;
 
     eventually("tray model populated", || {
@@ -857,4 +883,292 @@ async fn tray_sessions_and_activity_actions_open_web_routes() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn panel_hosts_get_popover_toggles_and_decision_cards_never_terminals() {
+    let h = panel_harness();
+    let listener = h.ipc.bind(ENDPOINT).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let shell = tokio::spawn(run_shell(h.platform.clone(), config(), shutdown.clone()));
+
+    let mut daemon = FakeDaemon::new(listener.accept().await.unwrap());
+    daemon.handshake(1).await;
+    assert!(*h.panel.started.lock().unwrap());
+
+    let needs_you = fixture("tray-needs-you");
+    let view = tray_view(&needs_you);
+    daemon.push(&needs_you).await;
+    eventually("decision cards for both holds", || {
+        h.panel
+            .commands()
+            .iter()
+            .filter(|c| matches!(c, PanelCommand::ShowDecision(_)))
+            .count()
+            == 2
+    })
+    .await;
+    assert!(
+        h.panel
+            .has(|c| *c == PanelCommand::UpdateTray(view.clone()))
+    );
+    assert!(
+        h.panel
+            .has(|c| *c == PanelCommand::ShowDecision(view.waiting[0].clone()))
+    );
+    assert!(
+        h.panel
+            .has(|c| *c == PanelCommand::ShowDecision(view.waiting[1].clone()))
+    );
+    // The panel replaces hold notifications.
+    assert!(h.notifier.shown.lock().unwrap().is_empty());
+
+    // Right-click shows the crisp fallback menu; the icon still follows the tone.
+    let model = h.tray.models.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(model.icon, TrayIcon::NeedsYou);
+    let labels: Vec<String> = model
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            TrayMenuItem::Action { label, .. } => Some(label.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "Open panel",
+            "Pause sharing",
+            "Open Web Portal",
+            "Quit tray"
+        ]
+    );
+
+    // A new revision of the same holds never re-pops a card.
+    let before = h.panel.commands().len();
+    let mut next = needs_you.clone();
+    next.rev += 1;
+    daemon.push(&next).await;
+    eventually("tray update for new revision", || {
+        h.panel.commands().len() == before + 1
+    })
+    .await;
+
+    // Left click toggles the popover; "Open panel" shows it.
+    let tray_events = h.tray.events.lock().unwrap().clone().unwrap();
+    tray_events.send(TrayEvent::Activated).await.unwrap();
+    eventually("toggle", || {
+        h.panel.has(|c| *c == PanelCommand::TogglePopover)
+    })
+    .await;
+    tray_events
+        .send(TrayEvent::MenuAction { id: "panel".into() })
+        .await
+        .unwrap();
+    eventually("show popover", || {
+        h.panel.has(|c| *c == PanelCommand::ShowPopover)
+    })
+    .await;
+
+    // Panel clicks dispatch typed intents and tokens to the daemon.
+    let panel_events = h.panel.events.lock().unwrap().clone().unwrap();
+    let allow = view.waiting[0].choices[0].token.clone();
+    panel_events
+        .send(PanelEvent::Intent(ViewIntent::InvokeToken {
+            token: allow.clone(),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        daemon.expect_dispatch().await,
+        ViewIntent::InvokeToken { token: allow }
+    );
+    let session = view.sessions[0].shared.as_ref().unwrap().session.clone();
+    panel_events
+        .send(PanelEvent::Intent(ViewIntent::SetSessionActionPolicy {
+            session: session.clone(),
+            policy: Some(agentchat_protocol::ActionPolicy::AllowOwnComputers),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        daemon.expect_dispatch().await,
+        ViewIntent::SetSessionActionPolicy {
+            session,
+            policy: Some(agentchat_protocol::ActionPolicy::AllowOwnComputers),
+        }
+    );
+    panel_events
+        .send(PanelEvent::Intent(ViewIntent::ConnectShareUrl {
+            url: "https://chat.example.com/s/x#v=1&k=abc".into(),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        daemon.expect_dispatch().await,
+        ViewIntent::ConnectShareUrl {
+            url: "https://chat.example.com/s/x#v=1&k=abc".into(),
+        }
+    );
+    // Copy and close events are informational.
+    panel_events
+        .send(PanelEvent::CopyText("https://chat.example.com/s/x".into()))
+        .await
+        .unwrap();
+    panel_events.send(PanelEvent::PopoverClosed).await.unwrap();
+    // "Open Web Portal" resolves the portal URL through the daemon and opens the browser.
+    panel_events
+        .send(PanelEvent::OpenWeb("/".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        daemon
+            .expect_dispatch_with(json!({ "url": "https://chat.example.com/" }))
+            .await,
+        ViewIntent::OpenWeb { path: "/".into() }
+    );
+    eventually("portal opened", || {
+        h.surfaces.opened.lock().unwrap().len() == 1
+    })
+    .await;
+    assert_eq!(
+        h.surfaces.opened.lock().unwrap()[0],
+        SurfaceRequest::Web {
+            url: "https://chat.example.com/".into()
+        }
+    );
+
+    // Resolved holds withdraw their cards.
+    daemon.push(&fixture("tray-idle")).await;
+    eventually("hide both decisions", || {
+        h.panel
+            .commands()
+            .iter()
+            .filter(|c| matches!(c, PanelCommand::HideDecision(_)))
+            .count()
+            == 2
+    })
+    .await;
+
+    // Quit from the panel ends the loop and stops the panel and tray.
+    panel_events.send(PanelEvent::QuitRequested).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), shell)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(*h.panel.stopped.lock().unwrap());
+    assert!(*h.tray.stopped.lock().unwrap());
+    assert!(
+        h.surfaces
+            .opened
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| matches!(r, SurfaceRequest::Web { .. })),
+        "the panel host never launches terminal surfaces"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_outage_clears_the_panel_and_approvals_open_the_popover() {
+    let h = panel_harness();
+    let listener = h.ipc.bind(ENDPOINT).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let shell = tokio::spawn(run_shell(h.platform.clone(), config(), shutdown.clone()));
+
+    let mut daemon = FakeDaemon::new(listener.accept().await.unwrap());
+    let needs_you = fixture("tray-needs-you");
+    let view = tray_view(&needs_you);
+    daemon
+        .handshake_with(1, json!({ "snapshots": [&needs_you] }))
+        .await;
+    eventually("cards shown", || {
+        h.panel.has(|c| matches!(c, PanelCommand::ShowDecision(_)))
+    })
+    .await;
+
+    // Presenter "Review requests" (Open Approvals) opens the popover, never a review popup.
+    let panel_events = h.panel.events.lock().unwrap().clone().unwrap();
+    panel_events
+        .send(PanelEvent::Intent(ViewIntent::Open {
+            screen: agentchat_viewmodel::Screen::Approvals,
+        }))
+        .await
+        .unwrap();
+    let approvals = fixture("approvals-risky-action");
+    daemon
+        .expect_dispatch_with(serde_json::to_value(&approvals).unwrap())
+        .await;
+    eventually("popover for approvals", || {
+        h.panel.has(|c| *c == PanelCommand::ShowPopover)
+    })
+    .await;
+
+    // The daemon goes away: cards are withdrawn and the panel shows the calm offline state.
+    drop(daemon);
+    eventually("offline panel", || {
+        h.panel.has(|c| {
+            matches!(c, PanelCommand::UpdateTray(v)
+                if v.tone == agentchat_viewmodel::Tone::Offline && v.waiting.is_empty())
+        })
+    })
+    .await;
+    for card in &view.waiting {
+        assert!(
+            h.panel
+                .has(|c| *c == PanelCommand::HideDecision(card.hold.clone()))
+        );
+    }
+    eventually("offline icon", || {
+        h.tray
+            .models
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|m| m.icon == TrayIcon::Offline)
+    })
+    .await;
+    assert!(h.surfaces.opened.lock().unwrap().is_empty());
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), shell)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn panel_start_failure_falls_back_to_notifications() {
+    let h = harness_with(RecordingPanel {
+        available: true,
+        fail_start: true,
+        ..RecordingPanel::default()
+    });
+    let listener = h.ipc.bind(ENDPOINT).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let shell = tokio::spawn(run_shell(h.platform.clone(), config(), shutdown.clone()));
+    let mut daemon = FakeDaemon::new(listener.accept().await.unwrap());
+    daemon.handshake(1).await;
+    daemon.push(&fixture("tray-needs-you")).await;
+    eventually("fallback notifications", || {
+        h.notifier.shown.lock().unwrap().len() == 2
+    })
+    .await;
+    assert!(h.panel.commands().is_empty());
+    // The full menu is back, with the request submenus.
+    let model = h.tray.models.lock().unwrap().last().cloned().unwrap();
+    assert!(find_id(&model.items, "Review…").is_some());
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), shell)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        !*h.panel.stopped.lock().unwrap(),
+        "a panel that never started is not stopped"
+    );
 }

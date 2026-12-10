@@ -83,7 +83,10 @@ pub fn daemon_platform(brand: &Brand) -> Result<DaemonPlatform, PlatformError> {
 /// # Errors
 /// Fails when the user profile directory cannot be determined.
 pub fn shell_platform(brand: &Brand) -> Result<ShellPlatform, PlatformError> {
-    Ok(platform(brand)?.shell())
+    let mut shell = platform(brand)?.shell();
+    // No native panel on Windows yet: holds use notifications and the web portal.
+    shell.panel = Arc::new(agentchat_platform_portable::NoPanel);
+    Ok(shell)
 }
 
 /// Fills `buf` from the OS CSPRNG (`ProcessPrng` via `getrandom`).

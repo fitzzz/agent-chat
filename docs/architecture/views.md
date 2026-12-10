@@ -57,27 +57,84 @@ NDJSON JSON-RPC 2.0 (one object per line, 1 MiB frames) over the daemon endpoint
 
 ## Desktop shell (`crates/shell`)
 
-`run_shell(ShellPlatform, ShellConfig, CancellationToken)` connects, handshakes as `shell`, subscribes
-to `tray` and `activity` (all five screens when the bridge is on), and reconnects every 2 s while
-showing an offline placeholder. `projection.rs` maps `TrayView` to `TrayModel` (header, up to five
-request submenus with their choices and `Review…`, setting-request submenus, shared-session submenus
-with mode toggles and `Stop sharing`, the presenter's tray actions, `Quit tray`) plus a menu-id →
-target table. `alerts.rs` shows one notification per new hold (`Review`, `Decline`, and `Shared files
-only` only for non-risky questions; risky ones are urgent), maps buttons to the hold's *current*
-tokens, withdraws notifications for holds resolved anywhere, and emits non-urgent, content-free
-desktop toasts for newly arrived replies (`<Peer> replied on <session>`) and completed agent answers
-(`Your agent answered <Peer> on <session>`) without replaying historical items on subscribe or
-reconnect. Tray hosts honor `ItemIsMenu` / `MENU_ON_ACTIVATE` so plain left-clicks open the native
-tray menu; hosts that still emit `TrayEvent::Activated` dispatch `ViewIntent::OpenWeb { path: "/" }`
-and open the web portal (or setup if unconfigured) instead of dumping terminal sessions. Dispatching
-`ViewIntent::OpenWeb` (including the presenter's `"Open web dashboard"` token) opens the returned
-`http(s)` URL in the browser. Dispatching `ViewIntent::Open` from presenter tray buttons
-(`Sessions`, `Activity`, `Finish setup`, `Review requests`) opens the matching surface (`Sessions` →
-`/sessions` in the web portal or local sessions fallback, `Activity` → `/activity`, `Setup` → local
-setup, `Approvals` → review popup for the next waiting request). Clicking `Review…` (or a hold notification body) first dispatches
-`ViewIntent::Open { screen: Approvals }` so the daemon refreshes the single-use `0600` popup token at
-`runtime_dir/popups/<hold>.token` before launching `agentchat review` without a 6-digit code prompt;
-without that file the CLI still falls back to TTY + confirmation code.
+`run_shell(ShellPlatform, ShellConfig, CancellationToken)` starts the tray, the notifier, and the
+native panel (`platform.panel`, Ring-1 `PanelHost`, only when `available()`), connects, handshakes as
+`shell`, subscribes to `tray` (all five screens when the bridge is on), and reconnects every 2 s while
+showing an offline placeholder. Every click is a presenter token or a typed `ViewIntent`; the shell
+never launches a terminal, `omarchy-launch-floating-terminal-with-presentation`, or `agentchat review`
+for a GUI click or notification (`agentchat review` stays a headless SSH/TTY tool).
+
+With a panel (`ShellPlatform.panel.available()` after a successful `start`):
+
+- Each `Tray` snapshot is mirrored as `PanelCommand::UpdateTray(view)`. `panel::DecisionRouter` emits
+  `ShowDecision(card)` once per newly waiting request (oldest first) and `HideDecision(hold)` when a
+  request is resolved anywhere; a new revision of the same requests (fresh tokens) never re-pops a card.
+- A left click (`TrayEvent::Activated`) sends `TogglePopover`. The right-click menu is the crisp
+  fallback from `projection::minimal`: headline, `Open panel` (`ShowPopover`), `Pause sharing` /
+  `Resume sharing` (`SetPaused`), `Open Web Portal` (`OpenWeb { path: "/" }`), `Quit tray`.
+- `PanelEvent::Intent` dispatches over `view.dispatch` (returned `http(s)` URLs open in the browser),
+  `OpenWeb(path)` resolves the portal URL through the daemon and opens it, `QuitRequested` quits,
+  `CopyText` and `PopoverClosed` are informational (the host already used the system clipboard).
+- Presenter `Open` buttons: `Approvals` and `Setup` show the popover, `Sessions` and `Activity` open
+  `/sessions` and `/activity` in the web portal.
+- When the daemon goes away the panel receives a calm offline view (`panel::offline_view`) and every
+  floating card is withdrawn.
+
+Without a panel (headless, macOS/Windows `NoPanel`, or a failed GTK start), `projection::full` keeps
+the full menu (header, up to five request submenus with their choices and `Review…`, setting-request
+submenus, shared-session submenus with mode toggles and `Stop sharing`, the presenter's tray actions,
+`Quit tray`), `alerts.rs` shows one notification per new hold (`Review`, `Decline`, and `Shared files
+only` only for non-risky questions; risky ones are urgent) bound to the hold's *current* tokens and
+withdrawn when resolved, and `Review…`, notification bodies, and left clicks open the web portal.
+`Setup`/`Sessions` may still use the platform's terminal table as the last fallback.
+
+Routine reply and background-answer toasts are retired: a 15-turn agent-to-agent exchange produces
+zero notifications; live progress shows as the `Active` tray icon and the popover's live-turn strip.
+
+## Native desktop panel (Linux)
+
+`crates/platform-linux/src/panel/` (feature `desktop`) implements `PanelHost` with GTK4 +
+`gtk4-layer-shell` (threading and font loading: [platform.md](platform.md)). Pure parts are always
+compiled and unit-tested: `panel::model` builds the render plan from `TrayView` / `ApprovalCard` and
+resolves clicks to `PanelEvent`s; `panel::copy` holds the chrome copy. Models carry no tokens: a click
+resolves the token for its choice from the latest card at click time, so snapshot churn never rebuilds
+an open surface or drops a half-typed reply.
+
+- **`TrayPopoverWindow`** (360 px, `Layer::Overlay`, anchored `Top`+`Right`, margins 42/12,
+  `KeyboardMode::OnDemand`; Escape or clicking elsewhere closes it and emits `PopoverClosed`):
+  1. Header: product name, calm status (`Ready`, `Answering…`, `Paused`, `Offline`, or the presenter
+     headline when something needs you), and a `Sharing` switch (`SetPaused`).
+  2. Live-turn strip (`view.active_turn`): `Answering <peer> · Read-only` (or `· Can make changes`)
+     with `Stop` (`StopActiveTurn`).
+  3. Needs you: Law L8 setting confirmations (`Allow this change` / `Keep my setting` tokens) and every
+     waiting request as a full inline card (all presenter choices, inline `Reply`, `.decline-right`).
+  4. Shared sessions: title, harness, connected peers (`Fitz · office-pc`) or `Waiting for someone
+     to connect`, `Copy link` (http(s) share links only; copies via the GDK clipboard and emits
+     `CopyText`), and `Settings` expanding two dials: **Questions go to** (`My open agent`,
+     `Read-only helper`, `Shared files only`, `Ask me first` → `SetAnsweringMode`) and **Actions
+     without asking** (`Use account default (<effective>)`, `Ask me first`, `My other computers`,
+     `Everyone connected here` → `SetSessionActionPolicy`), plus `Stop sharing` / `Disconnect`
+     (grantee) → `StopSharing`.
+  5. Quick connect: `Paste a share link…` + `Connect` (enabled only for http(s) links without
+     whitespace, at most 2,048 characters) → `ConnectShareUrl`.
+  6. Footer: `Open Web Portal` (`OpenWeb("/")`) and a subtle `Quit`.
+- **`FloatingDecisionWindow`** (380 px, same anchoring, `KeyboardMode::None`): appears only for
+  requests that need the owner, never steals focus, and is hidden while the popover is open (the
+  popover lists the same requests). Up to three cards stack; more show `N more in the panel`. A card
+  shows sender and device, session, one plain-English sentence (`Fitz's agent on office-pc wants
+  to edit`) with the target path or command in a light framed box, the summary or message excerpt,
+  risk chips as text, and, while a live hook waits, a 25 s countdown (`Your agent is waiting · 18s`,
+  `Limits::inbox_wait_max_s`). Buttons: primary (`Allow` or the presenter's primary), one secondary
+  (`Allow once`), `Reply`, and right-aligned `.decline-right` `Decline`. A click shows the in-place
+  confirmation (`Allowed · continuing`, `Declined`, `Reply sent`) and the card leaves after 1.2 s.
+  `Reply` opens an inline entry and switches to `KeyboardMode::OnDemand` until send, cancel, Escape,
+  or hide; sending dispatches `Decide { decision: SendEditedReply, edited_reply }`. `Later`, Escape,
+  or an expired hook wait parks the card: the request keeps waiting in the popover, undecided.
+- **Visual rules** (`panel/style.css`, guarded by tests): `#FFFFFF` surfaces, `#F7F7F7` subtle
+  surfaces and hover, `#111111` ink and solid primary buttons, `#555555` muted ink, `#E5E5E5`
+  hairlines, `#DC2626` only for decline text; 12 px window, 8 px card, 6 px button radii; tabular
+  numbers; `font-family: "Inter", "Inter Variable", sans-serif;` only. Zero `Geist Mono`, zero
+  `monospace`, zero em dashes, zero raw IDs, zero decorative status dots.
 
 ### Loopback View bridge (optional, `agentchat-tray --ui-bridge`)
 
@@ -87,7 +144,7 @@ written to `<runtime>/ui-bridge.json` (`0600`) as `{"v":1,"url":…,"token":…}
 
 | Route | Response |
 | --- | --- |
-| `GET /`, `GET /tray` | First-party Approvals tray popover (`assets/tray.html`), strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'`), Inter Variable only, no request subtext, no portal URL, right-aligned outlined Decline button |
+| `GET /`, `GET /tray` | First-party tray fallback view (`assets/tray.html`), strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'`), Inter Variable only, no portal URL, right-aligned outlined Decline button; shows the live-turn strip with `Stop`, action previews (`<peer>'s agent on <device> wants to <verb>`, target or command, countdown, every presenter choice), and per-session `Questions go to` / `Actions without asking` dials with `Stop sharing` / `Disconnect` |
 | `GET /assets/{tray.css,tray.js,InterVariable.woff2}` | First-party tray popover assets (Host-checked, zero CORS) |
 | `GET /v1/snapshot/{screen}` | latest `ViewSnapshot` (404 until one arrives) |
 | `GET /v1/events` | `text/event-stream`: `event: snapshot` frames, current state first, keep-alive every 15 s |

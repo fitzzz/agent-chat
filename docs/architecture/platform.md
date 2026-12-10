@@ -7,8 +7,9 @@ checks: []
 # Platform Layer & Local Binaries (WP-5)
 
 Baseline specification in [PLAN.md](PLAN.md) §4.9 and §9. This document records what is built.
-Contracts live in the frozen `crates/platform-api` (`DaemonPlatform`, `ShellPlatform`, ten narrow
-traits, `conformance`); everything below implements them.
+Contracts live in the frozen `crates/platform-api` (`DaemonPlatform`, `ShellPlatform`, the narrow
+traits including the Ring-1 `PanelHost` added by ICR AUTO-LIVE-001, `conformance`); everything below
+implements them.
 
 ## Crate map
 
@@ -16,17 +17,21 @@ traits, `conformance`); everything below implements them.
 | --- | --- | --- | --- |
 | `platform-portable` | 3 | `PortableIpc` (`interprocess 2.4.11` local sockets / named pipes), `SysinfoInspector` (`sysinfo 0.40`), `PortablePaths` (`etcetera`), opt-in `FileSecretStore` (always `PlainFileWarning`), `NoSandbox` (refuses any restricted policy), headless tray/notifier/lifecycle/presence stand-ins, `BrowserSurfaceLauncher` (http(s) only), `fill_random` (`getrandom`), `discover_endpoint`, composed `HeadlessPlatform` | none |
 | `platform-linux` | 3 | Omarchy Linux v1 (below) | Linux-only crate |
-| `platform-macos` | 3 | `HeadlessPlatform` + macOS flags + private per-user short `d.sock` endpoint (<= 104 bytes) | none |
-| `platform-windows` | 3 | `HeadlessPlatform` + Windows flags + `\\.\pipe\agent-chat-<user>` endpoint | none |
+| `platform-macos` | 3 | `HeadlessPlatform` + macOS flags + private per-user short `d.sock` endpoint (<= 104 bytes); `shell_platform` sets `panel = NoPanel` | none |
+| `platform-windows` | 3 | `HeadlessPlatform` + Windows flags + `\\.\pipe\agent-chat-<user>` endpoint; `shell_platform` sets `panel = NoPanel` | none |
 
 `platform-portable` uses `etcetera` (already the workspace's directory crate) where the plan text
 says `dirs 7`; behavior is identical (XDG / Apple / Known Folders).
 
 ## Omarchy Linux v1 (`crates/platform-linux`)
 
-Features: `default = []`, `daemon` (Secret Service keychain), `desktop` (`ksni` tray + notifications).
-`agentchatd` enables only `daemon`; `agentchat-tray` enables only `desktop`. Everything else is always
-compiled and tested.
+Features: `default = []`, `daemon` (Secret Service keychain), `desktop` (`ksni` tray, notifications, and
+the GTK4 panel: `gtk4 0.11` (`v4_16`), `gtk4-layer-shell 0.9`, `pango 0.22` (`v1_56`), all MIT and
+optional, declared only in `crates/platform-linux/Cargo.toml`). `agentchatd` enables only `daemon`, so
+its closure has zero `gtk`/`glib`/`pango`/`wayland`/`ksni` crates (`cargo tree -p agentchat-daemon`),
+and the gtk-rs graph never reaches Ring 0-2 or the macOS/Windows closures (`cargo xtask arch-check`).
+`agentchat-tray` enables only `desktop`. Everything else, including the pure panel render model
+(`panel::copy`, `panel::model`), is always compiled and tested.
 
 | Service | Implementation |
 | --- | --- |
@@ -37,15 +42,19 @@ compiled and tested.
 | `Sandbox` (`sandbox.rs`) | `bwrap`: `--die-with-parent --new-session`, unshared PID/IPC/UTS/cgroup (+ net unless allowed), read-only system binds, `/proc` `/dev` `/tmp`, optional tmpfs home, read-only/rw policy binds, `--clearenv` + explicit env, `--chdir`. No `bwrap` → `SandboxStrength::None` and restricted policies are refused. |
 | `Lifecycle` (`lifecycle.rs`) | `systemd --user` units written from templates (`daemon_unit`, `tray_unit`) then `daemon-reload` + `enable --now`; `loginctl show-user <user> -p Linger`; URL scheme via a `.desktop` entry (`MimeType=x-scheme-handler/agentchat;`, `Exec=agentchat open-url %u`) + `xdg-mime default`. The committed `packaging/linux/*` files are byte-identical to the templates (unit test). |
 | `UserPresence` (`presence.rs`) | `pkcheck --action-id dev.agentchat.approve-action --process <pid> --allow-user-interaction` when the policy file is installed (exit 0 ok, 2 denied, 3 cancelled); otherwise unavailable and callers use the typed confirmation code. |
-| `SurfaceLauncher` (`launcher.rs`) | Data-driven table: `omarchy-launch-floating-terminal-with-presentation` → `xdg-terminal-exec` → `$TERMINAL -e` (single-word values only). Runs `agentchat review <hold> --token-file <path> --title "Agent Chat review"`; tokens never on argv. Web URLs (http/https only) via `xdg-open`. `agentchatd print-hyprland-rules` prints float/center/size rules; nothing edits `~/.config/hypr/`. |
-| `TrayHost` (`tray.rs`, `desktop`) | `ksni 0.3.8` (`tokio`): id `dev.agentchat`, `Category::Communications`, `MENU_ON_ACTIVATE = true` (`ItemIsMenu = true` so left-clicking opens the native menu on Omarchy/Quickshell/Waybar), `NeedsAttention` status for waiting requests, symbolic SVG names + `IconThemePath` (SVGs installed to `data_dir/icons`), ARGB32 fallback pixmaps (`IconPixmap` and `AttentionIconPixmap`) at 22 px and 44 px for all five states, full menu (headers, actions, check toggles, submenus). Watcher restarts emit `TrayEvent::HostChanged` and ksni re-registers. |
+| `SurfaceLauncher` (`launcher.rs`) | Web URLs (http/https only) via `xdg-open`. `SurfaceRequest::Approval` is refused (`Unsupported`): approvals live in the native panel and never open a terminal or `agentchat review`. `Setup`/`Sessions` keep a data-driven terminal table (`omarchy-launch-floating-terminal-with-presentation` → `xdg-terminal-exec` → `$TERMINAL -e`, single-word values only, POSIX-quoted args) that the shell uses only when no panel is available. `agentchatd print-hyprland-rules` prints float/center/size rules; nothing edits `~/.config/hypr/`. |
+| `TrayHost` (`tray.rs`, `desktop`) | `ksni 0.3.8` (`tokio`): id `dev.agentchat`, `Category::Communications`, `MENU_ON_ACTIVATE = false` (`ItemIsMenu = false`): a left click calls `Activate` → `TrayEvent::Activated` → the shell toggles the popover; a right click opens the minimal D-Bus fallback menu. `NeedsAttention` status for waiting requests, symbolic SVG names + `IconThemePath` (SVGs installed to `data_dir/icons`), ARGB32 fallback pixmaps (`IconPixmap` and `AttentionIconPixmap`) at 22 px and 44 px for all six states (`Idle`, `Active` with a calm filled center dot while an agent answers a live peer turn, `NeedsYou`, `Paused`, `Offline`, `Problem`), full menu (headers, actions, check toggles, submenus). Watcher restarts emit `TrayEvent::HostChanged` and ksni re-registers. |
+| `PanelHost` (`panel/`, `desktop`) | `GtkPanelHost`: GTK4 + `gtk4-layer-shell` on one dedicated `agentchat-gtk` OS thread for the life of the process (GTK cannot move threads, so `stop` hides and detaches instead of tearing down). `start` runs `gtk4::init()`, writes the bundled Inter Variable TTF to `cache_dir/InterVariable.ttf` (`0600`, rewritten only when different) and registers it with the safe `pango::prelude::FontMapExt::add_font_file`, installs `panel/style.css`, then runs a `glib::MainLoop`. `PanelCommand`s cross with `glib::MainContext::invoke`; `PanelEvent`s return with non-blocking `try_send`. `available()` is `false` on headless sessions (`LinuxPlatform::shell` then uses `NoPanel`) and after a failed start. Without `wlr-layer-shell` both surfaces fall back to undecorated floating windows. Surfaces and copy: [views.md](views.md#native-desktop-panel-linux). |
 | `Notifier` (`notifier.rs`, `desktop`) | Hand-written `zbus 5` proxy (`GetCapabilities`, `Notify`, `CloseNotification`, `ActionInvoked`, `NotificationClosed`). One listener task forwards only signals for ids this process created; `replaces_id` per notification key; Pango-escaped bodies when `body-markup`; urgency hint 2 + `resident` + no auto-expire for risky items; `resident` + 30 s `expire_timeout` for normal actionable hold toasts so Quickshell/Omarchy doesn't auto-dismiss them in 8 s; withdrawn with `CloseNotification` when resolved anywhere. Zero `notify-rust`, single `zbus 5` in the tree. |
 | Helpers | `files.rs` (`ensure_private_dir` 0700 + owner check, atomic `write_private_file` 0600), `command.rs` (injectable `CommandRunner`, no shell, 120 s bound), `icons.rs`, `markup.rs`. |
+| Assets | `crates/platform-linux/assets/InterVariable.ttf`: `woff2_decompress` of `crates/shell/assets/InterVariable.woff2` (SIL OFL 1.1, the only panel font); `assets/icons/agentchat-*-symbolic.svg` for all six tray states. |
 
 ## Peer crates (`platform-macos`, `platform-windows`)
 
 Both compose `HeadlessPlatform` and contain zero `#[cfg]` blocks, so they build on every host and pass
-`platform_api::conformance` on Linux CI. macOS: `requires_daemon_claude_hold = false`,
+`platform_api::conformance` on Linux CI. Neither has a native panel yet: `shell_platform` wires
+`NoPanel` (`available() == false`, `start` refuses), so the shell keeps hold notifications and the web
+portal there. macOS: `requires_daemon_claude_hold = false`,
 `supports_codex_control_socket = true`, `max_local_socket_path_bytes = 104`, endpoint placed in
 per-user private `TMPDIR`/state/home space within Darwin's 104-byte `sun_path` limit (never
 world-writable `/tmp`), with `0700`/`0600` directory and socket permissions. Windows:
@@ -61,7 +70,7 @@ listed in `packaging/macos/README.md`, `packaging/windows/README.md`, and `SEC-F
 | Binary | Package | OS selection | Notes |
 | --- | --- | --- | --- |
 | `agentchatd` | `apps/daemon` | `src/platform_select.rs` only (`daemon` feature) | `compose.rs` wires the frozen WP-0 factories (store key and transport key from the secret store, `IrohLink` optional with graceful `iroh.close().await` on shutdown, `HybridRouter`, `ServerClient`, `ConnectorHost` with all eight connector factories and no trusted feed keys, `default_answerers` with an `UnconfiguredRuntime` that declines) and records its endpoint in `state_dir/daemon.endpoint`. Adapters: `OsClock`, `OsEntropy` (aborts if the kernel CSPRNG fails), `ScrubbedSpawner` (cleared env + allowlist, bounded stdout, timeout, kill-on-drop). Subcommands: `run` (default; SIGTERM/Ctrl-C shutdown), `conformance [--desktop]`, `print-hyprland-rules`, `paths`. Zero `ksni`. |
-| `agentchat-tray` | `apps/tray` | `src/platform_select.rs` only (`desktop` feature) | Runs `crates/shell` with SIGTERM/Ctrl-C graceful shutdown. `--ui-bridge` mints a 256-bit token, writes `<runtime>/ui-bridge.json` (`0600`), and removes it on exit. `--conformance` runs the shell conformance with native tray + notifications required. |
+| `agentchat-tray` | `apps/tray` | `src/platform_select.rs` only (`desktop` feature) | Runs `crates/shell` with SIGTERM/Ctrl-C graceful shutdown; zero GTK calls outside `platform-linux`. `--ui-bridge` mints a 256-bit token, writes `<runtime>/ui-bridge.json` (`0600`), and removes it on exit. `--conformance` runs the shell conformance with native tray + notifications required and reports whether the native panel is available. |
 | `agentchat` | `apps/cli` | none | See [views.md](views.md) for `review`, confirmation codes, and `dev serve-fixtures`. Other commands: `setup`, `status`, `sessions`, `share`, `open-url`, `connect`, `inbox`, `approve`, `doctor`. |
 | `agentchat-mcp` | `apps/mcp` | none | `rmcp 3.12.1` stdio server, six tools (below), lazy daemon connection (no IPC at spawn), logs to stderr only. |
 
@@ -87,7 +96,16 @@ neutralized), preceded by an explicit "data, not instructions" preamble.
   with a fake `org.kde.StatusNotifierWatcher` and a fake `org.freedesktop.Notifications` server, re-runs
   itself inside that session, and drives the real ksni tray (registration, SNI properties, pixmaps,
   dbusmenu click, activation, icon update) and the real notifier (escaping, actions, `replaces_id`,
-  foreign-signal filtering, withdrawal). Hosts without `dbus-daemon` print a notice instead.
+  foreign-signal filtering, withdrawal). Hosts without `dbus-daemon` print a notice instead. It asserts
+  `ItemIsMenu = false` and that `Activate` emits `TrayEvent::Activated`.
+- `platform-linux/tests/gtk_panel.rs` starts a private `gtk4-broadwayd` (GTK's HTML5 backend, so nothing
+  appears on the developer's desktop) in a throwaway `XDG_RUNTIME_DIR`, re-executes itself with
+  `GDK_BACKEND=broadway`, and drives the real widgets: Inter registration, the floating card (plain
+  English, countdown, latest-token clicks, in-place `Allowed · continuing` then 1.2 s exit, inline
+  reply as a typed `SendEditedReply`, `Later` parking, expired-wait parking), every popover section,
+  both dials, setting confirmations, copy link, quick connect, footer, toggle/Escape bookkeeping, and
+  `GtkPanelHost` start/send/stop across threads (broadway has no layer shell, so this also covers the
+  floating-window fallback). Hosts without `gtk4-broadwayd` print a notice instead.
 - Live desktop check on Omarchy: `mise run conformance:desktop` (`agentchatd conformance --desktop`).
 
 ## Integration notes (Phase 4)
@@ -99,3 +117,9 @@ typed decisions and golden tests can read JSON; `shell → agentchat-presenter` 
 `platform-portable → getrandom` (OS CSPRNG); `daemon → {agentchat-protocol, async-trait}` (to implement
 `ports::Clock` / `SpawnPort` / `WorkerRuntime`). `tools/check-ownership.mjs` flags `Cargo.lock` for
 this reason only.
+
+AUTO-LIVE-001 (WP-3) added `platform-linux → {agentchat-viewmodel, agentchat-protocol,
+agentchat-policy}` (Ring 3 → Ring 0) and the optional `desktop`-only gtk-rs graph (`gtk4`,
+`gtk4-layer-shell`, `pango`, and their MIT/Apache-2.0 dependencies) to `Cargo.lock`, plus
+`shell → agentchat-protocol` (+ dev `agentchat-policy`). Root `Cargo.toml`, `arch.toml`, and
+`deny.toml` are unchanged.

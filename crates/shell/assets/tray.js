@@ -71,6 +71,31 @@ function whyHeldText(why) {
   }
 }
 
+const QUESTION_OPTIONS = [
+  ['live_read_only', 'My open agent'],
+  ['read_only_side_helper', 'Read-only helper'],
+  ['shared_context_only', 'Shared files only'],
+  ['ask_me_first', 'Ask me first'],
+];
+
+const ACTION_OPTIONS = [
+  ['', 'Use account default'],
+  ['ask_before_actions', 'Ask me first'],
+  ['allow_own_computers', 'My other computers'],
+  ['allow_everyone_here', 'Everyone connected here'],
+];
+
+function possessive(name) {
+  return /s$/i.test(name) ? `${name}'` : `${name}'s`;
+}
+
+function actionTitle(card) {
+  const action = card.action_request;
+  const verb = String(action.verb || '').trim() || 'take an action';
+  const device = card.peer_device ? ` on ${card.peer_device}` : '';
+  return `${possessive(card.from_display)} agent${device} wants to ${verb}`;
+}
+
 function isLiveSessionChoice(choice) {
   const label = String(choice.label || '').toLowerCase();
   return label.includes('my session');
@@ -103,13 +128,44 @@ function renderWaiting(view) {
 
     const eyebrow = document.createElement('div');
     eyebrow.className = 'req-eyebrow';
-    eyebrow.textContent = `${card.from_display} · ${card.session_title}`;
+    const sender = card.peer_device
+      ? `${card.from_display} · ${card.peer_device}`
+      : card.from_display;
+    eyebrow.textContent = `${sender} · ${card.session_title}`;
 
     const title = document.createElement('p');
     title.className = 'req-title';
-    title.textContent = card.text;
+    title.textContent = card.action_request ? actionTitle(card) : card.text;
 
     article.append(eyebrow, title);
+
+    if (card.action_request) {
+      const action = card.action_request;
+      const target = action.target || action.command_preview;
+      if (target) {
+        const preview = document.createElement('p');
+        preview.className = 'req-preview';
+        preview.textContent = target;
+        article.append(preview);
+      }
+      if (action.summary) {
+        const summary = document.createElement('p');
+        summary.className = 'req-why';
+        summary.textContent = action.summary;
+        article.append(summary);
+      }
+      if (action.wait_deadline_ms) {
+        const left = Math.max(0, Number(action.wait_deadline_ms) - Date.now());
+        if (left > 0) {
+          const bar = document.createElement('div');
+          bar.className = 'req-countdown';
+          const fill = document.createElement('span');
+          fill.style.width = `${Math.min(100, (left / 25000) * 100)}%`;
+          bar.append(fill);
+          article.append(bar);
+        }
+      }
+    }
 
     const reason = whyHeldText(card.why_held);
     if (reason) {
@@ -142,8 +198,23 @@ function renderWaiting(view) {
     actions.className = 'req-actions';
 
     const severe = isSevereCard(card);
+    const actionChoices = card.action_request
+      ? (card.choices || []).filter(
+          (c) => c.style !== 'danger' && c.style !== 'subtle' && c.label !== 'Reply',
+        )
+      : [];
+    for (const choice of actionChoices) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = choice.style === 'primary' ? 'tray-btn primary' : 'tray-btn';
+      btn.textContent = choice.label;
+      btn.addEventListener('click', () => {
+        void dispatchIntent({ intent: 'invoke_token', token: choice.token });
+      });
+      actions.append(btn);
+    }
     const safeQuickChoice =
-      !severe && card.intent === 'ask'
+      actionChoices.length === 0 && !severe && card.intent === 'ask'
         ? findChoice(
             card,
             (c) =>
@@ -163,7 +234,7 @@ function renderWaiting(view) {
         void dispatchIntent({ intent: 'invoke_token', token: safeQuickChoice.token });
       });
       actions.append(allowBtn);
-    } else {
+    } else if (actionChoices.length === 0) {
       const reviewBtn = document.createElement('button');
       reviewBtn.type = 'button';
       reviewBtn.className = 'tray-btn';
@@ -284,12 +355,89 @@ function renderSettingRequests(view) {
   }
 }
 
+function renderLiveTurn(view) {
+  const strip = document.getElementById('tray-live');
+  const turn = view.active_turn;
+  strip.hidden = !turn;
+  if (!turn) return;
+  const scope = turn.read_only ? 'Read-only' : 'Can make changes';
+  document.getElementById('tray-live-label').textContent =
+    `Answering ${turn.peer_display} · ${scope}`;
+}
+
+function dialSelect(options, selected, onChange) {
+  const select = document.createElement('select');
+  for (const [value, label] of options) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    option.selected = value === selected;
+    select.append(option);
+  }
+  select.addEventListener('change', () => onChange(select.value));
+  return select;
+}
+
+function renderSessions(view) {
+  const el = document.getElementById('tray-sessions');
+  const rows = (view.sessions || []).filter((row) => row.shared);
+  el.replaceChildren();
+  el.hidden = rows.length === 0;
+  for (const row of rows) {
+    const shared = row.shared;
+    const item = document.createElement('article');
+    item.className = 'session-row';
+
+    const head = document.createElement('div');
+    head.className = 'session-head';
+    const title = document.createElement('span');
+    title.className = 'session-title';
+    title.textContent = row.title;
+    const stop = document.createElement('button');
+    stop.type = 'button';
+    stop.className = 'tray-btn decline-right';
+    stop.textContent = shared.is_grantee ? 'Disconnect' : 'Stop sharing';
+    stop.addEventListener('click', () => {
+      void dispatchIntent({ intent: 'stop_sharing', session: shared.session });
+    });
+    head.append(title, stop);
+
+    const sub = document.createElement('div');
+    sub.className = 'session-sub';
+    const peers = (shared.connected_peers || []).join(', ');
+    sub.textContent = `${row.runs_in} · ${peers || 'Waiting for someone to connect'}`;
+
+    const dial = document.createElement('div');
+    dial.className = 'dial';
+    const qLabel = document.createElement('span');
+    qLabel.textContent = 'Questions go to';
+    const questions = dialSelect(QUESTION_OPTIONS, shared.mode, (mode) => {
+      void dispatchIntent({ intent: 'set_answering_mode', session: shared.session, mode });
+    });
+    const aLabel = document.createElement('span');
+    aLabel.textContent = 'Actions without asking';
+    const actions = dialSelect(ACTION_OPTIONS, shared.action_policy || '', (value) => {
+      void dispatchIntent({
+        intent: 'set_session_action_policy',
+        session: shared.session,
+        policy: value || null,
+      });
+    });
+    dial.append(qLabel, questions, aLabel, actions);
+
+    item.append(head, sub, dial);
+    el.append(item);
+  }
+}
+
 function renderTray(snapshot) {
   if (!snapshot || snapshot.screen !== 'tray') return;
   const view = snapshot.state;
   currentTray = view;
+  renderLiveTurn(view);
   renderWaiting(view);
   renderSettingRequests(view);
+  renderSessions(view);
 
   const pauseBtn = document.getElementById('tray-pause-toggle');
   pauseBtn.setAttribute('aria-checked', String(Boolean(view.paused)));
@@ -377,6 +525,10 @@ async function init() {
   document.getElementById('tray-pause-toggle').addEventListener('click', () => {
     const next = !(currentTray && currentTray.paused);
     void dispatchIntent({ intent: 'set_paused', paused: next });
+  });
+  document.getElementById('tray-live-stop').addEventListener('click', () => {
+    const turn = currentTray && currentTray.active_turn;
+    if (turn) void dispatchIntent({ intent: 'stop_active_turn', session: turn.session });
   });
   document.getElementById('tray-open-portal').addEventListener('click', () => {
     void dispatchIntent({ intent: 'open_web', path: '/' });

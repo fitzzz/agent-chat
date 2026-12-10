@@ -84,9 +84,9 @@ fn menu_items(items: &[TrayMenuItem]) -> Vec<MenuItem<SniTray>> {
 }
 
 impl ksni::Tray for SniTray {
-    // Left-click opens the native tray menu directly (ItemIsMenu = true, no Activate method) so
-    // users get 1-click approve/decline/open-web instead of a floating terminal popup.
-    const MENU_ON_ACTIVATE: bool = true;
+    // Left-click emits `TrayEvent::Activated` (ItemIsMenu = false) so the shell toggles the native
+    // GTK popover; right-click still opens the minimal fallback D-Bus menu.
+    const MENU_ON_ACTIVATE: bool = false;
 
     fn id(&self) -> String {
         self.brand.reverse_dns.to_string()
