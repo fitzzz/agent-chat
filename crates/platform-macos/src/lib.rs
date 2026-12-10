@@ -261,6 +261,8 @@ pub fn daemon_platform(brand: &Brand) -> Result<DaemonPlatform, PlatformError> {
 /// Fails when the home directory cannot be determined or no private socket path fits in `sun_path`.
 pub fn shell_platform(brand: &Brand) -> Result<ShellPlatform, PlatformError> {
     let mut shell = platform(brand)?.shell();
+    // No native panel on macOS yet: holds use notifications and the web portal.
+    shell.panel = Arc::new(agentchat_platform_portable::NoPanel);
     #[cfg(unix)]
     {
         shell.ipc = Arc::new(uds::MacosUdsIpc::new()?);

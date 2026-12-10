@@ -1,6 +1,7 @@
 //! Tray icons: monochrome symbolic SVGs (themeable through `IconThemePath`) plus procedurally
-//! drawn ARGB32 fallback pixmaps (22 px and 44 px for HiDPI) for all five states, so hosts that
-//! ignore theme paths never show a missing icon.
+//! drawn ARGB32 fallback pixmaps (22 px and 44 px for HiDPI) for all six states, so hosts that
+//! ignore theme paths never show a missing icon. `Active` (an agent is answering a live peer turn)
+//! fills the bubble's center with a calm solid dot.
 
 use std::path::Path;
 
@@ -8,8 +9,9 @@ use agentchat_brand::Brand;
 use agentchat_platform_api::{PlatformError, TrayIcon};
 
 /// Every tray state, in a stable order.
-pub const ALL_ICONS: [TrayIcon; 5] = [
+pub const ALL_ICONS: [TrayIcon; 6] = [
     TrayIcon::Idle,
+    TrayIcon::Active,
     TrayIcon::NeedsYou,
     TrayIcon::Paused,
     TrayIcon::Offline,
@@ -25,6 +27,7 @@ const INK: u32 = 0xFFED_EDED;
 pub fn state_slug(icon: TrayIcon) -> &'static str {
     match icon {
         TrayIcon::Idle => "idle",
+        TrayIcon::Active => "active",
         TrayIcon::NeedsYou => "needs-you",
         TrayIcon::Paused => "paused",
         TrayIcon::Offline => "offline",
@@ -43,6 +46,7 @@ pub fn icon_name(brand: &Brand, icon: TrayIcon) -> String {
 pub fn svg(icon: TrayIcon) -> &'static str {
     match icon {
         TrayIcon::Idle => include_str!("../../../assets/icons/agentchat-idle-symbolic.svg"),
+        TrayIcon::Active => include_str!("../../../assets/icons/agentchat-active-symbolic.svg"),
         TrayIcon::NeedsYou => {
             include_str!("../../../assets/icons/agentchat-needs-you-symbolic.svg")
         }
@@ -98,6 +102,7 @@ pub fn pixmap(icon: TrayIcon, size: i32) -> Vec<u8> {
             let inside = d < r_in;
             let glyph = match icon {
                 TrayIcon::Idle => false,
+                TrayIcon::Active => d <= r_in * 0.62,
                 TrayIcon::NeedsYou => {
                     let (bx, by) = (s * 0.80, s * 0.20);
                     ((fx - bx).powi(2) + (fy - by).powi(2)).sqrt() <= s * 0.17
@@ -151,6 +156,11 @@ mod tests {
             icon_name(&Brand::CURRENT, TrayIcon::NeedsYou),
             "agentchat-needs-you-symbolic"
         );
+        assert_eq!(
+            icon_name(&Brand::CURRENT, TrayIcon::Active),
+            "agentchat-active-symbolic"
+        );
+        assert!(svg(TrayIcon::Active).contains("<circle cx=\"8\""));
     }
 
     #[test]
@@ -158,6 +168,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         install_icon_theme(&Brand::CURRENT, dir.path()).unwrap();
         assert!(dir.path().join("agentchat-idle-symbolic.svg").exists());
+        assert!(dir.path().join("agentchat-active-symbolic.svg").exists());
         assert!(
             dir.path()
                 .join("hicolor/scalable/status/agentchat-problem-symbolic.svg")

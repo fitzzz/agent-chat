@@ -4,11 +4,13 @@
 //!
 //! Always compiled (no optional dependencies): `0700`/`0600` Unix-socket IPC with `SO_PEERCRED`,
 //! the `/proc` inspector, `bwrap` sandbox, `systemd --user` lifecycle with linger, `pkcheck`
-//! presence, the floating-terminal launcher, private-file helpers, and tray icon assets.
+//! presence, the surface launcher (web via `xdg-open`; never a terminal for approvals),
+//! private-file helpers, tray icon assets, and the pure panel render model (`panel::model`).
 //!
 //! Feature `daemon`: Secret Service keychain (`keyring-core` + `zbus-secret-service-keyring-store`).
-//! Feature `desktop`: `ksni` StatusNotifierItem tray and the `zbus 5` notification client.
-//! `agentchatd` enables only `daemon` (zero tray crates); `agentchat-tray` enables `desktop`.
+//! Feature `desktop`: `ksni` StatusNotifierItem tray, the `zbus 5` notification client, and the
+//! GTK4 + `gtk4-layer-shell` desktop panel (`panel::GtkPanelHost`).
+//! `agentchatd` enables only `daemon` (zero tray or GTK crates); `agentchat-tray` enables `desktop`.
 
 pub mod command;
 pub mod files;
@@ -18,6 +20,7 @@ pub mod lifecycle;
 pub mod markup;
 #[cfg(feature = "desktop")]
 pub mod notifier;
+pub mod panel;
 pub mod paths;
 pub mod presence;
 pub mod procfs;
@@ -252,7 +255,8 @@ impl LinuxPlatform {
         })
     }
 
-    /// The desktop shell bundle (tray + notifications with the `desktop` feature).
+    /// The desktop shell bundle (tray, notifications, and the GTK panel with the `desktop`
+    /// feature).
     ///
     /// # Errors
     /// Fails when the current UID cannot be determined.
@@ -275,7 +279,27 @@ impl LinuxPlatform {
                 Arc::clone(&self.runner),
             )),
             lifecycle: Arc::new(self.lifecycle()),
+            panel: self.panel_host(),
         })
+    }
+
+    /// The native GTK panel on graphical sessions; `NoPanel` when headless.
+    #[cfg(feature = "desktop")]
+    fn panel_host(&self) -> Arc<dyn agentchat_platform_api::PanelHost> {
+        if self.caps.headless {
+            Arc::new(agentchat_platform_portable::NoPanel)
+        } else {
+            Arc::new(panel::GtkPanelHost::new(
+                self.brand,
+                true,
+                self.paths.cache_dir(),
+            ))
+        }
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    fn panel_host(&self) -> Arc<dyn agentchat_platform_api::PanelHost> {
+        Arc::new(agentchat_platform_portable::NoPanel)
     }
 
     #[cfg(feature = "desktop")]
@@ -351,6 +375,33 @@ mod tests {
     fn factories_build() {
         assert!(daemon_platform(&Brand::CURRENT).is_ok());
         assert!(shell_platform(&Brand::CURRENT).is_ok());
+    }
+
+    #[test]
+    fn headless_shell_gets_no_panel() {
+        let shell = LinuxPlatform::new(&Brand::CURRENT)
+            .unwrap()
+            .with_capabilities(capabilities(&SessionEnv::default()))
+            .shell()
+            .unwrap();
+        assert!(!shell.panel.available());
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn graphical_shell_gets_the_gtk_panel() {
+        let shell = LinuxPlatform::new(&Brand::CURRENT)
+            .unwrap()
+            .with_capabilities(capabilities(&SessionEnv {
+                current_desktop: Some("Hyprland".into()),
+                wayland_display: Some("wayland-1".into()),
+                x11_display: None,
+                session_bus: true,
+            }))
+            .shell()
+            .unwrap();
+        // Not started yet, so it reports the graphical session it was built for.
+        assert!(shell.panel.available());
     }
 
     #[tokio::test]

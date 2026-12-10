@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! `agentchat-tray`: the desktop shell process. It is a pure IPC view client of `agentchatd`
-//! (Law L5): `crates/shell` renders snapshots through the OS tray and notifier selected in
-//! `platform_select.rs`, the only OS-aware file in this crate.
+//! (Law L5): `crates/shell` renders snapshots through the OS tray, the native desktop panel
+//! (`PanelHost`: GTK4 layer-shell on Linux, `NoPanel` elsewhere), and the notifier selected in
+//! `platform_select.rs`, the only OS-aware file in this crate. No GTK call lives here.
 
 mod platform_select;
 
@@ -44,7 +45,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
 
 const USAGE: &str = "agentchat-tray [--ui-bridge] [--endpoint <daemon endpoint>] [--conformance]\n\
   --ui-bridge    serve snapshots to local web views on 127.0.0.1 (details in <runtime>/ui-bridge.json)\n\
-  --conformance  check the desktop tray and notifications on this session, then exit";
+  --conformance  check the desktop tray and notifications on this session, then exit\n\
+  Left-click the tray icon for the panel; right-click for the fallback menu.";
 
 fn bridge_config(platform: &ShellPlatform) -> Result<ShellConfig, String> {
     let mut token = [0u8; 32];
@@ -60,6 +62,14 @@ fn bridge_config(platform: &ShellPlatform) -> Result<ShellConfig, String> {
         bridge_sink: Some(sink),
         ..ShellConfig::default()
     })
+}
+
+fn panel_status(available: bool) -> &'static str {
+    if available {
+        "native panel available"
+    } else {
+        "no native panel; notifications and web portal"
+    }
 }
 
 /// `ui-bridge.json` contents (hand-rolled: the tray has no JSON dependency of its own).
@@ -85,7 +95,11 @@ async fn run(args: Args) -> Result<(), String> {
     let platform = platform_select::select_shell_platform(&brand).map_err(|e| e.to_string())?;
     if args.conformance {
         conformance(&platform).await?;
-        println!("desktop conformance OK ({:?})", platform.caps.desktop);
+        println!(
+            "desktop conformance OK ({:?}, {})",
+            platform.caps.desktop,
+            panel_status(platform.panel.available())
+        );
         return Ok(());
     }
     let bridge_file = args
@@ -165,6 +179,14 @@ mod tests {
         assert!(parse_args(["--endpoint".to_string()]).is_err());
         assert!(parse_args(["--bogus".to_string()]).is_err());
         assert!(parse_args(["--help".to_string()]).unwrap().help);
+    }
+
+    #[test]
+    fn usage_and_panel_status_are_plain() {
+        assert!(USAGE.contains("Left-click the tray icon for the panel"));
+        assert_eq!(panel_status(true), "native panel available");
+        assert!(panel_status(false).contains("web portal"));
+        assert!(!USAGE.contains('\u{2014}'));
     }
 
     #[test]

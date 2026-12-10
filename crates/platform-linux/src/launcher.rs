@@ -1,6 +1,10 @@
-//! Opens review/setup surfaces in a floating terminal through a data-driven launcher table:
-//! Omarchy's presentation terminal, then `xdg-terminal-exec`, then `$TERMINAL -e`.
-//! One-time popup tokens travel through a `0600` runtime file, never argv.
+//! Opens surfaces for the desktop shell.
+//!
+//! Web URLs (http/https only) open through `xdg-open`. Approvals never open a terminal: on the
+//! desktop they live in the native GTK panel (`crate::panel`), so `SurfaceRequest::Approval` is
+//! refused here. `Setup` and `Sessions` keep a data-driven terminal fallback (Omarchy's
+//! presentation terminal, then `xdg-terminal-exec`, then `$TERMINAL -e`) used only when no
+//! panel or web portal is available.
 
 use std::sync::Arc;
 
@@ -102,15 +106,7 @@ impl TerminalLauncher {
         match request {
             SurfaceRequest::Setup => args.push("setup".into()),
             SurfaceRequest::Sessions => args.push("sessions".into()),
-            SurfaceRequest::Approval { hold, token_path } => {
-                args.extend([
-                    "review".into(),
-                    hold.to_string(),
-                    "--token-file".into(),
-                    token_path.to_string_lossy().into_owned(),
-                ]);
-            }
-            SurfaceRequest::Web { .. } => return None,
+            SurfaceRequest::Approval { .. } | SurfaceRequest::Web { .. } => return None,
         }
         args.extend(["--title".into(), review_title(&self.brand)]);
         Some(args)
@@ -152,6 +148,11 @@ impl SurfaceLauncher for TerminalLauncher {
                 .spawn("xdg-open", std::slice::from_ref(url))
                 .await;
         }
+        if let SurfaceRequest::Approval { .. } = &request {
+            return Err(PlatformError::Unsupported(
+                "approvals open in the desktop panel, never a terminal".into(),
+            ));
+        }
         let Some(command) = self.cli_args(&request) else {
             return Err(PlatformError::Unsupported("unknown surface".into()));
         };
@@ -191,18 +192,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prefers_omarchy_floating_terminal_and_keeps_token_off_argv() {
+    async fn approvals_never_launch_a_terminal() {
+        let (l, runner) = launcher(&[
+            "omarchy-launch-floating-terminal-with-presentation",
+            "xdg-terminal-exec",
+            "alacritty",
+        ]);
+        let err = l
+            .open(SurfaceRequest::Approval {
+                hold: "hd_01M9D0FWM0040G2081040G2081".parse().unwrap(),
+                token_path: "/run/user/1/agent-chat/popup-1.token".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PlatformError::Unsupported(_)));
+        assert!(runner.calls().is_empty(), "nothing was spawned");
+    }
+
+    #[tokio::test]
+    async fn setup_fallback_prefers_omarchy_floating_terminal_with_quoted_args() {
         let (l, runner) = launcher(&[
             "omarchy-launch-floating-terminal-with-presentation",
             "xdg-terminal-exec",
         ]);
-        let hold = "hd_01M9D0FWM0040G2081040G2081";
-        l.open(SurfaceRequest::Approval {
-            hold: hold.parse().unwrap(),
-            token_path: "/run/user/1/agent-chat/popup-1.token".into(),
-        })
-        .await
-        .unwrap();
+        l.open(SurfaceRequest::Setup).await.unwrap();
         let (program, args, detached) = runner.calls()[0].clone();
         assert!(detached);
         assert_eq!(
@@ -210,12 +223,7 @@ mod tests {
             "omarchy-launch-floating-terminal-with-presentation"
         );
         assert_eq!(args.len(), 1);
-        assert_eq!(
-            args[0],
-            format!(
-                "'agentchat' 'review' '{hold}' '--token-file' '/run/user/1/agent-chat/popup-1.token' '--title' 'Agent Chat review'"
-            )
-        );
+        assert_eq!(args[0], "'agentchat' 'setup' '--title' 'Agent Chat review'");
     }
 
     #[tokio::test]

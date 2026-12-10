@@ -1,26 +1,44 @@
 //! Pure projection of a presenter `TrayView` into a platform `TrayModel` plus the table that maps
-//! each menu id back to what a click means. No copy is invented here: every label comes from the
-//! snapshot or from `agentchat_presenter::copy`.
+//! each menu id back to what a click means.
+//!
+//! With the native desktop panel, a left click opens the popover and the right-click menu is a
+//! crisp four-item fallback (`Open panel`, `Pause / Resume sharing`, `Open Web Portal`, quit).
+//! Without a panel (headless hosts or GTK unavailable) the menu keeps the full request,
+//! setting, and session submenus. Labels come from the snapshot, `agentchat_presenter::copy`,
+//! or the four fallback-menu constants below.
 
 use std::collections::BTreeMap;
 
 use agentchat_brand::Brand;
 use agentchat_platform_api::{TrayIcon, TrayMenuItem, TrayModel};
 use agentchat_presenter::copy;
-use agentchat_viewmodel::{ActionToken, ApprovalCard, Screen, Tone, TrayView, ViewIntent};
+use agentchat_viewmodel::{ActionToken, ApprovalCard, Tone, TrayView, ViewIntent};
 
 /// Cards shown directly in the tray menu (the rest are one click away in the review view).
 pub const MAX_MENU_CARDS: usize = 5;
 /// Menu id of the quit item.
 pub const QUIT_ID: &str = "quit";
+/// Menu id of the fallback menu's "Open panel" item.
+pub const OPEN_PANEL_ID: &str = "panel";
+/// Menu id of the fallback menu's pause toggle.
+pub const PAUSE_ID: &str = "pause";
+/// Menu id of the fallback menu's web portal item.
+pub const WEB_ID: &str = "web";
+
+pub const MENU_OPEN_PANEL: &str = "Open panel";
+pub const MENU_PAUSE: &str = "Pause sharing";
+pub const MENU_RESUME: &str = "Resume sharing";
+pub const MENU_OPEN_WEB: &str = "Open Web Portal";
 
 /// What a menu click does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuTarget {
     /// Send this intent to the daemon (`view.dispatch`).
     Dispatch(ViewIntent),
-    /// Open the review surface for a held request.
+    /// Show a held request: the floating decision card, or the web portal without a panel.
     Review(ApprovalCard),
+    /// Open the native popover.
+    OpenPanel,
     /// Stop the tray process.
     Quit,
 }
@@ -29,6 +47,7 @@ pub enum MenuTarget {
 pub fn tray_icon(tone: Tone) -> TrayIcon {
     match tone {
         Tone::Idle => TrayIcon::Idle,
+        Tone::Active => TrayIcon::Active,
         Tone::NeedsAttention => TrayIcon::NeedsYou,
         Tone::Paused => TrayIcon::Paused,
         Tone::Offline => TrayIcon::Offline,
@@ -42,9 +61,60 @@ fn token_intent(token: &ActionToken) -> MenuTarget {
     })
 }
 
-/// Builds the tray menu for `view`.
+/// Builds the tray menu for `view`: the minimal fallback menu when the desktop panel is
+/// available, the full menu otherwise.
 #[must_use]
-pub fn project(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
+pub fn project(view: &TrayView, panel: bool) -> (TrayModel, BTreeMap<String, MenuTarget>) {
+    if panel { minimal(view) } else { full(view) }
+}
+
+/// The right-click fallback menu next to the native popover.
+#[must_use]
+pub fn minimal(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
+    let mut targets = BTreeMap::new();
+    targets.insert(OPEN_PANEL_ID.to_string(), MenuTarget::OpenPanel);
+    targets.insert(
+        PAUSE_ID.to_string(),
+        MenuTarget::Dispatch(ViewIntent::SetPaused {
+            paused: !view.paused,
+        }),
+    );
+    targets.insert(
+        WEB_ID.to_string(),
+        MenuTarget::Dispatch(ViewIntent::OpenWeb {
+            path: "/".to_string(),
+        }),
+    );
+    targets.insert(QUIT_ID.to_string(), MenuTarget::Quit);
+    let action = |id: &str, label: &str| TrayMenuItem::Action {
+        id: id.to_string(),
+        label: label.to_string(),
+        enabled: true,
+    };
+    let items = vec![
+        TrayMenuItem::Header {
+            label: view.headline.clone(),
+        },
+        TrayMenuItem::Separator,
+        action(OPEN_PANEL_ID, MENU_OPEN_PANEL),
+        action(PAUSE_ID, if view.paused { MENU_RESUME } else { MENU_PAUSE }),
+        action(WEB_ID, MENU_OPEN_WEB),
+        TrayMenuItem::Separator,
+        action(QUIT_ID, copy::MENU_QUIT),
+    ];
+    (
+        TrayModel {
+            icon: tray_icon(view.tone),
+            tooltip: view.headline.clone(),
+            items,
+        },
+        targets,
+    )
+}
+
+/// The full menu used when no desktop panel is available.
+#[must_use]
+pub fn full(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
     let mut targets = BTreeMap::new();
     let mut items = vec![TrayMenuItem::Header {
         label: view.headline.clone(),
@@ -209,11 +279,90 @@ pub fn placeholder(brand: &Brand, reachable: bool) -> (TrayModel, BTreeMap<Strin
     )
 }
 
-/// The screen a plain left click opens.
-#[must_use]
-pub fn activation_screen(view: Option<&TrayView>) -> Screen {
-    match view {
-        Some(v) if !v.waiting.is_empty() => Screen::Approvals,
-        _ => Screen::Sessions,
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests fail loudly")]
+
+    use agentchat_viewmodel::ConnectionState;
+
+    use super::*;
+
+    fn view(paused: bool, tone: Tone) -> TrayView {
+        TrayView {
+            headline: "Agent Chat is ready".into(),
+            tone,
+            waiting: Vec::new(),
+            sessions: Vec::new(),
+            paused,
+            connection: ConnectionState::Connected,
+            setting_requests: Vec::new(),
+            actions: Vec::new(),
+            active_turn: None,
+            allow_own_computer_actions: false,
+        }
+    }
+
+    fn labels(model: &TrayModel) -> Vec<String> {
+        model
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                TrayMenuItem::Header { label } | TrayMenuItem::Action { label, .. } => {
+                    Some(label.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn panel_hosts_get_a_crisp_four_item_fallback_menu() {
+        let (model, targets) = project(&view(false, Tone::Active), true);
+        assert_eq!(model.icon, TrayIcon::Active);
+        assert_eq!(
+            labels(&model),
+            [
+                "Agent Chat is ready",
+                "Open panel",
+                "Pause sharing",
+                "Open Web Portal",
+                copy::MENU_QUIT
+            ]
+        );
+        assert_eq!(targets[OPEN_PANEL_ID], MenuTarget::OpenPanel);
+        assert_eq!(
+            targets[PAUSE_ID],
+            MenuTarget::Dispatch(ViewIntent::SetPaused { paused: true })
+        );
+        assert_eq!(
+            targets[WEB_ID],
+            MenuTarget::Dispatch(ViewIntent::OpenWeb { path: "/".into() })
+        );
+        assert_eq!(targets[QUIT_ID], MenuTarget::Quit);
+        assert_eq!(targets.len(), 4);
+
+        let (paused, targets) = project(&view(true, Tone::Paused), true);
+        assert!(labels(&paused).contains(&"Resume sharing".to_string()));
+        assert_eq!(
+            targets[PAUSE_ID],
+            MenuTarget::Dispatch(ViewIntent::SetPaused { paused: false })
+        );
+    }
+
+    #[test]
+    fn every_tone_maps_to_an_icon() {
+        for (tone, icon) in [
+            (Tone::Idle, TrayIcon::Idle),
+            (Tone::Active, TrayIcon::Active),
+            (Tone::NeedsAttention, TrayIcon::NeedsYou),
+            (Tone::Paused, TrayIcon::Paused),
+            (Tone::Offline, TrayIcon::Offline),
+            (Tone::Problem, TrayIcon::Problem),
+        ] {
+            assert_eq!(tray_icon(tone), icon);
+        }
+        for label in [MENU_OPEN_PANEL, MENU_PAUSE, MENU_RESUME, MENU_OPEN_WEB] {
+            assert!(!label.contains('\u{2014}'));
+        }
     }
 }

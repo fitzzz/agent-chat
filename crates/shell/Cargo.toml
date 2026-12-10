@@ -17,6 +17,7 @@ agentchat-brand.workspace = true
 agentchat-ipc-contract.workspace = true
 agentchat-platform-api.workspace = true
 agentchat-presenter.workspace = true
+agentchat-protocol.workspace = true
 agentchat-viewmodel.workspace = true
 axum.workspace = true
 serde.workspace = true
@@ -27,6 +28,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+agentchat-policy.workspace = true
 agentchat-testkit.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

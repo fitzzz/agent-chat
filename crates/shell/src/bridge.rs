@@ -312,4 +312,27 @@ mod tests {
         assert!(!TRAY_UI_HTML.contains("chat.acme.laravel.cloud"));
         assert!(TRAY_UI_CSS.contains(".decline-right"));
     }
+
+    #[test]
+    fn tray_ui_renders_live_turns_action_previews_and_both_dials() {
+        assert!(TRAY_UI_HTML.contains("id=\"tray-live\""));
+        assert!(TRAY_UI_HTML.contains("id=\"tray-sessions\""));
+        for needle in [
+            "active_turn",
+            "stop_active_turn",
+            "action_request",
+            "command_preview",
+            "wait_deadline_ms",
+            "set_answering_mode",
+            "set_session_action_policy",
+            "Questions go to",
+            "Actions without asking",
+            "My open agent",
+            "Everyone connected here",
+        ] {
+            assert!(TRAY_UI_JS.contains(needle), "{needle}");
+        }
+        assert!(TRAY_UI_CSS.contains(".live-strip"));
+        assert!(!TRAY_UI_JS.contains("Geist"));
+    }
 }

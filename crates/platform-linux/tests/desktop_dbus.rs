@@ -391,18 +391,16 @@ async fn mock_bus_session() {
             id: "approve".into()
         }
     );
-    // Tray exports ItemIsMenu=true (MenuOnlyStatusNotifierItem) so left-click opens the menu
-    // directly instead of triggering Activate.
+    // Left-click toggles the native GTK popover: ItemIsMenu=false and Activate emits
+    // `TrayEvent::Activated`; right-click still opens the fallback menu above.
     assert!(
-        sni.get_property::<bool>("ItemIsMenu").await.unwrap(),
-        "tray must advertise ItemIsMenu so left-click opens the menu"
+        !sni.get_property::<bool>("ItemIsMenu").await.unwrap(),
+        "tray must not advertise ItemIsMenu so left-click reaches Activate"
     );
-    assert!(
-        sni.call::<_, _, ()>("Activate", &(0i32, 0i32))
-            .await
-            .is_err(),
-        "menu-only tray must not expose Activate"
-    );
+    sni.call::<_, _, ()>("Activate", &(0i32, 0i32))
+        .await
+        .unwrap();
+    assert_eq!(recv(&mut tray_rx).await, TrayEvent::Activated);
     shell
         .tray
         .apply(TrayModel {
