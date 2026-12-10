@@ -103,6 +103,28 @@ fn jittered_delay(base_ms: u64, attempt: usize) -> Duration {
     Duration::from_millis(base_ms.saturating_add(jitter))
 }
 
+fn parse_wait_result(mut val: serde_json::Value) -> Result<WaitResult, serde_json::Error> {
+    match serde_json::from_value::<WaitResult>(val.clone()) {
+        Ok(res) => Ok(res),
+        Err(_) => {
+            if let Some(notices) = val
+                .get_mut("notices")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for notice in notices {
+                    if let Some(obj) = notice.as_object_mut()
+                        && let Some(kind) = obj.get("kind").cloned()
+                        && serde_json::from_value::<agentchat_policy::DoorbellKind>(kind).is_err()
+                    {
+                        obj.insert("kind".to_string(), json!("note_available"));
+                    }
+                }
+            }
+            serde_json::from_value(val)
+        }
+    }
+}
+
 fn enum_name<T: Serialize>(v: &T) -> String {
     serde_json::to_value(v)
         .ok()
@@ -186,7 +208,7 @@ impl WakeClient {
             () = cancel.cancelled() => Err(WaitLoopError::Cancelled),
             res = &mut wait_fut => {
                 let val = res.map_err(WaitLoopError::Daemon)?;
-                serde_json::from_value(val)
+                parse_wait_result(val)
                     .map_err(|e| WaitLoopError::Daemon(DaemonError::Protocol(e.to_string())))
             }
         }
@@ -253,7 +275,9 @@ impl WakeClient {
                     return Err(WaitLoopError::Cancelled);
                 }
                 Err(WaitLoopError::Daemon(
-                    err @ (DaemonError::Unsupported(_) | DaemonError::Rejected { .. }),
+                    err @ (DaemonError::Unsupported(_)
+                    | DaemonError::Rejected { .. }
+                    | DaemonError::Protocol(_)),
                 )) => {
                     return Err(WaitLoopError::Daemon(err));
                 }
@@ -389,4 +413,42 @@ pub fn spawn_channel_pump(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use agentchat_ipc_contract::WaitResult;
+    use agentchat_policy::DoorbellKind;
+    use serde_json::json;
+
+    use super::parse_wait_result;
+
+    #[test]
+    fn unknown_future_doorbell_kind_falls_back_to_note_available() {
+        let raw = json!({
+            "kind": "ready",
+            "delivery": "dlv_01M9GN5W27RNDNE43DV95STY6P",
+            "notices": [{
+                "kind": "future_notice_v99",
+                "ticket": "tk_01M9GN5W27RNDNE43DV95STY6P",
+                "text": "[agent-chat] Peer closed the session."
+            }],
+            "items": [],
+            "has_active_interest": false
+        });
+        let parsed = parse_wait_result(raw).expect("unknown doorbell kind must decode cleanly");
+        match parsed {
+            WaitResult::Ready {
+                notices,
+                has_active_interest,
+                ..
+            } => {
+                assert!(!has_active_interest);
+                assert_eq!(notices.len(), 1);
+                assert_eq!(notices[0].kind, DoorbellKind::NoteAvailable);
+                assert!(notices[0].text.contains("closed the session"));
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+    }
 }
