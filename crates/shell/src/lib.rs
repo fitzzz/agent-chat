@@ -279,7 +279,7 @@ impl Shell {
     async fn act(&self, target: MenuTarget, client: Option<&DaemonClient>) -> bool {
         match target {
             MenuTarget::Quit => return true,
-            MenuTarget::Review(card) => self.review(card, client).await,
+            MenuTarget::Review(card) => self.review(*card, client).await,
             MenuTarget::OpenPanel => self.panel_send(PanelCommand::ShowPopover).await,
             MenuTarget::Dispatch(intent) => {
                 if let Some(resp) = dispatch(client, intent).await {

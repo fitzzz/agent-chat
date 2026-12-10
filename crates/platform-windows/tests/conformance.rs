@@ -32,6 +32,6 @@ async fn windows_shell_has_no_native_panel_yet() {
         agentchat_platform_windows::shell_platform(&agentchat_brand::Brand::CURRENT).unwrap();
     assert!(!shell.panel.available());
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    assert!(shell.panel.start(tx).await.is_err());
+    assert!(shell.panel.start(tx).await.is_ok());
     assert!(shell.panel.stop().await.is_ok());
 }

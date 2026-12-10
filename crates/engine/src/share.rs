@@ -121,9 +121,9 @@ impl Engine {
         let endpoint_id = caller.endpoint.clone().ok_or_else(|| {
             EngineError::Forbidden("no calling session is bound to this connection".to_string())
         })?;
-        if self.active_lease(&endpoint_id).is_some() {
+        if self.active_lease(&endpoint_id).is_some() || self.confined_turn(&endpoint_id).is_some() {
             return Err(EngineError::Forbidden(
-                "share_session is blocked during a tainted turn".to_string(),
+                "share_session is blocked during a tainted or peer-triggered turn".to_string(),
             ));
         }
         let endpoint = self

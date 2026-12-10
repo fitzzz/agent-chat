@@ -79,6 +79,7 @@ fn cleared(id: &EnvelopeId) -> Cleared<OutboundMessage> {
             intent: Intent::Ask,
             text: "which field?".into(),
             refs: Vec::new(),
+            turn_budget: None,
         }),
     };
     match evaluate_outbound(body, &ctx, &scanner) {

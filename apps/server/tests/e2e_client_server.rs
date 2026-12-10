@@ -298,6 +298,8 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
             repo_root: None,
             shared_paths: vec![".".into()],
             stopped: false,
+            action_policy: None,
+            is_grantee: false,
         })
         .await
         .unwrap();
@@ -403,6 +405,7 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
         expires_at: Some(now.saturating_add_secs(3_600)),
         revoked: false,
         muted: false,
+        action_policy: None,
     };
     let parsed_ask_body: EnvelopeBody = serde_json::from_slice(opened_ask.body()).unwrap();
     let cleared_in = match evaluate_inbound(
@@ -421,6 +424,8 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
             thread_auto_turns: 0,
             identical_repeat_count: 0,
             repo_policy: None,
+            live_confinement_active: false,
+            act_grant: None,
         },
     ) {
         InboundVerdict::Deliver(d) => d,

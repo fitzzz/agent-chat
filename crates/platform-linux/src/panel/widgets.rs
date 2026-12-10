@@ -1,7 +1,6 @@
 //! GTK widget builders shared by the popover and the floating decision card. They only map the
 //! pure models in [`super::model`] onto widgets; every click is routed to [`super::ui`].
 
-use agentchat_protocol::HoldId;
 use gtk4::prelude::*;
 use gtk4::{Align, Orientation, glib, pango};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell as _};

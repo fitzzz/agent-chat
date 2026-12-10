@@ -168,7 +168,7 @@ fn frame_structured_items(value: &mut Value, items: &[InboxItem]) {
         .iter()
         .map(|item| {
             let intent = enum_name(&item.intent);
-            json!({
+            let mut obj = json!({
                 "ticket": item.ticket,
                 "thread": item.thread,
                 "from_display": neutralize(&item.from_display),
@@ -181,7 +181,13 @@ fn frame_structured_items(value: &mut Value, items: &[InboxItem]) {
                 ),
                 "received_at": item.received_at,
                 "untrusted": true,
-            })
+            });
+            if let Some(remaining) = item.turns_remaining
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("turns_remaining".into(), json!(remaining));
+            }
+            obj
         })
         .collect();
     obj.insert("items".into(), Value::Array(framed_items));

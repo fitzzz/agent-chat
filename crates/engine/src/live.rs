@@ -335,6 +335,27 @@ impl Engine {
             )
             .await?;
         self.state().allow_own_computer_actions = allow_own_computer_actions;
+        if !allow_own_computer_actions {
+            // Tightening immediately downgrades any active turn whose session inherits the
+            // account default back to ReadOnly.
+            let sessions = self
+                .inner
+                .store
+                .list_shared_sessions()
+                .await
+                .unwrap_or_default();
+            let mut st = self.state();
+            for turn in st.turns.values_mut() {
+                if let Some(sid) = &turn.session
+                    && sessions
+                        .iter()
+                        .find(|s| &s.id == sid)
+                        .is_some_and(|s| s.action_policy.is_none())
+                {
+                    turn.capability = ConfineCapability::ReadOnly;
+                }
+            }
+        }
         self.inner
             .views
             .emit(&DomainEvent::AccountActionPolicyChanged {

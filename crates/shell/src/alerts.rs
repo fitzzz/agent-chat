@@ -114,7 +114,7 @@ impl AlertTracker {
             ACTION_DECLINE => token_for(copy::CHOICE_DECLINE),
             ACTION_SHARED_FILES if !severe(card) => token_for(copy::CHOICE_SHARED_FILES),
             // "default" is what servers send for a click on the notification body.
-            ACTION_REVIEW | "default" => Some(MenuTarget::Review(card.clone())),
+            ACTION_REVIEW | "default" => Some(MenuTarget::Review(Box::new(card.clone()))),
             _ => None,
         }
     }

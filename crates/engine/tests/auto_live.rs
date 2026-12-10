@@ -1127,3 +1127,109 @@ async fn supervisor_exits_cleanly_on_sigterm_even_when_tasks_finish_first() {
             .contains("background loop exited unexpectedly")
     );
 }
+
+#[tokio::test]
+async fn server_sync_tightens_action_policies_immediately_and_never_widens() {
+    use agentchat_server_contract::{UserSettingsDto, web::ManagedSessionDto};
+
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    let bob = world.node("Bob").await;
+    share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let session = alice
+        .store
+        .list_shared_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| !s.is_grantee)
+        .unwrap();
+
+    // Server advertising ON / AllowEveryoneHere MUST NEVER widen local OFF / AskBeforeActions.
+    {
+        let mut st = world.team.lock();
+        st.user_settings = Some(UserSettingsDto {
+            default_answering_mode: AnsweringMode::LiveReadOnly,
+            allow_own_computer_actions: true,
+            notifications_enabled: true,
+            tray_count_enabled: true,
+            start_at_login: true,
+        });
+        st.server_sessions = Some(vec![ManagedSessionDto {
+            id: session.id.clone(),
+            device_id: alice.addr.device.clone(),
+            device_name: "Alice".into(),
+            title: session.title.clone(),
+            runs_in: session.runs_in.clone(),
+            answering_mode: AnsweringMode::LiveReadOnly,
+            wakes_by_itself: true,
+            active_grants: 1,
+            pending_widening_request: None,
+            action_policy: Some(ActionPolicy::AllowEveryoneHere),
+            effective_action_policy: ActionPolicy::AllowEveryoneHere,
+            role: "owner".into(),
+            pending_action_policy_request: None,
+        }]);
+    }
+    alice.engine.sync_server_sessions().await.unwrap();
+    assert_eq!(
+        alice.engine.account_action_policy(),
+        ActionPolicy::AskBeforeActions,
+        "server must never widen account-wide own-computer actions"
+    );
+    let stored = alice
+        .store
+        .get_shared_session(&session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.action_policy, None,
+        "server must never widen per-session action policy"
+    );
+
+    // Local human turns BOTH ON; then server tightens BOTH back down -> applies immediately.
+    alice
+        .engine
+        .set_account_action_policy(&Node::shell(), true, ChangeOrigin::Local)
+        .await
+        .unwrap();
+    alice
+        .engine
+        .set_session_action_policy(
+            &Node::shell(),
+            &session.id,
+            Some(ActionPolicy::AllowEveryoneHere),
+            ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+    {
+        let mut st = world.team.lock();
+        st.user_settings
+            .as_mut()
+            .unwrap()
+            .allow_own_computer_actions = false;
+        let row = &mut st.server_sessions.as_mut().unwrap()[0];
+        row.action_policy = Some(ActionPolicy::AskBeforeActions);
+        row.effective_action_policy = ActionPolicy::AskBeforeActions;
+    }
+    let applied = alice.engine.sync_server_sessions().await.unwrap();
+    assert!(applied >= 2);
+    assert_eq!(
+        alice.engine.account_action_policy(),
+        ActionPolicy::AskBeforeActions,
+        "web OFF must tighten local account policy immediately"
+    );
+    let stored = alice
+        .store
+        .get_shared_session(&session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.action_policy,
+        Some(ActionPolicy::AskBeforeActions),
+        "web session policy tightening must apply locally immediately"
+    );
+}

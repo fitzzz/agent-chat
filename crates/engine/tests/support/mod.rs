@@ -38,7 +38,7 @@ use agentchat_server_contract::{
     DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord, DirectoryParticipant,
     PeerPresence, PresenceUpdate, RedeemShareRequest, RedeemShareResponse, ServerInfo,
     SettingRequestDto, ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto,
-    UpdateDeviceKeysRequest,
+    UpdateDeviceKeysRequest, UserSettingsDto,
 };
 use agentchat_testkit::{
     FakeClock, FakeSecretStore, InMemoryStore, SeededEntropy, SimLink, SimNet,
@@ -63,6 +63,7 @@ pub struct DirState {
     pub acks: Vec<(String, bool)>,
     pub activity: Vec<ActivityEventDto>,
     pub server_sessions: Option<Vec<ManagedSessionDto>>,
+    pub user_settings: Option<UserSettingsDto>,
     pub fail_get_share_404: bool,
     pub fail_devices_network: bool,
     pub fail_update_keys: bool,
@@ -518,6 +519,20 @@ impl Directory for NodeDirectory {
         Box::pin(async move {
             self.team.lock().credentials_cleared += 1;
             Ok(())
+        })
+    }
+    fn fetch_user_settings<'a, 'b>(
+        &'a self,
+    ) -> BoxFuture<'b, Result<UserSettingsDto, DirectoryError>>
+    where
+        'a: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            match self.team.lock().user_settings.clone() {
+                Some(settings) => Ok(settings),
+                None => Err(DirectoryError::NotImplemented("fetch_user_settings")),
+            }
         })
     }
 }

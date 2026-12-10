@@ -114,6 +114,8 @@ pub fn cleared(from: &str, thread: &str) -> (Cleared<Doorbell>, Cleared<QuietNot
         thread_auto_turns: 0,
         identical_repeat_count: 0,
         repo_policy: None,
+        live_confinement_active: false,
+        act_grant: None,
     };
     let InboundVerdict::Deliver(delivery) = evaluate_inbound(&opened, &body, &ctx) else {
         panic!("reply with matching ticket must be delivered");

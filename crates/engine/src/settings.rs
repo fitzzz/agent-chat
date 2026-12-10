@@ -359,23 +359,40 @@ impl Engine {
             self.persist_dirty_session_modes().await;
         }
 
+        let system = Caller::human(ClientKind::Shell);
+        let mut applied = 0usize;
+
+        // 2b. Sync account-wide tightening from the server (Law L8: OFF applies at once;
+        //     ON is NEVER pulled automatically without a local confirmation on this device).
+        if self.state().allow_own_computer_actions
+            && let Ok(user_settings) = self.inner.directory.fetch_user_settings().await
+            && !user_settings.allow_own_computer_actions
+            && self
+                .set_account_action_policy(&system, false, ChangeOrigin::Web)
+                .await
+                .is_ok()
+        {
+            applied += 1;
+        }
+
         // 3. Snapshot local sessions & in-flight creations BEFORE calling `list_sessions()` so a
         //    brand-new share created concurrently is never misclassified as stopped on the server.
         let local_sessions = self.inner.store.list_shared_sessions().await?;
         let creating_before = self.state().creating_sessions.clone();
         let server_sessions = match self.inner.directory.list_sessions().await {
             Ok(list) => list,
-            Err(DirectoryError::NotImplemented(_)) => return Ok(0),
+            Err(DirectoryError::NotImplemented(_)) => return Ok(applied),
             Err(err) => return Err(err.into()),
         };
         let my_device = self.me().device;
-        let server_map: BTreeMap<SharedSessionId, AnsweringMode> = server_sessions
+        let server_map: BTreeMap<
+            SharedSessionId,
+            (AnsweringMode, Option<agentchat_protocol::ActionPolicy>),
+        > = server_sessions
             .into_iter()
             .filter(|s| s.device_id == my_device)
-            .map(|s| (s.id, s.answering_mode))
+            .map(|s| (s.id, (s.answering_mode, s.action_policy)))
             .collect();
-        let system = Caller::human(ClientKind::Shell);
-        let mut applied = 0usize;
         for local in local_sessions {
             if local.stopped
                 || creating_before.contains(&local.id)
@@ -387,7 +404,7 @@ impl Engine {
                 // Grantee-side paired sessions are registered best effort; a server that does
                 // not list them must never stop a working peer-to-peer tunnel.
                 None if local.is_grantee => {}
-                Some(&server_mode) => {
+                Some(&(server_mode, server_action_policy)) => {
                     let has_unflushed_local_mode =
                         self.state().dirty_session_modes.contains_key(&local.id);
                     if !has_unflushed_local_mode
@@ -398,6 +415,24 @@ impl Engine {
                             .is_ok()
                     {
                         applied += 1;
+                    }
+                    if server_action_policy != local.action_policy {
+                        let before = self.effective_action_policy(&local);
+                        let after =
+                            server_action_policy.unwrap_or_else(|| self.account_action_policy());
+                        if after <= before
+                            && self
+                                .set_session_action_policy(
+                                    &system,
+                                    &local.id,
+                                    server_action_policy,
+                                    ChangeOrigin::Web,
+                                )
+                                .await
+                                .is_ok()
+                        {
+                            applied += 1;
+                        }
                     }
                 }
                 None => {

@@ -20,7 +20,12 @@ export type ActionPolicy = "ask_before_actions" | "allow_own_computers" | "allow
 
 export type Provenance = { answered_by: AnsweredBy, mode: AnsweringMode | null, as_of: Timestamp, needs_owner: boolean, redactions: number, binding_generation: number, sources?: Array<ContentRef>, };
 
-export type Request = { intent: Intent, text: string, refs?: Array<ContentRef>, turn_budget?: number | null, };
+export type Request = { intent: Intent, text: string, refs?: Array<ContentRef>, 
+/**
+ * Optional human-stated turn budget for this thread ("you have up to 15 turns"), clamped
+ * by the receiver to `Limits::max_auto_round_trips_per_thread` (AUTO-LIVE-001).
+ */
+turn_budget?: number | null, };
 
 export type Reply = { text: string, refs?: Array<ContentRef>, provenance: Provenance, };
 
@@ -44,6 +49,14 @@ export type HoldReason = "intent_requires_owner" | "sensitive_content" | "needs_
 
 export type OwnerDecision = "approve_live" | "approve_side_helper" | "approve_shared_files" | "send_edited_reply" | "decline" | "allow_action_once" | "allow_action_for_turn" | "allow_action_for_session";
 
+export type DoorbellKind = "reply_ready" | "approved_request" | "note_available" | "live_question" | "action_approved";
+
+export type HarnessKind = "agy" | "claude" | "codex";
+
+export type ConfinePhase = "answering" | "cooling";
+
+export type ConfineCapability = "read_only" | "workspace_actions";
+
 export type ActionToken = string;
 
 export type Screen = "tray" | "setup" | "sessions" | "approvals" | "activity";
@@ -58,13 +71,21 @@ export type ActionButton = { label: string, style: ActionStyle, token: ActionTok
 
 export type RiskChip = { label: string, severe: boolean, };
 
-export type ActionRequestView = { verb: string, summary: string, target?: string | null, command_preview?: string | null, wait_deadline_ms?: Timestamp | null, };
+export type ActionRequestView = { verb: string, summary: string, target?: string | null, command_preview?: string | null, 
+/**
+ * When a live hook is waiting (Wait-or-Park), the moment it stops waiting.
+ */
+wait_deadline_ms?: Timestamp | null, };
 
 export type ActiveTurnBanner = { session: SharedSessionId, peer_display: string, read_only: boolean, started_at: Timestamp, };
 
 export type ApprovalCard = { hold: HoldId, from_display: string, from_verified: boolean, session_title: string, intent: Intent, why_held: HoldReason, text: string, risk_chips?: Array<RiskChip>, draft?: string | null, choices: Array<ActionButton>, received_at: Timestamp, peer_device?: string | null, action_request?: ActionRequestView | null, };
 
-export type SharedState = { session: SharedSessionId, mode: AnsweringMode, share_url?: string | null, active_grants: number, action_policy: ActionPolicy | null, effective_action_policy: ActionPolicy, connected_peers: Array<string>, is_grantee: boolean, };
+export type SharedState = { session: SharedSessionId, mode: AnsweringMode, share_url?: string | null, active_grants: number, action_policy: ActionPolicy | null, effective_action_policy: ActionPolicy, 
+/**
+ * Plain-English connected peers (`"Fitz · office-pc"`), never raw identifiers.
+ */
+connected_peers: Array<string>, is_grantee: boolean, };
 
 export type SessionRow = { key: string, title: string, runs_in: string, shared?: SharedState | null, wakes_by_itself: boolean, };
 
@@ -126,7 +147,11 @@ export type DashboardPage = { user_handle: string, user_name: string, active_ses
 
 export type PeoplePage = { participants: Array<DirectoryParticipant>, current_user_handle: string, shared_sessions_by_peer: { [key in string]: Array<string> }, own_shared_session_count: number, server_url: string, };
 
-export type ManagedSessionDto = { id: SharedSessionId, device_id: DeviceId, device_name: string, title: string, runs_in: string, answering_mode: AnsweringMode, wakes_by_itself: boolean, active_grants: number, pending_widening_request: SettingRequestDto | null, action_policy?: ActionPolicy | null, effective_action_policy: ActionPolicy, role: string, pending_action_policy_request?: SettingRequestDto | null, };
+export type ManagedSessionDto = { id: SharedSessionId, device_id: DeviceId, device_name: string, title: string, runs_in: string, answering_mode: AnsweringMode, wakes_by_itself: boolean, active_grants: number, pending_widening_request: SettingRequestDto | null, action_policy?: ActionPolicy | null, effective_action_policy: ActionPolicy, 
+/**
+ * `"owner"` or `"grantee"`.
+ */
+role: string, pending_action_policy_request?: SettingRequestDto | null, };
 
 export type SessionsPage = { sessions: Array<ManagedSessionDto>, user_name: string, session_meta: { [key in string]: SessionWebMetaDto }, server_url: string, };
 

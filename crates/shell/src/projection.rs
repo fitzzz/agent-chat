@@ -36,7 +36,7 @@ pub enum MenuTarget {
     /// Send this intent to the daemon (`view.dispatch`).
     Dispatch(ViewIntent),
     /// Show a held request: the floating decision card, or the web portal without a panel.
-    Review(ApprovalCard),
+    Review(Box<ApprovalCard>),
     /// Open the native popover.
     OpenPanel,
     /// Stop the tray process.
@@ -134,7 +134,10 @@ pub fn full(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
                 });
             }
             let review_id = format!("card:{i}:review");
-            targets.insert(review_id.clone(), MenuTarget::Review(card.clone()));
+            targets.insert(
+                review_id.clone(),
+                MenuTarget::Review(Box::new(card.clone())),
+            );
             sub.push(TrayMenuItem::Separator);
             sub.push(TrayMenuItem::Action {
                 id: review_id,
