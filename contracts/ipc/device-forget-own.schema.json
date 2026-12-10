@@ -1,0 +1,20 @@
+{
+  "$defs": {
+    "DeviceId": {
+      "description": "Device identifier (`dv_<ULID>`).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`device.forget_own` (local human surfaces / CLI only; tightens freely, never MCP/Hook).",
+  "properties": {
+    "device": {
+      "$ref": "#/$defs/DeviceId"
+    }
+  },
+  "required": [
+    "device"
+  ],
+  "title": "DeviceForgetOwnParams",
+  "type": "object"
+}

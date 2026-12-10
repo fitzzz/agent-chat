@@ -55,6 +55,8 @@ fn generate_ts_contracts() -> String {
         agentchat_policy::HoldReason::decl(&cfg),
         agentchat_policy::OwnerDecision::decl(&cfg),
         agentchat_policy::DoorbellKind::decl(&cfg),
+        agentchat_policy::PeerOrigin::decl(&cfg),
+        agentchat_policy::InboxItemKind::decl(&cfg),
         agentchat_policy::confine::HarnessKind::decl(&cfg),
         agentchat_policy::confine::ConfinePhase::decl(&cfg),
         agentchat_policy::confine::ConfineCapability::decl(&cfg),
@@ -190,6 +192,18 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
             serde_json::to_value(schema_for!(
                 agentchat_ipc_contract::AccountSetActionPolicyParams
             ))?,
+        ),
+        (
+            "contracts/ipc/device-confirm-own.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::DeviceConfirmOwnParams))?,
+        ),
+        (
+            "contracts/ipc/device-forget-own.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::DeviceForgetOwnParams))?,
+        ),
+        (
+            "contracts/ipc/device-list-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::DeviceListResult))?,
         ),
         (
             "contracts/server/connect-grant.schema.json",

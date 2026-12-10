@@ -86,7 +86,7 @@ pub const QUESTION_OPTIONS: [AnsweringMode; 4] = [
 #[must_use]
 pub fn question_label(mode: AnsweringMode) -> &'static str {
     match mode {
-        AnsweringMode::LiveReadOnly => "My open agent",
+        AnsweringMode::LiveReadOnly => "Auto-reply",
         AnsweringMode::ReadOnlySideHelper => "Read-only helper",
         AnsweringMode::SharedContextOnly => "Shared files only",
         AnsweringMode::AskMeFirst => "Ask me first",

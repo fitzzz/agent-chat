@@ -156,7 +156,7 @@ export function describeMode(mode) {
     case 'read_only_side_helper':
       return 'Answers with a read-only side helper';
     case 'live_read_only':
-      return 'My open agent (harness permissions)';
+      return 'Auto-reply (harness permissions)';
     default:
       return 'Unknown';
   }

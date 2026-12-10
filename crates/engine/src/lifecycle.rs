@@ -61,6 +61,9 @@ impl Engine {
                 report.uncertain_rings += 1;
             }
         }
+        self.load_own_devices().await;
+        self.load_local_pairs().await;
+        self.load_local_task_bridges().await;
         let before = self.state().holds.len();
         report.tampered_holds = self.restore_holds().await;
         report.restored_holds = self.state().holds.len().saturating_sub(before);
@@ -108,6 +111,7 @@ impl Engine {
                 }));
         }
         report.resumed_envelopes = self.resume_pending_inbox().await;
+        report.resumed_envelopes += self.resume_pending_loopback().await;
         report.resent_envelopes = self.retry_outbox().await;
         if self.inner.identity.rotated || self.inner.identity.keys_unpublished() {
             self.publish_device_keys().await;
@@ -225,6 +229,12 @@ impl Engine {
     /// to drive retries deterministically).
     pub async fn run_background_every(self, shutdown: CancellationToken, period: Duration) {
         let mut incoming = self.inner.link.incoming();
+        let mut loopback_rx = self
+            .inner
+            .local_loopback_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let mut changes = self.inner.endpoints.changes();
         let mut changes_open = true;
         let mut link_changes = self.inner.link.change_notices();
@@ -235,6 +245,15 @@ impl Engine {
             tokio::select! {
                 () = shutdown.cancelled() => break,
                 () = self.inner.shutdown.cancelled() => break,
+                env = async {
+                    match loopback_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if loopback_rx.is_some() => match env {
+                    Some(env) => { let _ = self.handle_local_loopback(env).await; }
+                    None => loopback_rx = None,
+                },
                 item = incoming.next() => match item {
                     Some(env) => { let _ = self.handle_incoming(env).await; }
                     None => break,
@@ -297,6 +316,13 @@ impl Engine {
                     }
                 }
             }
+        }
+        if let Some(rx) = loopback_rx {
+            *self
+                .inner
+                .local_loopback_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(rx);
         }
     }
 }

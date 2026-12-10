@@ -72,7 +72,7 @@ async fn share_link_fragment_redeem_pins_keys_mutually() {
         )
         .await
         .unwrap();
-    // AUTO-LIVE-001: new shares default to "My open agent" (LiveReadOnly).
+    // AUTO-LIVE-001: new shares default to "Auto-reply" (LiveReadOnly).
     assert_eq!(shared.mode, AnsweringMode::LiveReadOnly);
     assert!(shared.share_url.starts_with("https://chat.test/s/sh_"));
     let fragment = shared.share_url.split_once('#').unwrap().1;
@@ -244,9 +244,14 @@ async fn reply_without_waiter_rings_doorbell_with_zero_free_text() {
     let inbox = bob.engine.inbox(&bob.me_mcp(), &InboxParams::default());
     assert_eq!(inbox.items.len(), 1);
     assert!(
-        inbox.items[0]
+        !inbox.items[0]
             .framed_text
-            .contains("<untrusted_peer_message")
+            .contains("<untrusted_peer_message"),
+        "engine stores sanitized unframed text; MCP frames once"
+    );
+    assert_eq!(
+        inbox.items[0].item_kind,
+        Some(agentchat_policy::InboxItemKind::Reply)
     );
     assert!(inbox.items[0].framed_text.contains("event_id"));
 }

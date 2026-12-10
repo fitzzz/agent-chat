@@ -430,9 +430,12 @@ impl Engine {
         } else {
             AnsweredBy::SharedContext
         };
+        let wire_task = self
+            .bridge_receiver_to_asker(&d.body.task)
+            .unwrap_or_else(|| d.body.task.clone());
         let body = EnvelopeBody {
             thread: d.body.thread.clone(),
-            task: d.body.task.clone(),
+            task: wire_task,
             seq: d.body.seq.saturating_add(1),
             hops: 0,
             target: d.body.target.clone(),
@@ -453,6 +456,7 @@ impl Engine {
         };
         match self.send_body(&d.from, &d.grant, body, false).await {
             Ok(SendOutcome::Sent { redactions, .. }) => {
+                self.remove_local_task_bridge(&d.body.task).await;
                 let _ = self
                     .inner
                     .store
@@ -529,6 +533,9 @@ impl Engine {
                     framed_text: rendered,
                     received_at: self.now(),
                     turns_remaining: None,
+                    source: agentchat_policy::PeerOrigin::Peer,
+                    from_device: None,
+                    item_kind: Some(agentchat_policy::InboxItemKind::DaemonNotice),
                 },
                 is_note: true,
                 lease: None,
@@ -537,6 +544,8 @@ impl Engine {
                 live_capability: None,
                 peer: None,
                 session_closed_title: None,
+                origin_evidence: None,
+                peer_route_grant: None,
             });
             self.persist_inbox().await;
         }

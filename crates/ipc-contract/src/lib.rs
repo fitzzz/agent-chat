@@ -11,10 +11,10 @@
 
 use std::collections::BTreeMap;
 
-use agentchat_policy::{DoorbellKind, OwnerDecision};
+use agentchat_policy::{DoorbellKind, InboxItemKind, OwnerDecision, PeerOrigin};
 use agentchat_protocol::{
-    ActionPolicy, AnsweringMode, ContentRef, HoldId, Intent, ParticipantId, Provenance, ReasonCode,
-    SharedSessionId, TaskId, TaskState, ThreadId, Timestamp,
+    ActionPolicy, AnsweringMode, ContentRef, DeviceId, HoldId, Intent, ParticipantId, Provenance,
+    ReasonCode, SharedSessionId, TaskId, TaskState, ThreadId, Timestamp,
 };
 use agentchat_viewmodel::{Screen, ViewIntent, ViewSnapshot};
 use schemars::JsonSchema;
@@ -101,6 +101,12 @@ pub enum IpcMethod {
     AccountSetActionPolicy,
     #[serde(rename = "mcp.close_session")]
     McpCloseSession,
+    #[serde(rename = "device.list")]
+    DeviceList,
+    #[serde(rename = "device.confirm_own")]
+    DeviceConfirmOwn,
+    #[serde(rename = "device.forget_own")]
+    DeviceForgetOwn,
 }
 
 /// Pure Law L9 capability check matching PLAN.md §4.7.
@@ -158,6 +164,19 @@ pub const fn method_allowed(client: ClientKind, method: IpcMethod, is_tty: bool)
             ClientKind::Cli => is_tty,
             ClientKind::McpShim | ClientKind::Hook => false,
         },
+        IpcMethod::DeviceList => matches!(
+            client,
+            ClientKind::Cli | ClientKind::Shell | ClientKind::View | ClientKind::Popup
+        ),
+        IpcMethod::DeviceConfirmOwn => match client {
+            ClientKind::Shell | ClientKind::View | ClientKind::Popup => true,
+            ClientKind::Cli => is_tty,
+            ClientKind::McpShim | ClientKind::Hook => false,
+        },
+        IpcMethod::DeviceForgetOwn => matches!(
+            client,
+            ClientKind::Cli | ClientKind::Shell | ClientKind::View | ClientKind::Popup
+        ),
     }
 }
 
@@ -362,6 +381,12 @@ pub struct AskResult {
     /// Automatic turns left on this thread's budget (when a budget applies).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turns_remaining: Option<u16>,
+    /// Receiver-attested origin tier of `reply_text` (defaults fail-closed to `Peer`).
+    #[serde(default)]
+    pub reply_source: PeerOrigin,
+    /// Daemon-authored sender label for `reply_text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_from: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -399,11 +424,21 @@ pub struct InboxItem {
     pub thread: ThreadId,
     pub from_display: String,
     pub intent: Intent,
+    /// Sanitized unframed peer text (framed once by `agentchat-mcp` via `frame_peer_message`).
     pub framed_text: String,
     pub received_at: Timestamp,
     /// Automatic turns left on this thread's budget (when a budget applies).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turns_remaining: Option<u16>,
+    /// Receiver-attested origin tier (defaults fail-closed to `Peer`).
+    #[serde(default)]
+    pub source: PeerOrigin,
+    /// Optional daemon-attested peer computer name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_device: Option<String>,
+    /// Distinguishes inbound requests, async replies, peer informs, and daemon-authored notices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_kind: Option<InboxItemKind>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -431,6 +466,12 @@ pub struct TicketStatusResult {
     pub provenance: Option<Provenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<ReasonCode>,
+    /// Receiver-attested origin tier of `reply_text` (defaults fail-closed to `Peer`).
+    #[serde(default)]
+    pub reply_source: PeerOrigin,
+    /// Daemon-authored sender label for `reply_text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_from: Option<String>,
 }
 
 // --- Live MCP Wakeup Types (ZERO caller-session args — Law L9!) ---
@@ -505,7 +546,7 @@ pub enum WaitResult {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         items: Vec<InboxItem>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        ticket: Option<TicketStatusResult>,
+        ticket: Option<Box<TicketStatusResult>>,
         #[serde(default)]
         has_active_interest: bool,
     },
@@ -578,6 +619,9 @@ pub struct ConnectResult {
     pub peer_device: Option<String>,
     /// `true` once this side registered its paired session and sent `SessionConnect`.
     pub bidirectional: bool,
+    /// Receiver-attested origin tier of the connected session (defaults fail-closed to `Peer`).
+    #[serde(default)]
+    pub peer_source: PeerOrigin,
 }
 
 /// `close_session` MCP tool params — ZERO caller-session args (Law L9).
@@ -673,6 +717,43 @@ pub struct ShareSetActionPolicyParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct AccountSetActionPolicyParams {
     pub allow_own_computer_actions: bool,
+}
+
+/// `device.confirm_own` (local human surfaces / TTY CLI only, Law L8 & L9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DeviceConfirmOwnParams {
+    pub device: DeviceId,
+    pub safety_number: String,
+}
+
+/// `device.forget_own` (local human surfaces / CLI only; tightens freely, never MCP/Hook).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DeviceForgetOwnParams {
+    pub device: DeviceId,
+}
+
+/// Summary of another device under this account and its local own-computer confirmation state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct OwnDeviceSummary {
+    pub device: DeviceId,
+    pub name: String,
+    pub os: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_number: Option<String>,
+    pub pinned: bool,
+    pub confirmed: bool,
+    pub online: bool,
+    pub revoked: bool,
+}
+
+/// Result of `device.list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DeviceListResult {
+    pub this_device: DeviceId,
+    pub this_device_name: String,
+    pub this_safety_number: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<OwnDeviceSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -897,5 +978,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn own_device_management_capability_matrix_and_lenient_defaults() {
+        for client in ALL_CLIENTS {
+            for tty in [false, true] {
+                let is_human_ui = matches!(
+                    client,
+                    ClientKind::Shell | ClientKind::View | ClientKind::Popup
+                );
+                assert_eq!(
+                    method_allowed(client, IpcMethod::DeviceList, tty),
+                    is_human_ui || client == ClientKind::Cli,
+                    "{client:?} tty={tty} DeviceList"
+                );
+                assert_eq!(
+                    method_allowed(client, IpcMethod::DeviceConfirmOwn, tty),
+                    is_human_ui || (client == ClientKind::Cli && tty),
+                    "{client:?} tty={tty} DeviceConfirmOwn"
+                );
+                assert_eq!(
+                    method_allowed(client, IpcMethod::DeviceForgetOwn, tty),
+                    is_human_ui || client == ClientKind::Cli,
+                    "{client:?} tty={tty} DeviceForgetOwn"
+                );
+            }
+        }
+        // Additive fields default fail-closed to Peer when omitted by an older daemon.
+        let item: InboxItem = serde_json::from_value(serde_json::json!({
+            "ticket": TaskId::from_timestamp_and_random(1, [3; 10]),
+            "thread": ThreadId::from_timestamp_and_random(1, [4; 10]),
+            "from_display": "Alice",
+            "intent": "ask",
+            "framed_text": "hello",
+            "received_at": 42
+        }))
+        .unwrap();
+        assert_eq!(item.source, PeerOrigin::Peer);
+        assert_eq!(item.from_device, None);
+        assert_eq!(item.item_kind, None);
     }
 }

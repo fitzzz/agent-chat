@@ -159,6 +159,12 @@ enum Command {
         #[command(subcommand)]
         command: SettingsCommand,
     },
+    /// List and confirm your own linked computers (safety-number verification).
+    #[command(visible_alias = "computers")]
+    Devices {
+        #[command(subcommand)]
+        command: Option<DevicesCommand>,
+    },
     /// Developer tools.
     Dev {
         #[command(subcommand)]
@@ -183,6 +189,25 @@ enum SettingsCommand {
     OwnComputerActions {
         /// on | off
         state: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DevicesCommand {
+    /// List this computer's safety number and your other linked computers.
+    List,
+    /// Confirm another linked computer as yours after checking its 18-digit safety number.
+    Confirm {
+        /// Computer name (for example `office-pc`) or device ID.
+        device: String,
+        /// 18-digit safety number shown by `agentchat devices` on the other computer.
+        #[arg(long)]
+        safety_number: Option<String>,
+    },
+    /// Remove local own-computer confirmation for a computer (reverts to external peer).
+    Forget {
+        /// Computer name or device ID.
+        device: String,
     },
 }
 
@@ -268,6 +293,16 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let on = commands::parse_on_off(&state)?;
             commands::own_computer_actions(&target()?, on).await
         }
+        Command::Devices { command } => match command.unwrap_or(DevicesCommand::List) {
+            DevicesCommand::List => commands::devices_list(&target()?).await,
+            DevicesCommand::Confirm {
+                device,
+                safety_number,
+            } => commands::devices_confirm(&target()?, &device, safety_number).await,
+            DevicesCommand::Forget { device } => {
+                commands::devices_forget(&target()?, &device).await
+            }
+        },
         Command::Dev { command } => match command {
             DevCommand::Fixtures => {
                 for line in fixtures::index() {

@@ -672,9 +672,35 @@ async fn own_computers_policy_mints_act_grant_for_verified_own_device_only() {
         Some("true")
     );
 
+    // Law L8: even with AllowOwnComputers ON, a merely VerifiedByLink same-account device
+    // cannot mint an ActGrant until locally confirmed by the human with its safety number.
+    let holds_before_confirm = office.engine.pending_holds().len();
     threadripper
         .engine
-        .ask(&threadripper.me_mcp(), act)
+        .ask(&threadripper.me_mcp(), act.clone())
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || office.engine.pending_holds().len()
+            > holds_before_confirm)
+        .await
+    );
+
+    // Confirm threadripper locally with its 18-digit safety number.
+    let tr_sn = agentchat_crypto::safety_number(&threadripper.engine.public_keys());
+    office
+        .engine
+        .confirm_own_device(&Node::shell(), &threadripper.addr.device, &tr_sn)
+        .await
+        .unwrap();
+
+    let act_confirmed = AskParams {
+        intent: Intent::RequestAction,
+        ..ask(&share.title, "please run cargo fmt", 0)
+    };
+    threadripper
+        .engine
+        .ask(&threadripper.me_mcp(), act_confirmed)
         .await
         .unwrap();
     assert!(

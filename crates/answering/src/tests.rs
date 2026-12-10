@@ -213,7 +213,9 @@ async fn mode1_never_reads_transcript_or_denied_paths_and_uses_zero_tools() {
         ".env content leaked into Mode 1"
     );
     assert!(!job.user_prompt.contains("PRIVATE KEY"));
-    assert!(job.user_prompt.contains("<untrusted_peer_message"));
+    assert!(job.user_prompt.contains("⟦START PEER MESSAGE "));
+    assert!(job.user_prompt.contains("source=peer"));
+    assert!(job.user_prompt.contains("⟦END PEER MESSAGE "));
 }
 
 #[tokio::test]

@@ -5,12 +5,12 @@
 use agentchat_crypto::Opened;
 use agentchat_ipc_contract::{ClientKind, InboxItem};
 use agentchat_policy::{
-    Cleared, HeldRequest, HoldReason, InboundDelivery, OwnerDecision, build_doorbell,
-    escalate_cleared, frame_for_model, release, restore, to_record,
+    Cleared, HeldRequest, HoldReason, InboundDelivery, InboxItemKind, OwnerDecision, PeerOrigin,
+    build_doorbell, escalate_cleared, release, restore, to_record,
 };
 use agentchat_protocol::{
     AnsweredBy, AnsweringMode, BodyKind, EnvelopeBody, HoldId, Intent, Provenance, ReasonCode,
-    Reply, TaskState,
+    Reply, TaskId, TaskState,
 };
 use agentchat_server_contract::ActivityEventKind;
 use agentchat_viewmodel::{ApprovalCard, DomainEvent, RiskChip};
@@ -20,6 +20,7 @@ use crate::engine::{
     Caller, Direction, Engine, EngineError, HoldEntry, InboxEntry, MAX_LABEL_CHARS,
     TAINTED_LEASE_S, TaintedTurnLease, Ticket, sanitize_label,
 };
+use crate::origin::OriginEvidence;
 use crate::pipeline::outbound::SendOutcome;
 
 /// What an owner decision did.
@@ -64,8 +65,18 @@ impl Engine {
             self.reject_request(delivery, ReasonCode::Unavailable).await;
             return;
         }
-        self.register_hold(held, None, Vec::new(), draft, opened.cloned())
-            .await;
+        let origin_evidence = self
+            .ticket(&delivery.get().body.task)
+            .and_then(|t| t.origin_evidence);
+        self.register_hold(
+            held,
+            None,
+            Vec::new(),
+            draft,
+            opened.cloned(),
+            origin_evidence,
+        )
+        .await;
     }
 
     pub(crate) async fn escalate(
@@ -87,6 +98,7 @@ impl Engine {
         extra_chips: Vec<String>,
         draft: Option<String>,
         opened: Option<Opened>,
+        origin_evidence: Option<OriginEvidence>,
     ) -> HoldId {
         let id = self.inner.ids.hold();
         let record = to_record(&held, &self.inner.identity.clearance);
@@ -94,8 +106,19 @@ impl Engine {
         if let Some(ref draft_text) = draft {
             self.persist_hold_draft(&id, Some(draft_text)).await;
         }
+        if let Some(ref ev) = origin_evidence {
+            self.persist_hold_origin(&id, Some(ev)).await;
+        }
         let entry = self
-            .build_hold_entry(&id, held, display_reason, extra_chips, draft, opened)
+            .build_hold_entry(
+                &id,
+                held,
+                display_reason,
+                extra_chips,
+                draft,
+                opened,
+                origin_evidence,
+            )
             .await;
         let h = entry.held.get();
         let (from, grant, body) = (h.from.clone(), h.grant.clone(), h.body.clone());
@@ -141,6 +164,10 @@ impl Engine {
         id
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal hold-entry builder threading origin evidence and optional draft"
+    )]
     async fn build_hold_entry(
         &self,
         id: &HoldId,
@@ -149,6 +176,7 @@ impl Engine {
         extra_chips: Vec<String>,
         draft: Option<String>,
         opened: Option<Opened>,
+        origin_evidence: Option<OriginEvidence>,
     ) -> HoldEntry {
         let h = held.get();
         let reason = display_reason.unwrap_or(h.reason);
@@ -206,6 +234,33 @@ impl Engine {
             confirm_code,
             card,
             opened,
+            origin_evidence,
+        }
+    }
+
+    /// Removes any stale `HoldReason::NoAnswer` holds for `task` once a late `reply` succeeds.
+    pub(crate) async fn resolve_no_answer_holds_for_ticket(&self, task: &TaskId) {
+        let stale: Vec<HoldId> = {
+            let mut st = self.state();
+            let ids: Vec<HoldId> = st
+                .holds
+                .iter()
+                .filter(|(_, h)| {
+                    h.held.get().body.task == *task && h.display_reason == HoldReason::NoAnswer
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &ids {
+                st.holds.remove(id);
+            }
+            ids
+        };
+        for hold in stale {
+            let _ = self.inner.store.hold_take(&hold).await;
+            self.persist_hold_draft(&hold, None).await;
+            self.persist_hold_origin(&hold, None).await;
+            self.clear_hold_popup_token(&hold);
+            self.inner.views.emit(&DomainEvent::HoldResolved { hold });
         }
     }
 
@@ -222,8 +277,17 @@ impl Engine {
             match restore(&record, &self.inner.identity.clearance) {
                 Some(held) => {
                     let restored_draft = self.load_hold_draft(&id).await;
+                    let restored_origin = self.load_hold_origin(&id).await;
                     let entry = self
-                        .build_hold_entry(&id, held, None, Vec::new(), restored_draft, None)
+                        .build_hold_entry(
+                            &id,
+                            held,
+                            None,
+                            Vec::new(),
+                            restored_draft,
+                            None,
+                            restored_origin.clone(),
+                        )
                         .await;
                     let endpoint = match &entry.session {
                         Some(s) => self.session_record(s).await.ok().map(|r| r.endpoint),
@@ -246,6 +310,9 @@ impl Engine {
                         reason: Some(ReasonCode::HeldForOwner),
                         reply_text: None,
                         provenance: None,
+                        reply_source: PeerOrigin::Peer,
+                        reply_from: None,
+                        origin_evidence: restored_origin,
                         seq: h.body.seq,
                         created_at: h.received_at,
                         waiting: 0,
@@ -383,6 +450,7 @@ impl Engine {
         }
         let _ = self.inner.store.hold_take(hold).await;
         self.persist_hold_draft(hold, None).await;
+        self.persist_hold_origin(hold, None).await;
         self.clear_hold_popup_token(hold);
         self.inner
             .views
@@ -391,6 +459,7 @@ impl Engine {
             held,
             opened,
             session,
+            origin_evidence,
             ..
         } = entry;
         let (from, grant, body) = {
@@ -479,7 +548,8 @@ impl Engine {
                         )
                         .await;
                 }
-                self.approve_live(delivery, session.as_ref()).await?
+                self.approve_live(delivery, session.as_ref(), origin_evidence)
+                    .await?
             }
         };
         self.bump();
@@ -490,6 +560,7 @@ impl Engine {
         &self,
         delivery: Cleared<InboundDelivery>,
         session: Option<&agentchat_protocol::SharedSessionId>,
+        origin_evidence: Option<OriginEvidence>,
     ) -> Result<DecideOutcome, EngineError> {
         let d = delivery.get();
         let session_id = session
@@ -505,7 +576,18 @@ impl Engine {
         }
         let task = d.body.task.clone();
         let now = self.now();
-        let (from_display, _, trust_label) = self.peer_trust_label(&d.from).await;
+        let source = self
+            .classify_origin(&d.from, origin_evidence.as_ref())
+            .await;
+        let (from_display, from_device) = self
+            .format_sender_label(
+                source,
+                &d.from,
+                origin_evidence.as_ref(),
+                Some(&d.grant),
+                None,
+            )
+            .await;
         let intent = match &d.body.kind {
             BodyKind::Request(r) => r.intent,
             _ => Intent::Ask,
@@ -543,6 +625,9 @@ impl Engine {
                 reason: None,
                 reply_text: None,
                 provenance: None,
+                reply_source: PeerOrigin::Peer,
+                reply_from: None,
+                origin_evidence: origin_evidence.clone(),
                 seq: d.body.seq,
                 created_at: now,
                 waiting: 0,
@@ -559,9 +644,12 @@ impl Engine {
                     thread: d.body.thread.clone(),
                     from_display: from_display.clone(),
                     intent,
-                    framed_text: frame_for_model(d, &from_display, trust_label),
+                    framed_text: d.sanitized_text.clone(),
                     received_at: now,
                     turns_remaining: None,
+                    source,
+                    from_device,
+                    item_kind: Some(InboxItemKind::Request),
                 },
                 is_note: false,
                 lease: None,
@@ -570,6 +658,8 @@ impl Engine {
                 live_capability: None,
                 peer: Some(d.from.clone()),
                 session_closed_title: None,
+                origin_evidence,
+                peer_route_grant: Some(d.grant.clone()),
             });
         }
         self.persist_leases().await;
@@ -627,9 +717,12 @@ impl Engine {
             let h = entry.held.get();
             (h.from.clone(), h.grant.clone(), h.body.clone())
         };
+        let wire_task = self
+            .bridge_receiver_to_asker(&body.task)
+            .unwrap_or_else(|| body.task.clone());
         let reply = EnvelopeBody {
             thread: body.thread.clone(),
-            task: body.task.clone(),
+            task: wire_task,
             seq: body.seq.saturating_add(1),
             hops: 0,
             target: body.target.clone(),
@@ -652,7 +745,9 @@ impl Engine {
             Ok(SendOutcome::Sent { redactions, .. }) => {
                 let _ = self.inner.store.hold_take(hold).await;
                 self.persist_hold_draft(hold, None).await;
+                self.persist_hold_origin(hold, None).await;
                 self.clear_hold_popup_token(hold);
+                self.remove_local_task_bridge(&body.task).await;
                 {
                     let key = (grant.clone(), body.thread.clone());
                     let mut st = self.state();

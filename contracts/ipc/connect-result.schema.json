@@ -1,5 +1,25 @@
 {
   "$defs": {
+    "PeerOrigin": {
+      "description": "Receiver-attested origin tier of a peer message (Ring-0 local classification; never\ntransmitted on the wire). Fail-closed default and unknown-value fallback is [`PeerOrigin::Peer`].",
+      "oneOf": [
+        {
+          "const": "peer",
+          "description": "External teammate, unconfirmed same-account device, or legacy item without local evidence.",
+          "type": "string"
+        },
+        {
+          "const": "own_computer",
+          "description": "Another computer on the same account locally confirmed by the human via safety number.",
+          "type": "string"
+        },
+        {
+          "const": "this_computer",
+          "description": "Another local agent session bound to this exact daemon over in-process loopback.",
+          "type": "string"
+        }
+      ]
+    },
     "SharedSessionId": {
       "description": "Explicitly shared session identifier (`ss_<ULID>`).",
       "type": "string"
@@ -23,6 +43,11 @@
     "peer_session": {
       "$ref": "#/$defs/SharedSessionId",
       "description": "The owner's shared session (`S_A`)."
+    },
+    "peer_source": {
+      "$ref": "#/$defs/PeerOrigin",
+      "default": "peer",
+      "description": "Receiver-attested origin tier of the connected session (defaults fail-closed to `Peer`)."
     },
     "session": {
       "$ref": "#/$defs/SharedSessionId",

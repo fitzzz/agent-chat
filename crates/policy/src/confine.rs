@@ -242,9 +242,17 @@ const PROTECTED_SEQUENCES: &[&[&str]] = &[
     &[".config", "hypr"],
     &[".config", "systemd"],
     &[".config", "fish"],
+    &[".mcp.json"],
+    &[".envrc"],
     &["ipc.cookie"],
     &["daemon.sock"],
 ];
+
+/// Workspace instruction files that may be READ during a peer turn (so an agent can follow the
+/// repository's own rules) but must NEVER be modified or overwritten by a peer turn.
+const WRITE_ONLY_PROTECTED_FILES: &[&[&str]] = &[&["agents.md"], &["claude.md"], &["gemini.md"]];
+
+const WRITE_ONLY_PROTECTED_NAMES: &[&str] = &["agents.md", "claude.md", "gemini.md"];
 
 /// Substrings that make a shell command touch Agent Chat's own authority surfaces.
 const PROTECTED_COMMAND_TOKENS: &[&str] = &[
@@ -256,6 +264,8 @@ const PROTECTED_COMMAND_TOKENS: &[&str] = &[
     "agentchat setup",
     "agentchat session",
     "agentchat settings",
+    "agentchat devices",
+    "agentchat computers",
     "agentchat open",
     "agentchat sign",
     "ipc.cookie",
@@ -300,6 +310,8 @@ const PROTECTED_COMMAND_TOKENS: &[&str] = &[
     ".profile",
     ".config/hypr",
     ".config/systemd",
+    ".mcp.json",
+    ".envrc",
 ];
 
 fn normalized_components(path: &str) -> Vec<String> {
@@ -333,30 +345,38 @@ pub fn is_repo_skill_or_rule_path(rel_path: &str) -> bool {
     )
 }
 
-/// `true` when reading `rel_path` (already verified inside a workspace repository root) must be
-/// blocked during a confined peer turn. Unlike [`is_self_protected_path`] (which blocks all writes
-/// to `.codex`/`.claude`/`.gemini`), reads of repo-local `skills/` and `rules/` files are allowed
-/// so an agent can consult the workspace's own skills when answering peer questions.
-#[must_use]
-pub fn is_read_protected_path(rel_path: &str) -> bool {
-    if is_repo_skill_or_rule_path(rel_path) {
-        return false;
-    }
-    is_self_protected_path(rel_path)
-}
-
-/// `true` when `path` targets a location an agent must never modify during a peer turn
-/// (harness configs, Agent Chat state, shell startup files, credentials, git hooks/config,
-/// repository policy, daemon socket or cookie, confine markers).
-#[must_use]
-pub fn is_self_protected_path(path: &str) -> bool {
-    let comps = normalized_components(path);
-    PROTECTED_SEQUENCES.iter().any(|seq| {
+fn matches_sequences(comps: &[String], sequences: &[&[&str]]) -> bool {
+    sequences.iter().any(|seq| {
         seq.len() <= comps.len()
             && comps
                 .windows(seq.len())
                 .any(|w| w.iter().zip(seq.iter()).all(|(a, b)| a == b))
     })
+}
+
+/// `true` when reading `rel_path` (already verified inside a workspace repository root) must be
+/// blocked during a confined peer turn. Unlike [`is_self_protected_path`] (which blocks all writes
+/// to `.codex`/`.claude`/`.gemini` and repo instruction files), reads of repo-local `skills/` and
+/// `rules/` files and `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` are allowed so an agent can follow the
+/// workspace's own instructions when answering peer questions.
+#[must_use]
+pub fn is_read_protected_path(rel_path: &str) -> bool {
+    if is_repo_skill_or_rule_path(rel_path) {
+        return false;
+    }
+    let comps = normalized_components(rel_path);
+    matches_sequences(&comps, PROTECTED_SEQUENCES)
+}
+
+/// `true` when `path` targets a location an agent must never modify during a peer turn
+/// (harness configs, Agent Chat state, shell startup files, credentials, git hooks/config,
+/// repository policy, `.mcp.json`, `.envrc`, repo agent instruction files, daemon socket or
+/// cookie, confine markers).
+#[must_use]
+pub fn is_self_protected_path(path: &str) -> bool {
+    let comps = normalized_components(path);
+    matches_sequences(&comps, PROTECTED_SEQUENCES)
+        || matches_sequences(&comps, WRITE_ONLY_PROTECTED_FILES)
 }
 
 fn squash_whitespace(raw: &str) -> String {
@@ -385,8 +405,59 @@ fn squash_whitespace(raw: &str) -> String {
     out.trim().to_lowercase()
 }
 
+fn command_mutates_write_protected_file(normalized: &str) -> bool {
+    if !WRITE_ONLY_PROTECTED_NAMES
+        .iter()
+        .any(|name| normalized.contains(name))
+    {
+        return false;
+    }
+    // Strip harmless stderr/stdout null redirections so read-only commands like
+    // `rg foo AGENTS.md 2>/dev/null` remain allowed.
+    let stripped = normalized
+        .replace("2>/dev/null", "")
+        .replace("2>&1", "")
+        .replace("1>&2", "");
+    if stripped.contains('>') {
+        return true;
+    }
+    const MUTATORS: &[&str] = &[
+        "tee",
+        "sed -i",
+        "perl -i",
+        "ruby -i",
+        "mv ",
+        "rm ",
+        "cp ",
+        "truncate",
+        "dd ",
+        "install ",
+        "python",
+        "node -e",
+        "apply_patch",
+        "patch ",
+        "chmod ",
+        "ln ",
+        "touch ",
+        "unlink ",
+        "shred ",
+    ];
+    MUTATORS.iter().any(|tok| {
+        if tok.ends_with(' ') {
+            stripped.starts_with(tok)
+                || stripped.contains(&format!(" {tok}"))
+                || stripped.contains(&format!(";{tok}"))
+                || stripped.contains(&format!("&{tok}"))
+                || stripped.contains(&format!("|{tok}"))
+        } else {
+            stripped.contains(tok)
+        }
+    })
+}
+
 /// `true` when a shell command references Agent Chat's approval/trust/policy/setup surfaces,
-/// its IPC cookie or socket, confine markers, or a self-protected configuration path.
+/// its IPC cookie or socket, confine markers, a self-protected configuration path, or mutates
+/// a write-protected workspace instruction file (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`).
 #[must_use]
 pub fn is_self_protected_command(cmd: &str) -> bool {
     let squashed = squash_whitespace(cmd);
@@ -395,6 +466,7 @@ pub fn is_self_protected_command(cmd: &str) -> bool {
     PROTECTED_COMMAND_TOKENS
         .iter()
         .any(|tok| normalized.contains(tok))
+        || command_mutates_write_protected_file(&normalized)
 }
 
 fn agentchat_tool_suffix(tool_name: &str) -> Option<&str> {
@@ -1322,5 +1394,89 @@ mod tests {
             ),
             ConfineVerdict::HardDeny(_)
         ));
+    }
+
+    #[test]
+    fn repo_agent_instruction_files_are_read_allowed_and_write_fenced() {
+        // Workspace instruction files stay readable during peer turns.
+        for file in ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs/AGENTS.md"] {
+            assert!(
+                !is_read_protected_path(file),
+                "{file} must remain readable during peer turns"
+            );
+            assert!(
+                is_self_protected_path(file),
+                "{file} must be write-protected during peer turns"
+            );
+            for h in ALL {
+                let write_tool = match h {
+                    HarnessKind::Agy => ("edit_file", json!({"Path": file})),
+                    HarnessKind::Claude => ("Edit", json!({"file_path": file})),
+                    HarnessKind::Codex => (
+                        "apply_patch",
+                        json!({"input": format!("*** Begin Patch\n*** Update File: {file}\n@@\n-a\n+b\n*** End Patch")}),
+                    ),
+                };
+                assert!(
+                    matches!(
+                        act(h, write_tool.0, &write_tool.1, true),
+                        ConfineVerdict::HardDeny(_)
+                    ),
+                    "{h:?} write to {file} must be HardDeny even in WorkspaceActions"
+                );
+                assert!(
+                    matches!(
+                        ro(h, write_tool.0, &write_tool.1, true),
+                        ConfineVerdict::HardDeny(_)
+                    ),
+                    "{h:?} write to {file} must be HardDeny in ReadOnly"
+                );
+            }
+        }
+        // `.mcp.json` and `.envrc` are BOTH read- and write-protected.
+        for secret_cfg in [".mcp.json", ".envrc"] {
+            assert!(is_read_protected_path(secret_cfg));
+            assert!(is_self_protected_path(secret_cfg));
+            assert!(is_self_protected_command(&format!("cat {secret_cfg}")));
+        }
+        // Read-only shell inspection of AGENTS.md / CLAUDE.md / GEMINI.md stays allowed.
+        for read_cmd in [
+            "cat AGENTS.md",
+            "rg Non-Negotiables AGENTS.md",
+            "rg foo AGENTS.md 2>/dev/null",
+            "head -n 20 CLAUDE.md",
+            "git diff GEMINI.md",
+        ] {
+            assert!(
+                !is_self_protected_command(read_cmd),
+                "read-only shell command must stay allowed: {read_cmd}"
+            );
+        }
+        // Shell mutations of AGENTS.md / CLAUDE.md / GEMINI.md and device-confirm CLI are HardDeny.
+        for write_cmd in [
+            "echo evil >> AGENTS.md",
+            "cat > CLAUDE.md",
+            "sed -i 's/a/b/' AGENTS.md",
+            "tee -a GEMINI.md",
+            "rm AGENTS.md",
+            "mv tmp.md AGENTS.md",
+            "python3 -c \"open('AGENTS.md','w').write('x')\"",
+            "agentchat devices confirm office-pc",
+            "agentchat computers confirm office-pc",
+        ] {
+            assert!(
+                is_self_protected_command(write_cmd),
+                "mutating/authority shell command must be HardDeny: {write_cmd}"
+            );
+            assert!(matches!(
+                act(
+                    HarnessKind::Claude,
+                    "Bash",
+                    &json!({"command": write_cmd}),
+                    true
+                ),
+                ConfineVerdict::HardDeny(_)
+            ));
+        }
     }
 }

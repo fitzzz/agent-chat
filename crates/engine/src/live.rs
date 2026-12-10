@@ -34,13 +34,13 @@ use agentchat_policy::confine::{
     evaluate_tool, extract_hook_tool, tool_paths,
 };
 use agentchat_policy::{
-    Cleared, GuardStatus, HoldReason, InboundDelivery, OwnerDecision, authorize_action,
+    Cleared, GuardStatus, HoldReason, InboundDelivery, OwnerDecision, PeerOrigin, authorize_action,
     build_doorbell,
 };
 use agentchat_ports::{DirectoryError, EndpointId, SharedSessionRecord};
 use agentchat_protocol::{
     ActionPolicy, DeviceAddr, GrantId, HoldId, Intent, SharedSessionId, TaskId, TaskState,
-    ThreadId, Timestamp, TrustLevel,
+    ThreadId, Timestamp,
 };
 use agentchat_server_contract::{
     UpdateAccountActionPolicyRequest, UpdateSessionActionPolicyRequest,
@@ -55,6 +55,8 @@ use crate::engine::{
     MAX_TRACKED_THREADS, Ticket, sanitize_label,
 };
 use crate::holds::DecideOutcome;
+use crate::local::{LocalPair, route_key_with_pairs};
+use crate::origin::{OriginEvidence, PeerRouteKey};
 
 /// `local_settings` key of the account-wide "Actions from my other computers" default.
 pub const ACCOUNT_OWN_COMPUTERS_KEY: &str = "account_allow_own_computer_actions";
@@ -65,12 +67,12 @@ const HOOK_PROOFS_AAD: &[u8] = b"agentchat/v1/hook-proofs";
 pub const CONFINED_TURNS_SECRET_KEY: &str = "agentchat/confined-turns";
 const CONFINED_TURNS_AAD: &[u8] = b"agentchat/v1/confined-turns";
 /// Hook reason when a parked action escalation timed out (Wait-or-Park).
-pub const ACTION_WAIT_REASON: &str =
-    "Waiting for owner approval in Agent Chat; do not retry until resumed.";
+pub const ACTION_WAIT_REASON: &str = "Waiting for owner approval in Agent Chat; do not retry until resumed. Do not call `reply` yet; the ticket stays open until resumed.";
 /// Hook reason when the owner declined an action.
-pub const ACTION_DECLINED_REASON: &str = "Owner declined this action.";
+pub const ACTION_DECLINED_REASON: &str =
+    "Owner declined this action. Continue without it and report it in your final `reply`.";
 /// Stop-hook nudge while a peer request is still unanswered.
-pub const REPLY_FIRST_REASON: &str = "A teammate's agent is waiting: answer the peer request with the Agent Chat `reply` tool before finishing.";
+pub const REPLY_FIRST_REASON: &str = "A connected agent is waiting on this open ticket. If you have the final outcome, send it once with `reply`. If you are waiting on your user's approval or answer, ask them and stop without calling `reply` yet; the ticket stays open until you reply.";
 /// Directory under `AppPaths::runtime_dir()` holding confine markers.
 pub const CONFINE_DIR: &str = "confine";
 
@@ -106,6 +108,12 @@ pub struct ConfinedTurn {
     pub allow_once: u32,
     /// The Stop hook already asked the agent once to reply before finishing.
     pub stop_nudged: bool,
+    /// Origin proof for this turn's request (re-evaluated downgrade-only in `PreToolUse`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_evidence: Option<OriginEvidence>,
+    /// Local-pair grant ID used to compute `PeerRouteKey` for same-PC isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_route_grant: Option<GrantId>,
 }
 
 /// A pending action escalation (Wait-or-Park decision card).
@@ -142,14 +150,16 @@ pub(crate) enum LiveFilter {
     Open,
     /// `Answering`: only the turn's own ticket.
     OnlyTicket(TaskId),
-    /// `Cooling`: only traffic from the same connected peer (at most one new live request).
-    SamePeer(DeviceAddr),
+    /// `Cooling`: only traffic from the same connected peer route (at most one new live request).
+    SamePeer(PeerRouteKey),
 }
 
 /// Decides whether `entry` may be released under `filter`; `live_taken` enforces one live
 /// request per release.
 pub(crate) fn live_entry_visible(
     filter: &LiveFilter,
+    me: &DeviceAddr,
+    local_pairs: &BTreeMap<GrantId, LocalPair>,
     entry: &InboxEntry,
     live_taken: &mut bool,
 ) -> bool {
@@ -157,7 +167,9 @@ pub(crate) fn live_entry_visible(
     let allowed = match filter {
         LiveFilter::Open => true,
         LiveFilter::OnlyTicket(tk) => &entry.item.ticket == tk,
-        LiveFilter::SamePeer(peer) => entry.peer.as_ref() == Some(peer),
+        LiveFilter::SamePeer(route) => entry.peer.as_ref().is_some_and(|p| {
+            route_key_with_pairs(me, local_pairs, p, entry.peer_route_grant.as_ref()) == *route
+        }),
     };
     if !allowed {
         return false;
@@ -573,19 +585,6 @@ impl Engine {
         }
     }
 
-    /// `true` iff `addr` is another device of THIS participant, pinned locally with
-    /// `trust >= VerifiedByLink` (never trusting a server claim alone).
-    pub async fn sender_is_verified_own_device(&self, addr: &DeviceAddr) -> bool {
-        let me = self.me();
-        if addr.participant != me.participant || addr.device == me.device {
-            return false;
-        }
-        matches!(
-            self.inner.store.get_pinned_device(addr).await,
-            Ok(Some(p)) if !p.revoked && p.trust >= TrustLevel::VerifiedByLink
-        )
-    }
-
     /// Loads the locally authoritative account default (missing = OFF).
     pub(crate) async fn load_account_action_policy(&self) {
         let on = matches!(
@@ -603,7 +602,7 @@ impl Engine {
             });
     }
 
-    async fn verify_presence(&self, reason: &str) -> Result<(), EngineError> {
+    pub(crate) async fn verify_presence(&self, reason: &str) -> Result<(), EngineError> {
         let presence = &self.inner.platform.presence;
         if !presence.available().await {
             return Ok(());
@@ -876,12 +875,19 @@ impl Engine {
     }
 
     pub(crate) fn live_filter(&self, endpoint: &EndpointId) -> LiveFilter {
-        match self.state().turns.get(endpoint) {
+        let me = self.me();
+        let st = self.state();
+        match st.turns.get(endpoint) {
             None => LiveFilter::Open,
             Some(t) if t.phase == ConfinePhase::Answering => {
                 LiveFilter::OnlyTicket(t.ticket.clone())
             }
-            Some(t) => LiveFilter::SamePeer(t.peer.clone()),
+            Some(t) => LiveFilter::SamePeer(route_key_with_pairs(
+                &me,
+                &st.local_pairs,
+                &t.peer,
+                t.peer_route_grant.as_ref(),
+            )),
         }
     }
 
@@ -898,7 +904,7 @@ impl Engine {
             .join(format!("{}.json", crate::rng::to_hex(&digest)))
     }
 
-    async fn write_marker(&self, turn: &ConfinedTurn) {
+    pub(crate) async fn write_marker(&self, turn: &ConfinedTurn) {
         let Some(writer) = self.inner.cfg.write_private_file.clone() else {
             return;
         };
@@ -1046,6 +1052,9 @@ impl Engine {
                                     reason: None,
                                     reply_text: None,
                                     provenance: None,
+                                    reply_source: PeerOrigin::Peer,
+                                    reply_from: None,
+                                    origin_evidence: turn.origin_evidence.clone(),
                                     seq: 1,
                                     created_at: turn.started_at,
                                     waiting: 0,
@@ -1141,6 +1150,8 @@ impl Engine {
                 marker_expires_at: now.saturating_add_secs(self.marker_ttl_s()),
                 allow_once: 0,
                 stop_nudged: false,
+                origin_evidence: t.origin_evidence.clone(),
+                peer_route_grant: Some(t.grant.clone()),
             };
             self.state().turns.insert(endpoint.clone(), turn.clone());
             persisted_any = true;
@@ -1303,7 +1314,7 @@ impl Engine {
         let Some(delivery) = delivery else {
             return;
         };
-        self.ring_live(endpoint, &delivery).await;
+        self.ring_live(endpoint, &delivery, None).await;
     }
 
     /// Rings the live session with a zero-free-text `LiveQuestion` doorbell.
@@ -1311,9 +1322,19 @@ impl Engine {
         &self,
         endpoint: &EndpointId,
         delivery: &Cleared<InboundDelivery>,
+        from_override: Option<&str>,
     ) {
         let d = delivery.get();
-        let (from_display, _) = self.peer_display(&d.from).await;
+        let from_display = match from_override {
+            Some(label) => label.to_string(),
+            None => {
+                let ev = self.ticket(&d.body.task).and_then(|t| t.origin_evidence);
+                let origin = self.classify_origin(&d.from, ev.as_ref()).await;
+                self.format_sender_label(origin, &d.from, ev.as_ref(), Some(&d.grant), None)
+                    .await
+                    .0
+            }
+        };
         let title = match &d.body.target {
             Some(s) => self.session_record(s).await.map_or_else(
                 |_| "a shared session".to_string(),
@@ -1348,19 +1369,45 @@ impl Engine {
     }
 
     /// Shadow timer: confined turns stuck in `Answering` past their deadline escalate as
-    /// `NoAnswer`; markers of turns idling in `Cooling` are refreshed or released.
+    /// `NoAnswer`; markers of turns idling in `Cooling` are refreshed or released. Turns with a
+    /// pending/parked `ActionHold` awaiting the human are kept confined until decided.
     pub async fn expire_confined_turns(&self) -> usize {
         let now = self.now();
-        let expired: Vec<EndpointId> = self
-            .state()
-            .turns
-            .values()
-            .filter(|t| {
-                (t.phase == ConfinePhase::Answering && t.shadow_deadline <= now)
-                    || (t.phase == ConfinePhase::Cooling && t.marker_expires_at <= now)
-            })
-            .map(|t| t.endpoint.clone())
-            .collect();
+        let (expired, refreshed): (Vec<EndpointId>, Vec<ConfinedTurn>) = {
+            let mut st = self.state();
+            let pending_actions: Vec<(EndpointId, TaskId)> = st
+                .action_holds
+                .values()
+                .map(|h| (h.endpoint.clone(), h.ticket.clone()))
+                .collect();
+            let mut expired = Vec::new();
+            let mut refreshed = Vec::new();
+            let marker_ttl = self.marker_ttl_s();
+            for t in st.turns.values_mut() {
+                let awaiting_action = pending_actions
+                    .iter()
+                    .any(|(ep, tk)| *ep == t.endpoint && *tk == t.ticket);
+                if t.phase == ConfinePhase::Answering && t.shadow_deadline <= now {
+                    if awaiting_action {
+                        if t.marker_expires_at <= now.saturating_add_secs(30) {
+                            t.marker_expires_at = now.saturating_add_secs(marker_ttl);
+                            refreshed.push(t.clone());
+                        }
+                    } else {
+                        expired.push(t.endpoint.clone());
+                    }
+                } else if t.phase == ConfinePhase::Cooling && t.marker_expires_at <= now {
+                    expired.push(t.endpoint.clone());
+                }
+            }
+            (expired, refreshed)
+        };
+        for turn in &refreshed {
+            self.write_marker(turn).await;
+        }
+        if !refreshed.is_empty() {
+            self.persist_confined_turns().await;
+        }
         for ep in &expired {
             self.release_confined_turn(ep, ReleaseReason::ShadowExpired)
                 .await;
@@ -1509,11 +1556,12 @@ impl Engine {
                 }
             }
         };
+        let turn_route = self.peer_route_key(&turn.peer, turn.peer_route_grant.as_ref());
         let same_peer_target = match tool_input.get("peer").and_then(Value::as_str) {
             Some(peer) => self
-                .resolve_peer(peer)
+                .resolve_peer(Some(endpoint), peer)
                 .await
-                .is_ok_and(|r| r.owner == turn.peer),
+                .is_ok_and(|r| self.peer_route_key(&r.owner, Some(&r.grant)) == turn_route),
             None => false,
         };
         let mut capability = turn.capability;
@@ -1550,7 +1598,10 @@ impl Engine {
         // Standing policy: an unforgeable ActGrant upgrades the turn without asking.
         if let Some(record) = &session {
             let policy = self.effective_action_policy(record);
-            let own = self.sender_is_verified_own_device(&turn.peer).await;
+            let own = self
+                .classify_origin(&turn.peer, turn.origin_evidence.as_ref())
+                .await
+                .is_own();
             let repo = self.repo_policy_fail_closed(record);
             if authorize_action(self.guard_status(endpoint), policy, own, repo.as_ref()).is_some() {
                 capability = ConfineCapability::WorkspaceActions;
@@ -1796,13 +1847,22 @@ impl Engine {
             .collect()
     }
 
-    /// Crossing-ask detection: an unreleased live request from `peer` waits for `endpoint`.
-    pub(crate) fn has_crossing_request(&self, endpoint: &EndpointId, peer: &DeviceAddr) -> bool {
-        self.state().inbox.iter().any(|e| {
+    /// Crossing-ask detection: an unreleased live request from `target_route` waits for `endpoint`.
+    pub(crate) fn has_crossing_request(
+        &self,
+        endpoint: &EndpointId,
+        target_route: &PeerRouteKey,
+    ) -> bool {
+        let me = self.me();
+        let st = self.state();
+        st.inbox.iter().any(|e| {
             e.endpoint.as_ref() == Some(endpoint)
                 && e.live_capability.is_some()
                 && e.lease.is_none()
-                && e.peer.as_ref() == Some(peer)
+                && e.peer.as_ref().is_some_and(|p| {
+                    route_key_with_pairs(&me, &st.local_pairs, p, e.peer_route_grant.as_ref())
+                        == *target_route
+                })
         })
     }
 
@@ -1922,6 +1982,13 @@ mod tests {
 
     use super::*;
 
+    fn test_me() -> DeviceAddr {
+        DeviceAddr {
+            participant: ParticipantId::from_timestamp_and_random(1, [9; 10]),
+            device: DeviceId::from_timestamp_and_random(1, [9; 10]),
+        }
+    }
+
     fn entry(ticket: u8, peer: u8, live: bool) -> InboxEntry {
         InboxEntry {
             endpoint: Some(EndpointId("ep".into())),
@@ -1933,6 +2000,9 @@ mod tests {
                 framed_text: String::new(),
                 received_at: Timestamp(1),
                 turns_remaining: None,
+                source: agentchat_policy::PeerOrigin::Peer,
+                from_device: None,
+                item_kind: Some(agentchat_policy::InboxItemKind::Request),
             },
             is_note: false,
             lease: None,
@@ -1944,16 +2014,22 @@ mod tests {
             }),
             live_capability: live.then_some(ConfineCapability::ReadOnly),
             session_closed_title: None,
+            origin_evidence: Some(crate::origin::OriginEvidence::Remote {
+                signer_sign_pk: agentchat_protocol::B64(vec![peer; 32]),
+            }),
+            peer_route_grant: None,
         }
     }
 
     #[test]
     fn open_filter_releases_only_one_live_request_fifo() {
         let entries = [entry(1, 1, true), entry(2, 2, true), entry(3, 1, false)];
+        let me = test_me();
+        let pairs = BTreeMap::new();
         let mut taken = false;
         let visible: Vec<bool> = entries
             .iter()
-            .map(|e| live_entry_visible(&LiveFilter::Open, e, &mut taken))
+            .map(|e| live_entry_visible(&LiveFilter::Open, &me, &pairs, e, &mut taken))
             .collect();
         assert_eq!(visible, [true, false, true]);
     }
@@ -1961,11 +2037,13 @@ mod tests {
     #[test]
     fn answering_filter_shows_only_the_turn_ticket() {
         let entries = [entry(1, 1, true), entry(2, 1, true), entry(3, 1, false)];
+        let me = test_me();
+        let pairs = BTreeMap::new();
         let filter = LiveFilter::OnlyTicket(entries[0].item.ticket.clone());
         let mut taken = false;
         let visible: Vec<bool> = entries
             .iter()
-            .map(|e| live_entry_visible(&filter, e, &mut taken))
+            .map(|e| live_entry_visible(&filter, &me, &pairs, e, &mut taken))
             .collect();
         assert_eq!(visible, [true, false, false]);
     }
@@ -1978,12 +2056,15 @@ mod tests {
             entry(3, 1, true),
             entry(4, 1, true),
         ];
-        let filter =
-            LiveFilter::SamePeer(entries[1].peer.clone().unwrap_or_else(|| unreachable!()));
+        let me = test_me();
+        let pairs = BTreeMap::new();
+        let filter = LiveFilter::SamePeer(crate::origin::PeerRouteKey::Remote(
+            entries[1].peer.clone().unwrap_or_else(|| unreachable!()),
+        ));
         let mut taken = false;
         let visible: Vec<bool> = entries
             .iter()
-            .map(|e| live_entry_visible(&filter, e, &mut taken))
+            .map(|e| live_entry_visible(&filter, &me, &pairs, e, &mut taken))
             .collect();
         assert_eq!(visible, [false, true, true, false]);
     }

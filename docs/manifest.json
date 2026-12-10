@@ -2,6 +2,7 @@
   "classes": {
     "docs/architecture/icr/AUDIT-001.md": "record",
     "docs/architecture/icr/AUTO-LIVE-001.md": "record",
-    "docs/architecture/icr/LIVE-001-live-mcp-wakeup.md": "record"
+    "docs/architecture/icr/LIVE-001-live-mcp-wakeup.md": "record",
+    "docs/architecture/icr/OWN-PROVENANCE-001.md": "record"
   }
 }

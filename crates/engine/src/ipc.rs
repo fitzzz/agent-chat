@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use agentchat_ipc_contract::{
     AccountSetActionPolicyParams, AckParams, ApprovalDecideParams, AskParams, ClientKind,
-    CloseParams, ConnectParams, FindPeerParams, HelloParams, HelloResult, HookEventParams,
-    IPC_VERSION, InboxParams, IpcMethod, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, PluginTrustParams, ReadSharedParams, ReplyParams, SearchSharedParams,
-    ShareOpenParams, ShareRevokeParams, ShareSessionParams, ShareSetActionPolicyParams,
-    ShareSetModeParams, TicketStatusParams, ViewDispatchParams, ViewSnapshotNotification,
-    ViewSubscribeParams, WaitParams, method_allowed,
+    CloseParams, ConnectParams, DeviceConfirmOwnParams, DeviceForgetOwnParams, FindPeerParams,
+    HelloParams, HelloResult, HookEventParams, IPC_VERSION, InboxParams, IpcMethod, JsonRpcError,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PluginTrustParams, ReadSharedParams,
+    ReplyParams, SearchSharedParams, ShareOpenParams, ShareRevokeParams, ShareSessionParams,
+    ShareSetActionPolicyParams, ShareSetModeParams, TicketStatusParams, ViewDispatchParams,
+    ViewSnapshotNotification, ViewSubscribeParams, WaitParams, method_allowed,
 };
 use agentchat_platform_api::{IpcConnection, IpcListener, Pid, PlatformError};
 use agentchat_viewmodel::{Screen, VIEW_CONTRACT_VERSION};
@@ -598,7 +598,7 @@ impl IpcServer {
             }
             IpcMethod::McpFindPeer => {
                 let p: FindPeerParams = params(raw)?;
-                to_value(&engine.find_peer(&p.query).await?)
+                to_value(&engine.find_peer_for(&caller, &p.query).await?)
             }
             IpcMethod::McpShareSession => {
                 let p: ShareSessionParams = params(raw)?;
@@ -730,6 +730,20 @@ impl IpcServer {
                     )
                     .await?;
                 Ok(json!({ "allow_own_computer_actions": on }))
+            }
+            IpcMethod::DeviceList => to_value(&engine.list_own_devices(&caller).await?),
+            IpcMethod::DeviceConfirmOwn => {
+                let p: DeviceConfirmOwnParams = params(raw)?;
+                to_value(
+                    &engine
+                        .confirm_own_device(&caller, &p.device, &p.safety_number)
+                        .await?,
+                )
+            }
+            IpcMethod::DeviceForgetOwn => {
+                let p: DeviceForgetOwnParams = params(raw)?;
+                engine.forget_own_device(&caller, &p.device).await?;
+                Ok(json!({ "forgotten": true }))
             }
         }
     }
