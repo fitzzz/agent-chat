@@ -72,56 +72,40 @@ pub const fn activity_outcome_token(kind: ActivityEventKind) -> &'static str {
     }
 }
 
-/// Strips ANSI escapes, ASCII/Unicode control chars, and BiDi override characters from untrusted
-/// peer labels (display names, session titles) before showing them in doorbells or cards.
+/// Maximum tracked `(GrantId, ThreadId)` auto-turn counters (for slow-loop G9 protection).
+pub const MAX_TRACKED_THREADS: usize = 4_096;
+const DIRTY_SESSION_MODES_KEY: &str = "agentchat/dirty-session-modes";
+const PENDING_SERVER_STOPS_KEY: &str = "agentchat/pending-server-stops";
+const HOLD_DRAFTS_SECRET_KEY: &str = "agentchat/hold-drafts";
+
+/// Strips ANSI/C1 escapes (CSI, OSC, DCS, SOS, PM, APC), ASCII/Unicode control chars,
+/// BiDi override characters, zero-width formatters, and invisible Unicode Tag characters
+/// (`U+E0000..=U+E007F`) from untrusted peer labels before showing them in doorbells,
+/// inbox metadata, or approval cards.
 #[must_use]
 pub fn sanitize_label(raw: &str, max_chars: usize, fallback: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(max_chars));
-    let mut chars = raw.chars().peekable();
+    let (cleaned, _) = agentchat_policy::sanitize(raw);
+    let mut out = String::with_capacity(cleaned.len().min(max_chars));
     let mut prev_space = true;
-    while let Some(c) = chars.next() {
-        // Strip ANSI CSI / OSC escape sequences starting with ESC (0x1B).
-        if c == '\u{001B}' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for esc in chars.by_ref() {
-                    if ('@'..='~').contains(&esc) {
-                        break;
-                    }
-                }
-            } else if chars.peek() == Some(&']') {
-                chars.next();
-                for esc in chars.by_ref() {
-                    if esc == '\u{0007}' || esc == '\u{001B}' {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        // Strip BiDi overrides, isolates, direction marks, and zero-width formatters.
-        if matches!(
-            c,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        ) {
-            continue;
-        }
+    let mut count = 0usize;
+    for c in cleaned.chars() {
         if c.is_control() || c.is_whitespace() {
             if !prev_space {
+                if count >= max_chars {
+                    break;
+                }
                 out.push(' ');
+                count += 1;
                 prev_space = true;
             }
             continue;
         }
-        prev_space = false;
-        out.push(c);
-        if out.chars().count() >= max_chars {
+        if count >= max_chars {
             break;
         }
+        prev_space = false;
+        out.push(c);
+        count += 1;
     }
     let trimmed = out.trim();
     if trimmed.is_empty() {
@@ -440,7 +424,12 @@ pub struct State {
     pub jobs: BTreeMap<TaskId, AnswerJob>,
     pub rate: BTreeMap<GrantId, VecDeque<Timestamp>>,
     pub grant_auto_turns: BTreeMap<GrantId, VecDeque<Timestamp>>,
+    pub thread_auto_turns: BTreeMap<(GrantId, ThreadId), u32>,
+    pub thread_auto_turns_order: VecDeque<(GrantId, ThreadId)>,
     pub repeats: BTreeMap<GrantId, ([u8; 32], u32)>,
+    pub creating_sessions: BTreeSet<SharedSessionId>,
+    pub dirty_session_modes: BTreeMap<SharedSessionId, AnsweringMode>,
+    pub pending_server_stops: BTreeSet<SharedSessionId>,
     pub settings: BTreeMap<String, PendingSetting>,
     pub activity: VecDeque<ActivityRecord>,
     pub popup_tokens: BTreeSet<String>,
@@ -1379,5 +1368,136 @@ impl Engine {
             entry.lease = None;
             st.inbox.push(entry);
         }
+    }
+
+    pub(crate) async fn persist_dirty_session_modes(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot = self.state().dirty_session_modes.clone();
+        let _ = self
+            .put_encrypted_secret(
+                DIRTY_SESSION_MODES_KEY,
+                b"agentchat/v1/dirty-session-modes",
+                &snapshot,
+            )
+            .await;
+    }
+
+    pub(crate) async fn persist_pending_server_stops(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot: Vec<SharedSessionId> =
+            self.state().pending_server_stops.iter().cloned().collect();
+        let _ = self
+            .put_encrypted_secret(
+                PENDING_SERVER_STOPS_KEY,
+                b"agentchat/v1/pending-server-stops",
+                &snapshot,
+            )
+            .await;
+    }
+
+    pub(crate) async fn load_dirty_session_sync(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        if let Some(modes) = self
+            .get_encrypted_secret::<BTreeMap<SharedSessionId, AnsweringMode>>(
+                DIRTY_SESSION_MODES_KEY,
+                b"agentchat/v1/dirty-session-modes",
+            )
+            .await
+        {
+            let mut st = self.state();
+            for (sid, mode) in modes {
+                st.dirty_session_modes.insert(sid, mode);
+            }
+        }
+        if let Some(stops) = self
+            .get_encrypted_secret::<Vec<SharedSessionId>>(
+                PENDING_SERVER_STOPS_KEY,
+                b"agentchat/v1/pending-server-stops",
+            )
+            .await
+        {
+            let mut st = self.state();
+            for sid in stops {
+                st.pending_server_stops.insert(sid);
+            }
+        }
+    }
+
+    pub(crate) async fn persist_hold_draft(&self, id: &HoldId, draft: Option<&str>) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let mut map = self
+            .get_encrypted_secret::<BTreeMap<HoldId, String>>(
+                HOLD_DRAFTS_SECRET_KEY,
+                b"agentchat/v1/hold-drafts",
+            )
+            .await
+            .unwrap_or_default();
+        match draft {
+            Some(text) => {
+                map.insert(id.clone(), text.to_string());
+            }
+            None => {
+                map.remove(id);
+            }
+        }
+        let _ = self
+            .put_encrypted_secret(HOLD_DRAFTS_SECRET_KEY, b"agentchat/v1/hold-drafts", &map)
+            .await;
+    }
+
+    pub(crate) async fn load_hold_draft(&self, id: &HoldId) -> Option<String> {
+        let _guard = self.inner.secrets_lock.lock().await;
+        self.get_encrypted_secret::<BTreeMap<HoldId, String>>(
+            HOLD_DRAFTS_SECRET_KEY,
+            b"agentchat/v1/hold-drafts",
+        )
+        .await
+        .and_then(|mut map| map.remove(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_label;
+
+    #[test]
+    fn sanitize_label_strips_c1_ansi_osc_st_dcs_apc_and_unicode_tags() {
+        // 1. Existing ESC CSI + BiDi + CRLF behavior preserved.
+        assert_eq!(
+            sanitize_label("Evil\u{001B}[31m\u{202E}Name\r\nFakePrompt", 80, "Unknown"),
+            "EvilName FakePrompt"
+        );
+        // 2. Unicode Tag prompt-injection characters (U+E0000..=U+E007F) stripped completely.
+        assert_eq!(
+            sanitize_label(
+                "Alice\u{E0049}\u{E0047}\u{E004E}\u{E004F}\u{E0052}\u{E0045} Bob",
+                80,
+                "Unknown"
+            ),
+            "Alice Bob"
+        );
+        // 3. 8-bit C1 CSI (\u{009B}) and C1 OSC (\u{009D}...\u{009C}) stripped cleanly.
+        assert_eq!(
+            sanitize_label(
+                "Safe\u{009B}31m\u{009D}8;;https://evil.example\u{009C}Name",
+                80,
+                "Unknown"
+            ),
+            "SafeName"
+        );
+        // 4. 7-bit OSC terminated with ST (ESC \) leaks ZERO trailing backslash.
+        assert_eq!(
+            sanitize_label("One\u{001B}]0;evil-title\u{001B}\\Two", 80, "Unknown"),
+            "OneTwo"
+        );
+        // 5. DCS (ESC P) and APC (ESC _) payloads stripped completely.
+        assert_eq!(
+            sanitize_label(
+                "A\u{001B}Pdcs-payload\u{001B}\\B\u{001B}_apc-payload\u{001B}\\C",
+                80,
+                "Unknown"
+            ),
+            "ABC"
+        );
     }
 }

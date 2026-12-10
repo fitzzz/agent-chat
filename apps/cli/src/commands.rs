@@ -25,7 +25,7 @@ use crate::clients::{
     ClientContext, ClientHarness, ClientSetupOptions, check_client_configs, run_client_setup,
 };
 use crate::confirm::{extract_confirm_code, matches};
-use crate::ipc::{Target, connect, connect_hook, require_tty, take_popup_token};
+use crate::ipc::{Target, connect, connect_hook, connect_or_start, require_tty, take_popup_token};
 use crate::links::share_url;
 use crate::review::{Action, ReviewMode, ReviewState};
 
@@ -226,7 +226,7 @@ pub async fn open_link(target: &Target, raw: &str, notify_desktop: bool) -> Resu
     let outcome: Result<Value, CliError> = async {
         let url = share_url(raw, Brand::CURRENT.url_scheme)
             .map_err(|e| CliError::Usage(e.to_string()))?;
-        let client = connect(target, None).await?;
+        let client = connect_or_start(target, None).await?;
         client
             .request("share.open", &ShareOpenParams { url })
             .await
@@ -494,7 +494,7 @@ pub async fn setup(
         }
     }
     require_tty("agentchat setup")?;
-    let mut client = connect(target, None).await?;
+    let mut client = connect_or_start(target, None).await?;
     let mut out = std::io::stdout();
     setup_with_client(&mut client, server, SETUP_WAIT, &mut out).await
 }
@@ -657,6 +657,86 @@ pub async fn doctor(target: &Target) -> Result<(), CliError> {
                     ),
                 );
                 check(s.connected, "connected to peers".to_string());
+                match client
+                    .request::<_, Value>("daemon.doctor", &json!({}))
+                    .await
+                {
+                    Ok(report) => {
+                        let audit_ok = report
+                            .get("audit_chain_ok")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let audit_entries = report
+                            .get("audit_entries")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        check(
+                            audit_ok,
+                            if audit_ok {
+                                format!("audit hash chain verified ({audit_entries} entries)")
+                            } else {
+                                format!(
+                                    "audit hash chain TAMPERED{}",
+                                    report
+                                        .get("audit_tampered_at")
+                                        .and_then(Value::as_u64)
+                                        .map_or_else(String::new, |s| format!(" at entry {s}"))
+                                )
+                            },
+                        );
+                        let tampered_holds = report
+                            .get("tampered_holds")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        check(
+                            tampered_holds == 0,
+                            if tampered_holds == 0 {
+                                "persisted holds intact".to_string()
+                            } else {
+                                format!("{tampered_holds} tampered hold record(s) discarded")
+                            },
+                        );
+                        let incomplete = report
+                            .get("incomplete_ring_attempts")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        check(
+                            incomplete == 0,
+                            if incomplete == 0 {
+                                "no unconfirmed session wakes".to_string()
+                            } else {
+                                format!("{incomplete} session wake(s) never confirmed")
+                            },
+                        );
+                        if let Some(secret_store) = report.get("secret_store") {
+                            let ready = secret_store.as_str() == Some("ready")
+                                || secret_store.get("ready").is_some();
+                            check(ready, format!("secret store: {secret_store}"));
+                        }
+                        if let Some(sandbox) = report.get("sandbox") {
+                            println!("  sandbox strength: {sandbox}");
+                        }
+                        if let Some(answerers) = report.get("answerers").and_then(Value::as_array) {
+                            for entry in answerers {
+                                if let Some(pair) = entry.as_array()
+                                    && pair.len() == 2
+                                {
+                                    let mode = pair[0].as_str().unwrap_or("unknown");
+                                    let state = pair[1]
+                                        .get("readiness")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("unknown");
+                                    let detail = pair[1]
+                                        .get("reason")
+                                        .and_then(Value::as_str)
+                                        .map_or_else(String::new, |r| format!(" ({r})"));
+                                    println!("  answerer [{mode}]: {state}{detail}");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => check(false, format!("agentchatd doctor failed: {e}")),
+                }
                 if let Ok(snap) = first_snapshot(&mut client, Screen::Sessions).await
                     && let ScreenState::Sessions(view) = snap.state
                     && !view.sessions.is_empty()

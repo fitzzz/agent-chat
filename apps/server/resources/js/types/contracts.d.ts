@@ -124,5 +124,5 @@ export type ShareLandingPage = { share_id: ShareId, server_url: string, owner_di
 
 export type InstallPage = { server_url: string, install_commands: Array<InstallCommand>, };
 
-export type SettingsPage = { server_url: string, default_answering_mode: AnsweringMode, insecure_http_warning: boolean, sessions: Array<ManagedSessionDto>, };
+export type SettingsPage = { server_url: string, default_answering_mode: AnsweringMode, insecure_http_warning: boolean, sessions: Array<ManagedSessionDto>, notifications_enabled: boolean, tray_count_enabled: boolean, start_at_login: boolean, };
 

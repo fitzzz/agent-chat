@@ -150,6 +150,11 @@ impl Engine {
         let outcome = self.process_accepted_envelope(opened, sender_pinned).await;
         if outcome != InboundOutcome::Retry {
             self.clear_pending_inbox(&header.id).await;
+            let _ = self
+                .inner
+                .store
+                .inbox_mark_processed(&header.id, self.now())
+                .await;
         }
         outcome
     }
@@ -557,12 +562,18 @@ impl Engine {
                 }
                 u32::try_from(q.len()).unwrap_or(u32::MAX)
             });
-            let turns = st.grant_auto_turns.get_mut(&header.grant).map_or(0, |q| {
+            let grant_window_turns = st.grant_auto_turns.get_mut(&header.grant).map_or(0, |q| {
                 while q.front().is_some_and(|t| *t < window_start) {
                     q.pop_front();
                 }
                 u32::try_from(q.len()).unwrap_or(u32::MAX)
             });
+            let per_thread_turns = st
+                .thread_auto_turns
+                .get(&(header.grant.clone(), body.thread.clone()))
+                .copied()
+                .unwrap_or(0);
+            let turns = grant_window_turns.max(per_thread_turns);
             let repeats = req_digest.map_or(0, |digest| {
                 st.repeats
                     .get(&header.grant)

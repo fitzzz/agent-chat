@@ -352,6 +352,20 @@ pub trait Directory: Send + Sync {
     async fn list_sessions(&self) -> Result<Vec<ManagedSessionDto>, DirectoryError> {
         Err(DirectoryError::NotImplemented("list_sessions"))
     }
+    /// Syncs a locally authoritative answering-mode change to the server (`PUT /api/v1/sessions/{id}/mode`).
+    async fn set_session_mode(
+        &self,
+        session: &SharedSessionId,
+        mode: AnsweringMode,
+    ) -> Result<(), DirectoryError> {
+        let _ = (session, mode);
+        Err(DirectoryError::NotImplemented("set_session_mode"))
+    }
+    /// Stops a shared session on the server (`DELETE /api/v1/sessions/{id}`).
+    async fn stop_session(&self, session: &SharedSessionId) -> Result<(), DirectoryError> {
+        let _ = session;
+        Err(DirectoryError::NotImplemented("stop_session"))
+    }
     /// Dynamically updates the target server URL without restarting the daemon.
     async fn reconfigure_server(
         &self,
@@ -517,6 +531,24 @@ pub trait Store: Send + Sync {
         envelope_id: &EnvelopeId,
         now: Timestamp,
     ) -> Result<Accepted, StoreError>;
+
+    /// Marks an accepted inbox envelope as durably processed so housekeeping can prune it once
+    /// the replay-dedup freshness window passes.
+    async fn inbox_mark_processed(
+        &self,
+        id: &EnvelopeId,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        let _ = (id, now);
+        Ok(false)
+    }
+
+    /// Runs periodic SQLite housekeeping (pruning expired processed inbox rows, replay-dedup keys,
+    /// terminal outbox rows, and old messages).
+    async fn prune(&self, now: Timestamp) -> Result<(), StoreError> {
+        let _ = now;
+        Ok(())
+    }
 
     async fn begin_ring_attempt(
         &self,
@@ -699,6 +731,10 @@ pub struct WorkerOutput {
 #[async_trait]
 pub trait WorkerRuntime: Send + Sync {
     fn id(&self) -> &str;
+    /// Returns `false` for placeholder runtimes when no model is configured on this device.
+    fn is_configured(&self) -> bool {
+        true
+    }
     async fn run(
         &self,
         job: WorkerJob,

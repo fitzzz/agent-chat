@@ -461,11 +461,13 @@ fn card_choices(card: &ApprovalCard) -> Vec<(&'static str, ActionStyle, Binding)
         ActionStyle::Primary
     };
     let mut choices = Vec::new();
-    if let Some(draft) = &card.draft {
+    if card.draft.is_some() {
+        // Pass `edited_reply: None` so the engine re-validates and sends the full un-truncated
+        // raw draft (never the 2,000-char truncated / `[REDACTED]` UI display preview).
         choices.push((
             copy::CHOICE_SEND_DRAFT,
             approve_style,
-            decide(card, OwnerDecision::SendEditedReply, Some(card_text(draft))),
+            decide(card, OwnerDecision::SendEditedReply, None),
         ));
     }
     let first_style = if card.draft.is_some() {
@@ -711,7 +713,7 @@ mod tests {
             Some(ViewIntent::Decide {
                 hold: c.hold,
                 decision: OwnerDecision::SendEditedReply,
-                edited_reply: c.draft
+                edited_reply: None
             })
         );
     }

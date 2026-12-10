@@ -20,16 +20,19 @@ use laravel::validation::ValidRequest;
 
 use crate::config::ServerSettings;
 use crate::domain::limits::{
+    LINK_ATTEMPTS_PER_MINUTE_PER_IP, LINK_ATTEMPTS_PER_MINUTE_PER_USER,
     LOGIN_ATTEMPTS_PER_MINUTE_PER_ACCOUNT, LOGIN_ATTEMPTS_PER_MINUTE_PER_IP,
 };
 use crate::domain::now_ms;
 use crate::domain::secrets::normalize_user_code;
 use crate::domain::settings::{ModeChange, classify_mode_change, parse_mode};
 use crate::http::handlers::api::sync::{WidenModePayload, managed_sessions};
-use crate::http::support::{directory_entry, install_commands, notify_device, server_url};
+use crate::http::support::{
+    directory_entry, install_commands, notify_device, notify_user, server_url,
+};
 use crate::relay::hub::{Hub, HubEvent, Signal};
 use crate::store::shares::SessionRow;
-use crate::store::users::UserRow;
+use crate::store::users::{UserRow, UserSettings};
 use crate::store::{activity, devices, logins, settings, shares, users};
 
 const CONNECTOR_CATALOG: [(&str, &str); 17] = [
@@ -371,9 +374,12 @@ pub async fn stop_session(
         .await?
         .filter(|device| device.user_id == user.id)
         .ok_or_else(|| laravel::abort(404))?;
-    shares::stop_session(session.id).await?;
+    let grantees = shares::stop_session(session.id).await?;
     settings::expire_pending_for_session(session.id).await?;
     notify_device(&hub, device.id, "sessions").await;
+    for grantee in grantees {
+        notify_user(&hub, grantee, "grants").await?;
+    }
     Ok(Redirect::back().with("status", "Sharing stopped."))
 }
 
@@ -438,12 +444,16 @@ pub async fn revoke_device(
         .filter(|device| device.user_id == user.id)
         .ok_or_else(|| laravel::abort(404))?;
     if devices::revoke(device.id, user.id).await? {
+        let grantees = shares::stop_all_for_device(device.id).await?;
         settings::expire_pending_for_device(device.id).await?;
         hub.notify(HubEvent {
             device: device.id,
             signal: Signal::Revoked,
         })
         .await;
+        for grantee in grantees {
+            notify_user(&hub, grantee, "grants").await?;
+        }
     }
     Ok(Redirect::back().with("status", "Device removed."))
 }
@@ -454,11 +464,43 @@ pub struct LinkQuery {
     pub code: Option<String>,
 }
 
+async fn check_link_throttle(user_id: i64, ip: &str) -> laravel::Result<()> {
+    let user_key = format!("link-user:{user_id}");
+    if rate_limit::attempt(
+        &user_key,
+        Limit::per_minute(LINK_ATTEMPTS_PER_MINUTE_PER_USER),
+    )
+    .await?
+    .is_err()
+    {
+        return Err(laravel::abort_with(
+            429,
+            "too many device-link attempts; wait a minute and try again",
+        ));
+    }
+    let ip_key = format!("link-ip:{ip}");
+    if rate_limit::attempt(&ip_key, Limit::per_minute(LINK_ATTEMPTS_PER_MINUTE_PER_IP))
+        .await?
+        .is_err()
+    {
+        return Err(laravel::abort_with(
+            429,
+            "too many device-link attempts from this network; wait a minute",
+        ));
+    }
+    Ok(())
+}
+
 /// `GET /link?code=`: RFC 8628 verification page.
 pub async fn link_page(
-    Authenticated(_user): Authenticated<UserRow>,
+    Authenticated(user): Authenticated<UserRow>,
     query: Query<LinkQuery>,
+    request: Request,
 ) -> laravel::Result<Page> {
+    if query.code.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+        let ip = request.ip().to_string();
+        check_link_throttle(user.id, &ip).await?;
+    }
     let code = query.code.as_deref().and_then(normalize_user_code);
     let pending = match &code {
         Some(code) => logins::find_by_user_code(code)
@@ -494,8 +536,10 @@ pub struct LinkForm {
 /// `POST /link`: approve or deny a device code for the signed-in participant.
 pub async fn link_decide(
     Authenticated(user): Authenticated<UserRow>,
-    Valid(form): Valid<LinkForm>,
+    form: ValidRequest<LinkForm>,
 ) -> laravel::Result<Redirect> {
+    let ip = form.request().ip().to_string();
+    check_link_throttle(user.id, &ip).await?;
     let approve = match form.decision.as_str() {
         "approve" => true,
         "deny" => false,
@@ -546,13 +590,59 @@ pub async fn settings_page(
         .filter(|session| session.stopped_at.is_none())
         .collect();
     let sessions = managed_sessions(&active).await?;
+    let prefs = users::get_settings(user.id).await?;
     Ok(inertia::render(
         "Settings",
         SettingsPage {
             server_url: server_url(),
-            default_answering_mode: AnsweringMode::AskMeFirst,
+            default_answering_mode: prefs.default_answering_mode,
             insecure_http_warning: insecure,
             sessions,
+            notifications_enabled: prefs.notifications_enabled,
+            tray_count_enabled: prefs.tray_count_enabled,
+            start_at_login: prefs.start_at_login,
         },
     ))
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+#[derive(Debug)]
+pub struct UpdateSettingsForm {
+    pub default_answering_mode: Option<String>,
+    pub notifications_enabled: Option<bool>,
+    pub tray_count_enabled: Option<bool>,
+    pub start_at_login: Option<bool>,
+}
+
+/// `POST /settings`: persists the signed-in user's portal settings across reloads.
+pub async fn update_settings(
+    Authenticated(user): Authenticated<UserRow>,
+    Valid(form): Valid<UpdateSettingsForm>,
+) -> laravel::Result<Redirect> {
+    let mut current = users::get_settings(user.id).await?;
+    if let Some(raw_mode) = form.default_answering_mode.as_deref() {
+        current.default_answering_mode = parse_mode(raw_mode)
+            .ok_or_else(|| laravel::abort_with(422, "unknown answering mode"))?;
+    }
+    if let Some(v) = form.notifications_enabled {
+        current.notifications_enabled = v;
+    }
+    if let Some(v) = form.tray_count_enabled {
+        current.tray_count_enabled = v;
+    }
+    if let Some(v) = form.start_at_login {
+        current.start_at_login = v;
+    }
+    users::save_settings(
+        user.id,
+        UserSettings {
+            default_answering_mode: current.default_answering_mode,
+            notifications_enabled: current.notifications_enabled,
+            tray_count_enabled: current.tray_count_enabled,
+            start_at_login: current.start_at_login,
+        },
+    )
+    .await?;
+    Ok(Redirect::back().with("status", "Settings saved."))
 }

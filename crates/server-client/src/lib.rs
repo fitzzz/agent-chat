@@ -25,7 +25,8 @@ use agentchat_ports::{
     Reachability,
 };
 use agentchat_protocol::{
-    DeviceAddr, DeviceId, EnvelopeHeader, ParticipantId, ReasonCode, SealedEnvelope, ShareId,
+    AnsweringMode, DeviceAddr, DeviceId, EnvelopeHeader, ParticipantId, ReasonCode, SealedEnvelope,
+    ShareId, SharedSessionId,
 };
 use agentchat_server_contract::relay::{ClientFrame, ServerFrame};
 use agentchat_server_contract::web::ManagedSessionDto;
@@ -35,6 +36,7 @@ use agentchat_server_contract::{
     MailboxPostOutcome, MailboxPostRequest, PeerPresence, PresenceUpdate, RedeemShareRequest,
     RedeemShareResponse, ServerInfo, SettingRequestAckRequest, SettingRequestDto,
     ShareDescriptorResponse, ShareRecord, SignedConnectorFeedDto, UpdateDeviceKeysRequest,
+    UpdateSessionModeRequest,
 };
 use async_trait::async_trait;
 use futures_util::stream;
@@ -125,6 +127,11 @@ impl Drop for Inner {
             task.abort();
         }
     }
+}
+
+enum PollLoginOutcome {
+    Response(DeviceLoginPollResponse),
+    SlowDown(Option<u32>),
 }
 
 /// Control-plane client implementing [`Directory`] and the relay [`Link`].
@@ -612,27 +619,78 @@ impl ServerClient {
     }
 
     /// Runs the RFC 8628 polling loop for a started device login until it is approved,
-    /// denied, or expired, honouring the server's `interval_s` and `expires_in_s`.
+    /// denied, or expired, honouring the server's `interval_s`, `expires_in_s`, and `slow_down`.
     pub async fn complete_device_login(
         &self,
         start: &DeviceLoginStartResponse,
     ) -> Result<DeviceLoginPollResponse, DirectoryError> {
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(u64::from(start.expires_in_s));
-        let interval = Duration::from_secs(u64::from(start.interval_s));
+        let mut interval = Duration::from_secs(u64::from(start.interval_s));
         let req = DeviceLoginPollRequest {
             device_code: start.device_code.clone(),
         };
         loop {
-            match self.poll_device_login(&req).await? {
-                DeviceLoginPollResponse::Pending => {}
-                done => return Ok(done),
+            match self.poll_device_login_raw(&req).await? {
+                PollLoginOutcome::Response(DeviceLoginPollResponse::Pending) => {}
+                PollLoginOutcome::SlowDown(suggested_s) => {
+                    // RFC 8628 §3.5: increase poll interval by at least 5 seconds.
+                    let bumped = interval.saturating_add(Duration::from_secs(5));
+                    interval = match suggested_s {
+                        Some(s) => bumped.max(Duration::from_secs(u64::from(s))),
+                        None => bumped,
+                    };
+                }
+                PollLoginOutcome::Response(done) => return Ok(done),
             }
             if tokio::time::Instant::now() + interval >= deadline {
                 return Ok(DeviceLoginPollResponse::Expired);
             }
             tokio::time::sleep(interval).await;
         }
+    }
+
+    async fn poll_device_login_raw(
+        &self,
+        req: &DeviceLoginPollRequest,
+    ) -> Result<PollLoginOutcome, DirectoryError> {
+        let core = &self.inner.core;
+        let url = core.endpoint(&["api", "v1", "device-login", "token"])?;
+        let http = core.http_client();
+        let resp = http
+            .post(url)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .json(req)
+            .send()
+            .await
+            .map_err(net_err)?;
+        let status = resp.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let text = resp.text().await.unwrap_or_default();
+            if let Ok(body) = serde_json::from_str::<serde_json::Value>(&text)
+                && body.get("error").and_then(serde_json::Value::as_str) == Some("slow_down")
+            {
+                let suggested = body
+                    .get("interval_s")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                return Ok(PollLoginOutcome::SlowDown(suggested));
+            }
+            return Err(status_err(status, text));
+        }
+        if !status.is_success() {
+            return Err(status_err(status, resp.text().await.unwrap_or_default()));
+        }
+        let parsed: DeviceLoginPollResponse = resp.json().await.map_err(net_err)?;
+        if let DeviceLoginPollResponse::Approved {
+            device,
+            bearer_token,
+            ..
+        } = &parsed
+        {
+            self.set_credentials(device.clone(), Zeroizing::new(bearer_token.clone()));
+        }
+        Ok(PollLoginOutcome::Response(parsed))
     }
 
     async fn post_envelope(&self, envelope: &SealedEnvelope) -> Result<Disposition, LinkError> {
@@ -705,25 +763,10 @@ impl Directory for ServerClient {
         &self,
         req: &DeviceLoginPollRequest,
     ) -> Result<DeviceLoginPollResponse, DirectoryError> {
-        let resp: DeviceLoginPollResponse = self
-            .inner
-            .core
-            .send_json(
-                Method::POST,
-                &["api", "v1", "device-login", "token"],
-                Some(req),
-                false,
-            )
-            .await?;
-        if let DeviceLoginPollResponse::Approved {
-            device,
-            bearer_token,
-            ..
-        } = &resp
-        {
-            self.set_credentials(device.clone(), Zeroizing::new(bearer_token.clone()));
+        match self.poll_device_login_raw(req).await? {
+            PollLoginOutcome::Response(resp) => Ok(resp),
+            PollLoginOutcome::SlowDown(_) => Ok(DeviceLoginPollResponse::Pending),
         }
-        Ok(resp)
     }
 
     async fn update_device_keys(
@@ -898,6 +941,32 @@ impl Directory for ServerClient {
             .await
     }
 
+    async fn set_session_mode(
+        &self,
+        session: &SharedSessionId,
+        mode: AnsweringMode,
+    ) -> Result<(), DirectoryError> {
+        self.inner
+            .core
+            .send_empty(
+                Method::PUT,
+                &["api", "v1", "sessions", session.as_str(), "mode"],
+                Some(&UpdateSessionModeRequest { mode }),
+            )
+            .await
+    }
+
+    async fn stop_session(&self, session: &SharedSessionId) -> Result<(), DirectoryError> {
+        self.inner
+            .core
+            .send_empty::<()>(
+                Method::DELETE,
+                &["api", "v1", "sessions", session.as_str()],
+                None,
+            )
+            .await
+    }
+
     async fn reconfigure_server(
         &self,
         base_url: &str,
@@ -989,18 +1058,14 @@ impl Link for ServerClient {
             return Err(LinkError::Io("ack token belongs to another link".into()));
         }
         let core = &self.inner.core;
-        let (watermark, sent_over_ws) = core.relay.ack_cursor(token.cursor);
-        let Some(watermark) = watermark else {
-            // A lower cursor is still outstanding/retrying; wait before deleting on server.
-            return Ok(());
-        };
-        if sent_over_ws {
+        let (should_ack, sent_over_ws) = core.relay.ack_cursor(token.cursor);
+        if !should_ack || sent_over_ws {
             return Ok(());
         }
-        if let Err(err) = core.post_ack(watermark).await {
-            // The daemon already committed `inbox_accept`, so carry the server-side deletion
-            // watermark over to the next session even though this HTTP call failed.
-            core.relay.record_carry_over(watermark);
+        if let Err(err) = core.post_ack(token.cursor).await {
+            // The daemon already committed `inbox_accept`, so carry this cursor's server-side
+            // deletion over to the next session even though this HTTP call failed.
+            core.relay.record_carry_over(token.cursor);
             return Err(LinkError::Unreachable(err.to_string()));
         }
         Ok(())

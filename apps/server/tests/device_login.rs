@@ -280,3 +280,26 @@ async fn mint_device_rolls_back_claim_and_device_insert_on_failure(app: Applicat
         .assert_json_path("status", "approved");
     app.assert_database_count("devices", 1).await;
 }
+
+#[laravel::test]
+async fn link_device_code_verification_is_rate_limited(app: Application) {
+    let alice = user("alice").await;
+    for _ in 0..app::domain::limits::LINK_ATTEMPTS_PER_MINUTE_PER_USER {
+        let resp = app
+            .post("/link")
+            .acting_as(&alice)
+            .with_ip([198, 51, 100, 77])
+            .from("/link")
+            .form([("code", "BCDF-GHJK"), ("decision", "approve")])
+            .await;
+        // Invalid code returns validation redirect (302/422), never 429 before the limit.
+        assert_ne!(resp.status(), 429);
+    }
+    app.post("/link")
+        .acting_as(&alice)
+        .with_ip([198, 51, 100, 77])
+        .from("/link")
+        .form([("code", "BCDF-GHJK"), ("decision", "approve")])
+        .await
+        .assert_too_many_requests();
+}

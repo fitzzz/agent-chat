@@ -5,8 +5,8 @@
 use agentchat_crypto::Opened;
 use agentchat_ipc_contract::{ClientKind, InboxItem};
 use agentchat_policy::{
-    Cleared, HeldRequest, HoldReason, InboundDelivery, InboundVerdict, OwnerDecision,
-    build_doorbell, frame_for_model, release, restore, to_record,
+    Cleared, HeldRequest, HoldReason, InboundDelivery, OwnerDecision, build_doorbell,
+    escalate_cleared, frame_for_model, release, restore, to_record,
 };
 use agentchat_protocol::{
     AnsweredBy, AnsweringMode, BodyKind, EnvelopeBody, HoldId, Intent, Provenance, ReasonCode,
@@ -43,8 +43,10 @@ pub enum DecideOutcome {
 }
 
 impl Engine {
-    /// Re-evaluates an already-cleared request with the owner-pause stage tripped so it becomes
-    /// a MAC-persisted `Cleared<HeldRequest>` (see ICR WP3-001 for a direct `policy::escalate`).
+    /// Escalates an already-cleared `InboundDelivery` directly into a MAC-persisted
+    /// `Cleared<HeldRequest>` via `policy::escalate_cleared`, preserving the true `HoldReason`
+    /// and sanitized risk chips even after a daemon restart (when `opened` is `None`) or after
+    /// the original envelope freshness window has elapsed.
     pub(crate) async fn escalate_or_hold(
         &self,
         opened: Option<&Opened>,
@@ -53,25 +55,17 @@ impl Engine {
         chips: Vec<String>,
         draft: Option<String>,
     ) {
-        let Some(opened) = opened else {
-            // Restored after restart without the original envelope: keep the peer informed.
-            let d = delivery.get();
-            self.send_status(
-                &d.from,
-                &d.grant,
-                &d.body,
-                TaskState::InputRequired,
-                Some(ReasonCode::HeldForOwner),
-            )
-            .await;
-            self.set_ticket_state(
-                &d.body.task,
-                TaskState::InputRequired,
-                Some(ReasonCode::HeldForOwner),
-            );
+        let Some(held) = escalate_cleared(delivery, reason, &chips, self.now()) else {
+            self.reject_request(delivery, ReasonCode::PolicyDenied)
+                .await;
             return;
         };
-        self.escalate(opened, delivery, reason, chips, draft).await;
+        if self.inner.store.audit_append(held.receipt()).await.is_err() {
+            self.reject_request(delivery, ReasonCode::Unavailable).await;
+            return;
+        }
+        self.register_hold(held, None, Vec::new(), draft, opened.cloned())
+            .await;
     }
 
     pub(crate) async fn escalate(
@@ -82,20 +76,8 @@ impl Engine {
         chips: Vec<String>,
         draft: Option<String>,
     ) {
-        match self.evaluate(opened, &delivery.get().body, true).await {
-            InboundVerdict::Hold(held) => {
-                self.register_hold(held, Some(reason), chips, draft, Some(opened.clone()))
-                    .await;
-            }
-            InboundVerdict::Reject { code, .. } => self.reject_request(delivery, code).await,
-            InboundVerdict::Drop { .. } => {
-                self.set_ticket_state(&delivery.get().body.task, TaskState::Canceled, None);
-            }
-            InboundVerdict::Deliver(_) => {
-                self.reject_request(delivery, ReasonCode::PolicyDenied)
-                    .await;
-            }
-        }
+        self.escalate_or_hold(Some(opened), delivery, reason, chips, draft)
+            .await;
     }
 
     pub(crate) async fn register_hold(
@@ -109,6 +91,9 @@ impl Engine {
         let id = self.inner.ids.hold();
         let record = to_record(&held, &self.inner.identity.clearance);
         let _ = self.inner.store.hold_put(&id, &record).await;
+        if let Some(ref draft_text) = draft {
+            self.persist_hold_draft(&id, Some(draft_text)).await;
+        }
         let entry = self
             .build_hold_entry(&id, held, display_reason, extra_chips, draft, opened)
             .await;
@@ -234,8 +219,9 @@ impl Engine {
             }
             match restore(&record, &self.inner.identity.clearance) {
                 Some(held) => {
+                    let restored_draft = self.load_hold_draft(&id).await;
                     let entry = self
-                        .build_hold_entry(&id, held, None, Vec::new(), None, None)
+                        .build_hold_entry(&id, held, None, Vec::new(), restored_draft, None)
                         .await;
                     let endpoint = match &entry.session {
                         Some(s) => self.session_record(s).await.ok().map(|r| r.endpoint),
@@ -276,6 +262,7 @@ impl Engine {
                 None => {
                     tampered += 1;
                     let _ = self.inner.store.hold_take(&id).await;
+                    self.persist_hold_draft(&id, None).await;
                     tracing::warn!(target: "agentchat::holds", %id, "discarded tampered hold record");
                 }
             }
@@ -379,6 +366,7 @@ impl Engine {
             return self.send_edited_reply(hold, entry, edited_reply).await;
         }
         let _ = self.inner.store.hold_take(hold).await;
+        self.persist_hold_draft(hold, None).await;
         self.clear_hold_popup_token(hold);
         self.inner
             .views
@@ -393,6 +381,12 @@ impl Engine {
             let h = held.get();
             (h.from.clone(), h.grant.clone(), h.body.clone())
         };
+        if decision != OwnerDecision::Decline {
+            let key = (grant.clone(), body.thread.clone());
+            let mut st = self.state();
+            st.thread_auto_turns.remove(&key);
+            st.thread_auto_turns_order.retain(|k| k != &key);
+        }
         let now = self.now();
         let outcome = match decision {
             OwnerDecision::Decline | OwnerDecision::SendEditedReply => {
@@ -587,7 +581,10 @@ impl Engine {
         entry: HoldEntry,
         edited_reply: Option<String>,
     ) -> Result<DecideOutcome, EngineError> {
-        let Some(text) = edited_reply.or_else(|| entry.draft.clone()) else {
+        let Some(text) = edited_reply
+            .or_else(|| entry.draft.clone())
+            .or_else(|| entry.card.draft.clone())
+        else {
             self.state().holds.insert(hold.clone(), entry);
             return Err(EngineError::Invalid("no reply text provided".to_string()));
         };
@@ -619,7 +616,14 @@ impl Engine {
         match self.send_body(&from, &grant, reply, false).await {
             Ok(SendOutcome::Sent { redactions, .. }) => {
                 let _ = self.inner.store.hold_take(hold).await;
+                self.persist_hold_draft(hold, None).await;
                 self.clear_hold_popup_token(hold);
+                {
+                    let key = (grant.clone(), body.thread.clone());
+                    let mut st = self.state();
+                    st.thread_auto_turns.remove(&key);
+                    st.thread_auto_turns_order.retain(|k| k != &key);
+                }
                 self.inner
                     .views
                     .emit(&DomainEvent::HoldResolved { hold: hold.clone() });

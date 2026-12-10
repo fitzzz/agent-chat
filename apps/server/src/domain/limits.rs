@@ -72,6 +72,12 @@ pub const LOGIN_ATTEMPTS_PER_MINUTE_PER_ACCOUNT: u32 = 5;
 /// Failed dashboard login attempts per minute per source IP (independent of account).
 pub const LOGIN_ATTEMPTS_PER_MINUTE_PER_IP: u32 = 20;
 
+/// Device-code verification (`/link`) attempts per minute per authenticated user.
+pub const LINK_ATTEMPTS_PER_MINUTE_PER_USER: u32 = 10;
+
+/// Device-code verification (`/link`) attempts per minute per source IP.
+pub const LINK_ATTEMPTS_PER_MINUTE_PER_IP: u32 = 20;
+
 /// WebSocket upgrade attempts on `/relay/v1/ws` per client IP per minute.
 pub const WS_UPGRADES_PER_MINUTE_PER_IP: u32 = 60;
 

@@ -436,3 +436,60 @@ async fn ws_upgrade_is_rate_limited_per_ip_and_caps_concurrent_preauth_sessions(
         "authenticated WS session must release its pre-auth permit"
     );
 }
+
+#[laravel::test]
+async fn ws_pump_does_not_deadlock_under_bidirectional_burst_over_64_frames(app: Application) {
+    let p = pair(&app).await;
+    // Queue 120 offline mailbox envelopes (> 64-slot channel capacity) for Alice.
+    for i in 0..120u8 {
+        let (_, sealed) = seal(&p.bob, &p.alice, &p.grant, b"burst", 60, 20 + i);
+        let outcome = support::post_envelope(&app, &p.bob, &sealed).await;
+        assert_eq!(outcome["outcome"], "accepted");
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.into_router();
+    laravel::task::spawn(async move {
+        let _ = laravel::axum::serve(listener, router.into_make_service()).await;
+    });
+
+    let mut socket = ws_client::WsClient::connect(addr, "/relay/v1/ws").await;
+    let challenge = socket.recv_json().await;
+    let nonce = B64::decode(challenge["nonce"].as_str().unwrap()).unwrap();
+    socket
+        .send_text(&serde_json::to_string(&hello(&p.alice, 0)).unwrap())
+        .await;
+    socket
+        .send_text(
+            &serde_json::to_string(&prove(&p.alice, nonce.as_bytes(), "http://chat.test")).unwrap(),
+        )
+        .await;
+    assert_eq!(socket.recv_json().await["type"], "ready");
+
+    // Pipeline 120 Ping frames immediately BEFORE draining the 120 Deliver frames so both
+    // `in_tx` (64) and `out_tx` (64) saturate simultaneously.
+    for _ in 0..120 {
+        socket.send_text(r#"{"type":"ping"}"#).await;
+    }
+
+    let mut delivered = 0usize;
+    let mut pongs = 0usize;
+    let drain = tokio::time::timeout(Duration::from_secs(5), async {
+        while delivered < 120 || pongs < 120 {
+            let msg = socket.recv_json().await;
+            match msg["type"].as_str() {
+                Some("deliver") => delivered += 1,
+                Some("pong") => pongs += 1,
+                other => panic!("unexpected frame during burst: {other:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        drain.is_ok(),
+        "bidirectional burst timed out (deadlock): delivered={delivered}, pongs={pongs}"
+    );
+    assert_eq!(delivered, 120);
+    assert_eq!(pongs, 120);
+}

@@ -222,14 +222,73 @@ pub async fn set_session_wakes(id: i64, wakes: bool) -> laravel::Result<()> {
     Ok(())
 }
 
-pub async fn stop_session(id: i64) -> laravel::Result<()> {
+/// Stops a shared session, revokes all of its open shares and active grants, and returns the
+/// distinct grantee user IDs whose grants were revoked so callers can notify them.
+pub async fn stop_session(id: i64) -> laravel::Result<Vec<i64>> {
     let now = now_ms();
-    db::query!(
-        "UPDATE shared_sessions SET stopped_at = {now} WHERE id = {id} AND stopped_at IS NULL"
-    )
-    .update()
-    .await?;
-    Ok(())
+    laravel::db::transaction(async |_tx| {
+        let grantees = db::query!(
+            "SELECT DISTINCT grantee_user_id FROM grants \
+             WHERE shared_session_id = {id} AND revoked_at IS NULL"
+        )
+        .select_as::<i64>()
+        .await?;
+        db::query!(
+            "UPDATE shared_sessions SET stopped_at = {now} WHERE id = {id} AND stopped_at IS NULL"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "UPDATE shares SET revoked_at = {now} \
+             WHERE shared_session_id = {id} AND revoked_at IS NULL"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "UPDATE grants SET revoked_at = {now} \
+             WHERE shared_session_id = {id} AND revoked_at IS NULL"
+        )
+        .update()
+        .await?;
+        Ok(grantees)
+    })
+    .await
+}
+
+/// Stops all shared sessions owned by `device_id`, revoking their open shares and active grants,
+/// and returns the distinct affected grantee user IDs.
+pub async fn stop_all_for_device(device_id: i64) -> laravel::Result<Vec<i64>> {
+    let now = now_ms();
+    laravel::db::transaction(async |_tx| {
+        let grantees = db::query!(
+            "SELECT DISTINCT g.grantee_user_id FROM grants g \
+             JOIN shared_sessions s ON s.id = g.shared_session_id \
+             WHERE s.device_id = {device_id} AND g.revoked_at IS NULL"
+        )
+        .select_as::<i64>()
+        .await?;
+        db::query!(
+            "UPDATE shared_sessions SET stopped_at = {now} \
+             WHERE device_id = {device_id} AND stopped_at IS NULL"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "UPDATE shares SET revoked_at = {now} \
+             WHERE owner_device_id = {device_id} AND revoked_at IS NULL"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "UPDATE grants SET revoked_at = {now} \
+             WHERE shared_session_id IN (SELECT id FROM shared_sessions WHERE device_id = {device_id}) \
+               AND revoked_at IS NULL"
+        )
+        .update()
+        .await?;
+        Ok(grantees)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -495,16 +554,19 @@ pub async fn user_has_grant_for_session(session_id: i64, user_id: i64) -> larave
     Ok(count > 0)
 }
 
-/// Participants related to `user_id` through any active grant, in either direction.
+/// Participants related to `user_id` through any active grant on an active (non-stopped) session
+/// hosted by an active (non-revoked) device, in either direction.
 pub async fn related_user_ids(user_id: i64) -> laravel::Result<Vec<i64>> {
     let now = now_ms();
     db::query!(
         "SELECT DISTINCT d.user_id FROM grants g JOIN shared_sessions s ON s.id = g.shared_session_id \
          JOIN devices d ON d.id = s.device_id WHERE g.grantee_user_id = {user_id} \
          AND g.revoked_at IS NULL AND g.expires_at > {now} \
+         AND s.stopped_at IS NULL AND d.revoked_at IS NULL \
          UNION SELECT DISTINCT g.grantee_user_id FROM grants g \
          JOIN shared_sessions s ON s.id = g.shared_session_id JOIN devices d ON d.id = s.device_id \
-         WHERE d.user_id = {user_id} AND g.revoked_at IS NULL AND g.expires_at > {now}"
+         WHERE d.user_id = {user_id} AND g.revoked_at IS NULL AND g.expires_at > {now} \
+         AND s.stopped_at IS NULL AND d.revoked_at IS NULL"
     )
     .select_as::<i64>()
     .await

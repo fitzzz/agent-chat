@@ -233,7 +233,17 @@ async fn install_scripts_have_the_server_url_prefilled(app: Application) {
     app.get("/install.ps1")
         .await
         .assert_ok()
-        .assert_see("'https://chat.test'");
+        .assert_see("'https://chat.test'")
+        .assert_see("PROCESSOR_ARCHITECTURE")
+        .assert_see("setup --server $Server");
+
+    let cmds = app::http::support::install_commands("https://chat.test");
+    let win = cmds.iter().find(|c| c.os == "windows").unwrap();
+    assert!(
+        !win.command.contains("setup --server"),
+        "Windows one-liner must not invoke setup twice (install.ps1 already runs setup): {}",
+        win.command
+    );
 }
 
 #[laravel::test]

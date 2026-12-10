@@ -100,6 +100,23 @@ fn map_err(e: DoorError) -> ConnectorError {
     }
 }
 
+fn is_codex_client_process(name: &str, cmdline: &[String]) -> bool {
+    let argv0 = cmdline.first().map(String::as_str).unwrap_or_default();
+    let argv1 = cmdline.get(1).map(String::as_str).unwrap_or_default();
+    let matches_bin = |arg: &str| {
+        arg == "codex"
+            || arg.ends_with("/codex")
+            || arg.ends_with("\\codex.exe")
+            || arg.ends_with("\\codex")
+    };
+    let is_codex = name == "codex"
+        || matches_bin(argv0)
+        || ((name == "node" || argv0.ends_with("/node") || argv0.ends_with("\\node.exe"))
+            && matches_bin(argv1));
+    let is_server = cmdline.iter().any(|a| a == "app-server");
+    is_codex && !is_server
+}
+
 impl CodexConnector {
     fn with_door(manifest: ConnectorManifest, env: ConnectorEnv, door: Arc<dyn Door>) -> Self {
         Self {
@@ -138,15 +155,7 @@ impl CodexConnector {
             .processes
             .list_processes()
             .into_iter()
-            .filter(|p| {
-                let argv0 = p.cmdline.first().map(String::as_str).unwrap_or_default();
-                let is_codex = p.name == "codex"
-                    || argv0.ends_with("/codex")
-                    || argv0.ends_with("\\codex.exe")
-                    || argv0 == "codex";
-                let is_server = p.cmdline.iter().any(|a| a == "app-server");
-                is_codex && !is_server
-            })
+            .filter(|p| is_codex_client_process(&p.name, &p.cmdline))
             .map(|p| CodexProcess {
                 process: ProcessRef {
                     pid: p.pid,
@@ -517,7 +526,10 @@ fn resolver(env: &ConnectorEnv, manifest: &ConnectorManifest) -> Resolver {
         processes
             .list_processes()
             .iter()
-            .filter(|p| p.name == "codex")
+            .filter(|p| {
+                is_codex_client_process(&p.name, &p.cmdline)
+                    && !p.cmdline.iter().any(|a| a == "--no-daemon")
+            })
             .find_map(|p| {
                 let vars = processes.env_vars(p.pid, &["CODEX_HOME", "HOME"]);
                 let get = |k: &str| {
@@ -527,6 +539,19 @@ fn resolver(env: &ConnectorEnv, manifest: &ConnectorManifest) -> Resolver {
                 };
                 get("CODEX_HOME")
                     .or_else(|| get("HOME").map(|h| h.join(".codex")))
+                    .map(|dir| dir.join(&socket_name).to_string_lossy().into_owned())
+            })
+            .or_else(|| {
+                std::env::var("CODEX_HOME")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var("HOME")
+                            .ok()
+                            .filter(|v| !v.is_empty())
+                            .map(|h| PathBuf::from(h).join(".codex"))
+                    })
                     .map(|dir| dir.join(&socket_name).to_string_lossy().into_owned())
             })
     })
@@ -792,5 +817,33 @@ mod tests {
     #[test]
     fn bundled_manifest_parses_within_ceiling() {
         validate(&bundled_manifest().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn resolver_matches_node_wrapped_codex_and_skips_no_daemon() {
+        let (env, _) = crate::harness::env(
+            &json!({
+                "processes": [
+                    {
+                        "pid": 100,
+                        "name": "codex",
+                        "cmdline": ["codex", "--no-daemon"],
+                        "env": { "CODEX_HOME": "/tmp/no-daemon-codex" }
+                    },
+                    {
+                        "pid": 200,
+                        "name": "node",
+                        "cmdline": ["/usr/local/bin/codex"],
+                        "env": { "CODEX_HOME": "/tmp/node-wrapped-codex" }
+                    }
+                ]
+            }),
+            Arc::new(FakeSpawner::default()),
+        );
+        let resolve = resolver(&env, &bundled_manifest().unwrap());
+        assert_eq!(
+            resolve().as_deref(),
+            Some("/tmp/node-wrapped-codex/app-server-control.sock")
+        );
     }
 }

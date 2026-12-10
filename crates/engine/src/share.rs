@@ -154,6 +154,7 @@ impl Engine {
                     .to_string(),
             ));
         }
+        let existed = existing.is_some();
         let mut session = existing.unwrap_or_else(|| SharedSessionRecord {
             id: self.inner.ids.session(),
             endpoint: endpoint_id.clone(),
@@ -185,10 +186,33 @@ impl Engine {
         }
         let narrowed = prev_mode.is_some_and(|cur| mode < cur);
         session.mode = mode;
-        self.inner.store.put_shared_session(&session).await?;
-        if narrowed {
-            let _ = self.inner.store.set_mode(&session.id, mode).await;
-            self.cancel_jobs(&session.id, Some(mode));
+
+        // Guard against concurrent `sync_server_sessions` falsely revoking a session mid-creation,
+        // and avoid persisting a brand-new SharedSessionRecord until the server accepts it.
+        struct CreatingSessionGuard<'a> {
+            engine: &'a Engine,
+            session_id: SharedSessionId,
+        }
+        impl Drop for CreatingSessionGuard<'_> {
+            fn drop(&mut self) {
+                self.engine
+                    .state()
+                    .creating_sessions
+                    .remove(&self.session_id);
+            }
+        }
+        self.state().creating_sessions.insert(session.id.clone());
+        let _creating_guard = CreatingSessionGuard {
+            engine: self,
+            session_id: session.id.clone(),
+        };
+
+        if existed {
+            self.inner.store.put_shared_session(&session).await?;
+            if narrowed {
+                let _ = self.inner.store.set_mode(&session.id, mode).await;
+                self.cancel_jobs(&session.id, Some(mode));
+            }
         }
 
         // Mint ShareId BEFORE sealing so HKDF salt and AES-GCM AAD bind directly to ShareId
@@ -247,6 +271,21 @@ impl Engine {
                 "server ignored client-minted share id; refusing to issue undecryptable link"
                     .to_string(),
             ));
+        }
+        if !existed {
+            self.inner.store.put_shared_session(&session).await?;
+        }
+        let cleared_dirty = {
+            let mut st = self.state();
+            let d = st.dirty_session_modes.remove(&session.id).is_some();
+            let s = st.pending_server_stops.remove(&session.id);
+            (d, s)
+        };
+        if cleared_dirty.0 {
+            self.persist_dirty_session_modes().await;
+        }
+        if cleared_dirty.1 {
+            self.persist_pending_server_stops().await;
         }
         let effective_expiry = expires_at.min(record.expires_at);
         let owner_share = OwnerShare {
@@ -1141,6 +1180,7 @@ impl Engine {
             };
             for (hold_id, entry) in stale_holds {
                 let _ = self.inner.store.hold_take(&hold_id).await;
+                self.persist_hold_draft(&hold_id, None).await;
                 self.clear_hold_popup_token(&hold_id);
                 self.inner
                     .views
@@ -1181,9 +1221,9 @@ impl Engine {
             // Notify grantees with Control::GrantRevoked BEFORE revoking server share links so
             // the relay does not reject the revocation envelope due to a deleted server grant!
             let mut revoked_devices: BTreeSet<DeviceAddr> = BTreeSet::new();
-            for grant_id in grants {
-                let snapshot = self.inner.store.grant(&grant_id).await.ok().flatten();
-                let _ = self.inner.store.revoke_grant(&grant_id).await;
+            for grant_id in &grants {
+                let snapshot = self.inner.store.grant(grant_id).await.ok().flatten();
+                let _ = self.inner.store.revoke_grant(grant_id).await;
                 if let Some(g) = snapshot {
                     for device in &g.grantee_devices {
                         revoked_devices.insert(device.clone());
@@ -1198,13 +1238,41 @@ impl Engine {
                                 grant: grant_id.clone(),
                             }),
                         };
-                        let _ = self.send_body(device, &grant_id, body, false).await;
+                        let _ = self.send_body(device, grant_id, body, false).await;
                     }
                 }
+            }
+            for grant_id in &grants {
+                let mut st = self.state();
+                st.thread_auto_turns.retain(|(g, _), _| g != grant_id);
+                st.thread_auto_turns_order.retain(|(g, _)| g != grant_id);
             }
             for share in shares {
                 let _ = self.inner.directory.revoke_share(&share).await;
                 self.forget_owner_share(&share).await;
+            }
+            let cleared_dirty_mode = self
+                .state()
+                .dirty_session_modes
+                .remove(session_id)
+                .is_some();
+            if cleared_dirty_mode {
+                self.persist_dirty_session_modes().await;
+            }
+            match self.inner.directory.stop_session(session_id).await {
+                Ok(())
+                | Err(
+                    agentchat_ports::DirectoryError::NotFound(_)
+                    | agentchat_ports::DirectoryError::NotImplemented(_),
+                ) => {
+                    if self.state().pending_server_stops.remove(session_id) {
+                        self.persist_pending_server_stops().await;
+                    }
+                }
+                Err(_) => {
+                    self.state().pending_server_stops.insert(session_id.clone());
+                    self.persist_pending_server_stops().await;
+                }
             }
             self.bump();
             // Revoke LAN direct routes for any peer that no longer has an active grant/share.

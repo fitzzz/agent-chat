@@ -68,8 +68,9 @@ enum Seen {
 
 #[derive(Debug, Default)]
 struct DedupWindow {
-    entries: HashMap<EnvelopeId, Seen>,
-    order: VecDeque<EnvelopeId>,
+    next_gen: u64,
+    entries: HashMap<EnvelopeId, (u64, Seen)>,
+    order: VecDeque<(u64, EnvelopeId)>,
 }
 
 enum Verdict {
@@ -91,8 +92,8 @@ impl DedupWindow {
                 );
                 Verdict::Surface
             }
-            Some(Seen::Acked) => Verdict::AckNow,
-            Some(Seen::Pending { since, parked }) => {
+            Some((_, Seen::Acked)) => Verdict::AckNow,
+            Some((_, Seen::Pending { since, parked })) => {
                 if now.as_millis().saturating_sub(since.as_millis()) > PENDING_DEDUP_TTL_MS {
                     *since = now;
                     Verdict::Surface
@@ -108,22 +109,21 @@ impl DedupWindow {
 
     /// Marks `id` acked and returns any parked duplicate tokens that now need acking.
     fn acked(&mut self, id: &EnvelopeId) -> Vec<AckToken> {
-        match self.entries.insert(id.clone(), Seen::Acked) {
-            Some(Seen::Pending { parked, .. }) => parked,
-            Some(Seen::Acked) => Vec::new(),
-            None => {
-                self.order.push_back(id.clone());
-                self.evict();
-                Vec::new()
-            }
+        if let Some((_, entry)) = self.entries.get_mut(id) {
+            return match std::mem::replace(entry, Seen::Acked) {
+                Seen::Pending { parked, .. } => parked,
+                Seen::Acked => Vec::new(),
+            };
         }
+        self.insert(id.clone(), Seen::Acked);
+        Vec::new()
     }
 
     /// Releases a `Pending` entry on `nack` so a redelivery is immediately surfaced, returning
     /// any parked duplicate tokens that should also be released.
     fn nacked(&mut self, id: &EnvelopeId) -> Vec<AckToken> {
-        if matches!(self.entries.get(id), Some(Seen::Pending { .. }))
-            && let Some(Seen::Pending { parked, .. }) = self.entries.remove(id)
+        if matches!(self.entries.get(id), Some((_, Seen::Pending { .. })))
+            && let Some((_, Seen::Pending { parked, .. })) = self.entries.remove(id)
         {
             return parked;
         }
@@ -131,15 +131,24 @@ impl DedupWindow {
     }
 
     fn insert(&mut self, id: EnvelopeId, seen: Seen) {
-        self.entries.insert(id.clone(), seen);
-        self.order.push_back(id);
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+        self.entries.insert(id.clone(), (generation, seen));
+        self.order.push_back((generation, id));
         self.evict();
     }
 
     fn evict(&mut self) {
-        while self.order.len() > DEDUP_CAPACITY {
-            if let Some(old) = self.order.pop_front() {
-                self.entries.remove(&old);
+        while self.entries.len() > DEDUP_CAPACITY || self.order.len() > DEDUP_CAPACITY * 2 {
+            let Some((old_gen, old_id)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&old_id)
+                .is_some_and(|(current_gen, _)| *current_gen == old_gen)
+            {
+                self.entries.remove(&old_id);
             }
         }
     }
@@ -428,6 +437,36 @@ mod tests {
             w.acked(&id);
         }
         assert!(w.entries.len() <= DEDUP_CAPACITY);
-        assert_eq!(w.entries.len(), w.order.len());
+        assert!(w.order.len() <= DEDUP_CAPACITY * 2);
+    }
+
+    #[test]
+    fn dedup_window_nacked_entry_at_capacity_does_not_self_evict_on_redelivery() {
+        let mut w = DedupWindow::default();
+        let e0_relay = token(9, LinkKind::Relay, 1);
+        let e0_direct = token(9, LinkKind::Direct, 2);
+
+        // Observe E0 then nack it (leaving its stale generation at the front of `order`).
+        assert!(matches!(
+            w.observe(&e0_relay, Timestamp(0)),
+            Verdict::Surface
+        ));
+        assert!(w.nacked(&e0_relay.envelope_id).is_empty());
+
+        // Fill DEDUP_CAPACITY - 1 distinct IDs so `order.len() == DEDUP_CAPACITY` with E0 at front.
+        for n in 0..(DEDUP_CAPACITY - 1) {
+            let id = EnvelopeId::from_timestamp_and_random(n as u64 + 100, [5; 10]);
+            w.acked(&id);
+        }
+
+        // Re-observing E0 from Relay must NOT self-evict, so Direct's copy is parked.
+        assert!(matches!(
+            w.observe(&e0_relay, Timestamp(10)),
+            Verdict::Surface
+        ));
+        assert!(matches!(
+            w.observe(&e0_direct, Timestamp(11)),
+            Verdict::Park
+        ));
     }
 }

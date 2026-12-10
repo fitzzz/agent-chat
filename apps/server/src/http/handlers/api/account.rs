@@ -216,28 +216,59 @@ pub async fn put_presence(
     Ok(NoContent)
 }
 
-/// `GET /api/v1/presence`: LAN hints for my other devices and for peers I share a grant with.
+#[laravel::query]
+#[derive(Debug)]
+pub struct PresenceQuery {
+    pub participant: Option<String>,
+}
+
+/// `GET /api/v1/presence`: LAN hints for my other devices and for peers I share an active grant
+/// with. Honors optional `?participant=pt_...` filtering and batches lookups to avoid N+1 queries.
 pub async fn get_presence(
     Authenticated(me): Authenticated<DeviceUser>,
+    query: Query<PresenceQuery>,
 ) -> laravel::Result<Json<Vec<PeerPresence>>> {
     let now = now_ms();
-    let mut user_ids = shares::related_user_ids(me.user_pk()).await?;
-    user_ids.push(me.user_pk());
-    user_ids.sort_unstable();
-    user_ids.dedup();
-    let mut out = Vec::new();
-    for user_id in user_ids {
-        let Some(user) = users::find(user_id).await? else {
-            continue;
+    let mut allowed_user_ids = shares::related_user_ids(me.user_pk()).await?;
+    allowed_user_ids.push(me.user_pk());
+    allowed_user_ids.sort_unstable();
+    allowed_user_ids.dedup();
+
+    if let Some(raw_participant) = query
+        .participant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(target) = users::find_by_public_id(raw_participant).await? else {
+            return Ok(Json(Vec::new()));
         };
-        let participant = user.participant()?;
-        for device in devices::for_user(user_id, false).await? {
+        if allowed_user_ids.binary_search(&target.id).is_err() {
+            return Ok(Json(Vec::new()));
+        }
+        let participant = target.participant()?;
+        let mut out = Vec::new();
+        for device in devices::for_user(target.id, false).await? {
             if device.id == me.device_pk() || device.presence_at.is_none() || !device.is_online(now)
             {
                 continue;
             }
             out.push(device.presence(participant.clone())?);
         }
+        return Ok(Json(out));
+    }
+
+    let users_by_id = users::find_many(&allowed_user_ids).await?;
+    let active_devices = devices::for_users_active(&allowed_user_ids).await?;
+    let mut out = Vec::new();
+    for device in active_devices {
+        if device.id == me.device_pk() || device.presence_at.is_none() || !device.is_online(now) {
+            continue;
+        }
+        let Some(user) = users_by_id.get(&device.user_id) else {
+            continue;
+        };
+        out.push(device.presence(user.participant()?)?);
     }
     Ok(Json(out))
 }

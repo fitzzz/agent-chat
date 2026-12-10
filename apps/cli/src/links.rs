@@ -56,13 +56,30 @@ pub fn percent_decode(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Normalizes `raw` to a validated `https://` share link.
+fn is_loopback_http(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after) = authority.strip_prefix('[') {
+        after.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn is_allowed_share_origin(raw: &str) -> bool {
+    raw.starts_with("https://") || is_loopback_http(raw)
+}
+
+/// Normalizes `raw` to a validated `https://` (or loopback `http://`) share link.
 ///
 /// # Errors
 /// Unsupported schemes, missing or malformed links.
 pub fn share_url(raw: &str, scheme: &str) -> Result<String, LinkError> {
     let raw = raw.trim();
-    if raw.starts_with("https://") {
+    if is_allowed_share_origin(raw) {
         let parsed = ShareLink::parse_url(raw).map_err(|e| LinkError::Invalid(e.to_string()))?;
         return Ok(parsed.to_https_url());
     }
@@ -75,15 +92,16 @@ pub fn share_url(raw: &str, scheme: &str) -> Result<String, LinkError> {
         .map(|(_, q)| q)
         .ok_or(LinkError::MissingLink)?;
     if let Some(link) = query.split('&').find_map(|kv| kv.strip_prefix("link=")) {
-        let https = percent_decode(link).ok_or(LinkError::MissingLink)?;
-        if !https.starts_with("https://") {
+        let decoded = percent_decode(link).ok_or(LinkError::MissingLink)?;
+        if !is_allowed_share_origin(&decoded) {
             return Err(LinkError::UnsupportedScheme);
         }
-        let parsed = ShareLink::parse_url(&https).map_err(|e| LinkError::Invalid(e.to_string()))?;
+        let parsed =
+            ShareLink::parse_url(&decoded).map_err(|e| LinkError::Invalid(e.to_string()))?;
         return Ok(parsed.to_https_url());
     }
     let parsed = ShareLink::parse_url(raw).map_err(|e| LinkError::Invalid(e.to_string()))?;
-    if !parsed.server.starts_with("https://") {
+    if !is_allowed_share_origin(&parsed.server) {
         return Err(LinkError::UnsupportedScheme);
     }
     Ok(parsed.to_https_url())
@@ -170,5 +188,25 @@ mod tests {
             share_url("https://chat.example.com/not-a-share", "agentchat"),
             Err(LinkError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn accepts_loopback_http_and_rejects_remote_http() {
+        let mut local = sample_link();
+        local.server = "http://127.0.0.1:8080".to_string();
+        let url = local.to_https_url();
+        assert_eq!(share_url(&url, "agentchat").unwrap(), url);
+
+        let mut localhost = sample_link();
+        localhost.server = "http://localhost:3000".to_string();
+        let lh_url = localhost.to_https_url();
+        assert_eq!(share_url(&lh_url, "agentchat").unwrap(), lh_url);
+
+        let mut remote = sample_link();
+        remote.server = "http://192.168.1.10:8080".to_string();
+        assert_eq!(
+            share_url(&remote.to_https_url(), "agentchat"),
+            Err(LinkError::UnsupportedScheme)
+        );
     }
 }

@@ -30,8 +30,9 @@ use support::{ShareOptions, TestDevice, create_share, enroll, now_ms, redeem, se
 use tokio::sync::mpsc;
 
 /// Tables the application owns (framework cache/session/migration tables are excluded).
-const APP_TABLES: [&str; 9] = [
+const APP_TABLES: [&str; 10] = [
     "users",
+    "user_settings",
     "devices",
     "device_logins",
     "shared_sessions",

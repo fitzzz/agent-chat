@@ -864,3 +864,22 @@ async fn daemon_run_rotates_cookie_and_second_instance_fails_before_clobbering_c
     task.await.unwrap().unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn daemon_doctor_ipc_method_returns_report_for_cli_and_denies_mcp_shim() {
+    let f = fixture().await;
+
+    let mut cli = authed(&f, ClientKind::Cli, false).await;
+    let resp = cli.call("daemon.doctor", json!({})).await.unwrap();
+    assert!(
+        resp.error.is_none(),
+        "expected Ok doctor response: {resp:?}"
+    );
+    let result = resp.result.unwrap();
+    assert_eq!(result["audit_chain_ok"], json!(true));
+    assert_eq!(result["tampered_holds"], json!(0));
+
+    let mut shim = authed(&f, ClientKind::McpShim, false).await;
+    let denied = shim.call("daemon.doctor", json!({})).await.unwrap();
+    assert_eq!(denied.error.unwrap().code, -32001);
+}

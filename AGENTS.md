@@ -34,6 +34,7 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | Implementing connectors, SessionGraph dedupe, compat feeds, or $0 MockModel tests (WP-4) | [docs/architecture/connectors.md](docs/architecture/connectors.md) |
 | Proposing ICRs or updating frozen Ring 0/1 contracts and schemas | [docs/architecture/contracts.md](docs/architecture/contracts.md) |
 | Implementing the ports-only daemon engine, IPC server, or dual answering modes (WP-3) | [docs/architecture/engine.md](docs/architecture/engine.md) |
+| Reviewing AUDIT-001 Ring 0/1 additions (sync, prune, doctor) | [docs/architecture/icr/AUDIT-001.md](docs/architecture/icr/AUDIT-001.md) |
 | Reviewing Ring 0/1 contract additions for live cross-client 2-way MCP wakeup | [docs/architecture/icr/LIVE-001-live-mcp-wakeup.md](docs/architecture/icr/LIVE-001-live-mcp-wakeup.md) |
 | Building platform crates, Omarchy tray/notifications, or local binaries (WP-5) | [docs/architecture/platform.md](docs/architecture/platform.md) |
 | Building E2EE crypto, PolicyGuard, or outbound DLP scanner (WP-1) | [docs/architecture/security.md](docs/architecture/security.md) |

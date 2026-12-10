@@ -28,6 +28,7 @@ pub fn routes(route: &mut Router) {
             route.delete("/shares/{id}", shares::revoke);
 
             route.get("/sessions", sync::sessions);
+            route.put("/sessions/{id}/mode", sync::set_session_mode);
             route.delete("/sessions/{id}", sync::stop_session);
             route.get("/setting-requests", sync::setting_requests);
             route.post("/setting-requests/{id}/ack", sync::ack_setting_request);

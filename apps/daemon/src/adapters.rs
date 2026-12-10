@@ -170,6 +170,10 @@ impl WorkerRuntime for UnconfiguredRuntime {
         "unconfigured"
     }
 
+    fn is_configured(&self) -> bool {
+        false
+    }
+
     async fn run(
         &self,
         _job: WorkerJob,

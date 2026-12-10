@@ -44,6 +44,38 @@ function findChoice(card, predicate) {
   return (card.choices || []).find(predicate);
 }
 
+function isSevereCard(card) {
+  return !card.from_verified || (card.risk_chips || []).some((c) => Boolean(c.severe));
+}
+
+function whyHeldText(why) {
+  switch (why) {
+    case 'intent_requires_owner':
+      return 'Action requests always need your approval.';
+    case 'sensitive_content':
+      return 'Flagged as potentially sensitive or unsafe.';
+    case 'needs_private_context':
+      return 'Shared files did not have enough context.';
+    case 'loop_breaker':
+      return 'Paused after repeated automatic turns on this thread.';
+    case 'draft_needs_review':
+      return 'Draft needs your review before sending.';
+    case 'ask_me_first_mode':
+      return 'Session is set to ask you first.';
+    case 'paused':
+      return 'Automatic answers are paused.';
+    case 'budget_exceeded':
+      return 'Daily automatic answer limit reached.';
+    default:
+      return '';
+  }
+}
+
+function isLiveSessionChoice(choice) {
+  const label = String(choice.label || '').toLowerCase();
+  return label.includes('my session');
+}
+
 function renderWaiting(view) {
   const waitingEl = document.getElementById('tray-waiting');
   const countEl = document.getElementById('tray-count');
@@ -77,22 +109,69 @@ function renderWaiting(view) {
     title.className = 'req-title';
     title.textContent = card.text;
 
+    article.append(eyebrow, title);
+
+    const reason = whyHeldText(card.why_held);
+    if (reason) {
+      const whyEl = document.createElement('p');
+      whyEl.className = 'req-why';
+      whyEl.textContent = reason;
+      article.append(whyEl);
+    }
+
+    const chips = [];
+    if (!card.from_verified) {
+      chips.push({ label: 'Unverified device', severe: true });
+    }
+    for (const chip of card.risk_chips || []) {
+      chips.push(chip);
+    }
+    if (chips.length > 0) {
+      const chipsEl = document.createElement('div');
+      chipsEl.className = 'req-chips';
+      for (const chip of chips) {
+        const badge = document.createElement('span');
+        badge.className = chip.severe ? 'req-chip severe' : 'req-chip';
+        badge.textContent = chip.label;
+        chipsEl.append(badge);
+      }
+      article.append(chipsEl);
+    }
+
     const actions = document.createElement('div');
     actions.className = 'req-actions';
 
-    const allowChoice = findChoice(
-      card,
-      (c) => c.label !== 'Decline' && c.label !== 'Mute this sender',
-    );
-    if (allowChoice) {
+    const severe = isSevereCard(card);
+    const safeQuickChoice =
+      !severe && card.intent === 'ask'
+        ? findChoice(
+            card,
+            (c) =>
+              c.label !== 'Decline' &&
+              c.label !== 'Mute this sender' &&
+              !isLiveSessionChoice(c),
+          )
+        : null;
+
+    if (safeQuickChoice) {
       const allowBtn = document.createElement('button');
       allowBtn.type = 'button';
-      allowBtn.className = 'tray-btn primary';
-      allowBtn.textContent = 'Allow once';
+      allowBtn.className =
+        safeQuickChoice.style === 'primary' ? 'tray-btn primary' : 'tray-btn';
+      allowBtn.textContent = safeQuickChoice.label;
       allowBtn.addEventListener('click', () => {
-        void dispatchIntent({ intent: 'invoke_token', token: allowChoice.token });
+        void dispatchIntent({ intent: 'invoke_token', token: safeQuickChoice.token });
       });
       actions.append(allowBtn);
+    } else {
+      const reviewBtn = document.createElement('button');
+      reviewBtn.type = 'button';
+      reviewBtn.className = 'tray-btn';
+      reviewBtn.textContent = 'Review…';
+      reviewBtn.addEventListener('click', () => {
+        void dispatchIntent({ intent: 'open', screen: 'approvals' });
+      });
+      actions.append(reviewBtn);
     }
 
     if (card.intent === 'ask') {
@@ -119,7 +198,7 @@ function renderWaiting(view) {
       actions.append(declineBtn);
     }
 
-    article.append(eyebrow, title, actions);
+    article.append(actions);
 
     if (openReplyHold === card.hold) {
       const replyBox = document.createElement('div');
@@ -233,37 +312,64 @@ function renderBlockedCount(snapshot) {
   }
 }
 
+async function refreshSnapshots() {
+  const [trayRes, activityRes] = await Promise.all([
+    fetch('/v1/snapshot/tray', { headers: authHeaders() }).catch(() => null),
+    fetch('/v1/snapshot/activity', { headers: authHeaders() }).catch(() => null),
+  ]);
+  if (trayRes && trayRes.ok) renderTray(await trayRes.json());
+  if (activityRes && activityRes.ok) renderBlockedCount(await activityRes.json());
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
 async function subscribeEvents() {
-  try {
-    const res = await fetch('/v1/events', { headers: authHeaders({ accept: 'text/event-stream' }) });
-    if (!res.ok || !res.body) return;
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let idx = buffer.indexOf('\n\n');
-      while (idx !== -1) {
-        const frame = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 2);
-        for (const line of frame.split('\n')) {
-          if (line.startsWith('data: ')) {
-            try {
-              const snap = JSON.parse(line.slice(6));
-              if (snap.screen === 'tray') renderTray(snap);
-              if (snap.screen === 'activity') renderBlockedCount(snap);
-            } catch {
-              // Ignore malformed frame.
+  let backoffMs = 500;
+  let reconnecting = false;
+  while (true) {
+    try {
+      const res = await fetch('/v1/events', {
+        headers: authHeaders({ accept: 'text/event-stream' }),
+      });
+      if (res.ok && res.body) {
+        if (reconnecting) {
+          await refreshSnapshots();
+        }
+        reconnecting = true;
+        backoffMs = 500;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let idx = buffer.indexOf('\n\n');
+          while (idx !== -1) {
+            const frame = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            for (const line of frame.split('\n')) {
+              if (line.startsWith('data: ')) {
+                try {
+                  const snap = JSON.parse(line.slice(6));
+                  if (snap.screen === 'tray') renderTray(snap);
+                  if (snap.screen === 'activity') renderBlockedCount(snap);
+                } catch {
+                  // Ignore malformed frame.
+                }
+              }
             }
+            idx = buffer.indexOf('\n\n');
           }
         }
-        idx = buffer.indexOf('\n\n');
       }
+    } catch {
+      // Reconnect quietly with exponential backoff when bridge restarts.
     }
-  } catch {
-    // Reconnect quietly when bridge restarts.
+    await sleep(backoffMs);
+    backoffMs = Math.min(backoffMs * 2, 5000);
   }
 }
 
@@ -286,12 +392,7 @@ async function init() {
     return;
   }
 
-  const [trayRes, activityRes] = await Promise.all([
-    fetch('/v1/snapshot/tray', { headers: authHeaders() }).catch(() => null),
-    fetch('/v1/snapshot/activity', { headers: authHeaders() }).catch(() => null),
-  ]);
-  if (trayRes && trayRes.ok) renderTray(await trayRes.json());
-  if (activityRes && activityRes.ok) renderBlockedCount(await activityRes.json());
+  await refreshSnapshots();
   void subscribeEvents();
 }
 

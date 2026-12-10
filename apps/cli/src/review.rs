@@ -48,13 +48,11 @@ pub enum Action {
 
 fn decision_for_choice(
     label: &str,
-    draft: Option<&str>,
+    _draft: Option<&str>,
 ) -> Option<(OwnerDecision, Option<String>)> {
     match label {
-        copy::CHOICE_SEND_DRAFT => Some((
-            OwnerDecision::SendEditedReply,
-            draft.map(ToString::to_string),
-        )),
+        // Leave `edited_reply: None` so the daemon sends the full raw draft after DLP checks.
+        copy::CHOICE_SEND_DRAFT => Some((OwnerDecision::SendEditedReply, None)),
         copy::CHOICE_SHARED_FILES => Some((OwnerDecision::ApproveSharedFiles, None)),
         copy::CHOICE_SIDE_HELPER => Some((OwnerDecision::ApproveSideHelper, None)),
         copy::CHOICE_PASS_TO_SESSION | copy::CHOICE_LET_SESSION_ACT => {
@@ -480,7 +478,7 @@ mod tests {
                 params: ApprovalDecideParams {
                     hold: card.hold,
                     decision: OwnerDecision::SendEditedReply,
-                    edited_reply: card.draft,
+                    edited_reply: None,
                     confirm_code: Some("042918".into()),
                 },
                 label: copy::CHOICE_SEND_DRAFT.into(),

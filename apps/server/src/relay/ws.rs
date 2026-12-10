@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use futures_util::{SinkExt as _, StreamExt as _};
 use laravel::axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use laravel::container::Inject;
 use laravel::prelude::*;
@@ -88,52 +89,83 @@ pub async fn upgrade(hub: Inject<Hub>, request: Request) -> laravel::Result<Resp
         .into_response())
 }
 
-async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
-            code,
-            reason: reason.into(),
-        })))
-        .await;
-}
-
 /// Moves frames between the socket and the session until either side ends.
+///
+/// The WebSocket is split into independent reader and writer halves so outbound `Deliver` bursts
+/// from `session::serve` always drain to TCP even when `in_tx` is full from pipelined client
+/// frames, preventing a bidirectional bounded-channel deadlock.
 pub async fn pump(
-    mut socket: WebSocket,
+    socket: WebSocket,
     in_tx: mpsc::Sender<String>,
     mut out_rx: mpsc::Receiver<Outbound>,
 ) {
-    loop {
-        tokio::select! {
-            incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Text(text))) => {
+    let (mut ws_sink, mut ws_stream) = socket.split();
+    let (close_tx, mut close_rx) = mpsc::channel::<(u16, &'static str)>(1);
+
+    let reader = async move {
+        while let Some(incoming) = ws_stream.next().await {
+            match incoming {
+                Ok(Message::Text(text)) => {
                     if in_tx.send(text.as_str().to_owned()).await.is_err() {
                         return;
                     }
                 }
-                Some(Ok(Message::Binary(_))) => {
-                    close(&mut socket, CLOSE_PROTOCOL, "text frames only").await;
+                Ok(Message::Binary(_)) => {
+                    let _ = close_tx.send((CLOSE_PROTOCOL, "text frames only")).await;
+                    close_tx.closed().await;
                     return;
                 }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
-            },
-            outgoing = out_rx.recv() => match outgoing {
-                Some(Outbound::Frame(frame)) => {
-                    let Ok(text) = serde_json::to_string(&frame) else {
-                        close(&mut socket, CLOSE_POLICY, "encoding failed").await;
-                        return;
-                    };
-                    if socket.send(Message::Text(text.into())).await.is_err() {
+                Ok(Message::Ping(_) | Message::Pong(_)) => {}
+                Ok(Message::Close(_)) | Err(_) => return,
+            }
+        }
+    };
+
+    let writer = async move {
+        loop {
+            tokio::select! {
+                biased;
+                Some((code, reason)) = close_rx.recv() => {
+                    let _ = ws_sink
+                        .send(Message::Close(Some(CloseFrame {
+                            code,
+                            reason: reason.into(),
+                        })))
+                        .await;
+                    return;
+                }
+                outgoing = out_rx.recv() => match outgoing {
+                    Some(Outbound::Frame(frame)) => {
+                        let Ok(text) = serde_json::to_string(&frame) else {
+                            let _ = ws_sink
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: CLOSE_POLICY,
+                                    reason: "encoding failed".into(),
+                                })))
+                                .await;
+                            return;
+                        };
+                        if ws_sink.send(Message::Text(text.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(Outbound::Close { code, reason }) => {
+                        let _ = ws_sink
+                            .send(Message::Close(Some(CloseFrame {
+                                code,
+                                reason: reason.into(),
+                            })))
+                            .await;
                         return;
                     }
-                }
-                Some(Outbound::Close { code, reason }) => {
-                    close(&mut socket, code, reason).await;
-                    return;
-                }
-                None => return,
-            },
+                    None => return,
+                },
+            }
         }
+    };
+
+    tokio::select! {
+        () = reader => {}
+        () = writer => {}
     }
 }

@@ -1,5 +1,5 @@
-import { Link } from '@inertiajs/react';
-import { useState } from 'react';
+import { Link, router } from '@inertiajs/react';
+import { useEffect, useState } from 'react';
 import { Layout } from '../components/Layout';
 import { CheckIcon, ChevronRightIcon } from '../components/Icons';
 import { MODE_DESCRIPTIONS, MODE_LABELS, MODE_ORDER } from '../shared';
@@ -56,10 +56,39 @@ export default function Settings(props: SettingsPage) {
   const [copiedServer, setCopiedServer] = useState(false);
   const [defaultMode, setDefaultMode] = useState<AnsweringMode>(props.default_answering_mode);
   const [prefs, setPrefs] = useState<LocalPrefs>({
-    notifications: true,
-    trayCount: true,
-    startAtLogin: true,
+    notifications: props.notifications_enabled ?? true,
+    trayCount: props.tray_count_enabled ?? true,
+    startAtLogin: props.start_at_login ?? true,
   });
+
+  useEffect(() => {
+    setDefaultMode(props.default_answering_mode);
+    setPrefs({
+      notifications: props.notifications_enabled ?? true,
+      trayCount: props.tray_count_enabled ?? true,
+      startAtLogin: props.start_at_login ?? true,
+    });
+  }, [
+    props.default_answering_mode,
+    props.notifications_enabled,
+    props.tray_count_enabled,
+    props.start_at_login,
+  ]);
+
+  const saveSettings = (nextMode: AnsweringMode, nextPrefs: LocalPrefs) => {
+    setDefaultMode(nextMode);
+    setPrefs(nextPrefs);
+    router.post(
+      '/settings',
+      {
+        default_answering_mode: nextMode,
+        notifications_enabled: nextPrefs.notifications,
+        tray_count_enabled: nextPrefs.trayCount,
+        start_at_login: nextPrefs.startAtLogin,
+      },
+      { preserveScroll: true },
+    );
+  };
 
   const copyServer = async () => {
     try {
@@ -125,7 +154,7 @@ export default function Settings(props: SettingsPage) {
                   role="radio"
                   aria-checked={selected}
                   className={`radio-card${selected ? ' selected' : ''}`}
-                  onClick={() => setDefaultMode(mode)}
+                  onClick={() => saveSettings(mode, prefs)}
                 >
                   <span className="radio-card-top">
                     <span className="radio-card-title">{MODE_LABELS[mode]}</span>
@@ -173,19 +202,25 @@ export default function Settings(props: SettingsPage) {
               title="Desktop notifications"
               description="A short alert when a request needs you."
               value={prefs.notifications}
-              onChange={(notifications) => setPrefs((p) => ({ ...p, notifications }))}
+              onChange={(notifications) =>
+                saveSettings(defaultMode, { ...prefs, notifications })
+              }
             />
             <ToggleControl
               title="Count on the tray icon"
               description="Shows how many requests are waiting."
               value={prefs.trayCount}
-              onChange={(trayCount) => setPrefs((p) => ({ ...p, trayCount }))}
+              onChange={(trayCount) =>
+                saveSettings(defaultMode, { ...prefs, trayCount })
+              }
             />
             <ToggleControl
               title="Start at login"
               description="Keeps the tray ready after a restart."
               value={prefs.startAtLogin}
-              onChange={(startAtLogin) => setPrefs((p) => ({ ...p, startAtLogin }))}
+              onChange={(startAtLogin) =>
+                saveSettings(defaultMode, { ...prefs, startAtLogin })
+              }
             />
           </div>
         </div>

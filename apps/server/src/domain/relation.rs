@@ -69,6 +69,9 @@ pub fn check_relation(
         && recipient.device != grant.owner_device;
 
     if grantee_to_owner {
+        if grant.session_stopped {
+            return Err(ReasonCode::Unavailable);
+        }
         if grant.revoked {
             return Err(ReasonCode::NotAuthorized);
         }
@@ -77,9 +80,6 @@ pub fn check_relation(
         }
         if grant.muted {
             return Err(ReasonCode::PolicyDenied);
-        }
-        if grant.session_stopped {
-            return Err(ReasonCode::Unavailable);
         }
         return Ok(Direction::GranteeToOwner);
     }

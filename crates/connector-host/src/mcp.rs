@@ -505,7 +505,7 @@ impl Connector for McpSessionConnector {
                     state: SessionState::Idle,
                     process: Some(anchor.anchor_proc),
                     cwd: anchor.cwd.clone(),
-                    repo_root: None,
+                    repo_root: anchor.cwd.as_deref().and_then(crate::resolve_git_repo_root),
                     harness_version: None,
                     metadata,
                 }

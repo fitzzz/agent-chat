@@ -269,6 +269,20 @@ fn is_agentchat_hook_entry(val: &Value, harness: &str) -> bool {
     false
 }
 
+/// Quotes a CLI binary path for shell hook execution (`sh -c`, PowerShell, and `cmd.exe /c`)
+/// whenever it contains whitespace or shell metacharacters.
+fn quote_hook_bin(cli_bin: &str) -> String {
+    let needs_quote = cli_bin.is_empty()
+        || cli_bin.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '&' | '|' | ';' | '$' | '`')
+        });
+    if !needs_quote {
+        return cli_bin.to_string();
+    }
+    let escaped = cli_bin.replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
 fn upsert_hook_file(
     path: PathBuf,
     harness: &str,
@@ -294,7 +308,8 @@ fn upsert_hook_file(
         };
         list.retain(|entry| !is_agentchat_hook_entry(entry, harness));
         if !remove {
-            let cmd = format!("{cli_bin} hook {harness} {event}");
+            let quoted = quote_hook_bin(cli_bin);
+            let cmd = format!("{quoted} hook {harness} {event}");
             list.push(json!({
                 "hooks": [
                     { "type": "command", "command": cmd }
@@ -978,6 +993,45 @@ mod tests {
         assert_eq!(checks.len(), 1);
         assert!(!checks[0].ok);
         assert!(checks[0].message.contains("tools.listen.background"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hook_setup_quotes_cli_path_with_spaces_and_uninstalls_cleanly() {
+        let (root, mut ctx) = temp_ctx("quoted-hook");
+        ctx.cli_bin =
+            "C:\\Users\\Jane Doe\\AppData\\Local\\Programs\\agentchat\\agentchat.exe".to_string();
+        let settings_path = root.join("claude").join("settings.json");
+        let edit = upsert_hook_file(
+            settings_path.clone(),
+            "claude",
+            &ctx.cli_bin,
+            &["PreToolUse", "Stop"],
+            false,
+        )
+        .unwrap()
+        .expect("planned edit");
+        let parsed: Value = serde_json::from_str(&edit.after).unwrap();
+        let cmd = parsed["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            cmd,
+            "\"C:\\Users\\Jane Doe\\AppData\\Local\\Programs\\agentchat\\agentchat.exe\" hook claude PreToolUse"
+        );
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        std::fs::write(&settings_path, &edit.after).unwrap();
+        let removed = upsert_hook_file(
+            settings_path,
+            "claude",
+            &ctx.cli_bin,
+            &["PreToolUse", "Stop"],
+            true,
+        )
+        .unwrap()
+        .expect("planned removal");
+        let after_rm: Value = serde_json::from_str(&removed.after).unwrap();
+        assert!(after_rm["hooks"].as_object().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

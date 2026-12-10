@@ -19,7 +19,6 @@ pub fn server_url() -> String {
 #[must_use]
 pub fn install_commands(origin: &str) -> Vec<InstallCommand> {
     let brand = Brand::CURRENT;
-    let cli = brand.bin_cli;
     let env = brand.env_var("SERVER");
     vec![
         InstallCommand {
@@ -35,9 +34,7 @@ pub fn install_commands(origin: &str) -> Vec<InstallCommand> {
         InstallCommand {
             os: "windows".into(),
             label: "Windows (PowerShell)".into(),
-            command: format!(
-                "$env:{env}='{origin}'; irm {origin}/install.ps1 | iex; {cli} setup --server {origin}"
-            ),
+            command: format!("$env:{env}='{origin}'; irm {origin}/install.ps1 | iex"),
         },
     ]
 }

@@ -5,7 +5,7 @@ use agentchat_protocol::{AnsweringMode, B64};
 use agentchat_server_contract::web::ManagedSessionDto;
 use agentchat_server_contract::{
     ActivityEventDto, SettingRequestAckRequest, SettingRequestDto, SettingRequestKind,
-    SignedConnectorFeedDto,
+    SignedConnectorFeedDto, UpdateSessionModeRequest,
 };
 use laravel::auth::Authenticated;
 use laravel::container::Inject;
@@ -16,7 +16,7 @@ use serde::Deserialize;
 use crate::config::ServerSettings;
 use crate::http::extract::ApiJson;
 use crate::http::guards::DeviceUser;
-use crate::http::support::notify_device;
+use crate::http::support::{notify_device, notify_user};
 use crate::relay::hub::Hub;
 use crate::store::shares::SessionRow;
 use crate::store::{activity, devices, settings, shares, users};
@@ -87,17 +87,40 @@ pub async fn sessions(
     Ok(Json(managed_sessions(&active).await?))
 }
 
+/// `PUT /api/v1/sessions/{id}/mode`: the owning local device pushes an authoritative answering
+/// mode change (Law L8: local human authority lives on the owning device).
+pub async fn set_session_mode(
+    Authenticated(me): Authenticated<DeviceUser>,
+    Params(id): Params<String>,
+    ApiJson(body): ApiJson<UpdateSessionModeRequest>,
+) -> laravel::Result<NoContent> {
+    let session = shares::find_session_by_public_id(&id)
+        .await?
+        .filter(|session| session.device_id == me.device_pk())
+        .ok_or_else(|| laravel::abort(404))?;
+    if session.stopped_at.is_some() {
+        return Err(laravel::abort_with(409, "that shared session has stopped"));
+    }
+    shares::set_session_mode(session.id, body.mode).await?;
+    settings::expire_pending_for_session(session.id).await?;
+    Ok(NoContent)
+}
+
 /// `DELETE /api/v1/sessions/{id}`: the owning device stops sharing a session.
 pub async fn stop_session(
     Authenticated(me): Authenticated<DeviceUser>,
+    hub: Inject<Hub>,
     Params(id): Params<String>,
 ) -> laravel::Result<NoContent> {
     let session = shares::find_session_by_public_id(&id)
         .await?
         .filter(|session| session.device_id == me.device_pk())
         .ok_or_else(|| laravel::abort(404))?;
-    shares::stop_session(session.id).await?;
+    let grantees = shares::stop_session(session.id).await?;
     settings::expire_pending_for_session(session.id).await?;
+    for grantee in grantees {
+        notify_user(&hub, grantee, "grants").await?;
+    }
     Ok(NoContent)
 }
 

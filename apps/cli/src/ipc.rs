@@ -123,6 +123,66 @@ pub async fn connect(
     Ok(client)
 }
 
+fn resolve_daemon_bin() -> std::path::PathBuf {
+    let bin_name = format!(
+        "{}{}",
+        Brand::CURRENT.bin_daemon,
+        std::env::consts::EXE_SUFFIX
+    );
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(&bin_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    std::path::PathBuf::from(bin_name)
+}
+
+/// Connects to `agentchatd`, automatically spawning a sibling `agentchatd` binary in the
+/// background if the daemon is not running yet (used by `setup` and `open-url`/`connect`).
+///
+/// # Errors
+/// Daemon could not be started or remained unreachable after startup backoff.
+pub async fn connect_or_start(
+    target: &Target,
+    popup_token: Option<String>,
+) -> Result<DaemonClient, CliError> {
+    match connect(target, popup_token.clone()).await {
+        Ok(client) => return Ok(client),
+        Err(CliError::Daemon(_)) => {}
+        Err(other) => return Err(other),
+    }
+
+    let daemon_bin = resolve_daemon_bin();
+    let _ = std::process::Command::new(&daemon_bin)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+
+    let mut last_err = None;
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let refreshed = Target {
+            paths: target.paths.clone(),
+            endpoint: discover_endpoint(&target.paths, None),
+            cookie: target.cookie.clone(),
+        };
+        match connect(&refreshed, popup_token.clone()).await {
+            Ok(client) => return Ok(client),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        CliError::Daemon(format!(
+            "timed out waiting for {} to start",
+            daemon_bin.display()
+        ))
+    }))
+}
+
 /// Connects and handshakes as `ClientKind::Hook` for harness lifecycle callbacks.
 ///
 /// # Errors

@@ -46,6 +46,8 @@ pub enum IpcMethod {
     DaemonHello,
     #[serde(rename = "daemon.status")]
     DaemonStatus,
+    #[serde(rename = "daemon.doctor")]
+    DaemonDoctor,
     #[serde(rename = "view.subscribe")]
     ViewSubscribe,
     #[serde(rename = "view.dispatch")]
@@ -91,6 +93,10 @@ pub enum IpcMethod {
 pub const fn method_allowed(client: ClientKind, method: IpcMethod, is_tty: bool) -> bool {
     match method {
         IpcMethod::DaemonHello | IpcMethod::DaemonStatus => true,
+        IpcMethod::DaemonDoctor => matches!(
+            client,
+            ClientKind::Cli | ClientKind::Shell | ClientKind::View | ClientKind::Popup
+        ),
         IpcMethod::ViewSubscribe | IpcMethod::ViewDispatch => match client {
             ClientKind::Shell | ClientKind::View | ClientKind::Popup => true,
             ClientKind::Cli => is_tty,

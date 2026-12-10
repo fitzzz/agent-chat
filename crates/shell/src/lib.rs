@@ -348,8 +348,7 @@ impl Shell {
                 Event::Tray(e) => self.on_tray(e, Some(&client)).await,
                 Event::Notification(e) => self.on_notification(e, Some(&client)).await,
                 Event::Bridge(intent) => {
-                    dispatch(Some(&client), intent).await;
-                    false
+                    self.act(MenuTarget::Dispatch(intent), Some(&client)).await
                 }
             };
             if quit {

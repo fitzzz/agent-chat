@@ -167,8 +167,8 @@ impl HttpModelClient {
         Ok(Self { endpoint, http, id })
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.endpoint.base_url.trim_end_matches('/'))
+    fn endpoint_url(&self) -> String {
+        resolve_endpoint_url(&self.endpoint.base_url, self.endpoint.flavor)
     }
 
     async fn post(&self, url: String, body: Value) -> Result<Value, AnswerError> {
@@ -212,16 +212,46 @@ impl ModelClient for HttpModelClient {
     }
 
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, AnswerError> {
+        let url = self.endpoint_url();
         match self.endpoint.flavor {
             ModelFlavor::AnthropicMessages => {
                 let body = anthropic_request(&self.endpoint.model, request);
-                let value = self.post(self.url("/v1/messages"), body).await?;
+                let value = self.post(url, body).await?;
                 parse_anthropic_response(&value)
             }
             ModelFlavor::OpenAiChatCompletions => {
                 let body = openai_request(&self.endpoint.model, request);
-                let value = self.post(self.url("/v1/chat/completions"), body).await?;
+                let value = self.post(url, body).await?;
                 parse_openai_response(&value)
+            }
+        }
+    }
+}
+
+/// Resolves the final inference URL without duplicating `/v1` when the configured base URL
+/// already carries a versioned prefix (e.g. `https://api.openai.com/v1`,
+/// `https://openrouter.ai/api/v1`, `https://generativelanguage.googleapis.com/v1beta/openai`)
+/// or the full endpoint suffix.
+#[must_use]
+pub fn resolve_endpoint_url(base_url: &str, flavor: ModelFlavor) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    match flavor {
+        ModelFlavor::AnthropicMessages => {
+            if base.ends_with("/messages") {
+                base.to_string()
+            } else if base.ends_with("/v1") {
+                format!("{base}/messages")
+            } else {
+                format!("{base}/v1/messages")
+            }
+        }
+        ModelFlavor::OpenAiChatCompletions => {
+            if base.ends_with("/chat/completions") {
+                base.to_string()
+            } else if base.ends_with("/v1") || base.ends_with("/openai") {
+                format!("{base}/chat/completions")
+            } else {
+                format!("{base}/v1/chat/completions")
             }
         }
     }
@@ -511,5 +541,59 @@ mod tests {
             timeout_ms: 30_000,
         };
         assert!(!format!("{ep:?}").contains("sk-ant-secret"));
+    }
+
+    #[test]
+    fn resolve_endpoint_url_avoids_duplicate_v1_and_handles_full_or_versioned_paths() {
+        assert_eq!(
+            resolve_endpoint_url("https://api.openai.com", ModelFlavor::OpenAiChatCompletions),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_endpoint_url(
+                "https://api.openai.com/v1",
+                ModelFlavor::OpenAiChatCompletions
+            ),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_endpoint_url(
+                "https://openrouter.ai/api/v1/",
+                ModelFlavor::OpenAiChatCompletions
+            ),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_endpoint_url(
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                ModelFlavor::OpenAiChatCompletions
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            resolve_endpoint_url(
+                "http://localhost:8000/v1/chat/completions",
+                ModelFlavor::OpenAiChatCompletions
+            ),
+            "http://localhost:8000/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_endpoint_url("https://api.anthropic.com", ModelFlavor::AnthropicMessages),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            resolve_endpoint_url(
+                "https://api.anthropic.com/v1/",
+                ModelFlavor::AnthropicMessages
+            ),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            resolve_endpoint_url(
+                "https://proxy.example.com/custom/messages",
+                ModelFlavor::AnthropicMessages
+            ),
+            "https://proxy.example.com/custom/messages"
+        );
     }
 }

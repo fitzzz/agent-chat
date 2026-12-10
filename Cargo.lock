@@ -147,6 +147,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml",
  "tracing",
 ]
 
@@ -374,6 +375,7 @@ dependencies = [
  "agentchat-transport-iroh",
  "async-trait",
  "clap",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",

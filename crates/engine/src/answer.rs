@@ -24,7 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::RepoAccess;
 use crate::engine::{
-    AnswerJob, Engine, InboxEntry, MAX_LABEL_CHARS, MAX_TRACKED_GRANTS, sanitize_label,
+    AnswerJob, Engine, InboxEntry, MAX_LABEL_CHARS, MAX_TRACKED_GRANTS, MAX_TRACKED_THREADS,
+    sanitize_label,
 };
 use crate::pipeline::outbound::SendOutcome;
 
@@ -213,6 +214,20 @@ impl Engine {
                 q.pop_front();
             }
             q.push_back(now);
+            let thread_key = (d.grant.clone(), d.body.thread.clone());
+            if let Some(count) = st.thread_auto_turns.get_mut(&thread_key) {
+                *count = count.saturating_add(1);
+            } else {
+                while st.thread_auto_turns.len() >= MAX_TRACKED_THREADS {
+                    if let Some(oldest) = st.thread_auto_turns_order.pop_front() {
+                        st.thread_auto_turns.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+                st.thread_auto_turns.insert(thread_key.clone(), 1);
+                st.thread_auto_turns_order.push_back(thread_key);
+            }
         }
         let persist_engine = self.clone();
         self.inner.tasks.spawn(async move {

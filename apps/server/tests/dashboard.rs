@@ -326,3 +326,114 @@ async fn sessions_endpoints_batch_queries_without_n_plus_1(app: Application) {
         "GET /sessions must execute a constant number of queries (no N+1)"
     );
 }
+
+#[laravel::test]
+async fn stopping_session_and_revoking_device_close_shares_grants_and_lan_presence(
+    app: Application,
+) {
+    let alice_user = user("alice").await;
+    let bob_user = user("bob").await;
+    let alice_laptop = enroll(&app, &alice_user, "alice-laptop", 10).await;
+    let alice_desktop = enroll(&app, &alice_user, "alice-desktop", 11).await;
+    let bob = enroll(&app, &bob_user, "bob-laptop", 12).await;
+
+    // Publish LAN presence on Alice's desktop.
+    app.put("/api/v1/presence")
+        .token(&alice_desktop.token)
+        .json(json!({
+            "transport_key": agentchat_protocol::B64(vec![0x42; 32]),
+            "direct_candidates": ["192.168.1.50:7777"],
+        }))
+        .await
+        .assert_no_content();
+
+    // 1. Share from laptop, redeem by Bob -> Bob sees Alice's desktop presence.
+    let share1 = create_share(&app, &alice_laptop, ShareOptions::default(), 13).await;
+    let _grant1 = support::redeem(&app, &bob, &share1).await;
+    app.get("/api/v1/presence")
+        .token(&bob.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1);
+
+    // Stopping the session via device API revokes open shares/grants and hides LAN presence.
+    app.delete(format!("/api/v1/sessions/{}", share1.session))
+        .token(&alice_laptop.token)
+        .await
+        .assert_no_content();
+    app.get("/api/v1/presence")
+        .token(&bob.token)
+        .await
+        .assert_ok()
+        .assert_json_count(0);
+
+    // 2. Share a second session from laptop, redeem by Bob, then revoke alice_laptop.
+    let share2 = create_share(&app, &alice_laptop, ShareOptions::default(), 14).await;
+    let _grant2 = support::redeem(&app, &bob, &share2).await;
+    app.get("/api/v1/presence")
+        .token(&bob.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1);
+
+    app.post(format!("/devices/{}/revoke", alice_laptop.id))
+        .acting_as(&alice_user)
+        .await
+        .assert_redirect();
+
+    // Revoking alice_laptop stops its sessions, closes its share descriptors, and revokes Bob's
+    // visibility into alice_desktop's LAN presence.
+    app.get("/sessions")
+        .acting_as(&alice_user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .has_count("sessions", 0);
+    app.get(format!("/api/v1/s/{}/descriptor", share2.id))
+        .await
+        .assert_not_found();
+    app.get("/api/v1/presence")
+        .token(&bob.token)
+        .await
+        .assert_ok()
+        .assert_json_count(0);
+}
+
+#[laravel::test]
+async fn settings_page_persists_changes_across_reloads(app: Application) {
+    let alice = user("alice").await;
+
+    app.get("/settings")
+        .acting_as(&alice)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Settings")
+        .equals("default_answering_mode", "ask_me_first")
+        .equals("notifications_enabled", true)
+        .equals("tray_count_enabled", true)
+        .equals("start_at_login", true);
+
+    app.post("/settings")
+        .acting_as(&alice)
+        .from("/settings")
+        .json(json!({
+            "default_answering_mode": "shared_context_only",
+            "notifications_enabled": false,
+            "tray_count_enabled": true,
+            "start_at_login": false,
+        }))
+        .await
+        .assert_redirect();
+
+    app.get("/settings")
+        .acting_as(&alice)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Settings")
+        .equals("default_answering_mode", "shared_context_only")
+        .equals("notifications_enabled", false)
+        .equals("tray_count_enabled", true)
+        .equals("start_at_login", false);
+}

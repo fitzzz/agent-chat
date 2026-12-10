@@ -40,12 +40,26 @@ pub fn current_euid() -> Option<u32> {
 /// # Errors
 /// I/O failures, or `PermissionDenied` when the directory belongs to someone else.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), PlatformError> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(PlatformError::PermissionDenied(format!(
+            "{} must be a real directory, not a symlink",
+            dir.display()
+        )));
+    }
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)
         .map_err(|e| io("create directory", dir, &e))?;
-    let meta = std::fs::metadata(dir).map_err(|e| io("stat directory", dir, &e))?;
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| io("lstat directory", dir, &e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(PlatformError::PermissionDenied(format!(
+            "{} must be a real directory, not a symlink",
+            dir.display()
+        )));
+    }
     if let Some(uid) = current_euid()
         && meta.uid() != uid
     {
@@ -151,5 +165,23 @@ mod tests {
             0o600
         );
         assert!(current_euid().is_some());
+    }
+
+    #[test]
+    fn ensure_private_dir_rejects_symlinks_without_chmodding_target() {
+        let root = tempfile::tempdir().unwrap();
+        let real_dir = root.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::fs::set_permissions(&real_dir, Permissions::from_mode(0o755)).unwrap();
+        let link_dir = root.path().join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let err = ensure_private_dir(&link_dir).unwrap_err();
+        assert!(matches!(err, PlatformError::PermissionDenied(_)));
+        assert_eq!(
+            std::fs::metadata(&real_dir).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "symlink target permissions must remain untouched"
+        );
     }
 }

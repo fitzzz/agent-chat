@@ -60,6 +60,7 @@ const KEY_CHECK_PLAINTEXT: &[u8] = b"agentchat/v1/store-key-check";
 const META_KEY_CHECK: &str = "key_check";
 const META_AUDIT_HEAD: &str = "audit_head";
 const META_AUDIT_HEAD_MAC: &str = "audit_head_mac";
+const META_AUDIT_KEYED_FROM: &str = "audit_keyed_from";
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 const MS_PER_DAY: u64 = 86_400 * 1_000;
 
@@ -340,6 +341,7 @@ impl SqliteStore {
             audit_key,
         });
         inner.check_or_init_key()?;
+        inner.upgrade_legacy_audit_chain_if_needed()?;
         Ok(Self { inner })
     }
 
@@ -604,6 +606,92 @@ impl SqliteInner {
         )
         .map_err(sql_err)?;
         Ok(())
+    }
+
+    fn read_audit_keyed_from(&self, conn: &Connection) -> Result<Option<u64>, StoreError> {
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![META_AUDIT_KEYED_FROM],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+        let (nonce, ct) = split_nonce(&blob)?;
+        let plaintext =
+            self.at_rest
+                .open(&aad("meta", "value", META_AUDIT_KEYED_FROM), ct, nonce)?;
+        let bytes: [u8; 8] = plaintext
+            .as_slice()
+            .try_into()
+            .map_err(|_| StoreError::Integrity("audit keyed_from has wrong length".into()))?;
+        Ok(Some(u64::from_be_bytes(bytes)))
+    }
+
+    fn write_audit_keyed_from(&self, conn: &Connection, seq: u64) -> Result<(), StoreError> {
+        let (ct, nonce) = self.at_rest.seal(
+            &aad("meta", "value", META_AUDIT_KEYED_FROM),
+            &seq.to_be_bytes(),
+        )?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![META_AUDIT_KEYED_FROM, join_nonce(&nonce, &ct)],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Seamlessly upgrades an existing legacy unkeyed audit chain (`audit_head_mac` absent,
+    /// `count > 0`) when the store is first opened with `audit_key`: verifies the existing unkeyed
+    /// chain completely, records `audit_keyed_from = count + 1`, and seals `audit_head_mac` with
+    /// `audit_key`. Already-tampered legacy chains fail closed.
+    fn upgrade_legacy_audit_chain_if_needed(&self) -> Result<(), StoreError> {
+        let Some(audit_key) = self.audit_key.as_deref() else {
+            return Ok(());
+        };
+        let needs_upgrade = {
+            let conn = self.lock();
+            let has_mac = self.read_audit_head_mac(&conn)?.is_some();
+            if has_mac {
+                false
+            } else {
+                let count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0))
+                    .map_err(sql_err)?;
+                count > 0
+            }
+        };
+        if !needs_upgrade {
+            return Ok(());
+        }
+        // Fail closed if the pre-existing unkeyed chain was already tampered with.
+        let count = self.verify_audit_chain(None)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        if self.read_audit_head_mac(&tx)?.is_some() {
+            return tx.commit().map_err(sql_err);
+        }
+        let Some((head_count, head_hash)) = self.read_audit_head(&tx)? else {
+            return Err(StoreError::AuditTampered { seq: 1 });
+        };
+        if head_count != count {
+            return Err(StoreError::AuditTampered {
+                seq: count.min(head_count).saturating_add(1),
+            });
+        }
+        self.write_audit_keyed_from(&tx, count.saturating_add(1))?;
+        let tag = audit_head_mac(audit_key, count, &head_hash);
+        self.write_audit_head_mac(&tx, &tag)?;
+        tx.commit().map_err(sql_err)
     }
 
     fn load_session(
@@ -1492,6 +1580,15 @@ impl SqliteInner {
 
     fn verify_audit_chain(&self, audit_key: Option<&[u8; 32]>) -> Result<u64, StoreError> {
         let conn = self.lock();
+        let keyed_from = match audit_key {
+            Some(_) => match self.read_audit_keyed_from(&conn) {
+                Ok(Some(0)) => return Err(StoreError::AuditTampered { seq: 1 }),
+                Ok(Some(k)) => k,
+                Ok(None) => 1,
+                Err(_) => return Err(StoreError::AuditTampered { seq: 1 }),
+            },
+            None => u64::MAX,
+        };
         let mut stmt = conn
             .prepare("SELECT seq, record, hash FROM audit ORDER BY seq")
             .map_err(sql_err)?;
@@ -1513,8 +1610,10 @@ impl SqliteInner {
                 return Err(StoreError::AuditTampered { seq: expected_seq });
             }
             let expected = match audit_key {
-                Some(key) => audit_chain_next_keyed(key, &prev, &record),
-                None => audit_chain_next(&prev, &record),
+                Some(key) if expected_seq >= keyed_from => {
+                    audit_chain_next_keyed(key, &prev, &record)
+                }
+                _ => audit_chain_next(&prev, &record),
             };
             if hash.as_slice() != expected.as_slice() {
                 return Err(StoreError::AuditTampered { seq: expected_seq });
@@ -1523,6 +1622,11 @@ impl SqliteInner {
             count = expected_seq;
         }
         drop(stmt);
+        if audit_key.is_some() && keyed_from > count.saturating_add(1) {
+            return Err(StoreError::AuditTampered {
+                seq: count.saturating_add(1),
+            });
+        }
         let head = self
             .read_audit_head(&conn)
             .map_err(|_| StoreError::AuditTampered {
@@ -1634,6 +1738,20 @@ impl Store for SqliteStore {
         let envelope_id = envelope_id.clone();
         self.run_blocking(move |inner| inner.inbox_accept(&sealed, &envelope_id, now))
             .await
+    }
+
+    async fn inbox_mark_processed(
+        &self,
+        id: &EnvelopeId,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        Self::inbox_mark_processed(self, id, now).await
+    }
+
+    async fn prune(&self, now: Timestamp) -> Result<(), StoreError> {
+        Self::prune(self, now, &PrunePolicy::default())
+            .await
+            .map(|_| ())
     }
 
     async fn begin_ring_attempt(
@@ -1884,5 +2002,44 @@ mod tests {
         assert_eq!(state, TaskState::DeliveryUncertain);
         assert_eq!(reason, None);
         assert_eq!(reply.as_deref(), Some("answer"));
+    }
+
+    #[tokio::test]
+    async fn legacy_unkeyed_audit_chain_upgrades_cleanly_to_keyed_audit_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("upgrade.db");
+        let store_key = [0x11; 32];
+        let audit_key = [0x22; 32];
+        let receipt = |n: u64| Receipt {
+            envelope_id: EnvelopeId::from_timestamp_and_random(n, [n as u8; 10]),
+            evaluated_at: Timestamp(n * 1_000),
+            stages: Vec::new(),
+            redactions: 0,
+        };
+
+        // 1. Pre-upgrade unkeyed store writes 2 audit entries.
+        {
+            let legacy = SqliteStore::open(&db, store_key).unwrap();
+            legacy.audit_append(&receipt(1)).await.unwrap();
+            legacy.audit_append(&receipt(2)).await.unwrap();
+            assert_eq!(legacy.verify_audit_chain().await.unwrap(), 2);
+        }
+
+        // 2. Reopen with `open_with_audit_key`: existing entries verify cleanly, new entry is keyed.
+        {
+            let keyed = SqliteStore::open_with_audit_key(&db, store_key, audit_key).unwrap();
+            assert_eq!(keyed.verify_audit_chain().await.unwrap(), 2);
+            keyed.audit_append(&receipt(3)).await.unwrap();
+            assert_eq!(keyed.verify_audit_chain().await.unwrap(), 3);
+            assert_eq!(
+                keyed.verify_audit_chain_with_key(&audit_key).await.unwrap(),
+                3
+            );
+            // Wrong audit key is rejected.
+            assert!(matches!(
+                keyed.verify_audit_chain_with_key(&[0x99; 32]).await,
+                Err(StoreError::AuditTampered { .. })
+            ));
+        }
     }
 }

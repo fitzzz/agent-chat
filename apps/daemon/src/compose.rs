@@ -156,7 +156,7 @@ fn is_loopback_http(raw: &str) -> bool {
 }
 
 /// Opens a session's jailed `FsRepoReader` + `.agentchat/policy.toml`, failing closed if the
-/// policy file exists but cannot be read cleanly.
+/// policy file is a dangling symlink, unreadable, or malformed TOML.
 pub fn open_session_repo(session: &SharedSessionRecord) -> Result<RepoAccess, AnswerError> {
     let Some(root) = session.repo_root.as_deref() else {
         return Ok(RepoAccess {
@@ -164,15 +164,6 @@ pub fn open_session_repo(session: &SharedSessionRecord) -> Result<RepoAccess, An
             policy: None,
         });
     };
-    let policy_path = root.join(".agentchat").join("policy.toml");
-    if policy_path.exists() {
-        std::fs::read_to_string(&policy_path).map_err(|e| {
-            AnswerError::PathDenied(format!(
-                "refusing repo access: unreadable {}: {e}",
-                policy_path.display()
-            ))
-        })?;
-    }
     let (reader, policy) =
         FsRepoReader::open_with_policy(root, &session.shared_paths, TrackedFiles::Git)?;
     Ok(RepoAccess { reader, policy })
@@ -235,20 +226,32 @@ fn parse_model_profile(text: &str) -> Option<ModelEndpoint> {
 
     let trimmed = text.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        for pair in inner.split(',') {
-            if let Some((k, v)) = pair.split_once(':') {
-                let k = k.trim().trim_matches('"');
-                let v = v.trim().trim_matches('"');
-                assign(
-                    k,
-                    v,
+        let obj =
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(trimmed).ok()?;
+        for (k, v) in obj {
+            match v {
+                serde_json::Value::String(s) => assign(
+                    &k,
+                    &s,
                     &mut flavor,
                     &mut base_url,
                     &mut model,
                     &mut api_key,
                     &mut timeout_ms,
-                );
+                ),
+                serde_json::Value::Number(n) => {
+                    let s = n.to_string();
+                    assign(
+                        &k,
+                        &s,
+                        &mut flavor,
+                        &mut base_url,
+                        &mut model,
+                        &mut api_key,
+                        &mut timeout_ms,
+                    );
+                }
+                _ => {}
             }
         }
     } else {
@@ -380,21 +383,22 @@ pub async fn compose(
 
     let store_key =
         load_or_create_key(platform.secrets.as_ref(), STORE_KEY, entropy.as_ref()).await?;
-    let db_path = data_dir.join(DB_FILE);
-    if !db_path.exists() {
-        platform_select::write_private_file(&db_path, &[])
-            .map_err(|e| format!("create {}: {e}", db_path.display()))?;
-    }
-    let store = SqliteStore::open(&db_path, store_key).map_err(|e| format!("open store: {e}"))?;
-    platform_select::restrict_private_file(&db_path)
-        .map_err(|e| format!("restrict {}: {e}", db_path.display()))?;
-
     let device_secret = load_or_create_key(
         platform.secrets.as_ref(),
         DEVICE_SECRET_KEY,
         entropy.as_ref(),
     )
     .await?;
+    let audit_key = agentchat_crypto::DeviceSecret::from_bytes(device_secret).derive_audit_key();
+    let db_path = data_dir.join(DB_FILE);
+    if !db_path.exists() {
+        platform_select::write_private_file(&db_path, &[])
+            .map_err(|e| format!("create {}: {e}", db_path.display()))?;
+    }
+    let store = SqliteStore::open_with_audit_key(&db_path, store_key, *audit_key)
+        .map_err(|e| format!("open store: {e}"))?;
+    platform_select::restrict_private_file(&db_path)
+        .map_err(|e| format!("restrict {}: {e}", db_path.display()))?;
 
     // Load saved server URL, enrolled DeviceId, and bearer token from SecretStore.
     let saved_server_url = platform
@@ -630,6 +634,23 @@ mod tests {
         assert_eq!(js.flavor, ModelFlavor::AnthropicMessages);
         assert_eq!(js.model, "claude-sonnet-4");
         assert_eq!(js.api_key.as_deref(), Some("sk-ant-test-1234"));
+
+        // Pretty-printed JSON with numeric timeout_ms and comma/colon inside api_key.
+        let pretty = parse_model_profile(
+            r#"{
+                "flavor": "openai",
+                "base_url": "https://openrouter.ai/api/v1",
+                "model": "gpt-5",
+                "api_key": "sk-or-v1,part2:colon",
+                "timeout_ms": 45000
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(pretty.flavor, ModelFlavor::OpenAiChatCompletions);
+        assert_eq!(pretty.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(pretty.model, "gpt-5");
+        assert_eq!(pretty.api_key.as_deref(), Some("sk-or-v1,part2:colon"));
+        assert_eq!(pretty.timeout_ms, 45_000);
     }
 
     #[test]

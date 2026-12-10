@@ -490,9 +490,12 @@ impl IpcServer {
                             .await;
                     }
                 };
-                let wait_fut =
-                    self.engine
-                        .wait(&session.caller, session.conn_id, session.peer_pid, p);
+                let wait_fut = self.engine.wait_with_accept(
+                    &session.caller,
+                    session.conn_id,
+                    session.peer_pid,
+                    p,
+                );
                 let result = tokio::select! {
                     () = shutdown.cancelled() => return false,
                     eof = read_frame_into(reader, frame_buf, max) => match eof {
@@ -504,16 +507,20 @@ impl IpcServer {
                     },
                     res = wait_fut => res,
                 };
-                let resp = match result {
-                    Ok((wait_res, _delivery)) => match to_value(&wait_res) {
-                        Ok(v) => ok_response(id, v),
-                        Err(e) => err_response(id, e.code(), e.to_string()),
+                let (resp, mut accept_guard) = match result {
+                    Ok((wait_res, _delivery, guard)) => match to_value(&wait_res) {
+                        Ok(v) => (ok_response(id, v), guard),
+                        Err(e) => (err_response(id, e.code(), e.to_string()), None),
                     },
-                    Err(e) => err_response(id, e.code(), e.to_string()),
+                    Err(e) => (err_response(id, e.code(), e.to_string()), None),
                 };
                 if !write_json(writer, &resp).await {
+                    drop(accept_guard);
                     self.engine.release_leases(session.conn_id);
                     return false;
+                }
+                if let Some(guard) = accept_guard.as_mut() {
+                    guard.confirm_delivered();
                 }
                 true
             }
@@ -572,6 +579,7 @@ impl IpcServer {
                 Err(EngineError::Invalid("already authenticated".to_string()))
             }
             IpcMethod::DaemonStatus => to_value(&engine.status().await),
+            IpcMethod::DaemonDoctor => to_value(&engine.doctor().await),
             IpcMethod::ViewSubscribe => {
                 let p: ViewSubscribeParams = params(raw)?;
                 session.screens = p.screens.clone();

@@ -3583,3 +3583,244 @@ async fn popup_token_lifecycle_and_content_free_reply_and_answer_activity_toasts
     );
     let _ = std::fs::remove_dir_all(&popup_root);
 }
+
+#[tokio::test]
+async fn post_restart_hold_escalation_preserves_hold_reason_and_chips_across_second_restart() {
+    let world = World::new();
+    let mut alice = world.node("Alice").await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::AskMeFirst)).await;
+
+    // 1. Bob asks while Alice is in AskMeFirst -> held.
+    let res = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            ask(&share.title, "What is the private rollout date?", 5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.state, TaskState::InputRequired);
+    assert!(eventually(2_000, || alice.engine.pending_holds().len() == 1).await);
+
+    // 2. Restart Alice (so `entry.opened == None`) and advance clock past the 300s freshness window.
+    let report = world.restart(&mut alice).await;
+    assert_eq!(report.restored_holds, 1);
+    world.clock.advance_ms(400_000);
+
+    // 3. Configure Alice's Mode 1 answerer to escalate with NeedsPrivateContext, then approve.
+    alice.m1.push(AnswerOutcome::AskOwner {
+        reason: HoldReason::NeedsPrivateContext,
+        partial: None,
+    });
+    let (hold, _, _) = alice.engine.pending_holds()[0].clone();
+    alice
+        .engine
+        .decide(
+            &Node::shell(),
+            &hold,
+            OwnerDecision::ApproveSharedFiles,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 4. Escalation MUST persist a brand-new hold with HoldReason::NeedsPrivateContext (never orphaned!).
+    assert!(
+        eventually(2_000, || {
+            alice
+                .engine
+                .pending_holds()
+                .iter()
+                .any(|(_, r, _)| *r == HoldReason::NeedsPrivateContext)
+        })
+        .await
+    );
+    assert_eq!(alice.store.hold_list().await.unwrap().len(), 1);
+
+    // 5. Restart Alice a SECOND time and verify HoldReason::NeedsPrivateContext survives intact.
+    let report2 = world.restart(&mut alice).await;
+    assert_eq!(report2.restored_holds, 1);
+    let (_, reason_after_restart, _) = alice.engine.pending_holds()[0].clone();
+    assert_eq!(reason_after_restart, HoldReason::NeedsPrivateContext);
+}
+
+#[tokio::test]
+async fn local_mode_widening_and_local_stop_sync_with_server_sessions() {
+    use agentchat_ports::Directory as _;
+
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::AskMeFirst)).await;
+
+    // Seed server_sessions mirror matching the initial AskMeFirst share.
+    world.team.lock().server_sessions =
+        Some(vec![agentchat_server_contract::web::ManagedSessionDto {
+            id: share.session.clone(),
+            device_id: alice.addr.device.clone(),
+            device_name: "Alice".into(),
+            title: share.title.clone(),
+            runs_in: "Claude Code".into(),
+            answering_mode: AnsweringMode::AskMeFirst,
+            wakes_by_itself: true,
+            active_grants: 1,
+            pending_widening_request: None,
+        }]);
+
+    // Local human widens to ReadOnlySideHelper -> synced to server immediately, NOT reverted by sync!
+    alice
+        .engine
+        .set_mode(
+            &Node::shell(),
+            &share.session,
+            AnsweringMode::ReadOnlySideHelper,
+            ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+    alice.engine.sync_server_sessions().await.unwrap();
+
+    let local = alice
+        .store
+        .get_shared_session(&share.session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(local.mode, AnsweringMode::ReadOnlySideHelper);
+    let server_rows = alice.directory.list_sessions().await.unwrap();
+    assert_eq!(server_rows.len(), 1);
+    assert_eq!(
+        server_rows[0].answering_mode,
+        AnsweringMode::ReadOnlySideHelper
+    );
+
+    // Local revoke_share calls directory.stop_session -> server session list becomes empty!
+    alice
+        .engine
+        .revoke_share(&Node::shell(), &share.session)
+        .await
+        .unwrap();
+    assert!(alice.directory.list_sessions().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn send_this_draft_preserves_full_reply_over_2000_chars_without_truncation() {
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::SharedContextOnly)).await;
+
+    // Answerer returns a 2,600-char draft held for owner review.
+    let long_draft = format!("START-{}END-MARKER", "x".repeat(2_600));
+    alice.m1.push(AnswerOutcome::AskOwner {
+        reason: HoldReason::DraftNeedsReview,
+        partial: Some(long_draft.clone()),
+    });
+
+    let asked = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            ask(&share.title, "Explain the full schema", 5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asked.state, TaskState::InputRequired);
+    assert!(eventually(2_000, || alice.engine.pending_holds().len() == 1).await);
+
+    // Invoke Presenter's "Send this draft" token -> passes `edited_reply: None`, sending full draft!
+    let snap = alice
+        .engine
+        .views()
+        .snapshot(agentchat_viewmodel::Screen::Approvals);
+    let card = match snap.state {
+        agentchat_viewmodel::ScreenState::Approvals(v) => v.waiting[0].clone(),
+        other => panic!("expected Approvals, got {other:?}"),
+    };
+    let send_btn = card
+        .choices
+        .iter()
+        .find(|c| c.label == "Send this draft")
+        .expect("Send this draft button");
+    alice
+        .engine
+        .dispatch_view_intent(
+            &Node::popup(),
+            agentchat_viewmodel::ViewIntent::InvokeToken {
+                token: send_btn.token.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        eventually(2_000, || {
+            bob.engine
+                .ticket(&asked.ticket)
+                .is_some_and(|t| t.state == TaskState::Completed)
+        })
+        .await
+    );
+    let reply = bob
+        .engine
+        .ticket(&asked.ticket)
+        .unwrap()
+        .reply_text
+        .unwrap();
+    assert_eq!(reply.len(), long_draft.len());
+    assert!(reply.ends_with("END-MARKER"));
+}
+
+#[tokio::test]
+async fn slow_same_thread_auto_answer_loop_still_trips_g9_loop_breaker() {
+    let w = World::new();
+    let mut cfg = DaemonConfig::default();
+    cfg.limits.max_auto_round_trips_per_thread = 3;
+    let alice = w.node_with("Alice", cfg, None, None).await;
+    let bob = w.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::SharedContextOnly)).await;
+    let thread = ThreadId::from_timestamp_and_random(T0, [88; 10]);
+
+    // Advance clock 5 minutes (300s) between every turn so sliding 10-minute `grant_auto_turns`
+    // stays <= 2, yet same-thread counter MUST trip LoopBreaker on turn 4!
+    for i in 0..4 {
+        w.clock.advance_ms(300_000);
+        let res = bob
+            .engine
+            .ask(
+                &bob.me_mcp(),
+                AskParams {
+                    peer: share.title.clone(),
+                    text: format!("Slow follow-up question {i}?"),
+                    intent: Intent::Ask,
+                    thread: Some(thread.clone()),
+                    refs: vec![],
+                    wait_s: Some(2),
+                },
+            )
+            .await
+            .unwrap();
+        if i < 3 {
+            assert_eq!(
+                res.state,
+                TaskState::Completed,
+                "turn {i} should auto-answer"
+            );
+        } else {
+            assert_eq!(
+                res.state,
+                TaskState::InputRequired,
+                "turn 4 on the same thread MUST trip G9 LoopBreaker even across slow intervals"
+            );
+        }
+    }
+    assert!(
+        alice
+            .engine
+            .pending_holds()
+            .iter()
+            .any(|(_, reason, _)| *reason == HoldReason::LoopBreaker)
+    );
+}

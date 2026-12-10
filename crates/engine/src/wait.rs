@@ -47,6 +47,36 @@ fn notice_for_entry(entry: &InboxEntry) -> WakeNotice {
     }
 }
 
+/// RAII guard for a live MCP doorbell acceptance callback (`ListenerWake::Doorbell::accept`).
+///
+/// Calls `accept(false)` on drop unless [`WakeAcceptGuard::confirm_delivered`] is called after
+/// the IPC response frame has been written and flushed to the shim socket.
+pub(crate) struct WakeAcceptGuard {
+    accept: Option<Box<dyn FnOnce(bool) + Send>>,
+}
+
+impl WakeAcceptGuard {
+    fn new(accept: Box<dyn FnOnce(bool) + Send>) -> Self {
+        Self {
+            accept: Some(accept),
+        }
+    }
+
+    pub(crate) fn confirm_delivered(&mut self) {
+        if let Some(cb) = self.accept.take() {
+            cb(true);
+        }
+    }
+}
+
+impl Drop for WakeAcceptGuard {
+    fn drop(&mut self) {
+        if let Some(cb) = self.accept.take() {
+            cb(false);
+        }
+    }
+}
+
 impl Engine {
     /// `mcp.wait`: blocks until an inbox item, doorbell wake, settled ticket, share revocation,
     /// superseding listener, or timeout occurs on the caller's kernel-PID-bound endpoint.
@@ -57,6 +87,20 @@ impl Engine {
         peer: Option<Pid>,
         params: WaitParams,
     ) -> Result<(WaitResult, Option<DeliveryId>), EngineError> {
+        let (res, delivery, mut guard) = self.wait_with_accept(caller, conn, peer, params).await?;
+        if let Some(g) = guard.as_mut() {
+            g.confirm_delivered();
+        }
+        Ok((res, delivery))
+    }
+
+    pub(crate) async fn wait_with_accept(
+        &self,
+        caller: &Caller,
+        conn: ConnId,
+        peer: Option<Pid>,
+        params: WaitParams,
+    ) -> Result<(WaitResult, Option<DeliveryId>, Option<WakeAcceptGuard>), EngineError> {
         let ep = caller.endpoint.clone().ok_or_else(|| {
             EngineError::Forbidden("no calling session is bound to this connection".to_string())
         })?;
@@ -109,10 +153,11 @@ impl Engine {
                             has_active_interest,
                         },
                         Some(delivery),
+                        None,
                     ));
                 }
                 if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                    return Ok((WaitResult::Timeout, None));
+                    return Ok((WaitResult::Timeout, None, None));
                 }
             }
         }
@@ -124,12 +169,13 @@ impl Engine {
                     ticket: lease.ticket,
                 },
                 None,
+                None,
             ));
         }
 
         let has_ready_now = self.has_eligible_inbox(&ep, params.kind, params.include_notes);
         if !has_ready_now && !self.has_active_interest(&ep).await {
-            return Ok((WaitResult::Idle, None));
+            return Ok((WaitResult::Idle, None, None));
         }
 
         // Attach FIRST so any item arriving concurrently is either caught by the catchup scan
@@ -155,6 +201,7 @@ impl Engine {
                     has_active_interest,
                 },
                 Some(delivery),
+                None,
             ));
         }
 
@@ -166,6 +213,8 @@ impl Engine {
             tokio::select! {
                 wake = listener.wakes.next() => match wake {
                     Some(ListenerWake::Doorbell { bell, accept }) => {
+                        // Wrap immediately so any cancellation before IPC write flushes sends `false`.
+                        let guard = WakeAcceptGuard::new(accept);
                         let (delivery, notices, items) = match self.collect_ready_for_wait(
                             &ep,
                             conn,
@@ -184,7 +233,6 @@ impl Engine {
                                 (d, vec![notice], Vec::new())
                             }
                         };
-                        accept(true);
                         let has_active_interest = self.has_active_interest(&ep).await;
                         return Ok((
                             WaitResult::Ready {
@@ -195,10 +243,11 @@ impl Engine {
                                 has_active_interest,
                             },
                             Some(delivery),
+                            Some(guard),
                         ));
                     }
                     Some(ListenerWake::Superseded) | None => {
-                        return Ok((WaitResult::Superseded, None));
+                        return Ok((WaitResult::Superseded, None, None));
                     }
                 },
                 () = notified => {
@@ -221,16 +270,17 @@ impl Engine {
                                 has_active_interest,
                             },
                             Some(delivery),
+                            None,
                         ));
                     }
                     if !self.has_eligible_inbox(&ep, params.kind, params.include_notes)
                         && !self.has_active_interest(&ep).await
                     {
-                        return Ok((WaitResult::Idle, None));
+                        return Ok((WaitResult::Idle, None, None));
                     }
                 },
                 () = tokio::time::sleep_until(deadline) => {
-                    return Ok((WaitResult::Timeout, None));
+                    return Ok((WaitResult::Timeout, None, None));
                 }
             }
         }

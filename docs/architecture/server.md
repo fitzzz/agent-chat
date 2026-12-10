@@ -33,6 +33,7 @@ All timestamps are `BIGINT` epoch milliseconds (portable, time-travel testable).
 | Table | Notes |
 | --- | --- |
 | `users` | `public_id` (`pt_`), `handle`, `name`, `email`, bcrypt `password`. No remember-token column: "remember me" cookies are disabled. |
+| `user_settings` | Coarse per-user portal preferences (`default_answering_mode`, notification/tray booleans, `updated_at`). |
 | `devices` | Public key bundle (`sign_key`, `kem_key_id`, `agree_key`, `kem_suite`, `kem_cert_sig`, `kem_not_after`), `token_hash`, LAN presence hints, `last_seen_at`, `revoked_at`. |
 | `device_logins` | RFC 8628: SHA-256 of `device_code` and `user_code`, public key bundle, status `pending → approved|denied → consumed`. |
 | `shared_sessions` | Device-owned (`ss_` minted by the device), `answering_mode`, `stopped_at`. |
@@ -47,8 +48,8 @@ Framework tables: `cache`/`cache_locks` (rate limits, scheduler locks) and `sess
 ## Routes
 
 - **Bare (no session, no CSRF, no cookies):** `GET /up`, `GET /.well-known/agent-chat` (`ServerInfo`), `GET /relay/v1/ws`, `GET /s/{share}`, `GET /s-assets/{landing.js,landing.css,InterVariable.woff2}`, `GET /install/unix`, `GET /install.sh`, `GET /install.ps1`.
-- **API (`/api/v1`, stateless).** Public: `POST /device-login` (20/min/IP), `POST /device-login/token` (144 polls/min/IP; RFC 8628 `slow_down` as `429`), `GET /s/{share}/descriptor` (30/min/IP, `no-store`, `no-referrer`). Device (`Authenticate::via::<DeviceTokens>()`): `GET /me`, `PUT /devices/keys` (KEM rotation; identity key immutable), `GET /directory?q=` (≤ 50, matches handle, display name, and active device names; no emails, no revoked devices, `LIKE` wildcards escaped), `GET /users/{id}/devices`, `PUT|GET /presence` (only devices related through an active grant), `POST /shares`, `GET /shares/{id}` (owner or grantee, else `404`), `POST /shares/{id}/redeem`, `DELETE /shares/{id}`, `GET /sessions`, `DELETE /sessions/{id}`, `GET /setting-requests`, `POST /setting-requests/{id}/ack`, `POST /activity`, `GET /connectors/feed`, `POST /mailbox`, `GET /mailbox?after=&wait=`, `POST /mailbox/ack`, `GET /mailbox/stream?after=&max_s=`.
-- **Web (session + CSRF + Inertia):** `/login`, `/logout`, `/`, `/people`, `/sessions` (+ `POST /sessions/{id}/mode`, `POST /sessions/{id}/stop`), `/activity`, `/devices` (+ `POST /devices/{id}/revoke`), `/link` (`GET ?code=`, `POST` approve/deny), `/install`, `/settings`.
+- **API (`/api/v1`, stateless).** Public: `POST /device-login` (20/min/IP), `POST /device-login/token` (144 polls/min/IP; RFC 8628 `slow_down` as `429`), `GET /s/{share}/descriptor` (30/min/IP, `no-store`, `no-referrer`). Device (`Authenticate::via::<DeviceTokens>()`): `GET /me`, `PUT /devices/keys` (KEM rotation; identity key immutable), `GET /directory?q=` (≤ 50, matches handle, display name, and active device names; no emails, no revoked devices, `LIKE` wildcards escaped), `GET /users/{id}/devices`, `PUT|GET /presence` (only devices related through an active grant on a non-stopped session of a non-revoked device; honors `?participant=`), `POST /shares`, `GET /shares/{id}` (owner or grantee, else `404`), `POST /shares/{id}/redeem`, `DELETE /shares/{id}`, `GET /sessions`, `PUT /sessions/{id}/mode`, `DELETE /sessions/{id}`, `GET /setting-requests`, `POST /setting-requests/{id}/ack`, `POST /activity`, `GET /connectors/feed`, `POST /mailbox`, `GET /mailbox?after=&wait=`, `POST /mailbox/ack`, `GET /mailbox/stream?after=&max_s=`.
+- **Web (session + CSRF + Inertia):** `/login`, `/logout`, `/`, `/people`, `/sessions` (+ `POST /sessions/{id}/mode`, `POST /sessions/{id}/stop`), `/activity`, `/devices` (+ `POST /devices/{id}/revoke`), `/link` (`GET ?code=`, `POST` approve/deny; throttled 10/min/user + 20/min/IP), `/install`, `/settings` (`GET` + `POST`).
 
 Bearer tokens are refused (`403`) over plain `http://` unless `AGENTCHAT_ALLOW_INSECURE_HTTP=1`, which also shows a dashboard warning banner.
 
@@ -88,7 +89,7 @@ The authoritative 13-stage Policy Guard still runs on the recipient (L7): this c
 1. Server → `Challenge { nonce }` (32 CSPRNG bytes).
 2. Client → `Hello { device, token, resume_after }`, then `Prove { signature }` where `signature = Ed25519.sign(u32be(len(D)) || D || nonce || origin)` with `D = b"agentchat/v1/relay-hello"` (i.e. `DeviceKeys::sign_detached(D, nonce || origin)`, matching `PLAN.md` and `crates/server-client`; verified with `crypto::verify_detached_ed25519`). Both factors are required: the bearer token must belong to that exact device **and** the signature must verify under its identity key for the request's ASCII origin. Handshake timeout 15 s. Failures close with `1008`; protocol violations with `1002`.
 3. Server → `Ready { head }`, then replays `Deliver { cursor, envelope }` for every pending row after `resume_after` (plus undelivered rows below it), subscribing to the hub *before* the replay.
-4. `Send` → `Accepted`/`Rejected`; `Ack { cursor }` hard-deletes delivered rows ≤ cursor; `Presence` updates LAN hints; `Ping` → `Pong`.
+4. `Send` → `Accepted`/`Rejected`; `Ack { cursor }` hard-deletes the single delivered row at `cursor`; `Presence` updates LAN hints; `Ping` → `Pong`.
 5. Hub signals push `Deliver` (new mail) and `Changed { what }` (`grants`, `sessions`, `setting_requests`); device revocation closes the socket with `1008`.
 
 Frames are capped at `max_envelope_bytes + 16 KiB`; binary frames close with `1002`.
@@ -96,7 +97,7 @@ Frames are capped at `max_envelope_bytes + 16 KiB`; binary frames close with `10
 ### Mailbox semantics
 
 - The `mailbox` table is the source of truth; the hub only wakes waiters.
-- `delivered_at` is set when a row is served (page, WebSocket, SSE). `ACK` deletes only rows that were delivered and are ≤ the cursor, and pages always include undelivered rows below the cursor. This closes the PostgreSQL sequence race where a lower `id` commits after a higher one has already been acknowledged.
+- `delivered_at` is set when a row is served (page, WebSocket, SSE). `ACK` deletes only the single row where `id = cursor` and `delivered_at IS NOT NULL`, and pages always include undelivered rows below the cursor. This closes the PostgreSQL sequence race where a lower `id` commits after a higher one has already been acknowledged.
 - Rows past `expires_at` are never served and are hard-deleted by `mailbox:prune` (scheduled hourly, plus stale device logins after 24 h).
 
 ### Fallbacks

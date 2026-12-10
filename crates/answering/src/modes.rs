@@ -113,6 +113,12 @@ impl Answerer for SharedContextAnswerer {
     }
 
     async fn readiness(&self) -> Readiness {
+        if !self.runtime.is_configured() {
+            return Readiness::Degraded {
+                reason: "no answering model configured; automatic modes will hold for your review"
+                    .to_string(),
+            };
+        }
         Readiness::Ready
     }
 
@@ -266,6 +272,12 @@ impl Answerer for SideHelperAnswerer {
     }
 
     async fn readiness(&self) -> Readiness {
+        if !self.runtime.is_configured() {
+            return Readiness::Degraded {
+                reason: "no answering model configured; automatic modes will hold for your review"
+                    .to_string(),
+            };
+        }
         match self.sandbox_ok() {
             Ok(()) => Readiness::Ready,
             Err(e) => Readiness::Unavailable {

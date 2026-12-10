@@ -218,6 +218,44 @@ impl Engine {
         if mode < session.mode {
             self.cancel_jobs(session_id, Some(mode));
         }
+        if origin == ChangeOrigin::Local {
+            match self
+                .inner
+                .directory
+                .set_session_mode(session_id, mode)
+                .await
+            {
+                Ok(())
+                | Err(
+                    DirectoryError::NotImplemented(_)
+                    | DirectoryError::NotFound(_)
+                    | DirectoryError::Forbidden(_)
+                    | DirectoryError::Validation(_),
+                ) => {
+                    if self
+                        .state()
+                        .dirty_session_modes
+                        .remove(session_id)
+                        .is_some()
+                    {
+                        self.persist_dirty_session_modes().await;
+                    }
+                }
+                Err(_) => {
+                    self.state()
+                        .dirty_session_modes
+                        .insert(session_id.clone(), mode);
+                    self.persist_dirty_session_modes().await;
+                }
+            }
+        } else if self
+            .state()
+            .dirty_session_modes
+            .remove(session_id)
+            .is_some()
+        {
+            self.persist_dirty_session_modes().await;
+        }
         self.refresh_sessions_view().await;
         self.bump();
         Ok(ModeChange::Applied {
@@ -254,8 +292,70 @@ impl Engine {
 
     /// Syncs server-side session tightenings and stops (`GET /api/v1/sessions`) immediately onto
     /// local daemon state under Law L8: lower modes and stopped sessions apply immediately;
-    /// server-side higher modes are NEVER applied automatically.
+    /// server-side higher modes are NEVER applied automatically. Pending local mode updates and
+    /// local session stops are flushed first so local human authority is never silently reverted.
     pub async fn sync_server_sessions(&self) -> Result<usize, EngineError> {
+        // 1. Flush any locally stopped sessions whose server DELETE failed while offline.
+        let pending_stops: Vec<SharedSessionId> =
+            self.state().pending_server_stops.iter().cloned().collect();
+        let mut stops_changed = false;
+        for sid in pending_stops {
+            match self.inner.directory.stop_session(&sid).await {
+                Ok(())
+                | Err(
+                    DirectoryError::NotFound(_)
+                    | DirectoryError::NotImplemented(_)
+                    | DirectoryError::Forbidden(_),
+                ) => {
+                    if self.state().pending_server_stops.remove(&sid) {
+                        stops_changed = true;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if stops_changed {
+            self.persist_pending_server_stops().await;
+        }
+
+        // 2. Flush any locally changed modes whose server PUT failed while offline.
+        let dirty_snapshot: Vec<(SharedSessionId, AnsweringMode)> = self
+            .state()
+            .dirty_session_modes
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let mut dirty_changed = false;
+        for (sid, mode) in dirty_snapshot {
+            match self.inner.directory.set_session_mode(&sid, mode).await {
+                Ok(())
+                | Err(
+                    DirectoryError::NotFound(_)
+                    | DirectoryError::NotImplemented(_)
+                    | DirectoryError::Forbidden(_)
+                    | DirectoryError::Validation(_),
+                ) => {
+                    if self.state().dirty_session_modes.get(&sid).copied() == Some(mode) {
+                        self.state().dirty_session_modes.remove(&sid);
+                        dirty_changed = true;
+                    }
+                }
+                Err(DirectoryError::Network(msg)) if msg.contains("409") => {
+                    if self.state().dirty_session_modes.remove(&sid).is_some() {
+                        dirty_changed = true;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if dirty_changed {
+            self.persist_dirty_session_modes().await;
+        }
+
+        // 3. Snapshot local sessions & in-flight creations BEFORE calling `list_sessions()` so a
+        //    brand-new share created concurrently is never misclassified as stopped on the server.
+        let local_sessions = self.inner.store.list_shared_sessions().await?;
+        let creating_before = self.state().creating_sessions.clone();
         let server_sessions = match self.inner.directory.list_sessions().await {
             Ok(list) => list,
             Err(DirectoryError::NotImplemented(_)) => return Ok(0),
@@ -267,16 +367,21 @@ impl Engine {
             .filter(|s| s.device_id == my_device)
             .map(|s| (s.id, s.answering_mode))
             .collect();
-        let local_sessions = self.inner.store.list_shared_sessions().await?;
         let system = Caller::human(ClientKind::Shell);
         let mut applied = 0usize;
         for local in local_sessions {
-            if local.stopped {
+            if local.stopped
+                || creating_before.contains(&local.id)
+                || self.state().creating_sessions.contains(&local.id)
+            {
                 continue;
             }
             match server_map.get(&local.id) {
                 Some(&server_mode) => {
-                    if server_mode < local.mode
+                    let has_unflushed_local_mode =
+                        self.state().dirty_session_modes.contains_key(&local.id);
+                    if !has_unflushed_local_mode
+                        && server_mode < local.mode
                         && self
                             .set_mode(&system, &local.id, server_mode, ChangeOrigin::Web)
                             .await

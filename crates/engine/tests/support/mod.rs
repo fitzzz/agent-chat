@@ -445,6 +445,53 @@ impl Directory for NodeDirectory {
             }
         })
     }
+    fn set_session_mode<'a, 's, 'b>(
+        &'a self,
+        session: &'s agentchat_protocol::SharedSessionId,
+        mode: AnsweringMode,
+    ) -> BoxFuture<'b, Result<(), DirectoryError>>
+    where
+        'a: 'b,
+        's: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            let mut team = self.team.lock();
+            if let Some(list) = team.server_sessions.as_mut() {
+                if let Some(row) = list
+                    .iter_mut()
+                    .find(|s| s.id == *session && s.device_id == self.me.device)
+                {
+                    row.answering_mode = mode;
+                    return Ok(());
+                }
+                return Err(DirectoryError::NotFound(session.to_string()));
+            }
+            Err(DirectoryError::NotImplemented("set_session_mode"))
+        })
+    }
+    fn stop_session<'a, 's, 'b>(
+        &'a self,
+        session: &'s agentchat_protocol::SharedSessionId,
+    ) -> BoxFuture<'b, Result<(), DirectoryError>>
+    where
+        'a: 'b,
+        's: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            let mut team = self.team.lock();
+            if let Some(list) = team.server_sessions.as_mut() {
+                let before = list.len();
+                list.retain(|s| !(s.id == *session && s.device_id == self.me.device));
+                if list.len() < before {
+                    return Ok(());
+                }
+                return Err(DirectoryError::NotFound(session.to_string()));
+            }
+            Err(DirectoryError::NotImplemented("stop_session"))
+        })
+    }
     fn reconfigure_server<'a, 'u, 'b>(
         &'a self,
         base_url: &'u str,

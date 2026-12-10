@@ -19,6 +19,7 @@ Generated schemas live in `contracts/{wire,ipc,server,view,connector}/` and `app
 ## Applied ICRs
 
 - **[LIVE-001](icr/LIVE-001-live-mcp-wakeup.md):** Additive Ring 0/1 live cross-client MCP wakeup contracts (`IpcMethod::{McpWait, McpAck}`, `ListenerKind`, `WakePath`, `DeliveryId`, `ListenParams`, `WaitParams`, `WakeNotice`, `WaitResult`, `AckParams`, `InboxParams.ticket`, `wake`/`has_active_interest` fields, `DoorKind::McpLive`, `Endpoints::{attach_listener, wake_path}`, and five `policy::Limits` entries) keeping `IPC_VERSION = 1`.
+- **[AUDIT-001](icr/AUDIT-001.md):** Additive Ring 0/1 session sync, store housekeeping, and daemon doctor contracts (`UpdateSessionModeRequest`, `SettingsPage` persisted preference booleans, `Directory::{set_session_mode, stop_session}`, `Store::{inbox_mark_processed, prune}`, `WorkerRuntime::is_configured`, and `IpcMethod::DaemonDoctor`) keeping `IPC_VERSION = 1`.
 
 ## Filing an ICR
 

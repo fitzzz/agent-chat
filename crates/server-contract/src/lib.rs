@@ -274,6 +274,11 @@ pub struct SettingRequestAckRequest {
     pub accepted: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct UpdateSessionModeRequest {
+    pub mode: AnsweringMode,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityEventKind {
@@ -522,6 +527,10 @@ pub mod web {
         pub install_commands: Vec<InstallCommand>,
     }
 
+    const fn default_true() -> bool {
+        true
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
     pub struct SettingsPage {
         pub server_url: String,
@@ -529,6 +538,12 @@ pub mod web {
         pub insecure_http_warning: bool,
         #[serde(default)]
         pub sessions: Vec<ManagedSessionDto>,
+        #[serde(default = "default_true")]
+        pub notifications_enabled: bool,
+        #[serde(default = "default_true")]
+        pub tray_count_enabled: bool,
+        #[serde(default = "default_true")]
+        pub start_at_login: bool,
     }
 }
 

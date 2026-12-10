@@ -1,9 +1,9 @@
 //! Relay session engine: raw WebSocket (`/relay/v1/ws`, Ed25519 challenge-prove, cursor resume)
 //! with automatic SSE (`/api/v1/mailbox/stream`) and HTTPS long-poll (`/api/v1/mailbox`)
-//! fallback. The server mailbox is the source of truth; rows are deleted only when this client
-//! ACKs a contiguous watermark of durably processed cursors.
+//! fallback. The server mailbox is the source of truth; rows are deleted individually when this
+//! client ACKs each durably processed cursor (`WHERE id = cursor`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,6 +31,8 @@ pub const INCOMING_CHANNEL_CAPACITY: usize = 128;
 const WS_OUT_CAPACITY: usize = 128;
 /// Bounded broadcast queue for server-pushed change notices (`ServerFrame::Changed`).
 const CHANGE_NOTICE_CAPACITY: usize = 64;
+/// Upper bound on pending per-cursor ACKs carried across disconnects or offline periods.
+const MAX_CARRY_OVER_ACKS: usize = 4_096;
 
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -73,10 +75,11 @@ impl Default for RelayTuning {
     }
 }
 
-/// Delivered-but-unacked cursor bookkeeping driving `resume_after` and contiguous server ACKs.
+/// Delivered-but-unacked cursor bookkeeping driving `resume_after` and per-cursor server ACKs.
 ///
-/// Server `Ack { cursor }` deletes all mailbox rows with `cursor <= N`, so we NEVER emit a
-/// server ACK for `N` while any lower cursor is still outstanding or awaiting retry.
+/// Server `Ack { cursor }` deletes ONLY the single delivered mailbox row with `id = cursor`, so
+/// every durably processed cursor must be acknowledged individually (even out of order) while
+/// `resume_after` continues to hold at the lowest outstanding or retrying cursor.
 #[derive(Debug, Default)]
 struct CursorBook {
     /// Cursors currently surfaced to the daemon and awaiting `ack` or `nack`.
@@ -89,15 +92,35 @@ struct CursorBook {
     contiguous_acked: u64,
     /// Highest cursor delivered from the server so far.
     max_delivered: u64,
-    /// Highest contiguous ACK watermark queued on the current WebSocket (carried over on drop).
-    ws_acked_watermark: u64,
-    /// Contiguous ACK watermark that failed delivery and must be re-sent on the next session.
-    carry_over_watermark: u64,
+    /// Cursors whose `Ack` frame was queued on the current WebSocket since the last confirmed `Pong`.
+    ws_in_flight_acks: VecDeque<u64>,
+    /// Cursors whose `Ack` failed delivery or was interrupted by disconnect and must be re-sent.
+    carry_over_acks: BTreeSet<u64>,
 }
 
 impl CursorBook {
     fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    fn insert_carry_over(&mut self, cursor: u64) {
+        if cursor == 0 {
+            return;
+        }
+        self.carry_over_acks.insert(cursor);
+        while self.carry_over_acks.len() > MAX_CARRY_OVER_ACKS {
+            let _ = self.carry_over_acks.pop_first();
+        }
+    }
+
+    fn record_ws_ack(&mut self, cursor: u64) {
+        if cursor == 0 {
+            return;
+        }
+        self.ws_in_flight_acks.push_back(cursor);
+        while self.ws_in_flight_acks.len() > MAX_CARRY_OVER_ACKS {
+            let _ = self.ws_in_flight_acks.pop_front();
+        }
     }
 
     /// Returns `true` when `cursor` should be surfaced to the daemon.
@@ -117,7 +140,7 @@ impl CursorBook {
         }
     }
 
-    /// Lowest cursor that still blocks advancing the contiguous ACK watermark.
+    /// Lowest cursor that still blocks advancing the contiguous resume floor.
     fn lowest_blocked(&self) -> Option<u64> {
         match (self.outstanding.first(), self.needs_retry.first()) {
             (Some(&a), Some(&b)) => Some(a.min(b)),
@@ -127,15 +150,12 @@ impl CursorBook {
         }
     }
 
-    /// Marks `cursor` durably processed. Returns `Some(watermark)` ONLY when the contiguous
-    /// ACK watermark strictly advances (safe to delete `<= watermark` on the server).
-    fn ack(&mut self, cursor: u64) -> Option<u64> {
+    /// Marks `cursor` durably processed. Returns `true` the first time `cursor` transitions to
+    /// durably acked (so the caller emits `Ack { cursor }` for that single mailbox row).
+    fn ack(&mut self, cursor: u64) -> bool {
         self.outstanding.remove(&cursor);
         self.needs_retry.remove(&cursor);
-        if cursor > self.contiguous_acked {
-            self.acked_pending.insert(cursor);
-        }
-        let prev = self.contiguous_acked;
+        let newly_acked = cursor > self.contiguous_acked && self.acked_pending.insert(cursor);
         let barrier = self.lowest_blocked();
         while let Some(&next) = self.acked_pending.first() {
             if barrier.is_some_and(|b| next >= b) {
@@ -144,7 +164,7 @@ impl CursorBook {
             self.acked_pending.pop_first();
             self.contiguous_acked = self.contiguous_acked.max(next);
         }
-        (self.contiguous_acked > prev).then_some(self.contiguous_acked)
+        newly_acked
     }
 
     /// Releases a cursor for retry without advancing the ACK watermark.
@@ -298,29 +318,36 @@ impl RelayState {
         self.wake.notify_waiters();
     }
 
-    /// Records a contiguous watermark whose ACK needs to be re-sent on the next relay session.
-    pub(crate) fn record_carry_over(&self, watermark: u64) {
-        let mut book = lock(&self.book);
-        book.carry_over_watermark = book.carry_over_watermark.max(watermark);
+    /// Records a cursor whose ACK needs to be re-sent on the next relay session.
+    pub(crate) fn record_carry_over(&self, cursor: u64) {
+        lock(&self.book).insert_carry_over(cursor);
     }
 
-    fn record_ws_ack(&self, watermark: u64) {
-        let mut book = lock(&self.book);
-        book.ws_acked_watermark = book.ws_acked_watermark.max(watermark);
+    fn record_ws_ack(&self, cursor: u64) {
+        lock(&self.book).record_ws_ack(cursor);
     }
 
-    /// Records a daemon ACK and computes whether the contiguous watermark advanced.
-    /// Returns `(Some(watermark), sent_over_ws)` when a server ACK should be sent, or
-    /// `(None, true)` when this cursor is waiting on a lower unacked cursor.
-    pub(crate) fn ack_cursor(&self, cursor: u64) -> (Option<u64>, bool) {
-        let Some(watermark) = lock(&self.book).ack(cursor) else {
-            return (None, true);
-        };
-        let sent = self.ws_send(ClientFrame::Ack { cursor: watermark });
-        if sent {
-            self.record_ws_ack(watermark);
+    fn ws_in_flight_len(&self) -> usize {
+        lock(&self.book).ws_in_flight_acks.len()
+    }
+
+    fn confirm_ws_acks(&self, count: usize) {
+        let mut book = lock(&self.book);
+        let to_drop = count.min(book.ws_in_flight_acks.len());
+        book.ws_in_flight_acks.drain(..to_drop);
+    }
+
+    /// Records a daemon ACK for `cursor` and emits a per-cursor server ACK if newly acked.
+    /// Returns `(should_ack_on_server, sent_over_ws)`.
+    pub(crate) fn ack_cursor(&self, cursor: u64) -> (bool, bool) {
+        if !lock(&self.book).ack(cursor) {
+            return (false, true);
         }
-        (Some(watermark), sent)
+        let sent = self.ws_send(ClientFrame::Ack { cursor });
+        if sent {
+            self.record_ws_ack(cursor);
+        }
+        (true, sent)
     }
 
     /// Releases a failed cursor for retry without acknowledging it.
@@ -330,15 +357,14 @@ impl RelayState {
     }
 
     /// Surfaces an envelope to the bounded incoming channel with backpressure.
-    /// Returns `Some(watermark)` if a poison envelope advanced the contiguous ACK watermark.
+    /// Returns `Some(cursor)` if a poison envelope was dropped and needs a server ACK.
     async fn surface(&self, cursor: u64, envelope: SealedEnvelope, epoch: u64) -> Option<u64> {
         let Ok(header) = serde_json::from_slice::<EnvelopeHeader>(envelope.hdr.as_bytes()) else {
-            // Poison row: nothing downstream could ever process it; record as processed in cursor
-            // bookkeeping so it advances the watermark only once earlier valid cursors finish.
+            // Poison row: nothing downstream could ever process it; ACK only this single cursor.
             tracing::warn!(cursor, "dropping relay envelope with malformed header");
             let mut book = lock(&self.book);
             book.max_delivered = book.max_delivered.max(cursor);
-            return book.ack(cursor);
+            return book.ack(cursor).then_some(cursor);
         };
         if !lock(&self.book).deliver(cursor) {
             return None; // already surfaced or durably acked
@@ -370,19 +396,21 @@ impl RelayState {
         None
     }
 
-    fn take_carry_over(&self) -> Option<u64> {
+    fn take_carry_over(&self) -> Vec<u64> {
         let mut book = lock(&self.book);
-        let w = book.carry_over_watermark;
-        book.carry_over_watermark = 0;
-        (w > 0).then_some(w)
+        std::mem::take(&mut book.carry_over_acks)
+            .into_iter()
+            .collect()
     }
 
-    fn end_ws_session(&self) {
+    fn end_ws_session(&self, unsent_acks: impl IntoIterator<Item = u64>) {
         *lock(&self.ws_out) = None;
         lock(&self.pending).clear();
         let mut book = lock(&self.book);
-        let ws_w = std::mem::take(&mut book.ws_acked_watermark);
-        book.carry_over_watermark = book.carry_over_watermark.max(ws_w);
+        let in_flight = std::mem::take(&mut book.ws_in_flight_acks);
+        for c in in_flight.into_iter().chain(unsent_acks) {
+            book.insert_carry_over(c);
+        }
     }
 }
 
@@ -555,12 +583,25 @@ async fn ws_session(core: &Arc<Core>, epoch: u64) -> Result<(), String> {
     // Established.
     core.relay.head.store(head, Ordering::SeqCst);
     let (out_tx, mut out_rx) = mpsc::channel::<ClientFrame>(WS_OUT_CAPACITY);
-    if let Some(watermark) = core.relay.take_carry_over()
-        && out_tx
-            .try_send(ClientFrame::Ack { cursor: watermark })
-            .is_ok()
-    {
-        core.relay.record_ws_ack(watermark);
+    let carry_over = core.relay.take_carry_over();
+    let mut carry_failed = false;
+    for (idx, cursor) in carry_over.iter().copied().enumerate() {
+        if send_frame(&mut ws, &ClientFrame::Ack { cursor })
+            .await
+            .is_err()
+        {
+            for &rem in &carry_over[idx..] {
+                core.relay.record_carry_over(rem);
+            }
+            carry_failed = true;
+            break;
+        }
+        core.relay.record_ws_ack(cursor);
+    }
+    if carry_failed {
+        core.relay.end_ws_session(std::iter::empty());
+        let _ = ws.close(None).await;
+        return Ok(());
     }
     *lock(&core.relay.ws_out) = Some(out_tx);
     core.relay.set_mode(RelayMode::WebSocket, true);
@@ -568,6 +609,7 @@ async fn ws_session(core: &Arc<Core>, epoch: u64) -> Result<(), String> {
     let mut ping = tokio::time::interval(tuning.ping_interval);
     ping.tick().await;
     let mut awaiting_pong = false;
+    let mut ping_ack_mark: usize = 0;
     loop {
         if core.relay.reset_generation() != epoch {
             break;
@@ -578,7 +620,13 @@ async fn ws_session(core: &Arc<Core>, epoch: u64) -> Result<(), String> {
                 Some(Ok(Message::Text(text))) => {
                     awaiting_pong = false;
                     match serde_json::from_str::<ServerFrame>(text.as_str()) {
-                        Ok(frame) => handle_ws_frame(core, frame, epoch).await,
+                        Ok(frame) => {
+                            if matches!(frame, ServerFrame::Pong) && ping_ack_mark > 0 {
+                                core.relay.confirm_ws_acks(ping_ack_mark);
+                                ping_ack_mark = 0;
+                            }
+                            handle_ws_frame(core, frame, epoch).await;
+                        }
                         Err(err) => tracing::debug!(error = %err, "ignoring unknown relay frame"),
                     }
                 }
@@ -597,6 +645,9 @@ async fn ws_session(core: &Arc<Core>, epoch: u64) -> Result<(), String> {
             frame = out_rx.recv() => match frame {
                 Some(frame) => {
                     if send_frame(&mut ws, &frame).await.is_err() {
+                        if let ClientFrame::Ack { cursor } = frame {
+                            core.relay.record_carry_over(cursor);
+                        }
                         break;
                     }
                 }
@@ -616,6 +667,7 @@ async fn ws_session(core: &Arc<Core>, epoch: u64) -> Result<(), String> {
                     tracing::debug!("relay websocket missed pong; reconnecting");
                     break;
                 }
+                ping_ack_mark = core.relay.ws_in_flight_len();
                 if send_frame(&mut ws, &ClientFrame::Ping).await.is_err() {
                     break;
                 }
@@ -623,7 +675,13 @@ async fn ws_session(core: &Arc<Core>, epoch: u64) -> Result<(), String> {
             }
         }
     }
-    core.relay.end_ws_session();
+    let mut unsent_acks = Vec::new();
+    while let Ok(frame) = out_rx.try_recv() {
+        if let ClientFrame::Ack { cursor } = frame {
+            unsent_acks.push(cursor);
+        }
+    }
+    core.relay.end_ws_session(unsent_acks);
     let _ = ws.close(None).await;
     Ok(())
 }
@@ -631,11 +689,13 @@ async fn ws_session(core: &Arc<Core>, epoch: u64) -> Result<(), String> {
 async fn handle_ws_frame(core: &Core, frame: ServerFrame, epoch: u64) {
     match frame {
         ServerFrame::Deliver { cursor, envelope } => {
-            if let Some(watermark) = core.relay.surface(cursor, envelope, epoch).await {
-                if core.relay.ws_send(ClientFrame::Ack { cursor: watermark }) {
-                    core.relay.record_ws_ack(watermark);
+            if let Some(poison_cursor) = core.relay.surface(cursor, envelope, epoch).await {
+                if core.relay.ws_send(ClientFrame::Ack {
+                    cursor: poison_cursor,
+                }) {
+                    core.relay.record_ws_ack(poison_cursor);
                 } else {
-                    core.relay.record_carry_over(watermark);
+                    core.relay.record_carry_over(poison_cursor);
                 }
             }
         }
@@ -655,11 +715,15 @@ async fn handle_ws_frame(core: &Core, frame: ServerFrame, epoch: u64) {
 }
 
 async fn reack_over_http(core: &Core) {
-    if let Some(watermark) = core.relay.take_carry_over()
-        && let Err(err) = core.post_ack(watermark).await
-    {
-        tracing::debug!(error = %err, watermark, "carry-over ack failed; will retry");
-        core.relay.record_carry_over(watermark);
+    let cursors = core.relay.take_carry_over();
+    for (idx, cursor) in cursors.iter().copied().enumerate() {
+        if let Err(err) = core.post_ack(cursor).await {
+            tracing::debug!(error = %err, cursor, "carry-over ack failed; will retry");
+            for &rem in &cursors[idx..] {
+                core.relay.record_carry_over(rem);
+            }
+            break;
+        }
     }
 }
 
@@ -881,7 +945,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cursor_book_resume_watermark_tracks_lowest_unacked() {
+    fn cursor_book_emits_per_cursor_acks_while_resume_tracks_lowest_unacked() {
         let mut book = CursorBook::default();
         assert_eq!(book.resume_after(), 0);
         assert!(book.deliver(3));
@@ -891,31 +955,44 @@ mod tests {
             "re-delivery of a pending cursor is suppressed"
         );
         assert_eq!(book.resume_after(), 2);
-        // Acking 5 out-of-order MUST NOT advance the server ACK watermark past unacked cursor 3.
-        assert_eq!(book.ack(5), None);
+        // Acking 5 out-of-order emits a single-row ACK for 5 while keeping resume_after at 2.
+        assert!(book.ack(5));
+        assert!(!book.ack(5), "duplicate ACK for cursor 5 is suppressed");
         assert_eq!(book.resume_after(), 2);
-        // Once cursor 3 is acked, watermark jumps contiguously to 5.
-        assert_eq!(book.ack(3), Some(5));
+        // Once cursor 3 is acked, it ALSO emits a single-row ACK for 3 and advances resume_after.
+        assert!(book.ack(3));
         assert_eq!(book.resume_after(), 5);
     }
 
     #[test]
-    fn cursor_book_nack_releases_for_retry_and_holds_watermark() {
+    fn cursor_book_nack_releases_for_retry_and_preserves_per_cursor_acks() {
         let mut book = CursorBook::default();
         assert!(book.deliver(1));
         assert!(book.deliver(2));
         book.nack(1);
         assert!(book.has_retry_pending());
         assert_eq!(book.resume_after(), 0);
-        // Acking 2 while 1 is nacked must NOT delete 1 on the server.
-        assert_eq!(book.ack(2), None);
+        // Acking 2 while 1 is nacked emits a single-row ACK for 2 without advancing resume_after.
+        assert!(book.ack(2));
         assert_eq!(book.resume_after(), 0);
         // Re-delivering 1 succeeds; re-delivering already-acked 2 is suppressed.
         assert!(book.deliver(1));
         assert!(!book.deliver(2));
         assert!(!book.has_retry_pending());
-        // Acking 1 advances the contiguous watermark to 2.
-        assert_eq!(book.ack(1), Some(2));
+        // Acking 1 emits a single-row ACK for 1 and advances resume_after to 2.
+        assert!(book.ack(1));
         assert_eq!(book.resume_after(), 2);
+    }
+
+    #[test]
+    fn carry_over_preserves_all_unconfirmed_cursors_not_just_max() {
+        let mut book = CursorBook::default();
+        book.insert_carry_over(1);
+        book.insert_carry_over(2);
+        book.insert_carry_over(3);
+        let taken: Vec<u64> = std::mem::take(&mut book.carry_over_acks)
+            .into_iter()
+            .collect();
+        assert_eq!(taken, vec![1, 2, 3]);
     }
 }

@@ -50,6 +50,38 @@ pub use crate::spawn::ScrubbedSpawner;
 use crate::listeners::{Listeners, Offer};
 use crate::mcp::{McpSessionConnector, RUNG_LIVE_CHANNEL, RUNG_LIVE_LISTEN};
 
+/// Resolves the nearest enclosing git repository root for `cwd`, supporting both standard
+/// `.git/` directories (containing `HEAD`) and git worktree/submodule `.git` gitfiles
+/// (`gitdir: ...`) without following a `.git` symlink outside the tree.
+#[must_use]
+pub fn resolve_git_repo_root(cwd: &Path) -> Option<PathBuf> {
+    let start = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    for ancestor in start.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let is_git_root = if meta.is_dir() {
+            std::fs::symlink_metadata(dot_git.join("HEAD"))
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        } else if meta.is_file() {
+            std::fs::read_to_string(&dot_git)
+                .is_ok_and(|content| content.trim_start().starts_with("gitdir:"))
+        } else {
+            false
+        };
+        if is_git_root {
+            return Some(
+                std::fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf()),
+            );
+        }
+    }
+    None
+}
+
 /// File under `state_dir` persisting the compat-feed high-water mark and active step-downs.
 pub const COMPAT_FEED_STATE_FILE: &str = "compat-feed.json";
 const COMPAT_FEED_STATE_SCHEMA: u16 = 1;
@@ -552,6 +584,11 @@ impl ConnectorHost {
                 Ok(sessions) => {
                     for mut session in sessions {
                         session.connector_id.clone_from(&t.id);
+                        if session.repo_root.is_none()
+                            && let Some(cwd) = session.cwd.as_deref()
+                        {
+                            session.repo_root = resolve_git_repo_root(cwd);
+                        }
                         candidates.push(Candidate {
                             connector_id: t.id.clone(),
                             connector_name: t.name.clone(),
@@ -1214,10 +1251,17 @@ impl Endpoints for ConnectorHost {
         endpoint: &EndpointId,
         note: Cleared<QuietNote>,
     ) -> Result<DeliveryOutcome, ConnectorError> {
-        let ep = read(&self.graph)
-            .get(endpoint)
-            .cloned()
-            .ok_or_else(|| ConnectorError::SessionNotFound(endpoint.0.clone()))?;
+        let cached = read(&self.graph).get(endpoint).cloned();
+        let ep = match cached {
+            Some(ep) => ep,
+            None => {
+                self.refresh().await;
+                read(&self.graph)
+                    .get(endpoint)
+                    .cloned()
+                    .ok_or_else(|| ConnectorError::SessionNotFound(endpoint.0.clone()))?
+            }
+        };
         for member in &ep.note_order {
             let Some(inst) = self.instance(&member.connector_id) else {
                 continue;
@@ -1242,10 +1286,17 @@ impl Endpoints for ConnectorHost {
         endpoint: &EndpointId,
         max_bytes: usize,
     ) -> Result<SessionContext, ConnectorError> {
-        let ep = read(&self.graph)
-            .get(endpoint)
-            .cloned()
-            .ok_or_else(|| ConnectorError::SessionNotFound(endpoint.0.clone()))?;
+        let cached = read(&self.graph).get(endpoint).cloned();
+        let ep = match cached {
+            Some(ep) => ep,
+            None => {
+                self.refresh().await;
+                read(&self.graph)
+                    .get(endpoint)
+                    .cloned()
+                    .ok_or_else(|| ConnectorError::SessionNotFound(endpoint.0.clone()))?
+            }
+        };
         let mut last =
             ConnectorError::Unavailable("no connector exposes read-only context".to_string());
         for member in &ep.context_order {
@@ -1324,7 +1375,14 @@ impl Endpoints for ConnectorHost {
     }
 
     async fn wake_path(&self, endpoint: &EndpointId) -> WakePath {
-        let ep = read(&self.graph).get(endpoint).cloned();
+        let cached = read(&self.graph).get(endpoint).cloned();
+        let ep = match cached {
+            Some(ep) => Some(ep),
+            None => {
+                self.refresh().await;
+                read(&self.graph).get(endpoint).cloned()
+            }
+        };
         match ep {
             Some(ep) if ep.single_writer || ep.native_can_wake => WakePath::Native,
             Some(ep) if self.listeners.is_active(&ep.id) => WakePath::Listening,

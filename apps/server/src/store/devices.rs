@@ -224,6 +224,22 @@ pub async fn for_user(user_id: i64, include_revoked: bool) -> laravel::Result<Ve
     .await
 }
 
+/// Active (non-revoked) devices for a batch of participants in a single query.
+pub async fn for_users_active(user_ids: &[i64]) -> laravel::Result<Vec<DeviceRow>> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    db::query!(
+        "SELECT d.id, d.public_id, d.user_id, d.name, d.os, d.sign_key, d.kem_key_id, d.agree_key, \
+         d.kem_suite, d.kem_cert_sig, d.kem_not_after, d.transport_key, d.direct_candidates_json, \
+         d.presence_at, d.last_seen_at, d.created_at, d.revoked_at FROM devices d \
+         WHERE d.user_id IN ({...user_ids}) AND d.revoked_at IS NULL \
+         ORDER BY d.user_id, d.created_at"
+    )
+    .select_as()
+    .await
+}
+
 /// Rotates a device's KEM key (the Ed25519 identity key is immutable).
 pub async fn update_keys(id: i64, keys: &DevicePublicKeys) -> laravel::Result<()> {
     let kem_key_id = keys.kem_key_id.to_string();

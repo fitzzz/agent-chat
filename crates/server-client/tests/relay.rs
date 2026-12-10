@@ -577,14 +577,12 @@ async fn contiguous_ack_watermark_nack_retry_changed_notices_and_sign_out_livene
     let got2 = next(&mut bob_in).await;
     assert_eq!(server.mailbox_len(), 2);
 
-    // Out-of-order ACK of cursor 2 MUST NOT advance server watermark past unacked cursor 1.
+    // Out-of-order ACK of cursor 2 deletes ONLY cursor 2 on the server, leaving cursor 1 intact.
     bob_link.ack(got2.ack.clone()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(
-        server.mailbox_len(),
-        2,
-        "server must not delete cursor 1 when only cursor 2 was acked"
-    );
+    eventually("out-of-order ACK deleted only cursor 2", || {
+        server.mailbox_len() == 1
+    })
+    .await;
 
     // Nacking cursor 1 releases it for redelivery without deleting it on the server.
     bob_link.nack(got1.ack.clone()).await.unwrap();
@@ -592,9 +590,9 @@ async fn contiguous_ack_watermark_nack_retry_changed_notices_and_sign_out_livene
     assert_eq!(redelivered.ack.cursor, got1.ack.cursor);
     assert_eq!(redelivered.envelope, e1);
 
-    // Once cursor 1 is acked, contiguous watermark advances to 2 and clears both server rows!
+    // Once cursor 1 is acked, its row is also deleted and the mailbox is completely empty.
     bob_link.ack(redelivered.ack).await.unwrap();
-    eventually("contiguous watermark deleted both rows", || {
+    eventually("per-cursor ACKs deleted all rows", || {
         server.mailbox_len() == 0
     })
     .await;

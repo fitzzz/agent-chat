@@ -219,4 +219,33 @@ async fn ungranted_directory_responses_strip_lan_candidates_and_transport_key(ap
     let dir_after = app.get("/api/v1/directory?q=alice").token(&bob.token).await;
     dir_after.assert_ok();
     assert!(!dir_after.text().contains(candidate) && !dir_after.text().contains("transport_key"));
+
+    // `?participant=` filters to that exact related participant and hides unrelated ones.
+    let carol_user = user("carol").await;
+    let carol = enroll(&app, &carol_user, "carol-laptop", 14).await;
+    app.put("/api/v1/presence")
+        .token(&carol.token)
+        .json(json!({
+            "transport_key": agentchat_protocol::B64(vec![0x77; 32]),
+            "direct_candidates": ["10.42.0.99:7777"],
+        }))
+        .await
+        .assert_no_content();
+    app.get(format!(
+        "/api/v1/presence?participant={}",
+        alice_user.public_id
+    ))
+    .token(&bob.token)
+    .await
+    .assert_ok()
+    .assert_json_count(1)
+    .assert_json_path("0.device", alice.id.as_str());
+    app.get(format!(
+        "/api/v1/presence?participant={}",
+        carol_user.public_id
+    ))
+    .token(&bob.token)
+    .await
+    .assert_ok()
+    .assert_json_count(0);
 }

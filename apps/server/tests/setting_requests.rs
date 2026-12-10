@@ -300,3 +300,47 @@ async fn stopping_a_session_or_revoking_a_device_supersedes_pending_widenings(ap
         .assert_inertia()
         .equals("pending_setting_requests", 0);
 }
+
+#[laravel::test]
+async fn owning_device_can_sync_local_mode_widening_and_expire_pending_requests(app: Application) {
+    let alice_user = user("alice").await;
+    let alice = enroll(&app, &alice_user, "laptop", 31).await;
+    let share = create_share(
+        &app,
+        &alice,
+        ShareOptions {
+            mode: agentchat_protocol::AnsweringMode::AskMeFirst,
+            ..ShareOptions::default()
+        },
+        32,
+    )
+    .await;
+
+    // Web widening queues a pending request.
+    app.post(format!("/sessions/{}/mode", share.session))
+        .acting_as(&alice_user)
+        .form([("mode", "shared_context_only")])
+        .await
+        .assert_redirect();
+    app.get("/api/v1/setting-requests")
+        .token(&alice.token)
+        .await
+        .assert_json_count(1);
+
+    // Local device widens directly to ReadOnlySideHelper -> updates server and expires pending req.
+    app.put(format!("/api/v1/sessions/{}/mode", share.session))
+        .token(&alice.token)
+        .json(json!({ "mode": "read_only_side_helper" }))
+        .await
+        .assert_no_content();
+
+    app.get("/api/v1/sessions")
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_path("0.answering_mode", "read_only_side_helper");
+    app.get("/api/v1/setting-requests")
+        .token(&alice.token)
+        .await
+        .assert_json_count(0);
+}

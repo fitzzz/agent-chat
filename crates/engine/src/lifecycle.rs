@@ -17,8 +17,12 @@ use crate::engine::Engine;
 
 /// Outbox retry / housekeeping tick.
 pub const TICK_MS: u64 = 2_000;
-/// Setting-request & server-session sync period (in ticks).
+/// Local pull-based connector discovery refresh period (in ticks = 6 s at default TICK_MS).
+pub const DISCOVERY_EVERY_TICKS: u64 = 3;
+/// Setting-request, server-session & peer LAN presence sync period (in ticks = 30 s).
 pub const SETTINGS_EVERY_TICKS: u64 = 15;
+/// Local SQLite housekeeping prune period (in ticks = 10 min at default TICK_MS).
+pub const PRUNE_EVERY_TICKS: u64 = 300;
 
 /// What `reconcile_on_start` repaired.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -69,6 +73,8 @@ impl Engine {
         self.load_outbox_meta().await;
         self.load_outbound_tickets().await;
         self.load_inbox().await;
+        self.load_dirty_session_sync().await;
+        let _ = self.inner.store.prune(self.now()).await;
         if let Ok(Some(url)) = self
             .inner
             .platform
@@ -272,10 +278,17 @@ impl Engine {
                     n = n.wrapping_add(1);
                     self.retry_outbox().await;
                     let _ = self.maybe_rotate_kem().await;
+                    if n % DISCOVERY_EVERY_TICKS == 1 {
+                        self.refresh_sessions_view().await;
+                    }
                     if n % SETTINGS_EVERY_TICKS == 1 {
                         let _ = self.sync_server_sessions().await;
                         let _ = self.sync_setting_requests().await;
                         self.publish_local_presence().await;
+                        self.sync_active_peer_presences().await;
+                    }
+                    if n.is_multiple_of(PRUNE_EVERY_TICKS) {
+                        let _ = self.inner.store.prune(self.now()).await;
                     }
                 }
             }

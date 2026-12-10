@@ -25,5 +25,6 @@ pub fn routes(route: &mut Router) {
         route.post("/link", dashboard::link_decide);
         route.get("/install", dashboard::install_page);
         route.get("/settings", dashboard::settings_page);
+        route.post("/settings", dashboard::update_settings);
     });
 }

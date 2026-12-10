@@ -1,6 +1,8 @@
 //! Participants (`users`).
 
-use agentchat_protocol::ParticipantId;
+use std::collections::HashMap;
+
+use agentchat_protocol::{AnsweringMode, ParticipantId};
 use laravel::auth::{Authenticatable, UserProvider};
 use laravel::db;
 use laravel::hash::{self, PasswordHash};
@@ -82,6 +84,106 @@ pub async fn find(id: i64) -> laravel::Result<Option<UserRow>> {
     )
     .select_one_as()
     .await
+}
+
+/// Finds a batch of participants by primary key in one query.
+pub async fn find_many(ids: &[i64]) -> laravel::Result<HashMap<i64, UserRow>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = db::query!(
+        "SELECT id, public_id, handle, name, email, password, created_at FROM users \
+         WHERE id IN ({...ids})"
+    )
+    .select_as::<UserRow>()
+    .await?;
+    Ok(rows.into_iter().map(|row| (row.id, row)).collect())
+}
+
+/// Persisted coarse web-portal preferences for one participant (Law L7: zero plaintext/secrets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserSettings {
+    pub default_answering_mode: AnsweringMode,
+    pub notifications_enabled: bool,
+    pub tray_count_enabled: bool,
+    pub start_at_login: bool,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            default_answering_mode: AnsweringMode::AskMeFirst,
+            notifications_enabled: true,
+            tray_count_enabled: true,
+            start_at_login: true,
+        }
+    }
+}
+
+#[derive(Debug, db::FromRow)]
+struct UserSettingsRow {
+    default_answering_mode: String,
+    notifications_enabled: bool,
+    tray_count_enabled: bool,
+    start_at_login: bool,
+}
+
+fn mode_to_sql(mode: AnsweringMode) -> &'static str {
+    match mode {
+        AnsweringMode::AskMeFirst => "ask_me_first",
+        AnsweringMode::SharedContextOnly => "shared_context_only",
+        AnsweringMode::ReadOnlySideHelper => "read_only_side_helper",
+    }
+}
+
+fn mode_from_sql(raw: &str) -> AnsweringMode {
+    match raw {
+        "shared_context_only" => AnsweringMode::SharedContextOnly,
+        "read_only_side_helper" => AnsweringMode::ReadOnlySideHelper,
+        _ => AnsweringMode::AskMeFirst,
+    }
+}
+
+/// Loads a participant's persisted settings, returning defaults if none have been saved yet.
+pub async fn get_settings(user_id: i64) -> laravel::Result<UserSettings> {
+    let row = db::query!(
+        "SELECT default_answering_mode, notifications_enabled, tray_count_enabled, start_at_login \
+         FROM user_settings WHERE user_id = {user_id}"
+    )
+    .select_one_as::<UserSettingsRow>()
+    .await?;
+    Ok(match row {
+        Some(r) => UserSettings {
+            default_answering_mode: mode_from_sql(&r.default_answering_mode),
+            notifications_enabled: r.notifications_enabled,
+            tray_count_enabled: r.tray_count_enabled,
+            start_at_login: r.start_at_login,
+        },
+        None => UserSettings::default(),
+    })
+}
+
+/// Saves a participant's web-portal settings atomically.
+pub async fn save_settings(user_id: i64, settings: UserSettings) -> laravel::Result<()> {
+    let mode = mode_to_sql(settings.default_answering_mode);
+    let notifications = settings.notifications_enabled;
+    let tray_count = settings.tray_count_enabled;
+    let start_at_login = settings.start_at_login;
+    let now = now_ms();
+    db::query!(
+        "INSERT INTO user_settings (user_id, default_answering_mode, notifications_enabled, \
+         tray_count_enabled, start_at_login, updated_at) \
+         VALUES ({user_id}, {mode}, {notifications}, {tray_count}, {start_at_login}, {now}) \
+         ON CONFLICT(user_id) DO UPDATE SET \
+           default_answering_mode = excluded.default_answering_mode, \
+           notifications_enabled = excluded.notifications_enabled, \
+           tray_count_enabled = excluded.tray_count_enabled, \
+           start_at_login = excluded.start_at_login, \
+           updated_at = excluded.updated_at"
+    )
+    .update()
+    .await?;
+    Ok(())
 }
 
 /// Finds a participant by normalized email or handle (trim + lowercase).

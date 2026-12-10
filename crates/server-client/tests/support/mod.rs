@@ -234,9 +234,10 @@ impl FakeServer {
 
     fn ack(&self, device: &DeviceId, cursor: u64) {
         let mut st = lock(&self.state);
-        // Matches real server semantics: Ack { cursor } deletes all rows for `device` with c <= cursor.
+        // Matches real server semantics (`apps/server/src/store/mailbox.rs`): Ack { cursor }
+        // deletes ONLY the single row for `device` where `id == cursor`.
         st.mailbox
-            .retain(|&c, (d, _)| !(d == device && c <= cursor));
+            .retain(|&c, (d, _)| !(d == device && c == cursor));
     }
 
     fn subscribe(&self, device: &DeviceId) -> mpsc::UnboundedReceiver<(u64, SealedEnvelope)> {

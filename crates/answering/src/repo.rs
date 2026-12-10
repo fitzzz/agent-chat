@@ -87,88 +87,124 @@ pub fn normalize_rel_path(raw: &str) -> Result<String, AnswerError> {
     Ok(parts.join("/"))
 }
 
-/// Strips an unquoted `# ...` inline comment from a single TOML line.
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        match ch {
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '#' if !in_double && !in_single => return line[..idx].trim(),
-            _ => {}
-        }
+fn fail_closed_policy() -> RepoPolicy {
+    RepoPolicy {
+        max_mode: Some(AnsweringMode::AskMeFirst),
+        disable_auto_answer: true,
+        extra_denied_globs: vec!["**".to_string()],
     }
-    line.trim()
 }
 
-/// Minimal, lenient parser for `.agentchat/policy.toml` (`max_mode`, `disable_auto_answer`,
-/// `extra_denied_globs`). Unknown keys are ignored; malformed values fail *closed* where it
-/// matters (`disable_auto_answer = <garbage>` disables auto-answer).
-#[must_use]
-pub fn parse_repo_policy(text: &str) -> RepoPolicy {
+/// Strictly parses `.agentchat/policy.toml` using a real TOML parser.
+///
+/// Supports top-level `max_mode`, `disable_auto_answer`, and `extra_denied_globs` (preserving
+/// comma-bearing brace globs like `**/*.{pem,key}`). Rejects malformed TOML, unexpected tables,
+/// wrong value types, or unknown `max_mode` strings so callers fail closed under Law L8.
+pub fn parse_repo_policy_strict(text: &str) -> Result<RepoPolicy, AnswerError> {
+    let table: toml::Table = toml::from_str(text)
+        .map_err(|e| AnswerError::PathDenied(format!("malformed .agentchat/policy.toml: {e}")))?;
     let mut policy = RepoPolicy::default();
-    let mut lines = text.lines().map(strip_toml_comment).peekable();
-    while let Some(line) = lines.next() {
-        if line.is_empty() || line.starts_with('[') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let mut value = value.trim().to_string();
-        if key == "extra_denied_globs" && value.starts_with('[') && !value.contains(']') {
-            for next in lines.by_ref() {
-                value.push_str(next);
-                if next.contains(']') {
-                    break;
-                }
-            }
-        }
-        let unquote = |v: &str| v.trim().trim_matches('"').trim_matches('\'').to_string();
-        match key {
+    for (key, value) in table {
+        match key.as_str() {
             "max_mode" => {
-                policy.max_mode = match unquote(&value).as_str() {
+                let Some(raw) = value.as_str() else {
+                    return Err(AnswerError::PathDenied(
+                        "invalid .agentchat/policy.toml: `max_mode` must be a string".to_string(),
+                    ));
+                };
+                policy.max_mode = match raw {
                     "ask_me_first" => Some(AnsweringMode::AskMeFirst),
                     "shared_context_only" => Some(AnsweringMode::SharedContextOnly),
                     "read_only_side_helper" => Some(AnsweringMode::ReadOnlySideHelper),
-                    _ => Some(AnsweringMode::AskMeFirst),
+                    other => {
+                        return Err(AnswerError::PathDenied(format!(
+                            "invalid .agentchat/policy.toml: unknown `max_mode` `{other}`"
+                        )));
+                    }
                 };
             }
             "disable_auto_answer" => {
-                policy.disable_auto_answer = unquote(&value) != "false";
+                let Some(flag) = value.as_bool() else {
+                    return Err(AnswerError::PathDenied(
+                        "invalid .agentchat/policy.toml: `disable_auto_answer` must be a boolean"
+                            .to_string(),
+                    ));
+                };
+                policy.disable_auto_answer = flag;
             }
             "extra_denied_globs" => {
-                let inner = value.trim().trim_start_matches('[').trim_end_matches(']');
-                policy.extra_denied_globs = inner
-                    .split(',')
-                    .map(unquote)
-                    .filter(|g| !g.is_empty())
-                    .collect();
+                let Some(arr) = value.as_array() else {
+                    return Err(AnswerError::PathDenied(
+                        "invalid .agentchat/policy.toml: `extra_denied_globs` must be an array of strings"
+                            .to_string(),
+                    ));
+                };
+                let mut globs = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        return Err(AnswerError::PathDenied(
+                            "invalid .agentchat/policy.toml: every entry in `extra_denied_globs` must be a string"
+                                .to_string(),
+                        ));
+                    };
+                    if !s.is_empty() {
+                        globs.push(s.to_string());
+                    }
+                }
+                policy.extra_denied_globs = globs;
+            }
+            other if value.is_table() => {
+                return Err(AnswerError::PathDenied(format!(
+                    "invalid .agentchat/policy.toml: unsupported table `[{other}]`"
+                )));
             }
             _ => {}
         }
     }
-    policy
+    Ok(policy)
 }
 
-/// Reads `<repo_root>/.agentchat/policy.toml` if present.
+/// Parses `.agentchat/policy.toml`, failing closed (`AskMeFirst`, `disable_auto_answer = true`,
+/// deny `**`) on any malformed TOML or invalid field type (Law L8).
+#[must_use]
+pub fn parse_repo_policy(text: &str) -> RepoPolicy {
+    parse_repo_policy_strict(text).unwrap_or_else(|_| fail_closed_policy())
+}
+
+/// Strictly reads and parses `<repo_root>/.agentchat/policy.toml`.
+///
+/// Returns `Ok(None)` ONLY when the path genuinely does not exist (`symlink_metadata` returns
+/// `NotFound`). Dangling symlinks, permission errors, and malformed TOML return
+/// `Err(AnswerError::PathDenied(_))` so callers fail closed.
+pub fn load_repo_policy_strict(repo_root: &Path) -> Result<Option<RepoPolicy>, AnswerError> {
+    let path = repo_root.join(".agentchat").join("policy.toml");
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(AnswerError::PathDenied(format!(
+                "refusing repo access: cannot inspect {}: {e}",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        AnswerError::PathDenied(format!(
+            "refusing repo access: unreadable {}: {e}",
+            path.display()
+        ))
+    })?;
+    parse_repo_policy_strict(&text).map(Some)
+}
+
+/// Reads `<repo_root>/.agentchat/policy.toml` if present, failing closed if unreadable or
+/// malformed.
 #[must_use]
 pub fn load_repo_policy(repo_root: &Path) -> Option<RepoPolicy> {
-    let path = repo_root.join(".agentchat").join("policy.toml");
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|t| parse_repo_policy(&t))
+    match load_repo_policy_strict(repo_root) {
+        Ok(policy) => policy,
+        Err(_) => Some(fail_closed_policy()),
+    }
 }
 
 #[derive(Debug)]
@@ -400,7 +436,8 @@ impl FsRepoReader {
         let shared_roots: Vec<String> = shared_paths
             .iter()
             .filter_map(|p| {
-                let trimmed = p.trim().trim_end_matches('/');
+                let normalized = p.trim().replace('\\', "/");
+                let trimmed = normalized.trim_end_matches('/');
                 if trimmed == "." {
                     Some(".".to_string())
                 } else {
@@ -458,7 +495,7 @@ impl FsRepoReader {
         shared_paths: &[String],
         tracked: TrackedFiles,
     ) -> Result<(Arc<dyn RepoReader>, Option<RepoPolicy>), AnswerError> {
-        let policy = load_repo_policy(root);
+        let policy = load_repo_policy_strict(root)?;
         let extra = policy
             .as_ref()
             .map(|p| p.extra_denied_globs.clone())
@@ -968,5 +1005,55 @@ pub(crate) mod tests {
             Err(AnswerError::PathDenied(_))
         ));
         assert_eq!(reader.bytes_read(), 200);
+    }
+
+    #[tokio::test]
+    async fn repo_policy_fails_closed_on_malformed_or_sectioned_toml_and_preserves_brace_globs() {
+        // Malformed TOML fails closed.
+        let malformed = parse_repo_policy("disable_auto_answer true\n");
+        assert!(malformed.disable_auto_answer);
+        assert_eq!(malformed.max_mode, Some(AnsweringMode::AskMeFirst));
+        assert_eq!(malformed.extra_denied_globs, vec!["**".to_string()]);
+        assert!(parse_repo_policy_strict("disable_auto_answer true\n").is_err());
+
+        // Unexpected section table fails closed.
+        assert!(parse_repo_policy_strict("[policy]\ndisable_auto_answer = true\n").is_err());
+
+        // Comma-bearing brace globs survive intact and deny matching files.
+        let repo = TempRepo::new("brace-globs");
+        repo.write(
+            ".agentchat/policy.toml",
+            "max_mode = \"shared_context_only\"\nextra_denied_globs = [\"**/*.{pem,key}\", \"secrets/**\"]\n",
+        );
+        repo.write("src/api/mod.rs", "pub fn ok() {}\n");
+        repo.write("src/api/cert.pem", "not-a-secret\n");
+        repo.write("src/api/priv.key", "not-a-secret\n");
+
+        // Windows backslash shared_paths normalize cleanly to POSIX relative paths.
+        let (reader, policy) = FsRepoReader::open_with_policy(
+            &repo.root,
+            &["src\\api".to_string()],
+            TrackedFiles::Listed(vec![
+                "src/api/mod.rs".into(),
+                "src/api/cert.pem".into(),
+                "src/api/priv.key".into(),
+            ]),
+        )
+        .unwrap();
+        let policy = policy.unwrap();
+        assert_eq!(policy.max_mode, Some(AnsweringMode::SharedContextOnly));
+        assert_eq!(
+            policy.extra_denied_globs,
+            vec!["**/*.{pem,key}".to_string(), "secrets/**".to_string()]
+        );
+        assert_eq!(reader.list().await.unwrap(), vec!["src/api/mod.rs"]);
+        assert!(matches!(
+            reader.read("src/api/cert.pem", None, None).await,
+            Err(AnswerError::PathDenied(_))
+        ));
+        assert!(matches!(
+            reader.read("src/api/priv.key", None, None).await,
+            Err(AnswerError::PathDenied(_))
+        ));
     }
 }

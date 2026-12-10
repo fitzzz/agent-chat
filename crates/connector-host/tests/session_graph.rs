@@ -753,3 +753,101 @@ async fn distinct_punctuation_and_unicode_native_ids_do_not_collide_in_graph() {
         "all 5 distinct native ids must remain distinct endpoints: {listed:?}"
     );
 }
+
+#[tokio::test]
+async fn discover_resolves_git_repo_root_from_cwd_for_standard_repo_and_worktree() {
+    let t = test_env();
+    let root = t.env.state_dir.join("repos");
+
+    // 1. Standard git repository with `.git/HEAD` and nested subdir.
+    let std_repo = root.join("billing-api");
+    let std_subdir = std_repo.join("src").join("billing");
+    std::fs::create_dir_all(std_repo.join(".git")).unwrap();
+    std::fs::write(std_repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(&std_subdir).unwrap();
+    let std_repo_canon = std::fs::canonicalize(&std_repo).unwrap();
+
+    // 2. Git worktree with `.git` file (not directory) and nested subdir.
+    let wt_repo = root.join("payments-wt");
+    let wt_subdir = wt_repo.join("crates").join("core");
+    std::fs::create_dir_all(&wt_subdir).unwrap();
+    std::fs::write(wt_repo.join(".git"), "gitdir: ../.git/worktrees/payments\n").unwrap();
+    let wt_repo_canon = std::fs::canonicalize(&wt_repo).unwrap();
+
+    // 3. Plain non-git directory.
+    let plain_dir = root.join("scratch");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+
+    let (claude, claude_s) = fake("claude-code", ConnectorRole::Agent, DoorKind::Hooks, false);
+    let mut s1 = session("s-std", None, &[]);
+    s1.cwd = Some(std_subdir.clone());
+    s1.repo_root = None;
+    let mut s2 = session("s-wt", None, &[]);
+    s2.cwd = Some(wt_subdir.clone());
+    s2.repo_root = None;
+    let mut s3 = session("s-plain", None, &[]);
+    s3.cwd = Some(plain_dir.clone());
+    s3.repo_root = None;
+    script(&claude_s).sessions = vec![s1, s2, s3];
+
+    let host = ConnectorHost::new(t.env.clone(), vec![claude], Vec::new());
+    let listed = host.list().await;
+
+    let ep_std = listed
+        .iter()
+        .find(|e| e.id == endpoint_id("claude-code", "s-std"))
+        .unwrap();
+    assert_eq!(ep_std.repo_root.as_deref(), Some(std_repo_canon.as_path()));
+
+    let ep_wt = listed
+        .iter()
+        .find(|e| e.id == endpoint_id("claude-code", "s-wt"))
+        .unwrap();
+    assert_eq!(ep_wt.repo_root.as_deref(), Some(wt_repo_canon.as_path()));
+
+    let ep_plain = listed
+        .iter()
+        .find(|e| e.id == endpoint_id("claude-code", "s-plain"))
+        .unwrap();
+    assert_eq!(ep_plain.repo_root, None);
+}
+
+#[tokio::test]
+async fn context_note_and_wake_path_refresh_on_cold_cache() {
+    let t = test_env();
+    let (codex, codex_s) = fake("codex", ConnectorRole::Agent, DoorKind::HostRpc, false);
+    script(&codex_s).sessions = vec![session("c1", None, &[])];
+
+    // Fresh ConnectorHost with NO prior `list()` / `refresh()` call.
+    let host = ConnectorHost::new(t.env.clone(), vec![codex], Vec::new());
+    let ep_id = endpoint_id("codex", "c1");
+
+    // `wake_path`, `context`, and `note` must each succeed on cold cache.
+    assert_eq!(
+        host.wake_path(&ep_id).await,
+        agentchat_ipc_contract::WakePath::Native
+    );
+
+    let host2 = {
+        let (codex2, codex2_s) = fake("codex", ConnectorRole::Agent, DoorKind::HostRpc, false);
+        script(&codex2_s).sessions = vec![session("c2", None, &[])];
+        ConnectorHost::new(t.env.clone(), vec![codex2], Vec::new())
+    };
+    let ep2 = endpoint_id("codex", "c2");
+    let ctx = host2.context(&ep2, 4096).await.unwrap();
+    assert!(!ctx.excerpts.is_empty());
+
+    let host3 = {
+        let (codex3, codex3_s) = fake("codex", ConnectorRole::Agent, DoorKind::HostRpc, false);
+        script(&codex3_s).sessions = vec![session("c3", None, &[])];
+        (
+            ConnectorHost::new(t.env.clone(), vec![codex3], Vec::new()),
+            codex3_s,
+        )
+    };
+    let ep3 = endpoint_id("codex", "c3");
+    let (_, note) = cleared("Alice", "billing");
+    let out = host3.0.note(&ep3, note).await.unwrap();
+    assert_eq!(out, DeliveryOutcome::Queued);
+    assert_eq!(script(&host3.1).notes.len(), 1);
+}

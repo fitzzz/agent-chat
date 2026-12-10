@@ -33,6 +33,7 @@ agentchat-crypto.workspace = true
 agentchat-protocol.workspace = true
 agentchat-server-contract.workspace = true
 axum.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 laravel-rust = { workspace = true, features = ["inertia", "minijinja"] }
 serde.workspace = true
@@ -48,6 +49,5 @@ agentchat-scanner.workspace = true
 agentchat-server-client.workspace = true
 agentchat-store.workspace = true
 agentchat-transport.workspace = true
-futures-util.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
