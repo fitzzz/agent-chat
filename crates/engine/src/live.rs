@@ -1,12 +1,17 @@
 //! AUTO-LIVE-001 zero-click live answering under verified, fail-closed confinement.
 //!
-//! * **Proof of hook.** Every `hook.event` records a heartbeat for the PID-bound endpoint; only
-//!   endpoints whose harness hook reached the daemon in THIS run are `GuardStatus::Enforced`.
-//!   Without it `LiveReadOnly` fails closed to `HoldReason::LiveConfinementUnavailable`.
+//! * **Proof of hook.** Every `hook.event` records a heartbeat for the PID-bound endpoint,
+//!   anchored to the live harness process `(pid, started_at_ms)` via `ProcessInspector`.
+//!   Anchored proofs are persisted encrypted in `SecretStore` and re-verified against the live
+//!   process table on daemon startup and in `guard_status`, so `agentchatd` restarts preserve
+//!   zero-click confinement for still-running sessions while process exit, PID reuse, or reboots
+//!   fail closed to `HoldReason::LiveConfinementUnavailable`.
 //! * **Lease at content release.** A confined turn starts when peer content is actually handed
 //!   to the agent (`mcp.inbox` / `mcp.wait(ToolResult)`), never when a doorbell merely rings.
 //!   `Answering` -> `Cooling` (after `reply`) -> released (`Stop`, `UserPromptSubmit`,
-//!   first `PreInvocation`, owner Stop, or the `NoAnswer` shadow timer).
+//!   first `PreInvocation`, owner Stop, or the `NoAnswer` shadow timer). Active confined turns
+//!   are persisted encrypted in `SecretStore` and restored across daemon restarts while their
+//!   process anchor and marker remain live.
 //! * **Fail-closed marker.** While a turn is active the daemon keeps an owner-only (`0600`)
 //!   marker in `<runtime>/confine/<hash>.json` so `agentchat hook` denies mutating tools if it
 //!   cannot reach the daemon.
@@ -21,7 +26,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agentchat_connector_api::ProcessRef;
 use agentchat_ipc_contract::ClientKind;
+use agentchat_platform_api::{Pid, ProcessInfo, ProcessInspector};
 use agentchat_policy::confine::{
     ActionRequestPreview, ConfineCapability, ConfinePhase, ConfineVerdict, HarnessKind,
     evaluate_tool, extract_hook_tool, tool_paths,
@@ -32,8 +39,8 @@ use agentchat_policy::{
 };
 use agentchat_ports::{DirectoryError, EndpointId, SharedSessionRecord};
 use agentchat_protocol::{
-    ActionPolicy, DeviceAddr, GrantId, HoldId, Intent, SharedSessionId, TaskId, ThreadId,
-    Timestamp, TrustLevel,
+    ActionPolicy, DeviceAddr, GrantId, HoldId, Intent, SharedSessionId, TaskId, TaskState,
+    ThreadId, Timestamp, TrustLevel,
 };
 use agentchat_server_contract::{
     UpdateAccountActionPolicyRequest, UpdateSessionActionPolicyRequest,
@@ -45,12 +52,18 @@ use tokio::sync::oneshot;
 
 use crate::engine::{
     Caller, ChangeOrigin, Direction, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS,
-    MAX_TRACKED_THREADS, sanitize_label,
+    MAX_TRACKED_THREADS, Ticket, sanitize_label,
 };
 use crate::holds::DecideOutcome;
 
 /// `local_settings` key of the account-wide "Actions from my other computers" default.
 pub const ACCOUNT_OWN_COMPUTERS_KEY: &str = "account_allow_own_computer_actions";
+/// Encrypted `SecretStore` key persisting process-attested proof-of-hook records across restarts.
+pub const HOOK_PROOFS_SECRET_KEY: &str = "agentchat/hook-proofs";
+const HOOK_PROOFS_AAD: &[u8] = b"agentchat/v1/hook-proofs";
+/// Encrypted `SecretStore` key persisting active confined turns across restarts.
+pub const CONFINED_TURNS_SECRET_KEY: &str = "agentchat/confined-turns";
+const CONFINED_TURNS_AAD: &[u8] = b"agentchat/v1/confined-turns";
 /// Hook reason when a parked action escalation timed out (Wait-or-Park).
 pub const ACTION_WAIT_REASON: &str =
     "Waiting for owner approval in Agent Chat; do not retry until resumed.";
@@ -61,15 +74,20 @@ pub const REPLY_FIRST_REASON: &str = "A teammate's agent is waiting: answer the 
 /// Directory under `AppPaths::runtime_dir()` holding confine markers.
 pub const CONFINE_DIR: &str = "confine";
 
-/// Latest proof-of-hook heartbeat for one endpoint (current daemon run only).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Latest proof-of-hook heartbeat for one endpoint, anchored to the live harness process
+/// `(pid, started_at_ms)` when attested via kernel `ProcessInspector` ancestry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookProof {
     pub harness: HarnessKind,
     pub last_heartbeat_at: Timestamp,
+    /// Verified live harness process anchor `(pid, started_at_ms)` attested at check-in.
+    /// Proofs without a live process anchor are never persisted or restored across restarts.
+    #[serde(default)]
+    pub process: Option<ProcessRef>,
 }
 
 /// One active confined live turn (at most one per endpoint).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConfinedTurn {
     pub endpoint: EndpointId,
     pub ticket: TaskId,
@@ -174,35 +192,342 @@ fn block(reason: &str) -> Value {
     json!({ "decision": "block", "reason": reason })
 }
 
+fn normalized_basename(raw: &str) -> String {
+    let tail = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    tail.trim().trim_end_matches(".exe").to_ascii_lowercase()
+}
+
+fn proc_name_matches(proc: &ProcessInfo, pred: impl Fn(&str) -> bool) -> bool {
+    if pred(&normalized_basename(&proc.name)) {
+        return true;
+    }
+    proc.exe
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| pred(&normalized_basename(n)))
+}
+
+fn is_own_binary(proc: &ProcessInfo) -> bool {
+    proc_name_matches(proc, |s| matches!(s, "agentchat" | "agentchat-mcp"))
+}
+
+fn is_shell_binary(proc: &ProcessInfo) -> bool {
+    proc_name_matches(proc, |s| {
+        matches!(
+            s,
+            "sh" | "bash" | "zsh" | "fish" | "dash" | "cmd" | "pwsh" | "powershell"
+        )
+    })
+}
+
+fn is_wrapper_binary(proc: &ProcessInfo) -> bool {
+    is_own_binary(proc)
+        || is_shell_binary(proc)
+        || proc_name_matches(proc, |s| matches!(s, "mise" | "env" | "timeout" | "stdbuf"))
+}
+
+fn is_host_or_init(proc: &ProcessInfo) -> bool {
+    proc_name_matches(proc, |s| {
+        matches!(
+            s,
+            "hc" | "herdr"
+                | "paseo"
+                | "paseo.bin"
+                | "t3code"
+                | "tmux"
+                | "zellij"
+                | "screen"
+                | "systemd"
+                | "init"
+                | "launchd"
+        )
+    })
+}
+
+fn token_matches_harness(token: &str, harness: HarnessKind) -> bool {
+    match harness {
+        HarnessKind::Claude => matches!(token, "claude" | "claude-code" | "claude_code"),
+        HarnessKind::Codex => token == "codex",
+        HarnessKind::Agy => {
+            matches!(token, "agy" | "antigravity" | "antigravity-cli")
+                || token.starts_with("language_server_")
+        }
+    }
+}
+
+fn proc_matches_harness(proc: &ProcessInfo, harness: HarnessKind) -> bool {
+    // Never mistake our own short-lived hook CLI (`agentchat hook claude ...`) or a shell wrapper
+    // (`sh -c "agentchat hook claude ..."`) for the long-lived parent harness process.
+    if is_own_binary(proc) || is_shell_binary(proc) {
+        return false;
+    }
+    if proc_name_matches(proc, |s| token_matches_harness(s, harness)) {
+        return true;
+    }
+    proc.cmdline
+        .iter()
+        .take(3)
+        .any(|arg| token_matches_harness(&normalized_basename(arg), harness))
+}
+
+/// Resolves the live long-lived harness process anchor `(pid, started_at_ms)` from a hook peer's
+/// kernel-attested ancestry. Never anchors to ephemeral `agentchat`/shell wrappers or to
+/// multiplexer/init daemons (`hc`, `paseo`, `systemd`, `init`, `launchd`).
+#[must_use]
+pub(crate) fn resolve_hook_process(
+    inspector: &dyn ProcessInspector,
+    peer_pid: Pid,
+    harness: HarnessKind,
+) -> Option<ProcessRef> {
+    let ancestry = inspector.ancestry(peer_pid);
+    if ancestry.is_empty() {
+        return None;
+    }
+    if let Some(found) = ancestry.iter().find(|p| proc_matches_harness(p, harness)) {
+        return Some(ProcessRef {
+            pid: found.pid,
+            started_at_ms: found.started_at_ms,
+        });
+    }
+    if let Some(found) = ancestry
+        .iter()
+        .skip(1)
+        .find(|p| !is_wrapper_binary(p) && !is_host_or_init(p))
+    {
+        return Some(ProcessRef {
+            pid: found.pid,
+            started_at_ms: found.started_at_ms,
+        });
+    }
+    if ancestry.len() == 1 && !is_wrapper_binary(&ancestry[0]) && !is_host_or_init(&ancestry[0]) {
+        return Some(ProcessRef {
+            pid: ancestry[0].pid,
+            started_at_ms: ancestry[0].started_at_ms,
+        });
+    }
+    None
+}
+
 impl Engine {
     // -----------------------------------------------------------------------------------------
     // Proof of hook
     // -----------------------------------------------------------------------------------------
 
-    /// Records a proof-of-hook heartbeat for `endpoint` (any harness hook event).
+    /// `true` iff the exact `(pid, started_at_ms)` process is still alive (rejects exit and
+    /// recycled PIDs).
+    pub(crate) fn process_is_live(&self, proc_ref: ProcessRef) -> bool {
+        self.inner
+            .platform
+            .processes
+            .info(proc_ref.pid)
+            .is_some_and(|info| info.started_at_ms == proc_ref.started_at_ms)
+    }
+
+    /// Records an in-memory proof-of-hook heartbeat for `endpoint` without a process anchor
+    /// (current daemon run only; unanchored proofs are never persisted across restarts).
     pub fn record_hook_heartbeat(&self, endpoint: &EndpointId, harness: &str) {
         let Some(kind) = HarnessKind::parse(harness) else {
             return;
         };
         let now = self.now();
-        self.state().hooks.insert(
+        let mut st = self.state();
+        let existing_live = st.hooks.get(endpoint).and_then(|prev| {
+            (prev.harness == kind)
+                .then_some(prev.process)
+                .flatten()
+                .filter(|p| self.process_is_live(*p))
+        });
+        st.hooks.insert(
             endpoint.clone(),
             HookProof {
                 harness: kind,
                 last_heartbeat_at: now,
+                process: existing_live,
             },
         );
     }
 
-    /// `Enforced` iff a verified harness hook reached the daemon for `endpoint` in this run AND
-    /// the daemon can write fail-closed confine markers.
+    /// Records a proof-of-hook heartbeat for `endpoint` from a kernel-attested IPC `peer_pid`,
+    /// anchoring it to the live harness process `(pid, started_at_ms)` and persisting it
+    /// encrypted in `SecretStore` whenever the anchor is new or changed.
+    pub async fn record_hook_heartbeat_for_peer(
+        &self,
+        endpoint: &EndpointId,
+        harness: &str,
+        peer_pid: Option<Pid>,
+    ) {
+        let Some(kind) = HarnessKind::parse(harness) else {
+            return;
+        };
+        let process = peer_pid.and_then(|pid| {
+            resolve_hook_process(self.inner.platform.processes.as_ref(), pid, kind)
+        });
+        self.record_hook_heartbeat_with_process(endpoint, kind, process)
+            .await;
+    }
+
+    /// Records a proof-of-hook heartbeat with an explicit live process anchor and persists
+    /// anchored proofs encrypted in `SecretStore`.
+    pub(crate) async fn record_hook_heartbeat_with_process(
+        &self,
+        endpoint: &EndpointId,
+        harness: HarnessKind,
+        process: Option<ProcessRef>,
+    ) {
+        let now = self.now();
+        let should_persist = {
+            let mut st = self.state();
+            let resolved = process.or_else(|| {
+                st.hooks.get(endpoint).and_then(|prev| {
+                    (prev.harness == harness)
+                        .then_some(prev.process)
+                        .flatten()
+                        .filter(|p| self.process_is_live(*p))
+                })
+            });
+            let changed = match st.hooks.get(endpoint) {
+                Some(prev) => prev.harness != harness || prev.process != resolved,
+                None => true,
+            };
+            st.hooks.insert(
+                endpoint.clone(),
+                HookProof {
+                    harness,
+                    last_heartbeat_at: now,
+                    process: resolved,
+                },
+            );
+            resolved.is_some() && changed
+        };
+        if should_persist {
+            self.persist_hook_proofs().await;
+        }
+    }
+
+    /// `Enforced` iff a verified harness hook reached the daemon for `endpoint` (either in this
+    /// run or persisted from a prior run with the exact same live `(pid, started_at_ms)` process)
+    /// AND the daemon can write fail-closed confine markers.
     #[must_use]
     pub fn guard_status(&self, endpoint: &EndpointId) -> GuardStatus {
-        if self.inner.cfg.write_private_file.is_some() && self.state().hooks.contains_key(endpoint)
+        if self.inner.cfg.write_private_file.is_none() {
+            return GuardStatus::Unverified;
+        }
+        let stale = {
+            let mut st = self.state();
+            match st.hooks.get(endpoint) {
+                None => return GuardStatus::Unverified,
+                Some(proof) => match proof.process {
+                    Some(proc_ref) if !self.process_is_live(proc_ref) => {
+                        st.hooks.remove(endpoint);
+                        true
+                    }
+                    _ => false,
+                },
+            }
+        };
+        if stale {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let engine = self.clone();
+                self.inner.tasks.spawn(async move {
+                    engine.persist_hook_proofs().await;
+                });
+            }
+            return GuardStatus::Unverified;
+        }
+        GuardStatus::Enforced
+    }
+
+    /// Persists all process-anchored, still-live hook proofs encrypted in `SecretStore`.
+    /// Unanchored or dead-process proofs are excluded (fail closed).
+    pub(crate) async fn persist_hook_proofs(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot = self.live_anchored_hooks_snapshot();
+        if let Err(err) = self
+            .put_encrypted_secret(HOOK_PROOFS_SECRET_KEY, HOOK_PROOFS_AAD, &snapshot)
+            .await
         {
-            GuardStatus::Enforced
-        } else {
-            GuardStatus::Unverified
+            tracing::warn!(target: "agentchat::live", %err, "could not persist hook proofs");
+        }
+    }
+
+    fn live_anchored_hooks_snapshot(&self) -> BTreeMap<EndpointId, HookProof> {
+        let mut st = self.state();
+        st.hooks
+            .retain(|_, proof| proof.process.is_none_or(|p| self.process_is_live(p)));
+        st.hooks
+            .iter()
+            .filter(|(_, proof)| proof.process.is_some())
+            .map(|(ep, proof)| (ep.clone(), proof.clone()))
+            .collect()
+    }
+
+    /// Restores process-attested hook proofs on daemon startup, rejecting any record without a
+    /// `ProcessRef` or whose `(pid, started_at_ms)` no longer matches a live process. Corrupted
+    /// or missing blobs degrade safely to empty (`GuardStatus::Unverified`).
+    pub(crate) async fn load_hook_proofs(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let had_raw = matches!(
+            self.inner
+                .platform
+                .secrets
+                .get(HOOK_PROOFS_SECRET_KEY)
+                .await,
+            Ok(Some(_))
+        );
+        let Some(loaded) = self
+            .get_encrypted_secret::<BTreeMap<EndpointId, HookProof>>(
+                HOOK_PROOFS_SECRET_KEY,
+                HOOK_PROOFS_AAD,
+            )
+            .await
+        else {
+            if had_raw {
+                tracing::warn!(
+                    target: "agentchat::live",
+                    "corrupted persisted hook proofs; degrading to Unverified"
+                );
+            }
+            return;
+        };
+        let mut kept: BTreeMap<EndpointId, HookProof> = BTreeMap::new();
+        let mut pruned = false;
+        for (ep, proof) in loaded {
+            let Some(proc_ref) = proof.process else {
+                pruned = true;
+                continue;
+            };
+            if !self.process_is_live(proc_ref) {
+                pruned = true;
+                continue;
+            }
+            kept.insert(ep, proof);
+        }
+        {
+            let mut st = self.state();
+            for (ep, proof) in &kept {
+                st.hooks.insert(ep.clone(), proof.clone());
+            }
+        }
+        if pruned {
+            let _ = self
+                .put_encrypted_secret(HOOK_PROOFS_SECRET_KEY, HOOK_PROOFS_AAD, &kept)
+                .await;
+        }
+    }
+
+    /// Prunes any in-memory and persisted hook proofs whose anchored process has exited or been
+    /// replaced by a recycled PID.
+    pub(crate) async fn prune_stale_hook_proofs(&self) {
+        let removed = {
+            let mut st = self.state();
+            let before = st.hooks.len();
+            st.hooks
+                .retain(|_, proof| proof.process.is_none_or(|p| self.process_is_live(p)));
+            st.hooks.len() < before
+        };
+        if removed {
+            self.persist_hook_proofs().await;
         }
     }
 
@@ -321,16 +646,28 @@ impl Engine {
                 .list_shared_sessions()
                 .await
                 .unwrap_or_default();
-            let mut st = self.state();
-            for turn in st.turns.values_mut() {
-                if let Some(sid) = &turn.session
-                    && sessions
-                        .iter()
-                        .find(|s| &s.id == sid)
-                        .is_some_and(|s| s.action_policy.is_none())
-                {
-                    turn.capability = ConfineCapability::ReadOnly;
+            let downgraded: Vec<ConfinedTurn> = {
+                let mut st = self.state();
+                let mut changed = Vec::new();
+                for turn in st.turns.values_mut() {
+                    if let Some(sid) = &turn.session
+                        && sessions
+                            .iter()
+                            .find(|s| &s.id == sid)
+                            .is_some_and(|s| s.action_policy.is_none())
+                        && turn.capability != ConfineCapability::ReadOnly
+                    {
+                        turn.capability = ConfineCapability::ReadOnly;
+                        changed.push(turn.clone());
+                    }
                 }
+                changed
+            };
+            if !downgraded.is_empty() {
+                for turn in &downgraded {
+                    self.write_marker(turn).await;
+                }
+                self.persist_confined_turns().await;
             }
         }
         self.inner
@@ -428,13 +765,25 @@ impl Engine {
         }
         if !widening {
             // Tightening immediately downgrades any active turn of this session.
-            let mut st = self.state();
-            for turn in st.turns.values_mut() {
-                if turn.session.as_ref() == Some(session_id)
-                    && after == ActionPolicy::AskBeforeActions
-                {
-                    turn.capability = ConfineCapability::ReadOnly;
+            let downgraded: Vec<ConfinedTurn> = {
+                let mut st = self.state();
+                let mut changed = Vec::new();
+                for turn in st.turns.values_mut() {
+                    if turn.session.as_ref() == Some(session_id)
+                        && after == ActionPolicy::AskBeforeActions
+                        && turn.capability != ConfineCapability::ReadOnly
+                    {
+                        turn.capability = ConfineCapability::ReadOnly;
+                        changed.push(turn.clone());
+                    }
                 }
+                changed
+            };
+            if !downgraded.is_empty() {
+                for turn in &downgraded {
+                    self.write_marker(turn).await;
+                }
+                self.persist_confined_turns().await;
             }
         }
         self.refresh_sessions_view().await;
@@ -573,12 +922,168 @@ impl Engine {
         u64::from(self.limits().wake_grace_s).saturating_mul(2)
     }
 
+    /// Persists active confined turns encrypted in `SecretStore` so a daemon restart mid-turn
+    /// keeps confinement enforced when `agentchat hook` reconnects and cleanly manages the
+    /// `0600` on-disk marker.
+    pub(crate) async fn persist_confined_turns(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot: BTreeMap<EndpointId, ConfinedTurn> = self.state().turns.clone();
+        if let Err(err) = self
+            .put_encrypted_secret(CONFINED_TURNS_SECRET_KEY, CONFINED_TURNS_AAD, &snapshot)
+            .await
+        {
+            tracing::warn!(target: "agentchat::live", %err, "could not persist confined turns");
+        }
+    }
+
+    /// Restores still-active, non-expired confined turns on daemon startup (after
+    /// `load_hook_proofs`). Expired turns or turns whose harness process exited have their
+    /// on-disk `0600` confine markers removed; expired orphaned markers under `<runtime>/confine`
+    /// are pruned as well.
+    pub(crate) async fn load_confined_turns(&self) {
+        let loaded = {
+            let _guard = self.inner.secrets_lock.lock().await;
+            let had_raw = matches!(
+                self.inner
+                    .platform
+                    .secrets
+                    .get(CONFINED_TURNS_SECRET_KEY)
+                    .await,
+                Ok(Some(_))
+            );
+            let res = self
+                .get_encrypted_secret::<BTreeMap<EndpointId, ConfinedTurn>>(
+                    CONFINED_TURNS_SECRET_KEY,
+                    CONFINED_TURNS_AAD,
+                )
+                .await;
+            if res.is_none() && had_raw {
+                tracing::warn!(
+                    target: "agentchat::live",
+                    "corrupted persisted confined turns; degrading safely"
+                );
+            }
+            res
+        };
+        let now = self.now();
+        let mut restored: Vec<ConfinedTurn> = Vec::new();
+        let mut pruned = false;
+        if let Some(map) = loaded {
+            for (ep, mut turn) in map {
+                let expired = (turn.phase == ConfinePhase::Answering
+                    && turn.shadow_deadline <= now)
+                    || turn.marker_expires_at <= now;
+                let process_alive = self.guard_status(&ep) == GuardStatus::Enforced;
+                if expired || !process_alive {
+                    self.remove_marker(&ep);
+                    pruned = true;
+                    continue;
+                }
+                if turn.phase == ConfinePhase::Answering {
+                    let stored_state = self
+                        .inner
+                        .store
+                        .task_get(&turn.ticket)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|(s, _, _)| s);
+                    match stored_state {
+                        Some(
+                            TaskState::Completed
+                            | TaskState::Rejected
+                            | TaskState::Canceled
+                            | TaskState::Failed,
+                        ) => {
+                            turn.phase = ConfinePhase::Cooling;
+                            turn.capability = ConfineCapability::ReadOnly;
+                            turn.allow_once = 0;
+                            pruned = true;
+                        }
+                        _ => {
+                            let mut st = self.state();
+                            st.tickets
+                                .entry(turn.ticket.clone())
+                                .or_insert_with(|| Ticket {
+                                    task: turn.ticket.clone(),
+                                    thread: turn.thread.clone(),
+                                    direction: Direction::Inbound,
+                                    peer: turn.peer.clone(),
+                                    grant: turn.grant.clone(),
+                                    session: turn.session.clone(),
+                                    endpoint: Some(ep.clone()),
+                                    intent: Intent::Ask,
+                                    state: TaskState::Working,
+                                    reason: None,
+                                    reply_text: None,
+                                    provenance: None,
+                                    seq: 1,
+                                    created_at: turn.started_at,
+                                    waiting: 0,
+                                    live_approved: true,
+                                });
+                        }
+                    }
+                }
+                self.state().turns.insert(ep, turn.clone());
+                restored.push(turn);
+            }
+        }
+        for turn in &restored {
+            self.write_marker(turn).await;
+            if let Some(session) = turn.session.clone() {
+                let (peer_display, _) = self.peer_display(&turn.peer).await;
+                let device = self.peer_device_label(&turn.peer).await;
+                let display = match device {
+                    Some(d) => format!("{peer_display} ({d})"),
+                    None => peer_display,
+                };
+                self.inner
+                    .views
+                    .emit(&DomainEvent::ActiveTurnChanged(Some(ActiveTurnBanner {
+                        session,
+                        peer_display: display,
+                        read_only: turn.capability == ConfineCapability::ReadOnly,
+                        started_at: turn.started_at,
+                    })));
+            }
+        }
+        if pruned {
+            self.persist_confined_turns().await;
+        }
+        self.prune_expired_markers(now);
+    }
+
+    /// Removes only provably expired (`expires_at <= now`) confine marker files from
+    /// `<runtime>/confine`. Unreadable or non-expired markers are left untouched (fail-closed).
+    fn prune_expired_markers(&self, now: Timestamp) {
+        let dir = self.inner.platform.paths.runtime_dir().join(CONFINE_DIR);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read(&path) else {
+                continue;
+            };
+            if let Ok(marker) = serde_json::from_slice::<ConfineMarker>(&raw)
+                && marker.expires_at <= now
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
     /// Mints (or advances) the confined turn when live peer content is released to the agent.
     pub(crate) async fn begin_confined_turns(
         &self,
         endpoint: &EndpointId,
         released: Vec<(TaskId, ConfineCapability)>,
     ) {
+        let mut persisted_any = false;
         for (ticket, capability) in released {
             let Some(t) = self
                 .ticket(&ticket)
@@ -609,6 +1114,7 @@ impl Engine {
                 stop_nudged: false,
             };
             self.state().turns.insert(endpoint.clone(), turn.clone());
+            persisted_any = true;
             self.write_marker(&turn).await;
             let (peer_display, _) = self.peer_display(&t.peer).await;
             let device = self.peer_device_label(&t.peer).await;
@@ -626,6 +1132,9 @@ impl Engine {
                         started_at: now,
                     })));
             }
+        }
+        if persisted_any {
+            self.persist_confined_turns().await;
         }
         self.bump();
     }
@@ -666,6 +1175,7 @@ impl Engine {
         };
         if let Some(turn) = updated {
             self.write_marker(&turn).await;
+            self.persist_confined_turns().await;
         }
         self.bump();
     }
@@ -676,6 +1186,7 @@ impl Engine {
             return;
         };
         self.remove_marker(endpoint);
+        self.persist_confined_turns().await;
         // Every parked or waiting action card of this turn is void now.
         let stale: Vec<HoldId> = {
             let mut st = self.state();
@@ -844,11 +1355,13 @@ impl Engine {
     pub(crate) async fn confined_hook_event(
         &self,
         endpoint: &EndpointId,
+        peer_pid: Option<Pid>,
         harness: &str,
         event: &str,
         payload: &Value,
     ) -> Option<Value> {
-        self.record_hook_heartbeat(endpoint, harness);
+        self.record_hook_heartbeat_for_peer(endpoint, harness, peer_pid)
+            .await;
         let is_pre_tool = matches!(event, "pretooluse" | "pre_tool_use");
         let is_stop = matches!(event, "stop" | "turn_stop" | "turnstop");
         let is_prompt = matches!(event, "userpromptsubmit" | "user_prompt_submit");
@@ -885,6 +1398,7 @@ impl Engine {
                 if let Some(t) = self.state().turns.get_mut(endpoint) {
                     t.stop_nudged = true;
                 }
+                self.persist_confined_turns().await;
                 return Some(json!({
                     "decision": "block",
                     "reason": REPLY_FIRST_REASON,
@@ -927,6 +1441,7 @@ impl Engine {
         };
         if let Some(t) = refresh {
             self.write_marker(&t).await;
+            self.persist_confined_turns().await;
         }
         let (tool_name, tool_input) = extract_hook_tool(payload);
         let session = match &turn.session {
@@ -972,14 +1487,20 @@ impl Engine {
             ConfineVerdict::NeedsOwnerApproval(preview) => preview,
         };
         // One-shot allowance from an earlier (parked) "Allow once".
-        {
+        let consumed_once = {
             let mut st = self.state();
             if let Some(t) = st.turns.get_mut(endpoint)
                 && t.allow_once > 0
             {
                 t.allow_once -= 1;
-                return allow();
+                true
+            } else {
+                false
             }
+        };
+        if consumed_once {
+            self.persist_confined_turns().await;
+            return allow();
         }
         // Standing policy: an unforgeable ActGrant upgrades the turn without asking.
         if let Some(record) = &session {
@@ -1017,6 +1538,7 @@ impl Engine {
         };
         if let Some(turn) = updated {
             self.write_marker(&turn).await;
+            self.persist_confined_turns().await;
             if let Some(session) = turn.session.clone() {
                 let (peer_display, _) = self.peer_display(&turn.peer).await;
                 self.inner
@@ -1168,9 +1690,16 @@ impl Engine {
         if allowed && !delivered_inline {
             // Parked: remember the allowance and wake the agent so it can proceed.
             if decision == OwnerDecision::AllowActionOnce {
-                let mut st = self.state();
-                if let Some(t) = st.turns.get_mut(&entry.endpoint) {
-                    t.allow_once = t.allow_once.saturating_add(1);
+                let mut changed = false;
+                {
+                    let mut st = self.state();
+                    if let Some(t) = st.turns.get_mut(&entry.endpoint) {
+                        t.allow_once = t.allow_once.saturating_add(1);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.persist_confined_turns().await;
                 }
             }
             self.ring_action_approved(&entry.endpoint, &entry.ticket)
@@ -1232,10 +1761,15 @@ impl Engine {
         })
     }
 
-    /// Snapshot of endpoints with a proof-of-hook heartbeat (doctor/status).
+    /// Snapshot of endpoints with a currently-live proof-of-hook heartbeat (doctor/status).
     #[must_use]
     pub fn hook_proofs(&self) -> BTreeMap<EndpointId, HookProof> {
-        self.state().hooks.clone()
+        self.state()
+            .hooks
+            .iter()
+            .filter(|(_, proof)| proof.process.is_none_or(|p| self.process_is_live(p)))
+            .map(|(ep, proof)| (ep.clone(), proof.clone()))
+            .collect()
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1422,5 +1956,182 @@ mod tests {
             ("run_command".into(), json!({"CommandLine": "ls"}))
         );
         assert_eq!(extract_hook_tool(&json!({})), (String::new(), Value::Null));
+    }
+
+    fn proc_info(
+        pid: u32,
+        parent: Option<u32>,
+        started_at_ms: u64,
+        name: &str,
+        cmdline: &[&str],
+    ) -> ProcessInfo {
+        ProcessInfo {
+            pid: Pid(pid),
+            parent: parent.map(Pid),
+            started_at_ms,
+            name: name.to_string(),
+            exe: None,
+            cwd: None,
+            cmdline: cmdline.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn resolve_hook_process_anchors_long_lived_harness_not_wrappers_or_hosts() {
+        let insp = agentchat_testkit::FakeProcessInspector::default();
+        // systemd -> paseo -> claude -> sh -c "agentchat hook claude ..." -> agentchat
+        insp.insert(
+            proc_info(1, None, 10, "systemd", &["systemd"]),
+            BTreeMap::new(),
+        );
+        insp.insert(
+            proc_info(50, Some(1), 100, "paseo", &["paseo", "daemon"]),
+            BTreeMap::new(),
+        );
+        insp.insert(
+            proc_info(400, Some(50), 1_000, "claude", &["claude"]),
+            BTreeMap::new(),
+        );
+        insp.insert(
+            proc_info(
+                401,
+                Some(400),
+                2_000,
+                "sh",
+                &["sh", "-c", "agentchat hook claude SessionStart"],
+            ),
+            BTreeMap::new(),
+        );
+        insp.insert(
+            proc_info(
+                402,
+                Some(401),
+                2_005,
+                "agentchat",
+                &["agentchat", "hook", "claude", "SessionStart"],
+            ),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            resolve_hook_process(&insp, Pid(402), HarnessKind::Claude),
+            Some(ProcessRef {
+                pid: Pid(400),
+                started_at_ms: 1_000,
+            })
+        );
+
+        // Codex app-server spawning a hook via bash.
+        insp.insert(
+            proc_info(500, Some(1), 3_000, "codex", &["codex", "app-server"]),
+            BTreeMap::new(),
+        );
+        insp.insert(
+            proc_info(
+                501,
+                Some(500),
+                3_100,
+                "agentchat",
+                &["agentchat", "hook", "codex", "PreToolUse"],
+            ),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            resolve_hook_process(&insp, Pid(501), HarnessKind::Codex),
+            Some(ProcessRef {
+                pid: Pid(500),
+                started_at_ms: 3_000,
+            })
+        );
+
+        // Antigravity language server on Linux/macOS/Windows.
+        insp.insert(
+            proc_info(
+                600,
+                Some(1),
+                4_000,
+                "language_server_linux_x64",
+                &["/opt/agy/language_server_linux_x64"],
+            ),
+            BTreeMap::new(),
+        );
+        insp.insert(
+            proc_info(
+                601,
+                Some(600),
+                4_100,
+                "agentchat",
+                &["agentchat", "hook", "agy", "SessionStart"],
+            ),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            resolve_hook_process(&insp, Pid(601), HarnessKind::Agy),
+            Some(ProcessRef {
+                pid: Pid(600),
+                started_at_ms: 4_000,
+            })
+        );
+
+        // Paseo spawning a node-hosted harness worker whose basename isn't `claude`.
+        insp.insert(
+            proc_info(
+                700,
+                Some(50),
+                5_000,
+                "node",
+                &["node", "/opt/paseo/worker/cli.js"],
+            ),
+            BTreeMap::new(),
+        );
+        insp.insert(
+            proc_info(
+                701,
+                Some(700),
+                5_100,
+                "agentchat",
+                &["agentchat", "hook", "claude", "SessionStart"],
+            ),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            resolve_hook_process(&insp, Pid(701), HarnessKind::Claude),
+            Some(ProcessRef {
+                pid: Pid(700),
+                started_at_ms: 5_000,
+            })
+        );
+
+        // Orphan hook directly under hc/systemd must NOT anchor to host or init (fails closed).
+        insp.insert(
+            proc_info(800, Some(1), 6_000, "hc", &["hc"]),
+            BTreeMap::new(),
+        );
+        insp.insert(
+            proc_info(
+                801,
+                Some(800),
+                6_100,
+                "agentchat",
+                &["agentchat", "hook", "claude", "SessionStart"],
+            ),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            resolve_hook_process(&insp, Pid(801), HarnessKind::Claude),
+            None
+        );
+
+        // Direct single-entry harness process (e.g. test peer) resolves cleanly.
+        insp.insert(
+            proc_info(900, None, 7_000, "claude", &["claude"]),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            resolve_hook_process(&insp, Pid(900), HarnessKind::Claude),
+            Some(ProcessRef {
+                pid: Pid(900),
+                started_at_ms: 7_000,
+            })
+        );
     }
 }

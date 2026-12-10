@@ -41,7 +41,7 @@ use agentchat_server_contract::{
     UpdateDeviceKeysRequest, UserSettingsDto,
 };
 use agentchat_testkit::{
-    FakeClock, FakeSecretStore, InMemoryStore, SeededEntropy, SimLink, SimNet,
+    FakeClock, FakeProcessInspector, FakeSecretStore, InMemoryStore, SeededEntropy, SimLink, SimNet,
 };
 use futures_util::future::BoxFuture;
 use tokio::sync::Notify;
@@ -990,6 +990,8 @@ pub struct Node {
     pub link: Arc<TapLink>,
     pub sim: SimLink,
     pub secrets: Arc<FakeSecretStore>,
+    pub processes: Arc<FakeProcessInspector>,
+    pub paths_root: PathBuf,
     pub presence: Arc<Presence>,
     pub m1: Arc<ScriptedAnswerer>,
     pub m2: Arc<ScriptedAnswerer>,
@@ -1109,12 +1111,23 @@ impl World {
             keys,
         };
         let store = Arc::new(InMemoryStore::new());
+        let processes = Arc::new(FakeProcessInspector::default());
         let mut node = Node {
             name: name.to_string(),
             engine: Engine::new(
                 dummy_parts_with_root(
-                    self, &secrets, &presence, &store, &link, &endpoints, &m1, &m2, &directory,
-                    seed, paths_root,
+                    self,
+                    &secrets,
+                    &processes,
+                    &presence,
+                    &store,
+                    &link,
+                    &endpoints,
+                    &m1,
+                    &m2,
+                    &directory,
+                    seed,
+                    paths_root.clone(),
                 ),
                 cfg.clone(),
                 identity,
@@ -1125,6 +1138,8 @@ impl World {
             link,
             sim,
             secrets,
+            processes,
+            paths_root,
             presence,
             m1,
             m2,
@@ -1251,12 +1266,23 @@ impl World {
             keys,
         };
         let store = Arc::new(InMemoryStore::new());
+        let processes = Arc::new(FakeProcessInspector::default());
         let mut node = Node {
             name: device_name.to_string(),
             engine: Engine::new(
                 dummy_parts_with_root(
-                    self, &secrets, &presence, &store, &link, &endpoints, &m1, &m2, &directory,
-                    seed, paths_root,
+                    self,
+                    &secrets,
+                    &processes,
+                    &presence,
+                    &store,
+                    &link,
+                    &endpoints,
+                    &m1,
+                    &m2,
+                    &directory,
+                    seed,
+                    paths_root.clone(),
                 ),
                 cfg.clone(),
                 identity,
@@ -1267,6 +1293,8 @@ impl World {
             link,
             sim,
             secrets,
+            processes,
+            paths_root,
             presence,
             m1,
             m2,
@@ -1292,9 +1320,10 @@ impl World {
             .unwrap();
         assert_eq!(identity.me(), node.addr);
         node.engine = Engine::new(
-            dummy_parts(
+            dummy_parts_with_root(
                 self,
                 &node.secrets,
+                &node.processes,
                 &node.presence,
                 &node.store,
                 &node.link,
@@ -1303,6 +1332,7 @@ impl World {
                 &node.m2,
                 &node.directory,
                 seed,
+                node.paths_root.clone(),
             ),
             node.cfg.clone(),
             identity,
@@ -1315,37 +1345,10 @@ impl World {
 }
 
 #[allow(clippy::too_many_arguments, reason = "test wiring helper")]
-fn dummy_parts(
-    world: &World,
-    secrets: &Arc<FakeSecretStore>,
-    presence: &Arc<Presence>,
-    store: &Arc<InMemoryStore>,
-    link: &Arc<TapLink>,
-    endpoints: &Arc<RecordingEndpoints>,
-    m1: &Arc<ScriptedAnswerer>,
-    m2: &Arc<ScriptedAnswerer>,
-    directory: &NodeDirectory,
-    seed: u64,
-) -> DaemonParts {
-    dummy_parts_with_root(
-        world,
-        secrets,
-        presence,
-        store,
-        link,
-        endpoints,
-        m1,
-        m2,
-        directory,
-        seed,
-        PathBuf::from("/nonexistent/agentchat-test"),
-    )
-}
-
-#[allow(clippy::too_many_arguments, reason = "test wiring helper")]
 fn dummy_parts_with_root(
     world: &World,
     secrets: &Arc<FakeSecretStore>,
+    processes: &Arc<FakeProcessInspector>,
     presence: &Arc<Presence>,
     store: &Arc<InMemoryStore>,
     link: &Arc<TapLink>,
@@ -1358,6 +1361,7 @@ fn dummy_parts_with_root(
 ) -> DaemonParts {
     let mut platform: DaemonPlatform = agentchat_testkit::fake_daemon_platform(paths_root);
     platform.secrets = secrets.clone() as Arc<dyn SecretStore>;
+    platform.processes = processes.clone();
     platform.presence = presence.clone();
     DaemonParts {
         platform,
