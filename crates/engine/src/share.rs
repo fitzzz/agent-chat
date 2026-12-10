@@ -1057,6 +1057,20 @@ impl Engine {
             self.forget_owner_share(share).await;
         }
         self.sync_pinned_peer_presence(&header.from).await;
+        if header.from.participant == self.me().participant
+            && header.from.device != self.me().device
+            && !self.state().own_devices.contains_key(&header.from.device)
+        {
+            let dev_name = sanitize_label(&device.name, MAX_LABEL_CHARS, "other computer");
+            self.record_local_activity(
+                format!(
+                    "{dev_name} connected under your account (treated as an external peer until confirmed with `agentchat devices confirm {dev_name}`)"
+                ),
+                Some(dev_name),
+                None,
+                0,
+            );
+        }
         let accept_proof =
             share_link_proof(&owner_share.key_auth, ShareRole::Owner, &me, claimed_keys);
         let accept = EnvelopeBody {
@@ -1167,6 +1181,23 @@ impl Engine {
         self.persist_grant_key(grant, &pending.key_auth).await;
         self.forget_pending_redeem(share).await;
         self.sync_pinned_peer_presence(&pending.owner).await;
+        if pending.owner.participant == self.me().participant
+            && pending.owner.device != self.me().device
+            && !self.state().own_devices.contains_key(&pending.owner.device)
+        {
+            let dev_name = self
+                .peer_device_label(&pending.owner)
+                .await
+                .unwrap_or_else(|| pending.owner_display.clone());
+            self.record_local_activity(
+                format!(
+                    "{dev_name} connected under your account (treated as an external peer until confirmed with `agentchat devices confirm {dev_name}`)"
+                ),
+                Some(dev_name),
+                None,
+                0,
+            );
+        }
         self.refresh_sessions_view().await;
         self.bump();
         self.complete_pending_pair(share).await;
@@ -1190,6 +1221,13 @@ impl Engine {
         &self,
         record: &ReceivedShareRecord,
     ) -> Option<EndpointId> {
+        if let Some(pair) = self.local_pair_by_grant(&record.grant) {
+            return Some(if record.grant == pair.grant_b_to_a {
+                pair.ep_b
+            } else {
+                pair.ep_a
+            });
+        }
         if let Ok(Some(g)) = self.inner.store.grant(&record.grant).await
             && let Ok(Some(s)) = self.inner.store.get_shared_session(&g.session).await
         {
@@ -1335,6 +1373,19 @@ impl Engine {
             let mut notified_devices: BTreeSet<DeviceAddr> = BTreeSet::new();
             let mut peer_names: Vec<String> = Vec::new();
             for grant_id in &grants {
+                if self.is_local_pair_grant(grant_id) {
+                    if self
+                        .teardown_local_pair(grant_id, caller.endpoint.as_ref())
+                        .await
+                        .unwrap_or(false)
+                    {
+                        notified_devices.insert(self.me());
+                        if !peer_names.iter().any(|n| n == "this computer") {
+                            peer_names.push("this computer".to_string());
+                        }
+                    }
+                    continue;
+                }
                 let snapshot = self.inner.store.grant(grant_id).await.ok().flatten();
                 let _ = self.inner.store.revoke_grant(grant_id).await;
                 if let Some(g) = snapshot {
@@ -1454,6 +1505,24 @@ impl Engine {
         owner_session: &SharedSessionRecord,
         grant_id: &GrantId,
     ) -> Result<(ClosedSessionSummary, u32), EngineError> {
+        if self.is_local_pair_grant(grant_id) {
+            let notified = self
+                .teardown_local_pair(grant_id, Some(&owner_session.endpoint))
+                .await
+                .unwrap_or(false);
+            self.stop_session_if_no_grants(&owner_session.id).await;
+            self.refresh_sessions_view().await;
+            self.bump();
+            return Ok((
+                ClosedSessionSummary {
+                    session: owner_session.id.clone(),
+                    title: owner_session.title.clone(),
+                    peer_display: Some("this computer".to_string()),
+                    role: "owner".to_string(),
+                },
+                u32::from(notified),
+            ));
+        }
         let snapshot = self.inner.store.grant(grant_id).await.ok().flatten();
         let _ = self.inner.store.revoke_grant(grant_id).await;
         self.state()

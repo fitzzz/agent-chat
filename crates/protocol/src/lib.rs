@@ -417,7 +417,7 @@ pub enum AnsweringMode {
     AskMeFirst,
     SharedContextOnly,
     ReadOnlySideHelper,
-    /// "My open agent": clean questions go straight to the live session under a verified,
+    /// "Auto-reply": clean questions go straight to the live session under a verified,
     /// fail-closed read-only confinement lease (AUTO-LIVE-001). Kept LAST so `Ord` stays the
     /// privilege order relied on by Law L8 widening checks and `RepoPolicy::max_mode` caps.
     LiveReadOnly,

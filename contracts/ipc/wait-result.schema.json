@@ -22,7 +22,7 @@
         },
         {
           "const": "live_read_only",
-          "description": "\"My open agent\": clean questions go straight to the live session under a verified,\nfail-closed read-only confinement lease (AUTO-LIVE-001). Kept LAST so `Ord` stays the\nprivilege order relied on by Law L8 widening checks and `RepoPolicy::max_mode` caps.",
+          "description": "\"Auto-reply\": clean questions go straight to the live session under a verified,\nfail-closed read-only confinement lease (AUTO-LIVE-001). Kept LAST so `Ord` stays the\nprivilege order relied on by Law L8 widening checks and `RepoPolicy::max_mode` caps.",
           "type": "string"
         }
       ]
@@ -141,7 +141,15 @@
     "InboxItem": {
       "properties": {
         "framed_text": {
+          "description": "Sanitized unframed peer text (framed once by `agentchat-mcp` via `frame_peer_message`).",
           "type": "string"
+        },
+        "from_device": {
+          "description": "Optional daemon-attested peer computer name.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "from_display": {
           "type": "string"
@@ -149,8 +157,24 @@
         "intent": {
           "$ref": "#/$defs/Intent"
         },
+        "item_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InboxItemKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Distinguishes inbound requests, async replies, peer informs, and daemon-authored notices."
+        },
         "received_at": {
           "$ref": "#/$defs/Timestamp"
+        },
+        "source": {
+          "$ref": "#/$defs/PeerOrigin",
+          "default": "peer",
+          "description": "Receiver-attested origin tier (defaults fail-closed to `Peer`)."
         },
         "thread": {
           "$ref": "#/$defs/ThreadId"
@@ -179,6 +203,16 @@
       ],
       "type": "object"
     },
+    "InboxItemKind": {
+      "description": "Kind of item queued in an agent's inbox so the MCP shim renders requests, async replies,\npeer informs, and daemon-authored notices accurately.",
+      "enum": [
+        "request",
+        "reply",
+        "inform",
+        "daemon_notice"
+      ],
+      "type": "string"
+    },
     "Intent": {
       "enum": [
         "ask",
@@ -191,6 +225,26 @@
     "NoteId": {
       "description": "Published shared note identifier (`nt_<ULID>`).",
       "type": "string"
+    },
+    "PeerOrigin": {
+      "description": "Receiver-attested origin tier of a peer message (Ring-0 local classification; never\ntransmitted on the wire). Fail-closed default and unknown-value fallback is [`PeerOrigin::Peer`].",
+      "oneOf": [
+        {
+          "const": "peer",
+          "description": "External teammate, unconfirmed same-account device, or legacy item without local evidence.",
+          "type": "string"
+        },
+        {
+          "const": "own_computer",
+          "description": "Another computer on the same account locally confirmed by the human via safety number.",
+          "type": "string"
+        },
+        {
+          "const": "this_computer",
+          "description": "Another local agent session bound to this exact daemon over in-process loopback.",
+          "type": "string"
+        }
+      ]
     },
     "Provenance": {
       "properties": {
@@ -296,6 +350,18 @@
               "type": "null"
             }
           ]
+        },
+        "reply_from": {
+          "description": "Daemon-authored sender label for `reply_text`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reply_source": {
+          "$ref": "#/$defs/PeerOrigin",
+          "default": "peer",
+          "description": "Receiver-attested origin tier of `reply_text` (defaults fail-closed to `Peer`)."
         },
         "reply_text": {
           "type": [

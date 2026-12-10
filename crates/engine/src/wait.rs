@@ -19,7 +19,7 @@ use agentchat_ipc_contract::{
 };
 use agentchat_platform_api::Pid;
 use agentchat_policy::confine::{ConfineCapability, ConfinePhase};
-use agentchat_policy::{Doorbell, DoorbellKind, SafeLabel};
+use agentchat_policy::{Doorbell, DoorbellKind, InboxItemKind, PeerOrigin, SafeLabel};
 use agentchat_ports::ListenerWake;
 use agentchat_protocol::{Intent, TaskId};
 use futures_util::StreamExt as _;
@@ -43,7 +43,9 @@ fn notice_for_entry(entry: &InboxEntry) -> WakeNotice {
         (DoorbellKind::NoteAvailable, SafeLabel::new("inbox"))
     } else if entry.live_capability.is_some() {
         (DoorbellKind::LiveQuestion, SafeLabel::new("inbox"))
-    } else if entry.item.intent == Intent::Inform {
+    } else if entry.item.item_kind == Some(InboxItemKind::Reply)
+        || entry.item.intent == Intent::Inform
+    {
         (DoorbellKind::ReplyReady, SafeLabel::new("inbox"))
     } else {
         (DoorbellKind::ApprovedRequest, SafeLabel::new("inbox"))
@@ -149,13 +151,43 @@ impl Engine {
                             }
                         }
                     }
+                    let (reply_source, reply_from) =
+                        if params.kind == ListenerKind::ToolResult && t.reply_text.is_some() {
+                            let live_origin = self
+                                .classify_origin(&t.peer, t.origin_evidence.as_ref())
+                                .await;
+                            let effective = t.reply_source.min(live_origin);
+                            let from = if effective != t.reply_source || t.reply_from.is_none() {
+                                Some(
+                                    self.format_sender_label(
+                                        effective,
+                                        &t.peer,
+                                        t.origin_evidence.as_ref(),
+                                        Some(&t.grant),
+                                        None,
+                                    )
+                                    .await
+                                    .0,
+                                )
+                            } else {
+                                t.reply_from.clone()
+                            };
+                            (effective, from)
+                        } else {
+                            (PeerOrigin::Peer, None)
+                        };
+                    // Law L6: never leak reply text to prompt-authority channels/hooks.
                     let status = TicketStatusResult {
                         ticket: t.task,
                         thread: t.thread,
                         state: t.state,
-                        reply_text: t.reply_text,
+                        reply_text: (params.kind == ListenerKind::ToolResult)
+                            .then_some(t.reply_text)
+                            .flatten(),
                         provenance: t.provenance,
                         reason: t.reason,
+                        reply_source,
+                        reply_from,
                     };
                     let has_active_interest = self.has_active_interest(&ep).await;
                     return Ok((
@@ -163,7 +195,7 @@ impl Engine {
                             delivery: delivery.clone(),
                             notices: Vec::new(),
                             items: Vec::new(),
-                            ticket: Some(status),
+                            ticket: Some(Box::new(status)),
                             has_active_interest,
                         },
                         Some(delivery),
@@ -222,8 +254,9 @@ impl Engine {
             .map_err(|e| EngineError::Unavailable(e.to_string()))?;
 
         // Level-triggered catchup check immediately after attach.
-        if let Some((delivery, notices, items, released)) =
-            self.collect_ready_for_wait(&ep, conn, params.kind, params.include_notes, None)
+        if let Some((delivery, notices, items, released)) = self
+            .collect_ready_for_wait(&ep, conn, params.kind, params.include_notes, None)
+            .await
         {
             self.begin_confined_turns(&ep, released).await;
             let has_active_interest = self.has_active_interest(&ep).await;
@@ -250,13 +283,16 @@ impl Engine {
                     Some(ListenerWake::Doorbell { bell, accept }) => {
                         // Wrap immediately so any cancellation before IPC write flushes sends `false`.
                         let guard = WakeAcceptGuard::new(accept);
-                        let (delivery, notices, items, released) = match self.collect_ready_for_wait(
-                            &ep,
-                            conn,
-                            params.kind,
-                            params.include_notes,
-                            Some(bell.get()),
-                        ) {
+                        let (delivery, notices, items, released) = match self
+                            .collect_ready_for_wait(
+                                &ep,
+                                conn,
+                                params.kind,
+                                params.include_notes,
+                                Some(bell.get()),
+                            )
+                            .await
+                        {
                             Some(found) => found,
                             None => {
                                 let d = self.next_delivery_id();
@@ -288,13 +324,9 @@ impl Engine {
                 },
                 () = notified => {
                     if params.include_notes
-                        && let Some((delivery, notices, items, released)) = self.collect_ready_for_wait(
-                            &ep,
-                            conn,
-                            params.kind,
-                            true,
-                            None,
-                        )
+                        && let Some((delivery, notices, items, released)) = self
+                            .collect_ready_for_wait(&ep, conn, params.kind, true, None)
+                            .await
                     {
                         self.begin_confined_turns(&ep, released).await;
                         let has_active_interest = self.has_active_interest(&ep).await;
@@ -331,6 +363,7 @@ impl Engine {
     ) -> bool {
         let lease_ticket = self.active_lease(ep).map(|l| l.ticket);
         let filter = self.live_filter(ep);
+        let me = self.me();
         let st = self.state();
         let mut live_taken = false;
         st.inbox.iter().any(|entry| {
@@ -341,11 +374,11 @@ impl Engine {
                 && lease_ticket
                     .as_ref()
                     .is_none_or(|tk| entry.item.ticket == *tk)
-                && live_entry_visible(&filter, entry, &mut live_taken)
+                && live_entry_visible(&filter, &me, &st.local_pairs, entry, &mut live_taken)
         })
     }
 
-    fn collect_ready_for_wait(
+    async fn collect_ready_for_wait(
         &self,
         ep: &agentchat_ports::EndpointId,
         conn: ConnId,
@@ -355,15 +388,17 @@ impl Engine {
     ) -> Option<Collected> {
         let lease_ticket = self.active_lease(ep).map(|l| l.ticket);
         let filter = self.live_filter(ep);
+        let me = self.me();
         let delivery = self.next_delivery_id();
         let mut notices = Vec::new();
-        let mut items = Vec::new();
+        let mut matched_entries = Vec::new();
         let mut released = Vec::new();
         let mut live_taken = false;
         let mut matched_any = false;
 
         {
             let mut st = self.state();
+            let local_pairs = st.local_pairs.clone();
             for entry in &mut st.inbox {
                 if entry.endpoint.as_ref() != Some(ep) || entry.lease.is_some() {
                     continue;
@@ -376,7 +411,7 @@ impl Engine {
                 {
                     continue;
                 }
-                if !live_entry_visible(&filter, entry, &mut live_taken) {
+                if !live_entry_visible(&filter, &me, &local_pairs, entry, &mut live_taken) {
                     continue;
                 }
                 match kind {
@@ -389,7 +424,7 @@ impl Engine {
                         if explicit_bell.is_none() {
                             notices.push(notice_for_entry(entry));
                         }
-                        items.push(entry.item.clone());
+                        matched_entries.push(entry.clone());
                     }
                     ListenerKind::Channel | ListenerKind::HookRewake => {
                         // Law L6: Prompt-authority doors receive ZERO peer items.
@@ -403,6 +438,11 @@ impl Engine {
                     }
                 }
             }
+        }
+
+        let mut items = Vec::with_capacity(matched_entries.len());
+        for entry in &matched_entries {
+            items.push(self.reclassify_inbox_entry(entry).await);
         }
 
         if let Some(bell) = explicit_bell {
@@ -578,6 +618,9 @@ mod tests {
                         framed_text: format!("msg-{i}"),
                         received_at: Timestamp(10_000),
                         turns_remaining: None,
+                        source: PeerOrigin::Peer,
+                        from_device: None,
+                        item_kind: Some(InboxItemKind::Inform),
                     },
                     is_note: true,
                     lease: None,
@@ -586,6 +629,8 @@ mod tests {
                     live_capability: None,
                     peer: None,
                     session_closed_title: None,
+                    origin_evidence: None,
+                    peer_route_grant: None,
                 });
                 eng_p.bump();
             });
@@ -634,6 +679,9 @@ mod tests {
                 reason: None,
                 reply_text: Some("The answer is 42.".into()),
                 provenance: None,
+                reply_source: PeerOrigin::Peer,
+                reply_from: None,
+                origin_evidence: None,
                 seq: 1,
                 created_at: Timestamp(10_000),
                 waiting: 0,

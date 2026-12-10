@@ -72,7 +72,7 @@ function whyHeldText(why) {
 }
 
 const QUESTION_OPTIONS = [
-  ['live_read_only', 'My open agent'],
+  ['live_read_only', 'Auto-reply'],
   ['read_only_side_helper', 'Read-only helper'],
   ['shared_context_only', 'Shared files only'],
   ['ask_me_first', 'Ask me first'],

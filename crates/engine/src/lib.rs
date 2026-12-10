@@ -27,6 +27,8 @@ pub mod identity;
 pub mod ipc;
 pub mod lifecycle;
 pub mod live;
+pub mod local;
+pub mod origin;
 pub mod pipeline;
 pub mod rng;
 pub mod settings;

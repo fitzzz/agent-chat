@@ -12,8 +12,8 @@ use agentchat_ipc_contract::InboxItem;
 use agentchat_policy::confine::ConfineCapability;
 use agentchat_policy::{
     Cleared, GrantSnapshot, GuardStatus, InboundContext, InboundDelivery, InboundVerdict,
-    QuietNoteKind, Route, authorize_action, build_doorbell, build_quiet_note,
-    build_session_closed_doorbell, evaluate_inbound, frame_for_model,
+    InboxItemKind, PeerOrigin, QuietNoteKind, Route, authorize_action, build_doorbell,
+    build_quiet_note, build_session_closed_doorbell, evaluate_inbound,
 };
 use agentchat_ports::{Accepted, DirectoryError, Incoming};
 use agentchat_protocol::{
@@ -26,6 +26,8 @@ use crate::engine::{
     Direction, Engine, InboxEntry, MAX_LABEL_CHARS, MAX_TRACKED_GRANTS, MAX_TRACKED_THREADS,
     Ticket, sanitize_label,
 };
+use crate::local::LoopbackEnvelope;
+use crate::origin::OriginEvidence;
 use crate::tripwire;
 
 const PENDING_INBOX_INDEX_KEY: &str = "agentchat/pending-inbox-index";
@@ -81,6 +83,11 @@ impl Engine {
             let _ = self.inner.link.ack(incoming.ack).await;
             return InboundOutcome::Dropped("wrong recipient");
         }
+        // Hard anti-spoof fence: never accept self-addressed envelopes from any network link.
+        if header.from == me || header.from.device == me.device {
+            let _ = self.inner.link.ack(incoming.ack).await;
+            return InboundOutcome::Dropped("self-addressed wire envelope");
+        }
         let pinned = match self.inner.store.get_pinned_device(&header.from).await {
             Ok(p) => p,
             Err(_) => {
@@ -105,6 +112,9 @@ impl Engine {
                     return InboundOutcome::Retry;
                 }
             },
+        };
+        let evidence = OriginEvidence::Remote {
+            signer_sign_pk: sender_keys.sign.clone(),
         };
         let my_keys = self.keys_snapshot();
         let opened = match open_envelope(sealed, &header.from, &sender_keys, &me, &my_keys) {
@@ -152,9 +162,89 @@ impl Engine {
         // ACK only after durable inbox acceptance + crash-recovery marker (crash boundary 3).
         let _ = self.inner.link.ack(incoming.ack).await;
 
-        let outcome = self.process_accepted_envelope(opened, sender_pinned).await;
+        let outcome = self
+            .process_accepted_envelope(opened, sender_pinned, evidence)
+            .await;
         if outcome != InboundOutcome::Retry {
             self.clear_pending_inbox(&header.id).await;
+            let _ = self
+                .inner
+                .store
+                .inbox_mark_processed(&header.id, self.now())
+                .await;
+        }
+        outcome
+    }
+
+    /// Processes one in-process same-PC loopback envelope sealed with this device's own keys.
+    pub(crate) async fn handle_local_loopback(&self, envelope: LoopbackEnvelope) -> InboundOutcome {
+        let sealed = &envelope.sealed;
+        let Ok(header) = serde_json::from_slice::<EnvelopeHeader>(sealed.hdr.as_bytes()) else {
+            self.clear_pending_loopback(&envelope.envelope_id).await;
+            return InboundOutcome::Dropped("malformed loopback header");
+        };
+        let me = self.me();
+        if header.to != me || header.from != me {
+            self.clear_pending_loopback(&envelope.envelope_id).await;
+            return InboundOutcome::Dropped("invalid loopback addressing");
+        }
+        let my_pub = self.public_keys();
+        let my_keys = self.keys_snapshot();
+        let Ok(opened) = open_envelope(sealed, &me, &my_pub, &me, &my_keys) else {
+            self.clear_pending_loopback(&envelope.envelope_id).await;
+            return InboundOutcome::Dropped("loopback signature or decryption failure");
+        };
+        let header = opened.header().clone();
+        let accepted = match self
+            .inner
+            .store
+            .inbox_accept(sealed, &header.id, self.now())
+            .await
+        {
+            Ok(a) => a,
+            Err(_) => return InboundOutcome::Retry,
+        };
+        if accepted == Accepted::Duplicate {
+            self.clear_pending_loopback(&envelope.envelope_id).await;
+            return InboundOutcome::Duplicate;
+        }
+        let Ok(body) = serde_json::from_slice::<EnvelopeBody>(opened.body()) else {
+            self.clear_pending_loopback(&envelope.envelope_id).await;
+            return InboundOutcome::Dropped("malformed loopback body");
+        };
+        if let BodyKind::Control(Control::SessionDisconnect { grant, session }) = &body.kind {
+            let outcome = match self
+                .handle_local_session_disconnect(
+                    &opened,
+                    &body,
+                    grant,
+                    session,
+                    &envelope.from_endpoint,
+                )
+                .await
+            {
+                Ok(()) => InboundOutcome::Processed,
+                Err(_) => InboundOutcome::Dropped("local session disconnect rejected"),
+            };
+            self.clear_pending_loopback(&envelope.envelope_id).await;
+            let _ = self
+                .inner
+                .store
+                .inbox_mark_processed(&header.id, self.now())
+                .await;
+            return outcome;
+        }
+        if !self.local_pair_has_endpoint(&header.grant, &envelope.from_endpoint) {
+            self.clear_pending_loopback(&envelope.envelope_id).await;
+            return InboundOutcome::Dropped("inactive local pair");
+        }
+        let evidence = OriginEvidence::LocalLoopback {
+            grant: header.grant.clone(),
+            from_endpoint: envelope.from_endpoint,
+        };
+        let outcome = self.handle_policy(opened, body, evidence).await;
+        if outcome != InboundOutcome::Retry {
+            self.clear_pending_loopback(&envelope.envelope_id).await;
             let _ = self
                 .inner
                 .store
@@ -168,6 +258,7 @@ impl Engine {
         &self,
         opened: Opened,
         sender_pinned: bool,
+        evidence: OriginEvidence,
     ) -> InboundOutcome {
         let header = opened.header().clone();
         let Ok(body) = serde_json::from_slice::<EnvelopeBody>(opened.body()) else {
@@ -194,7 +285,7 @@ impl Engine {
         }
         self.send_receipt(&header.from, &header.grant, &body, &header.id)
             .await;
-        self.handle_policy(opened, body).await
+        self.handle_policy(opened, body, evidence).await
     }
 
     async fn record_pending_inbox(
@@ -278,7 +369,7 @@ impl Engine {
                 continue;
             };
             let me = self.me();
-            if header.to != me {
+            if header.to != me || header.from == me || header.from.device == me.device {
                 self.clear_pending_inbox(&envelope_id).await;
                 continue;
             }
@@ -299,6 +390,9 @@ impl Engine {
                     },
                     Err(_) => continue,
                 };
+            let evidence = OriginEvidence::Remote {
+                signer_sign_pk: sender_keys.sign.clone(),
+            };
             let my_keys = self.keys_snapshot();
             let Ok(opened) = open_envelope(&row.sealed, &header.from, &sender_keys, &me, &my_keys)
             else {
@@ -306,7 +400,7 @@ impl Engine {
                 continue;
             };
             let outcome = self
-                .process_accepted_envelope(opened, sender_pinned || row.sender_pinned)
+                .process_accepted_envelope(opened, sender_pinned || row.sender_pinned, evidence)
                 .await;
             if outcome != InboundOutcome::Retry {
                 self.clear_pending_inbox(&envelope_id).await;
@@ -336,6 +430,9 @@ impl Engine {
     ///
     /// Distinguishes transient directory outages (`Retry`) from missing/revoked devices (`NotFound`).
     async fn unpinned_sender_keys(&self, from: &DeviceAddr) -> SenderLookup {
+        if from.device == self.me().device {
+            return SenderLookup::NotFound;
+        }
         if let Some(keys) = self.pending_redeem_keys_for_owner(from) {
             return SenderLookup::Found(keys);
         }
@@ -391,9 +488,12 @@ impl Engine {
         state: TaskState,
         reason: Option<ReasonCode>,
     ) {
+        let wire_task = self
+            .bridge_receiver_to_asker(&request.task)
+            .unwrap_or_else(|| request.task.clone());
         let status = EnvelopeBody {
             thread: request.thread.clone(),
-            task: request.task.clone(),
+            task: wire_task,
             seq: request.seq.saturating_add(1),
             hops: 0,
             target: request.target.clone(),
@@ -660,6 +760,7 @@ impl Engine {
         opened: &Opened,
         body: &EnvelopeBody,
         force_hold: bool,
+        evidence: &OriginEvidence,
     ) -> InboundVerdict {
         let header = opened.header();
         let now = self.now();
@@ -669,7 +770,10 @@ impl Engine {
         } else {
             None
         };
-        let sender_pinned = self.is_pinned(&header.from).await;
+        let sender_pinned = match evidence {
+            OriginEvidence::LocalLoopback { .. } => true,
+            OriginEvidence::Remote { .. } => self.is_pinned(&header.from).await,
+        };
         let req_digest = match &body.kind {
             BodyKind::Request(r) if !r.text.is_empty() => Some(audit_chain_next(
                 &self.inner.identity.view_key,
@@ -720,7 +824,13 @@ impl Engine {
             (st.paused, open_ticket, window, turns, repeats)
         };
         let (live_confinement_active, act_grant) = self
-            .live_context(grant.as_ref(), body, &header.from, repo_policy.as_ref())
+            .live_context(
+                grant.as_ref(),
+                body,
+                &header.from,
+                evidence,
+                repo_policy.as_ref(),
+            )
             .await;
         let ctx = InboundContext {
             now,
@@ -748,6 +858,7 @@ impl Engine {
         grant: Option<&GrantSnapshot>,
         body: &EnvelopeBody,
         from: &DeviceAddr,
+        evidence: &OriginEvidence,
         repo_policy: Option<&RepoPolicy>,
     ) -> (bool, Option<agentchat_policy::ActGrant>) {
         let BodyKind::Request(req) = &body.kind else {
@@ -767,7 +878,7 @@ impl Engine {
         let policy = g
             .action_policy
             .unwrap_or_else(|| self.effective_action_policy(&session));
-        let own = self.sender_is_verified_own_device(from).await;
+        let own = self.classify_origin(from, Some(evidence)).await.is_own();
         (active, authorize_action(guard, policy, own, repo_policy))
     }
 
@@ -811,6 +922,9 @@ impl Engine {
                     reason,
                     reply_text: None,
                     provenance: None,
+                    reply_source: PeerOrigin::Peer,
+                    reply_from: None,
+                    origin_evidence: None,
                     seq: body.seq,
                     created_at: stored.created_at,
                     waiting: 0,
@@ -848,6 +962,9 @@ impl Engine {
                 reason,
                 reply_text: None,
                 provenance: None,
+                reply_source: PeerOrigin::Peer,
+                reply_from: None,
+                origin_evidence: None,
                 seq: body.seq,
                 created_at: self.now(),
                 waiting: 0,
@@ -856,7 +973,12 @@ impl Engine {
         );
     }
 
-    async fn handle_policy(&self, opened: Opened, body: EnvelopeBody) -> InboundOutcome {
+    async fn handle_policy(
+        &self,
+        opened: Opened,
+        body: EnvelopeBody,
+        evidence: OriginEvidence,
+    ) -> InboundOutcome {
         let header = opened.header().clone();
         self.recover_outbound_ticket(&header, &body).await;
         let has_valid_grant = if matches!(body.kind, BodyKind::Request(_)) {
@@ -864,7 +986,7 @@ impl Engine {
         } else {
             false
         };
-        let verdict = self.evaluate(&opened, &body, false).await;
+        let verdict = self.evaluate(&opened, &body, false, &evidence).await;
         let receipt = match &verdict {
             InboundVerdict::Deliver(c) => c.receipt().clone(),
             InboundVerdict::Hold(c) => c.receipt().clone(),
@@ -931,10 +1053,13 @@ impl Engine {
             self.persist_rate_state().await;
         }
         match verdict {
-            InboundVerdict::Deliver(delivery) => self.route_delivery(opened, delivery).await,
+            InboundVerdict::Deliver(delivery) => {
+                self.route_delivery(opened, delivery, evidence).await
+            }
             InboundVerdict::Hold(held) => {
-                self.open_inbound_ticket(&header, &body).await;
-                self.register_hold(held, None, Vec::new(), None, Some(opened))
+                self.open_inbound_ticket(&header, &body, Some(evidence.clone()))
+                    .await;
+                self.register_hold(held, None, Vec::new(), None, Some(opened), Some(evidence))
                     .await;
             }
             InboundVerdict::Reject {
@@ -964,7 +1089,12 @@ impl Engine {
         InboundOutcome::Processed
     }
 
-    pub(crate) async fn open_inbound_ticket(&self, header: &EnvelopeHeader, body: &EnvelopeBody) {
+    pub(crate) async fn open_inbound_ticket(
+        &self,
+        header: &EnvelopeHeader,
+        body: &EnvelopeBody,
+        origin_evidence: Option<OriginEvidence>,
+    ) {
         let BodyKind::Request(req) = &body.kind else {
             return;
         };
@@ -985,6 +1115,9 @@ impl Engine {
             reason: None,
             reply_text: None,
             provenance: None,
+            reply_source: PeerOrigin::Peer,
+            reply_from: None,
+            origin_evidence,
             seq: body.seq,
             created_at: self.now(),
             waiting: 0,
@@ -999,21 +1132,27 @@ impl Engine {
         self.bump();
     }
 
-    async fn route_delivery(&self, opened: Opened, delivery: Cleared<InboundDelivery>) {
+    async fn route_delivery(
+        &self,
+        opened: Opened,
+        delivery: Cleared<InboundDelivery>,
+        evidence: OriginEvidence,
+    ) {
         let header = opened.header().clone();
+        let is_loopback = matches!(evidence, OriginEvidence::LocalLoopback { .. });
         match delivery.get().route {
-            Route::ReplyToAsker => self.on_reply(&delivery).await,
+            Route::ReplyToAsker => self.on_reply(&delivery, evidence).await,
             Route::NoteNoWake => match delivery.get().body.kind.clone() {
                 BodyKind::Status(status) => self.on_status(&delivery, status).await,
                 BodyKind::Request(req) if req.intent == Intent::Inform => {
-                    self.on_inform(&header, &delivery).await;
+                    self.on_inform(&header, &delivery, evidence).await;
                 }
                 _ => {}
             },
             Route::AutoAnswer(mode) => {
-                self.open_inbound_ticket(&header, &delivery.get().body)
+                self.open_inbound_ticket(&header, &delivery.get().body, Some(evidence.clone()))
                     .await;
-                if let BodyKind::Request(req) = &delivery.get().body.kind {
+                if !is_loopback && let BodyKind::Request(req) = &delivery.get().body.kind {
                     self.note_thread_request(&delivery.get().body.thread, req.turn_budget);
                 }
                 let chips = tripwire::scan(&delivery.get().sanitized_text);
@@ -1032,10 +1171,10 @@ impl Engine {
                 }
             }
             Route::AutoLiveReadOnly => {
-                self.on_auto_live(&opened, delivery, false).await;
+                self.on_auto_live(&opened, delivery, false, evidence).await;
             }
             Route::AutoLiveAct => {
-                self.on_auto_live(&opened, delivery, true).await;
+                self.on_auto_live(&opened, delivery, true, evidence).await;
             }
             // Unreachable from `evaluate_inbound` by construction (only `policy::release`).
             Route::LiveSession => {}
@@ -1078,23 +1217,26 @@ impl Engine {
         }
     }
 
-    /// `Route::AutoLiveReadOnly` / `Route::AutoLiveAct`: queue the framed request for the live
+    /// `Route::AutoLiveReadOnly` / `Route::AutoLiveAct`: queue the sanitized request for the live
     /// session and ring it (FIFO: only when no other confined turn is running there).
     async fn on_auto_live(
         &self,
         opened: &Opened,
         delivery: Cleared<InboundDelivery>,
         act_grant_authorized: bool,
+        evidence: OriginEvidence,
     ) {
         let header = opened.header().clone();
         let d = delivery.get().clone();
+        let is_loopback = matches!(evidence, OriginEvidence::LocalLoopback { .. });
         let BodyKind::Request(req) = &d.body.kind else {
             return;
         };
         // Defense in depth behind policy G12: never auto-route secret/action asks.
         let chips = tripwire::scan(&d.sanitized_text);
         if !chips.is_empty() {
-            self.open_inbound_ticket(&header, &d.body).await;
+            self.open_inbound_ticket(&header, &d.body, Some(evidence))
+                .await;
             self.escalate(
                 opened,
                 &delivery,
@@ -1125,14 +1267,22 @@ impl Engine {
         } else {
             self.live_ask_capability(&session)
         };
-        self.open_inbound_ticket(&header, &d.body).await;
+        self.open_inbound_ticket(&header, &d.body, Some(evidence.clone()))
+            .await;
         if let Some(t) = self.state().tickets.get_mut(&d.body.task) {
             t.live_approved = true;
             t.endpoint = Some(session.endpoint.clone());
         }
         self.count_auto_turn(&d.grant, &d.body.thread);
-        let turns_remaining = self.note_thread_request(&d.body.thread, req.turn_budget);
-        let (from_display, _, trust_label) = self.peer_trust_label(&d.from).await;
+        let turns_remaining = if is_loopback {
+            self.turns_remaining(&d.body.thread)
+        } else {
+            self.note_thread_request(&d.body.thread, req.turn_budget)
+        };
+        let source = self.classify_origin(&d.from, Some(&evidence)).await;
+        let (from_display, from_device) = self
+            .format_sender_label(source, &d.from, Some(&evidence), Some(&d.grant), None)
+            .await;
         {
             let mut st = self.state();
             st.live_deliveries
@@ -1144,9 +1294,12 @@ impl Engine {
                     thread: d.body.thread.clone(),
                     from_display: from_display.clone(),
                     intent: req.intent,
-                    framed_text: frame_for_model(&d, &from_display, trust_label),
+                    framed_text: d.sanitized_text.clone(),
                     received_at: self.now(),
                     turns_remaining,
+                    source,
+                    from_device,
+                    item_kind: Some(InboxItemKind::Request),
                 },
                 is_note: false,
                 lease: None,
@@ -1155,35 +1308,44 @@ impl Engine {
                 peer: Some(d.from.clone()),
                 live_capability: Some(capability),
                 session_closed_title: None,
+                origin_evidence: Some(evidence),
+                peer_route_grant: Some(d.grant.clone()),
             });
         }
         self.persist_inbox().await;
         let title = sanitize_label(&session.title, MAX_LABEL_CHARS, "a shared session");
         self.record_local_activity(
             format!("{from_display} asked your open agent on {title}"),
-            Some(from_display),
+            Some(from_display.clone()),
             Some(agentchat_protocol::AnsweringMode::LiveReadOnly),
             0,
         );
+        let incoming_route = self.peer_route_key(&d.from, Some(&d.grant));
         let busy = match self.confined_turn(&session.endpoint) {
             None => false,
             Some(turn) => {
+                let turn_route = self.peer_route_key(&turn.peer, turn.peer_route_grant.as_ref());
                 !(turn.phase == agentchat_policy::confine::ConfinePhase::Cooling
-                    && turn.peer == d.from)
+                    && turn_route == incoming_route)
             }
         };
         if !busy {
-            self.ring_live(&session.endpoint, &delivery).await;
+            self.ring_live(&session.endpoint, &delivery, Some(&from_display))
+                .await;
         }
         self.bump();
     }
 
-    async fn on_reply(&self, delivery: &Cleared<InboundDelivery>) {
+    async fn on_reply(&self, delivery: &Cleared<InboundDelivery>, evidence: OriginEvidence) {
         let d = delivery.get();
         let BodyKind::Reply(reply) = &d.body.kind else {
             return;
         };
         let task = d.body.task.clone();
+        let source = self.classify_origin(&d.from, Some(&evidence)).await;
+        let (from_display, from_device) = self
+            .format_sender_label(source, &d.from, Some(&evidence), Some(&d.grant), None)
+            .await;
         let (endpoint, waiting, thread_label) = {
             let mut st = self.state();
             let Some(t) = st.tickets.get_mut(&task) else {
@@ -1193,6 +1355,9 @@ impl Engine {
             t.reason = None;
             t.reply_text = Some(d.sanitized_text.clone());
             t.provenance = Some(reply.provenance.clone());
+            t.reply_source = source;
+            t.reply_from = Some(from_display.clone());
+            t.origin_evidence = Some(evidence.clone());
             let res = (t.endpoint.clone(), t.waiting, t.session.clone());
             st.outbound_tickets.remove(&task);
             res
@@ -1204,7 +1369,6 @@ impl Engine {
             .task_set(&task, TaskState::Completed, None, Some(&d.sanitized_text))
             .await;
         self.bump();
-        let (from_display, _, trust_label) = self.peer_trust_label(&d.from).await;
         let label = self.received_title(thread_label.as_ref()).await;
         if waiting > 0 {
             // An `ask(wait_s)` or ticket-scoped `mcp.wait` call returns the reply inline; no wake needed.
@@ -1224,9 +1388,12 @@ impl Engine {
                 thread: d.body.thread.clone(),
                 from_display: from_display.clone(),
                 intent: Intent::Inform,
-                framed_text: frame_for_model(d, &from_display, trust_label),
+                framed_text: d.sanitized_text.clone(),
                 received_at: self.now(),
                 turns_remaining,
+                source,
+                from_device,
+                item_kind: Some(InboxItemKind::Reply),
             },
             is_note: false,
             lease: None,
@@ -1235,6 +1402,8 @@ impl Engine {
             peer: Some(d.from.clone()),
             live_capability: None,
             session_closed_title: None,
+            origin_evidence: Some(evidence),
+            peer_route_grant: Some(d.grant.clone()),
         });
         self.persist_inbox().await;
         let mut delivered_live = false;
@@ -1353,6 +1522,9 @@ impl Engine {
                     framed_text: detail,
                     received_at: self.now(),
                     turns_remaining,
+                    source: PeerOrigin::Peer,
+                    from_device: None,
+                    item_kind: Some(InboxItemKind::DaemonNotice),
                 },
                 is_note: false,
                 lease: None,
@@ -1361,24 +1533,37 @@ impl Engine {
                 peer: Some(d.from.clone()),
                 live_capability: None,
                 session_closed_title: None,
+                origin_evidence: None,
+                peer_route_grant: None,
             });
             self.persist_inbox().await;
             self.bump();
         }
     }
 
-    async fn on_inform(&self, header: &EnvelopeHeader, delivery: &Cleared<InboundDelivery>) {
+    async fn on_inform(
+        &self,
+        header: &EnvelopeHeader,
+        delivery: &Cleared<InboundDelivery>,
+        evidence: OriginEvidence,
+    ) {
         let d = delivery.get();
+        let is_loopback = matches!(evidence, OriginEvidence::LocalLoopback { .. });
         let Some(session_id) = d.body.target.clone() else {
             return;
         };
         let Ok(session) = self.session_record(&session_id).await else {
             return;
         };
-        let (from_display, _, trust_label) = self.peer_trust_label(&header.from).await;
+        let source = self.classify_origin(&header.from, Some(&evidence)).await;
+        let (from_display, from_device) = self
+            .format_sender_label(source, &header.from, Some(&evidence), Some(&d.grant), None)
+            .await;
         let safe_title = sanitize_label(&session.title, MAX_LABEL_CHARS, "a shared session");
         let turns_remaining = match &d.body.kind {
-            BodyKind::Request(req) => self.note_thread_request(&d.body.thread, req.turn_budget),
+            BodyKind::Request(req) if !is_loopback => {
+                self.note_thread_request(&d.body.thread, req.turn_budget)
+            }
             _ => self.turns_remaining(&d.body.thread),
         };
         self.state().inbox.push(InboxEntry {
@@ -1388,9 +1573,12 @@ impl Engine {
                 thread: d.body.thread.clone(),
                 from_display: from_display.clone(),
                 intent: Intent::Inform,
-                framed_text: frame_for_model(d, &from_display, trust_label),
+                framed_text: d.sanitized_text.clone(),
                 received_at: self.now(),
                 turns_remaining,
+                source,
+                from_device,
+                item_kind: Some(InboxItemKind::Inform),
             },
             is_note: true,
             lease: None,
@@ -1399,6 +1587,8 @@ impl Engine {
             peer: Some(header.from.clone()),
             live_capability: None,
             session_closed_title: None,
+            origin_evidence: Some(evidence),
+            peer_route_grant: Some(d.grant.clone()),
         });
         self.persist_inbox().await;
         let note = build_quiet_note(

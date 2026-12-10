@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 use agentchat_platform_api::{Sandbox, SandboxStrength};
-use agentchat_policy::{Cleared, HoldReason, InboundDelivery, Route, frame_for_model};
+use agentchat_policy::{
+    Cleared, HoldReason, InboundDelivery, PeerFrame, PeerOrigin, Route, frame_peer_message,
+};
 use agentchat_ports::{
     AnswerError, AnswerOutcome, AnswerScope, Answerer, Readiness, WorkerJob, WorkerRuntime,
 };
@@ -175,9 +177,16 @@ impl SharedContextAnswerer {
                 partial: None,
             });
         }
+        let from = sender_label(delivery);
         let user_prompt = format!(
             "{}\n\n{}",
-            frame_for_model(delivery, &sender_label(delivery), "verified"),
+            frame_peer_message(&PeerFrame {
+                ticket: delivery.body.task.as_str(),
+                source: PeerOrigin::Peer,
+                intent: "ask",
+                from: &from,
+                text: &delivery.sanitized_text,
+            }),
             pack.render()
         );
         let job = WorkerJob {
@@ -331,9 +340,16 @@ impl SideHelperAnswerer {
             || (String::new(), 0),
             |ctx| render_session_snapshot(ctx, &self.scanner, MAX_SNAPSHOT_CHARS),
         );
+        let from = sender_label(delivery);
         let user_prompt = format!(
             "{}\n\n{}\n\n{}",
-            frame_for_model(delivery, &sender_label(delivery), "verified"),
+            frame_peer_message(&PeerFrame {
+                ticket: delivery.body.task.as_str(),
+                source: PeerOrigin::Peer,
+                intent: "ask",
+                from: &from,
+                text: &delivery.sanitized_text,
+            }),
             pack.render(),
             snapshot
         );

@@ -22,13 +22,15 @@ use std::collections::BTreeSet;
 use agentchat_connector_api::RingMode;
 use agentchat_crypto::{Opened, proofs_match, share_link_proof};
 use agentchat_ipc_contract::{ConnectResult, InboxItem};
-use agentchat_policy::{Cleared, Doorbell, GrantSnapshot, build_session_closed_doorbell};
+use agentchat_policy::{
+    Cleared, Doorbell, GrantSnapshot, InboxItemKind, PeerOrigin, build_session_closed_doorbell,
+};
 use agentchat_ports::{
     DirectoryError, EndpointId, EndpointSummary, ReceivedShareRecord, SharedSessionRecord,
 };
 use agentchat_protocol::{
     AnsweringMode, B64, BodyKind, Control, DeviceAddr, EnvelopeBody, EnvelopeHeader, GrantId,
-    Intent, ReasonCode, ShareId, ShareRole, SharedSessionId, TaskState, TrustLevel,
+    Intent, ReasonCode, ShareId, ShareLink, ShareRole, SharedSessionId, TaskState, TrustLevel,
 };
 use agentchat_server_contract::ConnectGrantRequest;
 use agentchat_viewmodel::DomainEvent;
@@ -99,7 +101,7 @@ impl Engine {
     }
 
     /// Creates or reuses this endpoint's local session (`S_B`) for a paired grant.
-    async fn ensure_local_session(
+    pub(crate) async fn ensure_local_session(
         &self,
         endpoint: &EndpointId,
     ) -> Result<SharedSessionRecord, EngineError> {
@@ -284,6 +286,12 @@ impl Engine {
                 "connect is blocked during a peer turn".to_string(),
             ));
         }
+        // Transparent zero-server local pairing when `url` is an active share on THIS daemon.
+        if let Ok(link) = ShareLink::parse_url(url)
+            && let Some(local_result) = self.connect_local(caller, &link).await?
+        {
+            return Ok(local_result);
+        }
         let opened = self.open_share(url).await?;
         let accepted = self
             .wait_share_accepted(&opened.share, CONNECT_ACCEPT_WAIT_MS)
@@ -302,9 +310,19 @@ impl Engine {
                 peer_display: opened.owner_display,
                 peer_device: None,
                 bidirectional: false,
+                peer_source: PeerOrigin::Peer,
             });
         };
         let peer_device = self.peer_device_label(&record.owner).await;
+        let peer_source = match self.inner.store.get_pinned_device(&record.owner).await {
+            Ok(Some(pin)) if !pin.revoked => {
+                let ev = crate::origin::OriginEvidence::Remote {
+                    signer_sign_pk: pin.keys.sign,
+                };
+                self.classify_origin(&record.owner, Some(&ev)).await
+            }
+            _ => PeerOrigin::Peer,
+        };
         let local = match &caller.endpoint {
             Some(ep) => Some(self.pair_received_share(&record, ep).await?),
             None => None,
@@ -316,6 +334,7 @@ impl Engine {
             peer_session: record.session,
             peer_display: record.owner_display,
             peer_device,
+            peer_source,
         })
     }
 
@@ -548,6 +567,9 @@ impl Engine {
                         ),
                         received_at: now,
                         turns_remaining: None,
+                        source: PeerOrigin::Peer,
+                        from_device: None,
+                        item_kind: Some(InboxItemKind::DaemonNotice),
                     },
                     is_note: false,
                     lease: None,
@@ -556,6 +578,8 @@ impl Engine {
                     peer: Some(from.clone()),
                     live_capability: None,
                     session_closed_title: Some(safe_title.clone()),
+                    origin_evidence: None,
+                    peer_route_grant: None,
                 });
             }
         }
@@ -815,6 +839,18 @@ impl Engine {
         &self,
         record: &ReceivedShareRecord,
     ) -> Result<bool, EngineError> {
+        if self.is_local_pair_grant(&record.grant) {
+            let initiator_ep = self.local_pair_by_grant(&record.grant).map(|p| {
+                if record.grant == p.grant_b_to_a {
+                    p.ep_b
+                } else {
+                    p.ep_a
+                }
+            });
+            return self
+                .teardown_local_pair(&record.grant, initiator_ep.as_ref())
+                .await;
+        }
         let local = self.inner.store.grant(&record.grant).await?;
         let local_session_id = local
             .as_ref()

@@ -327,7 +327,7 @@ mod tests {
             "set_session_action_policy",
             "Questions go to",
             "Actions without asking",
-            "My open agent",
+            "Auto-reply",
             "Everyone connected here",
         ] {
             assert!(TRAY_UI_JS.contains(needle), "{needle}");

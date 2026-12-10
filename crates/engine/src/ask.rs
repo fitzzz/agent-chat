@@ -10,7 +10,8 @@ use agentchat_ipc_contract::{
     PeerDeviceSummary, PeerSharedSessionSummary, PeerSummary, ReplyParams, ReplyResult,
     TicketStatusParams, TicketStatusResult, WakePath,
 };
-use agentchat_ports::ReceivedShareRecord;
+use agentchat_policy::PeerOrigin;
+use agentchat_ports::{EndpointId, ReceivedShareRecord};
 use agentchat_protocol::{
     AnsweredBy, BodyKind, DeviceId, EnvelopeBody, ParticipantId, Provenance, ReasonCode, Reply,
     Request, SharedSessionId, TaskState, Timestamp,
@@ -18,9 +19,11 @@ use agentchat_protocol::{
 use agentchat_server_contract::{DeviceRecord, DirectoryParticipant};
 
 use crate::engine::{
-    Caller, ConnId, Direction, Engine, EngineError, MAX_LABEL_CHARS, StoredOutboundTicket, Ticket,
-    sanitize_label,
+    Caller, ConnId, Direction, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS,
+    StoredOutboundTicket, Ticket, sanitize_label,
 };
+use crate::local::LocalTaskBridge;
+use crate::origin::PeerRouteKey;
 use crate::pipeline::outbound::SendOutcome;
 
 /// Default number of inbox items returned.
@@ -169,9 +172,38 @@ impl Engine {
     /// title (case-insensitive substring / token match; empty query `""` lists all known peers).
     /// Includes self when the participant has at least one other active device or accepted share.
     pub async fn find_peer(&self, query: &str) -> Result<FindPeerResult, EngineError> {
+        self.find_peer_for(&Caller::human(ClientKind::Cli), query)
+            .await
+    }
+
+    /// Endpoint-scoped `mcp.find_peer` that surfaces same-PC local pairs strictly to their
+    /// paired endpoints and falls back cleanly when the directory is offline.
+    pub async fn find_peer_for(
+        &self,
+        caller: &Caller,
+        query: &str,
+    ) -> Result<FindPeerResult, EngineError> {
         let me = self.me();
         let now = self.now();
-        let mut found = self.inner.directory.find_participants("").await?;
+        let revoked = self.state().revoked_received.clone();
+        let received: Vec<ReceivedShareRecord> = self
+            .inner
+            .store
+            .list_received_shares()
+            .await?
+            .into_iter()
+            .filter(|s| {
+                !revoked.contains(&s.grant)
+                    && self.received_share_visible_to_endpoint(s, caller.endpoint.as_ref())
+            })
+            .collect();
+        let has_local_shares = received.iter().any(|s| s.owner == me);
+
+        let mut found = match self.inner.directory.find_participants("").await {
+            Ok(list) => list,
+            Err(_) if has_local_shares => Vec::new(),
+            Err(err) => return Err(err.into()),
+        };
         let trimmed = query.trim();
         if !trimmed.is_empty()
             && trimmed.chars().count() <= 64
@@ -185,15 +217,6 @@ impl Engine {
                 }
             }
         }
-        let revoked = self.state().revoked_received.clone();
-        let received: Vec<ReceivedShareRecord> = self
-            .inner
-            .store
-            .list_received_shares()
-            .await?
-            .into_iter()
-            .filter(|s| !revoked.contains(&s.grant))
-            .collect();
 
         let mut peers = Vec::new();
         let mut included_participants: HashSet<ParticipantId> = HashSet::new();
@@ -205,7 +228,7 @@ impl Engine {
                 .filter(|d| !d.revoked)
                 .map(|d| (d.id.clone(), d.name.clone()))
                 .collect();
-            let devices: Vec<PeerDeviceSummary> = p
+            let mut devices: Vec<PeerDeviceSummary> = p
                 .devices
                 .iter()
                 .filter(|d| !d.revoked && (!is_self || d.id != me.device))
@@ -219,20 +242,35 @@ impl Engine {
             let shared_sessions: Vec<PeerSharedSessionSummary> = received
                 .iter()
                 .rev()
-                .filter(|s| {
-                    s.owner.participant == p.id
-                        && (!is_self || s.owner.device != me.device)
-                        && seen_sessions.insert(s.session.clone())
-                })
-                .map(|s| PeerSharedSessionSummary {
-                    title: s.title.clone(),
-                    device: device_names
-                        .get(&s.owner.device)
-                        .cloned()
-                        .or_else(|| Some(s.peer_device_name.clone()).filter(|d| !d.is_empty())),
-                    session: s.session.clone(),
+                .filter(|s| s.owner.participant == p.id && seen_sessions.insert(s.session.clone()))
+                .map(|s| {
+                    let dev = if s.owner == me {
+                        Some("this computer".to_string())
+                    } else {
+                        device_names
+                            .get(&s.owner.device)
+                            .cloned()
+                            .or_else(|| Some(s.peer_device_name.clone()).filter(|d| !d.is_empty()))
+                    };
+                    PeerSharedSessionSummary {
+                        title: s.title.clone(),
+                        device: dev,
+                        session: s.session.clone(),
+                    }
                 })
                 .collect();
+            if is_self
+                && shared_sessions
+                    .iter()
+                    .any(|s| s.device.as_deref() == Some("this computer"))
+                && !devices.iter().any(|d| d.name == "this computer")
+            {
+                devices.push(PeerDeviceSummary {
+                    name: "this computer".to_string(),
+                    os: format!("{:?}", self.inner.platform.caps.os).to_lowercase(),
+                    online: true,
+                });
+            }
             if is_self && devices.is_empty() && shared_sessions.is_empty() {
                 continue;
             }
@@ -252,22 +290,25 @@ impl Engine {
             });
         }
 
-        // Also surface any accepted shared sessions whose owner isn't in the directory response.
+        // Also surface any accepted shared sessions whose owner isn't in the directory response
+        // (including same-PC local pairs when the directory is offline).
         let mut fallback_by_owner: HashMap<ParticipantId, PeerSummary> = HashMap::new();
         for s in received.iter().rev() {
             if included_participants.contains(&s.owner.participant) {
                 continue;
             }
-            if s.owner.participant == me.participant && s.owner.device == me.device {
-                continue;
-            }
+            let is_this_pc = s.owner == me;
             let entry = fallback_by_owner
                 .entry(s.owner.participant.clone())
                 .or_insert_with(|| PeerSummary {
                     participant: s.owner.participant.clone(),
                     handle: String::new(),
-                    display_name: s.owner_display.clone(),
-                    online: false,
+                    display_name: if is_this_pc {
+                        self.display_name()
+                    } else {
+                        s.owner_display.clone()
+                    },
+                    online: is_this_pc,
                     devices: Vec::new(),
                     shared_sessions: Vec::new(),
                 });
@@ -276,18 +317,27 @@ impl Engine {
                 .iter()
                 .any(|existing| existing.session == s.session)
             {
+                let dev_label = if is_this_pc {
+                    Some("this computer".to_string())
+                } else {
+                    Some(s.peer_device_name.clone()).filter(|d| !d.is_empty())
+                };
                 entry.shared_sessions.push(PeerSharedSessionSummary {
                     title: s.title.clone(),
-                    device: Some(s.peer_device_name.clone()).filter(|d| !d.is_empty()),
+                    device: dev_label.clone(),
                     session: s.session.clone(),
                 });
-                if !s.peer_device_name.is_empty()
-                    && !entry.devices.iter().any(|d| d.name == s.peer_device_name)
+                if let Some(dev_name) = dev_label
+                    && !entry.devices.iter().any(|d| d.name == dev_name)
                 {
                     entry.devices.push(PeerDeviceSummary {
-                        name: s.peer_device_name.clone(),
-                        os: String::new(),
-                        online: false,
+                        name: dev_name,
+                        os: if is_this_pc {
+                            format!("{:?}", self.inner.platform.caps.os).to_lowercase()
+                        } else {
+                            String::new()
+                        },
+                        online: is_this_pc,
                     });
                 }
             }
@@ -302,10 +352,11 @@ impl Engine {
     }
 
     /// Resolves an `ask` target by display name, handle, device name (`office-pc`),
-    /// session title, compound forms, or `SharedSessionId`, across owner-shared and
-    /// bidirectionally connected peer sessions.
+    /// session title, compound forms, or `SharedSessionId`, across owner-shared,
+    /// bidirectionally connected, and same-PC local-pair sessions visible to `caller_ep`.
     pub(crate) async fn resolve_peer(
         &self,
+        caller_ep: Option<&EndpointId>,
         query: &str,
     ) -> Result<ReceivedShareRecord, EngineError> {
         let trimmed = query.trim();
@@ -322,7 +373,9 @@ impl Engine {
             .await?
             .into_iter()
             .rev()
-            .filter(|s| !revoked.contains(&s.grant))
+            .filter(|s| {
+                !revoked.contains(&s.grant) && self.received_share_visible_to_endpoint(s, caller_ep)
+            })
             .collect();
         if shares.is_empty() {
             return Err(EngineError::NotFound(format!(
@@ -402,17 +455,21 @@ impl Engine {
                 "answer the current peer request with `reply` before asking anyone".to_string(),
             ));
         }
-        let share = self.resolve_peer(&params.peer).await?;
+        let share = self
+            .resolve_peer(caller.endpoint.as_ref(), &params.peer)
+            .await?;
+        let target_route = self.peer_route_key(&share.owner, Some(&share.grant));
         if let Some(turn) = &confined
-            && share.owner != turn.peer
+            && target_route != self.peer_route_key(&turn.peer, turn.peer_route_grant.as_ref())
         {
-            // Cooling: only the same connected peer (A -> B -> C stays blocked).
+            // Cooling: only the same connected peer route (A -> B -> C stays blocked).
             return Err(EngineError::Forbidden(
                 "during a peer turn you can only ask the same connected peer (max_hops = 1)"
                     .to_string(),
             ));
         }
-        if let Some(ep) = &caller.endpoint {
+        let is_local_loopback = share.owner == self.me() && self.is_local_pair_grant(&share.grant);
+        if !is_local_loopback && let Some(ep) = &caller.endpoint {
             // In-place upgrade: pair this accepted link back so the peer can ask us too.
             self.upgrade_unpaired_shares(ep, Some(&share.grant)).await;
         }
@@ -437,11 +494,35 @@ impl Engine {
                 wake,
                 has_active_interest: false,
                 turns_remaining: Some(0),
+                reply_source: PeerOrigin::Peer,
+                reply_from: None,
             });
         }
+        let wire_task = if is_local_loopback {
+            let tk_in = self.inner.ids.task();
+            if let Some(pair) = self.local_pair_by_grant(&share.grant) {
+                let (asker_ep, receiver_ep, reply_grant) = if share.grant == pair.grant_b_to_a {
+                    (pair.ep_b, pair.ep_a, pair.grant_a_to_b)
+                } else {
+                    (pair.ep_a, pair.ep_b, pair.grant_b_to_a)
+                };
+                self.register_local_task_bridge(LocalTaskBridge {
+                    asker_task: task.clone(),
+                    receiver_task: tk_in.clone(),
+                    asker_endpoint: asker_ep,
+                    receiver_endpoint: receiver_ep,
+                    request_grant: share.grant.clone(),
+                    reply_grant,
+                })
+                .await;
+            }
+            tk_in
+        } else {
+            task.clone()
+        };
         let body = EnvelopeBody {
             thread: thread.clone(),
-            task: task.clone(),
+            task: wire_task.clone(),
             seq: 0,
             hops: 0,
             target: Some(share.session.clone()),
@@ -475,6 +556,9 @@ impl Engine {
                     reason: None,
                     reply_text: None,
                     provenance: None,
+                    reply_source: PeerOrigin::Peer,
+                    reply_from: None,
+                    origin_evidence: None,
                     seq: 0,
                     created_at: now,
                     waiting: 0,
@@ -532,6 +616,9 @@ impl Engine {
             }
             Ok(SendOutcome::Held { .. }) => {
                 // Our own outgoing text tripped the DLP scanner: never sent.
+                if is_local_loopback {
+                    self.remove_local_task_bridge(&wire_task).await;
+                }
                 self.state().outbound_tickets.remove(&task);
                 self.persist_outbound_tickets().await;
                 let _ = self
@@ -560,9 +647,14 @@ impl Engine {
                     wake,
                     has_active_interest,
                     turns_remaining: self.turns_remaining(&thread),
+                    reply_source: PeerOrigin::Peer,
+                    reply_from: None,
                 });
             }
             Ok(SendOutcome::Blocked(code)) => {
+                if is_local_loopback {
+                    self.remove_local_task_bridge(&wire_task).await;
+                }
                 self.state().outbound_tickets.remove(&task);
                 self.persist_outbound_tickets().await;
                 let _ = self
@@ -586,9 +678,14 @@ impl Engine {
                     wake,
                     has_active_interest,
                     turns_remaining: self.turns_remaining(&thread),
+                    reply_source: PeerOrigin::Peer,
+                    reply_from: None,
                 });
             }
             Err(e) => {
+                if is_local_loopback {
+                    self.remove_local_task_bridge(&wire_task).await;
+                }
                 self.state().outbound_tickets.remove(&task);
                 self.persist_outbound_tickets().await;
                 let _ = self
@@ -609,7 +706,7 @@ impl Engine {
             self.wait_settled_or_crossing(
                 &task,
                 caller.endpoint.as_ref(),
-                &share.owner,
+                &target_route,
                 u64::from(wait_s) * 1_000,
             )
             .await
@@ -622,6 +719,30 @@ impl Engine {
             Some(ep) => self.has_active_interest(ep).await,
             None => false,
         };
+        let (reply_source, reply_from) = if ticket.reply_text.is_some() {
+            let live_origin = self
+                .classify_origin(&ticket.peer, ticket.origin_evidence.as_ref())
+                .await;
+            let effective = ticket.reply_source.min(live_origin);
+            let from = if effective != ticket.reply_source || ticket.reply_from.is_none() {
+                Some(
+                    self.format_sender_label(
+                        effective,
+                        &ticket.peer,
+                        ticket.origin_evidence.as_ref(),
+                        Some(&ticket.grant),
+                        None,
+                    )
+                    .await
+                    .0,
+                )
+            } else {
+                ticket.reply_from
+            };
+            (effective, from)
+        } else {
+            (PeerOrigin::Peer, None)
+        };
         Ok(AskResult {
             ticket: task,
             thread: thread.clone(),
@@ -632,16 +753,18 @@ impl Engine {
             wake,
             has_active_interest,
             turns_remaining: self.turns_remaining(&thread),
+            reply_source,
+            reply_from,
         })
     }
 
-    /// Inline `ask` wait that also returns early when the SAME peer's crossing request is
+    /// Inline `ask` wait that also returns early when the SAME peer route's crossing request is
     /// waiting for this session (no deadlock: the agent answers it, then checks `status`).
     async fn wait_settled_or_crossing(
         &self,
         task: &agentchat_protocol::TaskId,
         endpoint: Option<&agentchat_ports::EndpointId>,
-        peer: &agentchat_protocol::DeviceAddr,
+        target_route: &PeerRouteKey,
         timeout_ms: u64,
     ) -> Option<Ticket> {
         let settled = |e: &Self| {
@@ -650,7 +773,7 @@ impl Engine {
                 return Some(t);
             }
             endpoint
-                .is_some_and(|ep| e.has_crossing_request(ep, peer))
+                .is_some_and(|ep| e.has_crossing_request(ep, target_route))
                 .then_some(t)
         };
         self.wait_until(timeout_ms, settled)
@@ -698,6 +821,17 @@ impl Engine {
         if !ticket.is_open() {
             return Err(EngineError::Invalid("ticket is already closed".to_string()));
         }
+        let has_pending_action_hold = self
+            .state()
+            .action_holds
+            .values()
+            .any(|h| h.ticket == params.ticket);
+        if has_pending_action_hold {
+            return Err(EngineError::Invalid(
+                "an action approval for this ticket is still pending; wait for your user to approve or decline it before calling `reply`"
+                    .to_string(),
+            ));
+        }
         match caller.kind {
             ClientKind::McpShim => {
                 let Some(ep) = caller.endpoint.as_ref() else {
@@ -740,9 +874,12 @@ impl Engine {
             .endpoint
             .as_ref()
             .is_some_and(|ep| self.active_lease(ep).is_some());
+        let wire_task = self
+            .bridge_receiver_to_asker(&ticket.task)
+            .unwrap_or_else(|| ticket.task.clone());
         let body = EnvelopeBody {
             thread: ticket.thread.clone(),
-            task: ticket.task.clone(),
+            task: wire_task,
             seq: ticket.seq.saturating_add(1),
             hops: 0,
             target: ticket.session.clone(),
@@ -787,6 +924,8 @@ impl Engine {
                     .task_set(&ticket.task, TaskState::Completed, None, None)
                     .await;
                 self.set_ticket_state(&ticket.task, TaskState::Completed, None);
+                self.remove_local_task_bridge(&ticket.task).await;
+                self.resolve_no_answer_holds_for_ticket(&ticket.task).await;
                 if let Some(ep) = &ticket.endpoint {
                     self.cool_confined_turn(ep, &ticket.task).await;
                 }
@@ -865,76 +1004,86 @@ impl Engine {
             .endpoint
             .as_ref()
             .map_or(crate::live::LiveFilter::Open, |ep| self.live_filter(ep));
-        let mut st = self.state();
-        if !scoped_drain {
-            // Interactive TTY CLI / human surfaces peek without stealing items from agents.
-            let items = st
-                .inbox
-                .iter()
-                .filter(|entry| {
-                    (params.include_notes || !entry.is_note)
-                        && params
-                            .ticket
-                            .as_ref()
-                            .is_none_or(|tk| entry.item.ticket == *tk)
-                })
-                .take(limit)
-                .map(|entry| entry.item.clone())
-                .collect();
-            return InboxResult {
-                items,
-                wake: WakePath::NextTurn,
-                has_active_interest: false,
-            };
-        }
-        let mut items = Vec::new();
-        let mut released = Vec::new();
-        let mut live_taken = false;
-        let mut keep = Vec::with_capacity(st.inbox.len());
-        for entry in std::mem::take(&mut st.inbox) {
-            let note_ok = params.include_notes || !entry.is_note;
-            let ticket_ok = params
-                .ticket
-                .as_ref()
-                .is_none_or(|tk| entry.item.ticket == *tk);
-            let lease_ok = active_lease_ticket
-                .as_ref()
-                .is_none_or(|tk| entry.item.ticket == *tk);
-            let visible = note_ok
-                && ticket_ok
-                && lease_ok
-                && entry.lease.is_none()
-                && caller.endpoint.is_some()
-                && entry.endpoint == caller.endpoint
-                && items.len() < limit
-                && crate::live::live_entry_visible(&filter, &entry, &mut live_taken);
-            if visible {
-                if let Some(cap) = entry.live_capability {
-                    released.push((entry.item.ticket.clone(), cap));
-                }
-                items.push(entry.item);
+        let me = self.me();
+        let matched_entries: Vec<InboxEntry> = {
+            let mut st = self.state();
+            if !scoped_drain {
+                // Interactive TTY CLI / human surfaces peek without stealing items from agents.
+                st.inbox
+                    .iter()
+                    .filter(|entry| {
+                        (params.include_notes || !entry.is_note)
+                            && params
+                                .ticket
+                                .as_ref()
+                                .is_none_or(|tk| entry.item.ticket == *tk)
+                    })
+                    .take(limit)
+                    .cloned()
+                    .collect()
             } else {
-                keep.push(entry);
+                let mut matched = Vec::new();
+                let mut released = Vec::new();
+                let mut live_taken = false;
+                let local_pairs = st.local_pairs.clone();
+                let mut keep = Vec::with_capacity(st.inbox.len());
+                for entry in std::mem::take(&mut st.inbox) {
+                    let note_ok = params.include_notes || !entry.is_note;
+                    let ticket_ok = params
+                        .ticket
+                        .as_ref()
+                        .is_none_or(|tk| entry.item.ticket == *tk);
+                    let lease_ok = active_lease_ticket
+                        .as_ref()
+                        .is_none_or(|tk| entry.item.ticket == *tk);
+                    let visible = note_ok
+                        && ticket_ok
+                        && lease_ok
+                        && entry.lease.is_none()
+                        && caller.endpoint.is_some()
+                        && entry.endpoint == caller.endpoint
+                        && matched.len() < limit
+                        && crate::live::live_entry_visible(
+                            &filter,
+                            &me,
+                            &local_pairs,
+                            &entry,
+                            &mut live_taken,
+                        );
+                    if visible {
+                        if let Some(cap) = entry.live_capability {
+                            released.push((entry.item.ticket.clone(), cap));
+                        }
+                        matched.push(entry);
+                    } else {
+                        keep.push(entry);
+                    }
+                }
+                let changed = !matched.is_empty();
+                st.inbox = keep;
+                drop(st);
+                if !released.is_empty()
+                    && let Some(ep) = caller.endpoint.clone()
+                    && tokio::runtime::Handle::try_current().is_ok()
+                {
+                    let engine = self.clone();
+                    self.inner.tasks.spawn(async move {
+                        engine.begin_confined_turns(&ep, released).await;
+                    });
+                }
+                if changed && tokio::runtime::Handle::try_current().is_ok() {
+                    let engine = self.clone();
+                    self.inner.tasks.spawn(async move {
+                        engine.persist_inbox().await;
+                    });
+                }
+                matched
             }
-        }
-        let changed = !items.is_empty();
-        st.inbox = keep;
-        drop(st);
-        if !released.is_empty()
-            && let Some(ep) = caller.endpoint.clone()
-            && tokio::runtime::Handle::try_current().is_ok()
-        {
-            let engine = self.clone();
-            self.inner.tasks.spawn(async move {
-                engine.begin_confined_turns(&ep, released).await;
-            });
-        }
-        if changed && tokio::runtime::Handle::try_current().is_ok() {
-            let engine = self.clone();
-            self.inner.tasks.spawn(async move {
-                engine.persist_inbox().await;
-            });
-        }
+        };
+        let items = matched_entries
+            .iter()
+            .map(|entry| self.reclassify_inbox_entry_sync(entry))
+            .collect();
         InboxResult {
             items,
             wake: WakePath::NextTurn,
@@ -965,20 +1114,25 @@ impl Engine {
             None => false,
         };
         if !scoped_drain {
-            let st = self.state();
-            let items = st
-                .inbox
-                .iter()
-                .filter(|entry| {
-                    (params.include_notes || !entry.is_note)
-                        && params
-                            .ticket
-                            .as_ref()
-                            .is_none_or(|tk| entry.item.ticket == *tk)
-                })
-                .take(limit)
-                .map(|entry| entry.item.clone())
-                .collect();
+            let entries: Vec<InboxEntry> = {
+                let st = self.state();
+                st.inbox
+                    .iter()
+                    .filter(|entry| {
+                        (params.include_notes || !entry.is_note)
+                            && params
+                                .ticket
+                                .as_ref()
+                                .is_none_or(|tk| entry.item.ticket == *tk)
+                    })
+                    .take(limit)
+                    .cloned()
+                    .collect()
+            };
+            let mut items = Vec::with_capacity(entries.len());
+            for entry in &entries {
+                items.push(self.reclassify_inbox_entry(entry).await);
+            }
             return (
                 InboxResult {
                     items,
@@ -999,17 +1153,19 @@ impl Engine {
             None
         };
         let delivery = self.next_delivery_id();
-        let mut items = Vec::new();
+        let mut matched_entries = Vec::new();
         let mut released = Vec::new();
         let filter = caller
             .endpoint
             .as_ref()
             .map_or(crate::live::LiveFilter::Open, |ep| self.live_filter(ep));
+        let me = self.me();
         let mut live_taken = false;
         {
             let mut st = self.state();
+            let local_pairs = st.local_pairs.clone();
             for entry in &mut st.inbox {
-                if items.len() >= limit {
+                if matched_entries.len() >= limit {
                     break;
                 }
                 let note_ok = params.include_notes || !entry.is_note;
@@ -1026,15 +1182,25 @@ impl Engine {
                     && entry.lease.is_none()
                     && caller.endpoint.is_some()
                     && entry.endpoint == caller.endpoint
-                    && crate::live::live_entry_visible(&filter, entry, &mut live_taken);
+                    && crate::live::live_entry_visible(
+                        &filter,
+                        &me,
+                        &local_pairs,
+                        entry,
+                        &mut live_taken,
+                    );
                 if visible {
                     entry.lease = Some((delivery.clone(), conn));
                     if let Some(cap) = entry.live_capability {
                         released.push((entry.item.ticket.clone(), cap));
                     }
-                    items.push(entry.item.clone());
+                    matched_entries.push(entry.clone());
                 }
             }
+        }
+        let mut items = Vec::with_capacity(matched_entries.len());
+        for entry in &matched_entries {
+            items.push(self.reclassify_inbox_entry(entry).await);
         }
         if let Some(ep) = &caller.endpoint
             && !released.is_empty()
@@ -1065,6 +1231,30 @@ impl Engine {
             .ticket(&params.ticket)
             .filter(|t| !endpoint_scoped || (t.endpoint.is_some() && t.endpoint == caller.endpoint))
             .ok_or_else(|| EngineError::NotFound(format!("ticket {}", params.ticket)))?;
+        let (reply_source, reply_from) = if t.reply_text.is_some() {
+            let live_origin = self.classify_origin_cached(&t.peer, t.origin_evidence.as_ref());
+            let effective = t.reply_source.min(live_origin);
+            let from = if effective != t.reply_source {
+                let same_participant = t.peer.participant == self.me().participant;
+                Some(
+                    agentchat_policy::sender_label(
+                        effective,
+                        t.reply_from.as_deref().unwrap_or("connected session"),
+                        None,
+                        None,
+                        &self.display_name(),
+                        same_participant,
+                    )
+                    .as_str()
+                    .to_string(),
+                )
+            } else {
+                t.reply_from
+            };
+            (effective, from)
+        } else {
+            (PeerOrigin::Peer, None)
+        };
         Ok(TicketStatusResult {
             ticket: t.task,
             thread: t.thread,
@@ -1072,6 +1262,8 @@ impl Engine {
             reply_text: t.reply_text,
             provenance: t.provenance,
             reason: t.reason,
+            reply_source,
+            reply_from,
         })
     }
 }

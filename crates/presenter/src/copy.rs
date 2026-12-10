@@ -185,7 +185,7 @@ pub fn mode_label(mode: AnsweringMode) -> &'static str {
         AnsweringMode::AskMeFirst => "Ask me first",
         AnsweringMode::SharedContextOnly => "Answer from shared files",
         AnsweringMode::ReadOnlySideHelper => "Read-only helper answers",
-        AnsweringMode::LiveReadOnly => "My open agent",
+        AnsweringMode::LiveReadOnly => "Auto-reply",
     }
 }
 
@@ -507,7 +507,7 @@ mod tests {
             assert!(!text.contains('\u{2014}'), "em dash in {text:?}");
             assert!(!text.is_empty());
         }
-        assert_eq!(mode_label(AnsweringMode::LiveReadOnly), "My open agent");
+        assert_eq!(mode_label(AnsweringMode::LiveReadOnly), "Auto-reply");
         assert_eq!(
             active_turn_text("Fitz (office-pc)", true),
             "Answering Fitz (office-pc) · Read-only"

@@ -1,0 +1,24 @@
+{
+  "$defs": {
+    "DeviceId": {
+      "description": "Device identifier (`dv_<ULID>`).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`device.confirm_own` (local human surfaces / TTY CLI only, Law L8 & L9).",
+  "properties": {
+    "device": {
+      "$ref": "#/$defs/DeviceId"
+    },
+    "safety_number": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "device",
+    "safety_number"
+  ],
+  "title": "DeviceConfirmOwnParams",
+  "type": "object"
+}

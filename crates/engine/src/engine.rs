@@ -9,13 +9,15 @@ use agentchat_connector_api::{DeliveryOutcome, RingMode};
 use agentchat_crypto::{CryptoError, DeviceKeys, Opened, open_at_rest, seal_at_rest};
 use agentchat_ipc_contract::{ClientKind, DaemonStatusResult, DeliveryId, InboxItem, WakePath};
 use agentchat_platform_api::DaemonPlatform;
-use agentchat_policy::{Cleared, Doorbell, HeldRequest, HoldReason, InboundDelivery, Limits};
+use agentchat_policy::{
+    Cleared, Doorbell, HeldRequest, HoldReason, InboundDelivery, Limits, PeerOrigin,
+};
 use agentchat_ports::{
     Answerer, Clock, Directory, DirectoryError, EndpointId, Endpoints, Entropy, Link, LinkError,
     RingAttemptStatus, SharedNote, SharedSessionRecord, Store, StoreError,
 };
 use agentchat_protocol::{
-    AnsweringMode, DeviceAddr, DevicePublicKeys, EnvelopeId, GrantId, HoldId, Intent,
+    AnsweringMode, DeviceAddr, DeviceId, DevicePublicKeys, EnvelopeId, GrantId, HoldId, Intent,
     ParticipantId, Provenance, ReasonCode, ShareId, SharedSessionId, TaskId, TaskState, ThreadId,
     Timestamp, TrustLevel,
 };
@@ -26,12 +28,14 @@ use agentchat_viewmodel::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use zeroize::Zeroizing;
 
 use crate::identity::LocalIdentity;
+use crate::local::{LocalPair, LocalTaskBridge, LoopbackEnvelope};
+use crate::origin::{OriginEvidence, OwnDeviceConfirmation};
 use crate::rng::{EntropyRng, IdGen};
 use crate::view::ViewHost;
 use crate::{DaemonConfig, DaemonParts};
@@ -246,6 +250,9 @@ pub struct Ticket {
     pub reason: Option<ReasonCode>,
     pub reply_text: Option<String>,
     pub provenance: Option<Provenance>,
+    pub reply_source: PeerOrigin,
+    pub reply_from: Option<String>,
+    pub origin_evidence: Option<OriginEvidence>,
     pub seq: u32,
     pub created_at: Timestamp,
     /// Number of in-flight `ask(wait_s)` waiters (replies are returned inline instead of rung).
@@ -277,6 +284,7 @@ pub struct HoldEntry {
     pub confirm_code: String,
     pub card: ApprovalCard,
     pub opened: Option<Opened>,
+    pub origin_evidence: Option<OriginEvidence>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +309,12 @@ pub struct InboxEntry {
     /// `DoorbellKind::SessionClosed` renders accurately on catchup and hooks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_closed_title: Option<String>,
+    /// Local cryptographic / structural origin proof captured at envelope acceptance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_evidence: Option<OriginEvidence>,
+    /// Local-pair grant ID used to compute `PeerRouteKey` for same-PC isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_route_grant: Option<GrantId>,
 }
 
 /// Time- and turn-bounded lease after an owner approves a live turn on a tainted request.
@@ -476,6 +490,12 @@ pub struct State {
     pub live_deliveries: BTreeMap<TaskId, Cleared<InboundDelivery>>,
     /// Shares opened by `connect` from an agent session, paired as soon as `ShareAccept` lands.
     pub pending_pairs: BTreeMap<ShareId, EndpointId>,
+    /// Locally confirmed own computers bound to Ed25519 signing keys (Law L8).
+    pub own_devices: BTreeMap<DeviceId, OwnDeviceConfirmation>,
+    /// Active zero-server same-PC local pairs keyed by `grant_b_to_a`.
+    pub local_pairs: BTreeMap<GrantId, LocalPair>,
+    /// Active two-`TaskId` loopback bridges keyed by receiver inbound `TaskId`.
+    pub local_task_bridges: BTreeMap<TaskId, LocalTaskBridge>,
 }
 
 /// Shared engine internals (all ports are injected; zero concrete adapters, Law L4).
@@ -500,6 +520,8 @@ pub struct Inner {
     pub progress: Notify,
     pub tasks: TaskTracker,
     pub shutdown: CancellationToken,
+    pub local_loopback_tx: mpsc::UnboundedSender<LoopbackEnvelope>,
+    pub local_loopback_rx: Mutex<Option<mpsc::UnboundedReceiver<LoopbackEnvelope>>>,
 }
 
 impl core::fmt::Debug for Inner {
@@ -552,6 +574,7 @@ impl Engine {
             server_url: cfg.server_url.clone(),
             ..State::default()
         };
+        let (local_loopback_tx, local_loopback_rx) = mpsc::unbounded_channel();
         Self {
             inner: Arc::new(Inner {
                 platform: parts.platform,
@@ -573,6 +596,8 @@ impl Engine {
                 progress: Notify::new(),
                 tasks: TaskTracker::new(),
                 shutdown: CancellationToken::new(),
+                local_loopback_tx,
+                local_loopback_rx: Mutex::new(Some(local_loopback_rx)),
                 cfg,
             }),
         }

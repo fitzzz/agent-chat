@@ -11,7 +11,7 @@ export type SharedProps = {
 
 // Dial 1, "Questions go to". `live_read_only` is the default for new accounts.
 export const MODE_LABELS: Record<AnsweringMode, string> = {
-  live_read_only: 'My open agent',
+  live_read_only: 'Auto-reply',
   ask_me_first: 'Ask me first',
   shared_context_only: 'Shared files only',
   read_only_side_helper: 'Silent side-helper',

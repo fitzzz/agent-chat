@@ -7,7 +7,8 @@ use std::time::Duration;
 use agentchat_brand::Brand;
 use agentchat_ipc_contract::{
     AccountSetActionPolicyParams, ApprovalDecideParams, CloseParams, CloseSessionResult,
-    DaemonStatusResult, HookEventParams, InboxParams, InboxResult, ShareOpenParams,
+    DaemonStatusResult, DeviceConfirmOwnParams, DeviceForgetOwnParams, DeviceListResult,
+    HookEventParams, InboxParams, InboxResult, OwnDeviceSummary, ShareOpenParams,
     ShareSessionParams, ShareSessionResult, ShareSetActionPolicyParams, ViewDispatchParams,
     ViewSubscribeParams,
 };
@@ -967,6 +968,146 @@ pub async fn own_computer_actions(target: &Target, on: bool) -> Result<(), CliEr
     println!(
         "Actions from my other computers: {}",
         if now_on { "On" } else { "Off" }
+    );
+    Ok(())
+}
+
+fn resolve_own_device<'a>(
+    list: &'a DeviceListResult,
+    query: &str,
+) -> Result<&'a OwnDeviceSummary, CliError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Usage("device name or ID cannot be empty".into()));
+    }
+    if let Some(d) = list
+        .devices
+        .iter()
+        .find(|d| d.device.as_str() == trimmed || d.name.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(d);
+    }
+    let lower = trimmed.to_lowercase();
+    let matches: Vec<&OwnDeviceSummary> = list
+        .devices
+        .iter()
+        .filter(|d| d.name.to_lowercase().contains(&lower))
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(only),
+        [] => Err(CliError::Usage(format!(
+            "no other linked computer matches `{trimmed}` (run `agentchat devices` to list them)"
+        ))),
+        many => {
+            let names: Vec<String> = many
+                .iter()
+                .map(|d| format!("{} ({})", d.name, d.device))
+                .collect();
+            Err(CliError::Usage(format!(
+                "multiple computers match `{trimmed}`: {}",
+                names.join(", ")
+            )))
+        }
+    }
+}
+
+pub async fn devices_list(target: &Target) -> Result<(), CliError> {
+    let client = connect(target, None).await?;
+    let list: DeviceListResult = client
+        .request("device.list", &json!({}))
+        .await
+        .map_err(daemon)?;
+    println!(
+        "This computer: {} ({})",
+        list.this_device_name, list.this_device
+    );
+    println!("Safety number: {}", list.this_safety_number);
+    if list.devices.is_empty() {
+        println!("\nNo other linked computers found on this account.");
+        return Ok(());
+    }
+    println!("\nOther linked computers:");
+    for d in &list.devices {
+        let state = if d.revoked {
+            "revoked"
+        } else if d.confirmed {
+            "confirmed own computer"
+        } else {
+            "unconfirmed (treated as external peer)"
+        };
+        let sn = d
+            .safety_number
+            .as_deref()
+            .unwrap_or("unavailable (not pinned)");
+        println!("  {} ({}) [{}]", d.name, d.device, state);
+        println!("    Safety number: {sn}");
+    }
+    Ok(())
+}
+
+pub async fn devices_confirm(
+    target: &Target,
+    device_query: &str,
+    safety_number: Option<String>,
+) -> Result<(), CliError> {
+    require_tty("agentchat devices confirm")?;
+    let client = connect(target, None).await?;
+    let list: DeviceListResult = client
+        .request("device.list", &json!({}))
+        .await
+        .map_err(daemon)?;
+    let target_dev = resolve_own_device(&list, device_query)?;
+    let provided = match safety_number {
+        Some(sn) => sn,
+        None => {
+            use std::io::Write as _;
+            println!(
+                "Run `agentchat devices` on {} and enter its 18-digit safety number:",
+                target_dev.name
+            );
+            print!("Safety number: ");
+            std::io::stdout().flush().map_err(io_err)?;
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).map_err(io_err)?;
+            line.trim().to_string()
+        }
+    };
+    let confirmed: OwnDeviceSummary = client
+        .request(
+            "device.confirm_own",
+            &DeviceConfirmOwnParams {
+                device: target_dev.device.clone(),
+                safety_number: provided,
+            },
+        )
+        .await
+        .map_err(daemon)?;
+    println!(
+        "Confirmed {} ({}) as one of your own computers.",
+        confirmed.name, confirmed.device
+    );
+    Ok(())
+}
+
+pub async fn devices_forget(target: &Target, device_query: &str) -> Result<(), CliError> {
+    let client = connect(target, None).await?;
+    let list: DeviceListResult = client
+        .request("device.list", &json!({}))
+        .await
+        .map_err(daemon)?;
+    let target_dev = resolve_own_device(&list, device_query)?;
+    let _: Value = client
+        .request(
+            "device.forget_own",
+            &DeviceForgetOwnParams {
+                device: target_dev.device.clone(),
+            },
+        )
+        .await
+        .map_err(daemon)?;
+    println!(
+        "Removed own-computer confirmation for {} ({}); it is now treated as an external peer.",
+        target_dev.name, target_dev.device
     );
     Ok(())
 }

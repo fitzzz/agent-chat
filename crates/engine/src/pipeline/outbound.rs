@@ -18,6 +18,7 @@ use agentchat_scanner::Severity;
 use rand_core::CryptoRng;
 
 use crate::engine::{Engine, EngineError, OutboxMeta, RETRY_BASE_S, RETRY_MAX_S};
+use crate::local::LoopbackEnvelope;
 use crate::rng::EntropyRng;
 
 /// Sole authorized `crypto::seal_envelope` call site across the entire workspace (Law L10 / Rule A12).
@@ -119,37 +120,56 @@ impl Engine {
         // Fail closed on audit_append errors BEFORE sealing or transmitting.
         self.inner.store.audit_append(cleared.receipt()).await?;
 
-        let recipient = match self.inner.store.get_pinned_device(to).await? {
-            Some(pinned) => {
-                if pinned.revoked {
-                    return Ok(SendOutcome::Blocked(ReasonCode::NotAuthorized));
-                }
-                if let Some(share) = &pending_redeem_share
-                    && let Some(pending_keys) = self.pending_redeem_keys_for_share(to, share)
-                    && pending_keys.sign != pinned.keys.sign
-                {
-                    // Seal ShareRedeem to the tentative PendingRedeem keys (already vetted against
-                    // verified/revoked pins in `open_share`) without touching the store pin.
-                    agentchat_crypto::verify_kem_cert(&pending_keys, now)?;
-                    pending_keys
-                } else {
-                    self.fresh_peer_keys(pinned).await?
-                }
+        let me = self.me();
+        let is_local_loopback = *to == me;
+        let loopback_from_endpoint = if is_local_loopback {
+            if !self.is_local_pair_grant(grant) {
+                return Ok(SendOutcome::Blocked(ReasonCode::NotAuthorized));
             }
-            None => {
-                let Some(share) = &pending_redeem_share else {
-                    return Err(EngineError::NotFound(format!(
-                        "no pinned keys for {}",
-                        to.device
-                    )));
-                };
-                let keys = self
-                    .pending_redeem_keys_for_share(to, share)
-                    .ok_or_else(|| {
-                        EngineError::NotFound(format!("no pending keys for {}", to.device))
-                    })?;
-                agentchat_crypto::verify_kem_cert(&keys, now)?;
-                keys
+            let Some(ep) = self.local_pair_sender_endpoint(grant, &cleared.get().body.kind) else {
+                return Ok(SendOutcome::Blocked(ReasonCode::NotAuthorized));
+            };
+            Some(ep)
+        } else {
+            None
+        };
+
+        let recipient = if is_local_loopback {
+            // Never pin `self.me()` in `pinned_devices` or query `Directory` for `self.me()`.
+            self.public_keys()
+        } else {
+            match self.inner.store.get_pinned_device(to).await? {
+                Some(pinned) => {
+                    if pinned.revoked {
+                        return Ok(SendOutcome::Blocked(ReasonCode::NotAuthorized));
+                    }
+                    if let Some(share) = &pending_redeem_share
+                        && let Some(pending_keys) = self.pending_redeem_keys_for_share(to, share)
+                        && pending_keys.sign != pinned.keys.sign
+                    {
+                        // Seal ShareRedeem to the tentative PendingRedeem keys (already vetted against
+                        // verified/revoked pins in `open_share`) without touching the store pin.
+                        agentchat_crypto::verify_kem_cert(&pending_keys, now)?;
+                        pending_keys
+                    } else {
+                        self.fresh_peer_keys(pinned).await?
+                    }
+                }
+                None => {
+                    let Some(share) = &pending_redeem_share else {
+                        return Err(EngineError::NotFound(format!(
+                            "no pinned keys for {}",
+                            to.device
+                        )));
+                    };
+                    let keys = self
+                        .pending_redeem_keys_for_share(to, share)
+                        .ok_or_else(|| {
+                            EngineError::NotFound(format!("no pending keys for {}", to.device))
+                        })?;
+                    agentchat_crypto::verify_kem_cert(&keys, now)?;
+                    keys
+                }
             }
         };
 
@@ -157,7 +177,7 @@ impl Engine {
         let header = EnvelopeHeader {
             v: PROTOCOL_VERSION,
             id: envelope_id.clone(),
-            from: self.me(),
+            from: me,
             to: to.clone(),
             to_kem_key: recipient.kem_key_id.clone(),
             grant: grant.clone(),
@@ -173,6 +193,21 @@ impl Engine {
             &recipient,
             &mut EntropyRng(self.inner.entropy.as_ref()),
         )?;
+
+        if let Some(from_endpoint) = loopback_from_endpoint {
+            let env = LoopbackEnvelope {
+                envelope_id: envelope_id.clone(),
+                sealed,
+                from_endpoint,
+            };
+            self.record_pending_loopback(&env).await?;
+            let _ = self.inner.local_loopback_tx.send(env);
+            return Ok(SendOutcome::Sent {
+                envelope: envelope_id,
+                redactions,
+                delivered_live: true,
+            });
+        }
         let expires_at = now.saturating_add_secs(u64::from(ttl_s));
         self.state().outbox_meta.insert(
             envelope_id.clone(),

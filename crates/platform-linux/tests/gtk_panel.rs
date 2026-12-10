@@ -536,7 +536,7 @@ fn broadway_panel_surfaces() {
     let shown = texts(&popover);
     for expected in [
         "Questions go to",
-        "My open agent",
+        "Auto-reply",
         "Read-only helper",
         "Actions without asking",
         "Use account default (Ask me first)",

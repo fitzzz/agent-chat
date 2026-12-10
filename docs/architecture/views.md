@@ -112,7 +112,7 @@ an open surface or drops a half-typed reply.
      waiting request as a full inline card (all presenter choices, inline `Reply`, `.decline-right`).
   4. Shared sessions: title, harness, connected peers (`Fitz · office-pc`) or `Waiting for someone
      to connect`, `Copy link` (http(s) share links only; copies via the GDK clipboard and emits
-     `CopyText`), and `Settings` expanding two dials: **Questions go to** (`My open agent`,
+     `CopyText`), and `Settings` expanding two dials: **Questions go to** (`Auto-reply`,
      `Read-only helper`, `Shared files only`, `Ask me first` → `SetAnsweringMode`) and **Actions
      without asking** (`Use account default (<effective>)`, `Ask me first`, `My other computers`,
      `Everyone connected here` → `SetSessionActionPolicy`), plus `Stop sharing` / `Disconnect`

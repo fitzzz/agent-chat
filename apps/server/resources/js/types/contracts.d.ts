@@ -51,6 +51,10 @@ export type OwnerDecision = "approve_live" | "approve_side_helper" | "approve_sh
 
 export type DoorbellKind = "reply_ready" | "approved_request" | "note_available" | "live_question" | "action_approved" | "session_closed";
 
+export type PeerOrigin = "peer" | "own_computer" | "this_computer";
+
+export type InboxItemKind = "request" | "reply" | "inform" | "daemon_notice";
+
 export type HarnessKind = "agy" | "claude" | "codex";
 
 export type ConfinePhase = "answering" | "cooling";
