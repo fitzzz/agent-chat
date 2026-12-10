@@ -49,6 +49,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             url_scheme: {:?},\n\
             reverse_dns: {:?},\n\
             env_prefix: {:?},\n\
+            default_server_url: {:?},\n\
             bin_daemon: {:?},\n\
             bin_tray: {:?},\n\
             bin_cli: {:?},\n\
@@ -60,6 +61,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         get("url_scheme")?,
         get("reverse_dns")?,
         get("env_prefix")?,
+        get("default_server_url")?,
         get("bins.daemon")?,
         get("bins.tray")?,
         get("bins.cli")?,

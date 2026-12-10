@@ -13,6 +13,7 @@ pub struct Brand {
     pub url_scheme: &'static str,
     pub reverse_dns: &'static str,
     pub env_prefix: &'static str,
+    pub default_server_url: &'static str,
     pub bin_daemon: &'static str,
     pub bin_tray: &'static str,
     pub bin_cli: &'static str,
@@ -43,5 +44,9 @@ mod tests {
         assert_eq!(Brand::CURRENT.bin_cli, "agentchat");
         assert_eq!(Brand::CURRENT.bin_mcp, "agentchat-mcp");
         assert_eq!(Brand::CURRENT.env_var("SERVER"), "AGENTCHAT_SERVER");
+        assert_eq!(
+            Brand::CURRENT.default_server_url,
+            "https://agent-chat-production-aqqdz8.laravel.cloud"
+        );
     }
 }

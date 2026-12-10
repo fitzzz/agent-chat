@@ -6,6 +6,7 @@
 
 pub mod activity;
 pub mod devices;
+pub mod friends;
 pub mod logins;
 pub mod mailbox;
 pub mod settings;

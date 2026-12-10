@@ -1,6 +1,7 @@
 //! Pure, framework-independent server rules: limits, secrets, the relay relation check, the
 //! tighten-only settings policy, and envelope header checks.
 
+pub mod callback;
 pub mod envelope;
 pub mod limits;
 pub mod relation;
@@ -88,6 +89,40 @@ pub fn clean_label(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+/// Validates a normalized handle (`1..=64` ASCII chars in `a-z`, `0-9`, `.`, `-`, `_`).
+#[must_use]
+pub fn is_valid_handle(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_' || b == b'.'
+        })
+}
+
+/// Validates a normalized email address (`local@domain.tld`, no whitespace or control chars).
+#[must_use]
+pub fn is_valid_email(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 255 || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let Some((local, domain)) = raw.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    let mut labels = domain.split('.');
+    let mut label_count = 0usize;
+    for label in &mut labels {
+        if label.is_empty() {
+            return false;
+        }
+        label_count += 1;
+    }
+    label_count >= 2
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +133,23 @@ mod tests {
         assert_eq!(clean_label("   "), None);
         assert_eq!(clean_label("bad\u{1b}[31m"), None);
         assert_eq!(clean_label(&"x".repeat(limits::MAX_LABEL_CHARS + 1)), None);
+    }
+
+    #[test]
+    fn handle_and_email_validation_rules() {
+        assert!(is_valid_handle("alice_1.dev-2"));
+        assert!(!is_valid_handle(""));
+        assert!(!is_valid_handle("Alice"));
+        assert!(!is_valid_handle("bad handle"));
+        assert!(!is_valid_handle(&"a".repeat(65)));
+
+        assert!(is_valid_email("alice@example.com"));
+        assert!(is_valid_email("a+tag@sub.example.co"));
+        assert!(!is_valid_email("alice"));
+        assert!(!is_valid_email("alice@localhost"));
+        assert!(!is_valid_email("alice@.example.com"));
+        assert!(!is_valid_email("alice@example."));
+        assert!(!is_valid_email("alice@a@b.com"));
+        assert!(!is_valid_email("alice @example.com"));
     }
 }

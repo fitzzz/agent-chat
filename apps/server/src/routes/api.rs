@@ -4,7 +4,7 @@ use laravel::auth::Authenticate;
 use laravel::prelude::*;
 
 use crate::http::guards::DeviceTokens;
-use crate::http::handlers::api::{account, policy, shares, sync};
+use crate::http::handlers::api::{account, friends, policy, shares, sync};
 use crate::relay::fallback;
 
 pub fn routes(route: &mut Router) {
@@ -18,6 +18,12 @@ pub fn routes(route: &mut Router) {
             route.get("/me", account::me);
             route.put("/devices/keys", account::update_keys);
             route.get("/directory", account::directory);
+            route.get("/people", account::people);
+            route.get("/friends", friends::index);
+            route.post("/friends", friends::request);
+            route.post("/friends/{handle}/accept", friends::accept);
+            route.post("/friends/{handle}/decline", friends::decline);
+            route.delete("/friends/{handle}", friends::remove);
             route.get("/users/{id}/devices", account::user_devices);
             route.put("/presence", account::put_presence);
             route.get("/presence", account::get_presence);

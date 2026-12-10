@@ -34,14 +34,14 @@ export function ActivityTable({
       <div className="empty-state">
         <p className="empty-state-title">No activity yet</p>
         <p className="muted">
-          Teammate questions, automatic answers, and blocked requests appear here in plain English.
+          Peer questions, automatic answers, and blocked requests appear here in plain English.
         </p>
       </div>
     );
   }
 
   const resolvePeer = (event: ActivityEventDto): string =>
-    (event.peer && peerNames[event.peer]) || 'Teammate';
+    (event.peer && peerNames[event.peer]) || 'Peer';
 
   const resolveSession = (event: ActivityEventDto): string =>
     (event.shared_session && sessionTitles[event.shared_session]) || 'Shared session';
@@ -54,7 +54,7 @@ export function ActivityTable({
             <tr>
               <th className="col-fit">Session</th>
               <th>What happened</th>
-              <th className="col-fit">Teammate</th>
+              <th className="col-fit">Person</th>
               <th className="col-fit">Status</th>
               <th className="col-fit col-right">When</th>
               <th className="col-fit" aria-label="Details" />
@@ -169,7 +169,7 @@ export function ActivityTable({
               <span className="micro">Safety checks</span>
               <div className="safety-item">
                 <LockIcon />
-                <span>End-to-end encrypted. Question and reply text never reach this team server.</span>
+                <span>End-to-end encrypted. Question and reply text never reach this server.</span>
               </div>
               <div className="safety-item">
                 <LockIcon />

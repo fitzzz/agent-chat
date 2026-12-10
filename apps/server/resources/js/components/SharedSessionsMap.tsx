@@ -107,7 +107,7 @@ export function SharedSessionsMap({
       <div className="empty-state">
         <p className="empty-state-title">No shared sessions yet</p>
         <p className="muted">
-          Ask your agent in any terminal to share its current session with a teammate. It will appear here once shared.
+          Ask your agent in any terminal to share its current session with someone. It will appear here once shared.
         </p>
       </div>
     );
@@ -190,7 +190,7 @@ export function SharedSessionsMap({
                       <>
                         <span className="node-name">
                           {session.active_grants > 0
-                            ? `${session.active_grants} ${session.active_grants === 1 ? 'teammate' : 'teammates'}`
+                            ? `${session.active_grants} ${session.active_grants === 1 ? 'person' : 'people'}`
                             : 'Waiting to join'}
                         </span>
                         <span className="node-sub">

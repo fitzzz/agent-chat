@@ -36,7 +36,7 @@ export default function Install(props: InstallPage) {
   return (
     <Layout
       title="Install"
-      subtitle="Install the local app on any computer, then sign in with this team server."
+      subtitle="Install the local app on any computer, then sign in."
       contextLabel="Local client"
     >
       <div className="walkthrough-steps">
@@ -83,10 +83,10 @@ export default function Install(props: InstallPage) {
 
         <section className="step-card" aria-labelledby="step-server">
           <h2 id="step-server" className="section-heading">
-            Step 2 · Enter this company server after installing
+            Step 2 · Sign in after installing
           </h2>
           <p className="muted">
-            The installer pre-fills this address automatically. If the app asks for your server, paste the link below.
+            The local app connects to this server automatically. If you need the server address manually, copy it below.
           </p>
           <div className="server-readonly-row">
             <div className="server-readonly-box">{props.server_url}</div>

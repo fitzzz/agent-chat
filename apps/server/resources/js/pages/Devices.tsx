@@ -141,8 +141,8 @@ export default function Devices(props: DevicesPage) {
             </div>
 
             <div className="device-hero-server">
-              <span className="muted">Company server:</span>
-              <span>{props.server_url || 'Team server'}</span>
+              <span className="muted">Server:</span>
+              <span>{props.server_url || 'Agent Chat server'}</span>
             </div>
           </section>
         </>
@@ -211,7 +211,7 @@ export default function Devices(props: DevicesPage) {
         <aside className="devices-rail" aria-label="Peer connections">
           <span className="micro">Peer connections</span>
           {peers.length === 0 ? (
-            <p className="muted">Teammates signed in to your server will appear here.</p>
+            <p className="muted">Friends and people in your active sessions will appear here.</p>
           ) : (
             <div className="peer-conn-list">
               {peers.map((peer) => (

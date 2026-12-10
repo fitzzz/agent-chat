@@ -29,6 +29,8 @@ async fn device_routes_need_a_valid_bearer_token(app: Application) {
     for path in [
         "/api/v1/me",
         "/api/v1/directory",
+        "/api/v1/people",
+        "/api/v1/friends",
         "/api/v1/mailbox",
         "/api/v1/setting-requests",
     ] {

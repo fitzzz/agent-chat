@@ -3,7 +3,7 @@
   "rev": 5,
   "screen": "tray",
   "state": {
-    "headline": "Paused. Teammates' agents will wait",
+    "headline": "Paused. Incoming agent requests will wait",
     "tone": "paused",
     "waiting": [],
     "sessions": [

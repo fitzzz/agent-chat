@@ -72,6 +72,21 @@ pub const LOGIN_ATTEMPTS_PER_MINUTE_PER_ACCOUNT: u32 = 5;
 /// Failed dashboard login attempts per minute per source IP (independent of account).
 pub const LOGIN_ATTEMPTS_PER_MINUTE_PER_IP: u32 = 20;
 
+/// Self-service account registration attempts per minute per source IP.
+pub const REGISTER_ATTEMPTS_PER_MINUTE_PER_IP: u32 = 10;
+
+/// Minimum password length for self-service account registration.
+pub const MIN_PASSWORD_LEN: usize = 12;
+
+/// Maximum password length accepted on registration.
+pub const MAX_PASSWORD_LEN: usize = 128;
+
+/// Friend request submissions per minute per authenticated user (prevents handle enumeration).
+pub const FRIEND_REQUESTS_PER_MINUTE_PER_USER: u32 = 20;
+
+/// Friend request submissions per minute per source IP.
+pub const FRIEND_REQUESTS_PER_MINUTE_PER_IP: u32 = 30;
+
 /// Device-code verification (`/link`) attempts per minute per authenticated user.
 pub const LINK_ATTEMPTS_PER_MINUTE_PER_USER: u32 = 10;
 

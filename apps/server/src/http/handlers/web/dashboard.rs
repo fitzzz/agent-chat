@@ -19,23 +19,29 @@ use laravel::rate_limit::{self, Limit};
 use laravel::validation::ValidRequest;
 
 use crate::config::ServerSettings;
+use crate::domain::callback::{ValidatedCallback, validate_loopback_callback};
 use crate::domain::limits::{
     LINK_ATTEMPTS_PER_MINUTE_PER_IP, LINK_ATTEMPTS_PER_MINUTE_PER_USER,
-    LOGIN_ATTEMPTS_PER_MINUTE_PER_ACCOUNT, LOGIN_ATTEMPTS_PER_MINUTE_PER_IP,
+    LOGIN_ATTEMPTS_PER_MINUTE_PER_ACCOUNT, LOGIN_ATTEMPTS_PER_MINUTE_PER_IP, MAX_PASSWORD_LEN,
+    MIN_PASSWORD_LEN, REGISTER_ATTEMPTS_PER_MINUTE_PER_IP,
 };
-use crate::domain::now_ms;
 use crate::domain::secrets::normalize_user_code;
 use crate::domain::settings::{
     ModeChange, ROLE_GRANTEE, classify_mode_change, parse_mode, parse_policy_choice,
+};
+use crate::domain::{clean_label, is_valid_email, is_valid_handle, now_ms};
+use crate::http::handlers::api::friends::{
+    check_friend_request_throttle, load_friends_overview, normalize_handle_input,
 };
 use crate::http::handlers::api::policy;
 use crate::http::handlers::api::sync::{WidenModePayload, managed_sessions, notify_stopped};
 use crate::http::support::{directory_entry, install_commands, notify_device, server_url};
 use crate::relay::hub::{Hub, HubEvent, Signal};
+use crate::store::friends::FriendRequestOutcome;
 use crate::store::settings::MODE_KINDS;
 use crate::store::shares::SessionRow;
 use crate::store::users::{UserRow, UserSettings};
-use crate::store::{activity, devices, logins, settings, shares, users};
+use crate::store::{activity, devices, friends, logins, settings, shares, users};
 
 const CONNECTOR_CATALOG: [(&str, &str); 17] = [
     ("amp", "Amp"),
@@ -194,6 +200,95 @@ pub async fn login(
     Ok(Redirect::intended(dashboard, ()))
 }
 
+/// `GET /register`
+pub async fn show_register() -> Page {
+    inertia::render("Register", ())
+}
+
+#[laravel::input]
+#[validate(anyone)]
+#[derive(Debug)]
+pub struct RegisterForm {
+    #[transform(lowercase)]
+    #[validate(required, max_length(64))]
+    pub handle: String,
+    #[validate(required, max_length(120))]
+    pub name: String,
+    #[transform(lowercase)]
+    #[validate(required, max_length(255))]
+    pub email: String,
+    #[validate(required)]
+    pub password: Password,
+    #[validate(required)]
+    pub password_confirmation: Password,
+}
+
+/// `POST /register`: self-service email + password registration (rate-limited per IP).
+pub async fn register(
+    auth: Auth<UserRow>,
+    form: ValidRequest<RegisterForm>,
+) -> laravel::Result<Redirect> {
+    let ip = form.request().ip();
+    let ip_limit = Limit::per_minute(REGISTER_ATTEMPTS_PER_MINUTE_PER_IP);
+    let ip_key = format!("register:ip:{ip}");
+    if rate_limit::attempt(&ip_key, ip_limit).await?.is_err() {
+        return Err(laravel::abort_with(
+            429,
+            "too many registration attempts; wait a minute and try again",
+        ));
+    }
+
+    let handle = form.handle.trim().to_ascii_lowercase();
+    if !is_valid_handle(&handle) {
+        laravel::validation::invalid!(
+            handle => "Handles use lowercase letters, numbers, '.', '-', and '_'."
+        );
+    }
+    let Some(name) = clean_label(&form.name) else {
+        laravel::validation::invalid!(name => "Enter a display name.");
+    };
+    let email = form.email.trim().to_ascii_lowercase();
+    if !is_valid_email(&email) {
+        laravel::validation::invalid!(email => "Enter a valid email address.");
+    }
+    let password_len = form.password.as_str().chars().count();
+    if password_len < MIN_PASSWORD_LEN {
+        laravel::validation::invalid!(
+            password => "Password must be at least 12 characters."
+        );
+    }
+    if password_len > MAX_PASSWORD_LEN {
+        laravel::validation::invalid!(
+            password => "Password must be 128 characters or fewer."
+        );
+    }
+    if form.password.as_str() != form.password_confirmation.as_str() {
+        laravel::validation::invalid!(
+            password_confirmation => "Passwords do not match."
+        );
+    }
+    if users::find_by_handle(&handle).await?.is_some() {
+        laravel::validation::invalid!(handle => "That handle is already taken.");
+    }
+    if users::find_by_email(&email).await?.is_some() {
+        laravel::validation::invalid!(email => "An account with that email already exists.");
+    }
+
+    let created = match users::create(&handle, &name, &email, form.password.as_str()).await {
+        Ok(user) => user,
+        Err(err) if laravel::db::is_unique_violation(&err) => {
+            if users::find_by_handle(&handle).await?.is_some() {
+                laravel::validation::invalid!(handle => "That handle is already taken.");
+            }
+            laravel::validation::invalid!(email => "An account with that email already exists.");
+        }
+        Err(err) => return Err(err),
+    };
+
+    auth.login(&created).await?;
+    Ok(Redirect::intended(dashboard, ()))
+}
+
 /// `POST /logout`
 pub async fn logout(auth: Auth<UserRow>) -> laravel::Result<Redirect> {
     auth.logout().await?;
@@ -236,19 +331,31 @@ pub async fn dashboard(Authenticated(user): Authenticated<UserRow>) -> laravel::
     ))
 }
 
-/// `GET /people`
+/// `GET /people` (and `GET /friends`): session-connected peers, accepted friends, and yourself
+/// only. Never lists unrelated accounts on the server (P-17/T-53).
 pub async fn people(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
-    let mut participants = Vec::new();
-    let mut includes_self = false;
-    for entry_user in users::search("", crate::domain::limits::DIRECTORY_LIMIT).await? {
-        includes_self |= entry_user.id == user.id;
-        participants.push(directory_entry(&entry_user).await?);
+    let (accepted_friend_ids, incoming_requests, outgoing_requests) =
+        load_friends_overview(user.id).await?;
+    let mut visible_ids = shares::related_user_ids(user.id).await?;
+    visible_ids.extend(accepted_friend_ids.iter().copied());
+    visible_ids.push(user.id);
+    visible_ids.sort_unstable();
+    visible_ids.dedup();
+
+    let users_by_id = users::find_many(&visible_ids).await?;
+    let mut visible_users: Vec<UserRow> = users_by_id.into_values().collect();
+    visible_users.sort_by(|a, b| a.handle.cmp(&b.handle));
+
+    let accepted_set: HashSet<i64> = accepted_friend_ids.into_iter().collect();
+    let mut friend_ids = Vec::new();
+    let mut participants = Vec::with_capacity(visible_users.len());
+    for entry_user in &visible_users {
+        if accepted_set.contains(&entry_user.id) {
+            friend_ids.push(entry_user.public_id.clone());
+        }
+        participants.push(directory_entry(entry_user).await?);
     }
-    // Your own row (with every linked computer) is always listed, even past the directory
-    // limit, so same-account cross-device sessions are visible on `/people`.
-    if !includes_self {
-        participants.push(directory_entry(&user).await?);
-    }
+
     let active: Vec<_> = shares::sessions_for_user(user.id)
         .await?
         .into_iter()
@@ -276,8 +383,101 @@ pub async fn people(Authenticated(user): Authenticated<UserRow>) -> laravel::Res
             shared_sessions_by_peer,
             own_shared_session_count: u32::try_from(active.len()).unwrap_or(u32::MAX),
             server_url: server_url(),
+            friend_ids,
+            incoming_requests,
+            outgoing_requests,
         },
     ))
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+#[derive(Debug)]
+pub struct FriendRequestForm {
+    #[validate(required, max_length(65))]
+    pub handle: String,
+}
+
+/// `POST /friends/request`: send a friend request by exact handle (rate-limited).
+pub async fn send_friend_request(
+    Authenticated(user): Authenticated<UserRow>,
+    form: ValidRequest<FriendRequestForm>,
+) -> laravel::Result<Redirect> {
+    let ip = form.request().ip().to_string();
+    check_friend_request_throttle(user.id, &ip).await?;
+    let handle = normalize_handle_input(&form.handle);
+    if !is_valid_handle(&handle) {
+        laravel::validation::invalid!(
+            handle => "Handles use lowercase letters, numbers, '.', '-', and '_'."
+        );
+    }
+    let Some(target) = users::find_by_handle(&handle).await? else {
+        laravel::validation::invalid!(handle => "No user found with that handle.");
+    };
+    if target.id == user.id {
+        laravel::validation::invalid!(handle => "You cannot add yourself as a friend.");
+    }
+    let status = match friends::send_request(user.id, target.id).await? {
+        FriendRequestOutcome::Sent => format!("Friend request sent to @{}.", target.handle),
+        FriendRequestOutcome::AcceptedMutual => {
+            format!("You and @{} are now friends.", target.handle)
+        }
+        FriendRequestOutcome::AlreadyFriends => {
+            format!("You are already friends with @{}.", target.handle)
+        }
+        FriendRequestOutcome::AlreadyPending => {
+            format!("Friend request to @{} is already pending.", target.handle)
+        }
+    };
+    Ok(Redirect::back().with("status", status))
+}
+
+/// `POST /friends/{handle}/accept`
+pub async fn accept_friend_request(
+    Authenticated(user): Authenticated<UserRow>,
+    Params(raw_handle): Params<String>,
+) -> laravel::Result<Redirect> {
+    let handle = normalize_handle_input(&raw_handle);
+    let Some(other) = users::find_by_handle(&handle).await? else {
+        return Err(laravel::abort_with(404, "friend request not found"));
+    };
+    if !friends::accept(user.id, other.id).await? {
+        return Err(laravel::abort_with(404, "friend request not found"));
+    }
+    Ok(Redirect::back().with(
+        "status",
+        format!("Accepted friend request from @{}.", other.handle),
+    ))
+}
+
+/// `POST /friends/{handle}/decline`
+pub async fn decline_friend_request(
+    Authenticated(user): Authenticated<UserRow>,
+    Params(raw_handle): Params<String>,
+) -> laravel::Result<Redirect> {
+    let handle = normalize_handle_input(&raw_handle);
+    let Some(other) = users::find_by_handle(&handle).await? else {
+        return Err(laravel::abort_with(404, "friend request not found"));
+    };
+    if !friends::decline_or_cancel(user.id, other.id).await? {
+        return Err(laravel::abort_with(404, "friend request not found"));
+    }
+    Ok(Redirect::back().with("status", "Friend request removed."))
+}
+
+/// `POST /friends/{handle}/remove`
+pub async fn remove_friend(
+    Authenticated(user): Authenticated<UserRow>,
+    Params(raw_handle): Params<String>,
+) -> laravel::Result<Redirect> {
+    let handle = normalize_handle_input(&raw_handle);
+    let Some(other) = users::find_by_handle(&handle).await? else {
+        return Err(laravel::abort_with(404, "friend not found"));
+    };
+    if !friends::remove(user.id, other.id).await? {
+        return Err(laravel::abort_with(404, "friend not found"));
+    }
+    Ok(Redirect::back().with("status", format!("Removed @{} from friends.", other.handle)))
 }
 
 /// `GET /sessions`
@@ -458,9 +658,15 @@ pub async fn stop_session(
 /// `GET /activity`
 pub async fn activity_page(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
     let events = activity::recent(user.id, 100).await?;
+    let mut referenced_peer_ids: Vec<String> = events
+        .iter()
+        .filter_map(|event| event.peer.as_ref().map(|p| p.as_str().to_owned()))
+        .collect();
+    referenced_peer_ids.sort();
+    referenced_peer_ids.dedup();
     let mut peer_names = BTreeMap::new();
-    for participant in users::search("", crate::domain::limits::DIRECTORY_LIMIT).await? {
-        peer_names.insert(participant.public_id, participant.name);
+    for (public_id, participant) in users::find_many_by_public_ids(&referenced_peer_ids).await? {
+        peer_names.insert(public_id, participant.name);
     }
     let mut session_titles = BTreeMap::new();
     for session in shares::sessions_for_user(user.id).await? {
@@ -482,11 +688,15 @@ pub async fn devices_page(Authenticated(user): Authenticated<UserRow>) -> larave
     for device in devices::for_user(user.id, true).await? {
         out.push(device.record()?);
     }
-    let mut peers = Vec::new();
-    for entry_user in users::search("", crate::domain::limits::DIRECTORY_LIMIT).await? {
-        if entry_user.id != user.id {
-            peers.push(directory_entry(&entry_user).await?);
-        }
+    let visible_peer_ids = friends::visible_peer_ids(user.id).await?;
+    let mut peer_users: Vec<UserRow> = users::find_many(&visible_peer_ids)
+        .await?
+        .into_values()
+        .collect();
+    peer_users.sort_by(|a, b| a.handle.cmp(&b.handle));
+    let mut peers = Vec::with_capacity(peer_users.len());
+    for entry_user in &peer_users {
+        peers.push(directory_entry(entry_user).await?);
     }
     let active_sessions: Vec<_> = shares::sessions_for_user(user.id)
         .await?
@@ -532,6 +742,26 @@ pub async fn revoke_device(
 #[derive(Debug)]
 pub struct LinkQuery {
     pub code: Option<String>,
+    pub callback: Option<String>,
+    pub state: Option<String>,
+}
+
+fn parse_optional_callback(
+    callback: Option<&str>,
+    state: Option<&str>,
+) -> laravel::Result<Option<ValidatedCallback>> {
+    let callback = callback.map(str::trim).filter(|s| !s.is_empty());
+    let state = state.map(str::trim).filter(|s| !s.is_empty());
+    match (callback, state) {
+        (None, None) => Ok(None),
+        (Some(cb), Some(st)) => validate_loopback_callback(cb, st)
+            .map(Some)
+            .ok_or_else(|| laravel::abort_with(422, "invalid loopback callback or state")),
+        _ => Err(laravel::abort_with(
+            422,
+            "callback and state must both be provided",
+        )),
+    }
 }
 
 async fn check_link_throttle(user_id: i64, ip: &str) -> laravel::Result<()> {
@@ -561,12 +791,15 @@ async fn check_link_throttle(user_id: i64, ip: &str) -> laravel::Result<()> {
     Ok(())
 }
 
-/// `GET /link?code=`: RFC 8628 verification page.
+/// `GET /link?code=&callback=&state=`: device approval page (supports browser localhost callback
+/// and manual RFC 8628 device-code fallback).
 pub async fn link_page(
     Authenticated(user): Authenticated<UserRow>,
     query: Query<LinkQuery>,
     request: Request,
 ) -> laravel::Result<Page> {
+    let validated_callback =
+        parse_optional_callback(query.callback.as_deref(), query.state.as_deref())?;
     if query.code.as_deref().is_some_and(|c| !c.trim().is_empty()) {
         let ip = request.ip().to_string();
         check_link_throttle(user.id, &ip).await?;
@@ -589,6 +822,8 @@ pub async fn link_page(
             device_name: pending.as_ref().map(|login| login.device_name.clone()),
             os: pending.as_ref().map(|login| login.os.clone()),
             safety_number,
+            callback_url: validated_callback.as_ref().map(|cb| cb.url.clone()),
+            callback_state: validated_callback.as_ref().map(|cb| cb.state.clone()),
         },
     ))
 }
@@ -601,13 +836,21 @@ pub struct LinkForm {
     pub code: String,
     #[validate(required)]
     pub decision: String,
+    pub callback: Option<String>,
+    pub state: Option<String>,
 }
 
-/// `POST /link`: approve or deny a device code for the signed-in participant.
+/// `POST /link`: approve or deny a device sign-in for the signed-in participant.
+///
+/// When a validated loopback `callback` + `state` pair is present, redirects the browser to
+/// `http://127.0.0.1:<port>/callback?state=<nonce>&status=approved|denied` (via `inertia::location`
+/// so Inertia visits perform a full-page browser navigation rather than a cross-origin XHR).
 pub async fn link_decide(
     Authenticated(user): Authenticated<UserRow>,
     form: ValidRequest<LinkForm>,
-) -> laravel::Result<Redirect> {
+) -> laravel::Result<Response> {
+    let validated_callback =
+        parse_optional_callback(form.callback.as_deref(), form.state.as_deref())?;
     let ip = form.request().ip().to_string();
     check_link_throttle(user.id, &ip).await?;
     let approve = match form.decision.as_str() {
@@ -624,6 +867,10 @@ pub async fn link_decide(
     if !logins::decide(login.id, user.id, approve).await? {
         laravel::validation::invalid!(code => "That code has expired or was already used.");
     }
+    if let Some(cb) = validated_callback {
+        let status = if approve { "approved" } else { "denied" };
+        return Ok(inertia::location(cb.redirect_url(status))?.into_response());
+    }
     let (target, status) = if approve {
         (
             "/devices?linking=1",
@@ -632,7 +879,7 @@ pub async fn link_decide(
     } else {
         ("/devices", "Request denied.")
     };
-    Ok(Redirect::to(target).with("status", status))
+    Ok(Redirect::to(target).with("status", status).into_response())
 }
 
 /// `GET /install`

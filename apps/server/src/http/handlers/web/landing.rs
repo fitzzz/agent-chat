@@ -164,7 +164,7 @@ pub async fn show(Params(share): Params<String>) -> laravel::Result<Response> {
          <ul id=\"install-commands\" hidden></ul>\n\
          </div>\n\
          <div class=\"step-block\">\n\
-         <p class=\"step-label\">Step 2 · Enter this company server after installing</p>\n\
+         <p class=\"step-label\">Step 2 · Connect to this server after installing</p>\n\
          <div class=\"server-copy-row\">\n\
          <span id=\"server-url-value\" class=\"server-url-field\"></span>\n\
          <button id=\"copy-server\" class=\"button secondary\" type=\"button\">Copy server</button>\n\

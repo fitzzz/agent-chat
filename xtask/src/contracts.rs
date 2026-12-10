@@ -85,6 +85,8 @@ fn generate_ts_contracts() -> String {
         agentchat_server_contract::ServerInfo::decl(&cfg),
         agentchat_server_contract::DeviceRecord::decl(&cfg),
         agentchat_server_contract::DirectoryParticipant::decl(&cfg),
+        agentchat_server_contract::FriendRequestDto::decl(&cfg),
+        agentchat_server_contract::FriendsListResponse::decl(&cfg),
         agentchat_server_contract::SettingRequestKind::decl(&cfg),
         agentchat_server_contract::SettingRequestStatus::decl(&cfg),
         agentchat_server_contract::SettingRequestDto::decl(&cfg),

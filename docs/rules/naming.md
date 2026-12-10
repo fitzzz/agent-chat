@@ -6,7 +6,7 @@ checks: []
 ---
 # Ubiquitous Language & Naming Glossary
 
-**Centralized Working Brand Name:** `agent-chat` (single source of truth in root `brand.toml`, compiled into `agentchat_brand::Brand::CURRENT` and exported to `apps/server/resources/js/brand.ts` via `cargo xtask brand`). Protocol cryptographic domain strings (`b"agentchat/v1"`, ALPN `b"agentchat/lan/1"`) are frozen in `crates/protocol` so rebranding never breaks wire signatures.
+**Centralized Working Brand Name:** `agent-chat` (single source of truth in root `brand.toml`, including `default_server_url`, compiled into `agentchat_brand::Brand::CURRENT` and exported to `apps/server/resources/js/brand.ts` via `cargo xtask brand`). Protocol cryptographic domain strings (`b"agentchat/v1"`, ALPN `b"agentchat/lan/1"`) are frozen in `crates/protocol` so rebranding never breaks wire signatures.
 
 ## Canonical Domain Glossary
 

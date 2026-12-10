@@ -7,8 +7,8 @@ use agentchat_policy::HoldReason;
 use agentchat_protocol::{ActionPolicy, AnsweringMode, Intent};
 use agentchat_viewmodel::{ConnectionState, RiskChip};
 
-/// Shown instead of a teammate name that is missing or looks like a raw identifier.
-pub const UNKNOWN_TEAMMATE: &str = "Someone on your team";
+/// Shown instead of a peer name that is missing or looks like a raw identifier.
+pub const UNKNOWN_TEAMMATE: &str = "Someone";
 /// Shown instead of a session title that is missing or looks like a raw identifier.
 pub const UNTITLED_SESSION: &str = "Untitled session";
 /// Shown instead of a "runs in" label that is missing or looks like a raw identifier.
@@ -290,7 +290,7 @@ pub fn connection_phrase(state: ConnectionState) -> &'static str {
     match state {
         ConnectionState::Connected => "Connected",
         ConnectionState::DirectLan => "Connected on your office network",
-        ConnectionState::RelayOnly => "Connected through your team server",
+        ConnectionState::RelayOnly => "Connected through Agent Chat",
         ConnectionState::Reconnecting => "Reconnecting…",
         ConnectionState::Disconnected => "Offline",
     }

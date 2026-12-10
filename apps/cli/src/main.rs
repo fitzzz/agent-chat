@@ -4,6 +4,7 @@
 //! `agentchatd` over local IPC; approvals require an interactive terminal and a typed
 //! confirmation code.
 
+mod callback;
 mod clients;
 mod commands;
 mod confirm;
@@ -50,7 +51,7 @@ impl std::fmt::Display for CliError {
 #[command(
     name = "agentchat",
     version,
-    about = "Let your teammates' agents talk to yours, safely."
+    about = "Let your agents talk to others' agents, safely."
 )]
 struct Cli {
     /// Daemon endpoint override (defaults to the endpoint agentchatd recorded).
@@ -65,10 +66,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Connect this device to your team server, or configure an MCP client harness.
+    /// Connect this device to Agent Chat, or configure an MCP client harness.
     Setup {
+        /// Relay server URL (defaults to the hosted Agent Chat server).
         #[arg(long)]
         server: Option<String>,
+        /// Do not open a browser automatically; print the sign-in link and code instead.
+        #[arg(long)]
+        no_browser: bool,
         /// Configure an MCP client (`auto`, `agy`, `claude`, `codex`, `opencode`, `cursor`, `zed`, `gemini`).
         #[arg(long)]
         client: Option<String>,
@@ -201,6 +206,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Command::Setup {
             server,
+            no_browser,
             client,
             claude_channel,
             workspace,
@@ -210,6 +216,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             commands::setup(
                 &target()?,
                 server,
+                no_browser,
                 client,
                 clients::ClientSetupOptions {
                     claude_channel,

@@ -1,4 +1,6 @@
+import { router, useForm } from '@inertiajs/react';
 import { useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
 import { Layout } from '../components/Layout';
 import { ArrowRightIcon, ChevronRightIcon, CloseIcon } from '../components/Icons';
 import { formatOsLabel, initials, isOnlineTimestamp } from '../shared';
@@ -20,14 +22,15 @@ function devicesLine(devices: DeviceRecord[]): string {
 
 export default function People(props: PeoplePage) {
   const [selected, setSelected] = useState<DirectoryParticipant | null>(null);
-  const [inviteOpen, setInviteOpen] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const addForm = useForm({ handle: '' });
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setSelected(null);
-        setInviteOpen(false);
+        setAddOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -46,7 +49,24 @@ export default function People(props: PeoplePage) {
     }
   };
 
-  // Show current user first, then alphabetical by display name (matching Opus Team directory).
+  const submitAddFriend = (event: FormEvent) => {
+    event.preventDefault();
+    addForm.post('/friends/request', {
+      preserveScroll: true,
+      onSuccess: () => {
+        addForm.reset();
+        setAddOpen(false);
+      },
+    });
+  };
+
+  const friendIds = new Set(props.friend_ids ?? []);
+  const incomingRequests = props.incoming_requests ?? [];
+  const outgoingRequests = props.outgoing_requests ?? [];
+  const outgoingHandles = new Set(outgoingRequests.map((r) => r.handle));
+  const incomingHandles = new Set(incomingRequests.map((r) => r.handle));
+
+  // Show current user first, then alphabetical by display name.
   const sorted = [...props.participants].sort((a, b) => {
     const aSelf = a.handle === props.current_user_handle ? 1 : 0;
     const bSelf = b.handle === props.current_user_handle ? 1 : 0;
@@ -56,29 +76,99 @@ export default function People(props: PeoplePage) {
 
   const sharedByPeer = props.shared_sessions_by_peer ?? {};
 
+  const requestFriend = (handle: string) => {
+    router.post('/friends/request', { handle }, { preserveScroll: true });
+  };
+
+  const acceptFriend = (handle: string) => {
+    router.post(`/friends/${encodeURIComponent(handle)}/accept`, {}, { preserveScroll: true });
+  };
+
+  const declineFriend = (handle: string) => {
+    router.post(`/friends/${encodeURIComponent(handle)}/decline`, {}, { preserveScroll: true });
+  };
+
+  const removeFriend = (handle: string) => {
+    router.post(
+      `/friends/${encodeURIComponent(handle)}/remove`,
+      {},
+      {
+        preserveScroll: true,
+        onSuccess: () => setSelected(null),
+      },
+    );
+  };
+
   return (
     <Layout
-      title="Team directory"
-      subtitle="People signed in to your team server."
+      title="Friends"
+      subtitle="People you added as friends or share an active session with."
       action={
         <button
           type="button"
           className="btn"
           onClick={() => {
             setSelected(null);
-            setInviteOpen(true);
+            setAddOpen(true);
           }}
         >
-          <span>Invite teammate</span>
+          <span>Add friend</span>
           <ArrowRightIcon />
         </button>
       }
     >
+      {incomingRequests.length > 0 && (
+        <section style={{ marginBottom: 24 }} aria-label="Incoming friend requests">
+          <p className="micro" style={{ marginBottom: 10 }}>
+            Friend requests
+          </p>
+          <div className="data-table-wrap">
+            <table className="data-table">
+              <tbody>
+                {incomingRequests.map((req) => (
+                  <tr key={req.id}>
+                    <td>
+                      <span className="cell-person">
+                        <span className="avatar" aria-hidden="true">
+                          {initials(req.display_name)}
+                        </span>
+                        <span className="peer-conn-name">
+                          <span>{req.display_name}</span>
+                          <span className="peer-conn-sub">@{req.handle}</span>
+                        </span>
+                      </span>
+                    </td>
+                    <td className="col-fit">
+                      <div className="btn-row">
+                        <button
+                          type="button"
+                          className="btn small"
+                          onClick={() => acceptFriend(req.handle)}
+                        >
+                          Accept
+                        </button>
+                        <button
+                          type="button"
+                          className="btn small secondary"
+                          onClick={() => declineFriend(req.handle)}
+                        >
+                          Decline
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
       <div className="data-table-wrap">
         <table className="data-table">
           <thead>
             <tr>
-              <th>Teammate</th>
+              <th>Person</th>
               <th>Shared sessions</th>
               <th className="col-fit">Status</th>
               <th className="col-fit" aria-label="Details" />
@@ -87,8 +177,7 @@ export default function People(props: PeoplePage) {
           <tbody>
             {sorted.map((person) => {
               const isSelf = person.handle === props.current_user_handle;
-              // With 2+ linked computers your own row lists each one, so sessions shared between
-              // your own computers have a clear home on this page.
+              const isFriend = friendIds.has(person.id);
               const showOwnDevices = isSelf && person.devices.length >= 2;
               const sharedList = sharedByPeer[person.id] ?? [];
               const sharedLabel = isSelf
@@ -103,13 +192,13 @@ export default function People(props: PeoplePage) {
                   className={`clickable${selected?.id === person.id ? ' selected' : ''}`}
                   tabIndex={0}
                   onClick={() => {
-                    setInviteOpen(false);
+                    setAddOpen(false);
                     setSelected(person);
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      setInviteOpen(false);
+                      setAddOpen(false);
                       setSelected(person);
                     }
                   }}
@@ -126,6 +215,8 @@ export default function People(props: PeoplePage) {
                         )}
                       </span>
                       {isSelf && <span className="pill pill-you">You</span>}
+                      {!isSelf && isFriend && <span className="pill">Friend</span>}
+                      {!isSelf && !isFriend && <span className="pill">Session</span>}
                     </span>
                   </td>
                   <td className={isNone ? 'muted' : undefined}>{sharedLabel}</td>
@@ -147,6 +238,44 @@ export default function People(props: PeoplePage) {
         </table>
       </div>
 
+      {outgoingRequests.length > 0 && (
+        <section style={{ marginTop: 24 }} aria-label="Pending outgoing friend requests">
+          <p className="micro" style={{ marginBottom: 10 }}>
+            Pending sent requests
+          </p>
+          <div className="data-table-wrap">
+            <table className="data-table">
+              <tbody>
+                {outgoingRequests.map((req) => (
+                  <tr key={req.id}>
+                    <td>
+                      <span className="cell-person">
+                        <span className="avatar" aria-hidden="true">
+                          {initials(req.display_name)}
+                        </span>
+                        <span className="peer-conn-name">
+                          <span>{req.display_name}</span>
+                          <span className="peer-conn-sub">@{req.handle}</span>
+                        </span>
+                      </span>
+                    </td>
+                    <td className="col-fit">
+                      <button
+                        type="button"
+                        className="btn small secondary"
+                        onClick={() => declineFriend(req.handle)}
+                      >
+                        Cancel
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
       {selected && (
         <div
           className="drawer-scrim"
@@ -157,11 +286,17 @@ export default function People(props: PeoplePage) {
         >
           <aside className="drawer-panel" role="dialog" aria-label={selected.display_name}>
             <div className="drawer-top">
-              <span className="micro">Teammate</span>
+              <span className="micro">
+                {selected.handle === props.current_user_handle
+                  ? 'You'
+                  : friendIds.has(selected.id)
+                    ? 'Friend'
+                    : 'Session participant'}
+              </span>
               <button
                 type="button"
                 className="drawer-close"
-                aria-label="Close teammate details"
+                aria-label="Close person details"
                 onClick={() => setSelected(null)}
               >
                 <CloseIcon />
@@ -229,38 +364,102 @@ export default function People(props: PeoplePage) {
                 </div>
               )}
             </section>
+
+            {selected.handle !== props.current_user_handle && (
+              <section className="drawer-section">
+                <span className="micro">Friendship</span>
+                {friendIds.has(selected.id) ? (
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    onClick={() => removeFriend(selected.handle)}
+                  >
+                    Remove friend
+                  </button>
+                ) : incomingHandles.has(selected.handle) ? (
+                  <div className="btn-row">
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => acceptFriend(selected.handle)}
+                    >
+                      Accept friend request
+                    </button>
+                    <button
+                      type="button"
+                      className="btn secondary"
+                      onClick={() => declineFriend(selected.handle)}
+                    >
+                      Decline
+                    </button>
+                  </div>
+                ) : outgoingHandles.has(selected.handle) ? (
+                  <p className="muted">Friend request sent. Waiting for @{selected.handle} to accept.</p>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => requestFriend(selected.handle)}
+                  >
+                    Add friend
+                  </button>
+                )}
+              </section>
+            )}
           </aside>
         </div>
       )}
 
-      {inviteOpen && (
+      {addOpen && (
         <div
           className="drawer-scrim"
           role="presentation"
           onClick={(event) => {
-            if (event.target === event.currentTarget) setInviteOpen(false);
+            if (event.target === event.currentTarget) setAddOpen(false);
           }}
         >
-          <aside className="drawer-panel" role="dialog" aria-label="Invite teammate">
+          <aside className="drawer-panel" role="dialog" aria-label="Add friend">
             <div className="drawer-top">
-              <span className="micro">Invite teammate</span>
+              <span className="micro">Add friend</span>
               <button
                 type="button"
                 className="drawer-close"
-                aria-label="Close invite panel"
-                onClick={() => setInviteOpen(false)}
+                aria-label="Close add friend panel"
+                onClick={() => setAddOpen(false)}
               >
                 <CloseIcon />
               </button>
             </div>
 
-            <h2 className="drawer-title">Add someone to this server</h2>
+            <h2 className="drawer-title">Add someone by handle</h2>
             <p className="muted">
-              Send your teammate the install link below. Once they install the local app and sign in to this team server, you can share any agent session with them directly from chat.
+              Enter their exact Agent Chat handle to send a friend request. People only see each other when they are friends or share an active session.
             </p>
 
+            <form className="drawer-section" onSubmit={submitAddFriend}>
+              <label className="field-label">
+                <span>Handle</span>
+                <input
+                  className="text-input"
+                  value={addForm.data.handle}
+                  onChange={(e) => addForm.setData('handle', e.target.value)}
+                  placeholder="lum"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                />
+              </label>
+              {addForm.errors.handle && <p className="error-text">{addForm.errors.handle}</p>}
+              <button type="submit" className="btn" disabled={addForm.processing}>
+                <span>Send friend request</span>
+                <ArrowRightIcon />
+              </button>
+            </form>
+
             <section className="drawer-section">
-              <span className="micro">Install link</span>
+              <span className="micro">Not on Agent Chat yet?</span>
+              <p className="muted">
+                Share the install link below so they can install the local app and create an account.
+              </p>
               <div className="server-readonly-row">
                 <div className="server-readonly-box">{installUrl}</div>
                 <button type="button" className="btn secondary" onClick={copyInviteLink}>
