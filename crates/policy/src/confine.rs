@@ -114,8 +114,14 @@ pub mod reasons {
     pub const UNKNOWN_AGENTCHAT_TOOL: &str = "Unknown Agent Chat tool during a peer turn.";
 }
 
-const AGENTCHAT_MCP_PREFIXES: &[&str] =
-    &["mcp__agentchat__", "mcp__agent-chat__", "mcp__agent_chat__"];
+const AGENTCHAT_MCP_PREFIXES: &[&str] = &[
+    "mcp__agentchat__",
+    "mcp__agent-chat__",
+    "mcp__agent_chat__",
+    "mcp_agentchat_",
+    "mcp_agent-chat_",
+    "mcp_agent_chat_",
+];
 
 const CLAUDE_READ_TOOLS: &[&str] = &[
     "Read",
@@ -175,6 +181,7 @@ const PATH_KEYS: &[&str] = &[
     "file_path",
     "filePath",
     "path",
+    "Path",
     "notebook_path",
     "AbsolutePath",
     "TargetFile",
@@ -364,6 +371,69 @@ fn value_to_text(v: &Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Extracts `(tool_name, tool_input)` from a `PreToolUse` payload across Antigravity
+/// (`toolCall.{name,args}` including `call_mcp_tool` dispatch), Claude Code (`tool_name` /
+/// `tool_input`), and Codex (`tool_name` / `tool_input`).
+#[must_use]
+pub fn extract_hook_tool(payload: &Value) -> (String, Value) {
+    let raw_name = payload
+        .get("toolCall")
+        .and_then(|tc| tc.get("name"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            ["tool_name", "toolName", "tool", "name"]
+                .iter()
+                .find_map(|k| payload.get(*k).and_then(Value::as_str))
+        })
+        .unwrap_or_default()
+        .to_string();
+    let raw_input = payload
+        .get("toolCall")
+        .and_then(|tc| {
+            tc.get("args")
+                .or_else(|| tc.get("arguments"))
+                .or_else(|| tc.get("input"))
+        })
+        .or_else(|| {
+            [
+                "tool_input",
+                "toolInput",
+                "input",
+                "arguments",
+                "args",
+                "parameters",
+            ]
+            .iter()
+            .find_map(|k| payload.get(*k))
+        })
+        .cloned()
+        .unwrap_or(Value::Null);
+    // Antigravity lazy MCP calls wrap Agent Chat tools in `call_mcp_tool`.
+    if raw_name == "call_mcp_tool"
+        && let Some(obj) = raw_input.as_object()
+        && let Some(server) = obj
+            .get("ServerName")
+            .or_else(|| obj.get("server_name"))
+            .and_then(Value::as_str)
+        && matches!(
+            server.trim().to_ascii_lowercase().as_str(),
+            "agent-chat" | "agentchat" | "agent_chat"
+        )
+        && let Some(tool) = obj
+            .get("ToolName")
+            .or_else(|| obj.get("tool_name"))
+            .and_then(Value::as_str)
+    {
+        let args = obj
+            .get("Arguments")
+            .or_else(|| obj.get("arguments"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        return (format!("mcp__agent-chat__{tool}"), args);
+    }
+    (raw_name, raw_input)
 }
 
 /// Shell command text carried by a tool input (`command` may be a string or an argv array).
@@ -595,6 +665,78 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn extracts_antigravity_nested_tool_call_and_mcp_reply() {
+        let reply_payload = json!({
+            "toolCall": {
+                "id": "toolu_1",
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agent-chat",
+                    "ToolName": "reply",
+                    "Arguments": { "ticket": "tk_1", "answer": "hi" }
+                }
+            }
+        });
+        let (name, input) = extract_hook_tool(&reply_payload);
+        assert_eq!(name, "mcp__agent-chat__reply");
+        assert_eq!(input["ticket"], "tk_1");
+        assert_eq!(
+            evaluate_tool(
+                HarnessKind::Agy,
+                ConfinePhase::Answering,
+                ConfineCapability::ReadOnly,
+                &name,
+                &input,
+                false,
+                true,
+            ),
+            ConfineVerdict::Allow
+        );
+
+        let read_payload = json!({
+            "toolCall": {
+                "name": "read_file",
+                "args": { "Path": "src/main.rs" }
+            }
+        });
+        let (rname, rinput) = extract_hook_tool(&read_payload);
+        assert_eq!(rname, "read_file");
+        assert_eq!(tool_paths(&rinput), vec!["src/main.rs"]);
+        assert_eq!(
+            evaluate_tool(
+                HarnessKind::Agy,
+                ConfinePhase::Answering,
+                ConfineCapability::ReadOnly,
+                &rname,
+                &rinput,
+                false,
+                true,
+            ),
+            ConfineVerdict::Allow
+        );
+
+        let cmd_payload = json!({
+            "toolCall": {
+                "name": "run_command",
+                "args": { "CommandLine": "cargo test" }
+            }
+        });
+        let (cname, cinput) = extract_hook_tool(&cmd_payload);
+        assert!(matches!(
+            evaluate_tool(
+                HarnessKind::Agy,
+                ConfinePhase::Answering,
+                ConfineCapability::ReadOnly,
+                &cname,
+                &cinput,
+                false,
+                true,
+            ),
+            ConfineVerdict::NeedsOwnerApproval(p) if p.verb == "run"
+        ));
+    }
 
     const ALL: [HarnessKind; 3] = [HarnessKind::Agy, HarnessKind::Claude, HarnessKind::Codex];
 

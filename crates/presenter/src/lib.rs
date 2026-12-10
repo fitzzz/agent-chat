@@ -555,19 +555,21 @@ fn card_choices(card: &ApprovalCard) -> Vec<(&'static str, ActionStyle, Binding)
     match card.intent {
         Intent::Ask => {
             choices.push((
-                copy::CHOICE_SHARED_FILES,
+                copy::CHOICE_PASS_TO_SESSION,
                 first_style,
-                decide(card, OwnerDecision::ApproveSharedFiles, None),
+                decide(card, OwnerDecision::ApproveLive, None),
             ));
+            if card.why_held != agentchat_policy::HoldReason::NeedsPrivateContext {
+                choices.push((
+                    copy::CHOICE_SHARED_FILES,
+                    ActionStyle::Secondary,
+                    decide(card, OwnerDecision::ApproveSharedFiles, None),
+                ));
+            }
             choices.push((
                 copy::CHOICE_SIDE_HELPER,
                 ActionStyle::Secondary,
                 decide(card, OwnerDecision::ApproveSideHelper, None),
-            ));
-            choices.push((
-                copy::CHOICE_PASS_TO_SESSION,
-                ActionStyle::Secondary,
-                decide(card, OwnerDecision::ApproveLive, None),
             ));
         }
         Intent::Inform => choices.push((
@@ -785,8 +787,8 @@ mod tests {
         };
         assert!(p.resolve_token(&other).is_none());
         let mut forged = tray(&p).waiting[0].choices[0].token.0.clone();
-        forged.pop();
-        forged.push('0');
+        let last = forged.pop().unwrap_or('0');
+        forged.push(if last == '0' { '1' } else { '0' });
         assert!(p.resolve_token(&ActionToken(forged)).is_none());
         assert!(p.resolve_token(&ActionToken("garbage".into())).is_none());
     }

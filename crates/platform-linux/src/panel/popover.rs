@@ -1,7 +1,7 @@
-//! `TrayPopoverWindow`: the 360 px panel a left click on the tray icon toggles, pinned top-right
-//! inside a transparent full-monitor `Layer::Overlay` click-catcher (`KeyboardMode::Exclusive`
-//! while visible). Escape, clicking the tray icon, or clicking outside the card closes it — never
-//! pointer hover under Hyprland `follow_mouse`.
+//! `TrayPopoverWindow`: the 360 px panel a left click on the tray icon toggles, anchored top-right
+//! directly below the bar (`Layer::Overlay`, `KeyboardMode::OnDemand`). Clicking the tray icon,
+//! the close button, or pressing Escape closes it; it never grabs exclusive screen input and never
+//! auto-hides on pointer hover under Hyprland `follow_mouse`.
 //!
 //! Sections: header with the sharing switch, the live-turn strip, Law L8 setting confirmations,
 //! requests that need you (full inline cards), shared sessions with the two dials, quick
@@ -18,9 +18,7 @@ use gtk4::prelude::*;
 use gtk4::{Align, Orientation, PolicyType, gdk, glib};
 
 use super::copy;
-use super::model::{
-    self, ButtonKind, MARGIN_RIGHT, MARGIN_TOP, POPOVER_WIDTH, PopoverModel, SessionModel,
-};
+use super::model::{self, ButtonKind, FocusMode, POPOVER_WIDTH, PopoverModel, SessionModel};
 use super::ui::{PanelUi, Surface};
 use super::widgets::{self, CardState};
 
@@ -42,7 +40,6 @@ pub struct TrayPopover {
     window: gtk4::Window,
     body: gtk4::Box,
     connect_note: gtk4::Label,
-    layer_shell: bool,
     expanded: RefCell<BTreeSet<String>>,
     replying: RefCell<BTreeSet<HoldId>>,
     copied: RefCell<Option<String>>,
@@ -59,8 +56,13 @@ impl std::fmt::Debug for TrayPopover {
 
 impl TrayPopover {
     pub fn new(product: &str, layer_shell: bool) -> Self {
-        let window =
-            widgets::popover_window(product, "agentchat-popover", POPOVER_WIDTH, layer_shell);
+        let window = widgets::panel_window(
+            product,
+            "agentchat-popover",
+            POPOVER_WIDTH,
+            FocusMode::OnDemand,
+            layer_shell,
+        );
 
         let surface = gtk4::Box::new(Orientation::Vertical, 0);
         surface.add_css_class("panel-surface");
@@ -138,35 +140,7 @@ impl TrayPopover {
         footer.append(&quit);
         surface.append(&footer);
 
-        if layer_shell {
-            let backdrop = gtk4::Box::new(Orientation::Vertical, 0);
-            backdrop.add_css_class("panel-backdrop");
-            backdrop.set_hexpand(true);
-            backdrop.set_vexpand(true);
-            surface.set_halign(Align::End);
-            surface.set_valign(Align::Start);
-            surface.set_margin_top(MARGIN_TOP);
-            surface.set_margin_end(MARGIN_RIGHT);
-            backdrop.append(&surface);
-            let click = gtk4::GestureClick::new();
-            click.set_button(0);
-            let backdrop_ref = backdrop.clone();
-            click.connect_pressed(move |_, _, x, y| {
-                if backdrop_ref
-                    .pick(x, y, gtk4::PickFlags::DEFAULT)
-                    .is_none_or(|w| w == backdrop_ref)
-                {
-                    super::ui::with(|u| {
-                        u.popover.auto_hidden_at.set(glib::monotonic_time());
-                        u.popover.hide(u, true);
-                    });
-                }
-            });
-            backdrop.add_controller(click);
-            window.set_child(Some(&backdrop));
-        } else {
-            window.set_child(Some(&surface));
-        }
+        window.set_child(Some(&surface));
 
         let keys = gtk4::EventControllerKey::new();
         keys.connect_key_pressed(|_, key, _, _| {
@@ -189,7 +163,6 @@ impl TrayPopover {
             window,
             body,
             connect_note,
-            layer_shell,
             expanded: RefCell::new(BTreeSet::new()),
             replying: RefCell::new(BTreeSet::new()),
             copied: RefCell::new(None),
@@ -217,7 +190,6 @@ impl TrayPopover {
         if !self.is_visible() {
             self.had_focus.set(false);
             self.connect_note.set_visible(false);
-            widgets::set_popover_keyboard(&self.window, true, self.layer_shell);
             self.window.present();
             gtk4::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk4::Widget>);
             ui.popover_visibility_changed();
@@ -229,7 +201,6 @@ impl TrayPopover {
         if !self.is_visible() {
             return;
         }
-        widgets::set_popover_keyboard(&self.window, false, self.layer_shell);
         self.window.set_visible(false);
         self.replying.borrow_mut().clear();
         *self.copied.borrow_mut() = None;
@@ -411,6 +382,12 @@ fn header(model: &PopoverModel) -> gtk4::Box {
     });
     switch_box.append(&switch);
     header.append(&switch_box);
+    let close = widgets::button("×", ButtonKind::Subtle);
+    close.add_css_class("panel-close");
+    close.set_tooltip_text(Some("Close"));
+    close.set_valign(Align::Center);
+    close.connect_clicked(|_| super::ui::with(|u| u.popover.hide(u, true)));
+    header.append(&close);
     header
 }
 

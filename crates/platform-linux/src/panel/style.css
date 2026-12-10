@@ -11,10 +11,6 @@ window.agentchat-panel {
   color: #111111;
 }
 
-.panel-backdrop {
-  background: transparent;
-}
-
 .panel-surface {
   background-color: #FFFFFF;
   border: 1px solid #E5E5E5;
@@ -188,6 +184,16 @@ button.link {
   border: none;
   color: #555555;
   padding: 4px 6px;
+}
+
+button.panel-close {
+  border-radius: 999px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  font-size: 15px;
+  font-weight: 500;
+  color: #555555;
 }
 
 entry {

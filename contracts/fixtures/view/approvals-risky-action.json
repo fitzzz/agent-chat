@@ -14,19 +14,19 @@
         "text": "How does the retry backoff in the payout worker decide when to give up?",
         "choices": [
           {
-            "label": "Answer from shared files",
+            "label": "Pass to my session",
             "style": "primary",
+            "token": "v1.6.4c5b436a5aed72f24804569d52417b37"
+          },
+          {
+            "label": "Answer from shared files",
+            "style": "secondary",
             "token": "v1.6.a912e4e6a50538fe67712b5868e7110e"
           },
           {
             "label": "Let a read-only helper answer",
             "style": "secondary",
             "token": "v1.6.561989c72eb1a98b3988403c0261efb8"
-          },
-          {
-            "label": "Pass to my session",
-            "style": "secondary",
-            "token": "v1.6.4c5b436a5aed72f24804569d52417b37"
           },
           {
             "label": "Decline",

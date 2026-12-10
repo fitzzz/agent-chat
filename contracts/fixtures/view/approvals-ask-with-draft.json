@@ -20,6 +20,11 @@
             "token": "v1.5.80a19b4afe4f78687e6f320f58942479"
           },
           {
+            "label": "Pass to my session",
+            "style": "secondary",
+            "token": "v1.5.128acdc1abd52e668b5533381de91b21"
+          },
+          {
             "label": "Answer from shared files",
             "style": "secondary",
             "token": "v1.5.8b002779f70619e59405174fb06bb1cc"
@@ -28,11 +33,6 @@
             "label": "Let a read-only helper answer",
             "style": "secondary",
             "token": "v1.5.63af037f45f3e267be0bf84e1070741b"
-          },
-          {
-            "label": "Pass to my session",
-            "style": "secondary",
-            "token": "v1.5.128acdc1abd52e668b5533381de91b21"
           },
           {
             "label": "Decline",

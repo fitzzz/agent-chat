@@ -580,16 +580,8 @@ fn unreachable_output(
     now_ms: u64,
 ) -> Value {
     if event == HookEvent::PreToolUse {
-        let tool = ["tool_name", "toolName", "tool"]
-            .iter()
-            .find_map(|k| payload.get(*k).and_then(Value::as_str))
-            .unwrap_or_default();
-        let input = ["tool_input", "toolInput", "input", "arguments"]
-            .iter()
-            .find_map(|k| payload.get(*k))
-            .cloned()
-            .unwrap_or(Value::Null);
-        if let Some(reason) = marker_denies(marker_dirs, tool, &input, payload, now_ms) {
+        let (tool, input) = agentchat_policy::confine::extract_hook_tool(payload);
+        if let Some(reason) = marker_denies(marker_dirs, &tool, &input, payload, now_ms) {
             return verified_output(
                 harness,
                 event,

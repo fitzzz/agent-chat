@@ -100,10 +100,10 @@ resolves clicks to `PanelEvent`s; `panel::copy` holds the chrome copy. Models ca
 resolves the token for its choice from the latest card at click time, so snapshot churn never rebuilds
 an open surface or drops a half-typed reply.
 
-- **`TrayPopoverWindow`** (360 px card pinned top-right with 6/12 margins inside a full-monitor
-  transparent `Layer::Overlay` click-catcher, `KeyboardMode::Exclusive` while visible; Escape,
-  clicking the tray icon, or clicking outside the card closes it and emits `PopoverClosed` without
-  `follow_mouse` hover dismissal):
+- **`TrayPopoverWindow`** (360 px, `Layer::Overlay`, anchored `Top`+`Right`, margins 6/12,
+  `KeyboardMode::OnDemand`; clicking the tray icon, the header close button, or pressing Escape
+  closes it and emits `PopoverClosed`, without blocking clicks on the rest of the desktop or
+  dismissing on `follow_mouse` hover):
   1. Header: product name, calm status (`Ready`, `Answering…`, `Paused`, `Offline`, or the presenter
      headline when something needs you), and a `Sharing` switch (`SetPaused`).
   2. Live-turn strip (`view.active_turn`): `Answering <peer> · Read-only` (or `· Can make changes`)

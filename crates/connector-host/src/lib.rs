@@ -1208,7 +1208,8 @@ impl Endpoints for ConnectorHost {
         let pid = peer?;
         let anchor =
             mcp::resolve_anchor(self.env.processes.as_ref(), pid, shim, self.self_process)?;
-        let anchor_changed = self.mcp.register_anchor(anchor.clone());
+        let explicit_cwd = shim.cwd.as_ref().is_some_and(|s| !s.is_empty());
+        let anchor_changed = self.mcp.register_anchor(anchor.clone(), explicit_cwd);
         if anchor_changed || read(&self.graph).is_empty() {
             self.refresh().await;
         }

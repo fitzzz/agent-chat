@@ -350,6 +350,35 @@ async fn kernel_pid_mcp_binding_and_built_in_mcp_anchoring() {
         &["agentchat-mcp"],
         &[],
     );
+    // Harness hook invocation (`agy` -> `sh -c` -> `agentchat hook agy PreToolUse`) MUST bind to
+    // the exact same EndpointId as `agentchat-mcp` (never to `agentchat`'s own ephemeral PID!).
+    proc(
+        &t.processes,
+        903,
+        Some(900),
+        9030,
+        "sh",
+        &[
+            "sh",
+            "-c",
+            "/home/user/.local/bin/agentchat hook agy PreToolUse",
+        ],
+        &[],
+    );
+    proc(
+        &t.processes,
+        904,
+        Some(903),
+        9040,
+        "agentchat",
+        &[
+            "/home/user/.local/bin/agentchat",
+            "hook",
+            "agy",
+            "PreToolUse",
+        ],
+        &[],
+    );
     // Daemon process (pid 50) and a descendant shim (pid 51) — MUST be refused (Law L9).
     proc(
         &t.processes,
@@ -402,6 +431,12 @@ async fn kernel_pid_mcp_binding_and_built_in_mcp_anchoring() {
     // `/mcp` reload spawns a new shim (902) under the SAME `agy` parent (900) -> identical EndpointId!
     let agy_reloaded = host.bind_client(Some(Pid(902)), &shim).await.unwrap();
     assert_eq!(agy_reloaded, agy_ep);
+    // `agentchat hook agy PreToolUse` (904) via `sh -c` (903) under `agy` (900) -> identical EndpointId!
+    let agy_hook = host
+        .bind_client(Some(Pid(904)), &ShimContext::default())
+        .await
+        .unwrap();
+    assert_eq!(agy_hook, agy_ep);
 
     let listed = host.list().await;
     let b = listed.iter().find(|e| e.id == agy_ep).unwrap();

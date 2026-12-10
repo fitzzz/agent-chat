@@ -152,7 +152,27 @@ fn is_host_or_init(proc: &ProcessInfo) -> bool {
     )
 }
 
-fn is_shim_or_wrapper(proc: &ProcessInfo) -> bool {
+fn is_own_binary(proc: &ProcessInfo) -> bool {
+    let name_matches = |raw: &str| {
+        matches!(
+            raw.trim()
+                .trim_end_matches(".exe")
+                .to_ascii_lowercase()
+                .as_str(),
+            "agentchat" | "agentchat-mcp"
+        )
+    };
+    if name_matches(&proc.name) {
+        return true;
+    }
+    proc.exe
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(name_matches)
+}
+
+fn is_shell_binary(proc: &ProcessInfo) -> bool {
     let lower = proc
         .name
         .trim()
@@ -160,26 +180,31 @@ fn is_shim_or_wrapper(proc: &ProcessInfo) -> bool {
         .to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "agentchat-mcp"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "fish"
-            | "dash"
-            | "cmd"
-            | "pwsh"
-            | "powershell"
-            | "mise"
-            | "node"
-            | "npx"
-            | "uvx"
-            | "env"
-            | "timeout"
-            | "stdbuf"
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "cmd" | "pwsh" | "powershell"
+    )
+}
+
+fn is_shim_or_wrapper(proc: &ProcessInfo) -> bool {
+    if is_own_binary(proc) || is_shell_binary(proc) {
+        return true;
+    }
+    let lower = proc
+        .name
+        .trim()
+        .trim_end_matches(".exe")
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "mise" | "node" | "npx" | "uvx" | "env" | "timeout" | "stdbuf"
     )
 }
 
 fn label_of_proc(proc: &ProcessInfo) -> Option<&'static str> {
+    // Never mistake our own CLI/MCP shim (`agentchat hook agy ...`) or a shell command string
+    // (`sh -c "... agentchat hook agy ..."`) for the parent agent process.
+    if is_own_binary(proc) || is_shell_binary(proc) {
+        return None;
+    }
     if let Some(label) = known_agent_label(&proc.name) {
         return Some(label);
     }
@@ -278,6 +303,14 @@ pub(crate) fn resolve_anchor(
         .as_ref()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .or_else(|| {
+            // Prefer the non-wrapper agent's cwd so hooks launched from `~/.gemini/config` never
+            // clobber the session's workspace cwd or title.
+            ancestry
+                .iter()
+                .find(|p| !is_shim_or_wrapper(p))
+                .and_then(|p| p.cwd.clone())
+        })
         .or_else(|| ancestry.iter().find_map(|p| p.cwd.clone()));
     let cwd = raw_cwd.as_deref().map(canonical_or_raw);
 
@@ -439,8 +472,17 @@ impl McpSessionConnector {
     }
 
     /// Registers or refreshes an anchor. Returns `true` if the set of anchors changed.
-    pub(crate) fn register_anchor(&self, anchor: McpAnchor) -> bool {
+    /// When `explicit_cwd` is `false` (for example a transient `agentchat hook` invocation with
+    /// no explicit `ShimContext.cwd`), an already-known session's `cwd` and `title` are preserved.
+    pub(crate) fn register_anchor(&self, mut anchor: McpAnchor, explicit_cwd: bool) -> bool {
         let mut guard = self.lock();
+        if let Some(existing) = guard.get(&anchor.native_id)
+            && !explicit_cwd
+            && existing.cwd.is_some()
+        {
+            anchor.cwd = existing.cwd.clone();
+            anchor.title = existing.title.clone();
+        }
         let prev = guard.insert(anchor.native_id.clone(), anchor.clone());
         prev.as_ref() != Some(&anchor)
     }

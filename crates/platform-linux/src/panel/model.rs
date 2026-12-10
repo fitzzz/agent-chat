@@ -174,7 +174,7 @@ fn sender_line(card: &ApprovalCard) -> String {
         .peer_device
         .as_deref()
         .map(|d| clean_text(d, 60))
-        .filter(|d| !d.is_empty())
+        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(&from))
     {
         Some(device) => format!("{from} · {device}"),
         None => from,
@@ -209,13 +209,13 @@ pub fn card_model(card: &ApprovalCard, layout: CardLayout) -> CardModel {
             )
         }
     };
-    let cautions = (!card.risk_chips.is_empty()).then(|| {
-        card.risk_chips
-            .iter()
-            .map(|c| clean_text(&c.label, 60))
-            .collect::<Vec<_>>()
-            .join(" · ")
-    });
+    let visible_chips: Vec<String> = card
+        .risk_chips
+        .iter()
+        .map(|c| clean_text(&c.label, 60))
+        .filter(|label| !label.is_empty() && !label.starts_with("confirm code "))
+        .collect();
+    let cautions = (!visible_chips.is_empty()).then(|| visible_chips.join(" · "));
 
     let mut buttons = Vec::new();
     let mut decline = None;

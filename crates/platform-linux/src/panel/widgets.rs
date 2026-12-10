@@ -43,45 +43,6 @@ pub fn panel_window(
     window
 }
 
-/// Full-monitor transparent click-catcher overlay for the tray popover on `wlr-layer-shell`
-/// (starts below the top bar's reserved zone so clicking the tray icon still toggles, while
-/// clicking anywhere outside the card dismisses without Hyprland `follow_mouse` stealing focus on
-/// hover). Falls back to a plain floating window when layer-shell is unavailable.
-pub fn popover_window(title: &str, namespace: &str, width: i32, layer_shell: bool) -> gtk4::Window {
-    let window = gtk4::Window::new();
-    window.add_css_class(WINDOW_CLASS);
-    window.set_title(Some(title));
-    window.set_decorated(false);
-    window.set_resizable(false);
-    if layer_shell {
-        window.init_layer_shell();
-        window.set_layer(Layer::Overlay);
-        window.set_namespace(Some(namespace));
-        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
-            window.set_anchor(edge, true);
-            window.set_margin(edge, 0);
-        }
-        window.set_exclusive_zone(0);
-        window.set_keyboard_mode(KeyboardMode::None);
-    } else {
-        window.set_default_size(width, -1);
-    }
-    window
-}
-
-/// Switches a layer-shell popover between `KeyboardMode::Exclusive` (while visible, so Escape and
-/// text entry work regardless of compositor `follow_mouse`) and `KeyboardMode::None` (while
-/// hidden).
-pub fn set_popover_keyboard(window: &gtk4::Window, visible: bool, layer_shell: bool) {
-    if layer_shell {
-        window.set_keyboard_mode(if visible {
-            KeyboardMode::Exclusive
-        } else {
-            KeyboardMode::None
-        });
-    }
-}
-
 /// Applies the keyboard interactivity for a panel window.
 pub fn set_focus_mode(window: &gtk4::Window, mode: FocusMode, layer_shell: bool) {
     if layer_shell {

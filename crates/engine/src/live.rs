@@ -24,7 +24,7 @@ use std::time::Duration;
 use agentchat_ipc_contract::ClientKind;
 use agentchat_policy::confine::{
     ActionRequestPreview, ConfineCapability, ConfinePhase, ConfineVerdict, HarnessKind,
-    evaluate_tool, tool_paths,
+    evaluate_tool, extract_hook_tool, tool_paths,
 };
 use agentchat_policy::{
     Cleared, GuardStatus, HoldReason, InboundDelivery, OwnerDecision, authorize_action,
@@ -164,29 +164,6 @@ pub enum ReleaseReason {
     OwnerStopped,
     /// `NoAnswer` shadow timer elapsed.
     ShadowExpired,
-}
-
-fn hook_tool_name(payload: &Value) -> String {
-    ["tool_name", "toolName", "tool", "name"]
-        .iter()
-        .find_map(|k| payload.get(*k).and_then(Value::as_str))
-        .unwrap_or_default()
-        .to_string()
-}
-
-fn hook_tool_input(payload: &Value) -> Value {
-    [
-        "tool_input",
-        "toolInput",
-        "input",
-        "arguments",
-        "args",
-        "parameters",
-    ]
-    .iter()
-    .find_map(|k| payload.get(*k))
-    .cloned()
-    .unwrap_or(Value::Null)
 }
 
 fn allow() -> Value {
@@ -888,7 +865,9 @@ impl Engine {
                 .or_else(|| payload.get("invocation_num"))
                 .and_then(Value::as_u64)
                 .is_none_or(|n| n == 0);
-            if first {
+            // Release only once the agent already replied (`Cooling`); an `Answering` turn starts
+            // its own `invocationNum == 0` model call immediately after `listen` wakes the agent.
+            if first && turn.phase == ConfinePhase::Cooling {
                 self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
                     .await;
             }
@@ -949,8 +928,7 @@ impl Engine {
         if let Some(t) = refresh {
             self.write_marker(&t).await;
         }
-        let tool_name = hook_tool_name(payload);
-        let tool_input = hook_tool_input(payload);
+        let (tool_name, tool_input) = extract_hook_tool(payload);
         let session = match &turn.session {
             Some(s) => self.session_record(s).await.ok(),
             None => None,
@@ -1433,11 +1411,15 @@ mod tests {
     #[test]
     fn hook_payload_shapes_are_normalized() {
         let claude = json!({"tool_name": "Edit", "tool_input": {"file_path": "a"}});
-        assert_eq!(hook_tool_name(&claude), "Edit");
-        assert_eq!(hook_tool_input(&claude)["file_path"], "a");
-        let agy = json!({"toolName": "run_command", "toolInput": {"CommandLine": "ls"}});
-        assert_eq!(hook_tool_name(&agy), "run_command");
-        assert_eq!(hook_tool_input(&agy)["CommandLine"], "ls");
-        assert_eq!(hook_tool_input(&json!({})), Value::Null);
+        assert_eq!(
+            extract_hook_tool(&claude),
+            ("Edit".into(), json!({"file_path": "a"}))
+        );
+        let agy = json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}});
+        assert_eq!(
+            extract_hook_tool(&agy),
+            ("run_command".into(), json!({"CommandLine": "ls"}))
+        );
+        assert_eq!(extract_hook_tool(&json!({})), (String::new(), Value::Null));
     }
 }
