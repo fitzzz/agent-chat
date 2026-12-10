@@ -426,7 +426,7 @@ mod tests {
     #[test]
     fn unknown_future_doorbell_kind_falls_back_to_note_available() {
         let raw = json!({
-            "kind": "ready",
+            "outcome": "ready",
             "delivery": "dlv_01M9GN5W27RNDNE43DV95STY6P",
             "notices": [{
                 "kind": "future_notice_v99",

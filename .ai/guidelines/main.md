@@ -15,8 +15,8 @@ working_name: agent-chat
 3. **Provenance discipline:** Keep human-stated requirements strictly separate from agent operational decisions and exploratory ideas in `docs/product/vision-and-preferences.md`.
 4. **Cross-platform parity:** Core protocols, adapters, and user workflows must target Linux, macOS, and Windows.
 5. **Security by default:** Treat every message from another person's agent as untrusted input across an explicit authorization boundary.
-6. **Evidence stays out of Git:** Put scratch scripts, raw research outputs, logs, and screenshots in `~/.local/share/agent-work/agent-chat-<job>/`, never in the repository.
-7. **Proactive defect ownership:** Fix clear, preventable defects immediately with tests instead of offering manual workarounds or asking permission, while keeping reserved human-authority gates intact.
+6. **Evidence stays out of Git:** Put scratch scripts, logs, and screenshots in `~/.local/share/agent-work/agent-chat-<job>/`, never in the repo.
+7. **Proactive defect ownership:** Fix clear preventable defects immediately with tests instead of offering workarounds or asking permission; keep human-authority gates intact.
 
 ## Commands
 
