@@ -80,6 +80,7 @@ pub struct ClientContext {
     pub home: PathBuf,
     pub config_dir: PathBuf,
     pub cwd: PathBuf,
+    pub codex_home: Option<PathBuf>,
     pub mcp_bin: String,
     pub cli_bin: String,
     pub os: Os,
@@ -122,10 +123,14 @@ impl ClientContext {
             .map(|p| p.to_string_lossy().into_owned())
             .or_else(|| current_exe.map(|p| p.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "agentchat".to_string());
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         Ok(Self {
             home,
             config_dir,
             cwd,
+            codex_home,
             mcp_bin,
             cli_bin,
             os,
@@ -160,13 +165,20 @@ impl ClientContext {
     }
 
     #[must_use]
+    pub fn codex_home_dir(&self) -> PathBuf {
+        self.codex_home
+            .clone()
+            .unwrap_or_else(|| self.home.join(".codex"))
+    }
+
+    #[must_use]
     pub fn codex_mcp_path(&self) -> PathBuf {
-        self.home.join(".codex").join("config.toml")
+        self.codex_home_dir().join("config.toml")
     }
 
     #[must_use]
     pub fn codex_hooks_path(&self) -> PathBuf {
-        self.home.join(".codex").join("hooks.json")
+        self.codex_home_dir().join("hooks.json")
     }
 
     #[must_use]
@@ -487,7 +499,7 @@ pub fn detect_harnesses(ctx: &ClientContext) -> Vec<ClientHarness> {
     if ctx.home.join(".claude").is_dir() || ctx.claude_mcp_path().is_file() || has_bin("claude") {
         found.push(ClientHarness::Claude);
     }
-    if ctx.home.join(".codex").is_dir() || has_bin("codex") {
+    if ctx.codex_home_dir().is_dir() || has_bin("codex") {
         found.push(ClientHarness::Codex);
     }
     if ctx.config_dir.join("opencode").is_dir() || has_bin("opencode") {
@@ -592,13 +604,19 @@ pub fn plan_edits(
                 {
                     edits.push(e);
                 }
-                if let Some(e) = upsert_hook_file(
+                if let Some(mut e) = upsert_hook_file(
                     ctx.codex_hooks_path(),
                     "codex",
                     &ctx.cli_bin,
                     &["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"],
                     opts.remove,
                 )? {
+                    if !opts.remove {
+                        e.notes.push(
+                            "Codex prompts once on next launch to review newly added hooks; approve the Agent Chat hooks to enable live confinement and automatic standalone wake."
+                                .to_string(),
+                        );
+                    }
                     edits.push(e);
                 }
             }
@@ -926,6 +944,7 @@ mod tests {
             home: root.join("home"),
             config_dir: root.join("config"),
             cwd: root.join("work"),
+            codex_home: None,
             mcp_bin: "/opt/bin/agentchat-mcp".into(),
             cli_bin: "/opt/bin/agentchat".into(),
             os: Os::Linux,

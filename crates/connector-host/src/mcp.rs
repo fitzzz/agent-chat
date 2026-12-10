@@ -24,10 +24,14 @@ use futures_util::stream;
 use semver::Version;
 use serde_json::{Map, json};
 
-use crate::graph::{META_AGENT_DISPLAY, endpoint_id};
+use crate::graph::{META_AGENT_DISPLAY, META_THREAD_ID, endpoint_id};
 use crate::listeners::Listeners;
 
 pub const MCP_CONNECTOR_ID: &str = "mcp";
+/// Internal `ShimContext.markers` key carrying Codex's runtime-supplied thread UUID (consulted
+/// ONLY among endpoints whose `codex app-server` or `codex` TUI process is already kernel-attested
+/// via `SO_PEERCRED` ancestry — Law L9).
+pub const CODEX_SESSION_MARKER: &str = "CODEX_SESSION_ID";
 pub const RUNG_LIVE_LISTEN: &str = "mcp-live-listen";
 pub const RUNG_LIVE_CHANNEL: &str = "mcp-live-channel";
 pub const RUNG_PULL: &str = "mcp-pull";
@@ -47,6 +51,7 @@ pub(crate) struct McpAnchor {
     pub(crate) runs_in: String,
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) title: String,
+    pub(crate) thread_hint: Option<String>,
 }
 
 #[must_use]
@@ -130,6 +135,80 @@ pub(crate) fn known_agent_label(token: &str) -> Option<&'static str> {
 
 fn is_multi_window_ide(label: &str) -> bool {
     matches!(label, "Cursor" | "Zed" | "Windsurf" | "VS Code")
+}
+
+fn is_codex_app_server(proc: &ProcessInfo) -> bool {
+    label_of_proc(proc) == Some("Codex") && proc.cmdline.iter().any(|a| a == "app-server")
+}
+
+fn is_codex_client_tui(proc: &ProcessInfo) -> bool {
+    label_of_proc(proc) == Some("Codex")
+        && !proc
+            .cmdline
+            .iter()
+            .any(|a| matches!(a.as_str(), "app-server" | "queue"))
+}
+
+#[must_use]
+pub(crate) fn valid_codex_session_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let len = trimmed.len();
+    ((8..=128).contains(&len)
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(trimmed)
+}
+
+/// Persists a kernel-attested `(pid, started_at_ms) -> thread_id` mapping for standalone
+/// `--no-daemon` or Windows Codex hooks whose direct ancestor IS the live Codex TUI process.
+/// Never writes anything when the caller is not kernel-attested under a live Codex TUI.
+pub(crate) fn record_codex_hook_session(
+    state_dir: &Path,
+    inspector: &dyn ProcessInspector,
+    peer_pid: Pid,
+    shim: &ShimContext,
+) -> bool {
+    let Some(tid) = shim
+        .markers
+        .get(CODEX_SESSION_MARKER)
+        .and_then(|s| valid_codex_session_id(s))
+    else {
+        return false;
+    };
+    let ancestry = inspector.ancestry(peer_pid);
+    let Some(tui) = ancestry.iter().find(|p| is_codex_client_tui(p)) else {
+        return false;
+    };
+    let dir = state_dir.join("codex").join("sessions");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let target = dir.join(format!("{}-{}.json", tui.pid.0, tui.started_at_ms));
+    let payload = json!({
+        "pid": tui.pid.0,
+        "started_at_ms": tui.started_at_ms,
+        "thread_id": tid,
+        "cwd": shim.cwd.as_deref().or_else(|| tui.cwd.as_deref().and_then(Path::to_str)),
+    })
+    .to_string();
+    if std::fs::read_to_string(&target).ok().as_deref() == Some(payload.as_str()) {
+        return false;
+    }
+    let tmp = dir.join(format!(
+        ".{}-{}-{}.tmp",
+        tui.pid.0,
+        tui.started_at_ms,
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, payload.as_bytes()).is_err() {
+        return false;
+    }
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
 }
 
 fn is_host_or_init(proc: &ProcessInfo) -> bool {
@@ -329,26 +408,40 @@ pub(crate) fn resolve_anchor(
         }
     });
 
-    let (anchor_proc, runs_in, native_str) = if let Some((proc, label)) = known_match {
+    let (anchor_proc, runs_in, native_str, thread_hint) = if let Some((proc, label)) = known_match {
         let pref = ProcessRef {
             pid: proc.pid,
             started_at_ms: proc.started_at_ms,
         };
-        if is_multi_window_ide(label) {
-            let suffix = match cwd.as_deref() {
-                Some(dir) => short_cwd_hash(dir),
-                None => format!("shim-{}-{}", ancestry[0].pid.0, ancestry[0].started_at_ms),
+        let codex_server = is_codex_app_server(proc);
+        if is_multi_window_ide(label) || codex_server {
+            let codex_tid = codex_server
+                .then(|| {
+                    shim.markers
+                        .get(CODEX_SESSION_MARKER)
+                        .and_then(|s| valid_codex_session_id(s))
+                        .map(str::to_string)
+                })
+                .flatten();
+            let suffix = if let Some(ref tid) = codex_tid {
+                format!("th-{tid}")
+            } else if let Some(dir) = cwd.as_deref() {
+                short_cwd_hash(dir)
+            } else {
+                format!("shim-{}-{}", ancestry[0].pid.0, ancestry[0].started_at_ms)
             };
             (
                 pref,
                 label.to_string(),
                 format!("{}-{}-{suffix}", pref.pid.0, pref.started_at_ms),
+                codex_tid,
             )
         } else {
             (
                 pref,
                 label.to_string(),
                 format!("{}-{}", pref.pid.0, pref.started_at_ms),
+                None,
             )
         }
     } else {
@@ -368,6 +461,7 @@ pub(crate) fn resolve_anchor(
             pref,
             runs_in,
             format!("{}-{}", pref.pid.0, pref.started_at_ms),
+            None,
         )
     };
 
@@ -378,6 +472,7 @@ pub(crate) fn resolve_anchor(
         runs_in,
         cwd,
         title,
+        thread_hint,
     })
 }
 
@@ -540,6 +635,9 @@ impl Connector for McpSessionConnector {
             .map(|anchor| {
                 let mut metadata = Map::new();
                 metadata.insert(META_AGENT_DISPLAY.to_string(), json!(anchor.runs_in));
+                if let Some(ref tid) = anchor.thread_hint {
+                    metadata.insert(META_THREAD_ID.to_string(), json!(tid));
+                }
                 DetectedSession {
                     native_id: anchor.native_id.clone(),
                     title: anchor.title.clone(),

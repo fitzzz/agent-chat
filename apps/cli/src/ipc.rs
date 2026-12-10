@@ -186,18 +186,58 @@ pub async fn connect_or_start(
     }))
 }
 
+/// Builds the `ShimContext` sent in `daemon.hello` for a harness lifecycle hook.
+///
+/// Most harnesses invoke hooks from their global config directory (e.g. `~/.gemini/config` on agy),
+/// so `cwd` stays `None` and the daemon resolves the parent agent's workspace cwd. Codex hooks
+/// supply the exact workspace `cwd` and `session_id` (thread UUID) on stdin JSON, which are
+/// forwarded for kernel-attested `codex app-server` disambiguation and `--no-daemon` binding.
+#[must_use]
+pub fn hook_shim_context(
+    mut base: ShimContext,
+    harness: &str,
+    payload: &serde_json::Value,
+) -> ShimContext {
+    base.cwd = None;
+    if harness.eq_ignore_ascii_case("codex") {
+        if let Some(cwd) = payload
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            base.cwd = Some(cwd.to_string());
+        }
+        if let Some(sid) = payload
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                (8..=128).contains(&s.len())
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        {
+            base.markers
+                .insert("CODEX_SESSION_ID".to_string(), sid.to_string());
+        }
+    }
+    base
+}
+
 /// Connects and handshakes as `ClientKind::Hook` for harness lifecycle callbacks.
 ///
 /// # Errors
 /// Daemon unreachable or handshake refused.
-pub async fn connect_hook(target: &Target) -> Result<DaemonClient, CliError> {
+pub async fn connect_hook_for(
+    target: &Target,
+    harness: &str,
+    payload: &serde_json::Value,
+) -> Result<DaemonClient, CliError> {
     let (client, cookie) = connect_and_cookie(target).await?;
     // Covers the daemon's 25 s Wait-or-Park action escalation plus IPC slack.
     let client = client.with_request_timeout(HOOK_IPC_TIMEOUT);
-    // Hooks run in the hooks.json directory (e.g. `~/.gemini/config` on agy); keep env markers
-    // but clear `cwd` so the daemon resolves the parent agent's real workspace cwd.
-    let mut shim = process_shim_context();
-    shim.cwd = None;
+    let shim = hook_shim_context(process_shim_context(), harness, payload);
     client
         .hello_with(&HelloParams {
             client: ClientKind::Hook,
@@ -221,4 +261,45 @@ pub fn take_popup_token(path: Option<&std::path::Path>) -> Option<String> {
     let _ = std::fs::remove_file(path);
     let token = token.trim().to_string();
     (!token.is_empty()).then_some(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn hook_shim_context_forwards_codex_cwd_and_session_id_only() {
+        let base = ShimContext {
+            cwd: Some("/home/u/.gemini/config".into()),
+            markers: BTreeMap::new(),
+        };
+        let agy = hook_shim_context(
+            base.clone(),
+            "agy",
+            &json!({"cwd": "/work/repo", "session_id": "01a26122-aaaa-7000-8000-000000000001"}),
+        );
+        assert_eq!(agy.cwd, None);
+        assert!(agy.markers.is_empty());
+
+        let codex = hook_shim_context(
+            base.clone(),
+            "codex",
+            &json!({"cwd": "/work/repo", "session_id": "01a26122-aaaa-7000-8000-000000000001"}),
+        );
+        assert_eq!(codex.cwd.as_deref(), Some("/work/repo"));
+        assert_eq!(
+            codex.markers.get("CODEX_SESSION_ID").map(String::as_str),
+            Some("01a26122-aaaa-7000-8000-000000000001")
+        );
+
+        let bad = hook_shim_context(
+            base,
+            "codex",
+            &json!({"cwd": "", "session_id": "../bad/id"}),
+        );
+        assert_eq!(bad.cwd, None);
+        assert!(!bad.markers.contains_key("CODEX_SESSION_ID"));
+    }
 }

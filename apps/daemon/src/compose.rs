@@ -662,4 +662,316 @@ mod tests {
         assert!(!is_loopback_http("http://127.0.0.1.evil.example"));
         assert!(!is_loopback_http("https://localhost:8080"));
     }
+
+    /// Live-on-metal standalone Codex verification driven by an external isolated PTY harness
+    /// (`AGENTCHAT_LIVE_CODEX_CWD`, `AGENTCHAT_LIVE_CODEX_EXPECT=delivered|queued|refused`).
+    /// Exercises the REAL production `DaemonPlatform`, `SqliteStore`, `ConnectorHost`,
+    /// `CodexConnector`, and `Engine::handle_incoming` E2EE + PolicyGuard + Law L6 Doorbell path.
+    #[tokio::test]
+    #[ignore = "live standalone Codex E2E verification (set AGENTCHAT_LIVE_CODEX_CWD)"]
+    async fn live_standalone_codex_discover_and_ring() {
+        use std::collections::BTreeMap;
+
+        use agentchat_crypto::{DeviceKeys, seal_at_rest, seal_envelope};
+        use agentchat_engine::engine::StoredOutboundTicket;
+        use agentchat_engine::pipeline::inbound::InboundOutcome;
+        use agentchat_engine::rng::{IdGen, SeedRng};
+        use agentchat_engine::{DaemonConfig, DaemonParts, Engine, LocalIdentity};
+        use agentchat_ports::{
+            AckToken, Endpoints as _, Incoming, LinkKind, PinnedPeerDevice, Store as _,
+        };
+        use agentchat_protocol::{
+            AnsweredBy, BodyKind, CipherSuite, DeviceAddr, DeviceId, EnvelopeBody, EnvelopeHeader,
+            EnvelopeId, GrantId, Intent, KemKeyId, PROTOCOL_VERSION, ParticipantId, Provenance,
+            Reply, TaskId, TaskState, Timestamp, TrustLevel,
+        };
+
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .try_init();
+
+        let target_cwd = std::path::PathBuf::from(
+            std::env::var("AGENTCHAT_LIVE_CODEX_CWD")
+                .expect("set AGENTCHAT_LIVE_CODEX_CWD to the live Codex workspace path"),
+        );
+        let expect_mode = std::env::var("AGENTCHAT_LIVE_CODEX_EXPECT")
+            .unwrap_or_else(|_| "delivered".to_string());
+        let expected_thread = std::env::var("AGENTCHAT_LIVE_CODEX_THREAD").ok();
+
+        let platform = platform_select::select_daemon_platform(&Brand::CURRENT).unwrap();
+        let state_dir = platform.paths.state_dir();
+        let data_dir = platform.paths.data_dir();
+        let env = ConnectorEnv {
+            platform: platform.caps.clone(),
+            processes: Arc::clone(&platform.processes),
+            ipc: Arc::clone(&platform.ipc),
+            spawner: Arc::new(ScrubbedSpawner),
+            state_dir,
+        };
+        let host = Arc::new(ConnectorHost::new(env, connector_factories(), Vec::new()));
+
+        let listed = host.list().await;
+        let canon_target = std::fs::canonicalize(&target_cwd).unwrap_or(target_cwd);
+        let ep = listed
+            .iter()
+            .find(|e| {
+                e.connector_id == "codex"
+                    && e.cwd.as_deref().is_some_and(|c| {
+                        std::fs::canonicalize(c).unwrap_or_else(|_| c.to_path_buf()) == canon_target
+                    })
+                    && expected_thread
+                        .as_deref()
+                        .is_none_or(|tid| e.id.0.contains(tid))
+            })
+            .unwrap_or_else(|| {
+                panic!("expected live codex endpoint in {canon_target:?}, got: {listed:?}")
+            });
+        println!(
+            "DISCOVERED_ENDPOINT id={} connector={} wakes_by_itself={} runs_in={}",
+            ep.id.0, ep.connector_id, ep.wakes_by_itself, ep.runs_in
+        );
+        assert!(
+            ep.id.0.starts_with("ep_codex_") && ep.runs_in == "Codex",
+            "must discover standalone Codex (not Herdr/Paseo): {ep:?}"
+        );
+
+        let clock: Arc<dyn Clock> = Arc::new(OsClock);
+        let entropy: Arc<dyn Entropy> = Arc::new(OsEntropy);
+        let store_key = [42u8; 32];
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join(format!("live-verify-{}.db", std::process::id()));
+        let store = Arc::new(SqliteStore::open(&db_path, store_key).unwrap());
+        let ids = IdGen::new(Arc::clone(&clock), Arc::clone(&entropy));
+        let identity =
+            LocalIdentity::load_or_create(platform.secrets.as_ref(), &ids, "LiveVerifyBob")
+                .await
+                .unwrap();
+        let view_key = *identity.view_key;
+        let bob_addr = identity.me();
+        let bob_pub = identity.public_keys();
+
+        // Loopback refused port fails fast (<1 ms) with zero external traffic or DNS.
+        let server = Arc::new(
+            ServerClient::new(ServerClientConfig {
+                base_url: "http://127.0.0.1:1".to_string(),
+                device_id: None,
+                bearer_token: None,
+                allow_insecure_http: true,
+            })
+            .unwrap(),
+        );
+        let link = server.relay_link();
+        let secrets_handle = Arc::clone(&platform.secrets);
+        let engine = Engine::new(
+            DaemonParts {
+                platform,
+                clock: Arc::clone(&clock),
+                entropy,
+                store: Arc::clone(&store) as Arc<dyn agentchat_ports::Store>,
+                link,
+                directory: server,
+                endpoints: Arc::clone(&host) as Arc<dyn agentchat_ports::Endpoints>,
+                answerers: Vec::new(),
+            },
+            DaemonConfig::default(),
+            identity,
+        );
+
+        // Pin Alice and seed one open outbound ticket addressed to the live Codex endpoint so
+        // `Engine::handle_incoming` runs the full E2EE -> PolicyGuard -> Law L6 Doorbell ->
+        // `ConnectorHost::ring` -> `CodexConnector::ring` production path.
+        let now = clock.now();
+        let ulid_a = "01HZX3F5K8Q4W9M2N6P7R8S9T0";
+        let mut rng_a = SeedRng::new([7; 32]);
+        let alice_keys = DeviceKeys::from_secret(
+            &DeviceSecret::from_bytes([7; 32]),
+            KemKeyId::parse(&format!("kem_{ulid_a}")).unwrap(),
+            Timestamp(now.0.saturating_add(86_400_000)),
+            &mut rng_a,
+        );
+        let alice_addr = DeviceAddr {
+            participant: ParticipantId::parse(&format!("pt_{ulid_a}")).unwrap(),
+            device: DeviceId::parse(&format!("dv_{ulid_a}")).unwrap(),
+        };
+        store
+            .put_pinned_device(&PinnedPeerDevice {
+                addr: alice_addr.clone(),
+                keys: alice_keys.public_keys(),
+                trust: TrustLevel::VerifiedByLink,
+                display_name: "Alice".to_string(),
+                revoked: false,
+            })
+            .await
+            .unwrap();
+
+        let task = ids.task();
+        let thread = ids.thread();
+        let grant = GrantId::parse(&format!("gr_{ulid_a}")).unwrap();
+        store
+            .task_set(&task, TaskState::Working, None, None)
+            .await
+            .unwrap();
+        let mut outbound: BTreeMap<TaskId, StoredOutboundTicket> = BTreeMap::new();
+        outbound.insert(
+            task.clone(),
+            StoredOutboundTicket {
+                thread: thread.clone(),
+                peer: alice_addr.clone(),
+                grant: grant.clone(),
+                session: None,
+                endpoint: Some(ep.id.clone()),
+                intent: Intent::Ask,
+                created_at: now,
+            },
+        );
+        let pt = serde_json::to_vec(&outbound).unwrap();
+        let mut rng_rest = SeedRng::new([11; 32]);
+        let (ct, nonce) = seal_at_rest(
+            &view_key,
+            b"agentchat/v1/outbound-tickets",
+            &pt,
+            &mut rng_rest,
+        )
+        .unwrap();
+        let mut blob = Vec::with_capacity(nonce.len() + ct.len());
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ct);
+        secrets_handle
+            .put("agentchat/outbound-tickets", &blob)
+            .await
+            .unwrap();
+        engine.reconcile_on_start().await;
+
+        let env_id = EnvelopeId::parse(&format!("env_{ulid_a}")).unwrap();
+        let header = EnvelopeHeader {
+            v: PROTOCOL_VERSION,
+            id: env_id.clone(),
+            from: alice_addr,
+            to: bob_addr,
+            to_kem_key: bob_pub.kem_key_id.clone(),
+            grant,
+            sent_at: now,
+            ttl_s: 600,
+            suite: CipherSuite::X25519ChaCha20,
+        };
+        let body = EnvelopeBody {
+            thread,
+            task: task.clone(),
+            seq: 1,
+            hops: 0,
+            target: None,
+            binding_generation: 1,
+            kind: BodyKind::Reply(Reply {
+                text: "SECRET_PEER_PAYLOAD_MUST_NOT_LEAK_INTO_DOORBELL".to_string(),
+                refs: Vec::new(),
+                provenance: Provenance {
+                    answered_by: AnsweredBy::SharedContext,
+                    mode: None,
+                    as_of: now,
+                    needs_owner: false,
+                    redactions: 0,
+                    binding_generation: 1,
+                    sources: Vec::new(),
+                },
+            }),
+        };
+        let mut rng_seal = SeedRng::new([99; 32]);
+        let sealed = seal_envelope(
+            &header,
+            &serde_json::to_vec(&body).unwrap(),
+            &alice_keys,
+            &bob_pub,
+            &mut rng_seal,
+        )
+        .unwrap();
+
+        match expect_mode.as_str() {
+            "refused" => {
+                assert!(
+                    !ep.wakes_by_itself,
+                    "detached codex thread must suppress wake: {ep:?}"
+                );
+                let graph_ep = host.endpoint(&ep.id).unwrap();
+                assert!(
+                    graph_ep.ladder.is_empty(),
+                    "detached codex thread must have empty wake ladder: {graph_ep:?}"
+                );
+                let wake = format!("{:?}", engine.endpoint_wake_path(Some(&ep.id)).await);
+                assert_eq!(wake, "NextTurn");
+                let outcome = engine
+                    .handle_incoming(Incoming {
+                        envelope: sealed,
+                        ack: AckToken {
+                            link: LinkKind::Direct,
+                            cursor: 1,
+                            envelope_id: env_id,
+                        },
+                        received_via: LinkKind::Direct,
+                    })
+                    .await;
+                assert_eq!(outcome, InboundOutcome::Processed);
+                assert_eq!(engine.ticket(&task).unwrap().state, TaskState::Completed);
+                println!("DETACHED_VERIFIED_SUPPRESSED=true wake_path={wake}");
+            }
+            "queued" => {
+                assert!(
+                    ep.wakes_by_itself,
+                    "expected wakeable standalone codex: {ep:?}"
+                );
+                assert!(
+                    ep.id.0.contains("queue-"),
+                    "expected codex-queue-cli endpoint id, got: {}",
+                    ep.id.0
+                );
+                let wake = format!("{:?}", engine.endpoint_wake_path(Some(&ep.id)).await);
+                assert_eq!(wake, "Native");
+                let outcome = engine
+                    .handle_incoming(Incoming {
+                        envelope: sealed,
+                        ack: AckToken {
+                            link: LinkKind::Direct,
+                            cursor: 1,
+                            envelope_id: env_id,
+                        },
+                        received_via: LinkKind::Direct,
+                    })
+                    .await;
+                assert_eq!(outcome, InboundOutcome::Processed);
+                assert_eq!(engine.ticket(&task).unwrap().state, TaskState::Completed);
+                assert!(
+                    store.incomplete_ring_attempts().await.unwrap().is_empty(),
+                    "ring attempt must finish cleanly"
+                );
+                println!("RING_QUEUED_OK=true wake_path={wake}");
+            }
+            _ => {
+                assert!(ep.wakes_by_itself, "expected wakeable daemon codex: {ep:?}");
+                assert!(
+                    !ep.id.0.contains("queue-") && !ep.id.0.contains("pid-"),
+                    "expected daemon thread endpoint id, got: {}",
+                    ep.id.0
+                );
+                let wake = format!("{:?}", engine.endpoint_wake_path(Some(&ep.id)).await);
+                assert_eq!(wake, "Native");
+                let outcome = engine
+                    .handle_incoming(Incoming {
+                        envelope: sealed,
+                        ack: AckToken {
+                            link: LinkKind::Direct,
+                            cursor: 1,
+                            envelope_id: env_id,
+                        },
+                        received_via: LinkKind::Direct,
+                    })
+                    .await;
+                assert_eq!(outcome, InboundOutcome::Processed);
+                assert_eq!(engine.ticket(&task).unwrap().state, TaskState::Completed);
+                assert!(
+                    store.incomplete_ring_attempts().await.unwrap().is_empty(),
+                    "ring attempt must finish cleanly"
+                );
+                println!("RING_DELIVERED_OK=true wake_path={wake}");
+            }
+        }
+    }
 }

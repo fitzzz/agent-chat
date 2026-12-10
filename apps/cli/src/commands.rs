@@ -27,7 +27,9 @@ use crate::clients::{
 };
 use crate::confirm::{extract_confirm_code, matches};
 use crate::hookwire::{HookEvent, marker_denies, verified_output};
-use crate::ipc::{Target, connect, connect_hook, connect_or_start, require_tty, take_popup_token};
+use crate::ipc::{
+    Target, connect, connect_hook_for, connect_or_start, require_tty, take_popup_token,
+};
 use crate::links::share_url;
 use crate::review::{Action, ReviewMode, ReviewState};
 
@@ -673,7 +675,7 @@ pub async fn hook(target: &Target, harness: String, event: String) -> Result<(),
     let payload = parse_hook_stdin(&mut locked)?;
     let mut out = std::io::stdout();
     let verified = HarnessKind::parse(&harness);
-    let result = match connect_hook(target).await {
+    let result = match connect_hook_for(target, &harness, &payload).await {
         Ok(client) => {
             hook_with_client(
                 &client,

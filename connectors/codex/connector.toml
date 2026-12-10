@@ -1,11 +1,11 @@
-# Codex agent connector (`codex app-server` control socket). Method names live in the
-# compiled connector; the socket location is hot-patchable in [params].
+# Codex agent connector (`codex app-server` control socket / loopback WS + `codex queue` CLI).
+# Method names live in the compiled connector; socket and timeout values are hot-patchable in [params].
 schema = 1
 id = "codex"
 name = "Codex"
-version = "0.1.0"
+version = "0.2.0"
 role = "agent"
-max_capabilities = ["discover", "report_state", "wake_idle", "note_no_wake", "correlate_reply", "read_context", "fork_read_only"]
+max_capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn", "note_no_wake", "correlate_reply", "read_context", "fork_read_only"]
 
 [[detect]]
 kind = "process_name"
@@ -15,17 +15,26 @@ pattern = "codex"
 kind = "builtin"
 
 [params]
-socket_name = "app-server-control.sock"
+socket_name = "app-server-control/app-server-control.sock"
+legacy_socket_name = "app-server-control.sock"
 rpc_timeout_ms = 5000
+queue_cli_timeout_ms = 8000
 
 [used_surface]
-commands = ["codex app-server"]
-rpc_methods = ["initialize", "thread/loaded/list", "thread/read", "turn/start", "thread/inject_items", "thread/fork"]
+commands = ["codex app-server", "codex queue"]
+rpc_methods = ["initialize", "thread/loaded/list", "thread/read", "thread/queue/add", "turn/start", "thread/inject_items", "thread/fork"]
 env_vars = ["CODEX_HOME"]
 
 [[rungs]]
 id = "codex-app-server"
 door = "local_socket"
 priority = 10
-capabilities = ["discover", "report_state", "wake_idle", "note_no_wake", "correlate_reply", "read_context", "fork_read_only"]
-supported_oses = ["linux", "macos"]
+capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn", "note_no_wake", "correlate_reply", "read_context", "fork_read_only"]
+supported_oses = ["linux", "macos", "windows"]
+
+[[rungs]]
+id = "codex-queue-cli"
+door = "cli"
+priority = 20
+capabilities = ["discover", "wake_idle", "queue_behind_turn", "correlate_reply"]
+supported_oses = ["linux", "macos", "windows"]
