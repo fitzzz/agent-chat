@@ -124,7 +124,7 @@ impl Presenter {
                 self.setting_requests.retain(|r| &r.id != request_id);
                 self.setting_requests.push(SettingRequest {
                     id: request_id.clone(),
-                    summary: humane_label(summary, "Your team server asked to change a setting"),
+                    summary: humane_label(summary, "The server asked to change a setting"),
                 });
             }
             DomainEvent::SettingRequestResolved { request_id } => {
@@ -208,13 +208,13 @@ impl Presenter {
             return format!("{} {verb} you", plural(waiting, "request", "requests"));
         }
         if self.setup_error() {
-            return "Couldn't reach your team server".to_string();
+            return "Couldn't reach the server".to_string();
         }
         if !self.setup_ready() {
             return format!("Finish setting up {name}");
         }
         if self.paused {
-            return "Paused. Teammates' agents will wait".to_string();
+            return "Paused. Incoming agent requests will wait".to_string();
         }
         match self.connection {
             ConnectionState::Disconnected => {

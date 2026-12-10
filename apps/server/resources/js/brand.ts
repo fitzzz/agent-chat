@@ -6,6 +6,7 @@ slug: "agentchat",
 urlScheme: "agentchat",
 reverseDns: "dev.agentchat",
 envPrefix: "AGENTCHAT_",
+defaultServerUrl: "https://agent-chat-production-aqqdz8.laravel.cloud",
 bins: {
 daemon: "agentchatd",
 tray: "agentchat-tray",

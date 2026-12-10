@@ -21,7 +21,7 @@ use crate::http::extract::{ApiJson, QueryParams};
 use crate::http::guards::DeviceUser;
 use crate::http::support::{clean_os, directory_entry, server_url};
 use crate::identity::ServerIdentity;
-use crate::store::{devices, logins, shares, users};
+use crate::store::{devices, friends, logins, shares, users};
 
 /// `GET /.well-known/agent-chat`
 pub async fn well_known(identity: Inject<ServerIdentity>) -> Json<ServerInfo> {
@@ -171,30 +171,55 @@ pub async fn update_keys(
     Ok(NoContent)
 }
 
-/// `GET /api/v1/directory?q=`: the instance's team directory (no emails, no revoked devices).
-pub async fn directory(
-    Authenticated(_me): Authenticated<DeviceUser>,
-    query: QueryParams,
-) -> laravel::Result<Json<Vec<DirectoryParticipant>>> {
+async fn scoped_directory(
+    me: &DeviceUser,
+    query: &QueryParams,
+) -> laravel::Result<Vec<DirectoryParticipant>> {
     let q = query.string("q").unwrap_or_default();
     if q.chars().count() > 64 {
         return Err(laravel::abort_with(422, "the search query is too long"));
     }
+    let mut allowed_ids = friends::visible_peer_ids(me.user_pk()).await?;
+    allowed_ids.push(me.user_pk());
+    allowed_ids.sort_unstable();
+    allowed_ids.dedup();
     let mut out = Vec::new();
-    for user in users::search(q, DIRECTORY_LIMIT).await? {
+    for user in users::search_within(&allowed_ids, q, DIRECTORY_LIMIT).await? {
         out.push(directory_entry(&user).await?);
     }
-    Ok(Json(out))
+    Ok(out)
 }
 
-/// `GET /api/v1/users/{id}/devices`: a participant's active device key bundles.
+/// `GET /api/v1/directory?q=`: session-connected peers, accepted friends, and yourself only
+/// (never global strangers, no emails, no revoked devices).
+pub async fn directory(
+    Authenticated(me): Authenticated<DeviceUser>,
+    query: QueryParams,
+) -> laravel::Result<Json<Vec<DirectoryParticipant>>> {
+    Ok(Json(scoped_directory(&me, &query).await?))
+}
+
+/// `GET /api/v1/people?q=`: alias of the scoped directory returning only yourself, active
+/// shared-session peers, and accepted friends.
+pub async fn people(
+    Authenticated(me): Authenticated<DeviceUser>,
+    query: QueryParams,
+) -> laravel::Result<Json<Vec<DirectoryParticipant>>> {
+    Ok(Json(scoped_directory(&me, &query).await?))
+}
+
+/// `GET /api/v1/users/{id}/devices`: active device key bundles for yourself, an active shared
+/// session peer, or an accepted friend. Unrelated accounts return `404` (no probing).
 pub async fn user_devices(
-    Authenticated(_me): Authenticated<DeviceUser>,
+    Authenticated(me): Authenticated<DeviceUser>,
     Params(id): Params<String>,
 ) -> laravel::Result<Json<Vec<DeviceRecord>>> {
     let user = users::find_by_public_id(&id)
         .await?
         .ok_or_else(|| laravel::abort_with(404, "unknown participant"))?;
+    if !friends::can_see_participant(me.user_pk(), user.id).await? {
+        return Err(laravel::abort_with(404, "unknown participant"));
+    }
     let mut out = Vec::new();
     for device in devices::for_user(user.id, false).await? {
         out.push(device.record()?);

@@ -115,6 +115,25 @@ pub struct DirectoryParticipant {
     pub devices: Vec<DeviceRecord>,
 }
 
+/// A pending incoming or outgoing friend request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct FriendRequestDto {
+    pub id: ParticipantId,
+    pub handle: String,
+    pub display_name: String,
+    pub created_at: Timestamp,
+}
+
+/// `GET /api/v1/friends`: accepted friends and pending friend requests for the caller.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct FriendsListResponse {
+    pub friends: Vec<DirectoryParticipant>,
+    #[serde(default)]
+    pub incoming_requests: Vec<FriendRequestDto>,
+    #[serde(default)]
+    pub outgoing_requests: Vec<FriendRequestDto>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct DeviceRecord {
     pub id: DeviceId,
@@ -501,6 +520,12 @@ pub mod web {
         pub own_shared_session_count: u32,
         #[serde(default)]
         pub server_url: String,
+        #[serde(default)]
+        pub friend_ids: Vec<String>,
+        #[serde(default)]
+        pub incoming_requests: Vec<FriendRequestDto>,
+        #[serde(default)]
+        pub outgoing_requests: Vec<FriendRequestDto>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -564,6 +589,10 @@ pub mod web {
         pub os: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub safety_number: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub callback_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub callback_state: Option<String>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -700,17 +729,25 @@ mod tests {
             device_name: None,
             os: None,
             safety_number: None,
+            callback_url: None,
+            callback_state: None,
         };
         let json = serde_json::to_value(&without).unwrap();
         assert!(json.get("safety_number").is_none());
+        assert!(json.get("callback_url").is_none());
+        assert!(json.get("callback_state").is_none());
 
         let with = web::LinkDevicePage {
             prefilled_code: Some("BCDF-GHJK".into()),
             device_name: Some("Laptop".into()),
             os: Some("linux".into()),
             safety_number: Some("123 456 789 012 345 678".into()),
+            callback_url: Some("http://127.0.0.1:45678/callback".into()),
+            callback_state: Some("0123456789abcdef".into()),
         };
         let json = serde_json::to_value(&with).unwrap();
         assert_eq!(json["safety_number"], "123 456 789 012 345 678");
+        assert_eq!(json["callback_url"], "http://127.0.0.1:45678/callback");
+        assert_eq!(json["callback_state"], "0123456789abcdef");
     }
 }

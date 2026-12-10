@@ -118,14 +118,14 @@ export default function Settings(props: SettingsPage) {
       title="Settings"
       subtitle="Your defaults for every shared session and this computer."
     >
-      {/* 1. Company server FIRST (read-only + Copy URL on web portal) */}
+      {/* 1. Relay server FIRST (read-only + Copy URL on web portal) */}
       <section className="settings-band" aria-labelledby="heading-server">
         <div className="settings-band-head">
           <h2 id="heading-server" className="settings-band-title">
-            Company server
+            Server
           </h2>
           <p className="settings-band-desc">
-            Where your team's directory and encrypted mailbox live.
+            Where your account and encrypted mailbox live.
           </p>
         </div>
 
@@ -137,7 +137,7 @@ export default function Settings(props: SettingsPage) {
             </button>
           </div>
           <p className="muted">
-            You are signed in to this server. To connect a computer to a different server, change it in the local app setup on that computer.
+            You are signed in to this server. To connect a computer to a different server, pass --server in the local app setup on that computer.
           </p>
         </div>
       </section>

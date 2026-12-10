@@ -1,4 +1,4 @@
-import { Head, useForm } from '@inertiajs/react';
+import { Head, Link, useForm } from '@inertiajs/react';
 import type { FormEvent } from 'react';
 import { ArrowRightIcon, BrandMark } from '../components/Icons';
 
@@ -19,7 +19,7 @@ export default function Login() {
         <div>
           <h1 style={{ fontSize: 22, fontWeight: 650, letterSpacing: '-0.03em' }}>Sign in</h1>
           <p className="muted" style={{ marginTop: 4 }}>
-            Use your team handle or email to open the workspace.
+            Use your handle or email to sign in.
           </p>
         </div>
         <label className="field-label">
@@ -46,6 +46,12 @@ export default function Login() {
           <span>Sign in</span>
           <ArrowRightIcon />
         </button>
+        <p className="muted" style={{ textAlign: 'center', fontSize: 13 }}>
+          New to Agent Chat?{' '}
+          <Link href="/register" style={{ textDecoration: 'underline', color: 'var(--ink)' }}>
+            Create an account
+          </Link>
+        </p>
       </form>
     </div>
   );

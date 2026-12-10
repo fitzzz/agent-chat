@@ -264,6 +264,28 @@ pub async fn find_for_login(login: &str) -> laravel::Result<Option<UserRow>> {
     .await
 }
 
+/// Finds a participant by exact normalized handle (trim + lowercase).
+pub async fn find_by_handle(handle: &str) -> laravel::Result<Option<UserRow>> {
+    let handle = handle.trim().to_lowercase();
+    db::query!(
+        "SELECT id, public_id, handle, name, email, password, created_at FROM users \
+         WHERE handle = {handle}"
+    )
+    .select_one_as()
+    .await
+}
+
+/// Finds a participant by exact normalized email (trim + lowercase).
+pub async fn find_by_email(email: &str) -> laravel::Result<Option<UserRow>> {
+    let email = email.trim().to_lowercase();
+    db::query!(
+        "SELECT id, public_id, handle, name, email, password, created_at FROM users \
+         WHERE email = {email}"
+    )
+    .select_one_as()
+    .await
+}
+
 /// Finds a participant by public `pt_` identifier.
 pub async fn find_by_public_id(public_id: &str) -> laravel::Result<Option<UserRow>> {
     db::query!(
@@ -274,9 +296,35 @@ pub async fn find_by_public_id(public_id: &str) -> laravel::Result<Option<UserRo
     .await
 }
 
-/// Directory search over handle, display name, and active device names
-/// (case-insensitive prefix/substring match).
-pub async fn search(query: &str, limit: i64) -> laravel::Result<Vec<UserRow>> {
+/// Finds a batch of participants by public `pt_` identifiers in one query.
+pub async fn find_many_by_public_ids(
+    public_ids: &[String],
+) -> laravel::Result<HashMap<String, UserRow>> {
+    if public_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = db::query!(
+        "SELECT id, public_id, handle, name, email, password, created_at FROM users \
+         WHERE public_id IN ({...public_ids})"
+    )
+    .select_as::<UserRow>()
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.public_id.clone(), row))
+        .collect())
+}
+
+/// Scoped search over `allowed_ids` only: matches handle, display name, and active device names
+/// (case-insensitive substring match). Never returns users outside `allowed_ids`.
+pub async fn search_within(
+    allowed_ids: &[i64],
+    query: &str,
+    limit: i64,
+) -> laravel::Result<Vec<UserRow>> {
+    if allowed_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let needle = format!(
         "%{}%",
         query
@@ -288,14 +336,17 @@ pub async fn search(query: &str, limit: i64) -> laravel::Result<Vec<UserRow>> {
     );
     db::query!(
         "SELECT id, public_id, handle, name, email, password, created_at FROM users \
-         WHERE LOWER(handle) LIKE {needle} ESCAPE '!' \
-            OR LOWER(name) LIKE {needle} ESCAPE '!' \
-            OR EXISTS ( \
-                SELECT 1 FROM devices d \
-                WHERE d.user_id = users.id \
-                  AND d.revoked_at IS NULL \
-                  AND LOWER(d.name) LIKE {needle} ESCAPE '!' \
-            ) \
+         WHERE id IN ({...allowed_ids}) \
+           AND ( \
+               LOWER(handle) LIKE {needle} ESCAPE '!' \
+               OR LOWER(name) LIKE {needle} ESCAPE '!' \
+               OR EXISTS ( \
+                   SELECT 1 FROM devices d \
+                   WHERE d.user_id = users.id \
+                     AND d.revoked_at IS NULL \
+                     AND LOWER(d.name) LIKE {needle} ESCAPE '!' \
+               ) \
+           ) \
          ORDER BY handle LIMIT {limit}"
     )
     .select_as()

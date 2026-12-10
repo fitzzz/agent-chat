@@ -216,7 +216,20 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
     let alice = enroll_via_server_client(&base_url, &alice_user, "Alice Laptop", 10).await;
     let bob = enroll_via_server_client(&base_url, &bob_user, "Bob Desktop", 20).await;
 
-    // 2. Directory & device key lookup.
+    // 2. Scoped directory & device key lookup: strangers are hidden until befriended or sharing.
+    let before_friend = bob.client.find_participants("alice").await.unwrap();
+    assert!(
+        before_friend.is_empty(),
+        "unrelated accounts must not leak in directory search"
+    );
+    app::store::friends::send_request(alice_user.id, bob_user.id)
+        .await
+        .unwrap();
+    assert!(
+        app::store::friends::accept(bob_user.id, alice_user.id)
+            .await
+            .unwrap()
+    );
     let found = bob.client.find_participants("alice").await.unwrap();
     assert!(found.iter().any(|p| p.id == alice.participant));
     let alice_devices = bob.client.devices(&alice.participant).await.unwrap();

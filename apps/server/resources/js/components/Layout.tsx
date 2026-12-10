@@ -38,9 +38,9 @@ const WORKSPACE_NAV: NavItem[] = [
   },
   {
     href: '/people',
-    label: 'Team directory',
+    label: 'Friends',
     icon: <PeopleIcon />,
-    matches: (url) => url.startsWith('/people'),
+    matches: (url) => url.startsWith('/people') || url.startsWith('/friends'),
   },
   {
     href: '/settings',
@@ -241,7 +241,7 @@ export function Layout({
               <div className="popover popover-bottom-left" role="menu" aria-label="Workspace details">
                 <div className="popover-header">
                   <span className="popover-title">{props.app_name}</span>
-                  <span className="popover-sub">{serverUrl || 'Team server'}</span>
+                  <span className="popover-sub">{serverUrl || 'Agent Chat server'}</span>
                 </div>
                 {serverUrl && (
                   <button type="button" className="popover-item" role="menuitem" onClick={copyServer}>
@@ -282,7 +282,7 @@ export function Layout({
               </span>
               <span className="workspace-meta">
                 <span className="workspace-name">{props.app_name}</span>
-                <span className="workspace-sub">Workspace details</span>
+                <span className="workspace-sub">Server details</span>
               </span>
               <ChevronDownIcon />
             </button>

@@ -23,6 +23,7 @@ use agentchat_viewmodel::{Screen, ScreenState, SetupView, ViewIntent, ViewSnapsh
 use serde_json::{Value, json};
 
 use crate::CliError;
+use crate::callback::{self, CallbackListener, CallbackOutcome};
 use crate::clients::{
     ClientContext, ClientHarness, ClientSetupOptions, check_client_configs, run_client_setup,
 };
@@ -133,7 +134,7 @@ pub async fn status(target: &Target) -> Result<(), CliError> {
         if s.running { "running" } else { "stopped" }
     );
     println!(
-        "Team server: {}",
+        "Server: {}",
         s.server_url
             .as_deref()
             .unwrap_or("not set up (run `agentchat setup`)")
@@ -428,48 +429,120 @@ pub async fn approve(
     approve_with_client(&mut client, hold, decision, reply, &mut input, &mut out).await
 }
 
-async fn setup_with_client(
+/// Resolves the target server URL: explicit `--server` override, else the daemon's existing
+/// configured server, else the default hosted Agent Chat server from `brand.toml`.
+#[must_use]
+pub fn resolve_setup_server(explicit: Option<String>, daemon_default: Option<&str>) -> String {
+    if let Some(url) = explicit.filter(|s| !s.trim().is_empty()) {
+        return url;
+    }
+    if let Some(url) = daemon_default.filter(|s| !s.trim().is_empty()) {
+        return url.to_owned();
+    }
+    Brand::CURRENT.default_server_url.to_owned()
+}
+
+async fn setup_with_client_and_opener<F, Fut>(
     client: &mut DaemonClient,
     server: Option<String>,
+    no_browser: bool,
     wait: Duration,
     out: &mut dyn std::io::Write,
-) -> Result<(), CliError> {
+    mut open_browser: F,
+) -> Result<(), CliError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
     let initial = first_snapshot(client, Screen::Setup).await?;
-    let started_sign_in = server.is_some();
-    let mut last_code: Option<String> = None;
-    let mut pending_snap: Option<ViewSnapshot> = if let Some(url) = server {
-        dispatch(client, ViewIntent::SetServer { url }).await?;
-        let started = dispatch_value(client, ViewIntent::StartSignIn).await?;
-        if let (Some(verify_url), Some(code)) = (
-            started
-                .get("url")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty()),
-            started
-                .get("code")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty()),
-        ) {
-            writeln!(out, "Open {verify_url} and confirm the code {code}.").map_err(io_err)?;
-            last_code = Some(code.to_string());
+    let existing_default = match &initial.state {
+        ScreenState::Setup(SetupView::Ready {
+            account,
+            server: current_server,
+            device_fp,
+        }) if server.is_none() => {
+            writeln!(out, "Signed in as {account} on {current_server}.").map_err(io_err)?;
+            writeln!(out, "This device's safety number: {device_fp}").map_err(io_err)?;
+            return Ok(());
         }
-        None
-    } else {
-        Some(initial)
+        ScreenState::Setup(SetupView::EnterServer { default_url, .. }) => default_url.clone(),
+        _ => None,
     };
+
+    let target_server = resolve_setup_server(server, existing_default.as_deref());
+    dispatch(client, ViewIntent::SetServer { url: target_server }).await?;
+    let started = dispatch_value(client, ViewIntent::StartSignIn).await?;
+
+    let mut last_code: Option<String> = None;
+    let mut using_browser_callback = false;
+    let mut callback_rx: Option<tokio::sync::oneshot::Receiver<Result<CallbackOutcome, CliError>>> =
+        None;
+
+    let try_start_browser = |verify_url: &str,
+                             code: &str,
+                             out: &mut dyn std::io::Write,
+                             last_code: &mut Option<String>|
+     -> Result<(), CliError> {
+        writeln!(out, "Open {verify_url} and confirm the code {code}.").map_err(io_err)?;
+        *last_code = Some(code.to_owned());
+        Ok(())
+    };
+
+    if let (Some(verify_url), Some(code)) = (
+        started
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty()),
+        started
+            .get("code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty()),
+    ) {
+        if !no_browser && let Ok(listener) = CallbackListener::bind().await {
+            let browser_url = listener.build_browser_url(verify_url, code);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let _ = tx.send(listener.wait_for_decision().await);
+            });
+            if open_browser(browser_url.clone()).await.is_ok() {
+                writeln!(out, "Opening your browser to sign in...").map_err(io_err)?;
+                writeln!(out, "If it does not open, visit {browser_url}").map_err(io_err)?;
+                using_browser_callback = true;
+                callback_rx = Some(rx);
+                last_code = Some(code.to_owned());
+            } else {
+                try_start_browser(verify_url, code, out, &mut last_code)?;
+            }
+        } else {
+            try_start_browser(verify_url, code, out, &mut last_code)?;
+        }
+    }
 
     let deadline = tokio::time::Instant::now() + wait;
     let mut saw_confirm_snapshot = false;
     loop {
-        let snap = match pending_snap.take() {
-            Some(s) => s,
-            None => {
-                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if left.is_zero() {
-                    return Err(CliError::Daemon("sign-in was not confirmed in time".into()));
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Err(CliError::Daemon("sign-in was not confirmed in time".into()));
+        }
+        let snap = if let Some(rx) = callback_rx.as_mut() {
+            tokio::select! {
+                cb = rx => {
+                    callback_rx = None;
+                    match cb {
+                        Ok(Ok(CallbackOutcome::Denied)) => {
+                            return Err(CliError::Daemon("sign-in was declined".into()));
+                        }
+                        Ok(Ok(CallbackOutcome::Approved)) | Ok(Err(_)) | Err(_) => {
+                            // Continue waiting for daemon's Ready snapshot so credentials are persisted.
+                            continue;
+                        }
+                    }
                 }
-                next_snapshot(client, left, "sign-in was not confirmed in time").await?
+                res = next_snapshot(client, left, "sign-in was not confirmed in time") => res?,
             }
+        } else {
+            next_snapshot(client, left, "sign-in was not confirmed in time").await?
         };
         if let ScreenState::Setup(view) = &snap.state {
             match view {
@@ -478,35 +551,51 @@ async fn setup_with_client(
                     server,
                     device_fp,
                 } => {
-                    writeln!(out, "Signed in as {account} on {server}.").map_err(io_err)?;
-                    writeln!(out, "This device's safety number: {device_fp}").map_err(io_err)?;
+                    if using_browser_callback {
+                        writeln!(out, "Signed in.").map_err(io_err)?;
+                    } else {
+                        writeln!(out, "Signed in as {account} on {server}.").map_err(io_err)?;
+                        writeln!(out, "This device's safety number: {device_fp}")
+                            .map_err(io_err)?;
+                    }
                     return Ok(());
                 }
                 SetupView::ConfirmInBrowser { url, code } => {
                     saw_confirm_snapshot = true;
                     if last_code.as_ref() != Some(code) {
+                        if !no_browser
+                            && !using_browser_callback
+                            && let Ok(listener) = CallbackListener::bind().await
+                        {
+                            let browser_url = listener.build_browser_url(url, code);
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            tokio::spawn(async move {
+                                let _ = tx.send(listener.wait_for_decision().await);
+                            });
+                            if open_browser(browser_url.clone()).await.is_ok() {
+                                writeln!(out, "Opening your browser to sign in...")
+                                    .map_err(io_err)?;
+                                writeln!(out, "If it does not open, visit {browser_url}")
+                                    .map_err(io_err)?;
+                                using_browser_callback = true;
+                                callback_rx = Some(rx);
+                                last_code = Some(code.clone());
+                                continue;
+                            }
+                        }
                         writeln!(out, "Open {url} and confirm the code {code}.").map_err(io_err)?;
                         last_code = Some(code.clone());
                     }
                 }
-                SetupView::EnterServer { error, default_url } => {
+                SetupView::EnterServer { error, .. } => {
                     if let Some(e) = error {
                         return Err(CliError::Daemon(e.clone()));
                     }
-                    if started_sign_in {
-                        if saw_confirm_snapshot {
-                            return Err(CliError::Daemon("sign-in did not complete".into()));
-                        }
-                        // Intermediate EnterServer snapshot emitted by SetServer before
-                        // StartSignIn's ConfirmInBrowser snapshot arrives; keep waiting.
-                    } else if saw_confirm_snapshot {
+                    if saw_confirm_snapshot {
                         return Err(CliError::Daemon("sign-in did not complete".into()));
-                    } else {
-                        let hint = default_url.as_deref().unwrap_or("https://your-team-server");
-                        return Err(CliError::Usage(format!(
-                            "not connected to a team server; run `agentchat setup --server {hint}` to connect"
-                        )));
                     }
+                    // Intermediate EnterServer snapshot emitted by SetServer before
+                    // StartSignIn's ConfirmInBrowser snapshot arrives; keep waiting.
                 }
             }
         }
@@ -516,6 +605,7 @@ async fn setup_with_client(
 pub async fn setup(
     target: &Target,
     server: Option<String>,
+    no_browser: bool,
     client_harness: Option<String>,
     client_opts: ClientSetupOptions,
 ) -> Result<(), CliError> {
@@ -536,7 +626,15 @@ pub async fn setup(
     require_tty("agentchat setup")?;
     let mut client = connect_or_start(target, None).await?;
     let mut out = std::io::stdout();
-    setup_with_client(&mut client, server, SETUP_WAIT, &mut out).await
+    setup_with_client_and_opener(
+        &mut client,
+        server,
+        no_browser,
+        SETUP_WAIT,
+        &mut out,
+        |url| async move { callback::open_in_browser(&url).await },
+    )
+    .await
 }
 
 /// Exit code used when `agentchatd` blocks a harness hook event.
@@ -724,9 +822,9 @@ fn worker_bypass_active_from<F>(lookup: F) -> bool
 where
     F: Fn(&str) -> Option<std::ffi::OsString>,
 {
-    WORKER_BYPASS_ENV_VARS.iter().any(|name| {
-        lookup(name).is_some_and(|val| !val.to_string_lossy().trim().is_empty())
-    })
+    WORKER_BYPASS_ENV_VARS
+        .iter()
+        .any(|name| lookup(name).is_some_and(|val| !val.to_string_lossy().trim().is_empty()))
 }
 
 fn worker_bypass_output(harness: &str, event: &str) -> Value {
@@ -911,7 +1009,7 @@ pub async fn doctor(target: &Target) -> Result<(), CliError> {
                 check(
                     s.server_url.is_some(),
                     format!(
-                        "team server {}",
+                        "server {}",
                         s.server_url.as_deref().unwrap_or("not configured")
                     ),
                 );
@@ -1500,11 +1598,13 @@ mod tests {
             .await
             .unwrap();
         let mut out = Vec::new();
-        setup_with_client(
+        setup_with_client_and_opener(
             &mut client,
             Some("https://chat.example.com".into()),
+            true,
             Duration::from_secs(2),
             &mut out,
+            |_url| async { Err("disabled".into()) },
         )
         .await
         .unwrap();
@@ -1589,11 +1689,13 @@ mod tests {
             .await
             .unwrap();
         let mut out = Vec::new();
-        let err = setup_with_client(
+        let err = setup_with_client_and_opener(
             &mut client,
             Some("https://chat.example.com".into()),
+            true,
             Duration::from_secs(2),
             &mut out,
+            |_url| async { Err("disabled".into()) },
         )
         .await
         .unwrap_err();
@@ -1867,10 +1969,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn setup_without_server_exits_nonzero_unless_ready_and_accepts_confirm_snapshot_fallback()
+    async fn setup_without_server_defaults_to_managed_relay_and_accepts_confirm_snapshot_fallback()
     {
-        // 1. Without --server on EnterServer -> Usage error (does not exit 0).
-        let (dir, endpoint) = temp_endpoint("setup-no-server");
+        // 1. Without --server on EnterServer -> defaults to Brand::CURRENT.default_server_url.
+        let (dir, endpoint) = temp_endpoint("setup-default-server");
         let listener = PortableIpc.bind(&endpoint).await.unwrap();
         let server = tokio::spawn(async move {
             let conn = listener.accept().await.unwrap();
@@ -1889,20 +1991,201 @@ mod tests {
                 },
             )
             .await;
+            let set = read_req(&mut r).await;
+            assert_eq!(set.params["intent"]["intent"], "set_server");
+            assert_eq!(
+                set.params["intent"]["url"],
+                Brand::CURRENT.default_server_url
+            );
+            send_frame(
+                &mut w,
+                &JsonRpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id: set.id,
+                    result: Some(Value::Bool(true)),
+                    error: None,
+                },
+            )
+            .await;
+            let start = read_req(&mut r).await;
+            assert_eq!(start.params["intent"]["intent"], "start_sign_in");
+            send_frame(
+                &mut w,
+                &JsonRpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id: start.id,
+                    result: Some(json!({
+                        "url": format!("{}/link", Brand::CURRENT.default_server_url),
+                        "code": "BCDF-GHJK"
+                    })),
+                    error: None,
+                },
+            )
+            .await;
+            send_frame(
+                &mut w,
+                &JsonRpcNotification {
+                    jsonrpc: "2.0".into(),
+                    method: "view.snapshot".into(),
+                    params: json!({
+                        "snapshot": setup_snap(2, SetupView::Ready {
+                            account: "Fitz".into(),
+                            server: Brand::CURRENT.default_server_url.into(),
+                            device_fp: "1111 2222".into(),
+                        })
+                    }),
+                },
+            )
+            .await;
         });
         let mut client = DaemonClient::connect(&PortableIpc, &endpoint)
             .await
             .unwrap();
         let mut out = Vec::new();
-        let err = setup_with_client(&mut client, None, Duration::from_secs(2), &mut out)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, CliError::Usage(_)));
+        setup_with_client_and_opener(
+            &mut client,
+            None,
+            true,
+            Duration::from_secs(2),
+            &mut out,
+            |_url| async { Err("disabled".into()) },
+        )
+        .await
+        .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains(Brand::CURRENT.default_server_url));
+        assert!(rendered.contains("Signed in as Fitz"));
         drop(client);
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
-        // 2. With --server when StartSignIn reply omits url/code -> renders from ConfirmInBrowser snapshot.
+        // 2. Browser callback flow: opens loopback URL, serves confirmation HTML, prints "Signed in.".
+        let (dir, endpoint) = temp_endpoint("setup-browser-callback");
+        let listener = PortableIpc.bind(&endpoint).await.unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(conn.stream);
+            let mut r = BufReader::new(r);
+            let sub = read_req(&mut r).await;
+            send_frame(
+                &mut w,
+                &JsonRpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id: sub.id,
+                    result: Some(json!({
+                        "snapshots": [setup_snap(1, SetupView::EnterServer { default_url: None, error: None })]
+                    })),
+                    error: None,
+                },
+            )
+            .await;
+            let set = read_req(&mut r).await;
+            send_frame(
+                &mut w,
+                &JsonRpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id: set.id,
+                    result: Some(Value::Bool(true)),
+                    error: None,
+                },
+            )
+            .await;
+            let start = read_req(&mut r).await;
+            send_frame(
+                &mut w,
+                &JsonRpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id: start.id,
+                    result: Some(json!({
+                        "url": "https://agent-chat-production-aqqdz8.laravel.cloud/link",
+                        "code": "BCDF-GHJK"
+                    })),
+                    error: None,
+                },
+            )
+            .await;
+            let _ = ready_rx.await;
+            send_frame(
+                &mut w,
+                &JsonRpcNotification {
+                    jsonrpc: "2.0".into(),
+                    method: "view.snapshot".into(),
+                    params: json!({
+                        "snapshot": setup_snap(2, SetupView::Ready {
+                            account: "Fitz".into(),
+                            server: Brand::CURRENT.default_server_url.into(),
+                            device_fp: "1111 2222".into(),
+                        })
+                    }),
+                },
+            )
+            .await;
+        });
+        let mut client = DaemonClient::connect(&PortableIpc, &endpoint)
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let ready_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(ready_tx)));
+        let ready_tx_opener = std::sync::Arc::clone(&ready_tx);
+        setup_with_client_and_opener(
+            &mut client,
+            None,
+            false,
+            Duration::from_secs(3),
+            &mut out,
+            move |browser_url| {
+                let ready_tx_opener = std::sync::Arc::clone(&ready_tx_opener);
+                async move {
+                    // Extract callback port and state from browser_url and simulate the server redirect.
+                    let (_, query) = browser_url.split_once('?').unwrap();
+                    let mut cb_raw = String::new();
+                    let mut state = String::new();
+                    for pair in query.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            if k == "callback" {
+                                cb_raw = v.replace("%3A", ":").replace("%2F", "/");
+                            } else if k == "state" {
+                                state = v.to_owned();
+                            }
+                        }
+                    }
+                    assert!(cb_raw.starts_with("http://127.0.0.1:"));
+                    let port: u16 = cb_raw
+                        .trim_start_matches("http://127.0.0.1:")
+                        .trim_end_matches("/callback")
+                        .parse()
+                        .unwrap();
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                            .await
+                            .unwrap();
+                        let req = format!(
+                            "GET /callback?state={state}&status=approved HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                        );
+                        stream.write_all(req.as_bytes()).await.unwrap();
+                        let mut resp = String::new();
+                        stream.read_to_string(&mut resp).await.unwrap();
+                        assert!(resp.contains("Signed in to Agent Chat. You can close this tab."));
+                        if let Some(tx) = ready_tx_opener.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    });
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("Opening your browser to sign in..."));
+        assert!(rendered.contains("Signed in.\n"));
+        drop(client);
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. With --server when StartSignIn reply omits url/code -> renders from ConfirmInBrowser snapshot.
         let (dir, endpoint) = temp_endpoint("setup-confirm-snap");
         let listener = PortableIpc.bind(&endpoint).await.unwrap();
         let server = tokio::spawn(async move {
@@ -1984,11 +2267,13 @@ mod tests {
             .await
             .unwrap();
         let mut out = Vec::new();
-        setup_with_client(
+        setup_with_client_and_opener(
             &mut client,
             Some("https://chat.example.com".into()),
+            true,
             Duration::from_secs(2),
             &mut out,
+            |_url| async { Err("disabled".into()) },
         )
         .await
         .unwrap();

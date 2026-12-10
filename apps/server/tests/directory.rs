@@ -1,4 +1,5 @@
-//! Team directory scoping, device key bundle distribution, and presence scoping.
+//! Session- and friend-scoped directory visibility, device key bundle distribution, and presence
+//! scoping (zero global user leakage on the public network, P-17/T-53).
 
 #![allow(
     clippy::unwrap_used,
@@ -9,21 +10,46 @@
 
 mod support;
 
+use app::store::friends;
 use laravel::testing::prelude::*;
 use serde_json::json;
 use support::{enroll, pair, user};
 
+async fn befriend(a: i64, b: i64) {
+    friends::send_request(a, b).await.unwrap();
+    assert!(friends::accept(b, a).await.unwrap());
+}
+
 #[laravel::test]
-async fn directory_search_never_exposes_emails_or_revoked_devices(app: Application) {
+async fn directory_search_scopes_to_self_friends_and_sessions_and_hides_strangers(
+    app: Application,
+) {
     let alice_user = user("alice").await;
-    let _ = user("alicia").await;
-    let _ = user("bob").await;
+    let alicia_user = user("alicia").await;
+    let _stranger_bob = user("bob").await;
     let alice = enroll(&app, &alice_user, "alice-laptop", 1).await;
     let old = enroll(&app, &alice_user, "alice-old-desktop", 2).await;
     app.post(format!("/devices/{}/revoke", old.id))
         .acting_as(&alice_user)
         .await
         .assert_redirect();
+
+    // Before befriending Alicia, Alice sees ONLY herself on both /api/v1/directory and /api/v1/people.
+    app.get("/api/v1/directory?q=ALI")
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1)
+        .assert_json_path("0.handle", "alice");
+    app.get("/api/v1/people")
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1)
+        .assert_json_path("0.handle", "alice");
+
+    // Once Alice and Alicia are accepted friends, Alicia appears while stranger Bob remains hidden.
+    befriend(alice_user.id, alicia_user.id).await;
 
     let response = app.get("/api/v1/directory?q=ALI").token(&alice.token).await;
     response
@@ -62,11 +88,17 @@ async fn directory_search_never_exposes_emails_or_revoked_devices(app: Applicati
         .await
         .assert_ok()
         .assert_json_count(0);
+    // Unfiltered query still returns only self + friend (never stranger Bob).
     app.get("/api/v1/directory")
         .token(&alice.token)
         .await
         .assert_ok()
-        .assert_json_count(3);
+        .assert_json_count(2);
+    app.get("/api/v1/people")
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count(2);
     app.get(format!("/api/v1/directory?q={}", "x".repeat(65)))
         .token(&alice.token)
         .await
@@ -74,11 +106,27 @@ async fn directory_search_never_exposes_emails_or_revoked_devices(app: Applicati
 }
 
 #[laravel::test]
-async fn device_key_bundles_are_distributed_per_participant(app: Application) {
+async fn device_key_bundles_are_scoped_to_visible_participants(app: Application) {
     let alice_user = user("alice").await;
     let bob_user = user("bob").await;
     let alice = enroll(&app, &alice_user, "laptop", 1).await;
     let bob = enroll(&app, &bob_user, "laptop", 2).await;
+
+    // Stranger cannot probe Bob's device keys.
+    app.get(format!("/api/v1/users/{}/devices", bob_user.public_id))
+        .token(&alice.token)
+        .await
+        .assert_not_found();
+
+    // Self lookup always works.
+    app.get(format!("/api/v1/users/{}/devices", alice_user.public_id))
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1);
+
+    // After becoming accepted friends, Alice can fetch Bob's active device key bundle.
+    befriend(alice_user.id, bob_user.id).await;
     app.get(format!("/api/v1/users/{}/devices", bob_user.public_id))
         .token(&alice.token)
         .await
@@ -158,6 +206,9 @@ async fn ungranted_directory_responses_strip_lan_candidates_and_transport_key(ap
     let bob_user = user("bob").await;
     let alice = enroll(&app, &alice_user, "alice-laptop", 11).await;
     let bob = enroll(&app, &bob_user, "bob-laptop", 12).await;
+
+    // Befriend Alice and Bob (no session grant yet): directory/devices work, but LAN hints stay stripped.
+    befriend(alice_user.id, bob_user.id).await;
 
     let transport_key = agentchat_protocol::B64(vec![0x5a; 32]);
     let candidate = "10.42.0.19:7777";

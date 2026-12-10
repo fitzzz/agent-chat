@@ -4,7 +4,14 @@ import { formatOsLabel } from '../shared';
 import type { LinkDevicePage } from '../types/contracts';
 
 export default function LinkDevice(props: LinkDevicePage) {
-  const form = useForm({ code: props.prefilled_code ?? '', decision: 'approve' });
+  const hasCallback = Boolean(props.callback_url && props.callback_state);
+  const showDirectApprove = Boolean(hasCallback && props.device_name && props.prefilled_code);
+  const form = useForm({
+    code: props.prefilled_code ?? '',
+    decision: 'approve',
+    callback: props.callback_url ?? '',
+    state: props.callback_state ?? '',
+  });
   const decide = (decision: 'approve' | 'deny') => {
     form.transform((data) => ({ ...data, decision }));
     form.post('/link');
@@ -12,7 +19,11 @@ export default function LinkDevice(props: LinkDevicePage) {
   return (
     <Layout
       title="Link a device"
-      subtitle="Confirm the pairing code shown in your local app."
+      subtitle={
+        showDirectApprove
+          ? 'Confirm signing in on this computer. Your browser will return to the terminal automatically.'
+          : 'Confirm the pairing code shown in your local app.'
+      }
       contextLabel="Local client"
     >
       <div className="link-device-card">
@@ -34,16 +45,18 @@ export default function LinkDevice(props: LinkDevicePage) {
           <p className="muted">Enter the 8-character code displayed on your computer.</p>
         )}
 
-        <label className="field-label">
-          <span>Code</span>
-          <input
-            className="text-input tabular"
-            value={form.data.code}
-            onChange={(e) => form.setData('code', e.target.value)}
-            placeholder="BCDF-GHJK"
-            autoCapitalize="characters"
-          />
-        </label>
+        {!showDirectApprove && (
+          <label className="field-label">
+            <span>Code</span>
+            <input
+              className="text-input tabular"
+              value={form.data.code}
+              onChange={(e) => form.setData('code', e.target.value)}
+              placeholder="BCDF-GHJK"
+              autoCapitalize="characters"
+            />
+          </label>
+        )}
         {form.errors.code && <p className="error-text">{form.errors.code}</p>}
 
         <div className="btn-row">

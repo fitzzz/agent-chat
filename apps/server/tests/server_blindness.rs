@@ -30,7 +30,7 @@ use support::{ShareOptions, TestDevice, create_share, enroll, now_ms, redeem, se
 use tokio::sync::mpsc;
 
 /// Tables the application owns (framework cache/session/migration tables are excluded).
-const APP_TABLES: [&str; 10] = [
+const APP_TABLES: [&str; 11] = [
     "users",
     "user_settings",
     "devices",
@@ -41,6 +41,7 @@ const APP_TABLES: [&str; 10] = [
     "mailbox",
     "setting_requests",
     "activity",
+    "friends",
 ];
 
 /// Column-name fragments that would indicate plaintext or secret storage.

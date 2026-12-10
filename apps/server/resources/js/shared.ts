@@ -20,7 +20,7 @@ export const MODE_LABELS: Record<AnsweringMode, string> = {
 export const MODE_DESCRIPTIONS: Record<AnsweringMode, string> = {
   live_read_only:
     'Clean questions go straight to your open agent under its normal harness permissions, with hard fences protecting secrets and configs.',
-  ask_me_first: 'Pauses every teammate question in your system tray until you click Allow.',
+  ask_me_first: 'Pauses every incoming question in your system tray until you click Allow.',
   shared_context_only: 'Answers from files and notes you share. Asks before reading your private chat.',
   read_only_side_helper: 'A read-only copy of your live chat answers without interrupting your terminal.',
 };
@@ -50,7 +50,7 @@ export const ACTION_POLICY_LABELS: Record<ActionPolicy, string> = {
 
 export const ACTION_POLICY_DESCRIPTIONS: Record<ActionPolicy, string> = {
   ask_before_actions:
-    'Any file edit or command a teammate asks for pauses once for your Allow or Decline.',
+    'Any file edit or command someone asks for pauses once for your Allow or Decline.',
   allow_own_computers:
     'Your own linked computers can edit files and run commands here without asking. Everyone else still asks.',
   allow_everyone_here:

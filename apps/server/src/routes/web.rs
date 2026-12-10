@@ -9,12 +9,22 @@ pub fn routes(route: &mut Router) {
     route.middleware(RedirectIfAuthenticated).group(|route| {
         route.get("/login", dashboard::show_login);
         route.post("/login", dashboard::login);
+        route.get("/register", dashboard::show_register);
+        route.post("/register", dashboard::register);
     });
 
     route.middleware(Authenticate).group(|route| {
         route.post("/logout", dashboard::logout);
         route.get("/", dashboard::dashboard);
         route.get("/people", dashboard::people);
+        route.get("/friends", dashboard::people);
+        route.post("/friends/request", dashboard::send_friend_request);
+        route.post("/friends/{handle}/accept", dashboard::accept_friend_request);
+        route.post(
+            "/friends/{handle}/decline",
+            dashboard::decline_friend_request,
+        );
+        route.post("/friends/{handle}/remove", dashboard::remove_friend);
         route.get("/sessions", dashboard::sessions);
         route.post("/sessions/{id}/mode", dashboard::update_mode);
         route.post("/sessions/{id}/stop", dashboard::stop_session);

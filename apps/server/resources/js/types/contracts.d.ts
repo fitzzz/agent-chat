@@ -115,6 +115,10 @@ export type DeviceRecord = { id: DeviceId, name: string, os: string, keys: Devic
 
 export type DirectoryParticipant = { id: ParticipantId, handle: string, display_name: string, online: boolean, devices: Array<DeviceRecord>, };
 
+export type FriendRequestDto = { id: ParticipantId, handle: string, display_name: string, created_at: Timestamp, };
+
+export type FriendsListResponse = { friends: Array<DirectoryParticipant>, incoming_requests: Array<FriendRequestDto>, outgoing_requests: Array<FriendRequestDto>, };
+
 export type SettingRequestKind = "widen_answering_mode" | "allow_intent" | "enable_own_computer_actions" | "set_session_action_policy";
 
 export type SettingRequestStatus = "pending" | "accepted" | "declined" | "expired";
@@ -145,7 +149,7 @@ export type ConnectorInfoDto = { id: string, name: string, enabled: boolean, };
 
 export type DashboardPage = { user_handle: string, user_name: string, active_sessions: number, online_devices: number, pending_setting_requests: number, recent_activity: Array<ActivityEventDto>, sessions: Array<ManagedSessionDto>, session_meta: { [key in string]: SessionWebMetaDto }, server_url: string, };
 
-export type PeoplePage = { participants: Array<DirectoryParticipant>, current_user_handle: string, shared_sessions_by_peer: { [key in string]: Array<string> }, own_shared_session_count: number, server_url: string, };
+export type PeoplePage = { participants: Array<DirectoryParticipant>, current_user_handle: string, shared_sessions_by_peer: { [key in string]: Array<string> }, own_shared_session_count: number, server_url: string, friend_ids: Array<string>, incoming_requests: Array<FriendRequestDto>, outgoing_requests: Array<FriendRequestDto>, };
 
 export type ManagedSessionDto = { id: SharedSessionId, device_id: DeviceId, device_name: string, title: string, runs_in: string, answering_mode: AnsweringMode, wakes_by_itself: boolean, active_grants: number, pending_widening_request: SettingRequestDto | null, action_policy?: ActionPolicy | null, effective_action_policy: ActionPolicy, 
 /**
@@ -159,7 +163,7 @@ export type ActivityPage = { events: Array<ActivityEventDto>, peer_names: { [key
 
 export type DevicesPage = { devices: Array<DeviceRecord>, server_url: string, peers: Array<DirectoryParticipant>, connectors: Array<ConnectorInfoDto>, };
 
-export type LinkDevicePage = { prefilled_code?: string | null, device_name: string | null, os: string | null, safety_number?: string | null, };
+export type LinkDevicePage = { prefilled_code?: string | null, device_name: string | null, os: string | null, safety_number?: string | null, callback_url?: string | null, callback_state?: string | null, };
 
 export type InstallCommand = { os: string, label: string, command: string, };
 

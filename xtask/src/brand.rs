@@ -15,6 +15,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
            urlScheme: {:?},\n\
            reverseDns: {:?},\n\
            envPrefix: {:?},\n\
+           defaultServerUrl: {:?},\n\
            bins: {{\n\
              daemon: {:?},\n\
              tray: {:?},\n\
@@ -28,6 +29,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         b.url_scheme,
         b.reverse_dns,
         b.env_prefix,
+        b.default_server_url,
         b.bin_daemon,
         b.bin_tray,
         b.bin_cli,
