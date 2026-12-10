@@ -1,4 +1,4 @@
-{"scenario":"busy_queue_no_interrupt","op":"ring","session":"th-1","expect":{"outcome":"queued"}}
-# An active turn is never steered (`turn/start` steers busy turns!) or interrupted: `thread/queue/add` queues cleanly after the active turn completes.
+{"scenario":"busy_queue_no_interrupt","op":"ring","session":"th-1","expect":{"outcome":"delivered","native_turn":"turn-10"}}
+# Verified on Codex 0.175.0: `turn/start` steers an active turn directly without interrupting or queuing.
 {"door":"local_socket","method":"thread/read","params":{"threadId":"th-1","includeTurns":false},"result":{"thread":{"id":"th-1","ephemeral":false,"status":{"type":"active","activeFlags":[]}}}}
-{"door":"local_socket","method":"thread/queue/add","params":{"threadId":"th-1","clientUserMessageId":"$ANY","input":[{"type":"text","text":"${DOORBELL}","text_elements":[]}]},"result":{"queuedSubmission":{"id":"q-10","clientUserMessageId":"agentchat-tk_01HZX3F5K8Q4W9M2N6P7R8S9T0","input":[]}}}
+{"door":"local_socket","method":"turn/start","params":{"threadId":"th-1","input":[{"type":"text","text":"${DOORBELL}","text_elements":[]}]},"result":{"turn":{"id":"turn-10","status":"inProgress"}}}

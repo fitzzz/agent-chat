@@ -23,13 +23,14 @@ Real integration traps verified against live hosts and harnesses (`agy`, `claude
 - **Verified examples:** **Paseo `0.20.3`** (`~/.local/bin/paseo -> AppRun` dumped core on every poll and prefixed JSON stdout with `[desktop] app startup`).
 - **Class fix / check:** Canonicalize the configured CLI binary and prefer bundled headless wrappers (`resources/bin/<cli>`) when present; strip leading non-JSON lines before parsing JSON stdout; always test the live binary under `setpriv --no-new-privs env -i PATH=... HOME=... LANG=...`.
 
-## G-C3 · CWD-Scoped Listing, Blocking `send`, and Interrupt-by-Default Wakes
+## G-C3 · CWD-Scoped Listing, Blocking `send`, `if: idle` Mismatches & Steer-vs-Queue/Interrupt Defaults
 
-- **Symptom:** `ls` defaults to the daemon's cwd (returning `[]` for all user workspaces); `send` blocks until turn completion (tripping `cli_timeout_ms` -> `DeliveryOutcome::Uncertain`) or defaults to `interrupt`/`steer` (corrupting the user's active turn or draft).
+- **Symptom:** `ls` defaults to the daemon's cwd (returning `[]` for all user workspaces); `send` blocks until turn completion (tripping `cli_timeout_ms` -> `DeliveryOutcome::Uncertain`), defaults to `interrupt` (aborting/replacing the active turn) for external callers, queues behind active turns instead of steering, or passes `if: "idle"` which rejects finished (`done`), working, and silent (`status: null`) terminals with `status_mismatch`.
 - **Verified examples:**
-  - **Paseo `0.20.3`:** Required `ls -g --json` (global across workspaces), top-level JSON array + `name`/`permission` mapping, and `send --behavior queue --no-wait --json`.
-  - **Codex `0.175.0`:** `turn/start` steered active turns; switched to atomic `thread/queue/add` (and `codex queue --disable daemon_auto_start --thread` for `--no-daemon`).
-- **Class fix / check:** Verify workspace-global listing flags, explicit non-interrupt queue flags, and non-blocking return flags against the real binary, plus live busy-turn and unsent-draft preservation tests.
+  - **Herdr (`hc 0.1.23`):** `terminal.get` reports finished agent turns as `status.state = "done"`, ended-with-error turns as `"error"`, and silent terminals as `status = null`. Passing `"if": "idle"` to `terminal.send` rejects `done`, `working`, and silent terminals with `status_mismatch`, and mapping live `status: null` to `SessionState::Unknown` caused `ConnectorHost` Step-2 enclosing host guards to refuse silent terminals before `terminal.send` ran. Fixed by omitting `"if"`, steering `done`/`idle`/`working`/`silent` terminals directly via `terminal.send {force: false, timeout: 60}`, and mapping live `status: null`/`done`/`error` to `SessionState::Idle` (while `blocked` dialogs and human drafts stay refused).
+  - **Paseo `0.20.3`:** Required `ls -g --json` (global across workspaces), top-level JSON array + `name`/`permission` mapping, and `send --behavior steer --no-wait --json` (without `PASEO_AGENT_ID`, external callers default to `interrupt`, while `--behavior queue` defers behind active turns instead of steering).
+  - **Codex `0.175.0`:** On `codex app-server`, `turn/start` natively starts idle turns AND steers already-active turns atomically (without `expectedTurnId` races or `thread/queue/add`'s queuing / `-32603` SQLite transaction-depth bug). Standalone `--no-daemon` and socketless Windows CLI sessions only expose `codex queue --disable daemon_auto_start --thread` (no `codex steer` CLI exists).
+- **Class fix / check:** Verify workspace-global listing flags, explicit non-interrupting **steer** flags (default across all agent-chat interactions; never `interrupt` or `--force`), non-blocking return flags, and exact idle/done/silent status words against the real binary, plus live busy-steer, blocked-dialog, and unsent-draft preservation tests.
 
 ## G-C4 · Wire Framing, Nested Socket Paths & `SUN_LEN` Symlinks
 

@@ -1,4 +1,4 @@
-{"scenario":"busy_queue_no_interrupt","op":"ring","session":"300@3000","env":{"processes":[{"pid":300,"started_at_ms":3000,"name":"claude","cwd":"/work/billing","cmdline":["claude"],"env":{"CLAUDE_CODE_MESSAGING_SOCKET":"/run/claude-300.sock","CLAUDE_CODE_MESSAGING_TOKEN":"tok-SECRET-300"}}]},"expect":{"outcome":"queued"}}
+{"scenario":"busy_queue_no_interrupt","op":"ring","session":"300@3000","env":{"processes":[{"pid":300,"started_at_ms":3000,"name":"claude","cwd":"/work/billing","cmdline":["claude"],"env":{"CLAUDE_CODE_MESSAGING_SOCKET":"/run/claude-300.sock","CLAUDE_CODE_MESSAGING_TOKEN":"tok-SECRET-300"}}]},"expect":{"outcome":"delivered"}}
 {"door":"hooks","method":"state.read","params":{"session":"300@3000"},"result":{"state":"busy"}}
-# Claude queues inbound messages behind the active turn itself (no interrupt).
+# Claude's inbox socket accepts live delivery during an active turn (no Agent Chat busy refusal or interrupt).
 {"door":"local_socket","method":"inbound","params":{"socket":"/run/claude-300.sock","line":"$ANY"},"result":{"status":"accepted"}}

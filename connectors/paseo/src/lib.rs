@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! WP-4 Paseo host connector (fixture-first until Phase-0 spike `S-5`).
+//! WP-4 Paseo host connector (verified against Paseo 0.20.3).
 //!
-//! Every wake goes through `paseo send --behavior queue` — external callers default to
-//! `interrupt`, so the connector ALWAYS passes the explicit queue behavior, even for idle
-//! agents. Paseo is the single writer for every nested agent it owns: the host never writes to
-//! a child's socket or pipe (see `connector-host::SessionGraph`).
+//! Every wake goes through `paseo send --behavior steer --no-wait --json` — external callers
+//! without `PASEO_AGENT_ID` default to `interrupt`, so the connector ALWAYS passes explicit
+//! `--behavior steer` to join an active turn immediately (never queuing by default and never
+//! interrupting/replacing a turn). Paseo is the single writer for every nested agent it owns:
+//! the host never writes to a child's socket or pipe (see `connector-host::SessionGraph`).
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -298,19 +299,19 @@ impl PaseoConnector {
             _ => {}
         }
         let text = doorbell.render();
-        // ALWAYS explicit queue + --no-wait: external callers default to `interrupt`, and
-        // omitting `--no-wait` blocks until the entire turn finishes (tripping the CLI timeout).
+        // ALWAYS explicit steer + --no-wait: external callers without `PASEO_AGENT_ID` default to
+        // `interrupt` (which replaces the turn), `--behavior queue` defers behind the active turn,
+        // and omitting `--no-wait` blocks until turn completion (tripping the CLI timeout).
         let args = [
             "send",
             "--behavior",
-            "queue",
+            "steer",
             "--no-wait",
             "--json",
             session.0.as_str(),
             text.as_str(),
         ];
         match self.run(&args).await {
-            Ok(_) if state == SessionState::Busy => Ok(DeliveryOutcome::Queued),
             Ok(v) => Ok(DeliveryOutcome::Delivered {
                 native_turn: v.get("turn").and_then(|t| {
                     t.as_str()
@@ -641,7 +642,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_queue() {
+    async fn explicit_steer() {
         for stem in [
             "idle_wake_doorbell_only",
             "busy_queue_no_interrupt",
@@ -658,10 +659,11 @@ mod tests {
                 .collect();
             assert_eq!(
                 &args[..3],
-                ["send", "--behavior", "queue"],
-                "{stem}: explicit queue first"
+                ["send", "--behavior", "steer"],
+                "{stem}: explicit steer first"
             );
-            assert!(!args.contains(&"interrupt"));
+            assert!(!args.contains(&"queue"), "{stem}: must never queue");
+            assert!(!args.contains(&"interrupt"), "{stem}: must never interrupt");
         }
     }
 
@@ -670,7 +672,7 @@ mod tests {
         let spawner = Arc::new(FakeSpawner::default());
         *spawner.next_output.lock().unwrap() = Some(SpawnOutput {
             exit_code: 0,
-            stdout: br#"{"queued":true}"#.to_vec(),
+            stdout: br#"{"steered":true}"#.to_vec(),
             stderr: Vec::new(),
             timed_out: false,
         });
@@ -683,7 +685,7 @@ mod tests {
         let text = doorbell().render();
         door.call(
             "send",
-            json!({"args": ["send", "--behavior", "queue", "a1", text]}),
+            json!({"args": ["send", "--behavior", "steer", "a1", text]}),
         )
         .await
         .unwrap();

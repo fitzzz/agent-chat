@@ -281,7 +281,9 @@ impl AcpConnector {
         self.require_rung()?;
         let (door, state) = self.door_of(session)?;
         if state != SessionState::Idle {
-            // ACP has no queue-behind-turn: busy/blocked/drafting sessions are never prompted.
+            // ACP v1 (`agent-client-protocol 5.7.0`) has no `session/steer` RPC: `session/prompt`
+            // is strictly single-in-flight per session and `session/cancel` would abort the active
+            // turn, so busy/blocked/drafting sessions cannot be prompted concurrently.
             return Ok(DeliveryOutcome::Refused { state });
         }
         let req = PromptRequest::new(

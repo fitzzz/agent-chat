@@ -732,14 +732,19 @@ impl Connector for DescriptorConnector {
                 });
             }
         };
+        let ring_op = self.op("ring")?;
+        let steers = ring_op
+            .as_ref()
+            .and_then(|op| op.spec.get("steers").and_then(Value::as_bool))
+            .unwrap_or(false);
         let queues = self.ceiling.contains(&Capability::QueueBehindTurn)
-            && self
-                .op("ring")?
+            && ring_op
+                .as_ref()
                 .and_then(|op| op.spec.get("queues").and_then(Value::as_bool))
                 .unwrap_or(false);
         match state {
             SessionState::Idle => {}
-            SessionState::Busy if options.mode != RingMode::IdleOnly && queues => {}
+            SessionState::Busy if options.mode != RingMode::IdleOnly && (steers || queues) => {}
             SessionState::Busy
             | SessionState::Blocked
             | SessionState::HumanDrafting
@@ -751,7 +756,7 @@ impl Connector for DescriptorConnector {
             .deliver("ring", session, &doorbell.get().render())
             .await
         {
-            Ok(Some(_)) if state == SessionState::Busy => Ok(DeliveryOutcome::Queued),
+            Ok(Some(_)) if state == SessionState::Busy && !steers => Ok(DeliveryOutcome::Queued),
             Ok(Some(v)) => Ok(DeliveryOutcome::Delivered {
                 native_turn: pointer_str(&v, "/turn"),
             }),

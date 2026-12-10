@@ -943,7 +943,9 @@ capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn"]
             .all(|c| c.args.first().map(String::as_str) != Some("send"))
     );
     assert_eq!(
-        host.ring(&ep, bell, RingMode::IdleOrQueue).await.unwrap(),
+        host.ring(&ep, bell.clone(), RingMode::IdleOrQueue)
+            .await
+            .unwrap(),
         DeliveryOutcome::Queued
     );
     assert!(
@@ -954,4 +956,58 @@ capabilities = ["discover", "report_state", "wake_idle", "queue_behind_turn"]
             .iter()
             .any(|c| c.args.first().map(String::as_str) == Some("send"))
     );
+
+    // Busy with steers = true: steers directly and returns Delivered (never Queued).
+    let steer_desc = r#"schema = 1
+id = "pi-steer"
+name = "Pi Steer"
+version = "0.1.0"
+role = "agent"
+max_capabilities = ["discover", "report_state", "wake_idle"]
+
+[runtime]
+kind = "descriptor"
+
+[params]
+binary = "pi"
+
+[params.ops.discover]
+door = "cli"
+args = ["sessions", "--json"]
+items = "/sessions"
+id = "/id"
+title = "/name"
+state = "/status"
+
+[params.ops.ring]
+door = "cli"
+args = ["send", "{session}", "{text}"]
+steers = true
+
+[[rungs]]
+id = "pi-cli"
+door = "cli"
+priority = 10
+capabilities = ["discover", "report_state", "wake_idle"]
+"#;
+    host.add_descriptor(steer_desc).unwrap();
+    *t.spawner.next_output.lock().unwrap() = Some(SpawnOutput {
+        exit_code: 0,
+        stdout: br#"{"sessions":[{"id":"p2","name":"Pi Steer","status":"busy"}]}"#.to_vec(),
+        stderr: Vec::new(),
+        timed_out: false,
+    });
+    let list = host.list().await;
+    let steer_ep = list
+        .iter()
+        .find(|e| e.connector_id == "pi-steer")
+        .unwrap()
+        .id
+        .clone();
+    assert!(matches!(
+        host.ring(&steer_ep, bell, RingMode::IdleOrQueue)
+            .await
+            .unwrap(),
+        DeliveryOutcome::Delivered { .. }
+    ));
 }

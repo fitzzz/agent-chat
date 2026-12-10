@@ -22,7 +22,7 @@ queue_cli_timeout_ms = 8000
 
 [used_surface]
 commands = ["codex app-server", "codex queue"]
-rpc_methods = ["initialize", "thread/loaded/list", "thread/read", "thread/queue/add", "turn/start", "thread/inject_items", "thread/fork"]
+rpc_methods = ["initialize", "thread/loaded/list", "thread/read", "turn/start", "thread/inject_items", "thread/fork"]
 env_vars = ["CODEX_HOME"]
 
 [[rungs]]

@@ -138,6 +138,17 @@ async fn claude_in_herdr_is_one_endpoint_and_checks_herdr_guard_first() {
         "peer free text must never reach a door"
     );
     assert!(script(&herdr_s).rings.is_empty());
+
+    // Busy pane: Step-2 host guard allows direct steering (never blocks on Busy).
+    script(&herdr_s)
+        .states
+        .insert("t7".to_string(), SessionState::Busy);
+    let out = host
+        .ring(&ep_id, bell.clone(), RingMode::IdleOrQueue)
+        .await
+        .unwrap();
+    assert!(matches!(out, DeliveryOutcome::Delivered { .. }));
+    assert_eq!(script(&claude_s).rings.len(), 2);
 }
 
 #[tokio::test]

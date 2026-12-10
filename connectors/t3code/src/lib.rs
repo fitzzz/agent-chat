@@ -2,10 +2,11 @@
 
 //! WP-4 T3 Code host connector (fixture-first; wake rung ships as `preview` until spike `S-5`).
 //!
-//! Wakes ALWAYS use `orchestration.dispatchCommand` with `type: "message.dispatch"` and
-//! `dispatchMode: { type: "queue_after_active" }` — never an interrupting dispatch. T3 Code is
-//! the single writer over the Codex child it owns (the host suppresses child rungs), and
-//! sessions report their worktree as `repo_root`.
+//! Wakes use `orchestration.dispatchCommand` with `type: "message.dispatch"` and a hot-patchable
+//! `params.dispatch_mode` (defaulting to `"queue_after_active"` while `preview = true` until a
+//! live T3 Code install confirms its exact non-interrupting steer `dispatchMode.type` token in
+//! spike `S-5`). T3 Code is the single writer over the Codex child it owns (the host suppresses
+//! child rungs), and sessions report their worktree as `repo_root`.
 
 mod door;
 
@@ -122,13 +123,19 @@ impl T3CodeConnector {
             _ => {}
         }
         let command_id = format!("agentchat-{}", doorbell.ticket.as_str());
+        let dispatch_mode = self
+            .manifest
+            .params
+            .get("dispatch_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("queue_after_active");
         let params = json!({
             "command": {
                 "type": "message.dispatch",
                 "commandId": command_id,
                 "threadId": session.0,
                 "message": { "role": "user", "text": doorbell.render() },
-                "dispatchMode": { "type": "queue_after_active" },
+                "dispatchMode": { "type": dispatch_mode },
             }
         });
         match self
@@ -136,7 +143,9 @@ impl T3CodeConnector {
             .call("orchestration.dispatchCommand", params)
             .await
         {
-            Ok(_) if state == SessionState::Busy => Ok(DeliveryOutcome::Queued),
+            Ok(_) if state == SessionState::Busy && dispatch_mode == "queue_after_active" => {
+                Ok(DeliveryOutcome::Queued)
+            }
             Ok(v) => Ok(DeliveryOutcome::Delivered {
                 native_turn: v.get("sequence").and_then(|s| {
                     s.as_str()
@@ -465,6 +474,35 @@ mod tests {
         );
         assert_eq!(m.params["single_writer"], true);
         validate(&m).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hot_patched_steer_dispatch_mode_delivers_on_busy() {
+        let mut m = bundled_manifest().unwrap();
+        m.params.insert("dispatch_mode".to_string(), json!("steer"));
+        let bell = doorbell();
+        let script = format!(
+            r#"{{"scenario":"x","op":"ring","expect":{{}}}}
+{{"door":"ws","method":"orchestration.getSnapshot","params":{{}},"result":{{"threads":[{{"id":"thr-1","title":"billing","session":{{"status":"running"}}}}]}}}}
+{{"door":"ws","method":"orchestration.dispatchCommand","params":{{"command":{{"type":"message.dispatch","threadId":"thr-1","message":{{"role":"user","text":"{}"}},"dispatchMode":{{"type":"steer"}}}}}},"result":{{"sequence":44}}}}"#,
+            bell.render()
+        );
+        let replay = Replay::new(crate::harness::replay::ReplayScript::parse(&script).unwrap());
+        let c = T3CodeConnector::with_door(m, Arc::new(ReplayDoor::new(replay, "ws")));
+        let out = c
+            .ring_doorbell(
+                &NativeSessionId("thr-1".into()),
+                &bell,
+                RingOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            DeliveryOutcome::Delivered {
+                native_turn: Some("44".to_string())
+            }
+        );
     }
 
     #[tokio::test]

@@ -284,7 +284,6 @@ impl OpenCodeConnector {
             SessionState::Idle | SessionState::Busy => {}
         }
         match self.prompt(session, &doorbell.render(), false).await {
-            Ok(_) if state == SessionState::Busy => Ok(DeliveryOutcome::Queued),
             Ok(_) => Ok(DeliveryOutcome::Delivered { native_turn: None }),
             Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
             Err(e) => Err(map_err(e)),
