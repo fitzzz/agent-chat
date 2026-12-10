@@ -194,6 +194,10 @@ pub async fn connect_hook(target: &Target) -> Result<DaemonClient, CliError> {
     let (client, cookie) = connect_and_cookie(target).await?;
     // Covers the daemon's 25 s Wait-or-Park action escalation plus IPC slack.
     let client = client.with_request_timeout(HOOK_IPC_TIMEOUT);
+    // Hooks run in the hooks.json directory (e.g. `~/.gemini/config` on agy); keep env markers
+    // but clear `cwd` so the daemon resolves the parent agent's real workspace cwd.
+    let mut shim = process_shim_context();
+    shim.cwd = None;
     client
         .hello_with(&HelloParams {
             client: ClientKind::Hook,
@@ -202,7 +206,7 @@ pub async fn connect_hook(target: &Target) -> Result<DaemonClient, CliError> {
             cookie,
             popup_token: None,
             tty: false,
-            shim: Some(process_shim_context()),
+            shim: Some(shim),
         })
         .await
         .map_err(|e| CliError::Daemon(e.to_string()))?;

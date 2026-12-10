@@ -1219,7 +1219,7 @@ impl Engine {
     async fn on_status(&self, delivery: &Cleared<InboundDelivery>, status: StatusUpdate) {
         let d = delivery.get();
         let task = d.body.task.clone();
-        let (known, terminal) = {
+        let (known, terminal, wake_info) = {
             let mut st = self.state();
             match st.tickets.get_mut(&task) {
                 Some(t)
@@ -1228,12 +1228,17 @@ impl Engine {
                     t.state = status.state;
                     t.reason = status.reason;
                     let is_terminal = !t.is_open();
+                    let wake = if is_terminal && t.waiting == 0 {
+                        Some((t.endpoint.clone(), t.session.clone()))
+                    } else {
+                        None
+                    };
                     if is_terminal {
                         st.outbound_tickets.remove(&task);
                     }
-                    (true, is_terminal)
+                    (true, is_terminal, wake)
                 }
-                _ => (false, false),
+                _ => (false, false, None),
             }
         };
         if terminal {
@@ -1245,6 +1250,37 @@ impl Engine {
                 .store
                 .task_set(&task, status.state, status.reason, None)
                 .await;
+            self.bump();
+        }
+        // If `ask` already returned asynchronously and the peer rejected/declined/failed the
+        // ticket, surface it in the asking agent's inbox and wake its parked listener so it does
+        // not wait forever for a reply that will never arrive.
+        if let Some((endpoint, _session)) = wake_info {
+            let (from_display, _, _trust_label) = self.peer_trust_label(&d.from).await;
+            let detail = match status.reason {
+                Some(r) => format!("Request {:?} ({r:?})", status.state),
+                None => format!("Request {:?}", status.state),
+            };
+            let turns_remaining = self.turns_remaining(&d.body.thread);
+            self.state().inbox.push(InboxEntry {
+                endpoint: endpoint.clone(),
+                item: InboxItem {
+                    ticket: task.clone(),
+                    thread: d.body.thread.clone(),
+                    from_display,
+                    intent: Intent::Inform,
+                    framed_text: detail,
+                    received_at: self.now(),
+                    turns_remaining,
+                },
+                is_note: false,
+                lease: None,
+                nudged: false,
+                last_ring_floor: false,
+                peer: Some(d.from.clone()),
+                live_capability: None,
+            });
+            self.persist_inbox().await;
             self.bump();
         }
     }

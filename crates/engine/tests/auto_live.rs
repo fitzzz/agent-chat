@@ -1233,3 +1233,76 @@ async fn server_sync_tightens_action_policies_immediately_and_never_widens() {
         "web session policy tightening must apply locally immediately"
     );
 }
+
+#[tokio::test]
+async fn connect_share_creates_one_grantee_session_and_routes_both_ways() {
+    let world = World::new();
+    let (alice, _root_a) = live_node(&world, "Alice", 2).await;
+    let (bob, _root_b) = live_node(&world, "Bob", 2).await;
+    hook(&alice, "SessionStart", json!({})).await;
+    hook(&bob, "SessionStart", json!({})).await;
+
+    let shared = alice
+        .engine
+        .share_session(
+            &alice.me_mcp(),
+            agentchat_ipc_contract::ShareSessionParams {
+                title: Some("Sync check".into()),
+                mode: None,
+                for_participant: None,
+                ttl_s: None,
+                shared_paths: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Direct `connect_share` must pair ONCE without racing `complete_pending_pair`.
+    let connected = bob
+        .engine
+        .connect_share(&bob.me_mcp(), &shared.share_url)
+        .await
+        .unwrap();
+    assert!(connected.bidirectional);
+    let bob_sessions = bob.store.list_shared_sessions().await.unwrap();
+    assert_eq!(
+        bob_sessions.len(),
+        1,
+        "connect_share must create exactly one grantee session"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let alice_route = loop {
+        let routes = alice.store.list_received_shares().await.unwrap();
+        if let Some(r) = routes.into_iter().next() {
+            break r;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "owner never received reverse route from SessionConnect"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let bob_grant = bob.store.grant(&alice_route.grant).await.unwrap().unwrap();
+    assert_eq!(
+        alice_route.session, bob_grant.session,
+        "owner's reverse route must match grantee's stored mirror grant session"
+    );
+
+    // Owner (`alice`) asks grantee (`bob`) first: must arrive zero-click without g4:no_grant.
+    let target = alice_route.session.to_string();
+    let res = alice
+        .engine
+        .ask(&alice.me_mcp(), ask(&target, "What time?", 0))
+        .await
+        .unwrap();
+    assert_ne!(res.state, TaskState::Rejected);
+    assert!(
+        eventually(2_000, || !bob
+            .engine
+            .queued_live_tickets(&bob.endpoint)
+            .is_empty())
+        .await,
+        "grantee must receive owner's ask zero-click over the paired tunnel"
+    );
+}

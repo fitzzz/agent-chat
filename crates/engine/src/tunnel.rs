@@ -43,13 +43,17 @@ fn grant_key_name(grant: &GrantId) -> String {
     format!("agentchat/grant-key/{grant}")
 }
 
-/// Clean human title for a session derived from its repository or folder name.
+/// Clean human title for a session derived from its repository or folder name (skipping `$HOME`).
 #[must_use]
 pub fn derive_session_title(endpoint: &EndpointSummary) -> String {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
     let from_path = endpoint
         .repo_root
         .as_ref()
         .or(endpoint.cwd.as_ref())
+        .filter(|p| !home.as_deref().is_some_and(|h| h == p.as_path()))
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .map(|n| sanitize_label(n, MAX_LABEL_CHARS, ""))
@@ -133,6 +137,7 @@ impl Engine {
         record: &ReceivedShareRecord,
         endpoint: &EndpointId,
     ) -> Result<SharedSessionId, EngineError> {
+        let _pair_guard = self.inner.pair_lock.lock().await;
         if self.state().revoked_received.contains(&record.grant) {
             return Err(EngineError::Forbidden(
                 "this connection was revoked".to_string(),
@@ -277,15 +282,17 @@ impl Engine {
             ));
         }
         let opened = self.open_share(url).await?;
-        if let Some(ep) = &caller.endpoint {
-            self.state()
-                .pending_pairs
-                .insert(opened.share.clone(), ep.clone());
-        }
         let accepted = self
             .wait_share_accepted(&opened.share, CONNECT_ACCEPT_WAIT_MS)
             .await;
         let Some(record) = accepted else {
+            // Only register a deferred pair if `ShareAccept` did not arrive within the inline wait,
+            // preventing a concurrent race between `complete_pending_pair` and `connect_share`.
+            if let Some(ep) = &caller.endpoint {
+                self.state()
+                    .pending_pairs
+                    .insert(opened.share.clone(), ep.clone());
+            }
             return Ok(ConnectResult {
                 session: opened.session.clone(),
                 peer_session: opened.session,
