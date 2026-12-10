@@ -19,6 +19,7 @@ kind = "builtin"
 ws_url = "ws://127.0.0.1:3773/ws"
 rpc_timeout_ms = 5000
 single_writer = true
+dispatch_mode = "queue_after_active"
 
 [used_surface]
 rpc_methods = ["orchestration.getSnapshot", "orchestration.dispatchCommand"]

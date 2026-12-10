@@ -3,17 +3,19 @@
 //! WP-4 Codex agent connector over the `codex app-server` WebSocket control socket / loopback
 //! WebSocket AND the socket-free `codex queue` CLI for standalone `--no-daemon` and Windows TUIs.
 //!
-//! - `thread/loaded/list` + `thread/read` discover non-ephemeral live threads; `thread/queue/add`
-//!   carries ONLY the daemon-authored `Doorbell::render()` (atomic idle start + zero-steer busy
-//!   queue + human draft preservation, with safe idle-only fallback to `turn/start`);
+//! - `thread/loaded/list` + `thread/read` discover non-ephemeral live threads; `turn/start`
+//!   carries ONLY the daemon-authored `Doorbell::render()` (verified against Codex `0.175.0`:
+//!   atomically starts a new turn when idle AND steers an already-active turn directly without
+//!   queuing, while `waitingOnApproval` and `waitingOnUserInput` remain safely refused);
 //!   `thread/inject_items` adds non-waking quiet notes; `thread/read` provides read-only context;
 //!   `thread/fork {ephemeral: true, excludeTurns: true}` gives a read-only fork.
 //! - Invariant I1 (No Hidden Turns): loaded daemon threads with no live attached non-`--no-daemon`
 //!   Codex TUI matching their `cwd` are marked detached (`wake_suppressed`) during discovery and
 //!   refused at ring time so Codex's ~60 s post-exit retention window never runs an invisible turn.
 //! - Standalone `--no-daemon` and native Windows Codex processes (not enclosed by Herdr/Paseo/T3)
-//!   whose thread UUID is attested via hook session state or a unique writer lock wake cleanly via
-//!   `codex queue --disable daemon_auto_start --thread <id> --message <doorbell>`.
+//!   whose thread UUID is attested via hook session state or a unique writer lock wake via
+//!   `codex queue --disable daemon_auto_start --thread <id> --message <doorbell>` (the only
+//!   socket-free CLI delivery subcommand exposed by Codex `0.175.0`; no `codex steer` CLI exists).
 //! - Approval prompts for sessions we do not own are NEVER answered (see `door`).
 
 mod door;
@@ -643,69 +645,22 @@ impl CodexConnector {
             }
         }
 
-        // Primary atomic wake: `thread/queue/add` starts immediately when idle, queues cleanly
-        // behind an active turn without steering, and preserves any unsent human draft.
-        let queue_params = json!({
+        // Primary wake/steer RPC: verified against `codex 0.175.0`, `turn/start` starts a new turn
+        // when idle AND steers an already-active turn directly (zero queuing, zero `expectedTurnId`
+        // race, and never overrides `approvalPolicy`, `sandboxPolicy`, or `model`).
+        let start_params = json!({
             "threadId": session.0,
-            "clientUserMessageId": format!("agentchat-{}", doorbell.ticket.as_str()),
             "input": [{ "type": "text", "text": doorbell.render(), "text_elements": [] }],
         });
-        let mut attempt = 0usize;
-        loop {
-            match self
-                .door
-                .call("thread/queue/add", queue_params.clone())
-                .await
-            {
-                Ok(r) => {
-                    let queued_id = r
-                        .pointer("/queuedSubmission/id")
-                        .or_else(|| r.pointer("/turn/id"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    return Ok(if state == SessionState::Idle {
-                        match queued_id {
-                            Some(id) => DeliveryOutcome::Delivered {
-                                native_turn: Some(id),
-                            },
-                            None => DeliveryOutcome::Uncertain,
-                        }
-                    } else {
-                        DeliveryOutcome::Queued
-                    });
-                }
-                Err(DoorError::Timeout) => return Ok(DeliveryOutcome::Uncertain),
-                Err(DoorError::Rejected { code, message })
-                    if attempt < QUEUE_ADD_RETRY_DELAYS_MS.len()
-                        && is_transient_queue_error(code, &message) =>
-                {
-                    let delay = QUEUE_ADD_RETRY_DELAYS_MS[attempt];
-                    attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                }
-                Err(DoorError::Rejected { code, .. }) if code == -32_601 || code == -32_600 => {
-                    // Fallback to `turn/start` ONLY when `Idle` (never steer a busy turn, and
-                    // never pass approvalPolicy/sandboxPolicy/model overrides).
-                    if state != SessionState::Idle {
-                        return Ok(DeliveryOutcome::Refused { state });
-                    }
-                    let start_params = json!({
-                        "threadId": session.0,
-                        "input": [{ "type": "text", "text": doorbell.render(), "text_elements": [] }],
-                    });
-                    return match self.door.call("turn/start", start_params).await {
-                        Ok(r) => Ok(match r.pointer("/turn/id").and_then(Value::as_str) {
-                            Some(id) => DeliveryOutcome::Delivered {
-                                native_turn: Some(id.to_string()),
-                            },
-                            None => DeliveryOutcome::Uncertain,
-                        }),
-                        Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
-                        Err(e) => Err(map_err(e)),
-                    };
-                }
-                Err(e) => return Err(map_err(e)),
-            }
+        match self.door.call("turn/start", start_params).await {
+            Ok(r) => Ok(match r.pointer("/turn/id").and_then(Value::as_str) {
+                Some(id) => DeliveryOutcome::Delivered {
+                    native_turn: Some(id.to_string()),
+                },
+                None => DeliveryOutcome::Uncertain,
+            }),
+            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+            Err(e) => Err(map_err(e)),
         }
     }
 
@@ -1635,22 +1590,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_transient_codex_transaction_depth_error_and_falls_back_on_unsupported() {
+    async fn steers_active_turn_via_turn_start_respects_idle_only_and_retries_queue_cli() {
         let bell = doorbell();
-        // 1. Codex 0.175.0 -32603 transaction-depth error succeeds on retry.
+        // 1. Default mode steers an active (`Busy`) thread directly via `turn/start` (never queues).
         let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
-        let script = format!(
+        let steer_script = format!(
             r#"{{"scenario":"x","op":"ring","expect":{{}}}}
-{{"door":"local_socket","method":"thread/read","params":{{"threadId":"th-1"}},"result":{{"thread":{{"id":"th-1","status":{{"type":"idle"}}}}}}}}
-{{"door":"local_socket","method":"thread/queue/add","params":{{"threadId":"th-1"}},"error":{{"code":-32603,"message":"queue storage failed: attempted to call begin_with at non-zero transaction depth"}}}}
-{{"door":"local_socket","method":"thread/queue/add","params":{{"threadId":"th-1"}},"result":{{"queuedSubmission":{{"id":"q-retry-ok","clientUserMessageId":"agentchat-{}","input":[]}}}}}}"#,
-            bell.ticket.as_str()
+{{"door":"local_socket","method":"thread/read","params":{{"threadId":"th-1","includeTurns":false}},"result":{{"thread":{{"id":"th-1","status":{{"type":"active","activeFlags":[]}}}}}}}}
+{{"door":"local_socket","method":"turn/start","params":{{"threadId":"th-1","input":[{{"type":"text","text":"{}","text_elements":[]}}]}},"result":{{"turn":{{"id":"turn-steered"}}}}}}"#,
+            bell.render()
         );
-        let replay = Replay::new(crate::harness::replay::ReplayScript::parse(&script).unwrap());
+        let replay =
+            Replay::new(crate::harness::replay::ReplayScript::parse(&steer_script).unwrap());
         let c = CodexConnector::with_door(
             bundled_manifest().unwrap(),
             env,
-            Arc::new(ReplayDoor::new(replay, "local_socket")),
+            Arc::new(ReplayDoor::new(replay.clone(), "local_socket")),
         );
         let out = c
             .ring_doorbell(
@@ -1663,37 +1618,19 @@ mod tests {
         assert_eq!(
             out,
             DeliveryOutcome::Delivered {
-                native_turn: Some("q-retry-ok".into())
+                native_turn: Some("turn-steered".into())
             }
         );
+        let turn_start = replay
+            .observed()
+            .into_iter()
+            .find(|o| o.method == "turn/start")
+            .unwrap();
+        assert!(turn_start.params.get("approvalPolicy").is_none());
+        assert!(turn_start.params.get("sandboxPolicy").is_none());
+        assert!(turn_start.params.get("model").is_none());
 
-        // 2. Method unsupported (-32601) while Idle falls back to turn/start safely; while Busy refuses!
-        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
-        let fallback_script = r#"{"scenario":"x","op":"ring","expect":{}}
-{"door":"local_socket","method":"thread/read","params":{"threadId":"th-1"},"result":{"thread":{"id":"th-1","status":{"type":"idle"}}}}
-{"door":"local_socket","method":"thread/queue/add","params":{"threadId":"th-1"},"error":{"code":-32601,"message":"method not found"}}
-{"door":"local_socket","method":"turn/start","params":{"threadId":"th-1"},"result":{"turn":{"id":"turn-fb"}}}"#;
-        let replay =
-            Replay::new(crate::harness::replay::ReplayScript::parse(fallback_script).unwrap());
-        let c = CodexConnector::with_door(
-            bundled_manifest().unwrap(),
-            env,
-            Arc::new(ReplayDoor::new(replay, "local_socket")),
-        );
-        assert_eq!(
-            c.ring_doorbell(
-                &NativeSessionId("th-1".into()),
-                &bell,
-                RingOptions::default()
-            )
-            .await
-            .unwrap(),
-            DeliveryOutcome::Delivered {
-                native_turn: Some("turn-fb".into())
-            }
-        );
-
-        // Busy + IdleOnly refuses without calling thread/queue/add.
+        // 2. Explicit `IdleOnly` refuses a busy thread without calling `turn/start`.
         let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
         let busy_only_script = r#"{"scenario":"x","op":"ring","expect":{}}
 {"door":"local_socket","method":"thread/read","params":{"threadId":"th-1"},"result":{"thread":{"id":"th-1","status":{"type":"active","activeFlags":[]}}}}"#;
@@ -1720,6 +1657,71 @@ mod tests {
             }
         );
         assert_eq!(replay.observed().len(), 1);
+
+        // 3. Standalone `--no-daemon` `codex-queue-cli` still retries transient lock errors.
+        let (env, _) = crate::harness::env(
+            &json!({
+                "processes": [{
+                    "pid": 400,
+                    "parent": 1,
+                    "started_at_ms": 4000,
+                    "name": "codex",
+                    "cwd": "/work/standalone",
+                    "cmdline": ["/usr/local/bin/codex", "--no-daemon"],
+                    "env": {"CODEX_HOME": "/tmp/fake-codex-retry"}
+                }]
+            }),
+            Arc::new(FakeSpawner::default()),
+        );
+        let sessions_dir = env.state_dir.join("codex").join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("400-4000.json"),
+            json!({
+                "pid": 400,
+                "started_at_ms": 4000,
+                "thread_id": "01a26122-9827-7560-b7a3-5d630a30e85d",
+                "cwd": "/work/standalone"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cli_script = format!(
+            r#"{{"scenario":"x","op":"ring","expect":{{}}}}
+{{"door":"cli","method":"codex.queue","params":{{"threadId":"01a26122-9827-7560-b7a3-5d630a30e85d","message":"{}"}},"error":{{"code":1,"message":"database is locked"}}}}
+{{"door":"cli","method":"codex.queue","params":{{"threadId":"01a26122-9827-7560-b7a3-5d630a30e85d","message":"{}"}},"result":{{"queued":true}}}}"#,
+            bell.render(),
+            bell.render()
+        );
+        let cli_replay =
+            Replay::new(crate::harness::replay::ReplayScript::parse(&cli_script).unwrap());
+        let sock_replay = Replay::new(
+            crate::harness::replay::ReplayScript::parse(
+                r#"{"scenario":"x","op":"ring","expect":{}}"#,
+            )
+            .unwrap(),
+        );
+        let manifest = bundled_manifest().unwrap();
+        let probe = resolver(&env, &manifest);
+        let c = CodexConnector::with_doors(
+            manifest,
+            env.clone(),
+            Arc::new(ReplayDoor::new(sock_replay, "local_socket")),
+            Arc::new(ReplayDoor::new(cli_replay.clone(), "cli")),
+            probe,
+        );
+        assert_eq!(
+            c.ring_doorbell(
+                &NativeSessionId("queue-01a26122-9827-7560-b7a3-5d630a30e85d".into()),
+                &bell,
+                RingOptions::default(),
+            )
+            .await
+            .unwrap(),
+            DeliveryOutcome::Queued
+        );
+        assert_eq!(cli_replay.observed().len(), 2);
+        let _ = std::fs::remove_dir_all(&env.state_dir);
     }
 
     #[tokio::test]
@@ -1760,7 +1762,7 @@ mod tests {
         assert_eq!(
             replay.observed().len(),
             1,
-            "must NOT send thread/queue/add to a detached thread"
+            "must NOT send turn/start to a detached thread"
         );
     }
 

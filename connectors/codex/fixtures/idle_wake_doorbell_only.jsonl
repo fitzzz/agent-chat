@@ -1,4 +1,4 @@
-{"scenario":"idle_wake_doorbell_only","op":"ring","session":"th-1","expect":{"outcome":"delivered","native_turn":"q-9"}}
+{"scenario":"idle_wake_doorbell_only","op":"ring","session":"th-1","expect":{"outcome":"delivered","native_turn":"turn-9"}}
 {"door":"local_socket","method":"thread/read","params":{"threadId":"th-1","includeTurns":false},"result":{"thread":{"id":"th-1","ephemeral":false,"status":{"type":"idle"}}}}
-# Atomic durable enqueue auto-starts an idle thread visibly in the open TUI and preserves any unsent draft.
-{"door":"local_socket","method":"thread/queue/add","params":{"threadId":"th-1","clientUserMessageId":"$ANY","input":[{"type":"text","text":"${DOORBELL}","text_elements":[]}]},"result":{"queuedSubmission":{"id":"q-9","clientUserMessageId":"agentchat-tk_01HZX3F5K8Q4W9M2N6P7R8S9T0","input":[]}}}
+# `turn/start` starts an idle thread visibly in the open TUI without policy/model overrides.
+{"door":"local_socket","method":"turn/start","params":{"threadId":"th-1","input":[{"type":"text","text":"${DOORBELL}","text_elements":[]}]},"result":{"turn":{"id":"turn-9","status":"inProgress"}}}

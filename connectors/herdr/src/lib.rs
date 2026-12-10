@@ -61,11 +61,20 @@ fn param_u64(m: &ConnectorManifest, key: &str, default: u64) -> u64 {
     m.params.get(key).and_then(Value::as_u64).unwrap_or(default)
 }
 
-/// Maps an `hc` OSC 7501 status word to a `SessionState`.
+/// Maps an `hc` OSC 7501 status value on a live terminal to a `SessionState`.
+///
+/// - `null` (a silent live terminal that has not emitted OSC 7501) and `idle` / `done` / `error`
+///   map to [`SessionState::Idle`] so both direct sends and Step-2 enclosing host guards steer
+///   them immediately (`hc terminal.send` with `force: false` still enforces blocked-dialog and
+///   60 s draft protection).
+/// - Non-null unrecognized or malformed status objects fail closed to [`SessionState::Unknown`].
 #[must_use]
 pub fn map_status(status: &Value) -> SessionState {
+    if status.is_null() {
+        return SessionState::Idle;
+    }
     match status.get("state").and_then(Value::as_str) {
-        Some("idle" | "done") => SessionState::Idle,
+        Some("idle" | "done" | "error") => SessionState::Idle,
         Some("working") => SessionState::Busy,
         Some("blocked") => SessionState::Blocked,
         _ => SessionState::Unknown,
@@ -172,7 +181,7 @@ impl HerdrConnector {
             title,
             connector_id: CONNECTOR_ID.to_string(),
             role: ConnectorRole::Host,
-            state: t.get("status").map_or(SessionState::Unknown, map_status),
+            state: t.get("status").map_or(SessionState::Idle, map_status),
             process,
             cwd,
             repo_root: None,
@@ -391,7 +400,10 @@ impl Connector for HerdrConnector {
         if t.get("state").and_then(Value::as_str) == Some("finished") {
             return Err(ConnectorError::SessionNotFound(session.0.clone()));
         }
-        Ok(t.get("status").map_or(SessionState::Unknown, map_status))
+        if t.get("state").and_then(Value::as_str) != Some("live") {
+            return Ok(SessionState::Unknown);
+        }
+        Ok(t.get("status").map_or(SessionState::Idle, map_status))
     }
 
     async fn ring(
@@ -736,6 +748,64 @@ mod tests {
                 .iter()
                 .any(|c| c.contains("--force"))
         );
+    }
+
+    #[tokio::test]
+    async fn done_idle_working_and_silent_terminals_steer_immediately_while_guards_hold() {
+        let s = NativeSessionId("t7".to_string());
+        let bell = doorbell();
+        for (label, status_json, expected_state) in [
+            ("done", r#"{"state":"done"}"#, SessionState::Idle),
+            ("idle", r#"{"state":"idle"}"#, SessionState::Idle),
+            ("error", r#"{"state":"error"}"#, SessionState::Idle),
+            ("silent", "null", SessionState::Idle),
+            (
+                "working",
+                r#"{"state":"working","progress":50}"#,
+                SessionState::Busy,
+            ),
+        ] {
+            let script = format!(
+                r#"{{"scenario":"{label}","op":"ring","expect":{{}}}}
+{{"door":"host_rpc","method":"terminal.get","params":{{"terminal":"t7"}},"result":{{"address":"t7","state":"live","status":{status_json},"turn":9}}}}
+{{"door":"host_rpc","method":"terminal.send","params":{{"terminal":"t7","text":"{}","force":false,"timeout":60}},"result":{{"turn":10,"status":null,"started":null}}}}"#,
+                bell.render()
+            );
+            let replay = Replay::new(crate::harness::replay::ReplayScript::parse(&script).unwrap());
+            let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+            let c = HerdrConnector::with_door(
+                bundled_manifest().unwrap(),
+                env,
+                Arc::new(ReplayDoor::new(replay.clone(), "host_rpc")),
+            );
+            let parsed_status: Value = serde_json::from_str(status_json).unwrap();
+            assert_eq!(map_status(&parsed_status), expected_state, "{label}");
+            let out = c
+                .ring_doorbell(&s, &bell, RingOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                out,
+                DeliveryOutcome::Delivered {
+                    native_turn: Some("10".to_string())
+                },
+                "{label} must steer directly"
+            );
+            let send = replay
+                .observed()
+                .into_iter()
+                .find(|o| o.method == "terminal.send")
+                .unwrap();
+            assert_eq!(send.params["force"], json!(false), "{label}");
+            assert!(send.params.get("if").is_none(), "{label}");
+            assert_eq!(send.params["timeout"], json!(60), "{label}");
+        }
+        // Malformed non-null status still fails closed to Unknown (protects Step-2 guard).
+        assert_eq!(
+            map_status(&json!({"state": "mystery"})),
+            SessionState::Unknown
+        );
+        assert_eq!(map_status(&json!({})), SessionState::Unknown);
     }
 
     #[tokio::test]

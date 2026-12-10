@@ -242,15 +242,16 @@ impl ClaudeCodeConnector {
             _ => {}
         }
         let line = if self.daemon_hold() {
-            // Windows: the token bypasses Claude's native hold, so hold daemon-side FIRST.
-            if !self.daemon_hold_allows(doorbell) || state != SessionState::Idle {
+            // Windows: the token bypasses Claude's native hold, so enforce the security hold
+            // daemon-side FIRST (only approved/own-ticket doorbells pass; blocked/drafting/unknown
+            // states fail closed, while busy sessions deliver directly under default steer mode).
+            if !self.daemon_hold_allows(doorbell) {
                 return Ok(DeliveryOutcome::Refused {
-                    state: if state == SessionState::Idle {
-                        SessionState::Blocked
-                    } else {
-                        state
-                    },
+                    state: SessionState::Blocked,
                 });
+            }
+            if state == SessionState::Unknown {
+                return Ok(DeliveryOutcome::Refused { state });
             }
             let token = self
                 .env_var(process, TOKEN_ENV)
@@ -274,9 +275,6 @@ impl ClaudeCodeConnector {
             .await
         {
             Ok(v) => Ok(match v.get("status").and_then(Value::as_str) {
-                Some("accepted" | "written") if state == SessionState::Busy => {
-                    DeliveryOutcome::Queued
-                }
                 Some("accepted" | "written") => DeliveryOutcome::Delivered { native_turn: None },
                 Some("held") => DeliveryOutcome::Queued,
                 Some("refused") => DeliveryOutcome::Refused {
@@ -708,7 +706,23 @@ mod tests {
         assert_eq!(parsed["token"], "tok-SECRET-300");
         assert_eq!(parsed["text"], doorbell().render());
 
-        // Busy sessions are held daemon-side on Windows (no native queue/hold to rely on).
+        // Busy sessions deliver directly on Windows under default steer mode when the daemon hold
+        // allows the doorbell kind (while explicit IdleOnly and unknown state still refuse).
+        let replay = Replay::new(
+            ReplayScript::parse(
+                r#"{"scenario":"x","op":"ring","expect":{}}
+{"door":"hooks","method":"state.read","params":{"session":"300@3000"},"result":{"state":"busy"}}
+{"door":"local_socket","method":"inbound","params":{"socket":"/run/claude-300.sock","line":"$ANY"},"result":{"status":"accepted"}}"#,
+            )
+            .unwrap(),
+        );
+        let c = connector(&replay);
+        let out = c
+            .ring_doorbell(&s, &doorbell(), RingOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(out, DeliveryOutcome::Delivered { native_turn: None });
+
         let replay = Replay::new(
             ReplayScript::parse(
                 "{\"scenario\":\"x\",\"op\":\"ring\",\"expect\":{}}\n{\"door\":\"hooks\",\"method\":\"state.read\",\"params\":{\"session\":\"300@3000\"},\"result\":{\"state\":\"busy\"}}",
@@ -717,7 +731,14 @@ mod tests {
         );
         let c = connector(&replay);
         let out = c
-            .ring_doorbell(&s, &doorbell(), RingOptions::default())
+            .ring_doorbell(
+                &s,
+                &doorbell(),
+                RingOptions {
+                    mode: RingMode::IdleOnly,
+                    ..RingOptions::default()
+                },
+            )
             .await
             .unwrap();
         assert_eq!(

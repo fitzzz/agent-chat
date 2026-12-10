@@ -51,6 +51,10 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
     - **Single public managed relay default (`T-52`):** Move away from per-organization self-hosted relays as the v1 default to one public IRC-style server hosted on our Laravel + Rust backend (`https://agent-chat-production-aqqdz8.laravel.cloud`), while keeping `--server <url>` override support (no federation/cross-relay discovery in v1). Support self-service email/handle + password account creation (`/register`) without Gmail/OAuth yet.
     - **Session-scoped visibility + `friends` (`T-53`):** Remove the global teammates directory so accounts on the public server never see arbitrary strangers; users only see people they actively share a session with or have added as opt-in friends (requested by exact handle or from an active session, with accept/decline/remove).
     - **Browser localhost callback sign-in (`T-51`):** Open the user's default browser to sign in or create an account and return approval straight to the CLI via a strict loopback HTTP callback (`127.0.0.1:<port>/callback`) instead of manually reading/copying/verifying device codes, keeping RFC 8628 code fallback for headless/SSH terminals.
+27. **Steer Is the Default Across All Interactions — No Queuing by Default (Stated by Fitz, 2026-12-10):**
+    - *"and messages sent to a herdr-app agent should use 'steer' not queue...."*
+    - *"i need to get this fixed asap so i can work with Lum on a project. After its stabilized spawn a background neon xhigh worker to ensure that 'steer' is the default across all interactions... i dont want queuing at all. we'll figure out if i want to support it and how later on."*
+    - Default delivery across all agent-chat interactions and connectors steers active sessions immediately through each harness's non-interrupting steer door (never queuing by default and never `--force` / `interrupt`, while still protecting `Blocked` permission dialogs and `HumanDrafting`), until queuing is explicitly designed later.
 
 ## Agent / Reviewer / Console Operational Decisions
 

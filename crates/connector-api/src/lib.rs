@@ -173,9 +173,16 @@ pub struct DetectedSession {
     pub metadata: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Delivery mode for `Connector::ring`.
+///
+/// `IdleOrQueue` (wire name `"idle_or_queue"`, also accepting `"steer"`) is the default
+/// steer-first delivery mode: idle, done, silent, and active (`Busy`) sessions are steered
+/// directly through the harness's non-interrupting native door while `Blocked` permission dialogs
+/// and `HumanDrafting` stay protected. `IdleOnly` refuses active (`Busy`) sessions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RingMode {
+    #[serde(alias = "steer")]
     IdleOrQueue,
     IdleOnly,
 }
@@ -402,4 +409,30 @@ pub trait ConnectorFactory: Send + Sync {
         manifest: ConnectorManifest,
         env: ConnectorEnv,
     ) -> Result<Arc<dyn Connector>, ConnectorError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_mode_preserves_wire_compat_and_accepts_steer_alias() {
+        assert_eq!(RingOptions::default().mode, RingMode::IdleOrQueue);
+        assert_eq!(
+            serde_json::to_string(&RingMode::IdleOrQueue).unwrap(),
+            "\"idle_or_queue\""
+        );
+        assert_eq!(
+            serde_json::from_str::<RingMode>("\"idle_or_queue\"").unwrap(),
+            RingMode::IdleOrQueue
+        );
+        assert_eq!(
+            serde_json::from_str::<RingMode>("\"steer\"").unwrap(),
+            RingMode::IdleOrQueue
+        );
+        assert_eq!(
+            serde_json::from_str::<RingMode>("\"idle_only\"").unwrap(),
+            RingMode::IdleOnly
+        );
+    }
 }
