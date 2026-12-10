@@ -11,6 +11,10 @@ window.agentchat-panel {
   color: #111111;
 }
 
+.panel-backdrop {
+  background: transparent;
+}
+
 .panel-surface {
   background-color: #FFFFFF;
   border: 1px solid #E5E5E5;
@@ -194,10 +198,12 @@ entry {
   font-size: 12px;
   min-height: 28px;
   box-shadow: none;
+  outline: none;
 }
 
 entry:focus-within {
   border-color: #111111;
+  outline: none;
 }
 
 .session-row {

@@ -22,8 +22,8 @@ use super::copy;
 pub const POPOVER_WIDTH: i32 = 360;
 /// Floating decision card width in logical pixels.
 pub const DECISION_WIDTH: i32 = 380;
-/// Distance below the top bar.
-pub const MARGIN_TOP: i32 = 42;
+/// Distance below the top bar's reserved zone (surface adds 6 px shadow margin).
+pub const MARGIN_TOP: i32 = 6;
 /// Distance from the right screen edge.
 pub const MARGIN_RIGHT: i32 = 12;
 /// How long the in-place completion state stays before the card leaves.
