@@ -1,5 +1,5 @@
 // Shared helpers and Inertia page props for the Agent Chat web portal.
-import type { ActivityEventKind, AnsweringMode } from './types/contracts';
+import type { ActionPolicy, ActivityEventKind, AnsweringMode } from './types/contracts';
 
 export type SharedProps = {
   app_name: string;
@@ -9,23 +9,69 @@ export type SharedProps = {
   flash?: { status?: string };
 };
 
+// Dial 1, "Questions go to". `live_read_only` is the default for new accounts.
 export const MODE_LABELS: Record<AnsweringMode, string> = {
+  live_read_only: 'My open agent',
   ask_me_first: 'Ask me first',
   shared_context_only: 'Shared files only',
   read_only_side_helper: 'Silent side-helper',
 };
 
 export const MODE_DESCRIPTIONS: Record<AnsweringMode, string> = {
+  live_read_only:
+    'Clean questions go straight to your open agent in read-only mode. Actions still ask you first.',
   ask_me_first: 'Pauses every teammate question in your system tray until you click Allow.',
   shared_context_only: 'Answers from files and notes you share. Asks before reading your private chat.',
   read_only_side_helper: 'A read-only copy of your live chat answers without interrupting your terminal.',
 };
 
+// Display order: the recommended default first.
 export const MODE_ORDER: AnsweringMode[] = [
+  'live_read_only',
   'ask_me_first',
   'shared_context_only',
   'read_only_side_helper',
 ];
+
+export const RECOMMENDED_MODE: AnsweringMode = 'live_read_only';
+
+// Dial 2, "Actions in this session". Ordered least to most privileged.
+export const ACTION_POLICY_ORDER: ActionPolicy[] = [
+  'ask_before_actions',
+  'allow_own_computers',
+  'allow_everyone_here',
+];
+
+export const ACTION_POLICY_LABELS: Record<ActionPolicy, string> = {
+  ask_before_actions: 'Ask me first',
+  allow_own_computers: 'My other computers',
+  allow_everyone_here: 'Everyone connected here',
+};
+
+export const ACTION_POLICY_DESCRIPTIONS: Record<ActionPolicy, string> = {
+  ask_before_actions:
+    'Any file edit or command a teammate asks for pauses once for your Allow or Decline.',
+  allow_own_computers:
+    'Your own linked computers can edit files and run commands here without asking. Everyone else still asks.',
+  allow_everyone_here:
+    'Anyone connected to this session can edit files and run commands here without asking.',
+};
+
+const ACTION_POLICY_RANK: Record<ActionPolicy, number> = {
+  ask_before_actions: 0,
+  allow_own_computers: 1,
+  allow_everyone_here: 2,
+};
+
+// Law L8: true when moving from `current` to `next` grants more than before.
+export function isActionPolicyWidening(current: ActionPolicy, next: ActionPolicy): boolean {
+  return ACTION_POLICY_RANK[next] > ACTION_POLICY_RANK[current];
+}
+
+// The policy a session follows when it uses the account default.
+export function accountActionPolicy(allowOwnComputerActions: boolean): ActionPolicy {
+  return allowOwnComputerActions ? 'allow_own_computers' : 'ask_before_actions';
+}
 
 export type ActivityStatusKind = 'needs_you' | 'blocked' | 'answered';
 
@@ -42,7 +88,10 @@ export function activityStatus(kind: ActivityEventKind): {
     case 'auto_answered':
     case 'owner_approved':
     case 'redacted_outbound':
+    case 'request_received':
       return { tone: 'answered', label: 'Answered' };
+    case 'request_sent':
+      return { tone: 'answered', label: 'Sent' };
   }
 }
 
@@ -62,7 +111,16 @@ export function activitySummary(kind: ActivityEventKind, outcome: string): strin
       return outcome === 'answered'
         ? 'Answered automatically from shared session'
         : `Answered automatically (${outcome.replaceAll('_', ' ')})`;
+    case 'request_sent':
+      return 'Asked peer';
+    case 'request_received':
+      return 'Answered peer';
   }
+}
+
+// The traffic label on a connected wire, identical on both ends of a tunnel (U+00B7 middle dot).
+export function trafficLabel(sent: number, received: number): string {
+  return `${sent} sent \u00B7 ${received} received`;
 }
 
 export function initials(name: string): string {

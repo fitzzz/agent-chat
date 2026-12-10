@@ -14,11 +14,13 @@ export type ContentRef = { "type": "repo_path", remote_hash: string, commit: str
 
 export type AnsweredBy = "shared_context" | "side_helper" | "live_session" | "human";
 
-export type AnsweringMode = "ask_me_first" | "shared_context_only" | "read_only_side_helper";
+export type AnsweringMode = "ask_me_first" | "shared_context_only" | "read_only_side_helper" | "live_read_only";
+
+export type ActionPolicy = "ask_before_actions" | "allow_own_computers" | "allow_everyone_here";
 
 export type Provenance = { answered_by: AnsweredBy, mode: AnsweringMode | null, as_of: Timestamp, needs_owner: boolean, redactions: number, binding_generation: number, sources?: Array<ContentRef>, };
 
-export type Request = { intent: Intent, text: string, refs?: Array<ContentRef>, };
+export type Request = { intent: Intent, text: string, refs?: Array<ContentRef>, turn_budget?: number | null, };
 
 export type Reply = { text: string, refs?: Array<ContentRef>, provenance: Provenance, };
 
@@ -30,7 +32,7 @@ export type StatusUpdate = { state: TaskState, reason?: ReasonCode | null, };
 
 export type DevicePublicKeys = { sign: B64, kem_key_id: KemKeyId, agree: B64, suite: CipherSuite, kem_cert_sig: B64, kem_not_after: Timestamp, };
 
-export type Control = { "control": "receipt", of: EnvelopeId, } | { "control": "share_redeem", share: ShareId, device_keys: DevicePublicKeys, proof: B64, } | { "control": "share_accept", share: ShareId, grant: GrantId, session: SharedSessionId, proof: B64, } | { "control": "grant_revoked", grant: GrantId, };
+export type Control = { "control": "receipt", of: EnvelopeId, } | { "control": "share_redeem", share: ShareId, device_keys: DevicePublicKeys, proof: B64, } | { "control": "share_accept", share: ShareId, grant: GrantId, session: SharedSessionId, proof: B64, } | { "control": "grant_revoked", grant: GrantId, } | { "control": "session_connect", share: ShareId, grant: GrantId, grantee_session: SharedSessionId, grantee_device_name: string, grantee_session_title: string, grantee_runs_in: string, proof: B64, } | { "control": "session_disconnect", grant: GrantId, session: SharedSessionId, };
 
 export type BodyKind = { "kind": "request" } & Request | { "kind": "reply" } & Reply | { "kind": "status" } & StatusUpdate | { "kind": "control" } & Control;
 
@@ -38,15 +40,15 @@ export type EnvelopeBody = { thread: ThreadId, task: TaskId, seq: number, hops: 
 
 export type ShareDescriptor = { session_label: string, owner_display: string, harness: string, answering_hint: AnsweringMode, created_at: Timestamp, };
 
-export type HoldReason = "intent_requires_owner" | "sensitive_content" | "needs_private_context" | "loop_breaker" | "draft_needs_review" | "ask_me_first_mode" | "paused" | "budget_exceeded";
+export type HoldReason = "intent_requires_owner" | "sensitive_content" | "needs_private_context" | "loop_breaker" | "draft_needs_review" | "ask_me_first_mode" | "paused" | "budget_exceeded" | "live_confinement_unavailable" | "action_escalation" | "no_answer";
 
-export type OwnerDecision = "approve_live" | "approve_side_helper" | "approve_shared_files" | "send_edited_reply" | "decline";
+export type OwnerDecision = "approve_live" | "approve_side_helper" | "approve_shared_files" | "send_edited_reply" | "decline" | "allow_action_once" | "allow_action_for_turn" | "allow_action_for_session";
 
 export type ActionToken = string;
 
 export type Screen = "tray" | "setup" | "sessions" | "approvals" | "activity";
 
-export type Tone = "idle" | "needs_attention" | "paused" | "offline" | "problem";
+export type Tone = "idle" | "needs_attention" | "paused" | "offline" | "problem" | "active";
 
 export type ConnectionState = "connected" | "direct_lan" | "relay_only" | "reconnecting" | "disconnected";
 
@@ -56,15 +58,19 @@ export type ActionButton = { label: string, style: ActionStyle, token: ActionTok
 
 export type RiskChip = { label: string, severe: boolean, };
 
-export type ApprovalCard = { hold: HoldId, from_display: string, from_verified: boolean, session_title: string, intent: Intent, why_held: HoldReason, text: string, risk_chips?: Array<RiskChip>, draft?: string | null, choices: Array<ActionButton>, received_at: Timestamp, };
+export type ActionRequestView = { verb: string, summary: string, target?: string | null, command_preview?: string | null, wait_deadline_ms?: Timestamp | null, };
 
-export type SharedState = { session: SharedSessionId, mode: AnsweringMode, share_url?: string | null, active_grants: number, };
+export type ActiveTurnBanner = { session: SharedSessionId, peer_display: string, read_only: boolean, started_at: Timestamp, };
+
+export type ApprovalCard = { hold: HoldId, from_display: string, from_verified: boolean, session_title: string, intent: Intent, why_held: HoldReason, text: string, risk_chips?: Array<RiskChip>, draft?: string | null, choices: Array<ActionButton>, received_at: Timestamp, peer_device?: string | null, action_request?: ActionRequestView | null, };
+
+export type SharedState = { session: SharedSessionId, mode: AnsweringMode, share_url?: string | null, active_grants: number, action_policy: ActionPolicy | null, effective_action_policy: ActionPolicy, connected_peers: Array<string>, is_grantee: boolean, };
 
 export type SessionRow = { key: string, title: string, runs_in: string, shared?: SharedState | null, wakes_by_itself: boolean, };
 
 export type SettingRequestBanner = { request_id: string, summary: string, accept_token: ActionToken, decline_token: ActionToken, };
 
-export type TrayView = { headline: string, tone: Tone, waiting: Array<ApprovalCard>, sessions: Array<SessionRow>, paused: boolean, connection: ConnectionState, setting_requests?: Array<SettingRequestBanner>, actions: Array<ActionButton>, };
+export type TrayView = { headline: string, tone: Tone, waiting: Array<ApprovalCard>, sessions: Array<SessionRow>, paused: boolean, connection: ConnectionState, setting_requests?: Array<SettingRequestBanner>, actions: Array<ActionButton>, active_turn: ActiveTurnBanner | null, allow_own_computer_actions: boolean, };
 
 export type SetupView = { "step": "enter_server", default_url: string | null, error: string | null, } | { "step": "confirm_in_browser", url: string, code: string, } | { "step": "ready", account: string, server: string, device_fp: string, };
 
@@ -80,7 +86,7 @@ export type ScreenState = { "screen": "tray", "state": TrayView } | { "screen": 
 
 export type ViewSnapshot = { v: number, rev: bigint, } & ({ "screen": "tray", "state": TrayView } | { "screen": "setup", "state": SetupView } | { "screen": "sessions", "state": SessionsView } | { "screen": "approvals", "state": ApprovalsView } | { "screen": "activity", "state": ActivityView });
 
-export type ViewIntent = { "intent": "invoke_token", token: ActionToken, } | { "intent": "set_server", url: string, } | { "intent": "start_sign_in" } | { "intent": "sign_out" } | { "intent": "decide", hold: HoldId, decision: OwnerDecision, edited_reply?: string | null, } | { "intent": "mute_sender", hold: HoldId, } | { "intent": "set_answering_mode", session: SharedSessionId, mode: AnsweringMode, } | { "intent": "stop_sharing", session: SharedSessionId, } | { "intent": "set_paused", paused: boolean, } | { "intent": "confirm_server_request", request_id: string, accept: boolean, } | { "intent": "open", screen: Screen, } | { "intent": "open_web", path: string, };
+export type ViewIntent = { "intent": "invoke_token", token: ActionToken, } | { "intent": "set_server", url: string, } | { "intent": "start_sign_in" } | { "intent": "sign_out" } | { "intent": "decide", hold: HoldId, decision: OwnerDecision, edited_reply?: string | null, } | { "intent": "mute_sender", hold: HoldId, } | { "intent": "set_answering_mode", session: SharedSessionId, mode: AnsweringMode, } | { "intent": "stop_sharing", session: SharedSessionId, } | { "intent": "set_paused", paused: boolean, } | { "intent": "confirm_server_request", request_id: string, accept: boolean, } | { "intent": "open", screen: Screen, } | { "intent": "open_web", path: string, } | { "intent": "set_session_action_policy", session: SharedSessionId, policy: ActionPolicy | null, } | { "intent": "set_account_action_policy", allow_own_computer_actions: boolean, } | { "intent": "connect_share_url", url: string, } | { "intent": "stop_active_turn", session: SharedSessionId, };
 
 export type ServerInfo = { api_version: number, product_name: string, server_signing_key: B64, supports_ws_relay: boolean, supports_sse_fallback: boolean, max_envelope_bytes: number, mailbox_ttl_s: number, };
 
@@ -88,19 +94,31 @@ export type DeviceRecord = { id: DeviceId, name: string, os: string, keys: Devic
 
 export type DirectoryParticipant = { id: ParticipantId, handle: string, display_name: string, online: boolean, devices: Array<DeviceRecord>, };
 
-export type SettingRequestKind = "widen_answering_mode" | "allow_intent";
+export type SettingRequestKind = "widen_answering_mode" | "allow_intent" | "enable_own_computer_actions" | "set_session_action_policy";
 
 export type SettingRequestStatus = "pending" | "accepted" | "declined" | "expired";
 
 export type SettingRequestDto = { id: string, device: DeviceId, kind: SettingRequestKind, payload: unknown, status: SettingRequestStatus, created_at: Timestamp, };
 
-export type ActivityEventKind = "auto_answered" | "held_for_owner" | "owner_approved" | "owner_declined" | "blocked_by_policy" | "redacted_outbound";
+export type ActivityEventKind = "auto_answered" | "held_for_owner" | "owner_approved" | "owner_declined" | "blocked_by_policy" | "redacted_outbound" | "request_sent" | "request_received";
 
 export type ActivityEventDto = { kind: ActivityEventKind, peer?: ParticipantId | null, shared_session?: SharedSessionId | null, answering_mode?: AnsweringMode | null, outcome: string, redactions: number, duration_ms: number, at: Timestamp, };
 
-export type SessionPeerDto = { participant: ParticipantId, display_name: string, handle: string, online: boolean, };
+export type ConnectGrantRequest = { grantee_shared_session: SharedSessionId, title: string, runs_in: string, answering_mode: AnsweringMode, wakes_by_itself: boolean, };
 
-export type SessionWebMetaDto = { peers: Array<SessionPeerDto>, answered_count: number, needs_you_count: number, };
+export type UpdateSessionActionPolicyRequest = { 
+/**
+ * `None` resets session to inherit the account-wide default.
+ */
+action_policy: ActionPolicy | null, };
+
+export type UpdateAccountActionPolicyRequest = { allow_own_computer_actions: boolean, };
+
+export type UserSettingsDto = { default_answering_mode: AnsweringMode, allow_own_computer_actions: boolean, notifications_enabled: boolean, tray_count_enabled: boolean, start_at_login: boolean, };
+
+export type SessionPeerDto = { participant: ParticipantId, display_name: string, handle: string, online: boolean, device_name: string, session_title?: string | null, own_device: boolean, };
+
+export type SessionWebMetaDto = { peers: Array<SessionPeerDto>, answered_count: number, needs_you_count: number, sent_count: number, received_count: number, };
 
 export type ConnectorInfoDto = { id: string, name: string, enabled: boolean, };
 
@@ -108,7 +126,7 @@ export type DashboardPage = { user_handle: string, user_name: string, active_ses
 
 export type PeoplePage = { participants: Array<DirectoryParticipant>, current_user_handle: string, shared_sessions_by_peer: { [key in string]: Array<string> }, own_shared_session_count: number, server_url: string, };
 
-export type ManagedSessionDto = { id: SharedSessionId, device_id: DeviceId, device_name: string, title: string, runs_in: string, answering_mode: AnsweringMode, wakes_by_itself: boolean, active_grants: number, pending_widening_request: SettingRequestDto | null, };
+export type ManagedSessionDto = { id: SharedSessionId, device_id: DeviceId, device_name: string, title: string, runs_in: string, answering_mode: AnsweringMode, wakes_by_itself: boolean, active_grants: number, pending_widening_request: SettingRequestDto | null, action_policy?: ActionPolicy | null, effective_action_policy: ActionPolicy, role: string, pending_action_policy_request?: SettingRequestDto | null, };
 
 export type SessionsPage = { sessions: Array<ManagedSessionDto>, user_name: string, session_meta: { [key in string]: SessionWebMetaDto }, server_url: string, };
 
@@ -124,5 +142,5 @@ export type ShareLandingPage = { share_id: ShareId, server_url: string, owner_di
 
 export type InstallPage = { server_url: string, install_commands: Array<InstallCommand>, };
 
-export type SettingsPage = { server_url: string, default_answering_mode: AnsweringMode, insecure_http_warning: boolean, sessions: Array<ManagedSessionDto>, notifications_enabled: boolean, tray_count_enabled: boolean, start_at_login: boolean, };
+export type SettingsPage = { server_url: string, default_answering_mode: AnsweringMode, insecure_http_warning: boolean, sessions: Array<ManagedSessionDto>, notifications_enabled: boolean, tray_count_enabled: boolean, start_at_login: boolean, allow_own_computer_actions: boolean, pending_account_policy_request?: SettingRequestDto | null, };
 

@@ -5,8 +5,8 @@
 //! devices and in the browser.
 
 use agentchat_server_contract::{
-    CreateShareRequest, RedeemShareRequest, RedeemShareResponse, ShareDescriptorResponse,
-    ShareRecord,
+    ConnectGrantRequest, CreateShareRequest, RedeemShareRequest, RedeemShareResponse,
+    ShareDescriptorResponse, ShareRecord,
 };
 use laravel::auth::Authenticated;
 use laravel::container::Inject;
@@ -20,7 +20,7 @@ use crate::http::extract::ApiJson;
 use crate::http::guards::DeviceUser;
 use crate::http::support::{notify_device, notify_user};
 use crate::relay::hub::Hub;
-use crate::store::shares::{self, NewShare, ShareRow};
+use crate::store::shares::{self, GranteeSession, NewShare, ShareRow};
 use crate::store::{devices, users};
 
 /// Share links may live at most 30 days.
@@ -258,6 +258,57 @@ pub async fn revoke(
         notify_user(&hub, grantee, "grants").await?;
     }
     notify_device(&hub, share.owner_device_id, "grants").await;
+    Ok(NoContent)
+}
+
+/// `POST /api/v1/grants/{grant}/connect`: the redeeming device registers its own paired session
+/// `S_B` for a grant it holds, so the tunnel is bidirectional on ONE grant (the relay relation
+/// check already authorizes both directions) and both ends appear on each side's map.
+///
+/// Only a device of the grant's grantee may connect, never the owner's sharing device; the grant
+/// must still be active on a live session.
+pub async fn connect(
+    Authenticated(me): Authenticated<DeviceUser>,
+    hub: Inject<Hub>,
+    Params(grant_id): Params<String>,
+    ApiJson(body): ApiJson<ConnectGrantRequest>,
+) -> laravel::Result<NoContent> {
+    let grant = shares::find_grant_by_public_id(&grant_id)
+        .await?
+        .filter(|grant| grant.grantee_user_id == me.user_pk())
+        .ok_or_else(|| laravel::abort(404))?;
+    if grant.owner_device_id == me.device_pk() {
+        return Err(laravel::abort_with(
+            422,
+            "the sharing device cannot connect to its own session",
+        ));
+    }
+    if !grant.is_active(now_ms()) || grant.session_stopped_at.is_some() {
+        return Err(laravel::abort_with(
+            410,
+            "this connection was revoked or has expired",
+        ));
+    }
+    let title = clean_label(&body.title)
+        .ok_or_else(|| laravel::abort_with(422, "the session title is empty or too long"))?;
+    let runs_in = clean_label(&body.runs_in)
+        .ok_or_else(|| laravel::abort_with(422, "`runs_in` is empty or too long"))?;
+    let device_public = me.device_id()?.to_string();
+    shares::connect_grant(
+        &grant,
+        GranteeSession {
+            device_id: me.device_pk(),
+            device_public_id: &device_public,
+            session: &body.grantee_shared_session,
+            title: &title,
+            runs_in: &runs_in,
+            mode: body.answering_mode,
+            wakes_by_itself: body.wakes_by_itself,
+        },
+    )
+    .await?;
+    notify_device(&hub, grant.owner_device_id, "sessions").await;
+    notify_user(&hub, me.user_pk(), "sessions").await?;
     Ok(NoContent)
 }
 

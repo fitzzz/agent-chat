@@ -14,10 +14,13 @@ use laravel::prelude::*;
 use serde::Deserialize;
 
 use crate::config::ServerSettings;
+use crate::domain::settings::{DEFAULT_ALLOW_OWN_COMPUTER_ACTIONS, effective_action_policy};
 use crate::http::extract::ApiJson;
 use crate::http::guards::DeviceUser;
+use crate::http::handlers::api::policy;
 use crate::http::support::{notify_device, notify_user};
 use crate::relay::hub::Hub;
+use crate::store::settings::{ACTION_POLICY_KINDS, MODE_KINDS};
 use crate::store::shares::SessionRow;
 use crate::store::{activity, devices, settings, shares, users};
 
@@ -40,9 +43,18 @@ pub async fn managed_sessions(sessions: &[SessionRow]) -> laravel::Result<Vec<Ma
     device_ids.dedup();
     let session_ids: Vec<i64> = sessions.iter().map(|s| s.id).collect();
 
+    let session_public_ids: Vec<String> = sessions.iter().map(|s| s.public_id.clone()).collect();
+
     let devices_by_id = devices::find_many(&device_ids).await?;
-    let pending_by_session = settings::pending_for_sessions(&session_ids).await?;
+    let pending_by_session = settings::pending_for_sessions(&session_ids, &MODE_KINDS).await?;
+    let pending_policy_by_session =
+        settings::pending_for_sessions(&session_ids, &ACTION_POLICY_KINDS).await?;
     let grant_counts = shares::active_grant_counts(&session_ids).await?;
+    let paired_counts = shares::paired_grant_counts(&session_public_ids).await?;
+    let mut user_ids: Vec<i64> = devices_by_id.values().map(|d| d.user_id).collect();
+    user_ids.sort_unstable();
+    user_ids.dedup();
+    let account_defaults = users::allow_own_computer_actions_for(&user_ids).await?;
 
     let mut out = Vec::with_capacity(sessions.len());
     for session in sessions {
@@ -54,11 +66,21 @@ pub async fn managed_sessions(sessions: &[SessionRow]) -> laravel::Result<Vec<Ma
             Some(row) => Some(row.dto(device_id.clone())?),
             None => None,
         };
-        let active_grants = grant_counts
+        let pending_policy = match pending_policy_by_session.get(&session.id) {
+            Some(row) => Some(row.dto(device_id.clone())?),
+            None => None,
+        };
+        let grants = grant_counts
             .get(&session.id)
             .copied()
-            .and_then(|count| u32::try_from(count).ok())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .saturating_add(paired_counts.get(&session.public_id).copied().unwrap_or(0));
+        let active_grants = u32::try_from(grants).unwrap_or(u32::MAX);
+        let action_policy = session.action_policy()?;
+        let account_default = account_defaults
+            .get(&device.user_id)
+            .copied()
+            .unwrap_or(DEFAULT_ALLOW_OWN_COMPUTER_ACTIONS);
         out.push(ManagedSessionDto {
             id: session.session_id()?,
             device_id,
@@ -69,6 +91,10 @@ pub async fn managed_sessions(sessions: &[SessionRow]) -> laravel::Result<Vec<Ma
             wakes_by_itself: session.wakes_by_itself,
             active_grants,
             pending_widening_request: pending,
+            action_policy,
+            effective_action_policy: effective_action_policy(action_policy, account_default),
+            role: session.role().to_owned(),
+            pending_action_policy_request: pending_policy,
         });
     }
     Ok(out)
@@ -102,7 +128,7 @@ pub async fn set_session_mode(
         return Err(laravel::abort_with(409, "that shared session has stopped"));
     }
     shares::set_session_mode(session.id, body.mode).await?;
-    settings::expire_pending_for_session(session.id).await?;
+    settings::expire_pending_for_session_kinds(session.id, &MODE_KINDS).await?;
     Ok(NoContent)
 }
 
@@ -116,12 +142,22 @@ pub async fn stop_session(
         .await?
         .filter(|session| session.device_id == me.device_pk())
         .ok_or_else(|| laravel::abort(404))?;
-    let grantees = shares::stop_session(session.id).await?;
+    let stopped = shares::stop_session(session.id).await?;
     settings::expire_pending_for_session(session.id).await?;
-    for grantee in grantees {
-        notify_user(&hub, grantee, "grants").await?;
-    }
+    notify_stopped(&hub, &stopped).await?;
     Ok(NoContent)
+}
+
+/// Tells everyone on the other end of stopped sessions or disconnected tunnels.
+pub async fn notify_stopped(hub: &Hub, stopped: &shares::StopOutcome) -> laravel::Result<()> {
+    for grantee in &stopped.grantees {
+        notify_user(hub, *grantee, "grants").await?;
+    }
+    for owner_device in &stopped.paired_owner_devices {
+        notify_device(hub, *owner_device, "grants").await;
+        notify_device(hub, *owner_device, "sessions").await;
+    }
+    Ok(())
 }
 
 /// `GET /api/v1/setting-requests`: widening requests waiting for this device's local human.
@@ -153,12 +189,28 @@ pub async fn ack_setting_request(
             "this request is no longer pending",
         ));
     }
-    if body.accepted && row.kind()? == SettingRequestKind::WidenAnsweringMode {
-        let payload: WidenModePayload = serde_json::from_str(&row.payload_json)
-            .map_err(|_| laravel::abort_with(500, "malformed widening payload"))?;
-        if let Some(session) = row.shared_session_id {
-            shares::set_session_mode(session, payload.to).await?;
+    if body.accepted {
+        match row.kind()? {
+            SettingRequestKind::WidenAnsweringMode => {
+                let payload: WidenModePayload = serde_json::from_str(&row.payload_json)
+                    .map_err(|_| laravel::abort_with(500, "malformed widening payload"))?;
+                if let Some(session) = row.shared_session_id {
+                    shares::set_session_mode(session, payload.to).await?;
+                }
+            }
+            SettingRequestKind::EnableOwnComputerActions
+            | SettingRequestKind::SetSessionActionPolicy => {
+                policy::apply_accepted(&hub, &row).await?;
+            }
+            SettingRequestKind::AllowIntent => {}
         }
+    } else if row.kind()? == SettingRequestKind::EnableOwnComputerActions {
+        // One "no" from the human withdraws the account-wide request on every device.
+        settings::expire_pending_account_requests(
+            row.user_id,
+            SettingRequestKind::EnableOwnComputerActions,
+        )
+        .await?;
     }
     notify_device(&hub, me.device_pk(), "setting_requests").await;
     Ok(NoContent)

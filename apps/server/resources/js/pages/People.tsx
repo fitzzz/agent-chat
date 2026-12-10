@@ -1,12 +1,21 @@
 import { useEffect, useState } from 'react';
 import { Layout } from '../components/Layout';
 import { ArrowRightIcon, ChevronRightIcon, CloseIcon } from '../components/Icons';
-import { formatOsLabel, initials } from '../shared';
-import type { DirectoryParticipant, PeoplePage } from '../types/contracts';
+import { formatOsLabel, initials, isOnlineTimestamp } from '../shared';
+import type { DeviceRecord, DirectoryParticipant, PeoplePage } from '../types/contracts';
 
 function formatSharedCount(count: number): string {
   if (count === 0) return 'None yet';
   return count === 1 ? 'You share 1 session' : `You share ${count} sessions`;
+}
+
+function deviceStatus(device: DeviceRecord): string {
+  return isOnlineTimestamp(device.last_seen_at) ? 'Online' : 'Offline';
+}
+
+// "workstation · Online, office-pc · Offline"
+function devicesLine(devices: DeviceRecord[]): string {
+  return devices.map((device) => `${device.name} \u00B7 ${deviceStatus(device)}`).join(', ');
 }
 
 export default function People(props: PeoplePage) {
@@ -78,6 +87,9 @@ export default function People(props: PeoplePage) {
           <tbody>
             {sorted.map((person) => {
               const isSelf = person.handle === props.current_user_handle;
+              // With 2+ linked computers your own row lists each one, so sessions shared between
+              // your own computers have a clear home on this page.
+              const showOwnDevices = isSelf && person.devices.length >= 2;
               const sharedList = sharedByPeer[person.id] ?? [];
               const sharedLabel = isSelf
                 ? formatSharedCount(props.own_shared_session_count ?? 0)
@@ -107,7 +119,12 @@ export default function People(props: PeoplePage) {
                       <span className="avatar" aria-hidden="true">
                         {initials(person.display_name)}
                       </span>
-                      <span>{person.display_name}</span>
+                      <span className="peer-conn-name">
+                        <span>{person.display_name}</span>
+                        {showOwnDevices && (
+                          <span className="peer-conn-sub">{devicesLine(person.devices)}</span>
+                        )}
+                      </span>
                       {isSelf && <span className="pill pill-you">You</span>}
                     </span>
                   </td>
@@ -171,7 +188,8 @@ export default function People(props: PeoplePage) {
 
             <section className="drawer-section">
               <span className="micro">Shared sessions</span>
-              {selected.handle === props.current_user_handle ? (
+              {selected.handle === props.current_user_handle &&
+              (sharedByPeer[selected.id] ?? []).length === 0 ? (
                 <p className="muted">{formatSharedCount(props.own_shared_session_count ?? 0)}.</p>
               ) : (sharedByPeer[selected.id] ?? []).length > 0 ? (
                 <div className="peer-conn-list">
@@ -196,8 +214,16 @@ export default function People(props: PeoplePage) {
                 <div className="peer-conn-list">
                   {selected.devices.map((device) => (
                     <div key={device.id} className="peer-conn-row">
-                      <span>{device.name}</span>
-                      <span className="muted">{formatOsLabel(device.os)}</span>
+                      <span className="peer-conn-name">
+                        <span>{device.name}</span>
+                        <span className="peer-conn-sub">{formatOsLabel(device.os)}</span>
+                      </span>
+                      <span className="online-indicator">
+                        <span
+                          className={`status-dot${isOnlineTimestamp(device.last_seen_at) ? ' online' : ''}`}
+                        />
+                        <span>{deviceStatus(device)}</span>
+                      </span>
                     </div>
                   ))}
                 </div>

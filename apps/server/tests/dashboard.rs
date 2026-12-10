@@ -129,7 +129,9 @@ async fn every_page_renders_its_contract_props(app: Application) {
         .await
         .assert_inertia()
         .component("Settings")
-        .equals("default_answering_mode", "ask_me_first");
+        .equals("default_answering_mode", "live_read_only")
+        .equals("allow_own_computer_actions", false)
+        .missing("pending_account_policy_request");
 }
 
 #[laravel::test]
@@ -409,7 +411,8 @@ async fn settings_page_persists_changes_across_reloads(app: Application) {
         .assert_ok()
         .assert_inertia()
         .component("Settings")
-        .equals("default_answering_mode", "ask_me_first")
+        .equals("default_answering_mode", "live_read_only")
+        .equals("allow_own_computer_actions", false)
         .equals("notifications_enabled", true)
         .equals("tray_count_enabled", true)
         .equals("start_at_login", true);
@@ -422,6 +425,8 @@ async fn settings_page_persists_changes_across_reloads(app: Application) {
             "notifications_enabled": false,
             "tray_count_enabled": true,
             "start_at_login": false,
+            // Not a field of the general settings form: Law L8 keeps it on its own flow.
+            "allow_own_computer_actions": true,
         }))
         .await
         .assert_redirect();
@@ -433,6 +438,7 @@ async fn settings_page_persists_changes_across_reloads(app: Application) {
         .assert_inertia()
         .component("Settings")
         .equals("default_answering_mode", "shared_context_only")
+        .equals("allow_own_computer_actions", false)
         .equals("notifications_enabled", false)
         .equals("tray_count_enabled", true)
         .equals("start_at_login", false);

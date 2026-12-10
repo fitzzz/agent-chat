@@ -18,6 +18,10 @@ pub fn routes(route: &mut Router) {
         route.get("/sessions", dashboard::sessions);
         route.post("/sessions/{id}/mode", dashboard::update_mode);
         route.post("/sessions/{id}/stop", dashboard::stop_session);
+        route.post(
+            "/sessions/{id}/action-policy",
+            dashboard::update_session_action_policy,
+        );
         route.get("/activity", dashboard::activity_page);
         route.get("/devices", dashboard::devices_page);
         route.post("/devices/{id}/revoke", dashboard::revoke_device);
@@ -26,5 +30,9 @@ pub fn routes(route: &mut Router) {
         route.get("/install", dashboard::install_page);
         route.get("/settings", dashboard::settings_page);
         route.post("/settings", dashboard::update_settings);
+        route.post(
+            "/settings/action-policy",
+            dashboard::update_account_action_policy,
+        );
     });
 }

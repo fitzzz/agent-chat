@@ -584,6 +584,8 @@ svg {
 }
 
 /* --- Shared Sessions Map (T-6 + T-7: tight top spacing, map-only, Opus edge labels, Fable corner Needs you pill) --- */
+/* AUTO-LIVE-001: content-hugged outer tracks so both wires end ~10px from the left and right
+   icon+label endpoints at every width (1 row or many, 1024px to 4K). */
 
 .sessions-meta-bar {
   display: flex;
@@ -600,7 +602,7 @@ svg {
 
 .map-headers {
   display: grid;
-  grid-template-columns: minmax(130px, 16%) 1fr minmax(240px, 32%) 1fr minmax(140px, 18%);
+  grid-template-columns: max-content 1fr minmax(240px, 340px) 1fr max-content;
   align-items: center;
   margin-bottom: 16px;
 }
@@ -611,6 +613,7 @@ svg {
 
 .map-col-head.left {
   grid-column: 1;
+  min-width: 72px;
 }
 
 .map-col-head.center {
@@ -619,11 +622,12 @@ svg {
 
 .map-col-head.right {
   grid-column: 5;
+  min-width: 76px;
 }
 
 .map-stage {
   display: grid;
-  grid-template-columns: minmax(130px, 16%) minmax(0, 1fr);
+  grid-template-columns: max-content minmax(0, 1fr);
   align-items: center;
 }
 
@@ -634,7 +638,8 @@ svg {
   align-items: center;
   gap: 8px;
   text-align: center;
-  padding-right: 28px;
+  min-width: 72px;
+  padding-right: 12px;
 }
 
 .owner-node::after {
@@ -642,7 +647,7 @@ svg {
   position: absolute;
   right: 0;
   top: 50%;
-  width: 28px;
+  width: 10px;
   height: 1px;
   background: var(--line-strong);
 }
@@ -664,7 +669,7 @@ svg {
 
 .map-row {
   display: grid;
-  grid-template-columns: minmax(48px, 1fr) minmax(240px, 40%) minmax(88px, 1.2fr) minmax(140px, 22%);
+  grid-template-columns: minmax(28px, 1fr) minmax(240px, 340px) minmax(140px, 1.3fr) max-content;
   align-items: center;
   padding: 12px 0;
 }
@@ -788,6 +793,8 @@ svg {
   align-items: center;
   gap: 6px;
   text-align: center;
+  min-width: 76px;
+  padding-left: 12px;
 }
 
 .peer-node.waiting {
@@ -1025,6 +1032,17 @@ svg {
   font-size: 13px;
   color: var(--muted);
   line-height: 1.5;
+}
+
+.radio-card-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.radio-card-badge {
+  font-weight: 500;
 }
 
 .override-list {
@@ -1277,6 +1295,16 @@ svg {
   padding: 11px 0;
   border-top: 1px solid var(--line);
   font-size: 13.5px;
+}
+
+.peer-conn-name {
+  display: grid;
+  gap: 2px;
+}
+
+.peer-conn-sub {
+  font-size: 12.5px;
+  color: var(--muted);
 }
 
 /* --- Right-Hand Slide-Over Drawer (calm, 8% scrim, zero blur) --- */
@@ -1537,6 +1565,10 @@ svg {
 
   .owner-node {
     padding-right: 0;
+  }
+
+  .peer-node {
+    padding-left: 0;
   }
 
   .map-rows {

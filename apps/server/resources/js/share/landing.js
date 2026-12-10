@@ -155,6 +155,8 @@ export function describeMode(mode) {
       return 'Answers from shared context only';
     case 'read_only_side_helper':
       return 'Answers with a read-only side helper';
+    case 'live_read_only':
+      return 'My open agent (read-only)';
     default:
       return 'Unknown';
   }
