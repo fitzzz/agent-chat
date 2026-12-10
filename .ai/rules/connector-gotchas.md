@@ -1,0 +1,60 @@
+---
+read_when: Adding, debugging, or upgrading any harness/host connector, SessionGraph matching, hook adapter, or MCP client integration
+paths:
+  - "connectors/**"
+  - "crates/connector-host/**"
+  - "apps/mcp/**"
+---
+# Connector & Harness Integration Gotchas (Class-Level Checklist)
+
+Real integration traps verified against live hosts and harnesses (`agy`, `claude`, `codex`, `herdr`, `paseo`, `t3code`, `opencode`, IDEs). Treat every item below as a **class of issue** to test against the real binary before calling any new or updated connector done.
+
+## G-C1 · Missing Host PIDs & Shared-Daemon Ancestry Splits
+
+- **Symptom:** Host listing APIs omit per-session OS PIDs, OR a shared local daemon spawns `agentchat-mcp` and hooks separately from the visible TUI/UI PID. `SessionGraph` splits one live session into two rows (an unshared host row + an unmerged `ep_mcp_` row), causing silent fallback to `mcp listen` or `NextTurn`.
+- **Verified examples:**
+  - **Paseo `0.20.3`:** `paseo ls -g --json` omits `pid`, so nested `agy`/`claude`/`codex` agents failed `host_in_ancestry`. Fixed by reading `$PASEO_HOME/paseo.pid` as fallback `ProcessRef` and adding `paseo.bin` to `is_host_daemon_name`.
+  - **Codex `0.175.0`:** `codex app-server` (not the `codex` TUI) spawns `agentchat-mcp` and hooks, and shares one MCP child across terminals. Fixed via `META_SHARED_PARENT_PID`/`STARTED_AT_MS` + kernel-attested `_meta.threadId` / hook `session_id` disambiguation.
+- **Class fix / check for new hosts (T3 Code, IDEs, etc.):** Inspect live `/proc/<mcp_pid>` ancestry (`ps -o pid,ppid,comm,args`) from `agentchat-mcp` all the way up. Populate `DetectedSession.process` (via API PID or daemon PID file) or `shared_parent_*` metadata, and list Electron/wrapper daemon binary names in `crates/connector-host/src/mcp.rs::is_host_daemon_name`.
+
+## G-C2 · Desktop/Electron CLI Wrappers Crashing Headless or Polluting Stdout
+
+- **Symptom:** The binary on `PATH` is an Electron/AppImage GUI launcher (`AppRun`) that prints startup logs to stdout (breaking `serde_json::from_str`) and segfaults (`Missing X server or $DISPLAY`) when spawned by headless `agentchatd.service` (`NoNewPrivileges=yes`, scrubbed env).
+- **Verified examples:** **Paseo `0.20.3`** (`~/.local/bin/paseo -> AppRun` dumped core on every poll and prefixed JSON stdout with `[desktop] app startup`).
+- **Class fix / check:** Canonicalize the configured CLI binary and prefer bundled headless wrappers (`resources/bin/<cli>`) when present; strip leading non-JSON lines before parsing JSON stdout; always test the live binary under `setpriv --no-new-privs env -i PATH=... HOME=... LANG=...`.
+
+## G-C3 · CWD-Scoped Listing, Blocking `send`, and Interrupt-by-Default Wakes
+
+- **Symptom:** `ls` defaults to the daemon's cwd (returning `[]` for all user workspaces); `send` blocks until turn completion (tripping `cli_timeout_ms` -> `DeliveryOutcome::Uncertain`) or defaults to `interrupt`/`steer` (corrupting the user's active turn or draft).
+- **Verified examples:**
+  - **Paseo `0.20.3`:** Required `ls -g --json` (global across workspaces), top-level JSON array + `name`/`permission` mapping, and `send --behavior queue --no-wait --json`.
+  - **Codex `0.175.0`:** `turn/start` steered active turns; switched to atomic `thread/queue/add` (and `codex queue --disable daemon_auto_start --thread` for `--no-daemon`).
+- **Class fix / check:** Verify workspace-global listing flags, explicit non-interrupt queue flags, and non-blocking return flags against the real binary, plus live busy-turn and unsent-draft preservation tests.
+
+## G-C4 · Wire Framing, Nested Socket Paths & `SUN_LEN` Symlinks
+
+- **Symptom:** Connector speaks raw NDJSON to a WebSocket endpoint, or looks at `<home>/app.sock` when the real app nests sockets or symlinks to `/tmp/...` to stay under the 108-byte Unix `SUN_LEN` limit.
+- **Verified examples:** **Codex `0.175.0`** (`<CODEX_HOME>/app-server-control/app-server-control.sock` symlinked to `/tmp/codex-daemon-<uid>/<sha>`, speaking RFC 6455 WebSocket-over-UDS with `capabilities.experimentalApi = true` and transient `-32603` retry).
+- **Class fix / check:** Canonicalize Unix socket paths before connect, never assume fixture wire shapes match shipping binaries without a live probe, and respect host-specific env overrides (`CODEX_HOME`, `PASEO_HOME`, etc.).
+
+## G-C5 · Detached Lingering Threads, Ephemeral Helpers & Invariant I1 (No Hidden Turns)
+
+- **Symptom:** Daemons keep closed-TUI sessions loaded for 60 s+ or expose internal ephemeral threads (title/summary generators). Ringing them fires invisible background turns the user never sees.
+- **Verified examples:** **Codex `0.175.0`** (`thread/loaded/list` retains detached threads ~60 s and includes `ephemeral: true` threads; `readState.firstUnread` proved unreliable); legacy ACP `session/fork`/`session/resume`.
+- **Class fix / check:** Filter `ephemeral` helper sessions; require a verified live visible UI/TUI process before waking; NEVER invoke resume/fork/load against interactive sessions (enforced by `cargo xtask arch-check`).
+
+## G-C6 · Hook Schema Drift, Ephemeral Hook PID Self-Matching & Restart Amnesia
+
+- **Symptom:** Harness hook payloads differ from assumptions (silently blocking or failing open), `resolve_anchor` matches the harness name inside `agentchat hook <harness>`'s own `argv`, hooks launched from a global config dir overwrite session titles (`"config"`), or in-memory hook proof is wiped when `agentchatd` restarts on updates (`Read-only lock unavailable`).
+- **Verified examples:** **`agy 1.5.27`** (`toolCall.{name,args}` nesting, `call_mcp_tool`, `argv[2]` self-match, `PreInvocation(0)` releasing `Answering` early, global `~/.gemini/config` cwd); in-memory `EngineState.hooks` lost on daemon restart.
+- **Class fix / check:** Skip our own binary and shell wrappers in `resolve_anchor`; clear global config `shim.cwd` on hook connects; test real harness hook JSON payloads end-to-end; persist verified hook check-ins bound to `(pid, started_at_ms)`.
+
+## G-C7 · MCP Capability Divergence & Shared-Process / Multi-Window Collisions
+
+- **Symptom:** Harnesses differ in MCP push support (`agy` background `listen`, `claude` `2026-07-28` MCP Tasks vs opt-in legacy `--claude-channel`, `codex` no MCP Tasks yet), and multi-window IDEs or shared-MCP daemons route multiple conversations through one `agentchat-mcp` process.
+- **Class fix / check:** Negotiate MCP capabilities per request; disambiguate shared-process callers strictly within kernel-attested ancestry (Law L9) using canonical `cwd` or runtime thread hints; report `WakePath` honestly.
+
+## G-C8 · Dotfile Symlinks & Environment Overrides
+
+- **Symptom:** Atomic `rename` replaces a symlinked config file (`~/.claude/settings.json`, `~/.codex/config.toml` under Dotfiles/Stow/Nix) with a regular file, breaking the user's dotfile manager; or setup ignores `CODEX_HOME`/`XDG_CONFIG_HOME`.
+- **Class fix / check:** Always check `lstat` before writing user configs, respect `*HOME` / XDG env vars, and preserve symlink targets safely (or surface a clear preview/badge).

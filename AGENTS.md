@@ -34,9 +34,6 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | Implementing connectors, SessionGraph, compat feeds, or hooks | [docs/architecture/connectors.md](docs/architecture/connectors.md) |
 | Proposing ICRs or updating Ring 0/1 contracts and schemas | [docs/architecture/contracts.md](docs/architecture/contracts.md) |
 | Implementing the daemon engine, IPC, live turns, or answering | [docs/architecture/engine.md](docs/architecture/engine.md) |
-| Reviewing AUDIT-001 Ring 0/1 additions (sync, prune, doctor) | [docs/architecture/icr/AUDIT-001.md](docs/architecture/icr/AUDIT-001.md) |
-| Reviewing ICR AUTO-LIVE-001 | [docs/architecture/icr/AUTO-LIVE-001.md](docs/architecture/icr/AUTO-LIVE-001.md) |
-| Reviewing Ring 0/1 contract additions for live cross-client 2-way MCP wakeup | [docs/architecture/icr/LIVE-001-live-mcp-wakeup.md](docs/architecture/icr/LIVE-001-live-mcp-wakeup.md) |
 | Building platform crates, Omarchy tray/notifications, or local binaries (WP-5) | [docs/architecture/platform.md](docs/architecture/platform.md) |
 | Building E2EE crypto, PolicyGuard, confinement, or DLP scanner | [docs/architecture/security.md](docs/architecture/security.md) |
 | Implementing the Laravel Rust web control plane, directory, or ciphertext relay (WP-6) | [docs/architecture/server.md](docs/architecture/server.md) |
@@ -56,13 +53,16 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | --- | --- |
 | `**/*` | [.ai/rules/security-and-secrets.md](.ai/rules/security-and-secrets.md) |
 | `apps/**` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
+| `apps/mcp/**` | [.ai/rules/connector-gotchas.md](.ai/rules/connector-gotchas.md) |
 | `apps/server/**` | [docs/architecture/server.md](docs/architecture/server.md) |
 | `arch.toml` | [docs/architecture/boundaries.md](docs/architecture/boundaries.md) |
 | `brand.toml` | [docs/rules/naming.md](docs/rules/naming.md) |
 | `Cargo.toml` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
+| `connectors/**` | [.ai/rules/connector-gotchas.md](.ai/rules/connector-gotchas.md) |
 | `connectors/**` | [docs/architecture/connectors.md](docs/architecture/connectors.md) |
 | `contracts/**` | [docs/architecture/contracts.md](docs/architecture/contracts.md) |
 | `crates/**` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
+| `crates/connector-host/**` | [.ai/rules/connector-gotchas.md](.ai/rules/connector-gotchas.md) |
 | `crates/crypto/**` | [docs/architecture/security.md](docs/architecture/security.md) |
 | `crates/engine/**` | [docs/architecture/engine.md](docs/architecture/engine.md) |
 | `crates/platform-*/**` | [docs/architecture/platform.md](docs/architecture/platform.md) |
