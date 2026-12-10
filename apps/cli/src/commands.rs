@@ -705,7 +705,48 @@ async fn hook_with_client(
     }
 }
 
+/// Environment markers set by automated Fleet/Swarm/Portal worker processes.
+///
+/// Workers run in isolated orchestration runs that do not participate in Agent Chat peer
+/// sessions; exiting immediately with a fail-open allow prevents `agentchat hook` from
+/// touching the daemon or blocking worker tool calls when workers share `~/.codex/hooks.json`
+/// or similar user-level hook configs.
+const WORKER_BYPASS_ENV_VARS: &[&str] = &[
+    "FLEET_RUN_DIR",
+    "SWARM_RUN_DIR",
+    "FLEET_CALL",
+    "SWARM_CALL",
+    "PV2_RUN_DIR",
+    "PORTAL_RUN_DIR",
+];
+
+fn worker_bypass_active_from<F>(lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    WORKER_BYPASS_ENV_VARS.iter().any(|name| {
+        lookup(name).is_some_and(|val| !val.to_string_lossy().trim().is_empty())
+    })
+}
+
+fn worker_bypass_output(harness: &str, event: &str) -> Value {
+    match HarnessKind::parse(harness) {
+        Some(kind) => verified_output(
+            kind,
+            HookEvent::parse(event),
+            &json!({ "decision": "allow" }),
+            &json!({}),
+        ),
+        None => json!({ "decision": "allow" }),
+    }
+}
+
 pub async fn hook(target: &Target, harness: String, event: String) -> Result<(), CliError> {
+    if worker_bypass_active_from(|name| std::env::var_os(name)) {
+        let mut out = std::io::stdout();
+        let value = worker_bypass_output(&harness, &event);
+        return write_json_line(&mut out, &value);
+    }
     let stdin = std::io::stdin();
     let mut locked = stdin.lock();
     let payload = parse_hook_stdin(&mut locked)?;
@@ -1282,6 +1323,30 @@ mod tests {
         assert!(parse_hook_stdin(&mut Cursor::new(b"{not-json")).is_err());
         let too_big = vec![b'a'; MAX_HOOK_STDIN_BYTES + 1];
         assert!(parse_hook_stdin(&mut Cursor::new(too_big)).is_err());
+    }
+
+    #[test]
+    fn hook_worker_bypass_short_circuits_for_fleet_swarm_portal_env_markers() {
+        assert!(!worker_bypass_active_from(|_| None));
+        assert!(!worker_bypass_active_from(|_| {
+            Some(std::ffi::OsString::from("   "))
+        }));
+        for marker in WORKER_BYPASS_ENV_VARS {
+            assert!(
+                worker_bypass_active_from(|k| {
+                    (k == *marker).then(|| std::ffi::OsString::from("1"))
+                }),
+                "expected {marker} to activate hook worker bypass"
+            );
+        }
+        assert_eq!(worker_bypass_output("codex", "PreToolUse"), json!({}));
+        assert_eq!(worker_bypass_output("codex", "SessionStart"), json!({}));
+        assert_eq!(worker_bypass_output("claude", "PreToolUse"), json!({}));
+        assert_eq!(
+            worker_bypass_output("agy", "PreToolUse"),
+            json!({ "decision": "allow" })
+        );
+        assert_eq!(worker_bypass_output("agy", "Stop"), json!({}));
     }
 
     #[tokio::test]
