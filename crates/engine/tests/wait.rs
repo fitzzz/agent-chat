@@ -10,13 +10,15 @@ use std::time::Duration;
 use agentchat_connector_api::DeliveryOutcome;
 use agentchat_engine::{ConnId, IpcCookie, IpcServer};
 use agentchat_ipc_contract::{
-    AckParams, AskParams, ClientKind, HelloParams, HookEventParams, IPC_VERSION, InboxParams,
-    JsonRpcRequest, JsonRpcResponse, ListenerKind, ReplyParams, ShareSessionParams,
+    AckParams, AskParams, ClientKind, CloseParams, HelloParams, HookEventParams, IPC_VERSION,
+    InboxParams, JsonRpcRequest, JsonRpcResponse, ListenerKind, ReplyParams, ShareSessionParams,
     TicketStatusParams, WaitParams, WaitResult, WakePath,
 };
 use agentchat_platform_api::{IpcConnection, PeerProcess, Pid};
-use agentchat_policy::OwnerDecision;
+use agentchat_policy::{DoorbellKind, OwnerDecision};
+use agentchat_ports::Store as _;
 use agentchat_protocol::{AnsweringMode, HoldId, Intent, TaskState};
+use agentchat_viewmodel::{Screen, ScreenState};
 use support::{Node, World, eventually, share_between};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio_util::sync::CancellationToken;
@@ -849,4 +851,350 @@ async fn end_to_end_two_daemon_live_mcp_round_trip_and_ipc_disconnect_release() 
         "listener must detach immediately on IPC EOF"
     );
     shutdown.cancel();
+}
+
+#[tokio::test]
+async fn sharer_close_session_notifies_grantee_cleans_up_and_exits_parked_listen() {
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+
+    // Pair bidirectionally (just like `connect`) so Bob also holds a reciprocal grantee session.
+    bob.engine
+        .upgrade_unpaired_shares(&bob.endpoint, Some(&share.grant))
+        .await;
+    assert!(
+        eventually(2_000, || {
+            futures_util::FutureExt::now_or_never(alice.store.list_received_shares())
+                .and_then(Result::ok)
+                .is_some_and(|r| r.iter().any(|x| x.grant == share.grant))
+        })
+        .await
+    );
+
+    // Park Bob's `listen` before Alice closes.
+    let bob_eng = bob.engine.clone();
+    let bob_caller = bob.me_mcp();
+    let bob_waiter = tokio::spawn(async move {
+        bob_eng
+            .wait(
+                &bob_caller,
+                ConnId(101),
+                Some(Pid(201)),
+                WaitParams {
+                    ticket: None,
+                    kind: ListenerKind::ToolResult,
+                    max_wait_s: 30,
+                    include_notes: false,
+                },
+            )
+            .await
+            .unwrap()
+    });
+    wait_listener_parked(&bob).await;
+
+    // Alice (sharer) closes via MCP `close_session`.
+    let closed = alice
+        .engine
+        .close_session(&alice.me_mcp(), CloseParams::default())
+        .await
+        .unwrap();
+    assert_eq!(closed.notified_peers, 1);
+    assert!(!closed.has_active_interest);
+    assert_eq!(closed.closed_sessions.len(), 1);
+    assert_eq!(closed.closed_sessions[0].role, "owner");
+    assert!(closed.summary.contains("notified 1 connected peer"));
+    assert!(
+        alice
+            .store
+            .get_shared_session(&share.session)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped
+    );
+    assert!(alice.store.list_received_shares().await.unwrap().is_empty());
+
+    // Bob's parked `listen` wakes promptly with a Law-L6 `SessionClosed` notice and `has_active_interest == false`.
+    let (res, _) = tokio::time::timeout(Duration::from_secs(2), bob_waiter)
+        .await
+        .expect("grantee listener must wake promptly when sharer closes")
+        .unwrap();
+    let WaitResult::Ready {
+        delivery,
+        notices,
+        items,
+        has_active_interest,
+        ..
+    } = res
+    else {
+        panic!("expected Ready(SessionClosed) on Bob, got {res:?}");
+    };
+    assert!(
+        !has_active_interest,
+        "Bob must have no remaining active interest"
+    );
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].kind, DoorbellKind::SessionClosed);
+    assert!(
+        notices[0].text.contains("Alice closed the shared session"),
+        "{}",
+        notices[0].text
+    );
+    assert_eq!(items.len(), 1);
+    assert!(
+        items[0]
+            .framed_text
+            .contains("Alice closed the shared session")
+    );
+
+    // Bob's reciprocal grantee session, mirror grant, received share, and Sessions view are cleaned up.
+    assert!(bob.store.list_received_shares().await.unwrap().is_empty());
+    assert!(
+        bob.store
+            .grant(&share.grant)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert!(
+        bob.store
+            .list_shared_sessions()
+            .await
+            .unwrap()
+            .iter()
+            .all(|s| s.stopped)
+    );
+    let snap = bob.engine.views().snapshot(Screen::Sessions);
+    if let ScreenState::Sessions(view) = snap.state {
+        assert!(view.sessions.iter().all(|row| row.shared.is_none()));
+    }
+
+    // After acking the closing notice, Bob's next `listen` exits immediately with `Idle` (no loop!).
+    bob.engine
+        .ack(&bob.me_mcp(), ConnId(101), &AckParams { delivery })
+        .await
+        .unwrap();
+    let (next_res, _) = bob
+        .engine
+        .wait(
+            &bob.me_mcp(),
+            ConnId(102),
+            Some(Pid(201)),
+            WaitParams {
+                ticket: None,
+                kind: ListenerKind::ToolResult,
+                max_wait_s: 5,
+                include_notes: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(next_res, WaitResult::Idle);
+}
+
+#[tokio::test]
+async fn grantee_close_session_notifies_sharer_cleans_up_and_exits_parked_listen() {
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+
+    // Pair bidirectionally so Bob holds a reciprocal grantee session and Alice holds Bob's reverse route.
+    bob.engine
+        .upgrade_unpaired_shares(&bob.endpoint, Some(&share.grant))
+        .await;
+    assert!(
+        eventually(2_000, || {
+            futures_util::FutureExt::now_or_never(alice.store.list_received_shares())
+                .and_then(Result::ok)
+                .is_some_and(|r| r.iter().any(|x| x.grant == share.grant))
+        })
+        .await
+    );
+
+    // Park Alice's `listen` before Bob closes.
+    let alice_eng = alice.engine.clone();
+    let alice_caller = alice.me_mcp();
+    let alice_waiter = tokio::spawn(async move {
+        alice_eng
+            .wait(
+                &alice_caller,
+                ConnId(201),
+                Some(Pid(101)),
+                WaitParams {
+                    ticket: None,
+                    kind: ListenerKind::ToolResult,
+                    max_wait_s: 30,
+                    include_notes: false,
+                },
+            )
+            .await
+            .unwrap()
+    });
+    wait_listener_parked(&alice).await;
+
+    // Bob (grantee) closes via MCP `close_session`.
+    let closed = bob
+        .engine
+        .close_session(&bob.me_mcp(), CloseParams::default())
+        .await
+        .unwrap();
+    assert_eq!(closed.notified_peers, 1);
+    assert!(!closed.has_active_interest);
+    assert_eq!(closed.closed_sessions.len(), 1);
+    assert_eq!(closed.closed_sessions[0].role, "guest");
+    assert!(closed.summary.contains("notified the peer"));
+    assert!(bob.store.list_received_shares().await.unwrap().is_empty());
+    assert!(
+        bob.store
+            .list_shared_sessions()
+            .await
+            .unwrap()
+            .iter()
+            .all(|s| s.stopped),
+        "Bob's reciprocal grantee session must be stopped"
+    );
+
+    // Alice's parked `listen` wakes promptly with `SessionClosed` and `has_active_interest == false`.
+    let (res, _) = tokio::time::timeout(Duration::from_secs(2), alice_waiter)
+        .await
+        .expect("sharer listener must wake promptly when grantee closes")
+        .unwrap();
+    let WaitResult::Ready {
+        delivery,
+        notices,
+        items,
+        has_active_interest,
+        ..
+    } = res
+    else {
+        panic!("expected Ready(SessionClosed) on Alice, got {res:?}");
+    };
+    assert!(
+        !has_active_interest,
+        "Alice must have no remaining active interest once last peer disconnects"
+    );
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].kind, DoorbellKind::SessionClosed);
+    assert!(
+        notices[0].text.contains("Bob closed the shared session"),
+        "{}",
+        notices[0].text
+    );
+    assert_eq!(items.len(), 1);
+    assert!(
+        items[0]
+            .framed_text
+            .contains("Bob closed the shared session")
+    );
+
+    // Alice's share, reverse route, grant, server share links, and Sessions view are all cleaned up.
+    assert!(alice.store.list_received_shares().await.unwrap().is_empty());
+    assert!(
+        alice
+            .store
+            .grant(&share.grant)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert!(
+        alice
+            .store
+            .get_shared_session(&share.session)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped
+    );
+    assert!(
+        world.team.lock().shares.values().all(|s| s.revoked),
+        "server share link must be revoked when last connected peer closes"
+    );
+    let snap = alice.engine.views().snapshot(Screen::Sessions);
+    if let ScreenState::Sessions(view) = snap.state {
+        assert!(view.sessions.iter().all(|row| row.shared.is_none()));
+    }
+
+    // Next `listen` on Alice exits immediately with `Idle`.
+    alice
+        .engine
+        .ack(&alice.me_mcp(), ConnId(201), &AckParams { delivery })
+        .await
+        .unwrap();
+    let (next_res, _) = alice
+        .engine
+        .wait(
+            &alice.me_mcp(),
+            ConnId(202),
+            Some(Pid(101)),
+            WaitParams {
+                ticket: None,
+                kind: ListenerKind::ToolResult,
+                max_wait_s: 5,
+                include_notes: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(next_res, WaitResult::Idle);
+}
+
+#[tokio::test]
+async fn grantee_selective_peer_close_preserves_other_active_connection() {
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    let carol = world.node("Carol").await;
+    let bob = world.node("Bob").await;
+
+    let s_alice = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let s_carol = share_between(&carol, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    bob.engine
+        .upgrade_unpaired_shares(&bob.endpoint, None)
+        .await;
+
+    // Bob closes ONLY Alice; Carol's connection must remain active.
+    let res = bob
+        .engine
+        .close_session(
+            &bob.me_mcp(),
+            CloseParams {
+                peer: Some("Alice".into()),
+                all: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.closed_sessions.len(), 1);
+    assert_eq!(res.notified_peers, 1);
+    assert!(res.has_active_interest, "Carol's session is still active");
+    assert!(
+        bob.store
+            .grant(&s_alice.grant)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert!(
+        !bob.store
+            .grant(&s_carol.grant)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert!(
+        bob.store
+            .list_shared_sessions()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.is_grantee && !s.stopped),
+        "Bob's grantee session stays active for Carol"
+    );
 }

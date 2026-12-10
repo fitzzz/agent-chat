@@ -536,6 +536,7 @@ impl Engine {
                 last_ring_floor: false,
                 live_capability: None,
                 peer: None,
+                session_closed_title: None,
             });
             self.persist_inbox().await;
         }

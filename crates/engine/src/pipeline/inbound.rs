@@ -5,13 +5,15 @@
 //! (auto-answer, hold, reply-to-asker, quiet note) — or the cryptographic control path for
 //! authorized receipts, authorized revocations, and `#fragment` share key pinning.
 
+use std::collections::BTreeSet;
+
 use agentchat_crypto::{Opened, audit_chain_next, open_envelope};
 use agentchat_ipc_contract::InboxItem;
 use agentchat_policy::confine::ConfineCapability;
 use agentchat_policy::{
     Cleared, GrantSnapshot, GuardStatus, InboundContext, InboundDelivery, InboundVerdict,
-    QuietNoteKind, Route, authorize_action, build_doorbell, build_quiet_note, evaluate_inbound,
-    frame_for_model,
+    QuietNoteKind, Route, authorize_action, build_doorbell, build_quiet_note,
+    build_session_closed_doorbell, evaluate_inbound, frame_for_model,
 };
 use agentchat_ports::{Accepted, DirectoryError, Incoming};
 use agentchat_protocol::{
@@ -462,19 +464,23 @@ impl Engine {
             Control::GrantRevoked { grant } if sender_pinned => {
                 // Authorize by object ownership: only the owner of a received share with `grant`
                 // (or, for a paired tunnel, the peer our mirror grant authorizes) may revoke it.
-                let owns_route = self
+                let received_route = self
                     .inner
                     .store
                     .list_received_shares()
                     .await
                     .unwrap_or_default()
                     .into_iter()
-                    .any(|r| r.grant == grant && r.owner == header.from);
-                let mirrored = matches!(
-                    self.inner.store.grant(&grant).await,
-                    Ok(Some(g)) if g.grantee_devices.contains(&header.from)
-                );
-                if !owns_route && !mirrored {
+                    .find(|r| r.grant == grant && r.owner == header.from);
+                let local_grant = self
+                    .inner
+                    .store
+                    .grant(&grant)
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|g| g.grantee_devices.contains(&header.from));
+                if received_route.is_none() && local_grant.is_none() {
                     tracing::warn!(
                         target: "agentchat::inbound",
                         %grant,
@@ -483,12 +489,82 @@ impl Engine {
                     );
                     return InboundOutcome::Dropped("grant revocation not authorized by owner");
                 }
-                if owns_route {
+                let local_session = match &local_grant {
+                    Some(g) => self
+                        .inner
+                        .store
+                        .get_shared_session(&g.session)
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                let (peer_display, _) = self.peer_display(&header.from).await;
+                let peer_display = if peer_display == "Unknown sender" {
+                    received_route
+                        .as_ref()
+                        .map(|r| r.owner_display.clone())
+                        .unwrap_or(peer_display)
+                } else {
+                    peer_display
+                };
+                let session_title = received_route
+                    .as_ref()
+                    .map(|r| r.title.clone())
+                    .or_else(|| local_session.as_ref().map(|s| s.title.clone()))
+                    .unwrap_or_else(|| "a shared session".to_string());
+                let mut affected_endpoints = BTreeSet::new();
+                if let Some(s) = &local_session {
+                    affected_endpoints.insert(s.endpoint.clone());
+                }
+                {
+                    let mut st = self.state();
+                    if let Some(r) = &received_route
+                        && let Some(ep) = st.pending_pairs.remove(&r.share)
+                    {
+                        affected_endpoints.insert(ep);
+                    }
+                    for t in st.tickets.values() {
+                        if t.grant == grant
+                            && t.is_open()
+                            && let Some(ep) = &t.endpoint
+                        {
+                            affected_endpoints.insert(ep.clone());
+                        }
+                    }
+                }
+                // Enqueue closing notice BEFORE teardown so any parked listener never races to `Idle`.
+                self.enqueue_session_closed_notice(
+                    &affected_endpoints,
+                    &header.from,
+                    &peer_display,
+                    &session_title,
+                    body,
+                )
+                .await;
+                if received_route.is_some() {
                     self.mark_received_revoked(grant.clone()).await;
                 }
+                self.cleanup_closed_grant(&grant, Some(&header.from)).await;
                 self.teardown_mirrored_grant(&header.from, &grant).await;
+                let mut gone = BTreeSet::new();
+                gone.insert(header.from.clone());
+                self.prune_revoked_peer_routes(&gone).await;
                 self.refresh_sessions_view().await;
-                self.bump();
+                let bell = build_session_closed_doorbell(
+                    opened,
+                    body,
+                    &peer_display,
+                    &session_title,
+                    self.now(),
+                );
+                self.ring_session_closed_notice(
+                    &affected_endpoints,
+                    &peer_display,
+                    &session_title,
+                    bell,
+                )
+                .await;
                 InboundOutcome::Processed
             }
             Control::SessionConnect {
@@ -522,7 +598,7 @@ impl Engine {
             }
             Control::SessionDisconnect { grant, session } if sender_pinned => {
                 match self
-                    .handle_session_disconnect(header, &grant, &session)
+                    .handle_session_disconnect(opened, body, &grant, &session)
                     .await
                 {
                     Ok(()) => InboundOutcome::Processed,
@@ -1075,6 +1151,7 @@ impl Engine {
                 last_ring_floor: false,
                 peer: Some(d.from.clone()),
                 live_capability: Some(capability),
+                session_closed_title: None,
             });
         }
         self.persist_inbox().await;
@@ -1154,6 +1231,7 @@ impl Engine {
             last_ring_floor: false,
             peer: Some(d.from.clone()),
             live_capability: None,
+            session_closed_title: None,
         });
         self.persist_inbox().await;
         let mut delivered_live = false;
@@ -1279,6 +1357,7 @@ impl Engine {
                 last_ring_floor: false,
                 peer: Some(d.from.clone()),
                 live_capability: None,
+                session_closed_title: None,
             });
             self.persist_inbox().await;
             self.bump();
@@ -1316,6 +1395,7 @@ impl Engine {
             last_ring_floor: false,
             peer: Some(header.from.clone()),
             live_capability: None,
+            session_closed_title: None,
         });
         self.persist_inbox().await;
         let note = build_quiet_note(

@@ -569,6 +569,7 @@ impl Engine {
                 last_ring_floor: false,
                 live_capability: None,
                 peer: Some(d.from.clone()),
+                session_closed_title: None,
             });
         }
         self.persist_leases().await;

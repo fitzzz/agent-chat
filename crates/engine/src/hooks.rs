@@ -14,19 +14,21 @@ use crate::engine::{Caller, Engine, EngineError, InboxEntry};
 use crate::tripwire::tainted_tool_block_reason;
 
 fn doorbell_for_entry(entry: &InboxEntry) -> String {
-    let kind = if entry.is_note {
-        DoorbellKind::NoteAvailable
+    let (kind, thread_label) = if let Some(ref title) = entry.session_closed_title {
+        (DoorbellKind::SessionClosed, SafeLabel::new(title))
+    } else if entry.is_note {
+        (DoorbellKind::NoteAvailable, SafeLabel::new("inbox"))
     } else if entry.live_capability.is_some() {
-        DoorbellKind::LiveQuestion
+        (DoorbellKind::LiveQuestion, SafeLabel::new("inbox"))
     } else if entry.item.intent == Intent::Inform {
-        DoorbellKind::ReplyReady
+        (DoorbellKind::ReplyReady, SafeLabel::new("inbox"))
     } else {
-        DoorbellKind::ApprovedRequest
+        (DoorbellKind::ApprovedRequest, SafeLabel::new("inbox"))
     };
     Doorbell {
         kind,
         from: SafeLabel::new(&entry.item.from_display),
-        thread_label: SafeLabel::new("inbox"),
+        thread_label,
         ticket: entry.item.ticket.clone(),
     }
     .render()

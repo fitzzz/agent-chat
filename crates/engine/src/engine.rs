@@ -297,6 +297,10 @@ pub struct InboxEntry {
     /// this capability (AUTO-LIVE-001 "lease at content release").
     #[serde(default)]
     pub live_capability: Option<agentchat_policy::confine::ConfineCapability>,
+    /// Set for daemon-authored session-closed notices (carries the sanitized session title so
+    /// `DoorbellKind::SessionClosed` renders accurately on catchup and hooks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_closed_title: Option<String>,
 }
 
 /// Time- and turn-bounded lease after an owner approves a live turn on a tainted request.

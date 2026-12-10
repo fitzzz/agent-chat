@@ -104,6 +104,15 @@ enum Command {
     OpenUrl { url: String },
     /// Connect to a teammate's shared session from a link they sent.
     Connect { url: String },
+    /// Close a shared session or disconnect from a peer (notifies the other side).
+    #[command(visible_aliases = ["unshare", "disconnect"])]
+    Close {
+        /// Session ID, share ID, title, or peer/computer name to close.
+        session: Option<String>,
+        /// Close all active shared sessions and peer connections on this computer.
+        #[arg(long)]
+        all: bool,
+    },
     /// Show messages teammates' agents sent to your sessions.
     Inbox {
         #[arg(long)]
@@ -219,6 +228,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Command::OpenUrl { url } => commands::open_link(&target()?, &url, true).await,
         Command::Connect { url } => commands::open_link(&target()?, &url, false).await,
+        Command::Close { session, all } => commands::close(&target()?, session, all).await,
         Command::Inbox { limit } => commands::inbox(&target()?, limit).await,
         Command::Review { hold, token_file } => {
             commands::review(
@@ -394,6 +404,30 @@ mod tests {
         assert!(matches!(
             connect_cmd.command,
             Command::Connect { ref url } if url == "agentchat://share/abc#key"
+        ));
+        let close_cmd = Cli::try_parse_from(["agentchat", "close", "billing-api"]).unwrap();
+        assert!(matches!(
+            close_cmd.command,
+            Command::Close {
+                session: Some(ref s),
+                all: false
+            } if s == "billing-api"
+        ));
+        let unshare_cmd = Cli::try_parse_from(["agentchat", "unshare", "--all"]).unwrap();
+        assert!(matches!(
+            unshare_cmd.command,
+            Command::Close {
+                session: None,
+                all: true
+            }
+        ));
+        let disconnect_cmd = Cli::try_parse_from(["agentchat", "disconnect"]).unwrap();
+        assert!(matches!(
+            disconnect_cmd.command,
+            Command::Close {
+                session: None,
+                all: false
+            }
         ));
     }
 }

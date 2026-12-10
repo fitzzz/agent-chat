@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use agentchat_brand::Brand;
 use agentchat_ipc_contract::{
-    AccountSetActionPolicyParams, ApprovalDecideParams, DaemonStatusResult, HookEventParams,
-    InboxParams, InboxResult, ShareOpenParams, ShareSessionParams, ShareSessionResult,
-    ShareSetActionPolicyParams, ViewDispatchParams, ViewSubscribeParams,
+    AccountSetActionPolicyParams, ApprovalDecideParams, CloseParams, CloseSessionResult,
+    DaemonStatusResult, HookEventParams, InboxParams, InboxResult, ShareOpenParams,
+    ShareSessionParams, ShareSessionResult, ShareSetActionPolicyParams, ViewDispatchParams,
+    ViewSubscribeParams,
 };
 use agentchat_platform_api::{AppPaths as _, SecretStoreStatus};
 use agentchat_platform_portable::ENDPOINT_FILE;
@@ -212,6 +213,41 @@ pub async fn share(
         println!("This session can't be woken automatically; answers arrive when you're back.");
     }
     Ok(())
+}
+
+async fn close_with_client(
+    client: &DaemonClient,
+    session: Option<String>,
+    all: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    if all && session.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return Err(CliError::Usage(
+            "pass either a session target or `--all`, not both".into(),
+        ));
+    }
+    let result: CloseSessionResult = client
+        .request("mcp.close_session", &CloseParams { peer: session, all })
+        .await
+        .map_err(daemon)?;
+    writeln!(out, "{}", result.summary).map_err(io_err)?;
+    Ok(())
+}
+
+/// `agentchat close [session] [--all]` (aliases `unshare`, `disconnect`): closes a shared session
+/// or peer connection and notifies the remote side.
+///
+/// # Errors
+/// Invalid flag combination, daemon unreachable, or target not found.
+pub async fn close(target: &Target, session: Option<String>, all: bool) -> Result<(), CliError> {
+    if all && session.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return Err(CliError::Usage(
+            "pass either a session target or `--all`, not both".into(),
+        ));
+    }
+    let client = connect(target, None).await?;
+    let mut out = std::io::stdout();
+    close_with_client(&client, session, all, &mut out).await
 }
 
 fn send_desktop_toast(summary: &str, body: &str, urgent: bool) {
@@ -1962,6 +1998,90 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, CliError::Daemon(m) if m.contains("confirmation code")));
+        drop(client);
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn close_with_client_forwards_target_and_all_and_rejects_conflicting_flags() {
+        let (dir, endpoint) = temp_endpoint("close-cmd");
+        let listener = PortableIpc.bind(&endpoint).await.unwrap();
+        let server = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(conn.stream);
+            let mut r = BufReader::new(r);
+
+            let req1 = read_req(&mut r).await;
+            assert_eq!(req1.method, "mcp.close_session");
+            assert_eq!(req1.params["peer"], "billing-api");
+            assert_eq!(req1.params["all"], false);
+            send_frame(
+                &mut w,
+                &JsonRpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id: req1.id,
+                    result: Some(json!({
+                        "closed_sessions": [],
+                        "notified_peers": 1,
+                        "summary": "Closed shared session \"billing-api\" and notified 1 connected peer (Bob).",
+                        "has_active_interest": false,
+                    })),
+                    error: None,
+                },
+            )
+            .await;
+
+            let req2 = read_req(&mut r).await;
+            assert_eq!(req2.method, "mcp.close_session");
+            assert!(req2.params.get("peer").is_none());
+            assert_eq!(req2.params["all"], true);
+            send_frame(
+                &mut w,
+                &JsonRpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id: req2.id,
+                    result: Some(json!({
+                        "closed_sessions": [],
+                        "notified_peers": 2,
+                        "summary": "Closed 2 sessions/connections and notified 2 peers.",
+                        "has_active_interest": false,
+                    })),
+                    error: None,
+                },
+            )
+            .await;
+        });
+
+        let client = DaemonClient::connect(&PortableIpc, &endpoint)
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        close_with_client(&client, Some("billing-api".into()), false, &mut out)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("Closed shared session \"billing-api\"")
+        );
+
+        let mut out2 = Vec::new();
+        close_with_client(&client, None, true, &mut out2)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8(out2)
+                .unwrap()
+                .contains("Closed 2 sessions/connections")
+        );
+
+        let mut out3 = Vec::new();
+        let conflict = close_with_client(&client, Some("billing-api".into()), true, &mut out3)
+            .await
+            .unwrap_err();
+        assert!(matches!(conflict, CliError::Usage(_)));
+
         drop(client);
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);

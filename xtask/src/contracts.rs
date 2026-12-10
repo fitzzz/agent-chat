@@ -162,6 +162,14 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
             serde_json::to_value(schema_for!(agentchat_ipc_contract::ConnectResult))?,
         ),
         (
+            "contracts/ipc/close-session.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::CloseSessionParams))?,
+        ),
+        (
+            "contracts/ipc/close-session-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::CloseSessionResult))?,
+        ),
+        (
             "contracts/ipc/read-shared.schema.json",
             serde_json::to_value(schema_for!(agentchat_ipc_contract::ReadSharedParams))?,
         ),
