@@ -786,6 +786,9 @@ fn check_agy_config(path: &Path, checks: &mut Vec<CoherenceCheck>) {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return;
     };
+    if raw.trim().is_empty() {
+        return;
+    }
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
         checks.push(CoherenceCheck {
             ok: false,
@@ -852,6 +855,9 @@ fn check_agy_hooks(path: &Path, checks: &mut Vec<CoherenceCheck>) {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return;
     };
+    if raw.trim().is_empty() {
+        return;
+    }
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
         checks.push(CoherenceCheck {
             ok: false,

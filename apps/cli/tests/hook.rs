@@ -61,6 +61,12 @@ fn spawn_hook(
 ) -> std::process::Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_agentchat"))
         .args(["--endpoint", endpoint, "hook", harness, event])
+        .env_remove("FLEET_RUN_DIR")
+        .env_remove("SWARM_RUN_DIR")
+        .env_remove("FLEET_CALL")
+        .env_remove("SWARM_CALL")
+        .env_remove("PV2_RUN_DIR")
+        .env_remove("PORTAL_RUN_DIR")
         .env("AGENTCHAT_IPC_COOKIE", COOKIE)
         .env("HC_TERMINAL_ID", "term-42")
         .stdin(Stdio::piped())
