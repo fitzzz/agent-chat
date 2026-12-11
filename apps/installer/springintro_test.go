@@ -61,7 +61,7 @@ func TestSpringIntroHandsOverPixelForPixel(t *testing.T) {
 	for _, sz := range [][2]int{{120, 38}, {80, 24}} {
 		m := springModel(t, sz[0], sz[1], options{})
 		m.backdrop = backdropOff // compare the page itself, not the moving backdrop
-		for m.intro.frame < springFrames-1 {
+		for m.intro.frame < m.introTotal()-1 {
 			frames(m, 1)
 		}
 		last := m.View().Content
@@ -160,7 +160,7 @@ func ansiStrip(s string) string { return ansi.Strip(s) }
 func TestSpringIntroHandsOverWithTheBackdrop(t *testing.T) {
 	for _, style := range []backdropStyle{styleWave, styleLoom, styleMatrix} {
 		m := springModel(t, 120, 38, options{backdrop: style})
-		for m.intro.frame < springFrames-1 {
+		for m.intro.frame < m.introTotal()-1 {
 			frames(m, 1)
 		}
 		m.waveT -= m.waveT % waveStep // hold the backdrop on one clock step across the handover
@@ -177,5 +177,36 @@ func TestSpringIntroHandsOverWithTheBackdrop(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The spring intro is a chain: first the colour-grid sweep, with no wordmark
+// stamped on its tiles and none uncovered behind it, then, as its trailing
+// edge leaves, the particles fly in.
+func TestSpringIntroFollowsTheSweep(t *testing.T) {
+	mark := wordmarkCells(brandWordmark, wordmarkRows)
+	m := springModel(t, 120, 38, options{})
+	x, y, _ := m.welcomeMark()
+	row := func() string {
+		return string([]rune(strings.Split(screen(m), "\n")[y+3])[x : x+len(mark[3])])
+	}
+	frames(m, introTrailStart) // full bloom
+	if strings.Contains(m.View().Content, "48;2;") == false {
+		t.Fatal("the sweep should be on screen first")
+	}
+	if row() == string(mark[3]) {
+		t.Fatal("the sweep should not stamp the wordmark on its tiles")
+	}
+	if len(m.intro.spring.acc) != 0 {
+		t.Fatal("the particles should wait for the sweep to leave")
+	}
+	for m.intro.frame < introFrames-1 {
+		frames(m, 1)
+		if r := row(); m.intro.frame < springStart && r == string(mark[3]) {
+			t.Fatalf("frame %d: the wordmark should not be uncovered behind the sweep", m.intro.frame)
+		}
+	}
+	if len(m.intro.spring.acc) == 0 {
+		t.Fatal("the particles should be flying as the sweep leaves")
 	}
 }

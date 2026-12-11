@@ -218,9 +218,8 @@ func (m *model) advanceIntro() {
 		return // wait for the window: the first frame belongs to the top-left corner
 	}
 	m.intro.frame++
-	total := introFrames
-	if m.intro.kind == introSpring {
-		total = springFrames
+	total := m.introTotal()
+	if m.intro.kind == introSpring && m.intro.frame >= springStart {
 		m.advanceSpring()
 	}
 	m.welcomeFrame = max(0, introWelcomeAtEnd-(total-m.intro.frame))
@@ -343,6 +342,13 @@ func (m *model) introLines() []string {
 	if m.intro.kind == introSpring {
 		return m.springLines()
 	}
+	return m.pulseLines()
+}
+
+// pulseLines draws one frame of the colour-grid sweep. Before the spring
+// intro it leaves the wordmark out: no silhouette on the tiles and none
+// underneath, since the particles bring it in.
+func (m *model) pulseLines() []string {
 	in := &m.intro
 	w, h := m.width, m.height
 	in.fit(w, h, m.th)
@@ -350,11 +356,15 @@ func (m *model) introLines() []string {
 	dark := m.th.dark
 
 	// Welcome is only laid out once the way out has uncovered some of it.
+	spring := in.kind == introSpring
 	var under []string
 	if trail >= introGone {
+		m.hideMark = spring
 		under = m.frameLines()
+		m.hideMark = false
 	}
 	markX, markY, mark := m.welcomeMark()
+	mark = mark && !spring
 	ww, wh := wordmarkWidth(brandWordmark), wordmarkRows
 
 	tick3 := uint32(in.frame/3) * 0x9e3779b9

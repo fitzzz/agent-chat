@@ -122,6 +122,7 @@ type fieldKey struct {
 	ambient                        int
 	dark                           bool
 	geo                            singGeo
+	around                         image.Rectangle
 	bg                             rgb
 	level                          backdropLevel
 }
@@ -166,9 +167,9 @@ type ribbon struct {
 // along the bottom and a curl from the top right. Go Live adds a rising
 // ribbon from the bottom right and a long sweep across the top.
 var waveRibbons = [...]ribbon{
-	{ou: 0.30, ov: -0.10, angle: 1.38, long: 1.05, width: 0.085, twist: 0.55, amp: 0.05, freq: 3.1, speed: 0.38, seed: 0.0},
+	{ou: 0.30, ov: -0.10, angle: 1.38, long: 1.05, width: 0.07, twist: 0.55, amp: 0.05, freq: 3.1, speed: 0.38, seed: 0.0},
 	{ou: 0.02, ov: 0.98, angle: -0.42, long: 2.4, width: 0.05, twist: 0.42, amp: 0.035, freq: 2.2, speed: 0.30, seed: 2.1},
-	{ou: 0.04, ov: 0.74, angle: -0.06, long: 2.6, width: 0.13, twist: 0.30, amp: 0.06, freq: 1.7, speed: 0.24, seed: 4.4},
+	{ou: 0.04, ov: 0.74, angle: -0.06, long: 2.6, width: 0.07, twist: 0.30, amp: 0.06, freq: 1.7, speed: 0.24, seed: 4.4},
 	{ou: 0.97, ov: -0.05, angle: 2.05, long: 0.75, width: 0.055, twist: 0.7, amp: 0.05, freq: 2.8, speed: 0.33, seed: 6.0},
 	{ou: 1.02, ov: 0.92, angle: -2.62, long: 1.7, width: 0.07, twist: 0.5, amp: 0.05, freq: 2.4, speed: 0.42, seed: 1.3, party: true},
 	{ou: -0.02, ov: 0.10, angle: 0.10, long: 2.7, width: 0.045, twist: 0.6, amp: 0.04, freq: 2.0, speed: 0.36, seed: 3.7, party: true},
@@ -213,7 +214,9 @@ func (p *pose) light(px, py float64) float64 {
 	}
 	c := p.amp*math.Sin(r.freq*a-p.ph) + 0.5*p.amp*math.Sin(2.3*r.freq*a+1.7*p.ph+r.seed)
 	face := math.Abs(math.Cos(2*math.Pi*r.twist*a - 0.7*p.ph))
-	hw := p.wide * (0.16 + 0.84*face) * (0.75 + 0.25*math.Sin(1.3*r.freq*a+p.ph))
+	// An even silk ribbon: the twist narrows it edge on but never pinches it
+	// to a thread or balloons it face on.
+	hw := p.wide * (0.5 + 0.5*face) * (0.88 + 0.12*math.Sin(1.3*r.freq*a+p.ph))
 	q := 1 - math.Abs(d-c)/hw
 	if q <= 0 {
 		return 0
@@ -221,7 +224,7 @@ func (p *pose) light(px, py float64) float64 {
 	env := smooth(-0.15, 0.12, a) * (1 - smooth(r.long-0.35, r.long+0.1, a))
 	f2 := face * face
 	ridge := q * q * q * f2 * f2 * face
-	return p.weight * env * (math.Pow(q, 0.7)*(0.26+0.44*face) + 0.42*ridge)
+	return p.weight * env * (math.Pow(q, 0.7)*(0.28+0.4*face) + 0.32*ridge)
 }
 
 // cellHash is a fixed random number per cell, for a frayed, granular edge.
@@ -314,9 +317,9 @@ func waveField(val []float32, hue []uint8, w, rows int, mo waveMoment) {
 // fit computes the picture for a moment. It only does the work when the
 // size, the style or the moment has changed. ambient is how much of the
 // rain's steady fall shows (auto mode fades it in on Go Live).
-func (bd *backdrop) fit(w, rows, tick int, mo waveMoment, style backdropStyle, b loomBursts, ambient float64, th theme, geo singGeo, bg rgb, level backdropLevel) {
+func (bd *backdrop) fit(w, rows, tick int, mo waveMoment, style backdropStyle, b loomBursts, ambient float64, th theme, geo singGeo, around image.Rectangle, bg rgb, level backdropLevel) {
 	hd := func(f float64) int { return int(math.Round(f * 100)) }
-	key := fieldKey{tick, hd(mo.swell), hd(mo.glide), hd(mo.celebrate), hd(mo.shock), style, b, hd(ambient), th.dark, geo, bg, level}
+	key := fieldKey{tick, hd(mo.swell), hd(mo.glide), hd(mo.celebrate), hd(mo.shock), style, b, hd(ambient), th.dark, geo, around, bg, level}
 	if bd.w == w && bd.rows == rows && bd.key == key && bd.val != nil {
 		return
 	}
@@ -329,7 +332,7 @@ func (bd *backdrop) fit(w, rows, tick int, mo waveMoment, style backdropStyle, b
 	}
 	switch style {
 	case styleLoom:
-		bd.layer.field(w, rows, mo, b, th, &bd.flights)
+		bd.layer.field(w, rows, mo, b, th, &bd.flights, around)
 	case styleMatrix:
 		bd.layer.rain(w, rows, mo.secs, mo.t, ambient, b.party, bg, th.dark, portStrength(level))
 	case styleSingularity:
@@ -348,15 +351,20 @@ func (bd *backdrop) palette(th theme, level backdropLevel, bg rgb) {
 	}
 	bd.pal = key
 	reach := waveReach(level, th.dark)
-	violet, pink, white := toRGB(th.violet), toRGB(th.pink), toRGB(th.white)
+	// The violet to pink half of the brand: coral and amber would cancel
+	// into a muddy brown on a green terminal.
+	indigo, violet, orchid, pink := rgb{0x5B, 0x45, 0xE0}, rgb{0x9C, 0x8C, 0xFF}, rgb{0xD9, 0x6B, 0xFF}, rgb{0xFF, 0x79, 0xB8}
+	if !th.dark {
+		indigo, violet, orchid, pink = rgb{0x9A, 0x8C, 0xF0}, rgb{0x5B, 0x45, 0xE0}, rgb{0xA2, 0x3B, 0xD0}, rgb{0xD1, 0x30, 0x7B}
+	}
 	n := len(waveRamp)
 	for hi := 0; hi < waveHues; hi++ {
 		h := float64(hi) / float64(waveHues-1)
-		edge := violet.mix(pink, 0.15*h)
-		body := toRGB(th.brandAt(0.30 * h))
-		ridge := toRGB(th.brandAt(0.22 + 0.68*h))
+		edge := indigo.mix(violet, 0.3*h)
+		body := violet.mix(orchid, h)
+		ridge := orchid.mix(pink, h)
 		if th.dark {
-			ridge = ridge.mix(white, 0.12)
+			ridge = ridge.mix(rgb{0xFF, 0xFF, 0xFF}, 0.12)
 		}
 
 		for k := 0; k < n; k++ {
@@ -524,7 +532,7 @@ func (m *model) paintBackdrop(lines []string, knock image.Rectangle) []string {
 		ambient = m.celebrate.pos // auto mode: the rain fades in on Go Live
 	}
 	bg := m.bgColor()
-	bd.fit(w, rows, tick, mo, style, m.bursts, ambient, m.th, singPlace(w, rows, top, knock), bg, m.backdrop)
+	bd.fit(w, rows, tick, mo, style, m.bursts, ambient, m.th, singPlace(w, rows, top, knock), knock.Sub(image.Pt(0, top)), bg, m.backdrop)
 	bd.palette(m.th, m.backdrop, bg)
 	bd.scan(lines, w)
 	feathered := m.halo == haloFeathered

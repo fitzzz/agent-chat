@@ -14,7 +14,7 @@ import (
 func fitAt(w, rows int, tick int, swell float64) *backdrop {
 	var bd backdrop
 	mo := waveMoment{t: float64(tick*waveStep) / fps, swell: swell}
-	bd.fit(w, rows, tick, mo, styleWave, loomBursts{}, 1, newTheme(true), singGeo{}, rgb{0x16, 0x14, 0x1F}, backdropSubtle)
+	bd.fit(w, rows, tick, mo, styleWave, loomBursts{}, 1, newTheme(true), singGeo{}, image.Rectangle{}, rgb{0x16, 0x14, 0x1F}, backdropSubtle)
 	return &bd
 }
 
@@ -57,11 +57,11 @@ func TestBackdropMovesAndIsCached(t *testing.T) {
 	bd := fitAt(120, 34, 10, 0)
 	first := &bd.val[0]
 	before := append([]float32(nil), bd.val...)
-	bd.fit(120, 34, 10, waveMoment{t: float64(10*waveStep) / fps}, styleWave, loomBursts{}, 1, th, singGeo{}, rgb{0x16, 0x14, 0x1F}, backdropSubtle)
+	bd.fit(120, 34, 10, waveMoment{t: float64(10*waveStep) / fps}, styleWave, loomBursts{}, 1, th, singGeo{}, image.Rectangle{}, rgb{0x16, 0x14, 0x1F}, backdropSubtle)
 	if &bd.val[0] != first {
 		t.Fatal("the same clock step should reuse the drawn field")
 	}
-	bd.fit(120, 34, 30, waveMoment{t: float64(30*waveStep) / fps}, styleWave, loomBursts{}, 1, th, singGeo{}, rgb{0x16, 0x14, 0x1F}, backdropSubtle)
+	bd.fit(120, 34, 30, waveMoment{t: float64(30*waveStep) / fps}, styleWave, loomBursts{}, 1, th, singGeo{}, image.Rectangle{}, rgb{0x16, 0x14, 0x1F}, backdropSubtle)
 	moved := 0
 	for i := range before {
 		if before[i] != bd.val[i] {
@@ -84,32 +84,24 @@ func TestBackdropMovesAndIsCached(t *testing.T) {
 	}
 }
 
-// The palette belongs to the installer's warm brand gradient: no tone is a
-// cool blue, and the brightest ridges lean warm (coral to amber) somewhere.
-func TestBackdropPaletteIsTheBrandGradient(t *testing.T) {
+// The palette is the violet to pink half of the brand: every tone has more
+// blue than green and more red than green (violet, orchid, pink; never
+// orange, amber or brown, which turn muddy on a green terminal).
+func TestBackdropPaletteIsVioletToPink(t *testing.T) {
 	for _, dark := range []bool{true, false} {
 		var bd backdrop
-		th := newTheme(dark)
-		bg := rgb{0x17, 0x28, 0x22}
+		bg := rgb{0x10, 0x10, 0x18}
 		if !dark {
 			bg = rgb{0xFF, 0xFF, 0xFF}
 		}
-		bd.palette(th, backdropMedium, bg)
-		warm := false
+		bd.palette(newTheme(dark), backdropMedium, bg)
 		for h := 0; h < waveHues; h++ {
 			for k := range waveRamp {
 				c := bd.tones[h][k]
-				if int(c.b) > int(c.r)+40 && int(c.b) > int(c.g)+60 && int(c.r) < 0x60 {
-					t.Errorf("dark=%v: tone %d,%d is a cool blue: %+v", dark, h, k, c)
+				if c.b < c.g || c.r < c.g {
+					t.Errorf("dark=%v: tone %d,%d is outside violet to pink: %+v", dark, h, k, c)
 				}
 			}
-			ridge := bd.tones[h][len(waveRamp)-1]
-			if dark && ridge.r > ridge.b && ridge.g > 0x80 {
-				warm = true
-			}
-		}
-		if dark && !warm {
-			t.Error("the ridges should glint warm somewhere along the gradient")
 		}
 	}
 }

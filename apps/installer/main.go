@@ -43,7 +43,7 @@ func main() {
 		plain    = flag.Bool("plain", false, "print what was found on this PC and exit")
 		showVer  = flag.Bool("version", false, "print the version")
 		backdrop = flag.String("backdrop", "auto", "the picture behind the pages: auto, wave, singularity, loom or matrix")
-		introF   = flag.String("intro", "pulse", "the Welcome intro: pulse or spring")
+		introF   = flag.String("intro", "spring", "the Welcome intro: spring (the sweep, then the wordmark on springs) or pulse")
 	)
 	flag.Usage = usage
 	flag.Parse()
@@ -136,7 +136,7 @@ func usage() {
 		{"--agentchat-bin <path>", "Use this " + brandCLI + " binary"},
 		{"--reduced-motion", "Turn animations off"},
 		{"--backdrop <style>", "auto, wave, singularity, loom or matrix (v switches live)"},
-		{"--intro <style>", "pulse or spring (i on Welcome switches)"},
+		{"--intro <style>", "spring (default) or pulse (i on Welcome switches)"},
 		{"--light, --dark", "Choose the palette"},
 		{"--plain", "Print what was found on this PC and exit"},
 		{"--version", "Print the version"},

@@ -43,8 +43,9 @@ func parseIntroKind(v string) (introKind, bool) {
 }
 
 const (
-	springFrames  = 120 // 2 s at 60 fps
-	springSnapAt  = 92  // by now every particle is made to land
+	springFrames  = 120              // 2 s at 60 fps, after the sweep
+	springStart   = introFrames - 22 // the particles launch as the sweep's trailing edge leaves
+	springSnapAt  = 92               // by now every particle is made to land
 	springDecay   = 0.78
 	springVisible = 0.03 // light below this is not drawn
 )
@@ -60,6 +61,14 @@ type springState struct {
 	motes []mote
 	acc   []float32 // r, g, b, alpha per half-block pixel of the window
 	w, h  int       // the window, in cells
+}
+
+// introTotal is how many frames the current intro lasts.
+func (m *model) introTotal() int {
+	if m.intro.kind == introSpring {
+		return springStart + springFrames
+	}
+	return introFrames
 }
 
 // startSpring scatters the wordmark's pixels around the window.
@@ -165,7 +174,7 @@ func (m *model) advanceSpring() {
 		mo.y.step()
 		near := math.Abs(mo.x.pos-mo.x.target) < 0.12 && math.Abs(mo.y.pos-mo.y.target) < 0.12 &&
 			math.Abs(mo.x.vel) < 1.5 && math.Abs(mo.y.vel) < 1.5
-		if near || m.intro.frame >= springSnapAt {
+		if near || m.intro.frame-springStart >= springSnapAt {
 			mo.x.snap()
 			mo.y.snap()
 			mo.home = true
@@ -180,11 +189,16 @@ func (m *model) advanceSpring() {
 // springLines draws one frame of the spring intro over the Welcome page,
 // with the wordmark left to the particles.
 func (m *model) springLines() []string {
-	m.hideMark = true
-	under := m.frameLines()
-	m.hideMark = false
+	var under []string
+	if m.intro.frame < introFrames {
+		under = m.pulseLines() // first the colour grid sweeps through
+	} else {
+		m.hideMark = true
+		under = m.frameLines()
+		m.hideMark = false
+	}
 	sp := &m.intro.spring
-	if !m.placeSpring() || len(sp.acc) == 0 {
+	if m.intro.frame < springStart || !m.placeSpring() || len(sp.acc) == 0 {
 		return under
 	}
 	x0, y0, _ := m.welcomeMark()

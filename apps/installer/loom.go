@@ -1,6 +1,7 @@
 package main
 
 import (
+	"image"
 	"math"
 )
 
@@ -145,11 +146,22 @@ func squircle(a float64) (float64, float64) {
 	return sp(c), sp(s)
 }
 
-func loomLayout(w, h int, mo waveMoment) loomGeom {
-	W, H := float64(2*w), float64(4*h)
-	g := loomGeom{cx: W / 2, cy: H / 2}
-	g.rx = W/2 - math.Min(10, W*0.06)
-	g.ry = H/2 - 10 // two rows clear of the header and the key bar, whose margins would hide a label
+// loomLayout places the orbit around the page's clearing (around, in band
+// cells): about 14 to 22 columns and 6 to 10 rows outside it, capped so on a
+// big screen the harnesses frame the page instead of drifting to the corners,
+// never inside the clearing and never off the window.
+func loomLayout(w, h int, mo waveMoment, around image.Rectangle) loomGeom {
+	cx, cy := float64(w)/2, float64(h)/2
+	rx, ry := math.Min(48, float64(w)/2), math.Min(17, float64(h)/2)
+	if !around.Empty() {
+		cx, cy = float64(around.Min.X+around.Max.X)/2, float64(around.Min.Y+around.Max.Y)/2
+		hw, hh := float64(around.Dx())/2, float64(around.Dy())/2
+		rx = math.Max(hw+8, math.Min(48, hw+18))
+		ry = math.Max(hh+3, math.Min(17, hh+8))
+	}
+	rx = math.Min(rx, math.Min(cx, float64(w)-cx)-3)    // the dots stay in the window
+	ry = math.Min(ry, math.Min(cy, float64(h)-cy)-0.75) // and inside the band
+	g := loomGeom{cx: cx * 2, cy: cy * 4, rx: math.Max(4, rx*2), ry: math.Max(4, ry*4)}
 	orbit := 0.018*mo.t + 0.4*mo.glide
 	for i := 0; i < loomN; i++ {
 		a := -math.Pi/2 + float64(i)*2*math.Pi/loomN + orbit
@@ -250,12 +262,12 @@ func loomFlights(t, celebrate float64, b loomBursts, out []loomFlight) []loomFli
 }
 
 // loomField draws the constellation for a moment into the layer's cells.
-func (l *loomLayer) field(w, h int, mo waveMoment, b loomBursts, th theme, flights *[]loomFlight) {
+func (l *loomLayer) field(w, h int, mo waveMoment, b loomBursts, th theme, flights *[]loomFlight, around image.Rectangle) {
 	l.reset(w, h)
 	if w < 4 || h < 4 {
 		return
 	}
-	g := loomLayout(w, h, mo)
+	g := loomLayout(w, h, mo, around)
 	violet := toRGB(th.violet)
 	white := toRGB(th.white)
 	brand := func(f float64) rgb { return toRGB(th.brandAt(f)) }
@@ -271,7 +283,7 @@ func (l *loomLayer) field(w, h int, mo waveMoment, b loomBursts, th theme, fligh
 	}
 
 	// The mesh: each harness to its neighbours, and fainter, to the next but one.
-	mesh := 0.24 + 0.2*mo.celebrate
+	mesh := 0.34 + 0.2*mo.celebrate
 	for i := 0; i < loomN; i++ {
 		for _, j := range [2]int{(i + 1) % loomN, (i + 2) % loomN} {
 			step, ink := 3, mesh
@@ -305,7 +317,7 @@ func (l *loomLayer) field(w, h int, mo waveMoment, b loomBursts, th theme, fligh
 				if th.dark {
 					col = c.mix(white, 0.45*fade*fade)
 				}
-				l.dot(x, y, col, math.Pow(fade, 1.4))
+				l.dot(x, y, col, math.Pow(fade, 1.1))
 				if k == 0 {
 					l.dot(x+1, y, col, 1)
 					l.dot(x, y+1, col, 1)
