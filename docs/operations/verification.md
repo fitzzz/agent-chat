@@ -8,7 +8,7 @@ checks:
 ---
 # Verification Gates & Diagnostics
 
-`mise run verify` is the single repository verification gate. Every commit on `main` and every WP-1..WP-6 branch must pass it cleanly.
+`mise run verify` is the single repository verification gate (run locally; GitHub Actions workflows are intentionally not used in this repo). Every commit on `main` and every WP-1..WP-6 branch must pass it cleanly.
 
 ## Gate Breakdown
 
