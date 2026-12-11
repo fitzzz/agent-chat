@@ -488,6 +488,10 @@ pub mod web {
         pub sent_count: u32,
         #[serde(default)]
         pub received_count: u32,
+        /// Whether the viewer's own device hosting this session is online (ICR MAP-V3-001,
+        /// additive), so the map's left column can group rows per own computer with its status.
+        #[serde(default)]
+        pub device_online: bool,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]

@@ -59,6 +59,10 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
     - User setting (`1b`): *"Let 1a be deafult, then 1b can be an option the user congigures laterr.... so we dont force them you know what i mean???"* / *"1b can be configured in user settings / options surfaces"* — expose strict workspace-only peer reads as an opt-in toggle across user settings surfaces (`agentchat settings workspace-only-reads on|off`, plus Web Settings / tray / installer settings surfaces).
 29. **Installer & Pre-v1 Release Versioning (`v0.100`, `+0.001` Increments) (Stated by Fitz, 2026-12-11):**
     - Show the release version in the top-left installer header right after `Agent Chat Setup` (for example `Agent Chat Setup v0.100`), starting at `v0.100` for the initial build and incrementing in steps of `0.001` (`v0.101`, `v0.102`, ...) on every installer/alpha publish as part of the standard release process (single source of truth in `apps/installer/version.txt`).
+30. **Shared Sessions Map: Official Icon Colors, Geist Mono Caps Metadata, One Left Node per Computer (Stated by Fitz, relayed verbatim by the orchestrating agent, 2026-12-11):**
+    - *"the icons looks weird on https://agent-chat-production-aqqdz8.laravel.cloud/ -- ... tell it to stop making black-only versions of icons keep their proper colors."*
+    - *"for the subtext like "Antigravity in Paseo" and "Connected" and 1 sent 0 received" tell it ot use the geist mono font (all caps) for those things"*
+    - *"i have fitz on the left, then fitz on office-pc and workstation on the right... whys there just 1 fitz on the left? shouldn't i have 1 per machine??"*
 
 ## Agent / Reviewer / Console Operational Decisions
 

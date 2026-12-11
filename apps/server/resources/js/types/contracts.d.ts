@@ -154,7 +154,12 @@ export type SessionPeerDto = { participant: ParticipantId, display_name: string,
  */
 session_runs_in?: string | null, };
 
-export type SessionWebMetaDto = { peers: Array<SessionPeerDto>, answered_count: number, needs_you_count: number, sent_count: number, received_count: number, };
+export type SessionWebMetaDto = { peers: Array<SessionPeerDto>, answered_count: number, needs_you_count: number, sent_count: number, received_count: number, 
+/**
+ * Whether the viewer's own device hosting this session is online (ICR MAP-V3-001,
+ * additive), so the map's left column can group rows per own computer with its status.
+ */
+device_online: boolean, };
 
 export type ConnectorInfoDto = { id: string, name: string, enabled: boolean, };
 

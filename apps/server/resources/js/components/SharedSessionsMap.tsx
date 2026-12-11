@@ -121,9 +121,20 @@ type MapRow = {
   needsYou: number;
   waiting: boolean;
   key: string;
+  deviceOnline: boolean;
 };
 
 type RecipientGroup = { key: string; start: number; rows: MapRow[] };
+
+/** All rows hosted on one of your own computers, drawn under one left node and bracket. */
+type DeviceGroup = {
+  key: string;
+  name: string;
+  online: boolean;
+  start: number;
+  rows: MapRow[];
+  recipients: RecipientGroup[];
+};
 
 function buildRows(
   sessions: ManagedSessionDto[],
@@ -145,19 +156,44 @@ function buildRows(
         (session.pending_widening_request || session.pending_action_policy_request ? 1 : 0),
       waiting: session.active_grants === 0 && peers.length === 0,
       key: recipientKey(session, primary),
+      deviceOnline: meta?.device_online ?? false,
     };
   });
 }
 
-// `order_for_map` keeps every recipient's rows contiguous, so consecutive rows form one group.
-function groupRows(rows: MapRow[]): RecipientGroup[] {
-  const groups: RecipientGroup[] = [];
+// `order_for_map` keeps each of your computers' rows contiguous, and within it every recipient's
+// rows, so consecutive rows form the left (per computer) and right (per recipient) groups.
+function groupRows(rows: MapRow[]): DeviceGroup[] {
+  const devices: DeviceGroup[] = [];
   rows.forEach((row, index) => {
-    const last = groups[groups.length - 1];
-    if (last && last.key === row.key) last.rows.push(row);
-    else groups.push({ key: row.key, start: index, rows: [row] });
+    let device = devices[devices.length - 1];
+    if (!device || device.key !== row.session.device_id) {
+      device = {
+        key: row.session.device_id,
+        name: row.session.device_name,
+        online: row.deviceOnline,
+        start: index,
+        rows: [],
+        recipients: [],
+      };
+      devices.push(device);
+    }
+    device.rows.push(row);
+    const last = device.recipients[device.recipients.length - 1];
+    if (last && last.key === `${device.key}|${row.key}`) last.rows.push(row);
+    else device.recipients.push({ key: `${device.key}|${row.key}`, start: index, rows: [row] });
   });
-  return groups;
+  return devices;
+}
+
+/** Marks a row's place in a bracketed group (`<prefix>-first` / `-last` / `in-<prefix>`). */
+function bracketClasses(prefix: string, offset: number, span: number): string[] {
+  if (span < 2) return [];
+  return [
+    `in-${prefix}`,
+    offset === 0 ? `${prefix}-first` : '',
+    offset === span - 1 ? `${prefix}-last` : '',
+  ];
 }
 
 function recipientText(group: RecipientGroup): { name: string; sub: string; muted: boolean } {
@@ -274,7 +310,7 @@ export function SharedSessionsMap({
   }
 
   const rows = buildRows(sessions, sessionMeta);
-  const groups = groupRows(rows);
+  const devices = groupRows(rows);
 
   return (
     <div className="shared-map">
@@ -284,84 +320,95 @@ export function SharedSessionsMap({
 
       <section className="map-canvas" aria-label="Shared sessions map">
         {/* One shared grid (rows are column subgrids) so both cards, every wire, and both trunks
-            sit on the same column lines. The left spine is one rail across touching rows, and
-            each recipient's rows merge through one right bracket into one recipient node. */}
-        <div className={`map-grid${rows.length > 1 ? ' multi' : ''}`}>
+            sit on the same column lines. Each of your computers merges its rows through one left
+            bracket into one owner node, and each recipient its rows through one right bracket. */}
+        <div className="map-grid">
           <span className="micro map-col-head col-agent" aria-hidden="true">Your agent</span>
           <span className="micro map-col-head col-yours" aria-hidden="true">Your session</span>
           <span className="micro map-col-head col-theirs" aria-hidden="true">Their session</span>
           <span className="micro map-col-head col-peer" aria-hidden="true">Connected to</span>
 
-          <div className="owner-node" style={{ gridRow: `2 / span ${rows.length}` }}>
-            <TerminalComputerIcon size={44} />
-            <span className="node-name">{ownerName}</span>
-          </div>
-
-          {groups.map((group) => {
-            const recipient = recipientText(group);
-            const span = group.rows.length;
+          {devices.map((device) => {
+            const deviceName = device.name || 'This computer';
             return (
-              <div key={group.key} className="map-group">
+              <div key={device.key} className="map-device">
                 <div
-                  className={`peer-node${recipient.muted ? ' waiting' : ''}${span > 1 ? ' bracketed' : ''}`}
-                  style={{ gridRow: `${group.start + 2} / span ${span}` }}
+                  className="owner-node"
+                  style={{ gridRow: `${device.start + 2} / span ${device.rows.length}` }}
                 >
-                  <LaptopNodeIcon size={36} />
-                  <span className="peer-node-text">
-                    <span className="node-name" title={recipient.name}>{recipient.name}</span>
-                    <span className="node-sub" title={recipient.sub}>
-                      <DotParts text={recipient.sub} />
-                    </span>
+                  <TerminalComputerIcon size={40} />
+                  <span className="owner-node-text">
+                    <span className="node-name">{ownerName}</span>
+                    <span className="node-sub owner-device" title={deviceName}>{deviceName}</span>
+                    <span className="node-sub">{onlineLabel(device.online)}</span>
                   </span>
                 </div>
 
-                {group.rows.map((row, offset) => {
-                  const index = group.start + offset;
-                  const { session } = row;
-                  const rowClass = [
-                    'map-row',
-                    index === 0 ? 'first' : '',
-                    index === rows.length - 1 ? 'last' : '',
-                    span > 1 ? 'in-group' : '',
-                    span > 1 && offset === 0 ? 'group-first' : '',
-                    span > 1 && offset === span - 1 ? 'group-last' : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' ');
+                {device.recipients.map((group) => {
+                  const recipient = recipientText(group);
+                  const span = group.rows.length;
                   return (
-                    <div key={session.id} className={rowClass} style={{ gridRow: index + 2 }}>
-                      <div className="wire-left" aria-hidden="true" />
-
-                      <button
-                        type="button"
-                        className={`session-card${selectedId === session.id ? ' selected' : ''}`}
-                        onClick={() => setSelectedId(session.id)}
+                    <div key={group.key} className="map-group">
+                      <div
+                        className={`peer-node${recipient.muted ? ' waiting' : ''}`}
+                        style={{ gridRow: `${group.start + 2} / span ${span}` }}
                       >
-                        {row.needsYou > 0 && (
-                          <span className="pill pill-needs-you corner-needs-you tabular">
-                            {row.needsYou === 1 ? 'Needs you' : `${row.needsYou} Needs you`}
+                        <LaptopNodeIcon size={36} />
+                        <span className="peer-node-text">
+                          <span className="node-name" title={recipient.name}>{recipient.name}</span>
+                          <span className="node-sub" title={recipient.sub}>
+                            <DotParts text={recipient.sub} />
                           </span>
-                        )}
-                        <span className="session-card-title">{session.title}</span>
-                        <RunsIn value={session.runs_in} />
-                      </button>
-
-                      <div className={`wire-mid${row.waiting ? ' dashed' : ''}`}>
-                        <EdgeLabel
-                          text={edgeLabel(row.sent, row.received, session.active_grants, row.peers.length > 0)}
-                        />
+                        </span>
                       </div>
 
-                      <button
-                        type="button"
-                        className={`session-card their-card${row.waiting ? ' waiting' : ''}${selectedId === session.id ? ' selected' : ''}`}
-                        aria-label={`${session.title}: their session`}
-                        onClick={() => setSelectedId(session.id)}
-                      >
-                        <TheirSession row={row} />
-                      </button>
+                      {group.rows.map((row, offset) => {
+                        const index = group.start + offset;
+                        const { session } = row;
+                        const rowClass = [
+                          'map-row',
+                          ...bracketClasses('device', index - device.start, device.rows.length),
+                          ...bracketClasses('group', offset, span),
+                        ]
+                          .filter(Boolean)
+                          .join(' ');
+                        return (
+                          <div key={session.id} className={rowClass} style={{ gridRow: index + 2 }}>
+                            <div className="wire-left" aria-hidden="true" />
 
-                      <div className={`wire-right${row.waiting ? ' dashed' : ''}`} aria-hidden="true" />
+                            <button
+                              type="button"
+                              className={`session-card${selectedId === session.id ? ' selected' : ''}`}
+                              onClick={() => setSelectedId(session.id)}
+                            >
+                              {row.needsYou > 0 && (
+                                <span className="pill pill-needs-you corner-needs-you tabular">
+                                  {row.needsYou === 1 ? 'Needs you' : `${row.needsYou} Needs you`}
+                                </span>
+                              )}
+                              <span className="session-card-title">{session.title}</span>
+                              <RunsIn value={session.runs_in} />
+                            </button>
+
+                            <div className={`wire-mid${row.waiting ? ' dashed' : ''}`}>
+                              <EdgeLabel
+                                text={edgeLabel(row.sent, row.received, session.active_grants, row.peers.length > 0)}
+                              />
+                            </div>
+
+                            <button
+                              type="button"
+                              className={`session-card their-card${row.waiting ? ' waiting' : ''}${selectedId === session.id ? ' selected' : ''}`}
+                              aria-label={`${session.title}: their session`}
+                              onClick={() => setSelectedId(session.id)}
+                            >
+                              <TheirSession row={row} />
+                            </button>
+
+                            <div className={`wire-right${row.waiting ? ' dashed' : ''}`} aria-hidden="true" />
+                          </div>
+                        );
+                      })}
                     </div>
                   );
                 })}
@@ -403,7 +450,7 @@ export function SharedSessionsMap({
               <span>On {selectedSession.device_name}</span>
               <span>{selectedSession.wakes_by_itself ? 'Wakes automatically' : 'Manual wake'}</span>
               {selectedMeta && (selectedMeta.sent_count > 0 || selectedMeta.received_count > 0) && (
-                <span className="tabular">
+                <span className="drawer-traffic tabular">
                   {trafficLabel(selectedMeta.sent_count, selectedMeta.received_count)}
                 </span>
               )}

@@ -546,7 +546,9 @@ async fn record(
 }
 
 #[laravel::test]
-async fn map_groups_rows_by_recipient_and_carries_paired_session_runs_in(app: Application) {
+async fn map_groups_rows_by_own_computer_and_recipient_and_carries_paired_session_runs_in(
+    app: Application,
+) {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -626,14 +628,27 @@ async fn map_groups_rows_by_recipient_and_carries_paired_session_runs_in(app: Ap
         .assert_inertia()
         .component("Dashboard")
         .has_count("sessions", 7)
-        // Teammate band (Lum's rows contiguous), then each own computer's rows, then waiting.
+        // Grouped by the computer hosting the session first (the threadripper's busiest row
+        // outranks the office's), then within each computer: teammates (Lum's rows contiguous),
+        // own computers, waiting.
         .equals("sessions.0.id", lum_one.session.as_str())
         .equals("sessions.1.id", lum_two.session.as_str())
         .equals("sessions.2.id", office_one.session.as_str())
         .equals("sessions.3.id", office_two.session.as_str())
-        .equals("sessions.4.id", office_two_b.as_str())
-        .equals("sessions.5.id", office_one_b.as_str())
-        .equals("sessions.6.id", waiting.session.as_str())
+        .equals("sessions.4.id", waiting.session.as_str())
+        .equals("sessions.5.id", office_two_b.as_str())
+        .equals("sessions.6.id", office_one_b.as_str())
+        .equals("sessions.0.device_name", "workstation")
+        .equals("sessions.5.device_name", "office-pc")
+        // Both computers just talked to the server, so both host nodes read Online.
+        .equals(
+            format!("{}.device_online", lum_meta(&lum_one.session)).as_str(),
+            true,
+        )
+        .equals(
+            format!("{}.device_online", lum_meta(&office_two_b)).as_str(),
+            true,
+        )
         // Owner side reads the grantee's paired session title and runs_in.
         .equals(
             format!("{}.peers.0.session_title", lum_meta(&lum_one.session)).as_str(),

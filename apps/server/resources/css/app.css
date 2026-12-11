@@ -9,6 +9,15 @@
   font-display: swap;
 }
 
+/* Geist Mono (SIL OFL 1.1, self-hosted latin subset) for ALL CAPS metadata on the Shared sessions
+   map: harness + host rows, wire pills, and node sublines. */
+@font-face {
+  font-family: "Geist Mono";
+  src: url("../fonts/GeistMonoVariable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
 :root {
   color-scheme: light;
   --bg: #ffffff;
@@ -33,6 +42,7 @@
   --focus: #0070f3;
 
   --sans: "Inter Variable", Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --rail: clamp(208px, 16vw, 288px);
   --pad: clamp(24px, 3.2vw, 88px);
   --head: 62px;
@@ -594,7 +604,7 @@ svg {
   --map-stem: 12px;
   --map-peer-gap: 10px;
   --map-card-min: 176px;
-  --map-card-max: clamp(208px, 18vw, 256px);
+  --map-card-max: clamp(208px, 16vw, 232px);
   --map-mid-min: 112px;
   --map-peer-min: 132px;
   --map-wire-min: 24px;
@@ -615,6 +625,10 @@ svg {
 
   .shared-map .peer-node {
     gap: 8px;
+  }
+
+  .shared-map .owner-node {
+    max-width: 112px;
   }
 
   .shared-map .peer-node > svg {
@@ -648,6 +662,7 @@ svg {
   align-items: center;
 }
 
+.map-device,
 .map-group {
   display: contents;
 }
@@ -681,16 +696,35 @@ svg {
   padding-left: var(--map-stem);
 }
 
+/* One owner node per computer you share from, centered on its rows (the mirror of the
+   recipient nodes): icon, your name, then the computer and its status. */
 .owner-node {
   grid-column: 1;
   position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   text-align: center;
   min-width: 72px;
+  max-width: 148px;
   padding-right: var(--map-stem);
+}
+
+.owner-node-text {
+  display: grid;
+  justify-items: center;
+  min-width: 0;
+}
+
+.owner-node-text > .node-name {
+  margin-bottom: 2px;
+}
+
+/* The computer name is one unbroken token; a long one wraps at its hyphens, never mid-word. */
+.owner-node-text > .owner-device {
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 /* Stem from the owner node to the spine (ends exactly on the column line the spine sits on). */
@@ -711,9 +745,23 @@ svg {
   color: var(--ink);
 }
 
-.shared-map .node-sub {
-  font-size: 12px;
+/* ALL CAPS Geist Mono metadata: node sublines, harness + host rows, wire pills, and badges. */
+.shared-map .node-sub,
+.shared-map .drawer-traffic,
+.shared-map .runs-in,
+.shared-map .edge-label,
+.shared-map .more-peers,
+.shared-map .pill {
+  font-family: var(--mono);
+  font-size: 10px;
   line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+}
+
+.shared-map .node-sub {
   color: var(--muted);
 }
 
@@ -742,8 +790,9 @@ svg {
   background: var(--map-wire);
 }
 
-/* Left spine segment: the full row height, overlapping the next row by 1px so no seam appears. */
-.map-grid.multi .wire-left::after {
+/* Left bracket, one per computer you share from: the full row height, overlapping the next row
+   by 1px so no seam appears, starting and ending at the first and last rows' midpoints. */
+.map-row.in-device .wire-left::after {
   content: "";
   position: absolute;
   left: 0;
@@ -753,11 +802,11 @@ svg {
   background: var(--map-wire);
 }
 
-.map-grid.multi .map-row.first .wire-left::after {
+.map-row.device-first .wire-left::after {
   top: 50%;
 }
 
-.map-grid.multi .map-row.last .wire-left::after {
+.map-row.device-last .wire-left::after {
   bottom: 50%;
 }
 
@@ -800,7 +849,7 @@ svg {
 }
 
 /* Narrow middle column: "9 sent" over "5 received" in one rounded pill, no dangling dot. */
-@container (max-width: 136px) {
+@container (max-width: 160px) {
   .edge-label {
     display: grid;
     justify-items: center;
@@ -834,11 +883,12 @@ svg {
   border: 1px solid var(--line);
   border-radius: 999px;
   padding: 2px 10px;
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 500;
   color: var(--muted);
   white-space: nowrap;
+}
+
+.shared-map .edge-label {
+  letter-spacing: 0.04em;
 }
 
 .wire-mid.dashed .edge-label {
@@ -962,7 +1012,7 @@ svg {
   align-items: center;
   gap: 10px;
   min-width: 0;
-  max-width: 240px;
+  max-width: 264px;
   padding-left: var(--map-stem);
   text-align: left;
 }
@@ -1026,13 +1076,11 @@ svg {
 }
 
 .shared-map .pill {
-  font-size: 10px;
   line-height: 12px;
 }
 
 .shared-map .pill-you {
-  font-size: 12px;
-  line-height: 16px;
+  line-height: 14px;
 }
 
 .shared-map .muted,
@@ -1811,16 +1859,42 @@ svg {
     gap: 12px;
   }
 
-  .owner-node {
+  /* Each of your computers heads its own section; its recipients and rows follow, indented. */
+  .owner-node,
+  .shared-map .owner-node {
     flex-direction: row;
-    justify-content: center;
-    padding-right: 0;
+    justify-content: flex-start;
+    gap: 10px;
+    max-width: none;
     min-width: 0;
+    padding: 16px 0 4px;
+    border-top: 1px solid var(--ink);
+    text-align: left;
+  }
+
+  .map-device:first-of-type .owner-node {
+    border-top: 0;
+    padding-top: 0;
+  }
+
+  .owner-node-text {
+    justify-items: start;
   }
 
   .owner-node > svg {
     width: 32px;
     height: 32px;
+  }
+
+  .map-group {
+    display: block;
+    margin-left: 14px;
+    padding-left: 12px;
+    border-left: 1px solid var(--line-strong);
+  }
+
+  .map-group > * + * {
+    margin-top: 12px;
   }
 
   .wire-left,

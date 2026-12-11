@@ -91,8 +91,8 @@ fn connector_catalog(active_sessions: &[SessionRow]) -> Vec<ConnectorInfoDto> {
 
 /// Batched web map metadata for a slice of the viewer's sessions in constant query count (zero
 /// N+1): peers on BOTH ends of every tunnel (owner side and paired grantee side, with device names
-/// and own-device flags), viewer-relative `sent` / `received` traffic, and answered / needs-you
-/// counts.
+/// and own-device flags), viewer-relative `sent` / `received` traffic, answered / needs-you
+/// counts, and whether the viewer's own device hosting each session is online.
 async fn session_web_meta(
     viewer_user_id: i64,
     active: &[SessionRow],
@@ -106,6 +106,10 @@ async fn session_web_meta(
     let peers_by_session = shares::session_peers(active).await?;
     let counts_by_session = activity::counts_for_sessions(&session_ids).await?;
     let traffic_by_session = activity::session_traffic_counts(viewer_user_id).await?;
+    let mut device_ids: Vec<i64> = active.iter().map(|s| s.device_id).collect();
+    device_ids.sort_unstable();
+    device_ids.dedup();
+    let devices_by_id = devices::find_many(&device_ids).await?;
 
     let pending_ids: HashSet<&str> = managed
         .iter()
@@ -154,6 +158,9 @@ async fn session_web_meta(
                 needs_you_count: counts.needs_you.saturating_add(extra_pending),
                 sent_count: traffic.sent,
                 received_count: traffic.received,
+                device_online: devices_by_id
+                    .get(&session.device_id)
+                    .is_some_and(|device| device.is_online(now)),
             },
         );
     }
@@ -230,48 +237,77 @@ fn map_recipient(
     }
 }
 
-/// Orders the map rows deterministically so repeated loads never reshuffle: band (teammates, own
-/// computers, waiting), then recipient groups (each group ranked by its busiest / newest row, so
-/// every recipient's rows stay contiguous), then busiest / newest within the group.
+/// Orders the map rows deterministically so repeated loads never reshuffle, keeping BOTH sides of
+/// the map contiguous: first your own computer hosting the session (online computers first, then
+/// the computer whose busiest / newest row ranks first), so each computer's rows sit under one
+/// left bracket; then, within that computer, the band (teammates, own computers, waiting); then
+/// recipient groups (each ranked by its busiest / newest row, so every recipient's rows sit under
+/// one right bracket); then busiest / newest within the group.
 fn order_for_map(
     sessions: &mut [ManagedSessionDto],
     meta: &BTreeMap<String, SessionWebMetaDto>,
     active: &[SessionRow],
 ) {
+    struct Row<'a> {
+        device: &'a str,
+        online: bool,
+        group: MapGroup,
+        recipient: String,
+        key: MapRowKey,
+    }
     let created: HashMap<&str, i64> = active
         .iter()
         .map(|s| (s.public_id.as_str(), s.created_at))
         .collect();
-    let rows: Vec<(MapGroup, String, MapRowKey)> = sessions
+    let rows: Vec<Row<'_>> = sessions
         .iter()
         .map(|s| {
             let session_meta = meta.get(s.id.as_str());
             let (group, recipient) = map_recipient(s, session_meta);
-            let key = MapRowKey {
-                traffic: session_meta
-                    .map_or(0, |m| u64::from(m.sent_count) + u64::from(m.received_count)),
-                created_at: created.get(s.id.as_str()).copied().unwrap_or_default(),
-                title: s.title.to_lowercase(),
-                id: s.id.as_str().to_owned(),
-            };
-            (group, recipient, key)
+            Row {
+                device: s.device_id.as_str(),
+                online: session_meta.is_some_and(|m| m.device_online),
+                group,
+                recipient,
+                key: MapRowKey {
+                    traffic: session_meta
+                        .map_or(0, |m| u64::from(m.sent_count) + u64::from(m.received_count)),
+                    created_at: created.get(s.id.as_str()).copied().unwrap_or_default(),
+                    title: s.title.to_lowercase(),
+                    id: s.id.as_str().to_owned(),
+                },
+            }
         })
         .collect();
-    // Each recipient group ranks by its own first row, so a group never splits around another.
-    let mut best: HashMap<(MapGroup, &str), &MapRowKey> = HashMap::new();
-    for (group, recipient, key) in &rows {
-        let slot = best.entry((*group, recipient.as_str())).or_insert(key);
-        if key < *slot {
-            *slot = key;
+    // Each group ranks by its own first row, so a group never splits around another.
+    let mut device_best: HashMap<&str, &MapRowKey> = HashMap::new();
+    let mut recipient_best: HashMap<(&str, MapGroup, &str), &MapRowKey> = HashMap::new();
+    for row in &rows {
+        let slot = device_best.entry(row.device).or_insert(&row.key);
+        if row.key < **slot {
+            *slot = &row.key;
+        }
+        let slot = recipient_best
+            .entry((row.device, row.group, row.recipient.as_str()))
+            .or_insert(&row.key);
+        if row.key < **slot {
+            *slot = &row.key;
         }
     }
     let rank = |index: usize| {
-        let (group, recipient, key) = &rows[index];
-        let group_best = best
-            .get(&(*group, recipient.as_str()))
-            .copied()
-            .unwrap_or(key);
-        (*group, group_best, recipient.as_str(), key)
+        let row = &rows[index];
+        (
+            !row.online,
+            device_best.get(row.device).copied().unwrap_or(&row.key),
+            row.device,
+            row.group,
+            recipient_best
+                .get(&(row.device, row.group, row.recipient.as_str()))
+                .copied()
+                .unwrap_or(&row.key),
+            row.recipient.as_str(),
+            &row.key,
+        )
     };
     let mut order: Vec<usize> = (0..rows.len()).collect();
     order.sort_by(|&a, &b| rank(a).cmp(&rank(b)));
@@ -1224,7 +1260,21 @@ mod tests {
             needs_you_count: 0,
             sent_count: sent,
             received_count: received,
+            device_online: false,
         }
+    }
+
+    /// `session` hosted on another of the viewer's own computers (`device_seed` picks which).
+    fn session_on(
+        seed: u8,
+        title: &str,
+        device_seed: u8,
+        device_name: &str,
+    ) -> (ManagedSessionDto, SessionRow) {
+        let (mut dto, row) = session(seed, title, 1);
+        dto.device_id = DeviceId::from_timestamp_and_random(1_700_000_000_000, [device_seed; 10]);
+        dto.device_name = device_name.to_owned();
+        (dto, row)
     }
 
     #[test]
@@ -1335,6 +1385,75 @@ mod tests {
                 "Office C",
                 "Office B",
                 "Waiting",
+            ]
+        );
+        let reversed_titles: Vec<&str> = reversed.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, reversed_titles);
+    }
+
+    #[test]
+    fn map_rows_group_by_own_computer_first_then_by_recipient() {
+        // Fitz hosts sessions on two computers: the threadripper (online) and the office PC
+        // (offline, but with the single busiest row). Each computer's rows must be contiguous for
+        // its left bracket, and within each computer every recipient's rows contiguous for the
+        // right bracket.
+        let lum = || peer_at(7, "Alex Chen", "lum-laptop", false);
+        let office = || peer_at(3, "Fitz", "office-pc", true);
+        let ripper = || peer_at(3, "Fitz", "workstation", true);
+        let online = |mut m: SessionWebMetaDto| {
+            m.device_online = true;
+            m
+        };
+        let fixtures = [
+            (
+                session_on(1, "Office to ripper busy", 2, "office-pc"),
+                meta(vec![ripper()], 50, 0),
+            ),
+            (
+                session_on(2, "Ripper to office A", 1, "workstation"),
+                online(meta(vec![office()], 5, 3)),
+            ),
+            (
+                session_on(3, "Ripper to Lum", 1, "workstation"),
+                online(meta(vec![lum()], 1, 0)),
+            ),
+            (
+                session_on(4, "Office to ripper quiet", 2, "office-pc"),
+                meta(vec![ripper()], 0, 0),
+            ),
+            (
+                session_on(5, "Ripper to office B", 1, "workstation"),
+                online(meta(vec![office()], 0, 1)),
+            ),
+            (
+                session_on(6, "Office to Lum", 2, "office-pc"),
+                meta(vec![lum()], 2, 0),
+            ),
+        ];
+        let mut rows = Vec::new();
+        let mut metas = BTreeMap::new();
+        let mut managed = Vec::new();
+        for ((dto, row), m) in fixtures {
+            metas.insert(dto.id.as_str().to_owned(), m);
+            managed.push(dto);
+            rows.push(row);
+        }
+        let mut reversed = managed.clone();
+        reversed.reverse();
+        order_for_map(&mut managed, &metas, &rows);
+        order_for_map(&mut reversed, &metas, &rows);
+        let titles: Vec<&str> = managed.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                // Online threadripper first: teammate band (Lum), then its office tunnels.
+                "Ripper to Lum",
+                "Ripper to office A",
+                "Ripper to office B",
+                // Offline office PC: teammate band (Lum), then its threadripper tunnels.
+                "Office to Lum",
+                "Office to ripper busy",
+                "Office to ripper quiet",
             ]
         );
         let reversed_titles: Vec<&str> = reversed.iter().map(|s| s.title.as_str()).collect();
