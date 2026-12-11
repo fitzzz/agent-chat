@@ -153,6 +153,7 @@ fn hook_caller(node: &Node) -> Caller {
         kind: ClientKind::Hook,
         tty: false,
         endpoint: Some(node.endpoint.clone()),
+        capabilities: Default::default(),
     }
 }
 
@@ -1868,6 +1869,7 @@ async fn ipc_hook_event_captures_kernel_peer_pid_and_persists_proof_across_resta
             tty: false,
             popup_token: None,
             shim: None,
+            client_build: None,
         }
     });
     wr.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
@@ -2046,6 +2048,7 @@ async fn anchored_session_exiting_process_auto_closes_notifies_peer_and_stops_on
             tty: false,
             popup_token: None,
             shim: None,
+            client_build: None,
         },
     });
     w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();

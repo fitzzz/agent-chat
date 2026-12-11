@@ -22,6 +22,17 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 pub const IPC_VERSION: u16 = 1;
+pub const IPC_VERSION_MIN: u16 = 1;
+pub const IPC_VERSION_MAX: u16 = 1;
+
+/// Negotiated client capability: understands daemon-supplied `guidance` and `preamble_*` fields.
+pub const CAP_DAEMON_GUIDANCE_V1: &str = "daemon_guidance_v1";
+/// Negotiated client capability: supports description-only `mcp.guidance` refresh + `list_changed`.
+pub const CAP_TOOL_CATALOG_V1: &str = "tool_catalog_v1";
+/// Negotiated client capability: safely downgrades unknown future `DoorbellKind` variants locally.
+pub const CAP_DOORBELL_FALLBACK_V1: &str = "doorbell_fallback_v1";
+/// Negotiated client capability: handles `daemon.restarting` JSON-RPC notifications cleanly.
+pub const CAP_RESTARTING_NOTIF_V1: &str = "restarting_notif_v1";
 
 /// Caller identity class attested by local IPC handshake + OS peer credentials (Law L9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
@@ -111,6 +122,12 @@ pub enum IpcMethod {
     DeviceConfirmOwn,
     #[serde(rename = "device.forget_own")]
     DeviceForgetOwn,
+    #[serde(rename = "mcp.guidance")]
+    McpGuidance,
+    #[serde(rename = "daemon.prepare_restart")]
+    DaemonPrepareRestart,
+    #[serde(rename = "daemon.shutdown")]
+    DaemonShutdown,
 }
 
 /// Pure Law L9 capability check matching PLAN.md §4.7.
@@ -183,6 +200,11 @@ pub const fn method_allowed(client: ClientKind, method: IpcMethod, is_tty: bool)
             client,
             ClientKind::Cli | ClientKind::Shell | ClientKind::View | ClientKind::Popup
         ),
+        IpcMethod::McpGuidance => matches!(client, ClientKind::McpShim | ClientKind::Cli),
+        IpcMethod::DaemonPrepareRestart | IpcMethod::DaemonShutdown => matches!(
+            client,
+            ClientKind::Cli | ClientKind::Shell | ClientKind::View | ClientKind::Popup
+        ),
     }
 }
 
@@ -233,6 +255,112 @@ pub struct JsonRpcNotification {
     pub params: serde_json::Value,
 }
 
+/// Client build & negotiated capability metadata sent in `daemon.hello` (ICR SELF-UPDATE-001).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ClientBuildInfo {
+    pub release: String,
+    #[serde(default)]
+    pub shim_epoch: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+/// Mechanical restart urgency for a connected MCP shim session (ICR SELF-UPDATE-001).
+/// Unknown future variants deserialize cleanly to [`ShimRestartLevel::None`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ShimRestartLevel {
+    #[default]
+    None,
+    Recommended,
+    Required,
+}
+
+impl<'de> Deserialize<'de> for ShimRestartLevel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "recommended" => Self::Recommended,
+            "required" => Self::Required,
+            _ => Self::None,
+        })
+    }
+}
+
+/// Daemon build, boot identity, epoch policy, and guidance digest returned in `daemon.hello`
+/// (ICR SELF-UPDATE-001).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DaemonBuildInfo {
+    pub release: String,
+    pub boot_id: String,
+    pub shim_epoch: u32,
+    pub min_recommended_shim_epoch: u32,
+    pub min_required_shim_epoch: u32,
+    pub guidance_rev: String,
+    #[serde(default)]
+    pub restart_level: ShimRestartLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_reason: Option<String>,
+}
+
+/// Summary of one live connected MCP shim reported by `daemon.status` (ICR SELF-UPDATE-001).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ConnectedShimSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    #[serde(default)]
+    pub shim_epoch: u32,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default)]
+    pub restart_level: ShimRestartLevel,
+}
+
+/// Static Ring-0 daemon-authoritative guidance catalog returned by `mcp.guidance`
+/// (ICR SELF-UPDATE-001; description-only tool overrides, zero schema/annotation mutation).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct GuidanceBundle {
+    pub daemon_version: String,
+    pub guidance_rev: String,
+    pub reply_guidance: String,
+    pub listen_hint: String,
+    pub preamble_own_open: String,
+    pub preamble_own_closed: String,
+    pub preamble_peer_open: String,
+    pub preamble_peer_closed: String,
+    #[serde(default)]
+    pub tool_descriptions: BTreeMap<String, String>,
+}
+
+/// Result of `daemon.prepare_restart` (ICR SELF-UPDATE-001).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct PrepareRestartResult {
+    pub ready: bool,
+    pub active_confined_turns: u32,
+    pub pending_holds: u32,
+    pub active_waits: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Parameters for `daemon.shutdown` (ICR SELF-UPDATE-001).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DaemonShutdownParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_ms: Option<u32>,
+}
+
+/// Result of `daemon.shutdown` (ICR SELF-UPDATE-001).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct DaemonShutdownResult {
+    pub accepted: bool,
+    pub draining_ms: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct HelloParams {
     pub client: ClientKind,
@@ -246,6 +374,8 @@ pub struct HelloParams {
     pub tty: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shim: Option<ShimContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_build: Option<ClientBuildInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -253,6 +383,8 @@ pub struct HelloResult {
     pub ipc_version: u16,
     pub view_contract: u16,
     pub bound_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_build: Option<DaemonBuildInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -263,6 +395,12 @@ pub struct DaemonStatusResult {
     pub active_sessions: u32,
     pub pending_holds: u32,
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connected_shims: Vec<ConnectedShimSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -345,6 +483,8 @@ pub struct ShareSessionResult {
     pub wake: WakePath,
     #[serde(default)]
     pub has_active_interest: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -393,6 +533,12 @@ pub struct AskResult {
     /// Daemon-authored sender label for `reply_text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamble_own: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamble_peer: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -412,6 +558,8 @@ pub struct ReplyResult {
     pub wake: WakePath,
     #[serde(default)]
     pub has_active_interest: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -454,6 +602,12 @@ pub struct InboxResult {
     pub wake: WakePath,
     #[serde(default)]
     pub has_active_interest: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamble_own: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamble_peer: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -478,6 +632,12 @@ pub struct TicketStatusResult {
     /// Daemon-authored sender label for `reply_text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamble_own: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamble_peer: Option<String>,
 }
 
 // --- Live MCP Wakeup Types (ZERO caller-session args — Law L9!) ---
@@ -555,6 +715,12 @@ pub enum WaitResult {
         ticket: Option<Box<TicketStatusResult>>,
         #[serde(default)]
         has_active_interest: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guidance: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preamble_own: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preamble_peer: Option<String>,
     },
     /// `max_wait_s` elapsed with no event.
     Timeout,
@@ -628,6 +794,8 @@ pub struct ConnectResult {
     /// Receiver-attested origin tier of the connected session (defaults fail-closed to `Peer`).
     #[serde(default)]
     pub peer_source: PeerOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
 }
 
 /// `close_session` MCP tool params — ZERO caller-session args (Law L9).
@@ -673,6 +841,8 @@ pub struct CloseSessionResult {
     pub summary: String,
     #[serde(default)]
     pub has_active_interest: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
 }
 
 /// `read_shared` MCP tool: read-only file read through the session's jailed `RepoReader`.
@@ -1043,5 +1213,162 @@ mod tests {
         assert_eq!(item.source, PeerOrigin::Peer);
         assert_eq!(item.from_device, None);
         assert_eq!(item.item_kind, None);
+    }
+
+    #[test]
+    fn wire_compat_ipc_version_lenient_serde_and_method_matrix() {
+        assert_eq!(IPC_VERSION, 1);
+        assert_eq!(IPC_VERSION_MIN, 1);
+        assert_eq!(IPC_VERSION_MAX, 1);
+        let src = include_str!("lib.rs");
+        let forbidden_attr = concat!("deny_unknown", "_fields");
+        assert!(
+            !src.contains(forbidden_attr),
+            "ipc-contract must never use serde {forbidden_attr}"
+        );
+
+        // Law L9 capability matrix for SELF-UPDATE-001 methods.
+        for client in ALL_CLIENTS {
+            for tty in [false, true] {
+                assert_eq!(
+                    method_allowed(client, IpcMethod::McpGuidance, tty),
+                    matches!(client, ClientKind::McpShim | ClientKind::Cli),
+                    "{client:?} tty={tty} McpGuidance"
+                );
+                let can_manage_restart = matches!(
+                    client,
+                    ClientKind::Cli | ClientKind::Shell | ClientKind::View | ClientKind::Popup
+                );
+                assert_eq!(
+                    method_allowed(client, IpcMethod::DaemonPrepareRestart, tty),
+                    can_manage_restart,
+                    "{client:?} tty={tty} DaemonPrepareRestart"
+                );
+                assert_eq!(
+                    method_allowed(client, IpcMethod::DaemonShutdown, tty),
+                    can_manage_restart,
+                    "{client:?} tty={tty} DaemonShutdown"
+                );
+                // Hard Law L9 check: McpShim and Hook can NEVER prepare or trigger daemon restart.
+                assert!(!method_allowed(
+                    ClientKind::McpShim,
+                    IpcMethod::DaemonPrepareRestart,
+                    tty
+                ));
+                assert!(!method_allowed(
+                    ClientKind::McpShim,
+                    IpcMethod::DaemonShutdown,
+                    tty
+                ));
+                assert!(!method_allowed(
+                    ClientKind::Hook,
+                    IpcMethod::DaemonPrepareRestart,
+                    tty
+                ));
+                assert!(!method_allowed(
+                    ClientKind::Hook,
+                    IpcMethod::DaemonShutdown,
+                    tty
+                ));
+            }
+        }
+        assert_eq!(
+            serde_json::to_value(IpcMethod::McpGuidance).unwrap(),
+            "mcp.guidance"
+        );
+        assert_eq!(
+            serde_json::to_value(IpcMethod::DaemonPrepareRestart).unwrap(),
+            "daemon.prepare_restart"
+        );
+        assert_eq!(
+            serde_json::to_value(IpcMethod::DaemonShutdown).unwrap(),
+            "daemon.shutdown"
+        );
+    }
+
+    #[test]
+    fn wire_compat_v0116_v0117_round_trips_and_shim_restart_level_fallback() {
+        // Unknown future ShimRestartLevel variant defaults cleanly to None.
+        let unknown_level: ShimRestartLevel =
+            serde_json::from_value(serde_json::json!("urgent_future_v99")).unwrap();
+        assert_eq!(unknown_level, ShimRestartLevel::None);
+        assert_eq!(
+            serde_json::from_value::<ShimRestartLevel>(serde_json::json!("recommended")).unwrap(),
+            ShimRestartLevel::Recommended
+        );
+        assert_eq!(
+            serde_json::from_value::<ShimRestartLevel>(serde_json::json!("required")).unwrap(),
+            ShimRestartLevel::Required
+        );
+
+        // Frozen v0.116/v0.117 HelloParams (no client_build, plus unknown future field ignored).
+        let hello: HelloParams = serde_json::from_value(serde_json::json!({
+            "client": "mcp_shim",
+            "ipc_version": 1,
+            "cookie": "ab".repeat(32),
+            "future_v99_field": true
+        }))
+        .unwrap();
+        assert_eq!(hello.client, ClientKind::McpShim);
+        assert_eq!(hello.client_build, None);
+        assert!(
+            serde_json::to_value(&hello)
+                .unwrap()
+                .get("client_build")
+                .is_none()
+        );
+
+        // Frozen v0.116/v0.117 HelloResult (no daemon_build).
+        let hello_res: HelloResult = serde_json::from_value(serde_json::json!({
+            "ipc_version": 1,
+            "view_contract": 1,
+            "bound_endpoint": "ep_mcp_1"
+        }))
+        .unwrap();
+        assert_eq!(hello_res.daemon_build, None);
+
+        // Frozen v0.116/v0.117 ReplyResult (no guidance) + v0.118+ with guidance.
+        let tk = TaskId::from_timestamp_and_random(1, [7; 10]);
+        let legacy_reply: ReplyResult = serde_json::from_value(serde_json::json!({
+            "ticket": tk,
+            "state": "completed",
+            "redactions": 0,
+            "wake": "listening",
+            "has_active_interest": true
+        }))
+        .unwrap();
+        assert_eq!(legacy_reply.guidance, None);
+        assert!(
+            serde_json::to_value(&legacy_reply)
+                .unwrap()
+                .get("guidance")
+                .is_none()
+        );
+
+        // Frozen v0.116/v0.117 InboxResult (no guidance/preamble_*) + unknown future field ignored.
+        let legacy_inbox: InboxResult = serde_json::from_value(serde_json::json!({
+            "items": [],
+            "wake": "next_turn",
+            "has_active_interest": false,
+            "future_v99_meta": {"a": 1}
+        }))
+        .unwrap();
+        assert_eq!(legacy_inbox.guidance, None);
+        assert_eq!(legacy_inbox.preamble_own, None);
+        assert_eq!(legacy_inbox.preamble_peer, None);
+
+        // Frozen v0.116/v0.117 DaemonStatusResult (no daemon_version/boot_id/connected_shims).
+        let legacy_status: DaemonStatusResult = serde_json::from_value(serde_json::json!({
+            "running": true,
+            "connected": true,
+            "server_url": "https://chat.example.com",
+            "active_sessions": 1,
+            "pending_holds": 0,
+            "paused": false
+        }))
+        .unwrap();
+        assert_eq!(legacy_status.daemon_version, None);
+        assert_eq!(legacy_status.boot_id, None);
+        assert!(legacy_status.connected_shims.is_empty());
     }
 }

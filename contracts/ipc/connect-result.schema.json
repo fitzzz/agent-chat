@@ -31,6 +31,12 @@
       "description": "`true` once this side registered its paired session and sent `SessionConnect`.",
       "type": "boolean"
     },
+    "guidance": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "peer_device": {
       "type": [
         "string",

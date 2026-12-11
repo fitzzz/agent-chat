@@ -16,7 +16,11 @@ use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Parser)]
-#[command(name = "agentchatd", version, about = "Agent Chat daemon")]
+#[command(
+    name = "agentchatd",
+    version = agentchat_brand::RELEASE_VERSION,
+    about = "Agent Chat daemon"
+)]
 struct Args {
     /// Team server URL (overrides the configured one).
     #[arg(long, env = "AGENTCHAT_SERVER")]

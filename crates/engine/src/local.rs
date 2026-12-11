@@ -446,6 +446,7 @@ impl Engine {
                 peer_device: Some("this computer".to_string()),
                 bidirectional: true,
                 peer_source: PeerOrigin::ThisComputer,
+                guidance: None,
             }));
         }
 
@@ -540,6 +541,7 @@ impl Engine {
             peer_device: Some("this computer".to_string()),
             bidirectional: true,
             peer_source: PeerOrigin::ThisComputer,
+            guidance: None,
         }))
     }
 

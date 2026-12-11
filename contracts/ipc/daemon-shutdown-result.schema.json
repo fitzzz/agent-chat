@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Result of `daemon.shutdown` (ICR SELF-UPDATE-001).",
+  "properties": {
+    "accepted": {
+      "type": "boolean"
+    },
+    "draining_ms": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "accepted",
+    "draining_ms"
+  ],
+  "title": "DaemonShutdownResult",
+  "type": "object"
+}

@@ -7,7 +7,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher as _, Hasher as _};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use agentchat_ipc_contract::{AckParams, DeliveryId, ListenerKind, WaitParams, WaitResult};
@@ -21,7 +21,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::daemon::{DaemonError, DaemonTarget, DedicatedConnection};
+use crate::daemon::{CODEX_SESSION_MARKER, DaemonError, DaemonTarget, DedicatedConnection};
 
 /// Spec backoff schedule on daemon disconnect/restart (milliseconds).
 pub const DEFAULT_BACKOFF_MS: &[u64] = &[250, 500, 1_000, 2_000, 5_000];
@@ -79,6 +79,7 @@ pub enum WaitLoopError {
 #[derive(Clone)]
 pub struct WakeClient {
     target: DaemonTarget,
+    shared_codex_hint: Arc<StdMutex<Option<String>>>,
     backoff_ms: &'static [u64],
     progress_interval_s: u32,
 }
@@ -133,13 +134,39 @@ fn enum_name<T: Serialize>(v: &T) -> String {
 }
 
 impl WakeClient {
+    #[cfg(test)]
     #[must_use]
     pub fn new(target: DaemonTarget) -> Self {
+        Self::with_codex_hint(target, Arc::new(StdMutex::new(None)))
+    }
+
+    #[must_use]
+    pub fn with_codex_hint(
+        target: DaemonTarget,
+        shared_codex_hint: Arc<StdMutex<Option<String>>>,
+    ) -> Self {
         Self {
             target,
+            shared_codex_hint,
             backoff_ms: DEFAULT_BACKOFF_MS,
             progress_interval_s: Limits::default().park_progress_interval_s,
         }
+    }
+
+    fn effective_target(&self) -> DaemonTarget {
+        let mut target = self.target.clone();
+        if let Some(tid) = self
+            .shared_codex_hint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            target
+                .shim
+                .markers
+                .insert(CODEX_SESSION_MARKER.to_string(), tid);
+        }
+        target
     }
 
     #[cfg(test)]
@@ -184,7 +211,7 @@ impl WakeClient {
                     }
                     res = &mut wait_fut => {
                         let val = res.map_err(WaitLoopError::Daemon)?;
-                        let parsed: WaitResult = serde_json::from_value(val)
+                        let parsed = parse_wait_result(val)
                             .map_err(|e| WaitLoopError::Daemon(DaemonError::Protocol(e.to_string())))?;
                         return Ok(parsed);
                     }
@@ -232,15 +259,27 @@ impl WakeClient {
             if cancel.is_cancelled() {
                 return Err(WaitLoopError::Cancelled);
             }
+            let target = self.effective_target();
             let open_res = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(WaitLoopError::Cancelled),
-                res = DedicatedConnection::open(&self.target) => res,
+                res = DedicatedConnection::open(&target) => res,
             };
             let mut conn = match open_res {
                 Ok(c) => {
                     attempt = 0;
                     c
+                }
+                Err(DaemonError::Rejected {
+                    code: -32000,
+                    message,
+                }) => {
+                    tracing::debug!(attempt, %message, "wake IPC #2 hit transient -32000 cookie race; backing off");
+                    if !self.sleep_backoff(attempt, &cancel).await {
+                        return Err(WaitLoopError::Cancelled);
+                    }
+                    attempt = attempt.saturating_add(1);
+                    continue;
                 }
                 Err(err @ (DaemonError::Unsupported(_) | DaemonError::Rejected { .. })) => {
                     return Err(WaitLoopError::Daemon(err));
@@ -315,10 +354,11 @@ pub fn spawn_channel_pump(
                 break;
             }
             if conn.is_none() {
+                let target = wake.effective_target();
                 let open_res = tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
-                    res = DedicatedConnection::open(&wake.target) => res,
+                    res = DedicatedConnection::open(&target) => res,
                 };
                 match open_res {
                     Ok(c) => {
@@ -417,11 +457,40 @@ pub fn spawn_channel_pump(
 
 #[cfg(test)]
 mod tests {
-    use agentchat_ipc_contract::WaitResult;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use agentchat_ipc_contract::{ListenerKind, ShimContext, WaitParams, WaitResult};
+    use agentchat_platform_api::LocalIpc as _;
+    use agentchat_platform_portable::PortableIpc;
     use agentchat_policy::DoorbellKind;
     use serde_json::json;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::sync::CancellationToken;
 
-    use super::parse_wait_result;
+    use super::{WakeClient, parse_wait_result};
+    use crate::daemon::{CODEX_SESSION_MARKER, DaemonClient, DaemonTarget};
+
+    fn temp_target(label: &str) -> (std::path::PathBuf, DaemonTarget) {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "agentchat-mcp-wake-{label}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let endpoint = dir.join("d.sock").to_string_lossy().into_owned();
+        let cookie_path = dir.join("ipc.cookie");
+        std::fs::write(&cookie_path, "aa".repeat(32)).unwrap();
+        let target = DaemonTarget {
+            ipc: Arc::new(PortableIpc),
+            endpoint,
+            endpoint_file: None,
+            cookie_path,
+            shim: ShimContext::default(),
+        };
+        (dir, target)
+    }
 
     #[test]
     fn unknown_future_doorbell_kind_falls_back_to_note_available() {
@@ -450,5 +519,99 @@ mod tests {
             }
             other => panic!("expected Ready, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn wait_loop_retries_32000_cookie_rejection_and_propagates_codex_hint() {
+        let (dir, target) = temp_target("cookie-codex");
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let cookie_path = target.cookie_path.clone();
+
+        let daemon = DaemonClient::new(target.clone());
+        // Construct WakeClient BEFORE setting codex hint (simulates startup order).
+        let wake =
+            WakeClient::with_codex_hint(target, daemon.codex_hint_handle()).with_backoff_ms(&[5]);
+        // Also exercise `WakeClient::new` constructor.
+        let _ = WakeClient::new(daemon.target().clone());
+        daemon
+            .set_codex_session_hint("01a26122-cccc-7000-8000-000000000003")
+            .await;
+
+        let server = tokio::spawn(async move {
+            // Reject first 4 attempts with -32000 so both DedicatedConnection::open's inner
+            // retries AND WakeClient::wait_loop's outer -32000 retry path are exercised!
+            for attempt in 0..4usize {
+                let conn = listener.accept().await.unwrap();
+                let (r, mut w) = tokio::io::split(conn.stream);
+                let mut lines = BufReader::new(r).lines();
+                let hello: serde_json::Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(
+                    hello["params"]["shim"]["markers"][CODEX_SESSION_MARKER],
+                    "01a26122-cccc-7000-8000-000000000003"
+                );
+                if attempt == 3 {
+                    std::fs::write(&cookie_path, "cc".repeat(32)).unwrap();
+                }
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": hello["id"],
+                    "error": { "code": -32000, "message": "invalid ipc cookie" }
+                });
+                w.write_all(format!("{err}\n").as_bytes()).await.unwrap();
+                w.flush().await.unwrap();
+            }
+
+            // 5th attempt succeeds with the rotated cookie and returns Idle.
+            let conn = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(conn.stream);
+            let mut lines = BufReader::new(r).lines();
+            let hello: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(hello["params"]["cookie"], "cc".repeat(32));
+            assert_eq!(
+                hello["params"]["shim"]["markers"][CODEX_SESSION_MARKER],
+                "01a26122-cccc-7000-8000-000000000003"
+            );
+            let ok_hello = json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "result": { "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_codex_c" }
+            });
+            w.write_all(format!("{ok_hello}\n").as_bytes())
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+
+            let wait: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(wait["method"], "mcp.wait");
+            let ok_wait = json!({
+                "jsonrpc": "2.0",
+                "id": wait["id"],
+                "result": { "outcome": "idle" }
+            });
+            w.write_all(format!("{ok_wait}\n").as_bytes())
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+        });
+
+        let outcome = wake
+            .wait_loop(
+                WaitParams {
+                    ticket: None,
+                    kind: ListenerKind::ToolResult,
+                    max_wait_s: 5,
+                    include_notes: false,
+                },
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("wait_loop must survive -32000 cookie rotation race");
+        assert_eq!(outcome.result, WaitResult::Idle);
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

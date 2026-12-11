@@ -242,6 +242,7 @@ impl DaemonClient {
                 popup_token: None,
                 tty: false,
                 shim: None,
+                client_build: None,
             },
         )
         .await

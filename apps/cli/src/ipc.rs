@@ -15,6 +15,11 @@ use crate::CliError;
 /// `agentchat hook` IPC read timeout: longer than `Limits::inbox_wait_max_s` (25 s Wait-or-Park).
 pub const HOOK_IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(28);
 
+/// Maximum time `agentchat hook` waits for a restarting daemon while `self-update.lock` is held
+/// before falling back to its fail-closed local confine marker check (Invariant U6).
+pub const HOOK_UPDATE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const HOOK_UPDATE_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Allowlisted host environment markers forwarded to the daemon's `SessionGraph`.
 pub const MARKER_ALLOWLIST: &[&str] = &[
     "HC_TERMINAL_ID",
@@ -152,6 +157,7 @@ pub async fn connect_with_json_tty(
             popup_token,
             tty: is_tty() || (json_stdout && is_stdin_tty()),
             shim: (client_kind == ClientKind::Cli).then(process_shim_context),
+            client_build: None,
         })
         .await
         .map_err(|e| CliError::Daemon(e.to_string()))?;
@@ -269,11 +275,22 @@ pub fn hook_shim_context(
     base
 }
 
-/// Connects and handshakes as `ClientKind::Hook` for harness lifecycle callbacks.
-///
-/// # Errors
-/// Daemon unreachable or handshake refused.
-pub async fn connect_hook_for(
+/// Returns `true` iff `<state_dir>/locks/self-update.lock` exists and is currently held
+/// exclusively by an in-progress `agentchat update`.
+#[must_use]
+pub fn self_update_lock_active(state_dir: &std::path::Path) -> bool {
+    let lock_path = state_dir.join("locks").join("self-update.lock");
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+async fn connect_hook_once(
     target: &Target,
     harness: &str,
     payload: &serde_json::Value,
@@ -291,10 +308,49 @@ pub async fn connect_hook_for(
             popup_token: None,
             tty: false,
             shim: Some(shim),
+            client_build: None,
         })
         .await
         .map_err(|e| CliError::Daemon(e.to_string()))?;
     Ok(client)
+}
+
+/// Connects and handshakes as `ClientKind::Hook` for harness lifecycle callbacks.
+///
+/// If the initial connect fails while `state_dir/locks/self-update.lock` is actively held by an
+/// in-progress self-update, retries briefly (up to [`HOOK_UPDATE_LOCK_WAIT`]) so the restarted
+/// daemon can finish binding before falling back to the hook's fail-closed marker check.
+///
+/// # Errors
+/// Daemon unreachable or handshake refused.
+pub async fn connect_hook_for(
+    target: &Target,
+    harness: &str,
+    payload: &serde_json::Value,
+) -> Result<DaemonClient, CliError> {
+    match connect_hook_once(target, harness, payload).await {
+        Ok(client) => Ok(client),
+        Err(first_err) => {
+            if !self_update_lock_active(&target.paths.state_dir()) {
+                return Err(first_err);
+            }
+            let deadline = tokio::time::Instant::now() + HOOK_UPDATE_LOCK_WAIT;
+            let mut last_err = first_err;
+            while tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(HOOK_UPDATE_LOCK_POLL).await;
+                let refreshed = Target {
+                    paths: target.paths.clone(),
+                    endpoint: target.endpoint.clone(),
+                    cookie: target.cookie.clone(),
+                };
+                match connect_hook_once(&refreshed, harness, payload).await {
+                    Ok(client) => return Ok(client),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        }
+    }
 }
 
 /// Reads and deletes a one-time popup token file (absent file = no token).
@@ -345,5 +401,29 @@ mod tests {
         );
         assert_eq!(bad.cwd, None);
         assert!(!bad.markers.contains_key("CODEX_SESSION_ID"));
+    }
+
+    #[test]
+    fn self_update_lock_detection_distinguishes_held_vs_idle_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("agentchat-cli-lock-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let locks_dir = dir.join("locks");
+        std::fs::create_dir_all(&locks_dir).unwrap();
+        assert!(!self_update_lock_active(&dir));
+
+        let lock_path = locks_dir.join("self-update.lock");
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        held.try_lock().unwrap();
+        assert!(self_update_lock_active(&dir));
+        drop(held);
+        assert!(!self_update_lock_active(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

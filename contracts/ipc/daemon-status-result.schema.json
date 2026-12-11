@@ -1,0 +1,100 @@
+{
+  "$defs": {
+    "ConnectedShimSummary": {
+      "description": "Summary of one live connected MCP shim reported by `daemon.status` (ICR SELF-UPDATE-001).",
+      "properties": {
+        "harness": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "release": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "restart_level": {
+          "$ref": "#/$defs/ShimRestartLevel",
+          "default": "none"
+        },
+        "shim_epoch": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ShimRestartLevel": {
+      "description": "Mechanical restart urgency for a connected MCP shim session (ICR SELF-UPDATE-001).\nUnknown future variants deserialize cleanly to [`ShimRestartLevel::None`].",
+      "enum": [
+        "none",
+        "recommended",
+        "required"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "active_sessions": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "boot_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "connected": {
+      "type": "boolean"
+    },
+    "connected_shims": {
+      "items": {
+        "$ref": "#/$defs/ConnectedShimSummary"
+      },
+      "type": "array"
+    },
+    "daemon_version": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "paused": {
+      "type": "boolean"
+    },
+    "pending_holds": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "running": {
+      "type": "boolean"
+    },
+    "server_url": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "running",
+    "connected",
+    "active_sessions",
+    "pending_holds",
+    "paused"
+  ],
+  "title": "DaemonStatusResult",
+  "type": "object"
+}

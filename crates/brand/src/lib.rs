@@ -5,6 +5,18 @@
 //! Protocol cryptographic domain strings (`b"agentchat/v1"`, ALPN `b"agentchat/lan/1"`)
 //! remain frozen in `agentchat-protocol` so rebranding never breaks wire signatures.
 
+include!(concat!(env!("OUT_DIR"), "/version_generated.rs"));
+
+/// Current MCP shim surface/ABI epoch. Bump ONLY when a shim-side surface/ABI change
+/// (`tools_for_park`, `INSTRUCTIONS_*`, capabilities) changes its pinned hash (Invariant U7).
+pub const SHIM_EPOCH: u32 = 1;
+
+/// Minimum shim epoch recommended by the current daemon before showing a calm reload badge.
+pub const MIN_RECOMMENDED_SHIM_EPOCH: u32 = 1;
+
+/// Minimum shim epoch required by the current daemon (`0` = all legacy shims keep working).
+pub const MIN_REQUIRED_SHIM_EPOCH: u32 = 0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Brand {
     pub product_name: &'static str,
@@ -48,5 +60,24 @@ mod tests {
             Brand::CURRENT.default_server_url,
             "https://agent-chat-production-aqqdz8.laravel.cloud"
         );
+    }
+
+    #[test]
+    fn release_version_and_shim_epoch_are_well_formed() {
+        assert!(!RELEASE_VERSION.is_empty());
+        assert_eq!(RELEASE_VERSION, RELEASE_VERSION.trim());
+        assert!(RELEASE_VERSION.starts_with("0."));
+        assert!(!RELEASE_VERSION.contains('\u{2014}'));
+        assert!(!RELEASE_VERSION.contains('\u{2013}'));
+        const {
+            assert!(SHIM_EPOCH >= MIN_RECOMMENDED_SHIM_EPOCH);
+            #[allow(
+                clippy::absurd_extreme_comparisons,
+                reason = "MIN_REQUIRED_SHIM_EPOCH starts at 0 and may increase in future releases"
+            )]
+            {
+                assert!(MIN_RECOMMENDED_SHIM_EPOCH >= MIN_REQUIRED_SHIM_EPOCH);
+            }
+        }
     }
 }

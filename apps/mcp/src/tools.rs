@@ -4,20 +4,20 @@
 //! (Law L9): the daemon binds the calling session from the kernel-verified PID of this process.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use agentchat_ipc_contract::{
     AskParams, AskResult, CloseParams, CloseSessionParams, CloseSessionResult, ConnectParams,
-    ConnectResult, FindPeerParams, InboxItem, InboxParams, InboxResult, ListenParams, ListenerKind,
-    ReadSharedParams, ReplyParams, ReplyResult, SearchSharedParams, ShareSessionParams,
-    ShareSessionResult, TicketStatusParams, TicketStatusResult, WaitParams, WaitResult, WakeNotice,
-    WakePath,
+    ConnectResult, FindPeerParams, GuidanceBundle, InboxItem, InboxParams, InboxResult,
+    ListenParams, ListenerKind, ReadSharedParams, ReplyParams, ReplyResult, SearchSharedParams,
+    ShareSessionParams, ShareSessionResult, TicketStatusParams, TicketStatusResult, WaitParams,
+    WaitResult, WakeNotice, WakePath,
 };
 use agentchat_policy::{
     DoorbellKind, InboxItemKind, Limits, PeerFrame, PeerOrigin, SafeLabel, frame_peer_message,
-    preamble_for,
+    guidance, preamble_for,
 };
 use agentchat_protocol::{AnsweringMode, Intent, TaskId, TaskState};
 use rmcp::model::{
@@ -26,16 +26,17 @@ use rmcp::model::{
     PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
     ToolAnnotations, UpdateTaskParams,
 };
-use rmcp::service::{NotificationContext, RequestContext, RoleServer};
+use rmcp::service::{NotificationContext, Peer, RequestContext, RoleServer};
 use rmcp::task_manager::{TaskExit, TaskManager, TaskOptions};
 use rmcp::{ErrorData, ServerHandler};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::{DaemonClient, DaemonError};
+use crate::fallback_copy;
 use crate::profile::{CliOptions, ParkMode, resolve_park};
 use crate::wake::{ProgressKeepalive, WaitLoopError, WakeClient, spawn_channel_pump};
 
@@ -263,7 +264,47 @@ fn frame_structured_items(value: &mut Value, items: &[InboxItem]) {
     obj.insert("items".into(), Value::Array(framed_items));
 }
 
-fn push_framed_group(text: &mut String, origin: PeerOrigin, group: &[&InboxItem]) {
+fn resolve_preamble<'a>(
+    origin: PeerOrigin,
+    has_open_request: bool,
+    preamble_own: Option<&'a str>,
+    preamble_peer: Option<&'a str>,
+    bundle: Option<&'a GuidanceBundle>,
+) -> Cow<'a, str> {
+    if origin.is_own() {
+        if let Some(p) = preamble_own.filter(|s| !s.trim().is_empty()) {
+            return Cow::Borrowed(p);
+        }
+        if let Some(b) = bundle {
+            return Cow::Borrowed(if has_open_request {
+                &b.preamble_own_open
+            } else {
+                &b.preamble_own_closed
+            });
+        }
+    } else {
+        if let Some(p) = preamble_peer.filter(|s| !s.trim().is_empty()) {
+            return Cow::Borrowed(p);
+        }
+        if let Some(b) = bundle {
+            return Cow::Borrowed(if has_open_request {
+                &b.preamble_peer_open
+            } else {
+                &b.preamble_peer_closed
+            });
+        }
+    }
+    Cow::Owned(preamble_for(origin, has_open_request))
+}
+
+fn push_framed_group(
+    text: &mut String,
+    origin: PeerOrigin,
+    group: &[&InboxItem],
+    preamble_own: Option<&str>,
+    preamble_peer: Option<&str>,
+    bundle: Option<&GuidanceBundle>,
+) {
     if group.is_empty() {
         return;
     }
@@ -271,7 +312,13 @@ fn push_framed_group(text: &mut String, origin: PeerOrigin, group: &[&InboxItem]
     if !text.is_empty() {
         text.push_str("\n\n");
     }
-    text.push_str(&preamble_for(origin, has_open_request));
+    text.push_str(&resolve_preamble(
+        origin,
+        has_open_request,
+        preamble_own,
+        preamble_peer,
+        bundle,
+    ));
     for item in group {
         let intent = item_intent_token(item);
         text.push_str("\n\n");
@@ -288,7 +335,14 @@ fn push_framed_group(text: &mut String, origin: PeerOrigin, group: &[&InboxItem]
 /// Shared formatter for `inbox` and `listen` text content: separates external `Peer` items from
 /// own-session items so a `source=peer` message never sits under an own-session preamble, and
 /// renders `DaemonNotice` items plainly without peer framing.
-fn render_framed_items(notices: &[WakeNotice], items: &[InboxItem], empty_text: &str) -> String {
+fn render_framed_items_with_preambles(
+    notices: &[WakeNotice],
+    items: &[InboxItem],
+    empty_text: &str,
+    preamble_own: Option<&str>,
+    preamble_peer: Option<&str>,
+    bundle: Option<&GuidanceBundle>,
+) -> String {
     let mut text = String::new();
     for (idx, notice) in notices.iter().enumerate() {
         if idx > 0 {
@@ -314,14 +368,33 @@ fn render_framed_items(notices: &[WakeNotice], items: &[InboxItem], empty_text: 
         }
         text.push_str(&notice_item.framed_text);
     }
-    push_framed_group(&mut text, PeerOrigin::Peer, &peer_items);
+    push_framed_group(
+        &mut text,
+        PeerOrigin::Peer,
+        &peer_items,
+        preamble_own,
+        preamble_peer,
+        bundle,
+    );
     if let Some(first_own) = own_items.first() {
-        push_framed_group(&mut text, first_own.source, &own_items);
+        push_framed_group(
+            &mut text,
+            first_own.source,
+            &own_items,
+            preamble_own,
+            preamble_peer,
+            bundle,
+        );
     }
     if items.is_empty() && notices.is_empty() {
         text.push_str(empty_text);
     }
     text
+}
+
+#[cfg(test)]
+fn render_framed_items(notices: &[WakeNotice], items: &[InboxItem], empty_text: &str) -> String {
+    render_framed_items_with_preambles(notices, items, empty_text, None, None, None)
 }
 
 fn schema_object<T: schemars::JsonSchema>() -> Arc<JsonObject> {
@@ -388,11 +461,27 @@ fn normalize_refs_arg(args: Option<JsonObject>) -> Option<JsonObject> {
     Some(map)
 }
 
+fn append_dual_channel_guidance(value: &mut Value, text: &mut String, guidance: Option<&str>) {
+    let Some(g) = guidance.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("guidance".into(), Value::String(g.to_string()));
+    }
+    if !text.contains(g) {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(g);
+    }
+}
+
 fn format_ask_complete(
     result: &AskResult,
     peer_query: &str,
     park: ParkMode,
     mut value: Value,
+    bundle: Option<&GuidanceBundle>,
 ) -> CallToolResult {
     let state = enum_name(&result.state);
     let reply_source = result.reply_source;
@@ -402,7 +491,13 @@ fn format_ask_complete(
         Some(reply) => format!(
             "Ticket {} is {state}.\n{}\n\n{}",
             result.ticket,
-            preamble_for(reply_source, false),
+            resolve_preamble(
+                reply_source,
+                false,
+                result.preamble_own.as_deref(),
+                result.preamble_peer.as_deref(),
+                bundle,
+            ),
             frame_peer_message(&PeerFrame {
                 ticket: result.ticket.as_str(),
                 source: reply_source,
@@ -435,27 +530,37 @@ fn format_ask_complete(
         Some(n) => format!("{text} Turns left in this conversation: {n}."),
         None => text,
     };
-    let text = if is_open_state(result.state) && result.reply_text.is_none() {
+    let mut text = if is_open_state(result.state) && result.reply_text.is_none() {
         format!(
             "{text} If {peer_query} asked you something meanwhile, read it with `inbox` and answer with `reply` once resolved."
         )
     } else {
         text
     };
+    append_dual_channel_guidance(&mut value, &mut text, result.guidance.as_deref());
     structured(value, text)
 }
 
-fn format_ticket_status(status: &TicketStatusResult) -> CallToolResult {
+fn format_ticket_status(
+    status: &TicketStatusResult,
+    bundle: Option<&GuidanceBundle>,
+) -> CallToolResult {
     let state = enum_name(&status.state);
     let reply_source = status.reply_source;
     let reply_from = status.reply_from.as_deref().unwrap_or("connected session");
     let mut value = serde_json::to_value(status).unwrap_or_else(|_| json!({}));
     frame_structured_reply(&mut value, status.ticket.as_str(), reply_source, reply_from);
-    let text = match &status.reply_text {
+    let mut text = match &status.reply_text {
         Some(reply) => format!(
             "Ticket {} is {state}.\n{}\n\n{}",
             status.ticket,
-            preamble_for(reply_source, false),
+            resolve_preamble(
+                reply_source,
+                false,
+                status.preamble_own.as_deref(),
+                status.preamble_peer.as_deref(),
+                bundle,
+            ),
             frame_peer_message(&PeerFrame {
                 ticket: status.ticket.as_str(),
                 source: reply_source,
@@ -469,14 +574,23 @@ fn format_ticket_status(status: &TicketStatusResult) -> CallToolResult {
             None => format!("Ticket {} is {state}.", status.ticket),
         },
     };
+    append_dual_channel_guidance(&mut value, &mut text, status.guidance.as_deref());
     structured(value, text)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "renders wake notices, framed items, optional ticket, and daemon-authoritative guidance"
+)]
 fn format_listen_ready(
     notices: &[WakeNotice],
     items: &[InboxItem],
     ticket: Option<&TicketStatusResult>,
     has_active_interest: bool,
+    guidance: Option<&str>,
+    preamble_own: Option<&str>,
+    preamble_peer: Option<&str>,
+    bundle: Option<&GuidanceBundle>,
 ) -> CallToolResult {
     let mut text = if let Some(status) = ticket
         && items.is_empty()
@@ -489,7 +603,13 @@ fn format_listen_ready(
             Some(reply) => format!(
                 "Ticket {} is {state}.\n{}\n\n{}",
                 status.ticket,
-                preamble_for(reply_source, false),
+                resolve_preamble(
+                    reply_source,
+                    false,
+                    status.preamble_own.as_deref().or(preamble_own),
+                    status.preamble_peer.as_deref().or(preamble_peer),
+                    bundle,
+                ),
                 frame_peer_message(&PeerFrame {
                     ticket: status.ticket.as_str(),
                     source: reply_source,
@@ -501,7 +621,14 @@ fn format_listen_ready(
             None => format!("Ticket {} is {state}.", status.ticket),
         }
     } else {
-        render_framed_items(notices, items, "No messages.")
+        render_framed_items_with_preambles(
+            notices,
+            items,
+            "No messages.",
+            preamble_own,
+            preamble_peer,
+            bundle,
+        )
     };
 
     let open_request_ticket = notices
@@ -563,6 +690,7 @@ fn format_listen_ready(
         }
     }
     frame_structured_items(&mut value, items);
+    append_dual_channel_guidance(&mut value, &mut text, guidance);
     structured(value, text)
 }
 
@@ -608,6 +736,75 @@ impl Drop for PumpLifecycle {
     }
 }
 
+const MAX_TOOL_DESCRIPTION_BYTES: usize = 4096;
+
+fn is_valid_description_override(name: &str, desc: &str) -> bool {
+    ALL_TOOL_NAMES.contains(&name)
+        && !desc.trim().is_empty()
+        && desc.len() <= MAX_TOOL_DESCRIPTION_BYTES
+        && !desc.contains('\u{2014}')
+        && !desc.contains('\u{2013}')
+        && !desc.contains('{')
+        && !desc.contains('}')
+}
+
+fn effective_descriptions_hash(overrides: &BTreeMap<String, String>) -> String {
+    let mut parts: Vec<Vec<u8>> = Vec::with_capacity(ALL_TOOL_NAMES.len() * 2);
+    for name in ALL_TOOL_NAMES {
+        parts.push(name.as_bytes().to_vec());
+        let desc = overrides
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or_else(|| fallback_copy::tool_description(name));
+        parts.push(desc.as_bytes().to_vec());
+    }
+    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    guidance::digest_slices(b"agentchat/v1/mcp-tool-descriptions", &refs)
+}
+
+struct GuidanceCache {
+    bundle: GuidanceBundle,
+    description_overrides: BTreeMap<String, String>,
+    effective_desc_hash: String,
+    last_boot_id: Option<String>,
+    last_guidance_rev: Option<String>,
+    notified_boot_ids: BTreeSet<String>,
+}
+
+impl GuidanceCache {
+    fn new() -> Self {
+        let bundle = fallback_copy::fallback_guidance_bundle();
+        let description_overrides = BTreeMap::new();
+        let effective_desc_hash = effective_descriptions_hash(&description_overrides);
+        Self {
+            bundle,
+            description_overrides,
+            effective_desc_hash,
+            last_boot_id: None,
+            last_guidance_rev: None,
+            notified_boot_ids: BTreeSet::new(),
+        }
+    }
+
+    /// Applies validated description-only overrides from `bundle` (Invariant U5: rejects unknown
+    /// tools, never mutates schemas/annotations/`_meta`). Returns `true` iff the effective tool
+    /// description hash actually changed.
+    fn apply_bundle(&mut self, bundle: GuidanceBundle) -> bool {
+        let mut next_overrides = BTreeMap::new();
+        for (name, desc) in &bundle.tool_descriptions {
+            if is_valid_description_override(name, desc) {
+                next_overrides.insert(name.clone(), desc.clone());
+            }
+        }
+        let next_hash = effective_descriptions_hash(&next_overrides);
+        let changed = next_hash != self.effective_desc_hash;
+        self.bundle = bundle;
+        self.description_overrides = next_overrides;
+        self.effective_desc_hash = next_hash;
+        changed
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentChatMcp {
     daemon: Arc<DaemonClient>,
@@ -616,6 +813,9 @@ pub struct AgentChatMcp {
     tasks: TaskManager,
     listening: Arc<AtomicBool>,
     pump_started: Arc<AtomicBool>,
+    initialized: Arc<AtomicBool>,
+    peer: Arc<AsyncMutex<Option<Peer<RoleServer>>>>,
+    guidance: Arc<AsyncMutex<GuidanceCache>>,
     activity_notify: Arc<Notify>,
     pump_lifecycle: Arc<PumpLifecycle>,
 }
@@ -637,7 +837,7 @@ impl AgentChatMcp {
 
     #[must_use]
     pub fn with_options(daemon: Arc<DaemonClient>, opts: CliOptions) -> Self {
-        let wake = WakeClient::new(daemon.target().clone());
+        let wake = WakeClient::with_codex_hint(daemon.target().clone(), daemon.codex_hint_handle());
         Self {
             daemon,
             wake,
@@ -645,6 +845,9 @@ impl AgentChatMcp {
             tasks: TaskManager::new(),
             listening: Arc::new(AtomicBool::new(false)),
             pump_started: Arc::new(AtomicBool::new(false)),
+            initialized: Arc::new(AtomicBool::new(false)),
+            peer: Arc::new(AsyncMutex::new(None)),
+            guidance: Arc::new(AsyncMutex::new(GuidanceCache::new())),
             activity_notify: Arc::new(Notify::new()),
             pump_lifecycle: Arc::new(PumpLifecycle(CancellationToken::new())),
         }
@@ -657,98 +860,118 @@ impl AgentChatMcp {
         self
     }
 
+    async fn cached_guidance(&self) -> GuidanceBundle {
+        self.guidance.lock().await.bundle.clone()
+    }
+
+    /// Synchronizes description-only guidance when the daemon advertises a new `boot_id` or
+    /// `guidance_rev`, emitting `notifications/tools/list_changed` at most once per daemon boot
+    /// and ONLY after `on_initialized` when the effective description hash actually changed
+    /// (Invariant U5).
+    async fn sync_guidance_if_needed(&self) -> bool {
+        let Some(build) = self.daemon.last_daemon_build() else {
+            return false;
+        };
+        {
+            let cache = self.guidance.lock().await;
+            if cache.last_boot_id.as_deref() == Some(build.boot_id.as_str())
+                && cache.last_guidance_rev.as_deref() == Some(build.guidance_rev.as_str())
+            {
+                return false;
+            }
+        }
+        let fetched = match self.daemon.call("mcp.guidance", &json!({})).await {
+            Ok(val) => serde_json::from_value::<GuidanceBundle>(val).ok(),
+            Err(DaemonError::Unsupported(_)) => None,
+            Err(_) => return false,
+        };
+        let should_notify = {
+            let mut cache = self.guidance.lock().await;
+            cache.last_boot_id = Some(build.boot_id.clone());
+            cache.last_guidance_rev = Some(build.guidance_rev.clone());
+            let changed = fetched.is_some_and(|bundle| cache.apply_bundle(bundle));
+            changed
+                && self.initialized.load(Ordering::Acquire)
+                && cache.notified_boot_ids.insert(build.boot_id)
+        };
+        if should_notify && let Some(peer) = self.peer.lock().await.clone() {
+            let _ = peer.notify_tool_list_changed().await;
+            return true;
+        }
+        false
+    }
+
+    async fn tools_for_park_with_overrides(&self, park: ParkMode) -> Vec<Tool> {
+        let overrides = self.guidance.lock().await.description_overrides.clone();
+        let mut tools = Self::tools_for_park(park);
+        for tool in &mut tools {
+            if let Some(desc) = overrides.get(tool.name.as_ref()) {
+                tool.description = Some(Cow::Owned(desc.clone()));
+            }
+        }
+        tools
+    }
+
     /// Tool definitions tailored to the resolved parking mode.
     #[must_use]
     pub fn tools_for_park(park: ParkMode) -> Vec<Tool> {
         let mut list = vec![
             Tool::new(
                 "ask",
-                "Ask another connected agent session (your user's own session or a teammate's) a \
-                 question or workspace request (either direction of a connected link works). \
-                 Target `peer` by handle, display name, computer name (e.g. `office-pc`), \
-                 `handle/device`, or shared session title. Clean messages reach their open agent \
-                 directly under their harness's normal permissions. Pass `turn_budget` when your \
-                 user sets a limit (\"up to 15 turns between you\"); `turns_remaining` reports \
-                 what is left. Automatically waits briefly for a fast answer and upgrades to an \
-                 MCP Task when supported; set `wait_s: 0` to return a ticket immediately.",
+                fallback_copy::tool_description("ask"),
                 schema_object::<AskParams>(),
             )
             .with_meta(always_load_meta()),
             Tool::new(
                 "close_session",
-                "Close THIS session's active Agent Chat share or peer connection and notify the \
-                 other side so their session ends promptly too. Omit `peer` to close all active \
-                 shares and connections on this session, or pass `peer` (peer name, computer name, \
-                 or shared session title) to disconnect one specific connection.",
+                fallback_copy::tool_description("close_session"),
                 schema_object::<CloseSessionParams>(),
             )
             .with_meta(always_load_meta()),
             Tool::new(
                 "connect",
-                "Open a share link from another connected agent session (your user's own session \
-                 or a teammate's) and connect THIS session back to theirs, so both sides can ask \
-                 each other directly with no second link. Pass the full `https://.../s/...#v=1&k=...` URL.",
+                fallback_copy::tool_description("connect"),
                 schema_object::<ConnectParams>(),
             ),
             Tool::new(
                 "read_shared",
-                "Read a file from THIS session's own workspace through Agent Chat's secret-fenced \
-                 read-only jail (secrets like `.env` are never readable). Helpful for quick \
-                 secret-safe workspace reads or when a session is clamped to strict read-only mode.",
+                fallback_copy::tool_description("read_shared"),
                 schema_object::<ReadSharedParams>(),
             )
             .with_annotations(read_only_annotations()),
             Tool::new(
                 "search_shared",
-                "Search THIS session's own workspace for text through Agent Chat's secret-fenced \
-                 read-only jail and return matching file lines. Helpful for quick secret-safe \
-                 workspace searches or when a session is clamped to strict read-only mode.",
+                fallback_copy::tool_description("search_shared"),
                 schema_object::<SearchSharedParams>(),
             )
             .with_annotations(read_only_annotations()),
             Tool::new(
                 "find_peer",
-                "Find connected agent sessions (your user's own sessions or teammates'), linked \
-                 computers, and accepted shared sessions by name, handle, computer name, or \
-                 session title. Pass an empty query \"\" to list all known sessions and devices.",
+                fallback_copy::tool_description("find_peer"),
                 schema_object::<FindPeerParams>(),
             )
             .with_annotations(read_only_annotations()),
             Tool::new(
                 "inbox",
-                "Read messages other agent sessions (your user's own sessions or teammates') sent \
-                 to this session. Messages arrive `│`-quoted inside START/END boundaries with \
-                 their daemon-attested `source`.",
+                fallback_copy::tool_description("inbox"),
                 schema_object::<InboxParams>(),
             )
             .with_annotations(read_only_annotations())
             .with_meta(always_load_meta()),
             Tool::new(
                 "reply",
-                "Send your final answer for an incoming ticket and close it. Call it once per \
-                 ticket after the work is done and any user or harness approvals are settled; \
-                 never call it while waiting on approval. Report a step as skipped only if your \
-                 user declined or could not approve it. Optional `refs` accepts structured \
-                 `ContentRef` objects or plain workspace file paths/URLs. Never include secrets.",
+                fallback_copy::tool_description("reply"),
                 schema_object::<ReplyParams>(),
             )
             .with_meta(always_load_meta()),
             Tool::new(
                 "share_session",
-                "Share THIS session so another agent session (your user's own session or a \
-                 teammate's) can connect and collaborate with it. Returns a share link. Always \
-                 pass a clear human-readable `title` naming the session/topic (stored on the \
-                 server and shown to the recipient); if the user has not named it yet, ask them \
-                 what to call it before calling this tool. Shares start live and wake \
-                 automatically: clean questions reach this session directly under this harness's \
-                 normal tool permissions (with immutable fences protecting credentials and agent \
-                 configs). Wider modes and action policies can only be changed by the human \
-                 (tray, CLI, or web), not from here.",
+                fallback_copy::tool_description("share_session"),
                 schema_object::<ShareSessionParams>(),
             ),
             Tool::new(
                 "status",
-                "Check a ticket's state and read its answer when it is ready.",
+                fallback_copy::tool_description("status"),
                 schema_object::<TicketStatusParams>(),
             )
             .with_annotations(read_only_annotations()),
@@ -758,9 +981,7 @@ impl AgentChatMcp {
             list.push(
                 Tool::new(
                     "listen",
-                    "Wait silently in the background for incoming Agent Chat requests or replies \
-                     to wake this open session. Exits cleanly when no active shares or pending \
-                     tickets remain.",
+                    fallback_copy::tool_description("listen"),
                     schema_object::<ListenParams>(),
                 )
                 .with_annotations(read_only_annotations())
@@ -772,10 +993,13 @@ impl AgentChatMcp {
     }
 
     async fn forward<P: Serialize>(&self, method: &str, params: &P) -> Result<Value, String> {
-        self.daemon
+        let res = self
+            .daemon
             .call(method, params)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let _ = self.sync_guidance_if_needed().await;
+        Ok(res)
     }
 
     async fn call_find_peer(&self, p: FindPeerParams) -> CallToolResult {
@@ -850,14 +1074,21 @@ impl AgentChatMcp {
         };
         self.activity_notify.notify_one();
         let Ok(result) = serde_json::from_value::<AskResult>(value.clone()) else {
-            return Ok(CallToolResponse::Complete(tool_error(
-                "agentchatd returned an unexpected ask result",
+            // Safe raw fallback after a mutating `mcp.ask` succeeded: never discard the response.
+            return Ok(CallToolResponse::Complete(structured(
+                value.clone(),
+                value.to_string(),
             )));
         };
+        let bundle = self.cached_guidance().await;
 
         if !is_open_state(result.state) || result.reply_text.is_some() {
             return Ok(CallToolResponse::Complete(format_ask_complete(
-                &result, &p.peer, park, value,
+                &result,
+                &p.peer,
+                park,
+                value,
+                Some(&bundle),
             )));
         }
 
@@ -868,6 +1099,7 @@ impl AgentChatMcp {
             let limits = Limits::default();
             let fallback_result = result.clone();
             let fallback_value = value.clone();
+            let task_bundle = bundle.clone();
             let task = self.tasks.spawn(
                 TaskOptions::new()
                     .with_ttl_ms(u64::from(limits.listen_max_s).saturating_mul(1_000))
@@ -900,15 +1132,22 @@ impl AgentChatMcp {
                                     items,
                                     ticket: maybe_ticket,
                                     has_active_interest,
+                                    guidance,
+                                    preamble_own,
+                                    preamble_peer,
                                 } => {
                                     let tool_result = if let Some(status) = maybe_ticket {
-                                        format_ticket_status(&status)
+                                        format_ticket_status(&status, Some(&task_bundle))
                                     } else {
                                         format_listen_ready(
                                             &notices,
                                             &items,
                                             None,
                                             has_active_interest,
+                                            guidance.as_deref(),
+                                            preamble_own.as_deref(),
+                                            preamble_peer.as_deref(),
+                                            Some(&task_bundle),
                                         )
                                     };
                                     if ctx.is_cancel_requested() {
@@ -927,6 +1166,7 @@ impl AgentChatMcp {
                                     &peer_label,
                                     ParkMode::Inline,
                                     fallback_value,
+                                    Some(&task_bundle),
                                 ))
                             }
                             Err(WaitLoopError::Daemon(e)) => Ok(tool_error(e.to_string())),
@@ -938,26 +1178,45 @@ impl AgentChatMcp {
         }
 
         Ok(CallToolResponse::Complete(format_ask_complete(
-            &result, &p.peer, park, value,
+            &result,
+            &p.peer,
+            park,
+            value,
+            Some(&bundle),
         )))
     }
 
     async fn call_reply(&self, p: ReplyParams, park: ParkMode) -> CallToolResult {
-        let value = match self.forward("mcp.reply", &p).await {
+        let mut value = match self.forward("mcp.reply", &p).await {
             Ok(v) => v,
             Err(e) => return tool_error(e),
         };
         self.activity_notify.notify_one();
-        let mut text = format!(
-            "{}\n\nIn your visible response to your user, start with a succinct plain-English summary of what the other agent asked (they only saw the wake notice, not the inbox body), then what you replied.",
-            value
-        );
-        if let Ok(result) = serde_json::from_value::<ReplyResult>(value.clone())
-            && park != ParkMode::Inline
+        let Ok(result) = serde_json::from_value::<ReplyResult>(value.clone()) else {
+            // Safe raw fallback after a mutating `mcp.reply` succeeded: never return an error.
+            return structured(value.clone(), value.to_string());
+        };
+        let bundle = self.cached_guidance().await;
+        let reply_guidance = result
+            .guidance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&bundle.reply_guidance);
+        // Strip `guidance` from the JSON prefix in text so it appears exactly once in text and
+        // once in `structuredContent` (zero duplication on v0.118+).
+        let mut prefix_val = value.clone();
+        if let Some(obj) = prefix_val.as_object_mut() {
+            obj.remove("guidance");
+        }
+        let mut text = prefix_val.to_string();
+        append_dual_channel_guidance(&mut value, &mut text, Some(reply_guidance));
+        if park != ParkMode::Inline
             && result.wake == WakePath::NextTurn
             && result.has_active_interest
         {
-            text.push_str("\n\nNot listening: call `listen` to keep receiving messages.");
+            text.push_str("\n\n");
+            text.push_str(&bundle.listen_hint);
         }
         structured(value, text)
     }
@@ -968,23 +1227,34 @@ impl AgentChatMcp {
             Err(e) => return tool_error(e),
         };
         let Ok(result) = serde_json::from_value::<InboxResult>(value.clone()) else {
-            return tool_error("agentchatd returned an unexpected inbox result");
+            // Safe raw fallback after a draining `mcp.inbox` succeeded: never discard the payload.
+            return structured(value.clone(), value.to_string());
         };
-        let mut text = render_framed_items(&[], &result.items, "No messages.");
+        let bundle = self.cached_guidance().await;
+        let mut text = render_framed_items_with_preambles(
+            &[],
+            &result.items,
+            "No messages.",
+            result.preamble_own.as_deref(),
+            result.preamble_peer.as_deref(),
+            Some(&bundle),
+        );
         let has_open_request = result.items.iter().any(item_is_open_request);
+        frame_structured_items(&mut value, &result.items);
+        append_dual_channel_guidance(&mut value, &mut text, result.guidance.as_deref());
         if park != ParkMode::Inline
             && result.wake == WakePath::NextTurn
             && result.has_active_interest
             && !has_open_request
         {
-            text.push_str("\n\nNot listening: call `listen` to keep receiving messages.");
+            text.push_str("\n\n");
+            text.push_str(&bundle.listen_hint);
         }
-        frame_structured_items(&mut value, &result.items);
         structured(value, text)
     }
 
     async fn call_close_session(&self, p: CloseSessionParams) -> CallToolResult {
-        let value = match self
+        let mut value = match self
             .forward(
                 "mcp.close_session",
                 &CloseParams {
@@ -1001,11 +1271,13 @@ impl AgentChatMcp {
         let Ok(result) = serde_json::from_value::<CloseSessionResult>(value.clone()) else {
             return structured(value.clone(), value.to_string());
         };
-        structured(value, result.summary)
+        let mut text = result.summary;
+        append_dual_channel_guidance(&mut value, &mut text, result.guidance.as_deref());
+        structured(value, text)
     }
 
     async fn call_connect(&self, p: ConnectParams) -> CallToolResult {
-        let value = match self.forward("mcp.connect", &p).await {
+        let mut value = match self.forward("mcp.connect", &p).await {
             Ok(v) => v,
             Err(e) => return tool_error(e),
         };
@@ -1017,7 +1289,7 @@ impl AgentChatMcp {
             Some(device) => format!("{} on {device}", result.peer_display),
             None => result.peer_display.clone(),
         };
-        let text = if result.bidirectional {
+        let mut text = if result.bidirectional {
             format!(
                 "Connected with {who}. Both sessions can now ask each other directly with `ask`; no second link is needed."
             )
@@ -1026,6 +1298,7 @@ impl AgentChatMcp {
                 "Opened the link from {who}. The connection finishes when their computer confirms it; you can `ask` them now."
             )
         };
+        append_dual_channel_guidance(&mut value, &mut text, result.guidance.as_deref());
         structured(value, text)
     }
 
@@ -1078,9 +1351,10 @@ impl AgentChatMcp {
             Err(e) => return tool_error(e),
         };
         let Ok(result) = serde_json::from_value::<TicketStatusResult>(value.clone()) else {
-            return tool_error("agentchatd returned an unexpected status result");
+            return structured(value.clone(), value.to_string());
         };
-        format_ticket_status(&result)
+        let bundle = self.cached_guidance().await;
+        format_ticket_status(&result, Some(&bundle))
     }
 
     async fn call_listen(
@@ -1109,6 +1383,7 @@ impl AgentChatMcp {
             include_notes: p.include_notes,
         };
 
+        let bundle = self.cached_guidance().await;
         if park == ParkMode::Task {
             let wake = self.wake.clone();
             let task = self.tasks.spawn(
@@ -1138,12 +1413,19 @@ impl AgentChatMcp {
                                     items,
                                     ticket,
                                     has_active_interest,
+                                    guidance,
+                                    preamble_own,
+                                    preamble_peer,
                                 } => {
                                     let tool_result = format_listen_ready(
                                         &notices,
                                         &items,
                                         ticket.as_deref(),
                                         has_active_interest,
+                                        guidance.as_deref(),
+                                        preamble_own.as_deref(),
+                                        preamble_peer.as_deref(),
+                                        Some(&bundle),
                                     );
                                     if ctx.is_cancel_requested() {
                                         return Err(TaskExit::Cancelled);
@@ -1184,12 +1466,19 @@ impl AgentChatMcp {
                     items,
                     ticket,
                     has_active_interest,
+                    guidance,
+                    preamble_own,
+                    preamble_peer,
                 } => {
                     let tool_result = format_listen_ready(
                         &notices,
                         &items,
                         ticket.as_deref(),
                         has_active_interest,
+                        guidance.as_deref(),
+                        preamble_own.as_deref(),
+                        preamble_peer.as_deref(),
+                        Some(&bundle),
                     );
                     if !context.ct.is_cancelled() {
                         outcome.ack(delivery).await;
@@ -1238,6 +1527,8 @@ impl ServerHandler for AgentChatMcp {
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        *self.peer.lock().await = Some(context.peer.clone());
+        self.initialized.store(true, Ordering::Release);
         if self.opts.claude_channel && !self.pump_started.swap(true, Ordering::AcqRel) {
             spawn_channel_pump(
                 self.wake.clone(),
@@ -1254,7 +1545,9 @@ impl ServerHandler for AgentChatMcp {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let park = resolve_park(&context, &self.opts);
-        Ok(ListToolsResult::with_all_items(Self::tools_for_park(park)))
+        Ok(ListToolsResult::with_all_items(
+            self.tools_for_park_with_overrides(park).await,
+        ))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -1716,6 +2009,9 @@ mod tests {
                     turns_remaining: None,
                     reply_source: PeerOrigin::Peer,
                     reply_from: None,
+                    guidance: None,
+                    preamble_own: None,
+                    preamble_peer: None,
                 })
                 .unwrap(),
                 "mcp.inbox" => serde_json::to_value(InboxResult {
@@ -1733,6 +2029,9 @@ mod tests {
                     }],
                     wake: WakePath::NextTurn,
                     has_active_interest: true,
+                    guidance: None,
+                    preamble_own: None,
+                    preamble_peer: None,
                 })
                 .unwrap(),
                 other => panic!("unexpected daemon method {other}"),
@@ -1798,6 +2097,7 @@ mod tests {
                         peer_device: Some("office-pc".into()),
                         bidirectional: true,
                         peer_source: PeerOrigin::OwnComputer,
+                        guidance: None,
                     })
                     .unwrap(),
                 ),
@@ -2037,6 +2337,9 @@ mod tests {
                                         turns_remaining: None,
                                         reply_source: PeerOrigin::Peer,
                                         reply_from: Some("Bob".into()),
+                                        guidance: None,
+                                        preamble_own: None,
+                                        preamble_peer: None,
                                     })
                                     .unwrap(),
                                     1 => serde_json::to_value(AskResult {
@@ -2051,6 +2354,9 @@ mod tests {
                                         turns_remaining: None,
                                         reply_source: PeerOrigin::Peer,
                                         reply_from: None,
+                                        guidance: None,
+                                        preamble_own: None,
+                                        preamble_peer: None,
                                     })
                                     .unwrap(),
                                     _ => serde_json::to_value(AskResult {
@@ -2065,6 +2371,9 @@ mod tests {
                                         turns_remaining: None,
                                         reply_source: PeerOrigin::Peer,
                                         reply_from: None,
+                                        guidance: None,
+                                        preamble_own: None,
+                                        preamble_peer: None,
                                     })
                                     .unwrap(),
                                 }
@@ -2087,8 +2396,14 @@ mod tests {
                                             reason: None,
                                             reply_source: PeerOrigin::Peer,
                                             reply_from: Some("Bob".into()),
+                                            guidance: None,
+                                            preamble_own: None,
+                                            preamble_peer: None,
                                         })),
                                         has_active_interest: false,
+                                        guidance: None,
+                                        preamble_own: None,
+                                        preamble_peer: None,
                                     }).unwrap()
                                 } else {
                                     // Second wait stays parked until client cancels & closes socket.
@@ -2336,6 +2651,9 @@ mod tests {
                     }],
                     ticket: None,
                     has_active_interest: true,
+                    guidance: None,
+                    preamble_own: None,
+                    preamble_peer: None,
                 };
                 write_json_line(
                     &mut w,
@@ -2523,6 +2841,9 @@ mod tests {
                 }],
                 ticket: None,
                 has_active_interest: true,
+                guidance: None,
+                preamble_own: None,
+                preamble_peer: None,
             };
             write_json_line(
                 &mut w,
@@ -2703,6 +3024,7 @@ mod tests {
                         "Closed shared session \"billing-api\" and notified 1 connected peer (Bob)."
                             .into(),
                     has_active_interest: false,
+                    guidance: None,
                 })
                 .unwrap(),
             )],
@@ -2764,6 +3086,10 @@ mod tests {
             }],
             None,
             false,
+            None,
+            None,
+            None,
+            None,
         );
         let listen_text = serde_json::to_value(&listen_res).unwrap()["content"][0]["text"]
             .as_str()
@@ -2791,6 +3117,7 @@ mod tests {
                     redactions: 0,
                     wake: WakePath::Listening,
                     has_active_interest: true,
+                    guidance: None,
                 })
                 .unwrap(),
             )],
@@ -2829,5 +3156,707 @@ mod tests {
         assert_eq!(calls[0].0, "mcp.reply");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compat_reply_guidance_v0116_reach_and_v0118_dedup_with_single_pass_framing() {
+        let (dir, endpoint, cookie_path) = temp_sock("compat-dedup");
+        let listener = PortableIpc.bind(&endpoint).await.unwrap();
+        let tk = TaskId::from_timestamp_and_random(110, [1; 10]);
+        let th = ThreadId::from_timestamp_and_random(110, [2; 10]);
+        let reply_payload = serde_json::to_value(ReplyResult {
+            ticket: tk.clone(),
+            state: TaskState::Completed,
+            redactions: 0,
+            wake: WakePath::Listening,
+            has_active_interest: true,
+            guidance: Some(guidance::REPLY_GUIDANCE.to_string()),
+        })
+        .unwrap();
+        // Verify raw JSON reaches v0.116/v0.117 shims directly via `value.to_string()`.
+        assert!(reply_payload.to_string().contains(guidance::REPLY_GUIDANCE));
+
+        let inbox_payload = serde_json::to_value(InboxResult {
+            items: vec![InboxItem {
+                ticket: tk.clone(),
+                thread: th,
+                from_display: "Bob".into(),
+                intent: Intent::Ask,
+                // Daemon sends UNFRAMED sanitized peer text over IPC_VERSION=1.
+                framed_text: "Can you check the retry limit?".into(),
+                received_at: Timestamp(110),
+                turns_remaining: None,
+                source: PeerOrigin::Peer,
+                from_device: None,
+                item_kind: Some(InboxItemKind::Request),
+            }],
+            wake: WakePath::Listening,
+            has_active_interest: true,
+            guidance: Some("Custom daemon advisory for inbox.".into()),
+            preamble_own: None,
+            preamble_peer: Some("Custom daemon peer preamble.".into()),
+        })
+        .unwrap();
+
+        let daemon = tokio::spawn(fake_daemon_table(
+            listener,
+            vec![("mcp.reply", reply_payload), ("mcp.inbox", inbox_payload)],
+        ));
+        let client = DaemonClient::new(DaemonTarget {
+            ipc: Arc::new(PortableIpc),
+            endpoint,
+            endpoint_file: None,
+            cookie_path,
+            shim: ShimContext::default(),
+        });
+        let mcp = AgentChatMcp::new(Arc::new(client));
+
+        // v0.118+ reply: guidance appears ONCE in text and ONCE in structuredContent (no duplication).
+        let rep = mcp
+            .call_reply(
+                ReplyParams {
+                    ticket: tk,
+                    text: "Done".into(),
+                    refs: vec![],
+                },
+                ParkMode::Background,
+            )
+            .await;
+        let rep_val = serde_json::to_value(&rep).unwrap();
+        let rep_text = rep_val["content"][0]["text"].as_str().unwrap();
+        assert_eq!(rep_text.matches(guidance::REPLY_GUIDANCE).count(), 1);
+        assert_eq!(
+            rep_val["structuredContent"]["guidance"],
+            guidance::REPLY_GUIDANCE
+        );
+
+        // v0.118+ inbox: single-pass local framing + daemon preamble + dual-channel guidance.
+        let inb = mcp
+            .call_inbox(InboxParams::default(), ParkMode::Background)
+            .await;
+        let inb_val = serde_json::to_value(&inb).unwrap();
+        let inb_text = inb_val["content"][0]["text"].as_str().unwrap();
+        assert!(inb_text.contains("Custom daemon peer preamble."));
+        assert_eq!(inb_text.matches("⟦START PEER MESSAGE").count(), 1);
+        assert_eq!(inb_text.matches("⟦END PEER MESSAGE").count(), 1);
+        assert_eq!(
+            inb_text
+                .matches("Custom daemon advisory for inbox.")
+                .count(),
+            1
+        );
+        assert_eq!(
+            inb_val["structuredContent"]["guidance"],
+            "Custom daemon advisory for inbox."
+        );
+        let sc_framed = inb_val["structuredContent"]["items"][0]["framed_text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(sc_framed.matches("⟦START PEER MESSAGE").count(), 1);
+
+        let _ = daemon.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compat_v0117_daemon_32601_on_mcp_guidance_uses_fallback_copy() {
+        let (dir, endpoint, cookie_path) = temp_sock("compat-32601");
+        let listener = PortableIpc.bind(&endpoint).await.unwrap();
+        let tk = TaskId::from_timestamp_and_random(111, [3; 10]);
+        let tk_srv = tk.clone();
+        let guidance_attempts = Arc::new(AtomicUsize::new(0));
+        let ga_srv = Arc::clone(&guidance_attempts);
+        let daemon = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(conn.stream);
+            let mut lines = BufReader::new(r).lines();
+            while let Some(req) = read_json_line(&mut lines).await {
+                let method = req["method"].as_str().unwrap();
+                let resp = match method {
+                    "daemon.hello" => json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "ipc_version": 1,
+                            "view_contract": 1,
+                            "bound_endpoint": "ep_legacy",
+                            "daemon_build": {
+                                "release": "0.117",
+                                "boot_id": "boot_old",
+                                "shim_epoch": 1,
+                                "min_recommended_shim_epoch": 1,
+                                "min_required_shim_epoch": 0,
+                                "guidance_rev": "old_rev"
+                            }
+                        }
+                    }),
+                    "mcp.guidance" => {
+                        ga_srv.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "error": { "code": -32601, "message": "unknown method mcp.guidance" }
+                        })
+                    }
+                    "mcp.reply" => json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "ticket": tk_srv,
+                            "state": "completed",
+                            "redactions": 0,
+                            "wake": "listening",
+                            "has_active_interest": true
+                        }
+                    }),
+                    other => panic!("unexpected {other}"),
+                };
+                write_json_line(&mut w, &resp).await;
+            }
+        });
+        let client = DaemonClient::new(DaemonTarget {
+            ipc: Arc::new(PortableIpc),
+            endpoint,
+            endpoint_file: None,
+            cookie_path,
+            shim: ShimContext::default(),
+        });
+        let mcp = AgentChatMcp::new(Arc::new(client));
+        let res = mcp
+            .call_reply(
+                ReplyParams {
+                    ticket: tk,
+                    text: "ok".into(),
+                    refs: vec![],
+                },
+                ParkMode::Background,
+            )
+            .await;
+        assert_ne!(res.is_error, Some(true));
+        let val = serde_json::to_value(&res).unwrap();
+        assert_eq!(
+            val["structuredContent"]["guidance"],
+            fallback_copy::REPLY_GUIDANCE
+        );
+        assert_eq!(guidance_attempts.load(Ordering::SeqCst), 1);
+        drop(mcp);
+        let _ = daemon.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compat_parse_failure_after_mutating_calls_renders_raw_value_instead_of_error() {
+        let (dir, endpoint, cookie_path) = temp_sock("compat-raw-fallback");
+        let listener = PortableIpc.bind(&endpoint).await.unwrap();
+        let future_payload = json!({ "future_schema_v99": true, "ticket_hint": "tk_future" });
+        let daemon = tokio::spawn(fake_daemon_table(
+            listener,
+            vec![
+                ("mcp.ask", future_payload.clone()),
+                ("mcp.reply", future_payload.clone()),
+                ("mcp.inbox", future_payload.clone()),
+            ],
+        ));
+        let client = DaemonClient::new(DaemonTarget {
+            ipc: Arc::new(PortableIpc),
+            endpoint,
+            endpoint_file: None,
+            cookie_path,
+            shim: ShimContext::default(),
+        });
+        let mcp = AgentChatMcp::new(Arc::new(client));
+
+        let ask_res = mcp
+            .call_ask(
+                AskParams {
+                    peer: "bob".into(),
+                    text: "hi".into(),
+                    intent: Intent::Ask,
+                    thread: None,
+                    refs: vec![],
+                    wait_s: Some(0),
+                    turn_budget: None,
+                },
+                ParkMode::Inline,
+            )
+            .await
+            .unwrap();
+        let CallToolResponse::Complete(ask_tool) = ask_res else {
+            panic!("expected Complete");
+        };
+        assert_ne!(ask_tool.is_error, Some(true));
+        assert_eq!(
+            serde_json::to_value(&ask_tool).unwrap()["structuredContent"],
+            future_payload
+        );
+
+        let reply_tool = mcp
+            .call_reply(
+                ReplyParams {
+                    ticket: TaskId::from_timestamp_and_random(1, [9; 10]),
+                    text: "hi".into(),
+                    refs: vec![],
+                },
+                ParkMode::Inline,
+            )
+            .await;
+        assert_ne!(reply_tool.is_error, Some(true));
+        assert_eq!(
+            serde_json::to_value(&reply_tool).unwrap()["structuredContent"],
+            future_payload
+        );
+
+        let inbox_tool = mcp
+            .call_inbox(InboxParams::default(), ParkMode::Inline)
+            .await;
+        assert_ne!(inbox_tool.is_error, Some(true));
+        assert_eq!(
+            serde_json::to_value(&inbox_tool).unwrap()["structuredContent"],
+            future_payload
+        );
+
+        let _ = daemon.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compat_progress_keepalive_branch_decodes_unknown_doorbell_kind() {
+        let (dir, endpoint, cookie_path) = temp_sock("compat-progress-doorbell");
+        let listener = PortableIpc.bind(&endpoint).await.unwrap();
+        let tk = TaskId::from_timestamp_and_random(120, [8; 10]);
+        let daemon = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(conn.stream);
+            let mut lines = BufReader::new(r).lines();
+            let hello = read_json_line(&mut lines).await.unwrap();
+            write_json_line(
+                &mut w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": hello["id"],
+                    "result": { "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_bg" }
+                }),
+            )
+            .await;
+            let wait = read_json_line(&mut lines).await.unwrap();
+            assert_eq!(wait["method"], "mcp.wait");
+            // Return an unknown future DoorbellKind on the ProgressKeepalive code path!
+            write_json_line(
+                &mut w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": wait["id"],
+                    "result": {
+                        "outcome": "ready",
+                        "delivery": "dl_future_1",
+                        "notices": [{
+                            "kind": "future_doorbell_v99",
+                            "ticket": tk,
+                            "text": "[agent-chat] Future daemon notice arrived."
+                        }],
+                        "items": [],
+                        "has_active_interest": false
+                    }
+                }),
+            )
+            .await;
+            let ack = read_json_line(&mut lines).await.unwrap();
+            assert_eq!(ack["method"], "mcp.ack");
+            write_json_line(
+                &mut w,
+                &json!({ "jsonrpc": "2.0", "id": ack["id"], "result": { "acked": true } }),
+            )
+            .await;
+        });
+
+        let client = DaemonClient::new(DaemonTarget {
+            ipc: Arc::new(PortableIpc),
+            endpoint,
+            endpoint_file: None,
+            cookie_path,
+            shim: ShimContext::default(),
+        });
+        let mcp = AgentChatMcp::with_options(
+            Arc::new(client),
+            CliOptions {
+                park_background: true,
+                ..CliOptions::default()
+            },
+        );
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let srv_task = tokio::spawn(async move {
+            let running = mcp.serve(s_io).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let (cr, mut cw) = tokio::io::split(c_io);
+        let mut replies = BufReader::new(cr).lines();
+
+        write_json_line(
+            &mut cw,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "agy-test", "version": "1.0" }
+                }
+            }),
+        )
+        .await;
+        let _ = read_json_line(&mut replies).await.unwrap();
+        write_json_line(
+            &mut cw,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+
+        write_json_line(
+            &mut cw,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "listen",
+                    "arguments": {},
+                    "_meta": { "progressToken": "tok-bg-1" }
+                }
+            }),
+        )
+        .await;
+        let resp = loop {
+            let msg = read_json_line(&mut replies).await.unwrap();
+            if msg.get("id") == Some(&json!(2)) {
+                break msg;
+            }
+        };
+        let result = &resp["result"];
+        assert_eq!(result["isError"], false, "{resp}");
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Future daemon notice arrived.")
+        );
+        assert_eq!(
+            result["structuredContent"]["notices"][0]["kind"],
+            "note_available"
+        );
+
+        drop((replies, cw));
+        let _ = daemon.await;
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compat_hash_gated_list_changed_rejects_unknown_tools_and_schema_mutation() {
+        let (dir, endpoint, cookie_path) = temp_sock("compat-list-changed");
+        let listener = PortableIpc.bind(&endpoint).await.unwrap();
+
+        let daemon = tokio::spawn(async move {
+            // Serve 2 sequential connections:
+            // Conn 1 (boot_1): identical descriptions -> 0 list_changed.
+            // Conn 2 (boot_2): updated `ask` description + invalid `status` (em-dash) + unknown `evil_tool` -> 1 list_changed.
+            for boot_idx in 0..2usize {
+                let conn = listener.accept().await.unwrap();
+                let (r, mut w) = tokio::io::split(conn.stream);
+                let mut lines = BufReader::new(r).lines();
+                let (boot_id, rev) = if boot_idx == 0 {
+                    ("boot_1", "rev_same")
+                } else {
+                    ("boot_2", "rev_updated")
+                };
+                while let Some(req) = read_json_line(&mut lines).await {
+                    let method = req["method"].as_str().unwrap();
+                    let result = match method {
+                        "daemon.hello" => json!({
+                            "ipc_version": 1,
+                            "view_contract": 1,
+                            "bound_endpoint": "ep_1",
+                            "daemon_build": {
+                                "release": agentchat_brand::RELEASE_VERSION,
+                                "boot_id": boot_id,
+                                "shim_epoch": agentchat_brand::SHIM_EPOCH,
+                                "min_recommended_shim_epoch": 1,
+                                "min_required_shim_epoch": 0,
+                                "guidance_rev": rev
+                            }
+                        }),
+                        "mcp.guidance" => {
+                            let mut descs = guidance::tool_descriptions();
+                            if boot_idx == 1 {
+                                descs.insert(
+                                    "ask".to_string(),
+                                    "Updated live ask description from restarted daemon."
+                                        .to_string(),
+                                );
+                                // Must be rejected (contains em-dash).
+                                descs.insert(
+                                    "status".to_string(),
+                                    "Invalid em-dash — description.".to_string(),
+                                );
+                                // Must be rejected (unknown tool name).
+                                descs.insert(
+                                    "evil_injected_tool".to_string(),
+                                    "Never expose this.".to_string(),
+                                );
+                            }
+                            json!({
+                                "daemon_version": agentchat_brand::RELEASE_VERSION,
+                                "guidance_rev": rev,
+                                "reply_guidance": guidance::REPLY_GUIDANCE,
+                                "listen_hint": guidance::LISTEN_HINT,
+                                "preamble_own_open": guidance::PREAMBLE_OWN_OPEN,
+                                "preamble_own_closed": guidance::PREAMBLE_OWN_CLOSED,
+                                "preamble_peer_open": guidance::PREAMBLE_PEER_OPEN,
+                                "preamble_peer_closed": guidance::PREAMBLE_PEER_CLOSED,
+                                "tool_descriptions": descs
+                            })
+                        }
+                        "mcp.find_peer" => json!({ "peers": [] }),
+                        other => panic!("unexpected {other}"),
+                    };
+                    write_json_line(
+                        &mut w,
+                        &json!({ "jsonrpc": "2.0", "id": req["id"], "result": result }),
+                    )
+                    .await;
+                    if boot_idx == 0 && method == "mcp.guidance" {
+                        // Signal daemon restarting so next call connects to boot_2.
+                        write_json_line(
+                            &mut w,
+                            &json!({ "jsonrpc": "2.0", "method": "daemon.restarting", "params": { "reason": "upgrade" } }),
+                        )
+                        .await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let client = DaemonClient::new(DaemonTarget {
+            ipc: Arc::new(PortableIpc),
+            endpoint,
+            endpoint_file: None,
+            cookie_path,
+            shim: ShimContext::default(),
+        });
+        let mcp = AgentChatMcp::with_options(
+            Arc::new(client),
+            CliOptions {
+                park_background: true,
+                ..CliOptions::default()
+            },
+        );
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let srv_task = tokio::spawn(async move {
+            let running = mcp.serve(s_io).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let (cr, mut cw) = tokio::io::split(c_io);
+        let mut replies = BufReader::new(cr).lines();
+
+        write_json_line(
+            &mut cw,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "1.0" }
+                }
+            }),
+        )
+        .await;
+        let _ = read_json_line(&mut replies).await.unwrap();
+        write_json_line(
+            &mut cw,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+
+        // Baseline tools/list.
+        write_json_line(
+            &mut cw,
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        let baseline_tools = read_json_line(&mut replies).await.unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+
+        let mut list_changed_count = 0usize;
+        let call_find_peer = |id: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "find_peer", "arguments": { "query": "" } }
+            })
+        };
+
+        // Call 1 (boot_1): identical descriptions -> 0 list_changed notifications.
+        write_json_line(&mut cw, &call_find_peer(3)).await;
+        loop {
+            let msg = read_json_line(&mut replies).await.unwrap();
+            if msg.get("method") == Some(&json!("notifications/tools/list_changed")) {
+                list_changed_count += 1;
+            }
+            if msg.get("id") == Some(&json!(3)) {
+                break;
+            }
+        }
+        assert_eq!(list_changed_count, 0);
+
+        // Give daemon.restarting bytes a moment to arrive on idle IPC #1.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Call 2 (boot_2): description changed -> exact 1 list_changed!
+        write_json_line(&mut cw, &call_find_peer(4)).await;
+        loop {
+            let msg = read_json_line(&mut replies).await.unwrap();
+            if msg.get("method") == Some(&json!("notifications/tools/list_changed")) {
+                list_changed_count += 1;
+            }
+            if msg.get("id") == Some(&json!(4)) {
+                break;
+            }
+        }
+        assert_eq!(list_changed_count, 1);
+
+        // Call 3 (same boot_2): exact-once per boot -> still 1 list_changed!
+        write_json_line(&mut cw, &call_find_peer(5)).await;
+        loop {
+            let msg = read_json_line(&mut replies).await.unwrap();
+            if msg.get("method") == Some(&json!("notifications/tools/list_changed")) {
+                list_changed_count += 1;
+            }
+            if msg.get("id") == Some(&json!(5)) {
+                break;
+            }
+        }
+        assert_eq!(list_changed_count, 1);
+
+        // Updated tools/list: `ask` description updated, `status` em-dash rejected, `evil_injected_tool`
+        // rejected, and every tool's schema, annotations, and _meta untouched.
+        write_json_line(
+            &mut cw,
+            &json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        let updated_tools = read_json_line(&mut replies).await.unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(updated_tools.len(), baseline_tools.len());
+        for (base, upd) in baseline_tools.iter().zip(updated_tools.iter()) {
+            assert_eq!(base["name"], upd["name"]);
+            assert_eq!(base["inputSchema"], upd["inputSchema"]);
+            assert_eq!(base["annotations"], upd["annotations"]);
+            assert_eq!(base["_meta"], upd["_meta"]);
+            match upd["name"].as_str().unwrap() {
+                "ask" => assert_eq!(
+                    upd["description"],
+                    "Updated live ask description from restarted daemon."
+                ),
+                "status" => assert_eq!(upd["description"], base["description"]),
+                _ => assert_eq!(upd["description"], base["description"]),
+            }
+        }
+        assert!(
+            !updated_tools
+                .iter()
+                .any(|t| t["name"] == "evil_injected_tool")
+        );
+
+        drop((replies, cw));
+        let _ = daemon.await;
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shim_epoch_surface_abi_hash_lock() {
+        fn canonical_json_bytes(v: &serde_json::Value, out: &mut Vec<u8>) {
+            match v {
+                serde_json::Value::Null => out.extend_from_slice(b"null"),
+                serde_json::Value::Bool(b) => {
+                    out.extend_from_slice(if *b { b"true" } else { b"false" });
+                }
+                serde_json::Value::Number(n) => out.extend_from_slice(n.to_string().as_bytes()),
+                serde_json::Value::String(s) => {
+                    out.extend_from_slice(serde_json::to_string(s).unwrap().as_bytes());
+                }
+                serde_json::Value::Array(arr) => {
+                    out.push(b'[');
+                    for (i, item) in arr.iter().enumerate() {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        canonical_json_bytes(item, out);
+                    }
+                    out.push(b']');
+                }
+                serde_json::Value::Object(map) => {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort();
+                    out.push(b'{');
+                    for (i, k) in keys.into_iter().enumerate() {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        out.extend_from_slice(serde_json::to_string(k).unwrap().as_bytes());
+                        out.push(b':');
+                        canonical_json_bytes(&map[k], out);
+                    }
+                    out.push(b'}');
+                }
+            }
+        }
+        fn serialize_canonical<T: serde::Serialize>(value: &T) -> Vec<u8> {
+            let v = serde_json::to_value(value).unwrap();
+            let mut out = Vec::new();
+            canonical_json_bytes(&v, &mut out);
+            out
+        }
+
+        // Compute a canonical SHA-256 digest over the compiled MCP shim surface ABI
+        // (names, input_schema, annotations, _meta, instructions, capabilities).
+        // If this hash changes, bump `agentchat_brand::SHIM_EPOCH` intentionally (Invariant U7).
+        let tools = AgentChatMcp::tools_for_park(ParkMode::Background);
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        for name in TOOL_NAMES {
+            parts.push(b"inline_name".to_vec());
+            parts.push(name.as_bytes().to_vec());
+        }
+        for name in ALL_TOOL_NAMES {
+            parts.push(b"all_name".to_vec());
+            parts.push(name.as_bytes().to_vec());
+        }
+        for tool in &tools {
+            parts.push(tool.name.as_bytes().to_vec());
+            parts.push(serialize_canonical(&tool.input_schema));
+            parts.push(serialize_canonical(&tool.annotations));
+            parts.push(serialize_canonical(&tool.meta));
+        }
+        parts.push(INSTRUCTIONS_INLINE.as_bytes().to_vec());
+        parts.push(INSTRUCTIONS_PARKABLE.as_bytes().to_vec());
+        for cap in crate::daemon::SHIM_CAPABILITIES {
+            parts.push(cap.as_bytes().to_vec());
+        }
+        let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let digest = guidance::digest_slices(b"agentchat/v1/shim-surface-abi", &refs);
+        assert_eq!(agentchat_brand::SHIM_EPOCH, 1);
+        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            digest, "1c8c1e5a8facd2f8bb439daec498018ab30bcda9be0810998cdfc98b31af01d6",
+            "MCP shim surface ABI changed; bump agentchat_brand::SHIM_EPOCH and update this pinned hash"
+        );
     }
 }

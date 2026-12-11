@@ -579,6 +579,7 @@ async fn stop_nudge_fires_once_for_pull_floor_and_never_during_active_lease() {
         kind: ClientKind::Hook,
         tty: false,
         endpoint: Some(bob.endpoint.clone()),
+        capabilities: Default::default(),
     };
     let stop_params = HookEventParams {
         harness: "claude".into(),
@@ -806,6 +807,7 @@ async fn end_to_end_two_daemon_live_mcp_round_trip_and_ipc_disconnect_release() 
             popup_token: None,
             tty: false,
             shim: None,
+            client_build: None,
         })
         .unwrap(),
     };
