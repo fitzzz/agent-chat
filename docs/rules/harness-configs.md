@@ -126,3 +126,4 @@ Before merging any change touching harness configs, hooks, connectors, or schema
 3. Verify Rule A6 compliance (`apps/cli/src/**` contains zero forbidden OS tokens even in comments above `#[cfg(test)]`).
 4. Add or update fixtures covering 0-byte, BOM, CRLF, JSONC comments/trailing commas, TOML comments, symlinks, `0600` preservation, and `setup`/`doctor` parity.
 5. Run `mise run docs:build` and `mise run verify` and confirm `AGENTS.md` stays at or under 8,000 bytes.
+6. Whenever shipping or publishing a new installer/alpha build, bump `apps/installer/version.txt` by `+0.001` (`0.100` -> `0.101` -> `0.102`, ...) in the same commit before rebuilding and publishing so `Agent Chat Setup v0.xxx` and `agentchat-install --version` always identify the build.

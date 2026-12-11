@@ -138,13 +138,13 @@ func (m *model) viewHeader(cw int) []string {
 	return []string{line1, r.String()}
 }
 
-// brandLabel is the left end of the header: the mark, the name, and Setup.
+// brandLabel is the left end of the header: the mark, the name, Setup, and the version.
 // A rehearsal says so, so it can never be mistaken for the real thing.
 func (m *model) brandLabel() string {
 	th := m.th
 	s := lipgloss.NewStyle().Foreground(th.violet).Render("◖") +
 		lipgloss.NewStyle().Foreground(th.pink).Render("◗") + " " +
-		th.strong.Render(brandName) + th.dim.Render(" Setup")
+		th.strong.Render(brandName) + th.dim.Render(" Setup "+versionTag)
 	if m.demo {
 		s += " " + lipgloss.NewStyle().Foreground(th.onAccent).Background(th.amber).Bold(true).Render(" demo ")
 	}

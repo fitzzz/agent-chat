@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"flag"
 	"fmt"
 	"os"
@@ -22,7 +23,13 @@ import (
 	"github.com/charmbracelet/x/term"
 )
 
-const version = "0.1.0"
+//go:embed version.txt
+var rawVersion string
+
+var (
+	version    = strings.TrimSpace(rawVersion)
+	versionTag = "v" + version
+)
 
 func main() {
 	var (
@@ -40,7 +47,7 @@ func main() {
 	flag.Parse()
 
 	if *showVer {
-		fmt.Println(brandSelf + " " + version)
+		fmt.Println(brandSelf + " " + versionTag)
 		return
 	}
 
@@ -105,7 +112,7 @@ func usage() {
 	th := newTheme(true)
 	p := func(s string) { lipgloss.Println(s) }
 	p("")
-	p(brandLine(th) + th.mute.Render(" Setup "+version))
+	p(brandLine(th) + th.mute.Render(" Setup "+versionTag))
 	p("")
 	p("  " + th.body.Render("Signs this PC in to "+brandName+" and connects your coding harnesses."))
 	p("  " + th.mute.Render("Nothing is changed until the Apply step."))

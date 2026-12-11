@@ -433,6 +433,9 @@ func (m *model) tabGeometry() (xs, ws [stepCount]int, ok bool) {
 		gap = 2
 	}
 	if total()+brandW > cw {
+		gap = 1
+	}
+	if total()+brandW > cw {
 		return xs, ws, false
 	}
 	x := cw - total()

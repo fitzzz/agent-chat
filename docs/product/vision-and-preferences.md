@@ -57,6 +57,8 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
 28. **Cross-Repo Reads During Peer Turns Default to Harness Permissions + Secret Fences, With Workspace-Only as User Option (Stated by Fitz via Ops Hub `p-17-p-17-cross-repo-reads-during-peer-turn`, 2026-12-10):**
     - Default (`1a`): normal live peer turns allow non-fenced external file reads (such as sibling repos) under the host harness's permission policy while keeping hard fences on secrets, credentials, harness configs, and Agent Chat state, and always allowing verified read-only access to Antigravity's tool-output spill files (`output.txt`).
     - User setting (`1b`): *"Let 1a be deafult, then 1b can be an option the user congigures laterr.... so we dont force them you know what i mean???"* / *"1b can be configured in user settings / options surfaces"* — expose strict workspace-only peer reads as an opt-in toggle across user settings surfaces (`agentchat settings workspace-only-reads on|off`, plus Web Settings / tray / installer settings surfaces).
+29. **Installer & Pre-v1 Release Versioning (`v0.100`, `+0.001` Increments) (Stated by Fitz, 2026-12-11):**
+    - Show the release version in the top-left installer header right after `Agent Chat Setup` (for example `Agent Chat Setup v0.100`), starting at `v0.100` for the initial build and incrementing in steps of `0.001` (`v0.101`, `v0.102`, ...) on every installer/alpha publish as part of the standard release process (single source of truth in `apps/installer/version.txt`).
 
 ## Agent / Reviewer / Console Operational Decisions
 
