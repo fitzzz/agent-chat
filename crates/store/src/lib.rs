@@ -27,6 +27,7 @@
 mod schema;
 
 use core::fmt;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -62,6 +63,8 @@ const META_KEY_CHECK: &str = "key_check";
 const META_AUDIT_HEAD: &str = "audit_head";
 const META_AUDIT_HEAD_MAC: &str = "audit_head_mac";
 const META_AUDIT_KEYED_FROM: &str = "audit_keyed_from";
+pub(crate) const META_LOCAL_SETTINGS_AUTH: &str = "local_settings_auth";
+const LOCAL_SETTING_PREFIX: &str = "enc1:";
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 const MS_PER_DAY: u64 = 86_400 * 1_000;
 
@@ -210,6 +213,78 @@ pub(crate) fn received_share_aad(grant: &str) -> Vec<u8> {
     aad("received_shares", "grant_record", grant)
 }
 
+/// Session- and ID-bound AAD for schema v4 `notes` rows:
+/// `domain || 0 || "notes" || 0 || column || 0 || session || 0 || id`.
+pub(crate) fn note_aad(column: &str, session: &str, id: &str) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(AAD_DOMAIN.len() + 5 + column.len() + session.len() + id.len() + 4);
+    out.extend_from_slice(AAD_DOMAIN);
+    out.push(0);
+    out.extend_from_slice(b"notes");
+    out.push(0);
+    out.extend_from_slice(column.as_bytes());
+    out.push(0);
+    out.extend_from_slice(session.as_bytes());
+    out.push(0);
+    out.extend_from_slice(id.as_bytes());
+    out
+}
+
+pub(crate) fn seal_local_setting_value(
+    at_rest: &AtRest,
+    key: &str,
+    value: &str,
+) -> Result<String, StoreError> {
+    let (ct, nonce) = at_rest.seal(&aad("local_settings", "value", key), value.as_bytes())?;
+    let blob = join_nonce(&nonce, &ct);
+    let mut encoded = String::with_capacity(LOCAL_SETTING_PREFIX.len() + blob.len() * 2);
+    encoded.push_str(LOCAL_SETTING_PREFIX);
+    for b in blob {
+        encoded.push(char::from(HEX[usize::from(b >> 4)]));
+        encoded.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    Ok(encoded)
+}
+
+fn decode_hex(s: &str) -> Result<Vec<u8>, StoreError> {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(StoreError::Integrity(
+            "sealed local setting has odd hex length".into(),
+        ));
+    }
+    let nibble = |b: u8| -> Result<u8, StoreError> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(StoreError::Integrity(
+                "sealed local setting contains invalid hex".into(),
+            )),
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for &[hi, lo] in bytes.as_chunks::<2>().0 {
+        out.push((nibble(hi)? << 4) | nibble(lo)?);
+    }
+    Ok(out)
+}
+
+fn open_local_setting_value(
+    at_rest: &AtRest,
+    key: &str,
+    stored: &str,
+) -> Result<String, StoreError> {
+    let hex_part = stored.strip_prefix(LOCAL_SETTING_PREFIX).ok_or_else(|| {
+        StoreError::Integrity(format!(
+            "local setting `{key}` is not authenticated under StoreKey"
+        ))
+    })?;
+    let blob = decode_hex(hex_part)?;
+    let (nonce, ct) = split_nonce(&blob)?;
+    at_rest.open_string(&aad("local_settings", "value", key), ct, nonce)
+}
+
 /// Plaintext `shared_sessions.action_policy` column token (enum tag only, never prose).
 fn action_policy_token(policy: Option<ActionPolicy>) -> Option<&'static str> {
     policy.map(|p| match p {
@@ -237,14 +312,19 @@ pub(crate) struct AtRest {
 }
 
 impl AtRest {
-    fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
+    pub(crate) fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
         let mut rng = UnwrapErr(SysRng);
         let (ct, nonce) = seal_at_rest(&self.key, aad, plaintext, &mut rng)
             .map_err(|e| StoreError::Integrity(e.to_string()))?;
         Ok((ct, nonce.to_vec()))
     }
 
-    fn open(&self, aad: &[u8], ct: &[u8], nonce: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    pub(crate) fn open(
+        &self,
+        aad: &[u8],
+        ct: &[u8],
+        nonce: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
         let nonce: [u8; 24] = nonce
             .try_into()
             .map_err(|_| StoreError::Integrity("at-rest nonce has wrong length".into()))?;
@@ -283,6 +363,10 @@ struct SqliteInner {
     conn: Mutex<Connection>,
     at_rest: AtRest,
     audit_key: Option<Zeroizing<[u8; 32]>>,
+    /// `PRAGMA data_version` captured after the last full audit-chain verification on this
+    /// connection. Starts `None` on open so the first append verifies the full chain, and
+    /// automatically re-verifies if any external connection modifies the database.
+    audit_verified_data_version: Mutex<Option<i64>>,
 }
 
 /// Durable local SQLite store implementing [`agentchat_ports::Store`].
@@ -354,6 +438,7 @@ impl SqliteStore {
                 key: Zeroizing::new(store_key),
             },
             audit_key,
+            audit_verified_data_version: Mutex::new(None),
         });
         inner.check_or_init_key()?;
         {
@@ -867,15 +952,27 @@ impl SqliteInner {
         attempts: u32,
         next_retry_at: Timestamp,
     ) -> Result<(), StoreError> {
-        // `Acknowledged` is terminal: an in-flight pump pass that finishes after the peer's
-        // `Control::Receipt` already landed must never regress the row back to `Sent`/`Reserved`.
+        // `Acknowledged` is terminal; `Failed` may never regress back to `Reserved`/`Sent`
+        // (an in-flight retry racing a permanent rejection or expiry must not revive a failed row).
         let changed = self
             .lock()
             .execute(
                 "UPDATE outbox
-                 SET state = CASE WHEN state = 'acknowledged' THEN state ELSE ?2 END,
-                     attempts = CASE WHEN state = 'acknowledged' THEN attempts ELSE ?3 END,
-                     next_retry_at = CASE WHEN state = 'acknowledged' THEN next_retry_at ELSE ?4 END
+                 SET state = CASE
+                         WHEN state = 'acknowledged' THEN state
+                         WHEN state = 'failed' AND ?2 IN ('reserved', 'sent') THEN state
+                         ELSE ?2
+                     END,
+                     attempts = CASE
+                         WHEN state = 'acknowledged' THEN attempts
+                         WHEN state = 'failed' AND ?2 IN ('reserved', 'sent') THEN attempts
+                         ELSE ?3
+                     END,
+                     next_retry_at = CASE
+                         WHEN state = 'acknowledged' THEN next_retry_at
+                         WHEN state = 'failed' AND ?2 IN ('reserved', 'sent') THEN next_retry_at
+                         ELSE ?4
+                     END
                  WHERE envelope_id = ?1",
                 params![
                     id.as_str(),
@@ -906,7 +1003,8 @@ impl SqliteInner {
             params![now_sql],
         )
         .map_err(sql_err)?;
-        let out = {
+        type RawOutboxRow = (String, String, String, String, String, i64, i64, i64);
+        let raw_rows: Vec<RawOutboxRow> = {
             let mut stmt = tx
                 .prepare(
                     "SELECT envelope_id, to_participant, to_device, sealed_json, state, attempts,
@@ -930,26 +1028,53 @@ impl SqliteInner {
                     ))
                 })
                 .map_err(sql_err)?;
-            let mut out = Vec::new();
+            let mut collected = Vec::new();
             for row in rows {
-                let (id, participant, device, sealed_json, state, attempts, next, expires) =
-                    row.map_err(sql_err)?;
-                out.push(OutboxRecord {
-                    envelope_id: parse_id(&id, EnvelopeId::parse)?,
-                    to: DeviceAddr {
-                        participant: parse_id(&participant, ParticipantId::parse)?,
-                        device: parse_id(&device, DeviceId::parse)?,
-                    },
-                    sealed: serde_json::from_str(&sealed_json).map_err(json_err)?,
+                collected.push(row.map_err(sql_err)?);
+            }
+            collected
+        };
+        let mut out = Vec::with_capacity(raw_rows.len());
+        let mut corrupt_ids = Vec::new();
+        for (id, participant, device, sealed_json, state, attempts, next, expires) in raw_rows {
+            let parsed: Result<OutboxRecord, StoreError> = (|| {
+                let envelope_id = parse_id(&id, EnvelopeId::parse)?;
+                let to = DeviceAddr {
+                    participant: parse_id(&participant, ParticipantId::parse)?,
+                    device: parse_id(&device, DeviceId::parse)?,
+                };
+                let sealed: SealedEnvelope = serde_json::from_str(&sealed_json).map_err(json_err)?;
+                let header = header_of(&sealed)?;
+                if header.id != envelope_id || header.to != to {
+                    return Err(StoreError::Integrity(
+                        "outbox sealed header does not match stored columns".into(),
+                    ));
+                }
+                Ok(OutboxRecord {
+                    envelope_id,
+                    to,
+                    sealed,
                     state: outbox_state_from_sql(&state)?,
                     attempts: u32::try_from(attempts)
                         .map_err(|_| StoreError::Integrity("attempt counter overflow".into()))?,
                     next_retry_at: ts_from_sql(next)?,
                     expires_at: ts_from_sql(expires)?,
-                });
+                })
+            })();
+            match parsed {
+                Ok(rec) => out.push(rec),
+                Err(_) => corrupt_ids.push(id),
             }
-            out
-        };
+        }
+        // Quarantine corrupt due rows as `failed` so one malformed row never stalls healthy
+        // outbox retries or rolls back the expiry sweep.
+        for bad_id in corrupt_ids {
+            tx.execute(
+                "UPDATE outbox SET state = 'failed', next_retry_at = ?1 WHERE envelope_id = ?2",
+                params![now_sql, bad_id],
+            )
+            .map_err(sql_err)?;
+        }
         tx.commit().map_err(sql_err)?;
         Ok(out)
     }
@@ -1000,6 +1125,52 @@ impl SqliteInner {
             )
             .map_err(sql_err)?;
         Ok(changed > 0)
+    }
+
+    fn inbox_list_pending(&self) -> Result<Vec<(EnvelopeId, SealedEnvelope, Timestamp)>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT envelope_id, sealed_json, received_at
+                 FROM inbox
+                 WHERE processed_at IS NULL
+                 ORDER BY received_at, envelope_id",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, sealed_json, received_at) = row.map_err(sql_err)?;
+            let envelope_id = parse_id(&id, EnvelopeId::parse)?;
+            let sealed: SealedEnvelope = serde_json::from_str(&sealed_json).map_err(json_err)?;
+            let header = header_of(&sealed)?;
+            if header.id != envelope_id {
+                return Err(StoreError::Integrity(
+                    "pending inbox envelope id does not match sealed header".into(),
+                ));
+            }
+            out.push((envelope_id, sealed, ts_from_sql(received_at)?));
+        }
+        Ok(out)
+    }
+
+    fn inbox_is_processed(&self, id: &EnvelopeId) -> Result<Option<bool>, StoreError> {
+        self.lock()
+            .query_row(
+                "SELECT processed_at IS NOT NULL FROM inbox WHERE envelope_id = ?1",
+                params![id.as_str()],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(sql_err)
     }
 
     fn prune(&self, now: Timestamp, policy: &PrunePolicy) -> Result<PruneReport, StoreError> {
@@ -1227,6 +1398,59 @@ impl SqliteInner {
         self.load_grant(&conn, id.as_str())
     }
 
+    fn list_grants(&self) -> Result<Vec<GrantSnapshot>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT id, session, record_ct, record_nonce FROM grants ORDER BY id")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, session, ct, nonce) = row.map_err(sql_err)?;
+            let grant: GrantSnapshot =
+                self.at_rest
+                    .open_json(&aad("grants", "record", &id), &ct, &nonce)?;
+            if grant.id.as_str() != id || grant.session.as_str() != session {
+                return Err(StoreError::Integrity(
+                    "grant row columns do not match sealed record".into(),
+                ));
+            }
+            out.push(grant);
+        }
+        Ok(out)
+    }
+
+    fn set_session_action_policy(
+        &self,
+        session: &SharedSessionId,
+        policy: Option<ActionPolicy>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let mut record = self
+            .load_session(&tx, session)?
+            .ok_or_else(|| StoreError::NotFound(session.to_string()))?;
+        if record.stopped {
+            return Err(StoreError::Integrity(format!(
+                "cannot update action policy for stopped session {session}"
+            )));
+        }
+        record.action_policy = policy;
+        self.save_session(&tx, &record)?;
+        tx.commit().map_err(sql_err)
+    }
+
     fn put_grant(&self, grant: &GrantSnapshot) -> Result<(), StoreError> {
         let conn = self.lock();
         self.save_grant(&conn, grant)
@@ -1302,26 +1526,90 @@ impl SqliteInner {
         Ok(())
     }
 
+    fn read_local_settings_manifest(
+        &self,
+        conn: &Connection,
+    ) -> Result<BTreeMap<String, String>, StoreError> {
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![META_LOCAL_SETTINGS_AUTH],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let blob = blob.ok_or_else(|| {
+            StoreError::Integrity("authenticated local_settings manifest missing".into())
+        })?;
+        let (nonce, ct) = split_nonce(&blob)?;
+        self.at_rest
+            .open_json(&aad("meta", "value", META_LOCAL_SETTINGS_AUTH), ct, nonce)
+    }
+
+    fn write_local_settings_manifest(
+        &self,
+        conn: &Connection,
+        manifest: &BTreeMap<String, String>,
+    ) -> Result<(), StoreError> {
+        let (ct, nonce) = self
+            .at_rest
+            .seal_json(&aad("meta", "value", META_LOCAL_SETTINGS_AUTH), manifest)?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![META_LOCAL_SETTINGS_AUTH, join_nonce(&nonce, &ct)],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
     fn get_local_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
-        self.lock()
+        let conn = self.lock();
+        let manifest = self.read_local_settings_manifest(&conn)?;
+        let stored: Option<String> = conn
             .query_row(
                 "SELECT value FROM local_settings WHERE key = ?1",
                 params![key],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_err)
+            .map_err(sql_err)?;
+        match (manifest.get(key), stored) {
+            (Some(expected), Some(raw)) => {
+                let opened = open_local_setting_value(&self.at_rest, key, &raw)?;
+                if opened != *expected {
+                    return Err(StoreError::Integrity(format!(
+                        "local setting `{key}` disagrees with authenticated manifest"
+                    )));
+                }
+                Ok(Some(opened))
+            }
+            (None, None) => Ok(None),
+            (Some(_), None) => Err(StoreError::Integrity(format!(
+                "local setting `{key}` was deleted without updating manifest"
+            ))),
+            (None, Some(_)) => Err(StoreError::Integrity(format!(
+                "unexpected unauthenticated local setting `{key}`"
+            ))),
+        }
     }
 
     fn put_local_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
-        self.lock()
-            .execute(
-                "INSERT INTO local_settings (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, value],
-            )
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_err)?;
-        Ok(())
+        let mut manifest = self.read_local_settings_manifest(&tx)?;
+        let sealed = seal_local_setting_value(&self.at_rest, key, value)?;
+        tx.execute(
+            "INSERT INTO local_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, sealed],
+        )
+        .map_err(sql_err)?;
+        manifest.insert(key.to_owned(), value.to_owned());
+        self.write_local_settings_manifest(&tx, &manifest)?;
+        tx.commit().map_err(sql_err)
     }
 
     fn list_received_shares(&self) -> Result<Vec<ReceivedShareRecord>, StoreError> {
@@ -1397,7 +1685,7 @@ impl SqliteInner {
         Ok(Some(record))
     }
 
-    fn hold_list(&self) -> Result<Vec<(HoldId, HeldRecord)>, StoreError> {
+    fn hold_list_checked(&self) -> Result<(Vec<(HoldId, HeldRecord)>, u32), StoreError> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare("SELECT id, record_ct, record_nonce FROM holds ORDER BY rowid")
@@ -1412,14 +1700,23 @@ impl SqliteInner {
             })
             .map_err(sql_err)?;
         let mut out = Vec::new();
+        let mut tampered: u32 = 0;
         for row in rows {
             let (id, ct, nonce) = row.map_err(sql_err)?;
-            let record = self
-                .at_rest
-                .open_json(&aad("holds", "record", &id), &ct, &nonce)?;
-            out.push((parse_id(&id, HoldId::parse)?, record));
+            match (
+                parse_id(&id, HoldId::parse),
+                self.at_rest
+                    .open_json::<HeldRecord>(&aad("holds", "record", &id), &ct, &nonce),
+            ) {
+                (Ok(hold_id), Ok(record)) => out.push((hold_id, record)),
+                _ => tampered = tampered.saturating_add(1),
+            }
         }
-        Ok(out)
+        Ok((out, tampered))
+    }
+
+    fn hold_list(&self) -> Result<Vec<(HoldId, HeldRecord)>, StoreError> {
+        self.hold_list_checked().map(|(valid, _)| valid)
     }
 
     fn task_set(
@@ -1488,11 +1785,11 @@ impl SqliteInner {
 
     fn publish_note(&self, note: &SharedNote) -> Result<(), StoreError> {
         let (title_ct, title_nonce) = self.at_rest.seal(
-            &aad("notes", "title", note.id.as_str()),
+            &note_aad("title", note.session.as_str(), note.id.as_str()),
             note.title.as_bytes(),
         )?;
         let (body_ct, body_nonce) = self.at_rest.seal(
-            &aad("notes", "body", note.id.as_str()),
+            &note_aad("body", note.session.as_str(), note.id.as_str()),
             note.body.as_bytes(),
         )?;
         self.lock()
@@ -1542,12 +1839,12 @@ impl SqliteInner {
             let (id, created, title_ct, title_nonce, body_ct, body_nonce) = row.map_err(sql_err)?;
             out.push(SharedNote {
                 title: self.at_rest.open_string(
-                    &aad("notes", "title", &id),
+                    &note_aad("title", session.as_str(), &id),
                     &title_ct,
                     &title_nonce,
                 )?,
                 body: self.at_rest.open_string(
-                    &aad("notes", "body", &id),
+                    &note_aad("body", session.as_str(), &id),
                     &body_ct,
                     &body_nonce,
                 )?,
@@ -1565,6 +1862,20 @@ impl SqliteInner {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_err)?;
+        // Verify full audit chain on first append after open and whenever any external connection
+        // modified the database (`PRAGMA data_version` changed), so altered interior records or
+        // missing interior rows fail closed immediately before new traffic is dispatched.
+        let data_version: i64 = tx
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .map_err(sql_err)?;
+        let needs_full_verify = *self
+            .audit_verified_data_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            != Some(data_version);
+        if needs_full_verify {
+            self.verify_audit_chain_on(&tx, self.audit_key.as_deref())?;
+        }
         let last: Option<(i64, Vec<u8>)> = tx
             .query_row(
                 "SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1",
@@ -1645,13 +1956,25 @@ impl SqliteInner {
             self.write_audit_head_mac(&tx, &tag)?;
         }
         tx.commit().map_err(sql_err)?;
+        *self
+            .audit_verified_data_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(data_version);
         Ok(next)
     }
 
     fn verify_audit_chain(&self, audit_key: Option<&[u8; 32]>) -> Result<u64, StoreError> {
         let conn = self.lock();
+        self.verify_audit_chain_on(&conn, audit_key)
+    }
+
+    fn verify_audit_chain_on(
+        &self,
+        conn: &Connection,
+        audit_key: Option<&[u8; 32]>,
+    ) -> Result<u64, StoreError> {
         let keyed_from = match audit_key {
-            Some(_) => match self.read_audit_keyed_from(&conn) {
+            Some(_) => match self.read_audit_keyed_from(conn) {
                 Ok(Some(0)) => return Err(StoreError::AuditTampered { seq: 1 }),
                 Ok(Some(k)) => k,
                 Ok(None) => 1,
@@ -1698,7 +2021,7 @@ impl SqliteInner {
             });
         }
         let head = self
-            .read_audit_head(&conn)
+            .read_audit_head(conn)
             .map_err(|_| StoreError::AuditTampered {
                 seq: count.saturating_add(1),
             })?;
@@ -1715,7 +2038,7 @@ impl SqliteInner {
             }
         }
         let head_mac = self
-            .read_audit_head_mac(&conn)
+            .read_audit_head_mac(conn)
             .map_err(|_| StoreError::AuditTampered { seq: count.max(1) })?;
         match audit_key {
             Some(key) => match head_mac {
@@ -1748,7 +2071,7 @@ fn grant_ids_for(conn: &Connection, session: &SharedSessionId) -> Result<Vec<Str
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-fn join_nonce(nonce: &[u8], ct: &[u8]) -> Vec<u8> {
+pub(crate) fn join_nonce(nonce: &[u8], ct: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(nonce.len() + ct.len());
     out.extend_from_slice(nonce);
     out.extend_from_slice(ct);
@@ -1816,6 +2139,18 @@ impl Store for SqliteStore {
         now: Timestamp,
     ) -> Result<bool, StoreError> {
         Self::inbox_mark_processed(self, id, now).await
+    }
+
+    async fn inbox_list_pending(
+        &self,
+    ) -> Result<Vec<(EnvelopeId, SealedEnvelope, Timestamp)>, StoreError> {
+        self.run_blocking(SqliteInner::inbox_list_pending).await
+    }
+
+    async fn inbox_is_processed(&self, id: &EnvelopeId) -> Result<Option<bool>, StoreError> {
+        let id = id.clone();
+        self.run_blocking(move |inner| inner.inbox_is_processed(&id))
+            .await
     }
 
     async fn prune(&self, now: Timestamp) -> Result<(), StoreError> {
@@ -1890,6 +2225,10 @@ impl Store for SqliteStore {
         self.run_blocking(move |inner| inner.grant(&id)).await
     }
 
+    async fn list_grants(&self) -> Result<Vec<GrantSnapshot>, StoreError> {
+        self.run_blocking(SqliteInner::list_grants).await
+    }
+
     async fn put_grant(&self, grant: &GrantSnapshot) -> Result<(), StoreError> {
         let grant = grant.clone();
         self.run_blocking(move |inner| inner.put_grant(&grant))
@@ -1909,6 +2248,16 @@ impl Store for SqliteStore {
     ) -> Result<u32, StoreError> {
         let session = session.clone();
         self.run_blocking(move |inner| inner.set_mode(&session, mode))
+            .await
+    }
+
+    async fn set_session_action_policy(
+        &self,
+        session: &SharedSessionId,
+        policy: Option<ActionPolicy>,
+    ) -> Result<(), StoreError> {
+        let session = session.clone();
+        self.run_blocking(move |inner| inner.set_session_action_policy(&session, policy))
             .await
     }
 
@@ -1955,6 +2304,10 @@ impl Store for SqliteStore {
 
     async fn hold_list(&self) -> Result<Vec<(HoldId, HeldRecord)>, StoreError> {
         self.run_blocking(SqliteInner::hold_list).await
+    }
+
+    async fn hold_list_checked(&self) -> Result<(Vec<(HoldId, HeldRecord)>, u32), StoreError> {
+        self.run_blocking(SqliteInner::hold_list_checked).await
     }
 
     async fn task_set(
@@ -2047,6 +2400,7 @@ mod tests {
                 key: Zeroizing::new(key),
             },
             audit_key: None,
+            audit_verified_data_version: Mutex::new(None),
         };
         inner.check_or_init_key().unwrap();
         for r in rows {
@@ -2082,7 +2436,7 @@ mod tests {
 
         let store = SqliteStore::open(&path, key).unwrap();
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(SCHEMA_VERSION, 4);
         let migrated = store.list_received_shares().await.unwrap();
         assert_eq!(migrated, legacy, "every v2 row survives the table swap");
 

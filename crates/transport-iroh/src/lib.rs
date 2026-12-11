@@ -30,13 +30,23 @@ use iroh::endpoint::{
     AfterHandshakeOutcome, Connection, EndpointHooks, RecvStream, SendStream, VarInt, presets,
 };
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey, TransportAddr};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 /// The single transport ACK byte written after durable local acceptance.
 pub const TRANSPORT_ACK: u8 = 0x06;
 /// Default frame ceiling (`policy::Limits::max_envelope_bytes`, docs/rules/limits.md).
 pub const DEFAULT_MAX_ENVELOPE_BYTES: u32 = 262_144;
+/// Server presence candidate ceiling (`apps/server/src/domain/limits.rs::MAX_DIRECT_CANDIDATES`).
+pub const MAX_DIRECT_CANDIDATES: usize = 16;
+/// Default bounded incoming delivery channel capacity.
+pub const DEFAULT_INCOMING_CAPACITY: usize = 128;
+/// Default aggregate concurrent inbound QUIC stream limit.
+pub const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 128;
+/// Default per-peer concurrent inbound QUIC stream limit.
+pub const DEFAULT_MAX_STREAMS_PER_PEER: usize = 16;
+/// Default freshness window for directory-supplied LAN peer candidates.
+pub const DEFAULT_ROUTE_TTL: Duration = Duration::from_secs(300);
 /// QUIC application close / stream stop code for unallowlisted or misbehaving peers.
 const REJECT_CODE: u32 = 0x4143; // "AC"
 
@@ -77,6 +87,14 @@ impl PeerAllowlist {
             .unwrap_or_else(|e| e.into_inner())
             .contains(transport_pubkey)
     }
+
+    /// Removes every transport key from the allowlist.
+    pub fn clear(&self) {
+        self.allowed
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
 }
 
 /// Tunables for [`IrohLink::bind_with`].
@@ -91,6 +109,14 @@ pub struct IrohLinkConfig {
     pub ack_timeout: Duration,
     /// Per-frame read deadline (slow-loris guard).
     pub read_timeout: Duration,
+    /// Freshness TTL for directory-supplied peer candidate routes before failing over to relay.
+    pub route_ttl: Duration,
+    /// Bounded incoming channel capacity for envelopes awaiting engine acceptance.
+    pub incoming_capacity: usize,
+    /// Maximum aggregate concurrent inbound QUIC streams across all peers.
+    pub max_concurrent_streams: usize,
+    /// Maximum concurrent inbound QUIC streams from any single admitted peer.
+    pub max_streams_per_peer: usize,
 }
 
 impl Default for IrohLinkConfig {
@@ -100,6 +126,10 @@ impl Default for IrohLinkConfig {
             max_envelope_bytes: DEFAULT_MAX_ENVELOPE_BYTES,
             ack_timeout: Duration::from_secs(30),
             read_timeout: Duration::from_secs(10),
+            route_ttl: DEFAULT_ROUTE_TTL,
+            incoming_capacity: DEFAULT_INCOMING_CAPACITY,
+            max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
+            max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
         }
     }
 }
@@ -133,6 +163,7 @@ impl EndpointHooks for AllowlistHook {
 struct PeerRoute {
     key: PublicKey,
     candidates: Vec<SocketAddr>,
+    updated_at: tokio::time::Instant,
 }
 
 struct Shared {
@@ -140,18 +171,26 @@ struct Shared {
     lookup: MemoryLookup,
     allowlist: PeerAllowlist,
     cfg: IrohLinkConfig,
+    /// Active directory candidate routes per peer device (bounded by `cfg.route_ttl`).
     routes: RwLock<HashMap<DeviceAddr, PeerRoute>>,
+    /// Authoritative device-to-transport-key allowlist ownership, maintained independently of
+    /// whether candidates are currently present so key rotation and revocation never orphan keys.
+    peer_keys: RwLock<HashMap<DeviceAddr, PublicKey>>,
     pool: Mutex<HashMap<PublicKey, Connection>>,
+    /// Active inbound connections per remote transport key so revocation closes them immediately.
+    active_conns: Mutex<HashMap<PublicKey, Vec<Connection>>>,
     pending_acks: Mutex<HashMap<u64, oneshot::Sender<()>>>,
     next_cursor: AtomicU64,
-    incoming_tx: mpsc::UnboundedSender<Incoming>,
+    incoming_tx: mpsc::Sender<Incoming>,
+    global_streams: Arc<Semaphore>,
+    peer_streams: Mutex<HashMap<PublicKey, Arc<Semaphore>>>,
     shutdown: watch::Sender<bool>,
 }
 
 /// Direct office-LAN [`Link`] over iroh QUIC with relays disabled.
 pub struct IrohLink {
     shared: Arc<Shared>,
-    incoming_rx: Arc<AsyncMutex<Option<mpsc::UnboundedReceiver<Incoming>>>>,
+    incoming_rx: Arc<AsyncMutex<Option<mpsc::Receiver<Incoming>>>>,
     accept_task: JoinHandle<()>,
 }
 
@@ -215,7 +254,9 @@ impl IrohLink {
                 .bind()
                 .await
                 .map_err(io_err)?;
-            let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+            let incoming_cap = cfg.incoming_capacity.max(1);
+            let max_global = cfg.max_concurrent_streams.max(1);
+            let (incoming_tx, incoming_rx) = mpsc::channel(incoming_cap);
             let (shutdown, _) = watch::channel(false);
             let shared = Arc::new(Shared {
                 endpoint,
@@ -223,10 +264,14 @@ impl IrohLink {
                 allowlist,
                 cfg,
                 routes: RwLock::new(HashMap::new()),
+                peer_keys: RwLock::new(HashMap::new()),
                 pool: Mutex::new(HashMap::new()),
+                active_conns: Mutex::new(HashMap::new()),
                 pending_acks: Mutex::new(HashMap::new()),
                 next_cursor: AtomicU64::new(0),
                 incoming_tx,
+                global_streams: Arc::new(Semaphore::new(max_global)),
+                peer_streams: Mutex::new(HashMap::new()),
                 shutdown,
             });
             let accept_task = tokio::spawn(accept_loop(Arc::clone(&shared)));
@@ -250,25 +295,15 @@ impl IrohLink {
         self.shared.endpoint.bound_sockets()
     }
 
-    /// Direct-address candidates suitable for presence publishing (`ip:port` strings).
+    /// Direct-address candidates suitable for presence publishing (`ip:port` strings),
+    /// deduplicated, deterministically ranked, and capped to [`MAX_DIRECT_CANDIDATES`].
     #[must_use]
     pub fn local_candidates(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .shared
-            .endpoint
-            .addr()
-            .ip_addrs()
-            .map(ToString::to_string)
-            .collect();
-        if out.is_empty() {
-            out = self
-                .bound_sockets()
-                .into_iter()
-                .filter(|s| !s.ip().is_unspecified())
-                .map(|s| s.to_string())
-                .collect();
+        let mut addrs: Vec<SocketAddr> = self.shared.endpoint.addr().ip_addrs().copied().collect();
+        if addrs.is_empty() {
+            addrs = self.bound_sockets();
         }
-        out
+        rank_and_cap_candidates(addrs)
     }
 
     /// Gracefully closes the endpoint and all connections.
@@ -279,12 +314,17 @@ impl IrohLink {
     }
 
     fn route_for(&self, peer: &DeviceAddr) -> Option<PeerRoute> {
-        self.shared
+        let route = self
+            .shared
             .routes
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(peer)
-            .cloned()
+            .cloned()?;
+        if route.updated_at.elapsed() > self.shared.cfg.route_ttl {
+            return None;
+        }
+        Some(route)
     }
 
     async fn connection(&self, key: PublicKey) -> Result<(Connection, bool), LinkError> {
@@ -337,6 +377,120 @@ impl IrohLink {
     }
 }
 
+/// Deterministically ranks and caps direct-address candidates to [`MAX_DIRECT_CANDIDATES`],
+/// preferring LAN-routable private IPv4/ULA IPv6 over link-local and loopback addresses and
+/// excluding unspecified/multicast addresses.
+#[must_use]
+pub fn rank_and_cap_candidates(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<String> {
+    fn tier(ip: IpAddr) -> u8 {
+        match ip {
+            IpAddr::V4(v4) if v4.is_private() => 0,
+            IpAddr::V6(v6) if (v6.segments()[0] & 0xfe00) == 0xfc00 => 1, // ULA fc00::/7
+            IpAddr::V4(v4) if !v4.is_link_local() && !v4.is_loopback() => 2,
+            IpAddr::V6(v6)
+                if (v6.segments()[0] & 0xffc0) != 0xfe80 && !v6.is_loopback() =>
+            {
+                3
+            }
+            IpAddr::V4(v4) if v4.is_link_local() => 4,
+            IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => 5,
+            IpAddr::V4(_) => 6,
+            IpAddr::V6(_) => 7,
+        }
+    }
+
+    let mut ranked: Vec<(u8, String)> = addrs
+        .into_iter()
+        .filter(|s| !s.ip().is_unspecified() && !s.ip().is_multicast())
+        .map(|s| (tier(s.ip()), s.to_string()))
+        .collect();
+    ranked.sort();
+    ranked.dedup();
+    ranked
+        .into_iter()
+        .take(MAX_DIRECT_CANDIDATES)
+        .map(|(_, s)| s)
+        .collect()
+}
+
+impl Shared {
+    fn key_is_still_owned(&self, key: PublicKey) -> bool {
+        let in_peer_keys = self
+            .peer_keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|&k| k == key);
+        if in_peer_keys {
+            return true;
+        }
+        self.routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|r| r.key == key)
+    }
+
+    fn close_connections_for_key(&self, key: PublicKey, reason: &'static [u8]) {
+        if let Some(conn) = self
+            .pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+        {
+            conn.close(VarInt::from_u32(REJECT_CODE), reason);
+        }
+        if let Some(conns) = self
+            .active_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+        {
+            for conn in conns {
+                conn.close(VarInt::from_u32(REJECT_CODE), reason);
+            }
+        }
+        self.peer_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
+    fn revoke_key_if_unowned(&self, key: PublicKey, reason: &'static [u8]) {
+        if !self.key_is_still_owned(key) {
+            self.allowlist.revoke(key.as_bytes());
+            self.lookup.remove_endpoint_info(key);
+            self.close_connections_for_key(key, reason);
+        }
+    }
+
+    fn register_active_conn(&self, peer: PublicKey, conn: &Connection) {
+        let mut map = self.active_conns.lock().unwrap_or_else(|e| e.into_inner());
+        let list = map.entry(peer).or_default();
+        list.retain(|c| c.close_reason().is_none());
+        list.push(conn.clone());
+    }
+
+    fn prune_active_conns(&self, peer: PublicKey) {
+        let mut map = self.active_conns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = map.get_mut(&peer) {
+            list.retain(|c| c.close_reason().is_none());
+            if list.is_empty() {
+                map.remove(&peer);
+            }
+        }
+    }
+
+    fn peer_semaphore(&self, peer: PublicKey) -> Arc<Semaphore> {
+        let limit = self.cfg.max_streams_per_peer.max(1);
+        let mut map = self.peer_streams.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(peer)
+                .or_insert_with(|| Arc::new(Semaphore::new(limit))),
+        )
+    }
+}
+
 fn frame(envelope: &SealedEnvelope, max: u32) -> Result<Vec<u8>, LinkError> {
     let body = serde_json::to_vec(envelope).map_err(io_err)?;
     let len = u32::try_from(body.len()).map_err(|_| LinkError::Rejected(ReasonCode::TooLarge))?;
@@ -364,16 +518,17 @@ async fn accept_loop(shared: Arc<Shared>) {
 
 async fn serve_connection(shared: Arc<Shared>, conn: Connection) {
     let peer = conn.remote_id();
+    shared.register_active_conn(peer, &conn);
     let mut shutdown = shared.shutdown.subscribe();
     loop {
         if *shutdown.borrow() {
             conn.close(VarInt::from_u32(0), b"closing");
-            return;
+            break;
         }
         // Re-checked before EVERY stream so revocation is immediate and no bytes are read.
         if !shared.allowlist.contains(peer.as_bytes()) {
             conn.close(VarInt::from_u32(REJECT_CODE), b"peer not allowlisted");
-            return;
+            break;
         }
         let accepted = {
             let accept = core::pin::pin!(conn.accept_bi());
@@ -382,24 +537,39 @@ async fn serve_connection(shared: Arc<Shared>, conn: Connection) {
                 Either::Left((res, _)) => res,
                 Either::Right((_, _)) => {
                     conn.close(VarInt::from_u32(0), b"closing");
-                    return;
+                    break;
                 }
             }
         };
-        let Ok((send, recv)) = accepted else {
-            return;
+        let Ok((mut send, mut recv)) = accepted else {
+            break;
         };
         if !shared.allowlist.contains(peer.as_bytes()) {
             conn.close(VarInt::from_u32(REJECT_CODE), b"peer not allowlisted");
-            return;
+            break;
         }
+        // Acquire bounded per-peer and global stream permits BEFORE spawning / allocating body.
+        let peer_sem = shared.peer_semaphore(peer);
+        let Ok(peer_permit) = peer_sem.try_acquire_owned() else {
+            let _ = recv.stop(VarInt::from_u32(REJECT_CODE));
+            let _ = send.reset(VarInt::from_u32(REJECT_CODE));
+            continue;
+        };
+        let Ok(global_permit) = Arc::clone(&shared.global_streams).try_acquire_owned() else {
+            drop(peer_permit);
+            let _ = recv.stop(VarInt::from_u32(REJECT_CODE));
+            let _ = send.reset(VarInt::from_u32(REJECT_CODE));
+            continue;
+        };
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
+            let _permits = (peer_permit, global_permit);
             if let Err(err) = serve_stream(&shared, peer, send, recv).await {
                 tracing::debug!(error = %err, "lan stream dropped");
             }
         });
     }
+    shared.prune_active_conns(peer);
 }
 
 async fn serve_stream(
@@ -434,13 +604,22 @@ async fn serve_stream(
         return Err(LinkError::Io("malformed envelope header".into()));
     };
 
-    // A peer whose directory-published transport key is known must match the claimed sender.
+    // A peer whose known transport key is recorded (via allow_peer or directory presence) must
+    // match the authenticated QUIC peer key for the claimed sender.
     let claimed = shared
-        .routes
+        .peer_keys
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&header.from)
-        .map(|r| r.key);
+        .copied()
+        .or_else(|| {
+            shared
+                .routes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&header.from)
+                .map(|r| r.key)
+        });
     if claimed.is_some_and(|k| k != peer) {
         let _ = send.reset(VarInt::from_u32(REJECT_CODE));
         return Err(LinkError::Rejected(ReasonCode::NotAuthorized));
@@ -465,13 +644,20 @@ async fn serve_stream(
         },
         received_via: LinkKind::Direct,
     };
-    if shared.incoming_tx.send(item).is_err() {
+    let enqueue_res =
+        tokio::time::timeout(shared.cfg.ack_timeout, shared.incoming_tx.send(item)).await;
+    if !matches!(enqueue_res, Ok(Ok(()))) {
         shared
             .pending_acks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&cursor);
-        return Err(LinkError::Io("incoming consumer dropped".into()));
+        let _ = send.reset(VarInt::from_u32(REJECT_CODE));
+        return Err(match enqueue_res {
+            Err(_) => LinkError::Timeout,
+            Ok(Err(_)) => LinkError::Io("incoming consumer dropped".into()),
+            Ok(Ok(())) => unreachable!(),
+        });
     }
     let acked = tokio::time::timeout(shared.cfg.ack_timeout, ack_rx).await;
     shared
@@ -551,14 +737,31 @@ impl Link for IrohLink {
 
     fn incoming(&self) -> BoxStream<'static, Incoming> {
         let holder = Arc::clone(&self.incoming_rx);
-        Box::pin(stream::unfold(holder, |holder| async move {
-            let mut guard = holder.lock().await;
-            let item = match guard.as_mut() {
-                Some(rx) => rx.recv().await,
-                None => None,
-            };
-            drop(guard);
-            item.map(|msg| (msg, holder))
+        let shared = Arc::clone(&self.shared);
+        Box::pin(stream::unfold((holder, shared), |(holder, shared)| async move {
+            loop {
+                let item = {
+                    let mut guard = holder.lock().await;
+                    match guard.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => None,
+                    }
+                };
+                match item {
+                    Some(msg) => {
+                        let still_waiting = shared
+                            .pending_acks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains_key(&msg.ack.cursor);
+                        if still_waiting {
+                            return Some((msg, (holder, shared)));
+                        }
+                        // Stream already timed out and reset before being dequeued; drop stale item.
+                    }
+                    None => return None,
+                }
+            }
         }))
     }
 
@@ -599,41 +802,111 @@ impl Link for IrohLink {
         ))
     }
 
-    async fn allow_peer(&self, _peer: &DeviceAddr, transport_key: &[u8]) -> Result<(), LinkError> {
+    async fn allow_peer(&self, peer: &DeviceAddr, transport_key: &[u8]) -> Result<(), LinkError> {
         let key_bytes: [u8; 32] = transport_key
             .try_into()
             .map_err(|_| LinkError::Io("transport key must be 32 bytes".into()))?;
+        let key = PublicKey::from_bytes(&key_bytes).map_err(io_err)?;
         self.shared.allowlist.allow(key_bytes);
+        let previous = self
+            .shared
+            .peer_keys
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer.clone(), key);
+        if let Some(prev_key) = previous
+            && prev_key != key
+        {
+            // Clean up any stale route referencing the rotated-out key for this device.
+            {
+                let mut routes = self
+                    .shared
+                    .routes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if routes.get(peer).is_some_and(|r| r.key == prev_key) {
+                    routes.remove(peer);
+                }
+            }
+            self.shared
+                .revoke_key_if_unowned(prev_key, b"peer transport key rotated");
+        }
         Ok(())
     }
 
     async fn revoke_peer(&self, peer: &DeviceAddr) -> Result<(), LinkError> {
-        let (removed, still_used) = {
+        let removed_route = self
+            .shared
+            .routes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer);
+        let removed_key = self
+            .shared
+            .peer_keys
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer);
+        if let Some(route) = removed_route {
+            self.shared
+                .revoke_key_if_unowned(route.key, b"peer revoked");
+        }
+        if let Some(key) = removed_key {
+            self.shared.revoke_key_if_unowned(key, b"peer revoked");
+        }
+        Ok(())
+    }
+
+    async fn revoke_all_peers(&self) -> Result<(), LinkError> {
+        let mut keys = BTreeSet::new();
+        {
             let mut routes = self
                 .shared
                 .routes
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            let removed = routes.remove(peer);
-            let still_used = removed
-                .as_ref()
-                .is_some_and(|r| routes.values().any(|other| other.key == r.key));
-            (removed, still_used)
-        };
-        if let Some(route) = removed
-            && !still_used
-        {
-            self.shared.allowlist.revoke(route.key.as_bytes());
-            self.shared.lookup.remove_endpoint_info(route.key);
-            if let Some(conn) = self
-                .shared
-                .pool
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&route.key)
-            {
-                conn.close(VarInt::from_u32(REJECT_CODE), b"peer revoked");
+            for (_, r) in routes.drain() {
+                keys.insert(r.key);
             }
+        }
+        {
+            let mut peer_keys = self
+                .shared
+                .peer_keys
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for (_, k) in peer_keys.drain() {
+                keys.insert(k);
+            }
+        }
+        self.shared.allowlist.clear();
+        for key in keys {
+            self.shared.lookup.remove_endpoint_info(key);
+            self.shared
+                .close_connections_for_key(key, b"signed out");
+        }
+        // Also close any remaining pooled/active connections that were admitted directly via PeerAllowlist.
+        let extra_pool: Vec<Connection> = self
+            .shared
+            .pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        for conn in extra_pool {
+            conn.close(VarInt::from_u32(REJECT_CODE), b"signed out");
+        }
+        let extra_active: Vec<Connection> = self
+            .shared
+            .active_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .flat_map(|(_, v)| v)
+            .collect();
+        for conn in extra_active {
+            conn.close(VarInt::from_u32(REJECT_CODE), b"signed out");
         }
         Ok(())
     }
@@ -652,12 +925,25 @@ impl Link for IrohLink {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(peer);
             if let Some(route) = removed {
-                self.shared.lookup.remove_endpoint_info(route.key);
-                self.shared
-                    .pool
-                    .lock()
+                let still_routed = self
+                    .shared
+                    .routes
+                    .read()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&route.key);
+                    .values()
+                    .any(|r| r.key == route.key);
+                if !still_routed {
+                    self.shared.lookup.remove_endpoint_info(route.key);
+                    if let Some(conn) = self
+                        .shared
+                        .pool
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&route.key)
+                    {
+                        conn.close(VarInt::from_u32(REJECT_CODE), b"peer candidates removed");
+                    }
+                }
             }
             return Ok(());
         };
@@ -685,17 +971,24 @@ impl Link for IrohLink {
                 PeerRoute {
                     key,
                     candidates: addrs,
+                    updated_at: tokio::time::Instant::now(),
                 },
             );
         if let Some(prev) = previous
             && prev.key != key
         {
             self.shared.lookup.remove_endpoint_info(prev.key);
-            self.shared
+            if let Some(conn) = self
+                .shared
                 .pool
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&prev.key);
+                .remove(&prev.key)
+            {
+                conn.close(VarInt::from_u32(REJECT_CODE), b"peer transport key rotated");
+            }
+            self.shared
+                .revoke_key_if_unowned(prev.key, b"peer transport key rotated");
         }
         Ok(())
     }

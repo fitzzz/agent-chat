@@ -692,3 +692,195 @@ async fn contiguous_ack_watermark_nack_retry_changed_notices_and_sign_out_livene
     );
     bob.stop_relay();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_change_clears_credentials_and_isolates_mailbox_acks() {
+    // TC-11 & TC-15: switching servers clears prior credentials immediately, and a late ACK token
+    // from server A cannot advance server B's resume floor or delete server B's mailbox row.
+    let server_a = FakeServer::start().await;
+    let server_b = FakeServer::start().await;
+
+    let (alice_a, alice_a_addr) = enrolled(&server_a, 41, 41);
+    let (bob, bob_a_addr) = enrolled(&server_a, 42, 42);
+    let bob_link = bob.relay_link();
+    let mut bob_in = bob_link.incoming();
+    eventually("bob on server A WS", || bob.relay_mode() == RelayMode::WebSocket).await;
+
+    // Leave one unacknowledged delivery from server A.
+    let ea = envelope(101, &alice_a_addr, &bob_a_addr);
+    alice_a.relay_link().send(&bob_a_addr, &ea).await.unwrap();
+    let got_a = next(&mut bob_in).await;
+    assert_eq!(got_a.envelope, ea);
+
+    // Switch bob to server B: prior credentials must be cleared immediately.
+    bob.reconfigure_url(&server_b.origin, true).unwrap();
+    assert!(bob.bearer_token().is_none());
+    assert!(bob.device_id().is_none());
+    assert_eq!(
+        bob.find_participants("x").await.unwrap_err(),
+        DirectoryError::Unauthorized
+    );
+
+    // Now enroll bob on server B and deliver a fresh envelope at cursor 1.
+    let (alice_b, alice_b_addr) = enrolled(&server_b, 43, 43);
+    let bob_b_addr = device_addr(44);
+    let bob_b_keys = device_keys(44);
+    let bob_b_tok = server_b.enroll(&bob_b_addr, &bob_b_keys);
+    bob.set_credentials(bob_b_addr.device.clone(), Zeroizing::new(bob_b_tok));
+    bob.set_relay_prover(Arc::new(bob_b_keys));
+    eventually("bob on server B WS", || bob.relay_mode() == RelayMode::WebSocket).await;
+
+    let eb = envelope(102, &alice_b_addr, &bob_b_addr);
+    alice_b.relay_link().send(&bob_b_addr, &eb).await.unwrap();
+    let got_b = next(&mut bob_in).await;
+    assert_eq!(got_b.envelope, eb);
+    assert_eq!(server_b.mailbox_len(), 1);
+
+    // Late ACK using server A's token (same cursor 1, different envelope_id) must be a no-op on B!
+    bob_link.ack(got_a.ack).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        server_b.mailbox_len(),
+        1,
+        "stale server A ACK must not delete server B's row"
+    );
+
+    // Real ACK for server B deletes B's row cleanly.
+    bob_link.ack(got_b.ack).await.unwrap();
+    eventually("server B mailbox drained", || server_b.mailbox_len() == 0).await;
+    bob.stop_relay();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_device_login_is_side_effect_free_and_late_liveness_and_stop_relay_are_accurate() {
+    // TC-12, TC-17 & TC-63
+    let cfg_dbg = format!(
+        "{:?}",
+        ServerClientConfig {
+            base_url: "https://chat.test".into(),
+            device_id: None,
+            bearer_token: Some(Zeroizing::new("secret-bearer-sentinel-99".into())),
+            allow_insecure_http: false,
+        }
+    );
+    assert!(!cfg_dbg.contains("secret-bearer-sentinel-99"));
+    assert!(cfg_dbg.contains("[REDACTED]"));
+
+    let server = FakeServer::start().await;
+    let c = client(&server);
+    let keys = device_keys(50);
+    let start = c
+        .start_device_login(&DeviceLoginStartRequest {
+            device_name: "laptop".into(),
+            os: "linux".into(),
+            device_keys: agentchat_crypto::DeviceKeys::public_keys(&keys),
+        })
+        .await
+        .unwrap();
+    // Direct Directory::poll_device_login returns Approved without mutating credentials.
+    let mut approved = None;
+    for _ in 0..5 {
+        match c
+            .poll_device_login(&agentchat_server_contract::DeviceLoginPollRequest {
+                device_code: start.device_code.clone(),
+            })
+            .await
+            .unwrap()
+        {
+            DeviceLoginPollResponse::Approved {
+                device,
+                bearer_token,
+                ..
+            } => {
+                approved = Some((device, bearer_token));
+                break;
+            }
+            DeviceLoginPollResponse::Pending => {}
+            other => panic!("unexpected poll response: {other:?}"),
+        }
+    }
+    let (dev, tok) = approved.expect("expected approved response");
+    assert!(
+        c.bearer_token().is_none(),
+        "Directory::poll_device_login must not install credentials as a side effect"
+    );
+
+    // Now install credentials, start relay BEFORE subscribing to liveness (TC-17).
+    c.set_credentials(dev, Zeroizing::new(tok));
+    c.set_relay_prover(Arc::new(keys));
+    assert!(c.start_relay());
+    eventually("connected on WS", || c.relay_mode() == RelayMode::WebSocket).await;
+
+    let mut late_liveness = c.relay_link().liveness().expect("liveness");
+    let first = tokio::time::timeout(Duration::from_secs(1), late_liveness.next())
+        .await
+        .expect("immediate liveness")
+        .expect("stream open");
+    assert_eq!(first, Reachability::Online);
+
+    // stop_relay must immediately flip mode and is_connected to Disconnected / false.
+    c.stop_relay();
+    assert_eq!(c.relay_mode(), RelayMode::Disconnected);
+    assert!(!c.relay_link().is_connected().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_ws_backlog_beyond_incoming_capacity_does_not_deadlock_outbound_sends() {
+    // TC-20: > INCOMING_CHANNEL_CAPACITY envelopes queued offline must not block outbound WS sends
+    // (such as peer receipts) while the daemon drains incoming serially.
+    let server = FakeServer::start().await;
+    let (alice, alice_addr) = enrolled(&server, 61, 61);
+    let (bob, bob_addr) = enrolled(&server, 62, 62);
+    let total = agentchat_server_client::INCOMING_CHANNEL_CAPACITY + 20;
+
+    for i in 0..total {
+        let mut rand = [0u8; 10];
+        rand[0] = (i & 0xff) as u8;
+        rand[1] = ((i >> 8) & 0xff) as u8;
+        let header = EnvelopeHeader {
+            v: 1,
+            id: EnvelopeId::from_timestamp_and_random(NOW + i as u64, rand),
+            from: alice_addr.clone(),
+            to: bob_addr.clone(),
+            to_kem_key: KemKeyId::from_timestamp_and_random(NOW, [9; 10]),
+            grant: GrantId::from_timestamp_and_random(NOW, [8; 10]),
+            sent_at: Timestamp(NOW),
+            ttl_s: 600,
+            suite: CipherSuite::X25519ChaCha20,
+        };
+        let env = SealedEnvelope {
+            hdr: B64(serde_json::to_vec(&header).unwrap()),
+            enc: B64(vec![1; 32]),
+            ct: B64(vec![2; 64]),
+            sig: B64(vec![3; 64]),
+        };
+        alice.relay_link().send(&bob_addr, &env).await.unwrap();
+    }
+    assert_eq!(server.mailbox_len(), total);
+
+    // Bob connects and starts receiving the full backlog while sending a receipt back over WS.
+    let bob_link = bob.relay_link();
+    let mut bob_in = bob_link.incoming();
+    eventually("bob on WS", || bob.relay_mode() == RelayMode::WebSocket).await;
+
+    // Even before draining the 128-slot channel, Bob can send a receipt over WS promptly!
+    let receipt_env = envelope(250, &bob_addr, &alice_addr);
+    let sent = tokio::time::timeout(
+        Duration::from_secs(2),
+        bob_link.send(&alice_addr, &receipt_env),
+    )
+    .await
+    .expect("WS send must not deadlock behind full incoming queue")
+    .unwrap();
+    assert_eq!(sent, Disposition::QueuedOffline);
+
+    // Drain every single queued envelope and ACK it.
+    let mut received = 0usize;
+    while received < total {
+        let item = next(&mut bob_in).await;
+        bob_link.ack(item.ack).await.unwrap();
+        received += 1;
+    }
+    assert_eq!(received, total);
+    bob.stop_relay();
+}

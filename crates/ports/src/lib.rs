@@ -150,6 +150,12 @@ pub trait Link: Send + Sync {
     async fn revoke_peer(&self, _peer: &DeviceAddr) -> Result<(), LinkError> {
         Ok(())
     }
+
+    /// Revokes every admitted peer's direct route, transport key, and active LAN connections
+    /// (used on sign-out so no authenticated LAN traffic survives after credentials are cleared).
+    async fn revoke_all_peers(&self) -> Result<(), LinkError> {
+        Ok(())
+    }
 }
 
 // --- Endpoints (SessionGraph + ConnectorHost) ---
@@ -298,6 +304,14 @@ pub trait Directory: Send + Sync {
         &self,
         req: &DeviceLoginPollRequest,
     ) -> Result<DeviceLoginPollResponse, DirectoryError>;
+    /// Like [`Directory::poll_device_login`], also returning any server-requested RFC 8628
+    /// `slow_down` / `Retry-After` interval hint (in seconds).
+    async fn poll_device_login_hinted(
+        &self,
+        req: &DeviceLoginPollRequest,
+    ) -> Result<(DeviceLoginPollResponse, Option<u32>), DirectoryError> {
+        self.poll_device_login(req).await.map(|r| (r, None))
+    }
     async fn update_device_keys(&self, req: &UpdateDeviceKeysRequest)
     -> Result<(), DirectoryError>;
     async fn find_participants(
@@ -590,6 +604,20 @@ pub trait Store: Send + Sync {
         Ok(false)
     }
 
+    /// Lists accepted inbox envelopes whose `processed_at` is still `NULL`, ordered by arrival.
+    async fn inbox_list_pending(
+        &self,
+    ) -> Result<Vec<(EnvelopeId, SealedEnvelope, Timestamp)>, StoreError> {
+        Err(StoreError::NotImplemented("inbox_list_pending"))
+    }
+
+    /// Reports whether an accepted inbox row is already processed (`Some(true)`), still pending
+    /// (`Some(false)`), or absent (`None`).
+    async fn inbox_is_processed(&self, id: &EnvelopeId) -> Result<Option<bool>, StoreError> {
+        let _ = id;
+        Ok(None)
+    }
+
     /// Runs periodic SQLite housekeeping (pruning expired processed inbox rows, replay-dedup keys,
     /// terminal outbox rows, and old messages).
     async fn prune(&self, now: Timestamp) -> Result<(), StoreError> {
@@ -654,6 +682,11 @@ pub trait Store: Send + Sync {
             .get_shared_session(session)
             .await?
             .ok_or_else(|| StoreError::NotFound(session.to_string()))?;
+        if record.stopped {
+            return Err(StoreError::Integrity(format!(
+                "cannot update action policy for stopped session {session}"
+            )));
+        }
         record.action_policy = policy;
         self.put_shared_session(&record).await
     }
@@ -671,6 +704,12 @@ pub trait Store: Send + Sync {
     async fn hold_put(&self, id: &HoldId, record: &HeldRecord) -> Result<(), StoreError>;
     async fn hold_take(&self, id: &HoldId) -> Result<Option<HeldRecord>, StoreError>;
     async fn hold_list(&self) -> Result<Vec<(HoldId, HeldRecord)>, StoreError>;
+
+    /// Lists all independently authenticated holds together with the count of damaged/tampered
+    /// rows skipped so one corrupt row never hides valid pending approvals.
+    async fn hold_list_checked(&self) -> Result<(Vec<(HoldId, HeldRecord)>, u32), StoreError> {
+        Ok((self.hold_list().await?, 0))
+    }
 
     async fn task_set(
         &self,

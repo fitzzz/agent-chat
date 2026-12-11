@@ -186,6 +186,48 @@ pub const fn method_allowed(client: ClientKind, method: IpcMethod, is_tty: bool)
     }
 }
 
+/// Pure Law L6 + L9 listener-kind capability check: `Hook` clients are doorbell-only and may
+/// only open `ListenerKind::HookRewake` (never `ToolResult` peer-content delivery).
+#[must_use]
+pub const fn wait_listener_allowed(client: ClientKind, kind: ListenerKind) -> bool {
+    match client {
+        ClientKind::McpShim => true,
+        ClientKind::Hook => matches!(kind, ListenerKind::HookRewake),
+        ClientKind::Cli | ClientKind::Shell | ClientKind::View | ClientKind::Popup => false,
+    }
+}
+
+/// Redacts `#fragment` secrets and sensitive query parameters from share/connect URLs for `Debug`.
+fn redact_url_for_debug(url: &str) -> String {
+    match url.find(['?', '#']) {
+        Some(idx) => {
+            let suffix = if url[idx..].contains('#') {
+                "#[REDACTED]"
+            } else {
+                "?[REDACTED]"
+            };
+            format!("{}{suffix}", &url[..idx])
+        }
+        None => url.to_owned(),
+    }
+}
+
+/// Rejects explicit `null` or blank strings when a caller supplies `peer`, while allowing the
+/// field to be omitted (`#[serde(default)]` -> `None`) for intentional current-session close.
+fn deserialize_nonblank_peer<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(serde::de::Error::custom(
+            "peer selector cannot be empty or blank; omit `peer` to close the current session",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// Allowlisted environment markers captured by `agentchat-mcp` for `SessionGraph` binding.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ShimContext {
@@ -233,7 +275,7 @@ pub struct JsonRpcNotification {
     pub params: serde_json::Value,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct HelloParams {
     pub client: ClientKind,
     pub ipc_version: u16,
@@ -246,6 +288,23 @@ pub struct HelloParams {
     pub tty: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shim: Option<ShimContext>,
+}
+
+impl core::fmt::Debug for HelloParams {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HelloParams")
+            .field("client", &self.client)
+            .field("ipc_version", &self.ipc_version)
+            .field("view_contract", &self.view_contract)
+            .field("cookie", &"[REDACTED]")
+            .field(
+                "popup_token",
+                &self.popup_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("tty", &self.tty)
+            .field("shim", &self.shim)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -335,7 +394,7 @@ pub struct ShareSessionParams {
     pub ttl_s: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ShareSessionResult {
     pub session: SharedSessionId,
     pub share_url: String,
@@ -345,6 +404,19 @@ pub struct ShareSessionResult {
     pub wake: WakePath,
     #[serde(default)]
     pub has_active_interest: bool,
+}
+
+impl core::fmt::Debug for ShareSessionResult {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ShareSessionResult")
+            .field("session", &self.session)
+            .field("share_url", &redact_url_for_debug(&self.share_url))
+            .field("mode", &self.mode)
+            .field("wakes_by_itself", &self.wakes_by_itself)
+            .field("wake", &self.wake)
+            .field("has_active_interest", &self.has_active_interest)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -573,9 +645,17 @@ pub struct AckParams {
 
 // --- Management / Human Surface / Hook Params ---
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ShareOpenParams {
     pub url: String,
+}
+
+impl core::fmt::Debug for ShareOpenParams {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ShareOpenParams")
+            .field("url", &redact_url_for_debug(&self.url))
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -609,9 +689,17 @@ pub struct PluginTrustParams {
 
 /// `connect` MCP tool / `mcp.connect`: opens a share link AND pairs this session back so both
 /// sides can start conversations over one grant. ZERO caller-session args (Law L9).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ConnectParams {
     pub url: String,
+}
+
+impl core::fmt::Debug for ConnectParams {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConnectParams")
+            .field("url", &redact_url_for_debug(&self.url))
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -632,19 +720,29 @@ pub struct ConnectResult {
 
 /// `close_session` MCP tool params — ZERO caller-session args (Law L9).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
 pub struct CloseSessionParams {
     /// Optional peer name, computer name, or shared session title to close/disconnect.
     /// Omit to close all active shares and connections for this session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nonblank_peer"
+    )]
     pub peer: Option<String>,
 }
 
 /// IPC params for `mcp.close_session` — ZERO caller-session args (Law L9).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
 pub struct CloseParams {
     /// Optional peer name, computer name, session title, share ID, or session ID to close.
     /// Omit to close active shares and connections for the calling session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nonblank_peer"
+    )]
     pub peer: Option<String>,
     /// Close every active share and peer connection on this computer (CLI / human surfaces only;
     /// refused for MCP agents under Law L9).
@@ -1043,5 +1141,93 @@ mod tests {
         assert_eq!(item.source, PeerOrigin::Peer);
         assert_eq!(item.from_device, None);
         assert_eq!(item.item_kind, None);
+    }
+
+    #[test]
+    fn close_params_reject_unknown_fields_blank_and_explicit_null_while_allowing_empty_object() {
+        // TC-39: empty object closes current session; malformed selectors must fail.
+        let empty_mcp: CloseSessionParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty_mcp.peer, None);
+        let empty_ipc: CloseParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty_ipc.peer, None);
+        assert!(!empty_ipc.all);
+
+        let named: CloseSessionParams = serde_json::from_str(r#"{"peer":" alice "}"#).unwrap();
+        assert_eq!(named.peer.as_deref(), Some("alice"));
+
+        for bad in [
+            r#"{"target":"alice"}"#,
+            r#"{"peer":""}"#,
+            r#"{"peer":"   "}"#,
+            r#"{"peer":null}"#,
+            r#"{"peer":"alice","extra":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CloseSessionParams>(bad).is_err(),
+                "CloseSessionParams should reject `{bad}`"
+            );
+            assert!(
+                serde_json::from_str::<CloseParams>(bad).is_err(),
+                "CloseParams should reject `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_redacts_ipc_credentials_and_share_url_fragments() {
+        // TC-63
+        let hello = HelloParams {
+            client: ClientKind::Popup,
+            ipc_version: IPC_VERSION,
+            view_contract: Some(1),
+            cookie: "ipc_cookie_secret_sentinel".into(),
+            popup_token: Some("popup_token_secret_sentinel".into()),
+            tty: false,
+            shim: None,
+        };
+        let h_dbg = format!("{hello:?}");
+        let h_pretty = format!("{hello:#?}");
+        assert!(!h_dbg.contains("ipc_cookie_secret_sentinel"));
+        assert!(!h_pretty.contains("ipc_cookie_secret_sentinel"));
+        assert!(!h_dbg.contains("popup_token_secret_sentinel"));
+        assert!(h_dbg.contains("[REDACTED]"));
+
+        let secret_url = "https://chat.test/s/sh_01?tok=qs_secret#k_fragment_secret";
+        let open = ShareOpenParams {
+            url: secret_url.into(),
+        };
+        let connect = ConnectParams {
+            url: secret_url.into(),
+        };
+        let res = ShareSessionResult {
+            session: SharedSessionId::from_timestamp_and_random(1, [5; 10]),
+            share_url: secret_url.into(),
+            mode: AnsweringMode::LiveReadOnly,
+            wakes_by_itself: true,
+            wake: WakePath::Listening,
+            has_active_interest: true,
+        };
+        for dbg in [
+            format!("{open:?}"),
+            format!("{connect:?}"),
+            format!("{res:?}"),
+            format!("{res:#?}"),
+        ] {
+            assert!(!dbg.contains("k_fragment_secret"), "{dbg}");
+            assert!(!dbg.contains("qs_secret"), "{dbg}");
+            assert!(dbg.contains("https://chat.test/s/sh_01"), "{dbg}");
+            assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        }
+    }
+
+    #[test]
+    fn hook_clients_are_restricted_to_hook_rewake_listener_kind() {
+        // TC-37
+        assert!(wait_listener_allowed(ClientKind::Hook, ListenerKind::HookRewake));
+        assert!(!wait_listener_allowed(ClientKind::Hook, ListenerKind::ToolResult));
+        assert!(!wait_listener_allowed(ClientKind::Hook, ListenerKind::Channel));
+        assert!(wait_listener_allowed(ClientKind::McpShim, ListenerKind::ToolResult));
+        assert!(wait_listener_allowed(ClientKind::McpShim, ListenerKind::Channel));
+        assert!(wait_listener_allowed(ClientKind::McpShim, ListenerKind::HookRewake));
     }
 }

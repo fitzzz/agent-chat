@@ -95,7 +95,9 @@ fn pkg_ring(pkg: &Package) -> Option<u64> {
 
 fn matches_prefix_or_exact(name: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|p| {
-        if p.ends_with('-') {
+        if let Some(prefix) = p.strip_suffix('*') {
+            name.starts_with(prefix)
+        } else if p.ends_with('-') {
             name.starts_with(p.as_str())
         } else {
             name == p || name.starts_with(&format!("{p}-")) || name.starts_with(&format!("{p}_"))
@@ -207,12 +209,327 @@ fn eval_or(expr: &str, allowed: &BTreeSet<String>) -> bool {
     allowed.contains(clean)
 }
 
-fn strip_cfg_test_tail(src: &str) -> &str {
-    if let Some(pos) = src.find("#[cfg(test)]") {
-        &src[..pos]
-    } else {
-        src
+/// Removes only `#[cfg(test)]`-gated items (functions, modules, impl blocks, statements),
+/// preserving all production code that follows an earlier test-only helper (TC-48).
+fn strip_cfg_test_items(src: &str) -> String {
+    // Use comment/string-stripped mirror of equal byte length? Since `strip_comments_and_strings`
+    // may shorten escape sequences, scan directly with lightweight comment/string skipping.
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    let advance_non_code = |mut idx: usize| -> Option<usize> {
+        let b = bytes[idx];
+        // Line comment
+        if b == b'/' && bytes.get(idx + 1) == Some(&b'/') {
+            idx += 2;
+            while idx < len && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            return Some(idx);
+        }
+        // Block comment
+        if b == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            idx += 2;
+            while idx < len && depth > 0 {
+                if bytes[idx] == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+                    depth += 1;
+                    idx += 2;
+                } else if bytes[idx] == b'*' && bytes.get(idx + 1) == Some(&b'/') {
+                    depth -= 1;
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            return Some(idx);
+        }
+        // Raw string literal r"..." / br#"..."#
+        let prev_is_ident = idx > 0 && is_ident_byte(bytes[idx - 1]);
+        if !prev_is_ident && (b == b'r' || (b == b'b' && bytes.get(idx + 1) == Some(&b'r'))) {
+            let start_hashes = if b == b'b' { idx + 2 } else { idx + 1 };
+            let mut j = start_hashes;
+            while j < len && bytes[j] == b'#' {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'"') {
+                let hashes = j - start_hashes;
+                idx = j + 1;
+                while idx < len {
+                    if bytes[idx] == b'"' {
+                        let mut k = 0usize;
+                        while k < hashes && bytes.get(idx + 1 + k) == Some(&b'#') {
+                            k += 1;
+                        }
+                        if k == hashes {
+                            return Some(idx + 1 + hashes);
+                        }
+                    }
+                    idx += 1;
+                }
+                return Some(len);
+            }
+        }
+        // Normal or byte string literal
+        if b == b'"' || (!prev_is_ident && b == b'b' && bytes.get(idx + 1) == Some(&b'"')) {
+            idx += if b == b'b' { 2 } else { 1 };
+            while idx < len {
+                if bytes[idx] == b'\\' {
+                    idx = (idx + 2).min(len);
+                    continue;
+                }
+                let ch = bytes[idx];
+                idx += 1;
+                if ch == b'"' {
+                    break;
+                }
+            }
+            return Some(idx);
+        }
+        // Char literal (not lifetime)
+        if b == b'\'' {
+            if bytes.get(idx + 1) == Some(&b'\\') {
+                let mut j = idx + 2;
+                while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'\'') {
+                    return Some(j + 1);
+                }
+            } else if let Some(rest) = src.get(idx + 1..) {
+                let mut chars = rest.chars();
+                if let Some(first) = chars.next()
+                    && first != '\''
+                    && first != '\n'
+                    && chars.next() == Some('\'')
+                {
+                    return Some(idx + 1 + first.len_utf8() + 1);
+                }
+            }
+        }
+        None
+    };
+
+    while i < len {
+        // Copy comments and strings verbatim (so `#[cfg(test)]` inside a comment/string never triggers).
+        if let Some(next_i) = advance_non_code(i) {
+            out.push_str(&src[i..next_i]);
+            i = next_i;
+            continue;
+        }
+        if bytes[i..].starts_with(b"#[cfg(test)]") {
+            let mut j = i + b"#[cfg(test)]".len();
+            // Skip whitespace, comments, and stacked attributes before the gated item.
+            while j < len {
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len
+                    && let Some(next_j) = advance_non_code(j)
+                {
+                    j = next_j;
+                    continue;
+                }
+                if bytes[j..].starts_with(b"#[") {
+                    let mut adepth = 0usize;
+                    while j < len {
+                        if let Some(next_j) = advance_non_code(j) {
+                            j = next_j;
+                            continue;
+                        }
+                        match bytes[j] {
+                            b'[' => adepth += 1,
+                            b']' => {
+                                adepth = adepth.saturating_sub(1);
+                                j += 1;
+                                if adepth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            // Skip through the gated item's balanced `{ ... }` body or terminating `;`.
+            let mut brace_depth = 0usize;
+            let mut saw_brace = false;
+            while j < len {
+                if let Some(next_j) = advance_non_code(j) {
+                    j = next_j;
+                    continue;
+                }
+                match bytes[j] {
+                    b'{' => {
+                        brace_depth += 1;
+                        saw_brace = true;
+                    }
+                    b'}' => {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        if saw_brace && brace_depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    b';' if !saw_brace => {
+                        j += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            out.push('\n');
+            i = j;
+            continue;
+        }
+        if let Some(ch) = src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
     }
+    out
+}
+
+fn check_a2_os_dep(
+    pkg_name: &str,
+    dep_name: &str,
+    dep_target: Option<&str>,
+    dep_features: &[String],
+    leaves: &PlatformLeaves,
+) -> Option<String> {
+    if !leaves.os_crates.iter().any(|c| c == dep_name) {
+        return None;
+    }
+    let is_daemon = leaves.daemon_apps.iter().any(|a| a == pkg_name);
+    let is_desktop = leaves.desktop_apps.iter().any(|a| a == pkg_name);
+    if !is_daemon && !is_desktop {
+        return Some(format!(
+            "[A2] `{pkg_name}` is forbidden from depending on OS platform crate `{dep_name}`"
+        ));
+    }
+    let expected_os = match dep_name {
+        "agentchat-platform-linux" => "target_os = \"linux\"",
+        "agentchat-platform-macos" => "target_os = \"macos\"",
+        "agentchat-platform-windows" => "target_os = \"windows\"",
+        _ => "",
+    };
+    if !expected_os.is_empty() && !dep_target.is_some_and(|t| t.contains(expected_os)) {
+        return Some(format!(
+            "[A2] `{pkg_name}` depends on `{dep_name}` without target predicate `{expected_os}` (got {dep_target:?})"
+        ));
+    }
+    let expected_feature = if is_daemon { "daemon" } else { "desktop" };
+    if !dep_features.iter().any(|f| f == expected_feature) {
+        return Some(format!(
+            "[A2] `{pkg_name}` depends on `{dep_name}` without required `{expected_feature}` feature"
+        ));
+    }
+    if is_daemon && dep_features.iter().any(|f| f == "desktop") {
+        return Some(format!(
+            "[A2] daemon `{pkg_name}` must not enable `desktop` feature on `{dep_name}`"
+        ));
+    }
+    None
+}
+
+fn check_a11_manifest(pkg_name: &str, raw_toml: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let doc: toml::Value = match toml::from_str(raw_toml) {
+        Ok(v) => v,
+        Err(err) => {
+            violations.push(format!("[A11] `{pkg_name}` Cargo.toml parse error: {err}"));
+            return violations;
+        }
+    };
+    let inherits_lints = doc
+        .get("lints")
+        .and_then(|l| l.get("workspace"))
+        .and_then(toml::Value::as_bool)
+        == Some(true);
+    if !inherits_lints {
+        violations.push(format!(
+            "[A11] `{pkg_name}` must inherit `[lints] workspace = true`"
+        ));
+    }
+    let mut check_dep_table = |section: &str, table: &toml::map::Map<String, toml::Value>| {
+        for (dep_name, spec) in table {
+            let has_local_version = match spec {
+                toml::Value::String(_) => true,
+                toml::Value::Table(t) => t.contains_key("version") && !t.contains_key("path"),
+                _ => false,
+            };
+            if has_local_version {
+                violations.push(format!(
+                    "[A11] `{pkg_name}` declares local version for `{dep_name}` in `[{section}]`; centralize in root [workspace.dependencies]"
+                ));
+            }
+        }
+    };
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(table) = doc.get(section).and_then(toml::Value::as_table) {
+            check_dep_table(section, table);
+        }
+    }
+    if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
+        for (target_cfg, target_val) in targets {
+            if let Some(target_tbl) = target_val.as_table() {
+                for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(table) = target_tbl.get(section).and_then(toml::Value::as_table) {
+                        check_dep_table(&format!("target.{target_cfg}.{section}"), table);
+                    }
+                }
+            }
+        }
+    }
+    violations
+}
+
+fn check_a14_license(
+    pkg_name: &str,
+    pkg_version: &str,
+    license: Option<&str>,
+    license_file: Option<&str>,
+    base_allowed: &BTreeSet<String>,
+    scoped_exceptions: &[ScopedException],
+) -> Option<String> {
+    let mut allowed = base_allowed.clone();
+    for exc in scoped_exceptions {
+        if pkg_name == exc.name {
+            allowed.extend(exc.allow.iter().cloned());
+        }
+    }
+    match license {
+        Some(expr) => {
+            if !check_spdx_expression(expr, &allowed) {
+                return Some(format!(
+                    "[A14] crate `{pkg_name}` ({pkg_version}) has non-allowlisted license `{expr}`"
+                ));
+            }
+        }
+        None => {
+            if let Some(lf) = license_file {
+                if !allowed.contains("LICENSE-FILE") {
+                    return Some(format!(
+                        "[A14] crate `{pkg_name}` ({pkg_version}) relies on unchecked license-file `{lf}` without SPDX expression or reviewed exception"
+                    ));
+                }
+            } else {
+                return Some(format!(
+                    "[A14] crate `{pkg_name}` ({pkg_version}) has no license metadata"
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -485,8 +802,10 @@ const NO_HIDDEN_TURNS_TOKENS: [&str; 8] = [
 ];
 
 fn no_hidden_turns_violation(content: &str, rel: &str) -> Option<&'static str> {
+    let stripped;
     let body = if rel.ends_with(".rs") {
-        strip_cfg_test_tail(content)
+        stripped = strip_cfg_test_items(content);
+        stripped.as_str()
     } else {
         content
     };
@@ -628,20 +947,21 @@ pub fn run_arch_check(root: &Path) -> Result<()> {
         }
     }
 
-    // Rule A2: Platform leaves
+    // Rule A2: Platform leaves (including target predicate and daemon/desktop feature validation)
     for pkg in ws_by_name.values() {
         for dep in &pkg.dependencies {
             if dep.kind == DependencyKind::Development {
                 continue;
             }
-            if policy.platform_leaves.os_crates.contains(&dep.name)
-                && !policy.platform_leaves.daemon_apps.contains(&pkg.name)
-                && !policy.platform_leaves.desktop_apps.contains(&pkg.name)
-            {
-                violations.push(format!(
-                    "[A2] `{}` is forbidden from depending on OS platform crate `{}`",
-                    pkg.name, dep.name
-                ));
+            let target_str = dep.target.as_ref().map(ToString::to_string);
+            if let Some(v) = check_a2_os_dep(
+                &pkg.name,
+                &dep.name,
+                target_str.as_deref(),
+                &dep.features,
+                &policy.platform_leaves,
+            ) {
+                violations.push(v);
             }
             if dep.name == "agentchat-platform-portable"
                 && !policy
@@ -657,7 +977,8 @@ pub fn run_arch_check(root: &Path) -> Result<()> {
         }
     }
 
-    // Rule A3 & A4: 3-target-triple transitive closure verification (collect active packages for A14)
+    // Rule A3 & A4: 3-target-triple transitive closure verification (collect active packages
+    // including optional features such as server redis/reverb for A14 license & ban audits)
     let mut target_active_packages: BTreeMap<PackageId, Package> = BTreeMap::new();
     for triple in &policy.target_triples {
         let t_meta = MetadataCommand::new()
@@ -673,6 +994,25 @@ pub fn run_arch_check(root: &Path) -> Result<()> {
             t_meta.packages.iter().map(|p| (&p.id, p)).collect();
         let t_ws: BTreeSet<&PackageId> = t_meta.workspace_members.iter().collect();
         for p in &t_meta.packages {
+            target_active_packages
+                .entry(p.id.clone())
+                .or_insert_with(|| p.clone());
+        }
+        // TC-56: also collect all-features packages per target triple so optional server features
+        // (e.g. redis/reverb) are covered by A14 license and banned-crate audits.
+        let t_all_meta = MetadataCommand::new()
+            .manifest_path(root.join("Cargo.toml"))
+            .other_options([
+                "--locked".to_string(),
+                "--all-features".to_string(),
+                "--filter-platform".to_string(),
+                triple.clone(),
+            ])
+            .exec()
+            .with_context(|| {
+                format!("running cargo metadata --locked --all-features --filter-platform {triple}")
+            })?;
+        for p in &t_all_meta.packages {
             target_active_packages
                 .entry(p.id.clone())
                 .or_insert_with(|| p.clone());
@@ -795,7 +1135,9 @@ pub fn run_arch_check(root: &Path) -> Result<()> {
                     | "agentchat-cli"
                     | "agentchat-mcp"
                     | "agentchat-server"
-            );
+            )
+            || policy.platform_leaves.daemon_apps.contains(&pkg.name)
+            || policy.platform_leaves.desktop_apps.contains(&pkg.name);
 
         for file in rs_files {
             let rel = file
@@ -804,7 +1146,7 @@ pub fn run_arch_check(root: &Path) -> Result<()> {
                 .to_string_lossy()
                 .replace('\\', "/");
             let content = fs::read_to_string(&file)?;
-            let prod = strip_cfg_test_tail(&content);
+            let prod = strip_cfg_test_items(&content);
 
             if check_a6 && !policy.source_scan.allowlisted_files.contains(&rel) {
                 for tok in &policy.source_scan.forbidden_tokens {
@@ -837,7 +1179,7 @@ pub fn run_arch_check(root: &Path) -> Result<()> {
             }
             if pkg.name != "agentchat-xtask"
                 && let Some(kind) = link_send_violation(
-                    prod,
+                    &prod,
                     &rel,
                     &policy.call_sites.link_send_file,
                     &policy.call_sites.seal_envelope_file,
@@ -987,15 +1329,10 @@ pub fn run_arch_check(root: &Path) -> Result<()> {
         }
     }
 
-    // Rule A11: Workspace lints check
+    // Rule A11: Workspace lints and centralized workspace.dependencies check (parsed TOML)
     for pkg in ws_by_name.values() {
         let raw_toml = fs::read_to_string(pkg.manifest_path.as_std_path())?;
-        if !raw_toml.contains("[lints]") || !raw_toml.contains("workspace = true") {
-            violations.push(format!(
-                "[A11] `{}` must inherit `[lints] workspace = true`",
-                pkg.name
-            ));
-        }
+        violations.extend(check_a11_manifest(&pkg.name, &raw_toml));
     }
 
     // Rule A13: Tamper-proof arch.toml + deny.toml SHA-256 hash lock in docs/architecture/boundaries.md
@@ -1028,32 +1365,26 @@ pub fn run_arch_check(root: &Path) -> Result<()> {
     }
 
     for pkg in target_active_packages.values() {
+        if policy.bans.banned_workspace_exact.contains(&pkg.name)
+            || matches_prefix_or_exact(&pkg.name, &policy.bans.banned_workspace_prefixes)
+        {
+            violations.push(format!(
+                "[A14] banned dependency `{}` ({}) present in target/all-features graph",
+                pkg.name, pkg.version
+            ));
+        }
         if ws_members.contains(&pkg.id) {
             continue;
         }
-        let mut allowed = base_allowed.clone();
-        for exc in &policy.licenses.scoped_exceptions {
-            if pkg.name == exc.name {
-                allowed.extend(exc.allow.iter().cloned());
-            }
-        }
-        match &pkg.license {
-            Some(expr) => {
-                if !check_spdx_expression(expr, &allowed) {
-                    violations.push(format!(
-                        "[A14] crate `{}` ({}) has non-allowlisted license `{expr}`",
-                        pkg.name, pkg.version
-                    ));
-                }
-            }
-            None => {
-                if pkg.license_file.is_none() {
-                    violations.push(format!(
-                        "[A14] crate `{}` ({}) has no license metadata",
-                        pkg.name, pkg.version
-                    ));
-                }
-            }
+        if let Some(v) = check_a14_license(
+            &pkg.name,
+            &pkg.version.to_string(),
+            pkg.license.as_deref(),
+            pkg.license_file.as_ref().map(|p| p.as_str()),
+            &base_allowed,
+            &policy.licenses.scoped_exceptions,
+        ) {
+            violations.push(v);
         }
     }
 
@@ -1121,11 +1452,12 @@ pub fn run_self_tests() -> Result<()> {
         }
     }
 
-    // Negative prefix ban cases
+    // Negative prefix/wildcard ban cases (TC-51: gtk* covers gtk4/gtk4-sys/gtk4-layer-shell)
     let banned = vec![
         "ksni".to_string(),
         "zbus".to_string(),
         "wayland-".to_string(),
+        "gtk*".to_string(),
         "mcp_agent_mail".to_string(),
         "trufflehog".to_string(),
         "agentapi".to_string(),
@@ -1134,6 +1466,10 @@ pub fn run_self_tests() -> Result<()> {
         "ksni",
         "zbus_macros",
         "wayland-client",
+        "gtk",
+        "gtk4",
+        "gtk4-sys",
+        "gtk4-layer-shell",
         "mcp_agent_mail",
         "trufflehog-core",
         "agentapi",
@@ -1142,16 +1478,90 @@ pub fn run_self_tests() -> Result<()> {
             bail!("self-test failed: `{hit}` must match banned prefix rule");
         }
     }
-    if matches_prefix_or_exact("openssl-probe", &["openssl".to_string()]) {
-        // Exact match check keeps openssl-probe separate from banned_workspace_exact
+    if matches_prefix_or_exact("openssl-probe", &["openssl-sys".to_string()]) {
+        bail!("self-test failed: unrelated openssl-probe should not match openssl-sys");
     }
 
-    // Negative cfg(test) stripping keeps production violations visible
-    let prod = strip_cfg_test_tail(
-        "fn f() { #[cfg(target_os = \"linux\")] {} }\n#[cfg(test)]\nmod tests {}",
+    // TC-48: #[cfg(test)] helper BEFORE production code must not hide later violations!
+    let prod_after_test_helper = strip_cfg_test_items(
+        "#[cfg(test)]\nfn test_only_helper() { let _ = cfg!(unix); }\nfn prod_fn() { #[cfg(target_os = \"linux\")] {} }\n#[cfg(test)]\nmod tests { fn hidden() { std::os::unix(); } }",
     );
-    if !prod.contains("cfg(target_os") {
-        bail!("self-test failed: A6 production scan missed cfg(target_os)");
+    if !prod_after_test_helper.contains("cfg(target_os") {
+        bail!("self-test failed: A6 production scan missed cfg(target_os) after earlier #[cfg(test)] helper");
+    }
+    if prod_after_test_helper.contains("std::os::") {
+        bail!("self-test failed: trailing #[cfg(test)] mod should be stripped");
+    }
+
+    // TC-50: A2 OS platform crate target & feature enforcement
+    let leaves = PlatformLeaves {
+        daemon_apps: vec!["agentchat-daemon".into()],
+        desktop_apps: vec!["agentchat-tray".into()],
+        portable_consumers: vec![],
+        os_crates: vec![
+            "agentchat-platform-linux".into(),
+            "agentchat-platform-windows".into(),
+        ],
+    };
+    if check_a2_os_dep(
+        "agentchat-daemon",
+        "agentchat-platform-windows",
+        None,
+        &["daemon".into()],
+        &leaves,
+    )
+    .is_none()
+    {
+        bail!("self-test failed: A2 missed unconditional OS platform dependency");
+    }
+    if check_a2_os_dep(
+        "agentchat-daemon",
+        "agentchat-platform-linux",
+        Some("cfg(target_os = \"linux\")"),
+        &[],
+        &leaves,
+    )
+    .is_none()
+    {
+        bail!("self-test failed: A2 missed missing `daemon` feature on platform-linux");
+    }
+    if check_a2_os_dep(
+        "agentchat-daemon",
+        "agentchat-platform-linux",
+        Some("cfg(target_os = \"linux\")"),
+        &["daemon".into()],
+        &leaves,
+    )
+    .is_some()
+    {
+        bail!("self-test failed: A2 false positive on valid target-gated daemon dependency");
+    }
+
+    // TC-52: A11 parsed TOML checks (empty [lints] with package.version.workspace, local version)
+    let bad_lints = r#"
+[package]
+name = "demo"
+version.workspace = true
+[lints]
+"#;
+    if check_a11_manifest("demo", bad_lints).is_empty() {
+        bail!("self-test failed: A11 missed missing [lints] workspace = true");
+    }
+    let bad_local_ver = r#"
+[package]
+name = "demo"
+[lints]
+workspace = true
+[target.'cfg(unix)'.dependencies]
+gtk4 = { version = "0.11", optional = true }
+"#;
+    if check_a11_manifest("demo", bad_local_ver).is_empty() {
+        bail!("self-test failed: A11 missed target-specific local version declaration");
+    }
+
+    // TC-54: A14 must reject unchecked license-file without SPDX expression or reviewed exception
+    if check_a14_license("opaque-crate", "1.0.0", None, Some("LICENSE"), &allowed, &[]).is_none() {
+        bail!("self-test failed: A14 accepted unchecked license-file");
     }
 
     // Rule A12 negative & positive fixtures (Sol-F15): catch both UFCS and method-syntax Link::send
@@ -1180,11 +1590,17 @@ pub fn run_self_tests() -> Result<()> {
             bail!("self-test failed: A12 false positive `{hit}` on `{ok_fixture}`");
         }
     }
-    let test_only = strip_cfg_test_tail(
+    let test_only = strip_cfg_test_items(
         "fn prod_ok() {}\n#[cfg(test)]\nmod tests { async fn t() { link.send(to, env).await; } }",
     );
-    if link_send_violation(test_only, rogue_file, router_file, outbound_file).is_some() {
-        bail!("self-test failed: A12 should ignore #[cfg(test)] tail");
+    if link_send_violation(&test_only, rogue_file, router_file, outbound_file).is_some() {
+        bail!("self-test failed: A12 should ignore #[cfg(test)] mod");
+    }
+    let helper_then_bad = strip_cfg_test_items(
+        "#[cfg(test)]\nfn test_helper() {}\nasync fn prod_bad(l: &dyn Link, to: &DeviceAddr, e: &SealedEnvelope) { l.send(to, e).await; }",
+    );
+    if link_send_violation(&helper_then_bad, rogue_file, router_file, outbound_file).is_none() {
+        bail!("self-test failed: A12 missed Link::send after earlier #[cfg(test)] helper");
     }
 
     // Invariant I1 ("No Hidden Turns") negative & positive fixtures

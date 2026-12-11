@@ -14,7 +14,7 @@ use std::time::Duration;
 use agentchat_ports::{
     Clock, Disposition, Entropy, LinkError, LinkKind, OutboxState, Store, StoreError,
 };
-use agentchat_protocol::{EnvelopeId, Timestamp};
+use agentchat_protocol::{EnvelopeId, ReasonCode, Timestamp};
 use tokio::sync::Notify;
 
 use crate::router::HybridRouter;
@@ -115,14 +115,20 @@ impl OutboxPump {
         let now = self.clock.now();
         let mut report = PumpReport::default();
         for rec in self.store.outbox_due(now).await? {
-            let attempts = rec.attempts.saturating_add(1);
-            if rec.expires_at <= now {
+            let item_now = self.clock.now();
+            if rec.expires_at <= item_now {
                 self.store
-                    .outbox_set(&rec.envelope_id, OutboxState::Failed, rec.attempts, now)
+                    .outbox_set(
+                        &rec.envelope_id,
+                        OutboxState::Failed,
+                        rec.attempts,
+                        item_now,
+                    )
                     .await?;
                 report.failed.push(rec.envelope_id);
                 continue;
             }
+            let attempts = rec.attempts.saturating_add(1);
             let outcome = self.router.deliver(&rec.to, &rec.sealed).await;
             let finished_at = self.clock.now();
             let retry_at = after(
@@ -138,6 +144,13 @@ impl OutboxPump {
                     report
                         .delivered
                         .push((rec.envelope_id, delivery.via, delivery.disposition));
+                }
+                Err(LinkError::Rejected(ReasonCode::RateLimited)) => {
+                    tracing::debug!(envelope = %rec.envelope_id, "relay temporarily rate limited; will retry within TTL");
+                    self.store
+                        .outbox_set(&rec.envelope_id, rec.state, attempts, retry_at)
+                        .await?;
+                    report.retrying.push(rec.envelope_id);
                 }
                 Err(LinkError::Rejected(code)) => {
                     tracing::info!(?code, envelope = %rec.envelope_id, "relay rejected envelope permanently");

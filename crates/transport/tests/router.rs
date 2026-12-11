@@ -92,6 +92,7 @@ fn cleared(id: &EnvelopeId) -> Cleared<OutboundMessage> {
 enum Behaviour {
     Hang,
     Fail,
+    RateLimit,
     Reject,
     Deliver(Disposition),
 }
@@ -145,6 +146,7 @@ impl Link for ScriptedLink {
         match behaviour {
             Behaviour::Hang => std::future::pending().await,
             Behaviour::Fail => Err(LinkError::Unreachable("scripted".into())),
+            Behaviour::RateLimit => Err(LinkError::Rejected(ReasonCode::RateLimited)),
             Behaviour::Reject => Err(LinkError::Rejected(ReasonCode::NotAuthorized)),
             Behaviour::Deliver(d) => Ok(d),
         }
@@ -541,9 +543,77 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Strips a trailing `#[cfg(test)] mod tests` block (mirrors `xtask arch-check`).
-fn production_part(src: &str) -> &str {
-    src.find("#[cfg(test)]").map_or(src, |i| &src[..i])
+/// Strips only `#[cfg(test)]`-gated items so production code after an earlier test-only helper
+/// remains scanned (TC-48).
+fn production_part(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i..].starts_with(b"#[cfg(test)]") {
+            let mut j = i + b"#[cfg(test)]".len();
+            // Skip any additional attributes and whitespace before the gated item.
+            while j < len {
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(b"#[") {
+                    let mut adepth = 0usize;
+                    while j < len {
+                        match bytes[j] {
+                            b'[' => adepth += 1,
+                            b']' => {
+                                adepth = adepth.saturating_sub(1);
+                                j += 1;
+                                if adepth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            // Skip through the balanced `{ ... }` body or terminating `;` of the gated item.
+            let mut brace_depth = 0usize;
+            let mut saw_brace = false;
+            while j < len {
+                match bytes[j] {
+                    b'{' => {
+                        brace_depth += 1;
+                        saw_brace = true;
+                    }
+                    b'}' => {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        if saw_brace && brace_depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    b';' if !saw_brace => {
+                        j += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        if let Some(ch) = src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 #[test]
@@ -605,4 +675,159 @@ async fn nack_releases_pending_dedup_entry_for_immediate_redelivery() {
         .unwrap();
     assert_eq!(redelivered.envelope, env);
     bob_router.ack(redelivered.ack).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_ack_still_commits_dedup_and_acks_parked_duplicates_and_ttl_resurfaces_receipt_retry()
+{
+    // TC-03 & TC-34:
+    // 1. A failed network ACK must still transition the router's dedup entry to Acked and ack
+    //    parked duplicates so fresh retries are never parked indefinitely.
+    // 2. After ACKED_DEDUP_TTL_MS, a later sender retry resurfaces so the engine can resend a
+    //    lost end-to-end receipt.
+    struct FailingAckLink {
+        inner: Arc<agentchat_testkit::SimLink>,
+        fail_next_ack: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Link for FailingAckLink {
+        fn kind(&self) -> LinkKind {
+            self.inner.kind()
+        }
+        async fn reachability(&self, peer: &DeviceAddr) -> Reachability {
+            self.inner.reachability(peer).await
+        }
+        async fn send(
+            &self,
+            to: &DeviceAddr,
+            envelope: &SealedEnvelope,
+        ) -> Result<Disposition, LinkError> {
+            self.inner.send(to, envelope).await
+        }
+        fn incoming(&self) -> BoxStream<'static, Incoming> {
+            self.inner.incoming()
+        }
+        async fn ack(&self, token: AckToken) -> Result<(), LinkError> {
+            if self
+                .fail_next_ack
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(LinkError::Unreachable("transient HTTP ack failure".into()));
+            }
+            self.inner.ack(token).await
+        }
+        async fn update_peer_candidates(
+            &self,
+            peer: &DeviceAddr,
+            key: Option<&[u8]>,
+            candidates: &[String],
+        ) -> Result<(), LinkError> {
+            self.inner
+                .update_peer_candidates(peer, key, candidates)
+                .await
+        }
+    }
+
+    let (alice, bob) = (addr(91), addr(92));
+    let lan = SimNet::new();
+    let wan = SimNet::new();
+    let a_lan = lan.attach(alice.clone(), LinkKind::Direct);
+    let a_wan = wan.attach(alice.clone(), LinkKind::Relay);
+    let bob_wan = Arc::new(FailingAckLink {
+        inner: Arc::new(wan.attach(bob.clone(), LinkKind::Relay)),
+        fail_next_ack: std::sync::atomic::AtomicBool::new(true),
+    });
+    let clk = clock();
+    let bob_router = HybridRouter::new(
+        Some(Arc::new(lan.attach(bob.clone(), LinkKind::Direct))),
+        bob_wan,
+        RouterConfig::default(),
+        clk.clone(),
+    );
+    let mut inbox = bob_router.incoming();
+    let env = envelope(&env_id(88), &alice, &bob);
+    a_wan.send(&bob, &env).await.unwrap();
+    let first = inbox.next().await.unwrap();
+    assert_eq!(first.received_via, LinkKind::Relay);
+    // Direct duplicate arrives while Relay copy is still Pending and gets parked.
+    a_lan.send(&bob, &env).await.unwrap();
+    // Give the direct copy a moment to arrive and park.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), inbox.next())
+            .await
+            .is_err()
+    );
+    // First relay ACK fails transiently, yet router still acks the parked LAN copy and commits Acked.
+    assert!(bob_router.ack(first.ack).await.is_err());
+    assert_eq!(lan.acked_tokens().len(), 1);
+
+    // An immediate resend within the short dedup window is ACKed immediately (never stuck Parked).
+    a_wan.send(&bob, &env).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), inbox.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(wan.acked_tokens().len(), 1);
+
+    // After ACKED_DEDUP_TTL_MS (10s), a sender retry resurfaces for receipt recovery.
+    clk.advance_ms(11_000);
+    a_wan.send(&bob, &env).await.unwrap();
+    let retry = tokio::time::timeout(Duration::from_secs(1), inbox.next())
+        .await
+        .expect("sender retry after ack TTL must resurface for receipt recovery")
+        .unwrap();
+    assert_eq!(retry.envelope, env);
+}
+
+#[tokio::test]
+async fn outbox_pump_retries_rate_limited_and_skips_items_that_expire_mid_pass() {
+    // TC-31 & TC-33
+    let (alice, bob) = (addr(93), addr(94));
+    let store = Arc::new(InMemoryStore::new());
+    let clk = clock();
+    let relay = ScriptedLink::new(LinkKind::Relay, Reachability::Online, Behaviour::RateLimit);
+    let router = Arc::new(HybridRouter::new(
+        None,
+        relay.clone(),
+        RouterConfig::default(),
+        clk.clone(),
+    ));
+    let pump = OutboxPump::new(
+        store.clone(),
+        router,
+        clk.clone(),
+        Arc::new(SeededEntropy::new(3)),
+        RetryPolicy {
+            base_ms: 1_000,
+            max_ms: 10_000,
+            poll_interval_ms: 10,
+        },
+    );
+
+    let id = env_id(89);
+    let now = clk.now();
+    store
+        .outbox_reserve(
+            cleared(&id),
+            &bob,
+            &envelope(&id, &alice, &bob),
+            now,
+            now.saturating_add_secs(600),
+        )
+        .await
+        .unwrap();
+
+    // RateLimited must be retried, NOT permanently Failed.
+    let report = pump.run_once().await.unwrap();
+    assert_eq!(report.retrying, vec![id.clone()]);
+    assert!(report.failed.is_empty());
+
+    // Once throttling lifts, the same envelope delivers cleanly.
+    clk.advance_ms(1_500);
+    relay.set(Behaviour::Deliver(Disposition::DeliveredLive));
+    let report = pump.run_once().await.unwrap();
+    assert_eq!(report.delivered.len(), 1);
+    assert_eq!(report.delivered[0].0, id);
 }

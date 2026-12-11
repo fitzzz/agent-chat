@@ -378,7 +378,7 @@ pub struct SignedConnectorFeedDto {
 pub mod relay {
     use super::*;
 
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum ClientFrame {
         Hello {
@@ -402,6 +402,41 @@ pub mod relay {
             direct_candidates: Vec<String>,
         },
         Ping,
+    }
+
+    impl core::fmt::Debug for ClientFrame {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::Hello {
+                    device,
+                    token: _,
+                    resume_after,
+                } => f
+                    .debug_struct("Hello")
+                    .field("device", device)
+                    .field("token", &"[REDACTED]")
+                    .field("resume_after", resume_after)
+                    .finish(),
+                Self::Prove { signature } => f
+                    .debug_struct("Prove")
+                    .field("signature", signature)
+                    .finish(),
+                Self::Send { envelope } => f
+                    .debug_struct("Send")
+                    .field("envelope", envelope)
+                    .finish(),
+                Self::Ack { cursor } => f.debug_struct("Ack").field("cursor", cursor).finish(),
+                Self::Presence {
+                    transport_key,
+                    direct_candidates,
+                } => f
+                    .debug_struct("Presence")
+                    .field("transport_key", transport_key)
+                    .field("direct_candidates", direct_candidates)
+                    .finish(),
+                Self::Ping => f.write_str("Ping"),
+            }
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -685,6 +720,19 @@ mod tests {
         assert_eq!(format!("{:?}", DeviceLoginPollResponse::Pending), "Pending");
         assert_eq!(format!("{:?}", DeviceLoginPollResponse::Expired), "Expired");
         assert_eq!(format!("{:?}", DeviceLoginPollResponse::Denied), "Denied");
+
+        // TC-63: ClientFrame::Hello must redact its bearer token in both normal and alternate Debug.
+        let hello = relay::ClientFrame::Hello {
+            device: DeviceId::from_timestamp_and_random(1, [4; 10]),
+            token: "acdt_relay_secret_sentinel".into(),
+            resume_after: 42,
+        };
+        let hello_dbg = format!("{hello:?}");
+        let hello_pretty = format!("{hello:#?}");
+        assert!(!hello_dbg.contains("acdt_relay_secret_sentinel"));
+        assert!(!hello_pretty.contains("acdt_relay_secret_sentinel"));
+        assert!(hello_dbg.contains("[REDACTED]"));
+        assert!(hello_dbg.contains("42"));
     }
 
     #[test]

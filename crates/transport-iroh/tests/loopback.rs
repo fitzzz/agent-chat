@@ -368,3 +368,174 @@ async fn link_trait_allow_peer_revoke_peer_local_presence_and_nack() {
     alice.close().await;
     bob.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_revokes_old_key_and_revoke_works_after_candidate_removal() {
+    // TC-25: rotating a peer's transport key revokes the old key, and removing candidates
+    // before calling revoke_peer still revokes the key from the allowlist.
+    let (alice_addr, bob_addr) = (addr(31), addr(32));
+    let alice_old = bind(131, PeerAllowlist::new()).await;
+    let alice_new = bind(132, PeerAllowlist::new()).await;
+    let bob_allow = PeerAllowlist::new();
+    let bob = bind(133, bob_allow.clone()).await;
+
+    let old_pk = alice_old.transport_public_key();
+    let new_pk = alice_new.transport_public_key();
+    let bob_pk = bob.transport_public_key();
+
+    bob.allow_peer(&alice_addr, &old_pk).await.unwrap();
+    bob.update_peer_candidates(&alice_addr, Some(&old_pk), &[loopback_candidate(&alice_old)])
+        .await
+        .unwrap();
+    assert!(bob_allow.contains(&old_pk));
+
+    // Rotate Alice to new_pk: old_pk must be revoked immediately from Bob's allowlist!
+    bob.allow_peer(&alice_addr, &new_pk).await.unwrap();
+    bob.update_peer_candidates(&alice_addr, Some(&new_pk), &[loopback_candidate(&alice_new)])
+        .await
+        .unwrap();
+    assert!(!bob_allow.contains(&old_pk), "rotated-out key must be revoked");
+    assert!(bob_allow.contains(&new_pk));
+
+    // Confirm alice_old is rejected at handshake.
+    alice_old.allow_peer(&bob_addr, &bob_pk).await.unwrap();
+    alice_old
+        .update_peer_candidates(&bob_addr, Some(&bob_pk), &[loopback_candidate(&bob)])
+        .await
+        .unwrap();
+    let rejected = tokio::time::timeout(
+        Duration::from_secs(5),
+        alice_old.send(&bob_addr, &envelope(135, &alice_addr, &bob_addr)),
+    )
+    .await
+    .expect("rejection must be prompt");
+    assert!(rejected.is_err());
+
+    // Remove candidates first, then revoke_peer: new_pk must STILL be revoked!
+    bob.update_peer_candidates(&alice_addr, None, &[])
+        .await
+        .unwrap();
+    bob.revoke_peer(&alice_addr).await.unwrap();
+    assert!(
+        !bob_allow.contains(&new_pk),
+        "revoke_peer after candidate removal must still revoke key"
+    );
+
+    alice_old.close().await;
+    alice_new.close().await;
+    bob.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_ttl_expires_stale_presence_and_revoke_all_peers_clears_allowlist() {
+    // TC-26 & TC-13
+    let bob_addr = addr(42);
+    let alice_allow = PeerAllowlist::new();
+    let alice = IrohLink::bind_with(
+        [141; 32],
+        alice_allow.clone(),
+        IrohLinkConfig {
+            route_ttl: Duration::from_millis(40),
+            ..cfg()
+        },
+    )
+    .await
+    .unwrap();
+    let bob = bind(142, PeerAllowlist::new()).await;
+    let bob_pk = bob.transport_public_key();
+    alice.allow_peer(&bob_addr, &bob_pk).await.unwrap();
+    alice
+        .update_peer_candidates(&bob_addr, Some(&bob_pk), &[loopback_candidate(&bob)])
+        .await
+        .unwrap();
+    assert_eq!(alice.reachability(&bob_addr).await, Reachability::Online);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        alice.reachability(&bob_addr).await,
+        Reachability::Offline,
+        "stale route must expire to Offline"
+    );
+
+    alice.revoke_all_peers().await.unwrap();
+    assert!(!alice_allow.contains(&bob_pk));
+    alice.close().await;
+    bob.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounded_lan_streams_reject_excess_concurrency_and_recover() {
+    // TC-28: exceeding per-peer stream limit resets excess streams without premature ACK,
+    // and traffic recovers once in-flight items are drained.
+    let (alice_addr, bob_addr) = (addr(51), addr(52));
+    let alice = bind(151, PeerAllowlist::new()).await;
+    let bob = IrohLink::bind_with(
+        [152; 32],
+        PeerAllowlist::new(),
+        IrohLinkConfig {
+            ack_timeout: Duration::from_millis(120),
+            incoming_capacity: 2,
+            max_concurrent_streams: 2,
+            max_streams_per_peer: 2,
+            ..cfg()
+        },
+    )
+    .await
+    .unwrap();
+    let alice_pk = alice.transport_public_key();
+    let bob_pk = bob.transport_public_key();
+    alice.allow_peer(&bob_addr, &bob_pk).await.unwrap();
+    bob.allow_peer(&alice_addr, &alice_pk).await.unwrap();
+    alice
+        .update_peer_candidates(&bob_addr, Some(&bob_pk), &[loopback_candidate(&bob)])
+        .await
+        .unwrap();
+
+    let mut bob_in = bob.incoming();
+    let e1 = envelope(161, &alice_addr, &bob_addr);
+    let e2 = envelope(162, &alice_addr, &bob_addr);
+    let e3 = envelope(163, &alice_addr, &bob_addr);
+    // Saturate the 2-stream limit without draining bob_in, then launch a 3rd concurrent send.
+    let (r1, r2, r3) = tokio::join!(
+        alice.send(&bob_addr, &e1),
+        alice.send(&bob_addr, &e2),
+        async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            alice.send(&bob_addr, &e3).await
+        }
+    );
+    // All 3 failed (none falsely ACKed while consumer paused).
+    assert!(r1.is_err() && r2.is_err() && r3.is_err());
+
+    // After timeout cleanup, normal delivery recovers cleanly.
+    let env = envelope(164, &alice_addr, &bob_addr);
+    let (sent, got) = tokio::join!(alice.send(&bob_addr, &env), async {
+        let item = tokio::time::timeout(Duration::from_secs(5), bob_in.next())
+            .await
+            .unwrap()
+            .unwrap();
+        bob.ack(item.ack.clone()).await.unwrap();
+        item
+    });
+    assert_eq!(sent.unwrap(), Disposition::DeliveredLive);
+    assert_eq!(got.envelope, env);
+    alice.close().await;
+    bob.close().await;
+}
+
+#[test]
+fn rank_and_cap_candidates_enforces_server_limit_and_prefers_lan_private_addresses() {
+    // TC-29: >= 17 candidates are deterministically ranked and capped to MAX_DIRECT_CANDIDATES (16).
+    let mut addrs: Vec<SocketAddr> = (1..=20u8)
+        .map(|i| SocketAddr::from((Ipv4Addr::new(192, 168, 1, i), 41641)))
+        .collect();
+    addrs.push(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 41641)));
+    addrs.push(SocketAddr::from((Ipv4Addr::LOCALHOST, 41641)));
+    addrs.push(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 1), 41641))); // duplicate
+
+    let capped = agentchat_transport_iroh::rank_and_cap_candidates(addrs);
+    assert_eq!(capped.len(), agentchat_transport_iroh::MAX_DIRECT_CANDIDATES);
+    assert!(capped.iter().all(|c| c.starts_with("192.168.1.")));
+    assert!(!capped.iter().any(|c| c.starts_with("0.0.0.0")));
+    assert!(!capped.iter().any(|c| c.starts_with("127.0.0.1")));
+}

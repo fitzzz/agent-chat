@@ -154,6 +154,10 @@ dependencies = [
 [[package]]
 name = "agentchat-brand"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+]
 
 [[package]]
 name = "agentchat-cli"

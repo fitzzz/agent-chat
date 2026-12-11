@@ -1,8 +1,88 @@
-use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
+
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrandConfig {
+    product_name: String,
+    display_name: String,
+    slug: String,
+    url_scheme: String,
+    reverse_dns: String,
+    env_prefix: String,
+    default_server_url: String,
+    bins: BrandBins,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrandBins {
+    daemon: String,
+    tray: String,
+    cli: String,
+    mcp: String,
+}
+
+fn require_nonempty(field: &str, value: &str) -> Result<(), Box<dyn Error>> {
+    if value.trim().is_empty() {
+        return Err(format!("brand.toml `{field}` must not be empty").into());
+    }
+    Ok(())
+}
+
+fn require_token(field: &str, value: &str, extra_ok: impl Fn(char) -> bool) -> Result<(), Box<dyn Error>> {
+    require_nonempty(field, value)?;
+    if !value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || extra_ok(c))
+    {
+        return Err(format!("brand.toml `{field}` contains invalid characters: `{value}`").into());
+    }
+    Ok(())
+}
+
+fn validate(cfg: &BrandConfig) -> Result<(), Box<dyn Error>> {
+    require_nonempty("product_name", &cfg.product_name)?;
+    require_nonempty("display_name", &cfg.display_name)?;
+    require_token("slug", &cfg.slug, |c| c == '-' || c == '_')?;
+    require_token("url_scheme", &cfg.url_scheme, |c| matches!(c, '+' | '-' | '.'))?;
+    if !cfg
+        .url_scheme
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        return Err("brand.toml `url_scheme` must start with an ASCII letter".into());
+    }
+    require_token("reverse_dns", &cfg.reverse_dns, |c| c == '.' || c == '-')?;
+    require_token("env_prefix", &cfg.env_prefix, |c| c == '_')?;
+    if !cfg.env_prefix.ends_with('_') {
+        return Err("brand.toml `env_prefix` must end with `_`".into());
+    }
+    if !(cfg.default_server_url.starts_with("https://")
+        || cfg.default_server_url.starts_with("http://"))
+        || cfg.default_server_url.contains(char::is_whitespace)
+    {
+        return Err(format!(
+            "brand.toml `default_server_url` must be an http(s) URL without whitespace: `{}`",
+            cfg.default_server_url
+        )
+        .into());
+    }
+    for (field, bin) in [
+        ("bins.daemon", &cfg.bins.daemon),
+        ("bins.tray", &cfg.bins.tray),
+        ("bins.cli", &cfg.bins.cli),
+        ("bins.mcp", &cfg.bins.mcp),
+    ] {
+        require_token(field, bin, |c| c == '-' || c == '_')?;
+    }
+    Ok(())
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
@@ -10,36 +90,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo::rerun-if-changed={}", brand_path.display());
 
     let raw = fs::read_to_string(&brand_path)?;
-
-    let mut section = String::new();
-    let mut values = BTreeMap::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = trimmed[1..trimmed.len() - 1].trim().to_string();
-            continue;
-        }
-        if let Some((key, val)) = trimmed.split_once('=') {
-            let key = key.trim();
-            let val = val.trim().trim_matches('"').to_string();
-            let full_key = if section.is_empty() {
-                key.to_string()
-            } else {
-                format!("{section}.{key}")
-            };
-            values.insert(full_key, val);
-        }
-    }
-
-    let get = |k: &str| -> Result<String, Box<dyn Error>> {
-        values
-            .get(k)
-            .cloned()
-            .ok_or_else(|| format!("missing required key `{k}` in brand.toml").into())
-    };
+    let cfg: BrandConfig = toml::from_str(&raw)?;
+    validate(&cfg)?;
 
     let generated = format!(
         "Brand {{\n\
@@ -55,17 +107,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             bin_cli: {:?},\n\
             bin_mcp: {:?},\n\
         }}\n",
-        get("product_name")?,
-        get("display_name")?,
-        get("slug")?,
-        get("url_scheme")?,
-        get("reverse_dns")?,
-        get("env_prefix")?,
-        get("default_server_url")?,
-        get("bins.daemon")?,
-        get("bins.tray")?,
-        get("bins.cli")?,
-        get("bins.mcp")?,
+        cfg.product_name,
+        cfg.display_name,
+        cfg.slug,
+        cfg.url_scheme,
+        cfg.reverse_dns,
+        cfg.env_prefix,
+        cfg.default_server_url,
+        cfg.bins.daemon,
+        cfg.bins.tray,
+        cfg.bins.cli,
+        cfg.bins.mcp,
     );
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
