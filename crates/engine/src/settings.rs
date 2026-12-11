@@ -31,11 +31,38 @@ pub enum ModeChange {
     AwaitingLocalConfirmation { request_id: String },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct WidenModePayload {
     session: SharedSessionId,
-    #[serde(alias = "to")]
     mode: AnsweringMode,
+}
+
+impl<'de> Deserialize<'de> for WidenModePayload {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            session: SharedSessionId,
+            #[serde(default)]
+            mode: Option<AnsweringMode>,
+            #[serde(default)]
+            to: Option<AnsweringMode>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let mode = match (raw.mode, raw.to) {
+            (Some(m), Some(t)) if m == t => m,
+            (Some(_), Some(_)) => {
+                return Err(serde::de::Error::custom(
+                    "conflicting `mode` and `to` fields in widen mode payload",
+                ));
+            }
+            (Some(m), None) | (None, Some(m)) => m,
+            (None, None) => return Err(serde::de::Error::missing_field("mode")),
+        };
+        Ok(Self {
+            session: raw.session,
+            mode,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,11 +71,53 @@ struct AllowIntentPayload {
     intent: Intent,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct SessionActionPolicyPayload {
     session: SharedSessionId,
-    #[serde(alias = "policy", alias = "to", default)]
     action_policy: Option<agentchat_protocol::ActionPolicy>,
+}
+
+impl<'de> Deserialize<'de> for SessionActionPolicyPayload {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            session: SharedSessionId,
+            #[serde(default)]
+            action_policy: Option<Value>,
+            #[serde(default)]
+            policy: Option<Value>,
+            #[serde(default)]
+            to: Option<Value>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let parse_val =
+            |v: Value| -> Result<Option<agentchat_protocol::ActionPolicy>, D::Error> {
+                if v.is_null() {
+                    Ok(None)
+                } else {
+                    serde_json::from_value(v)
+                        .map(Some)
+                        .map_err(serde::de::Error::custom)
+                }
+            };
+        let mut resolved: Option<Option<agentchat_protocol::ActionPolicy>> = None;
+        for candidate in [raw.action_policy, raw.policy, raw.to].into_iter().flatten() {
+            let parsed = parse_val(candidate)?;
+            if let Some(prev) = resolved {
+                if prev != parsed {
+                    return Err(serde::de::Error::custom(
+                        "conflicting action_policy/policy/to fields",
+                    ));
+                }
+            } else {
+                resolved = Some(parsed);
+            }
+        }
+        Ok(Self {
+            session: raw.session,
+            action_policy: resolved.flatten(),
+        })
+    }
 }
 
 /// Validates and normalizes a team server URL.
@@ -172,6 +241,24 @@ impl Engine {
         mode: AnsweringMode,
         origin: ChangeOrigin,
     ) -> Result<ModeChange, EngineError> {
+        let session = self
+            .validate_set_mode(caller, session_id, mode, origin)
+            .await?;
+        self.apply_set_mode_local(
+            &session,
+            mode,
+            origin == ChangeOrigin::Local,
+        )
+        .await
+    }
+
+    async fn validate_set_mode(
+        &self,
+        caller: &Caller,
+        session_id: &SharedSessionId,
+        mode: AnsweringMode,
+        origin: ChangeOrigin,
+    ) -> Result<agentchat_ports::SharedSessionRecord, EngineError> {
         let session = self.session_record(session_id).await?;
         if session.stopped {
             return Err(EngineError::Invalid(
@@ -221,11 +308,21 @@ impl Engine {
                 ));
             }
         }
+        Ok(session)
+    }
+
+    async fn apply_set_mode_local(
+        &self,
+        session: &agentchat_ports::SharedSessionRecord,
+        mode: AnsweringMode,
+        sync_to_server: bool,
+    ) -> Result<ModeChange, EngineError> {
+        let session_id = &session.id;
         let generation = self.inner.store.set_mode(session_id, mode).await?;
         if mode < session.mode {
             self.cancel_jobs(session_id, Some(mode));
         }
-        if origin == ChangeOrigin::Local {
+        if sync_to_server {
             match self
                 .inner
                 .directory
@@ -416,23 +513,20 @@ impl Engine {
                     {
                         applied += 1;
                     }
-                    if server_action_policy != local.action_policy {
-                        let before = self.effective_action_policy(&local);
-                        let after =
-                            server_action_policy.unwrap_or_else(|| self.account_action_policy());
-                        if after <= before
-                            && self
-                                .set_session_action_policy(
-                                    &system,
-                                    &local.id,
-                                    server_action_policy,
-                                    ChangeOrigin::Web,
-                                )
-                                .await
-                                .is_ok()
-                        {
-                            applied += 1;
-                        }
+                    if server_action_policy != local.action_policy
+                        && !self
+                            .is_session_action_policy_widening(&local, server_action_policy)
+                        && self
+                            .set_session_action_policy(
+                                &system,
+                                &local.id,
+                                server_action_policy,
+                                ChangeOrigin::Web,
+                            )
+                            .await
+                            .is_ok()
+                    {
+                        applied += 1;
                     }
                 }
                 None => {
@@ -572,11 +666,7 @@ impl Engine {
                             .await;
                         continue;
                     };
-                    let before = self.effective_action_policy(&session);
-                    let after = payload
-                        .action_policy
-                        .unwrap_or_else(|| self.account_action_policy());
-                    if after <= before {
+                    if !self.is_session_action_policy_widening(&session, payload.action_policy) {
                         let system = Caller::human(ClientKind::Shell);
                         let ok = self
                             .set_session_action_policy(
@@ -654,6 +744,10 @@ impl Engine {
     }
 
     /// The single local click that accepts or declines a web widening request.
+    ///
+    /// Validates local authority and presence first, acknowledges the pending server request
+    /// BEFORE mutating local state (without echoing a direct setter that would expire the
+    /// pending row with 409), and rejects superseded requests without reapplying stale values.
     pub async fn confirm_setting_request(
         &self,
         caller: &Caller,
@@ -670,33 +764,194 @@ impl Engine {
             .settings
             .remove(request_id)
             .ok_or_else(|| EngineError::NotFound(format!("setting request {request_id}")))?;
-        let apply_result = if accept {
-            match pending {
-                PendingSetting::WidenMode { session, mode } => self
-                    .set_mode(caller, &session, mode, ChangeOrigin::Local)
-                    .await
-                    .map(|_| ()),
-                PendingSetting::AllowIntent { session, intent } => self
-                    .allow_intent(caller, &session, intent)
-                    .await
-                    .map(|_| ()),
-                PendingSetting::EnableOwnComputerActions => self
-                    .set_account_action_policy(caller, true, ChangeOrigin::Local)
-                    .await
-                    .map(|_| ()),
-                PendingSetting::SetSessionActionPolicy { session, policy } => self
-                    .set_session_action_policy(caller, &session, policy, ChangeOrigin::Local)
-                    .await
-                    .map(|_| ()),
+        if !accept {
+            match self
+                .inner
+                .directory
+                .ack_setting_request(request_id, false)
+                .await
+            {
+                Ok(())
+                | Err(
+                    DirectoryError::NotImplemented(_)
+                    | DirectoryError::NotFound(_)
+                    | DirectoryError::Validation(_)
+                    | DirectoryError::Forbidden(_),
+                ) => {
+                    self.inner.views.emit(&DomainEvent::SettingRequestResolved {
+                        request_id: request_id.to_string(),
+                    });
+                    self.bump();
+                    return Ok(());
+                }
+                Err(err) => {
+                    // Transient ACK error: restore pending banner so the user can retry.
+                    self.state()
+                        .settings
+                        .insert(request_id.to_string(), pending);
+                    return Err(EngineError::from(err));
+                }
             }
-        } else {
-            Ok(())
+        }
+
+        // Validate local preconditions (authority, repo caps, user presence) BEFORE ACKing server.
+        enum Validated {
+            WidenMode {
+                session: agentchat_ports::SharedSessionRecord,
+                mode: AnsweringMode,
+            },
+            AllowIntent {
+                session: SharedSessionId,
+                intent: Intent,
+            },
+            EnableOwnComputerActions,
+            SetSessionActionPolicy {
+                session_id: SharedSessionId,
+                policy: Option<agentchat_protocol::ActionPolicy>,
+                after: agentchat_protocol::ActionPolicy,
+                widening: bool,
+            },
+        }
+        let validated = match pending.clone() {
+            PendingSetting::WidenMode { session, mode } => {
+                match self
+                    .validate_set_mode(caller, &session, mode, ChangeOrigin::Local)
+                    .await
+                {
+                    Ok(rec) => Validated::WidenMode { session: rec, mode },
+                    Err(err) => {
+                        let _ = self
+                            .inner
+                            .directory
+                            .ack_setting_request(request_id, false)
+                            .await;
+                        self.inner.views.emit(&DomainEvent::SettingRequestResolved {
+                            request_id: request_id.to_string(),
+                        });
+                        self.bump();
+                        return Err(err);
+                    }
+                }
+            }
+            PendingSetting::AllowIntent { session, intent } => {
+                match self.session_record(&session).await {
+                    Ok(rec) if !rec.stopped => Validated::AllowIntent { session, intent },
+                    Ok(_) => {
+                        let _ = self
+                            .inner
+                            .directory
+                            .ack_setting_request(request_id, false)
+                            .await;
+                        self.inner.views.emit(&DomainEvent::SettingRequestResolved {
+                            request_id: request_id.to_string(),
+                        });
+                        self.bump();
+                        return Err(EngineError::Invalid(
+                            "session is no longer shared".to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .inner
+                            .directory
+                            .ack_setting_request(request_id, false)
+                            .await;
+                        self.inner.views.emit(&DomainEvent::SettingRequestResolved {
+                            request_id: request_id.to_string(),
+                        });
+                        self.bump();
+                        return Err(err);
+                    }
+                }
+            }
+            PendingSetting::EnableOwnComputerActions => {
+                match self
+                    .validate_account_action_policy(caller, true, ChangeOrigin::Local)
+                    .await
+                {
+                    Ok(()) => Validated::EnableOwnComputerActions,
+                    Err(err) => {
+                        self.state()
+                            .settings
+                            .insert(request_id.to_string(), pending);
+                        return Err(err);
+                    }
+                }
+            }
+            PendingSetting::SetSessionActionPolicy { session, policy } => {
+                match self
+                    .validate_session_action_policy(caller, &session, policy, ChangeOrigin::Local)
+                    .await
+                {
+                    Ok((_, after, widening)) => Validated::SetSessionActionPolicy {
+                        session_id: session,
+                        policy,
+                        after,
+                        widening,
+                    },
+                    Err(err) => {
+                        self.state()
+                            .settings
+                            .insert(request_id.to_string(), pending);
+                        return Err(err);
+                    }
+                }
+            }
         };
-        let _ = self
+
+        // Acknowledge the server request FIRST so the server validates pending state and applies
+        // the change atomically without being expired by a direct local setter echo.
+        match self
             .inner
             .directory
-            .ack_setting_request(request_id, accept && apply_result.is_ok())
-            .await;
+            .ack_setting_request(request_id, true)
+            .await
+        {
+            Ok(()) | Err(DirectoryError::NotImplemented(_)) => {}
+            Err(
+                err @ (DirectoryError::NotFound(_)
+                | DirectoryError::Validation(_)
+                | DirectoryError::Forbidden(_)),
+            ) => {
+                // Request was superseded, canceled, or expired on the server: never apply stale value.
+                self.inner.views.emit(&DomainEvent::SettingRequestResolved {
+                    request_id: request_id.to_string(),
+                });
+                self.bump();
+                return Err(EngineError::from(err));
+            }
+            Err(err) => {
+                // Transient failure: keep banner so the human can retry once connected.
+                self.state()
+                    .settings
+                    .insert(request_id.to_string(), pending);
+                return Err(EngineError::from(err));
+            }
+        }
+
+        let apply_result = match validated {
+            Validated::WidenMode { session, mode } => self
+                .apply_set_mode_local(&session, mode, false)
+                .await
+                .map(|_| ()),
+            Validated::AllowIntent { session, intent } => self
+                .allow_intent(caller, &session, intent)
+                .await
+                .map(|_| ()),
+            Validated::EnableOwnComputerActions => self
+                .apply_account_action_policy_local(true, false)
+                .await
+                .map(|_| ()),
+            Validated::SetSessionActionPolicy {
+                session_id,
+                policy,
+                after,
+                widening,
+            } => self
+                .apply_session_action_policy_local(&session_id, policy, after, widening, false)
+                .await
+                .map(|_| ()),
+        };
         self.inner.views.emit(&DomainEvent::SettingRequestResolved {
             request_id: request_id.to_string(),
         });
@@ -837,8 +1092,8 @@ impl Engine {
             .map_err(|e| EngineError::Unavailable(e.to_string()))
     }
 
-    /// `setup.set_server`: validates strictly, reconfigures `Directory` live, and persists to
-    /// `SecretStore` (propagating persistence errors).
+    /// `setup.set_server`: validates strictly, clears prior-origin credentials when switching
+    /// servers, reconfigures `Directory` live, and persists to `SecretStore`.
     pub async fn set_server(&self, caller: &Caller, url: &str) -> Result<(), EngineError> {
         if !caller.is_local_human() {
             return Err(EngineError::Forbidden(
@@ -846,6 +1101,79 @@ impl Engine {
             ));
         }
         let (normalized, is_loopback_http) = validate_server_url(url)?;
+        let prev_origin = self
+            .state()
+            .server_url
+            .as_deref()
+            .and_then(canonical_origin);
+        let enrolled_origin = self
+            .inner
+            .identity
+            .enrolled_server()
+            .as_deref()
+            .and_then(canonical_origin);
+        let new_origin = canonical_origin(&normalized);
+        let origin_changed = prev_origin != new_origin
+            || (self.is_enrolled()
+                && enrolled_origin.is_some()
+                && enrolled_origin != new_origin)
+            || (self.is_enrolled() && prev_origin.is_none());
+
+        // Cancel any in-flight login poll and serialize against poll_login commits.
+        {
+            let mut st = self.state();
+            if let Some(tok) = st.login_poll_cancel.take() {
+                tok.cancel();
+            }
+            st.login_generation = st.login_generation.wrapping_add(1);
+        }
+        let _auth = self.inner.auth_lock.lock().await;
+
+        let has_saved_bearer = self
+            .inner
+            .platform
+            .secrets
+            .get("agentchat/bearer-token")
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if origin_changed && (self.is_enrolled() || has_saved_bearer) {
+            // Stop old relay and drop old-origin credentials BEFORE pointing the client at the new origin.
+            self.inner.directory.clear_credentials().await?;
+            match self
+                .inner
+                .platform
+                .secrets
+                .delete("agentchat/bearer-token")
+                .await
+            {
+                Ok(()) | Err(PlatformError::NotFound(_)) => {}
+                Err(e) => {
+                    return Err(EngineError::Unavailable(format!(
+                        "delete bearer token: {e}"
+                    )));
+                }
+            }
+            let _ = self
+                .inner
+                .platform
+                .secrets
+                .delete("agentchat/bearer-origin")
+                .await;
+            self.remove_local_secret("daemon:bearer_token");
+            self.clear_own_devices().await;
+            self.inner
+                .identity
+                .clear_enrollment(self.inner.platform.secrets.as_ref())
+                .await
+                .map_err(|e| EngineError::Unavailable(e.to_string()))?;
+            self.state().connection = Some(ConnectionState::Disconnected);
+            self.inner.views.emit(&DomainEvent::ConnectionChanged {
+                state: ConnectionState::Disconnected,
+            });
+        }
+
         self.inner
             .directory
             .reconfigure_server(&normalized, is_loopback_http)
@@ -878,10 +1206,18 @@ impl Engine {
                 "setup needs a local human".to_string(),
             ));
         }
-        // Cancel any previous in-flight login poll before starting a new one.
-        if let Some(prev) = self.state().login_poll_cancel.take() {
-            prev.cancel();
-        }
+        // Register cancellation token and bump generation BEFORE awaiting start_device_login
+        // so a concurrent sign_out or set_server cancels this login attempt deterministically.
+        let poll_cancel = CancellationToken::new();
+        let (login_gen, login_server) = {
+            let mut st = self.state();
+            if let Some(prev) = st.login_poll_cancel.take() {
+                prev.cancel();
+            }
+            st.login_generation = st.login_generation.wrapping_add(1);
+            st.login_poll_cancel = Some(poll_cancel.clone());
+            (st.login_generation, st.server_url.clone())
+        };
         let started = self
             .inner
             .directory
@@ -891,21 +1227,31 @@ impl Engine {
                 device_keys: self.public_keys(),
             })
             .await?;
+        if poll_cancel.is_cancelled() || self.state().login_generation != login_gen {
+            return Err(EngineError::Unavailable(
+                "sign-in was cancelled before confirmation".to_string(),
+            ));
+        }
         self.inner
             .views
             .emit(&DomainEvent::SetupUpdated(SetupView::ConfirmInBrowser {
                 url: started.verification_uri.clone(),
                 code: started.user_code.clone(),
             }));
-        let poll_cancel = CancellationToken::new();
-        self.state().login_poll_cancel = Some(poll_cancel.clone());
         let engine = self.clone();
         let device_code = started.device_code.clone();
         let interval = u64::from(started.interval_s.max(1));
         let attempts = u64::from(started.expires_in_s) / interval;
         self.inner.tasks.spawn(async move {
             engine
-                .poll_login(device_code, interval, attempts, poll_cancel)
+                .poll_login(
+                    device_code,
+                    interval,
+                    attempts,
+                    poll_cancel,
+                    login_gen,
+                    login_server,
+                )
                 .await;
         });
         Ok(started)
@@ -917,6 +1263,8 @@ impl Engine {
         interval_s: u64,
         attempts: u64,
         cancel: CancellationToken,
+        login_gen: u64,
+        login_server: Option<String>,
     ) {
         use agentchat_server_contract::{DeviceLoginPollRequest, DeviceLoginPollResponse};
         for _ in 0..attempts.max(1) {
@@ -925,7 +1273,10 @@ impl Engine {
                 () = cancel.cancelled() => return,
                 () = tokio::time::sleep(std::time::Duration::from_secs(interval_s)) => {}
             }
-            if self.inner.shutdown.is_cancelled() || cancel.is_cancelled() {
+            if self.inner.shutdown.is_cancelled()
+                || cancel.is_cancelled()
+                || self.state().login_generation != login_gen
+            {
                 return;
             }
             let resp = self
@@ -935,7 +1286,7 @@ impl Engine {
                     device_code: device_code.clone(),
                 })
                 .await;
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || self.state().login_generation != login_gen {
                 return;
             }
             match resp {
@@ -956,19 +1307,34 @@ impl Engine {
                     bearer_token,
                     ..
                 }) => {
+                    // Serialize credential commit against concurrent sign_out / set_server.
+                    let _auth = self.inner.auth_lock.lock().await;
+                    if self.inner.shutdown.is_cancelled()
+                        || cancel.is_cancelled()
+                        || self.state().login_generation != login_gen
+                    {
+                        return;
+                    }
                     let secrets = &self.inner.platform.secrets;
                     let persisted = async {
                         secrets
                             .put("agentchat/bearer-token", bearer_token.as_bytes())
                             .await
                             .map_err(|e| format!("save bearer token: {e}"))?;
+                        if let Some(origin) = login_server.as_deref().and_then(canonical_origin) {
+                            secrets
+                                .put("agentchat/bearer-origin", origin.as_bytes())
+                                .await
+                                .map_err(|e| format!("save bearer origin: {e}"))?;
+                        }
                         self.inner
                             .identity
-                            .apply_enrollment(
+                            .apply_enrollment_for_server(
                                 secrets.as_ref(),
                                 participant,
                                 device.clone(),
                                 &display_name,
+                                login_server.as_deref(),
                             )
                             .await
                             .map_err(|e| format!("save enrollment: {e}"))?;
@@ -982,6 +1348,12 @@ impl Engine {
                     .await;
                     match persisted {
                         Ok(()) => {
+                            if bearer_token.len() >= agentchat_scanner::MIN_SECRET_LEN {
+                                self.upsert_local_secrets(vec![crate::NamedSecret::new(
+                                    "daemon:bearer_token",
+                                    bearer_token.as_bytes().to_vec(),
+                                )]);
+                            }
                             self.publish_device_keys().await;
                             self.inner
                                 .views
@@ -996,6 +1368,7 @@ impl Engine {
                             tracing::error!(target: "agentchat::setup", %err, "enrollment persistence failed");
                             let _ = self.inner.directory.clear_credentials().await;
                             let _ = secrets.delete("agentchat/bearer-token").await;
+                            let _ = secrets.delete("agentchat/bearer-origin").await;
                             self.inner.views.emit(&DomainEvent::SetupUpdated(
                                 SetupView::EnterServer {
                                     default_url: self.state().server_url.clone(),
@@ -1008,6 +1381,19 @@ impl Engine {
                 }
             }
         }
+        // Polling deadline reached without approval: return setup to a retryable state.
+        if !self.inner.shutdown.is_cancelled()
+            && !cancel.is_cancelled()
+            && self.state().login_generation == login_gen
+        {
+            self.inner
+                .views
+                .emit(&DomainEvent::SetupUpdated(SetupView::EnterServer {
+                    default_url: self.state().server_url.clone(),
+                    error: Some("Sign-in timed out. Please try again.".to_string()),
+                }));
+            self.bump();
+        }
     }
 
     /// `setup.sign_out`: complete sign-out teardown — cancels active login polls, clears
@@ -1019,10 +1405,15 @@ impl Engine {
                 "setup needs a local human".to_string(),
             ));
         }
-        // 1. Cancel any active login poll.
-        if let Some(tok) = self.state().login_poll_cancel.take() {
-            tok.cancel();
+        // 1. Cancel any active login poll and invalidate its generation BEFORE locking auth_lock.
+        {
+            let mut st = self.state();
+            if let Some(tok) = st.login_poll_cancel.take() {
+                tok.cancel();
+            }
+            st.login_generation = st.login_generation.wrapping_add(1);
         }
+        let _auth = self.inner.auth_lock.lock().await;
         // 2. Clear ServerClient in-memory bearer credentials & disconnect/reset live relay session.
         self.inner.directory.clear_credentials().await?;
         // 3. Delete persisted bearer token (propagate non-NotFound errors).
@@ -1040,6 +1431,13 @@ impl Engine {
                 )));
             }
         }
+        let _ = self
+            .inner
+            .platform
+            .secrets
+            .delete("agentchat/bearer-origin")
+            .await;
+        self.remove_local_secret("daemon:bearer_token");
         // 4. Clear enrolled state and own-device confirmations in memory and in SecretStore.
         self.clear_own_devices().await;
         self.inner

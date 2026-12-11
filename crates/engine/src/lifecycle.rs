@@ -57,6 +57,9 @@ impl Engine {
                     .store
                     .finish_ring_attempt(&attempt.id, RingAttemptStatus::Uncertain)
                     .await;
+                self.state()
+                    .uncertain_ring_tasks
+                    .insert(attempt.task.clone());
                 self.mark_delivery_uncertain(&attempt.task).await;
                 report.uncertain_rings += 1;
             }
@@ -75,6 +78,8 @@ impl Engine {
         self.load_rate_state().await;
         self.load_outbox_meta().await;
         self.load_outbound_tickets().await;
+        self.load_inbound_tickets().await;
+        self.load_live_deliveries().await;
         self.load_inbox().await;
         self.load_dirty_session_sync().await;
         self.load_account_action_policy().await;
@@ -94,6 +99,34 @@ impl Engine {
             self.state().server_url.get_or_insert(url);
         }
         let server_url = self.state().server_url.clone();
+        // Verify stored enrollment/bearer origin matches the active server URL (ES-14).
+        let current_origin = server_url
+            .as_deref()
+            .and_then(crate::share::canonical_origin);
+        let bound_origin = self
+            .inner
+            .identity
+            .enrolled_server()
+            .as_deref()
+            .and_then(crate::share::canonical_origin);
+        let bearer_origin = self
+            .inner
+            .platform
+            .secrets
+            .get("agentchat/bearer-origin")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|raw| String::from_utf8(raw.to_vec()).ok())
+            .as_deref()
+            .and_then(crate::share::canonical_origin);
+        let origin_mismatch = current_origin.is_some()
+            && ((bound_origin.is_some() && bound_origin != current_origin)
+                || (bearer_origin.is_some() && bearer_origin != current_origin));
+        if origin_mismatch {
+            let _ = self.inner.directory.clear_credentials().await;
+            self.inner.identity.mark_unenrolled_in_memory();
+        }
         if self.is_enrolled()
             && let Some(server) = server_url
         {
@@ -114,6 +147,7 @@ impl Engine {
         }
         report.resumed_envelopes = self.resume_pending_inbox().await;
         report.resumed_envelopes += self.resume_pending_loopback().await;
+        report.resumed_envelopes += self.resume_pending_answer_jobs().await;
         report.resent_envelopes = self.retry_outbox().await;
         if self.inner.identity.rotated || self.inner.identity.keys_unpublished() {
             self.publish_device_keys().await;
@@ -125,26 +159,27 @@ impl Engine {
     }
 
     /// Publishes device keys to the directory; clears the persisted `keys_unpublished` retry flag
-    /// ONLY when publication succeeds so transient outages retry automatically on future ticks.
+    /// ONLY when publication succeeds for the exact active KEM generation.
     pub async fn publish_device_keys(&self) {
+        let keys = self.public_keys();
+        let published_kem = keys.kem_key_id.clone();
         if self
             .inner
             .directory
-            .update_device_keys(&UpdateDeviceKeysRequest {
-                keys: self.public_keys(),
-            })
+            .update_device_keys(&UpdateDeviceKeysRequest { keys })
             .await
             .is_ok()
         {
             let _ = self
                 .inner
                 .identity
-                .mark_keys_published(self.inner.platform.secrets.as_ref())
+                .mark_keys_published_for(self.inner.platform.secrets.as_ref(), &published_kem)
                 .await;
         }
     }
 
-    /// Checks whether runtime KEM rotation is due (within `KEM_ROTATION_LEAD_S` of expiry) and
+    /// Checks whether runtime KEM rotation is due (within `KEM_ROTATION_LEAD_S` of expiry),
+    /// independently prunes retained KEM seeds whose 14-day retention window has elapsed, and
     /// publishes updated device keys if rotated or previously unpublished.
     pub async fn maybe_rotate_kem(&self) -> bool {
         let rotated = match self
@@ -159,6 +194,14 @@ impl Engine {
                 false
             }
         };
+        if let Err(err) = self
+            .inner
+            .identity
+            .prune_expired_kems(self.inner.platform.secrets.as_ref(), self.now())
+            .await
+        {
+            tracing::warn!(target: "agentchat::identity", %err, "retained KEM pruning failed");
+        }
         if rotated || self.inner.identity.keys_unpublished() {
             self.publish_device_keys().await;
         }
@@ -294,6 +337,12 @@ impl Engine {
                                 self.publish_device_keys().await;
                             }
                             self.retry_outbox().await;
+                            if !self.state().pending_inbox_ids.is_empty() {
+                                let _ = self.resume_pending_inbox().await;
+                            }
+                            if !self.state().pending_loopback_ids.is_empty() {
+                                let _ = self.resume_pending_loopback().await;
+                            }
                         }
                     }
                     None => liveness = None,
@@ -302,6 +351,12 @@ impl Engine {
                     n = n.wrapping_add(1);
                     self.expire_confined_turns().await;
                     self.retry_outbox().await;
+                    if !self.state().pending_inbox_ids.is_empty() {
+                        let _ = self.resume_pending_inbox().await;
+                    }
+                    if !self.state().pending_loopback_ids.is_empty() {
+                        let _ = self.resume_pending_loopback().await;
+                    }
                     let _ = self.maybe_rotate_kem().await;
                     if n % DISCOVERY_EVERY_TICKS == 1 {
                         self.prune_stale_hook_proofs().await;
@@ -316,6 +371,7 @@ impl Engine {
                     }
                     if n.is_multiple_of(PRUNE_EVERY_TICKS) {
                         let _ = self.inner.store.prune(self.now()).await;
+                        self.prune_terminal_tickets();
                     }
                 }
             }

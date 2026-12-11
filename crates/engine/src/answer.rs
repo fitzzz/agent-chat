@@ -132,6 +132,68 @@ impl Engine {
         }
     }
 
+    /// Cancels in-flight jobs belonging to a specific revoked/disconnected grant (ES-23).
+    pub(crate) fn cancel_jobs_for_grant(
+        &self,
+        grant: &agentchat_protocol::GrantId,
+        peer: Option<&agentchat_protocol::DeviceAddr>,
+    ) {
+        let st = self.state();
+        for job in st.jobs.values() {
+            if &job.grant == grant && peer.is_none_or(|p| &job.peer == p) {
+                job.token.cancel();
+            }
+        }
+    }
+
+    /// Checks whether a job for `delivery` is still authorized under the current ticket, grant,
+    /// session mode, and repository policy clamp (ES-23, ES-71).
+    async fn job_still_authorized(
+        &self,
+        delivery: &Cleared<InboundDelivery>,
+        mode: AnsweringMode,
+        owner_released: bool,
+    ) -> Option<SharedSessionRecord> {
+        let d = delivery.get();
+        let ticket_open = self
+            .state()
+            .tickets
+            .get(&d.body.task)
+            .is_some_and(crate::engine::Ticket::is_open);
+        if !ticket_open {
+            return None;
+        }
+        let grant = self.effective_grant(&d.grant, &d.body).await?;
+        if grant.revoked || grant.muted || grant.expires_at.is_some_and(|e| e <= self.now()) {
+            return None;
+        }
+        let session_id = d.effective_target()?.clone();
+        let session = self
+            .inner
+            .store
+            .get_shared_session(&session_id)
+            .await
+            .ok()
+            .flatten()?;
+        if session.stopped {
+            return None;
+        }
+        if !owner_released {
+            let mut effective_mode = session.mode.min(grant.mode);
+            if let Some(repo) = self.repo_policy_fail_closed(&session) {
+                if repo.disable_auto_answer {
+                    effective_mode = AnsweringMode::AskMeFirst;
+                } else if let Some(cap) = repo.max_mode {
+                    effective_mode = effective_mode.min(cap);
+                }
+            }
+            if effective_mode < mode {
+                return None;
+            }
+        }
+        Some(session)
+    }
+
     /// Number of in-flight automatic answer jobs.
     #[must_use]
     pub fn in_flight_jobs(&self) -> usize {
@@ -145,7 +207,12 @@ impl Engine {
         mode: AnsweringMode,
     ) {
         let d = delivery.get();
-        let Some(session_id) = d.body.target.clone() else {
+        let owner_released = delivery.receipt().stages.iter().any(|s| {
+            s.note
+                .as_deref()
+                .is_some_and(|n| n.starts_with("owner_release:"))
+        });
+        let Some(session_id) = d.effective_target().cloned() else {
             self.reject_request(&delivery, ReasonCode::PolicyDenied)
                 .await;
             return;
@@ -159,6 +226,20 @@ impl Engine {
             self.reject_request(&delivery, ReasonCode::NotAuthorized)
                 .await;
             return;
+        }
+        // Re-check effective authorization at registration (closes race when narrowing landed
+        // between evaluate_inbound and dispatch_answer, ES-71).
+        if self
+            .job_still_authorized(&delivery, mode, owner_released)
+            .await
+            .is_none()
+        {
+            self.redispatch_after_narrowing(delivery, opened, mode)
+                .await;
+            return;
+        }
+        if let Some(repo_root) = session.repo_root.as_deref() {
+            self.refresh_workspace_secrets(repo_root);
         }
         let answerer: Option<Arc<dyn Answerer>> = self
             .inner
@@ -185,8 +266,11 @@ impl Engine {
                 d.body.task.clone(),
                 AnswerJob {
                     session: session_id.clone(),
+                    grant: d.grant.clone(),
+                    peer: d.from.clone(),
                     mode,
                     generation: session.binding_generation,
+                    owner_released,
                     token: token.clone(),
                 },
             );
@@ -234,14 +318,20 @@ impl Engine {
         self.inner.tasks.spawn(async move {
             persist_engine.persist_rate_state().await;
         });
+        // Persist the authorized delivery so mid-answer restarts recover cleanly (ES-04).
+        self.persist_pending_answer_job(&delivery).await;
         let engine = self.clone();
         self.inner.tasks.spawn(async move {
             engine
-                .run_answer_job(delivery, opened, mode, session, answerer, token)
+                .run_answer_job(delivery, opened, mode, session, answerer, token, owner_released)
                 .await;
         });
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal job runner threading cleared delivery, session snapshot, and cancellation"
+    )]
     async fn run_answer_job(
         &self,
         delivery: Cleared<InboundDelivery>,
@@ -250,6 +340,7 @@ impl Engine {
         session: SharedSessionRecord,
         answerer: Arc<dyn Answerer>,
         token: CancellationToken,
+        owner_released: bool,
     ) {
         let started = self.now();
         let task = delivery.get().body.task.clone();
@@ -261,39 +352,36 @@ impl Engine {
         let result = match permit {
             None => None,
             Some(_permit) => {
-                // Re-check session generation before spending model tokens (closes brief race).
-                let pre_current = self
-                    .inner
-                    .store
-                    .get_shared_session(&session.id)
-                    .await
-                    .ok()
-                    .flatten();
-                let pre_narrowed = pre_current.as_ref().is_none_or(|c| {
-                    c.stopped
-                        || (c.binding_generation != session.binding_generation && c.mode < mode)
+                // Re-check ticket, grant, session mode, and repo clamp before spending tokens (ES-23, ES-71).
+                let current_session = self
+                    .job_still_authorized(&delivery, mode, owner_released)
+                    .await;
+                let pre_invalid = current_session.as_ref().is_none_or(|c| {
+                    c.binding_generation != session.binding_generation
+                        && c.shared_paths != session.shared_paths
                 });
-                if pre_narrowed || token.is_cancelled() {
+                if pre_invalid || token.is_cancelled() {
                     None
                 } else {
-                    let access = self.repo_access(&session);
+                    let active_session = current_session.unwrap_or_else(|| session.clone());
+                    let access = self.repo_access(&active_session);
                     let notes = self
                         .inner
                         .store
-                        .notes_for_share(&session.id)
+                        .notes_for_share(&active_session.id)
                         .await
                         .unwrap_or_default();
                     let context = if mode == AnsweringMode::ReadOnlySideHelper {
                         self.inner
                             .endpoints
-                            .context(&session.endpoint, SESSION_CONTEXT_MAX_BYTES)
+                            .context(&active_session.endpoint, SESSION_CONTEXT_MAX_BYTES)
                             .await
                             .ok()
                     } else {
                         None
                     };
                     let scope = AnswerScope {
-                        session: &session,
+                        session: &active_session,
                         repo: access.reader,
                         notes: &notes,
                         session_context: context.as_ref(),
@@ -309,25 +397,41 @@ impl Engine {
             }
         };
         self.state().jobs.remove(&task);
-        // GrantEpoch check: a narrowing or revocation since the job started voids wider output.
-        let current = self
-            .inner
-            .store
-            .get_shared_session(&session.id)
-            .await
-            .ok()
-            .flatten();
-        let narrowed = current.as_ref().is_none_or(|c| {
-            c.stopped || (c.binding_generation != session.binding_generation && c.mode < mode)
-        });
+        // Recheck ticket, grant liveness, session mode, and generation before emitting any reply (ES-23, ES-71).
+        let still_ok = !token.is_cancelled()
+            && self
+                .job_still_authorized(&delivery, mode, owner_released)
+                .await
+                .is_some_and(|c| {
+                    !(c.binding_generation != session.binding_generation
+                        && c.shared_paths != session.shared_paths)
+                });
         match result {
-            _ if narrowed || token.is_cancelled() => {
-                self.redispatch_after_narrowing(delivery, opened, mode)
-                    .await;
+            _ if !still_ok => {
+                self.forget_pending_answer_job(&task).await;
+                let grant_alive = self
+                    .effective_grant(&delivery.get().grant, &delivery.get().body)
+                    .await
+                    .is_some_and(|g| {
+                        !g.revoked && !g.muted && g.expires_at.is_none_or(|e| e > self.now())
+                    });
+                let ticket_open = self
+                    .state()
+                    .tickets
+                    .get(&task)
+                    .is_some_and(crate::engine::Ticket::is_open);
+                if grant_alive && ticket_open {
+                    self.redispatch_after_narrowing(delivery, opened, mode)
+                        .await;
+                } else if ticket_open {
+                    self.reject_request(&delivery, ReasonCode::NotAuthorized)
+                        .await;
+                }
             }
             None => {
+                self.forget_pending_answer_job(&task).await;
                 self.redispatch_after_narrowing(delivery, opened, mode)
-                    .await
+                    .await;
             }
             Some(Ok(AnswerOutcome::Draft {
                 text,
@@ -344,10 +448,12 @@ impl Engine {
                     emit_quiet_note,
                 )
                 .await;
+                self.forget_pending_answer_job(&task).await;
             }
             Some(Ok(AnswerOutcome::AskOwner { reason, partial })) => {
                 self.escalate_or_hold(opened.as_ref(), &delivery, reason, vec![], partial)
                     .await;
+                self.forget_pending_answer_job(&task).await;
             }
             Some(Err(e)) => {
                 tracing::warn!(target: "agentchat::answer", %e, "answerer failed; escalating");
@@ -359,6 +465,7 @@ impl Engine {
                     None,
                 )
                 .await;
+                self.forget_pending_answer_job(&task).await;
             }
         }
     }
@@ -372,12 +479,24 @@ impl Engine {
         Box::pin(async move {
             let d = delivery.get();
             let grant = self.effective_grant(&d.grant, &d.body).await;
-            let Some(grant) = grant else {
+            let Some(grant) = grant.filter(|g| {
+                !g.revoked && !g.muted && g.expires_at.is_none_or(|e| e > self.now())
+            }) else {
                 self.reject_request(&delivery, ReasonCode::NotAuthorized)
                     .await;
                 return;
             };
-            let new_mode = grant.mode.min(old_mode);
+            let mut new_mode = grant.mode.min(old_mode);
+            if let Some(sid) = d.effective_target()
+                && let Ok(sess) = self.session_record(sid).await
+                && let Some(repo) = self.repo_policy_fail_closed(&sess)
+            {
+                if repo.disable_auto_answer {
+                    new_mode = AnsweringMode::AskMeFirst;
+                } else if let Some(cap) = repo.max_mode {
+                    new_mode = new_mode.min(cap);
+                }
+            }
             if new_mode == AnsweringMode::AskMeFirst {
                 self.escalate_or_hold(
                     opened.as_ref(),
@@ -514,42 +633,176 @@ impl Engine {
         from_display: &str,
         note: Cleared<agentchat_policy::QuietNote>,
     ) {
-        // Zero live interruption: a next-turn note, never a ring. If the harness cannot inject
-        // quiet notes natively, fall back to an inbox digest note (PLAN.md §8).
+        // Zero live interruption: a next-turn note, never a ring. If the harness did not
+        // deliver the note natively (e.g. MCP pull-floor returns Queued), persist a daemon-authored
+        // digest note in the inbox deduplicated by (endpoint, ticket, is_note) (ES-42).
         let rendered = note.get().render();
         let outcome = self.inner.endpoints.note(endpoint, note).await;
-        if !matches!(
-            outcome,
-            Ok(DeliveryOutcome::Delivered { .. } | DeliveryOutcome::Queued)
-        ) {
+        if !matches!(outcome, Ok(DeliveryOutcome::Delivered { .. })) {
             let d = delivery.get();
-            self.state().inbox.push(InboxEntry {
-                endpoint: Some(endpoint.clone()),
-                item: InboxItem {
-                    ticket: d.body.task.clone(),
-                    thread: d.body.thread.clone(),
-                    from_display: from_display.to_string(),
-                    intent: Intent::Inform,
-                    framed_text: rendered,
-                    received_at: self.now(),
-                    turns_remaining: None,
-                    source: agentchat_policy::PeerOrigin::Peer,
-                    from_device: None,
-                    item_kind: Some(agentchat_policy::InboxItemKind::DaemonNotice),
-                },
-                is_note: true,
-                lease: None,
-                nudged: false,
-                last_ring_floor: false,
-                live_capability: None,
-                peer: None,
-                session_closed_title: None,
-                origin_evidence: None,
-                peer_route_grant: None,
-            });
-            self.persist_inbox().await;
+            let added = {
+                let mut st = self.state();
+                let dup = st.inbox.iter().any(|e| {
+                    e.is_note
+                        && e.endpoint.as_ref() == Some(endpoint)
+                        && e.item.ticket == d.body.task
+                });
+                if !dup {
+                    st.inbox.push(InboxEntry {
+                        endpoint: Some(endpoint.clone()),
+                        item: InboxItem {
+                            ticket: d.body.task.clone(),
+                            thread: d.body.thread.clone(),
+                            from_display: from_display.to_string(),
+                            intent: Intent::Inform,
+                            framed_text: rendered,
+                            received_at: self.now(),
+                            turns_remaining: None,
+                            source: agentchat_policy::PeerOrigin::Peer,
+                            from_device: None,
+                            item_kind: Some(agentchat_policy::InboxItemKind::DaemonNotice),
+                        },
+                        is_note: true,
+                        lease: None,
+                        nudged: false,
+                        last_ring_floor: false,
+                        live_capability: None,
+                        peer: None,
+                        session_closed_title: None,
+                        origin_evidence: None,
+                        peer_route_grant: None,
+                    });
+                    true
+                } else {
+                    false
+                }
+            };
+            if added {
+                self.persist_inbox().await;
+            }
         }
         self.state().quiet_notes += 1;
         self.bump();
+    }
+
+    /// Persists an authorized answer job delivery (MAC'd under ClearanceKey) so daemon crashes
+    /// mid-answer recover on startup instead of stranding the sender's ticket (ES-04).
+    pub(crate) async fn persist_pending_answer_job(&self, delivery: &Cleared<InboundDelivery>) {
+        let Some(record) =
+            agentchat_policy::to_delivery_record(delivery, &self.inner.identity.clearance)
+        else {
+            return;
+        };
+        let task = delivery.get().body.task.clone();
+        let _guard = self.inner.secrets_lock.lock().await;
+        let mut map: std::collections::BTreeMap<
+            agentchat_protocol::TaskId,
+            agentchat_policy::DeliveryRecord,
+        > = self
+            .get_encrypted_secret("agentchat/pending-answer-jobs", b"agentchat/v1/pending-answers")
+            .await
+            .unwrap_or_default();
+        map.insert(task, record);
+        let _ = self
+            .put_encrypted_secret(
+                "agentchat/pending-answer-jobs",
+                b"agentchat/v1/pending-answers",
+                &map,
+            )
+            .await;
+    }
+
+    pub(crate) async fn forget_pending_answer_job(&self, task: &agentchat_protocol::TaskId) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let mut map: std::collections::BTreeMap<
+            agentchat_protocol::TaskId,
+            agentchat_policy::DeliveryRecord,
+        > = self
+            .get_encrypted_secret("agentchat/pending-answer-jobs", b"agentchat/v1/pending-answers")
+            .await
+            .unwrap_or_default();
+        if map.remove(task).is_some() {
+            let _ = self
+                .put_encrypted_secret(
+                    "agentchat/pending-answer-jobs",
+                    b"agentchat/v1/pending-answers",
+                    &map,
+                )
+                .await;
+        }
+    }
+
+    /// Re-validates and resumes (or holds) automatic answer jobs interrupted by a crash (ES-04).
+    pub(crate) async fn resume_pending_answer_jobs(&self) -> usize {
+        let records: std::collections::BTreeMap<
+            agentchat_protocol::TaskId,
+            agentchat_policy::DeliveryRecord,
+        > = {
+            let _guard = self.inner.secrets_lock.lock().await;
+            self.get_encrypted_secret(
+                "agentchat/pending-answer-jobs",
+                b"agentchat/v1/pending-answers",
+            )
+            .await
+            .unwrap_or_default()
+        };
+        if records.is_empty() {
+            return 0;
+        }
+        let mut resumed = 0usize;
+        for (task, rec) in records {
+            // Skip if the task already reached a terminal state (e.g. reply sent before crash).
+            let terminal = self
+                .inner
+                .store
+                .task_get(&task)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|(state, _, _)| {
+                    matches!(
+                        state,
+                        TaskState::Completed
+                            | TaskState::Rejected
+                            | TaskState::Canceled
+                            | TaskState::Failed
+                    )
+                });
+            if terminal {
+                self.forget_pending_answer_job(&task).await;
+                continue;
+            }
+            let Some(delivery) =
+                agentchat_policy::restore_delivery(&rec, &self.inner.identity.clearance)
+            else {
+                self.forget_pending_answer_job(&task).await;
+                continue;
+            };
+            let d = delivery.get();
+            let mode = match d.route {
+                agentchat_policy::Route::AutoAnswer(m) => m,
+                _ => {
+                    self.forget_pending_answer_job(&task).await;
+                    continue;
+                }
+            };
+            // Ensure the inbound ticket is hydrated in memory before dispatching.
+            let my_keys = self.public_keys();
+            let header = agentchat_protocol::EnvelopeHeader {
+                v: agentchat_protocol::PROTOCOL_VERSION,
+                id: d.envelope_id.clone(),
+                from: d.from.clone(),
+                to: self.me(),
+                to_kem_key: my_keys.kem_key_id,
+                grant: d.grant.clone(),
+                sent_at: self.now(),
+                ttl_s: 3_600,
+                suite: my_keys.suite,
+            };
+            self.open_inbound_ticket(&header, &d.body, None).await;
+            self.dispatch_answer(delivery, None, mode).await;
+            resumed += 1;
+        }
+        resumed
     }
 }

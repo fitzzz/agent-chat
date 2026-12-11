@@ -3,7 +3,7 @@
 //! shell, write, network, or MCP tool *by construction*: the dispatcher is a closed `match` over
 //! three names, so a model asking for anything else gets an error result and nothing runs.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use agentchat_ports::{AnswerError, RepoReader, WorkerJob, WorkerOutput, WorkerRuntime};
 use agentchat_protocol::ContentRef;
@@ -11,14 +11,29 @@ use agentchat_scanner::{Scanner, Severity};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::model::{Block, Message, ModelClient, ModelRequest, Role, ToolSpec};
+use crate::SharedScanner;
+use crate::model::{Block, Message, ModelClient, ModelRequest, Role, StopReason, ToolSpec};
 
 /// The complete, closed tool surface of the side-helper.
 pub const READ_ONLY_TOOL_NAMES: [&str; 3] = ["list_files", "read_file", "grep"];
 
-const MAX_TOOL_OUTPUT_CHARS: usize = 16 * 1024;
+/// Maximum UTF-8 byte length of any single tool output (success or error) returned to the model.
+const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_GREP_PER_CALL: usize = 50;
 const MAX_LIST_IN_RESULT: usize = 500;
+
+/// Truncates `text` on a valid UTF-8 character boundary so its byte length is at most `max_bytes`.
+#[must_use]
+pub(crate) fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
 
 /// JSON-schema specs for the three read-only tools.
 #[must_use]
@@ -61,6 +76,9 @@ pub fn read_only_tools() -> Vec<ToolSpec> {
 
 /// Parses a worker's final text: a JSON object `{"answer": "...", "needs_owner": bool}`
 /// anywhere in the text, or plain text (with the `NEEDS_OWNER` sentinel honoured).
+///
+/// If the output looks like an incomplete/malformed JSON payload (e.g. truncated mid-object),
+/// it fails closed with `needs_owner = true` so raw JSON fragments are never sent as auto-replies.
 #[must_use]
 pub fn parse_worker_answer(text: &str) -> (String, bool) {
     if let (Some(start), Some(end)) = (text.find('{'), text.rfind('}'))
@@ -81,6 +99,14 @@ pub fn parse_worker_answer(text: &str) -> (String, bool) {
             .unwrap_or(false)
             || answer.is_empty();
         return (answer, needs_owner);
+    }
+    let trimmed = text.trim();
+    let looks_like_truncated_json = trimmed.starts_with('{')
+        || trimmed.starts_with("```json")
+        || trimmed.contains("\"answer\":")
+        || trimmed.contains("\"needs_owner\":");
+    if looks_like_truncated_json {
+        return (String::new(), true);
     }
     let needs_owner = text.contains("NEEDS_OWNER");
     (
@@ -116,7 +142,7 @@ fn prescan_for_prompt_detailed(scanner: &Scanner, text: &str) -> (String, u32, b
 /// In-daemon model tool loop.
 pub struct ApiWorker {
     client: Arc<dyn ModelClient>,
-    scanner: Arc<Scanner>,
+    scanner: SharedScanner,
     max_tokens: u32,
     id: String,
 }
@@ -130,6 +156,11 @@ impl core::fmt::Debug for ApiWorker {
 impl ApiWorker {
     #[must_use]
     pub fn new(client: Arc<dyn ModelClient>, scanner: Arc<Scanner>) -> Self {
+        Self::with_shared_scanner(client, Arc::new(RwLock::new(scanner)))
+    }
+
+    #[must_use]
+    pub fn with_shared_scanner(client: Arc<dyn ModelClient>, scanner: SharedScanner) -> Self {
         let id = format!("api:{}", client.id());
         Self {
             client,
@@ -137,6 +168,10 @@ impl ApiWorker {
             max_tokens: 1_024,
             id,
         }
+    }
+
+    fn current_scanner(&self) -> Arc<Scanner> {
+        Arc::clone(&self.scanner.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     async fn dispatch(
@@ -242,6 +277,14 @@ impl WorkerRuntime for ApiWorker {
                 max_tokens: self.max_tokens,
             };
             let response = self.client.complete(&request).await?;
+            if response.stop_reason != StopReason::Complete {
+                return Ok(WorkerOutput {
+                    answer_text: String::new(),
+                    needs_owner: true,
+                    sources,
+                    tool_calls_used: used,
+                });
+            }
             let tool_uses = response.tool_uses();
             if tool_uses.is_empty() {
                 let (answer_text, needs_owner) = parse_worker_answer(&response.text());
@@ -256,6 +299,7 @@ impl WorkerRuntime for ApiWorker {
                 role: Role::Assistant,
                 blocks: response.blocks.clone(),
             });
+            let scanner = self.current_scanner();
             let mut results = Vec::new();
             for (id, name, input) in tool_uses {
                 let outcome = match (&repo, budget_left && used < job.max_tool_calls) {
@@ -267,14 +311,16 @@ impl WorkerRuntime for ApiWorker {
                 };
                 let (content, is_error) = match outcome {
                     Ok((text, citation)) => {
-                        let (scanned, _, withheld) =
-                            prescan_for_prompt_detailed(&self.scanner, &text);
+                        let (scanned, _, withheld) = prescan_for_prompt_detailed(&scanner, &text);
                         if !withheld && let Some(c) = citation {
                             sources.push(c);
                         }
-                        (scanned.chars().take(MAX_TOOL_OUTPUT_CHARS).collect(), false)
+                        (truncate_utf8_bytes(&scanned, MAX_TOOL_OUTPUT_BYTES), false)
                     }
-                    Err(err) => (err, true),
+                    Err(err) => {
+                        let (scanned, _, _) = prescan_for_prompt_detailed(&scanner, &err);
+                        (truncate_utf8_bytes(&scanned, MAX_TOOL_OUTPUT_BYTES), true)
+                    }
                 };
                 results.push(Block::ToolResult {
                     id,
@@ -339,6 +385,7 @@ pub(crate) mod tests {
                     blocks: vec![Block::Text(
                         "{\"answer\":\"fallback\",\"needs_owner\":false}".into(),
                     )],
+                    stop_reason: StopReason::Complete,
                 }))
         }
     }
@@ -350,12 +397,14 @@ pub(crate) mod tests {
                 name: name.into(),
                 input,
             }],
+            stop_reason: StopReason::Complete,
         }
     }
 
     pub(crate) fn text(t: &str) -> ModelResponse {
         ModelResponse {
             blocks: vec![Block::Text(t.into())],
+            stop_reason: StopReason::Complete,
         }
     }
 

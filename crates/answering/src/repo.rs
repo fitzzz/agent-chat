@@ -235,6 +235,8 @@ pub fn load_repo_policy(repo_root: &Path) -> Option<RepoPolicy> {
 struct FsRepoInner {
     root: PathBuf,
     tracked: BTreeSet<String>,
+    /// Tracked paths whose index or working-tree contents differ from `HEAD` when opened.
+    dirty: BTreeSet<String>,
     fence: Scanner,
     commit: String,
     max_job_bytes: u64,
@@ -499,10 +501,15 @@ impl FsRepoInner {
                     .join("\n")
             }
         };
+        let commit = if self.dirty.contains(&rel) && self.commit != "worktree" {
+            format!("{}+worktree", self.commit)
+        } else {
+            self.commit.clone()
+        };
         Ok(RepoFile {
             rel_path: rel,
             content,
-            commit: self.commit.clone(),
+            commit,
         })
     }
 
@@ -562,12 +569,14 @@ impl FsRepoReader {
         let root = root
             .canonicalize()
             .map_err(|e| AnswerError::PathDenied(format!("repository root unavailable: {e}")))?;
-        let tracked: BTreeSet<String> = match tracked {
-            TrackedFiles::Listed(list) => list
-                .iter()
-                .filter_map(|p| normalize_rel_path(p).ok())
-                .collect(),
-            TrackedFiles::Git => git_ls_files(&root)?,
+        let (tracked, dirty): (BTreeSet<String>, BTreeSet<String>) = match tracked {
+            TrackedFiles::Listed(list) => (
+                list.iter()
+                    .filter_map(|p| normalize_rel_path(p).ok())
+                    .collect(),
+                BTreeSet::new(),
+            ),
+            TrackedFiles::Git => (git_ls_files(&root)?, git_dirty_files(&root)),
         };
         let shared_roots: Vec<String> = shared_paths
             .iter()
@@ -601,6 +610,7 @@ impl FsRepoReader {
             inner: Arc::new(FsRepoInner {
                 root,
                 tracked,
+                dirty,
                 fence,
                 commit,
                 max_job_bytes: DEFAULT_MAX_JOB_READ_BYTES,
@@ -730,6 +740,41 @@ fn git_head(root: &Path) -> Option<String> {
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Returns tracked paths whose staged index or working-tree contents differ from `HEAD`
+/// so citations accurately distinguish dirty worktree contents from committed `HEAD` blobs.
+fn git_dirty_files(root: &Path) -> BTreeSet<String> {
+    let mut dirty = BTreeSet::new();
+    let Ok(output) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=no"])
+        .output()
+    else {
+        return dirty;
+    };
+    if !output.status.success() {
+        return dirty;
+    }
+    let mut entries = output.stdout.split(|b| *b == 0);
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        if let Ok(path_str) = core::str::from_utf8(&entry[3..])
+            && let Ok(norm) = normalize_rel_path(path_str)
+        {
+            dirty.insert(norm);
+        }
+        // Renames/copies emit an extra NUL-terminated original path right after the new path.
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let _ = entries.next();
+        }
+    }
+    dirty
 }
 
 /// An always-empty reader (sessions without a repository: Mode 1 relies on notes only).

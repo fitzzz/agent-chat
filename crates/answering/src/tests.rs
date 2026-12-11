@@ -105,6 +105,7 @@ fn delivery(text: &str, intent: Intent, mode: AnsweringMode) -> InboundDelivery 
         sanitized_text: text.to_string(),
         removal_stats: RemovalStats::default(),
         risk_chips: Vec::new(),
+        resolved_target: None,
     }
 }
 
@@ -971,4 +972,177 @@ async fn device_scoped_exact_secret_scanner_redacts_prompts_in_both_modes() {
         );
         assert!(job.user_prompt.contains("event_id"));
     }
+}
+
+#[tokio::test]
+async fn truncated_model_responses_escalate_instead_of_auto_replying() {
+    use crate::api_worker::tests::ScriptedModel;
+    use crate::model::{
+        Block, ModelResponse, StopReason, parse_anthropic_response, parse_openai_response,
+    };
+    use crate::{ApiWorker, default_scanner};
+
+    // Anthropic max_tokens truncation
+    let anth = parse_anthropic_response(&serde_json::json!({
+        "content": [{"type": "text", "text": "{\"answer\": \"partial answer without closing"}],
+        "stop_reason": "max_tokens"
+    }))
+    .unwrap();
+    assert_eq!(anth.stop_reason, StopReason::MaxTokens);
+
+    // OpenAI length truncation
+    let oai = parse_openai_response(&serde_json::json!({
+        "choices": [{
+            "message": {"role": "assistant", "content": "{\"answer\": \"cut off"},
+            "finish_reason": "length"
+        }]
+    }))
+    .unwrap();
+    assert_eq!(oai.stop_reason, StopReason::MaxTokens);
+
+    let model = Arc::new(ScriptedModel::new(vec![anth, oai]));
+    let worker = ApiWorker::new(model, default_scanner());
+    let job = WorkerJob {
+        system_prompt: "sys".into(),
+        user_prompt: "q".into(),
+        allow_read_tools: false,
+        max_tool_calls: 0,
+    };
+    let out1 = worker.run(job.clone(), None).await.unwrap();
+    assert!(out1.needs_owner);
+    assert!(out1.answer_text.is_empty());
+
+    let out2 = worker.run(job.clone(), None).await.unwrap();
+    assert!(out2.needs_owner);
+    assert!(out2.answer_text.is_empty());
+
+    // Even if provider omits stop_reason, truncated JSON text must not become an auto-reply.
+    let bad_json_model = Arc::new(ScriptedModel::new(vec![ModelResponse {
+        blocks: vec![Block::Text("{\"answer\": \"truncated json".into())],
+        stop_reason: StopReason::Complete,
+    }]));
+    let worker3 = ApiWorker::new(bad_json_model, default_scanner());
+    let out3 = worker3.run(job, None).await.unwrap();
+    assert!(out3.needs_owner);
+    assert!(out3.answer_text.is_empty());
+}
+
+#[tokio::test]
+async fn pack_and_snapshot_prescan_labels_and_enforce_rendered_budgets() {
+    use crate::pack::{build_shared_pack, render_session_snapshot};
+    use crate::{EmptyRepoReader, build_device_scanner};
+    use agentchat_scanner::LocalSecret;
+
+    let marker = "my-custom-label-secret-value-4242";
+    let scanner = build_device_scanner(
+        &[LocalSecret {
+            label: "custom",
+            value: marker.as_bytes(),
+        }],
+        [9u8; 16],
+    );
+    let s = session();
+    let notes = vec![
+        SharedNote {
+            id: NoteId::from_timestamp_and_random(1, [9; 10]),
+            session: s.id.clone(),
+            title: format!("config {marker}"),
+            body: "clean body".into(),
+            created_at: Timestamp(1),
+        },
+        SharedNote {
+            id: NoteId::from_timestamp_and_random(1, [10; 10]),
+            session: s.id.clone(),
+            title: "safe note".into(),
+            body: "use event_id".into(),
+            created_at: Timestamp(2),
+        },
+    ];
+    let pack = build_shared_pack("config event_id", &EmptyRepoReader, &notes, &scanner, 120).await;
+    let rendered = pack.render();
+    assert!(!rendered.contains(marker));
+    assert!(rendered.len() <= 120, "rendered len {} > 120", rendered.len());
+
+    let ctx = SessionContext {
+        excerpts: vec![
+            ContextExcerpt {
+                source: format!("tab-{marker}"),
+                content: "harmless text".into(),
+            },
+            ContextExcerpt {
+                source: "clean-tab".into(),
+                content: "a".repeat(200),
+            },
+        ],
+        truncated: false,
+        captured_at: Timestamp(1),
+    };
+    let (snap, _) = render_session_snapshot(&ctx, &scanner, 100);
+    assert!(!snap.contains(marker));
+    assert!(snap.len() <= 100, "snapshot len {} > 100", snap.len());
+}
+
+#[tokio::test]
+async fn worktree_modifications_are_not_attributed_to_clean_head() {
+    use crate::{FsRepoReader, TrackedFiles};
+
+    let root = std::env::temp_dir().join(format!(
+        "agentchat-answering-worktree-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(root.join("clean.rs"), "pub fn a() {}\n").unwrap();
+    std::fs::write(root.join("dirty.rs"), "pub fn b() {}\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    // Modify tracked file without committing + add a newly staged file.
+    std::fs::write(root.join("dirty.rs"), "pub fn b() { /* edited */ }\n").unwrap();
+    std::fs::write(root.join("staged.rs"), "pub fn c() {}\n").unwrap();
+    run_git(&["add", "staged.rs"]);
+
+    let reader = FsRepoReader::open(&root, &[".".into()], &[], TrackedFiles::Git).unwrap();
+    let clean = reader.read("clean.rs", None, None).await.unwrap();
+    let dirty = reader.read("dirty.rs", None, None).await.unwrap();
+    let staged = reader.read("staged.rs", None, None).await.unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!clean.commit.ends_with("+worktree"));
+    assert!(dirty.commit.ends_with("+worktree"));
+    assert!(staged.commit.ends_with("+worktree"));
+    assert_eq!(dirty.commit, format!("{}+worktree", clean.commit));
+}
+
+#[test]
+fn workspace_dotenv_secret_collector_parses_secret_keys_safely() {
+    use crate::collect_workspace_dotenv_secrets;
+
+    let root = std::env::temp_dir().join(format!(
+        "agentchat-answering-dotenv-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join(".env"),
+        "PUBLIC_NAME=hello-world-123456\nCUSTOM_API_TOKEN=workspace-low-entropy-secret-999\n",
+    )
+    .unwrap();
+    let secrets = collect_workspace_dotenv_secrets(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(secrets.len(), 1);
+    assert_eq!(secrets[0].0, "dotenv:.env:CUSTOM_API_TOKEN");
+    assert_eq!(secrets[0].1, b"workspace-low-entropy-secret-999");
 }

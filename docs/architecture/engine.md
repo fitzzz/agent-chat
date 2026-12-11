@@ -31,7 +31,7 @@ Baseline specification in [PLAN.md](PLAN.md) §4.7, §4.11, §5, §6.2, §8. Thi
 4. `Store::outbox_reserve` records the envelope (crash boundary 1).
 5. `Link::send` transmits it, and the record moves to `OutboxState::Sent` (crash boundary 2).
 
-Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) and identical bytes until a `Control::Receipt` marks them `Acknowledged`. Receipts themselves are fire-and-forget.
+Records retry with jittered exponential backoff (5 s initial base doubling per retry attempt, capped at 600 s inclusive of jitter) and identical bytes until a `Control::Receipt` marks them `Acknowledged`. Receipts themselves are fire-and-forget.
 
 **Inbound (`pipeline/inbound.rs`).** The steps, in order:
 1. Parse the header.
@@ -67,16 +67,16 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
 
    The returned URL is `https://<server>/s/<share>#v=1&k=…`.
 2. **Grantee.** `open_share`:
-   - decrypts the descriptor (a wrong `k` fails);
+   - decrypts the descriptor using the client-minted `link.share` HKDF salt (a wrong `k` fails);
    - redeems with `t_redeem`;
-   - pins the directory-observed owner keys (`DirectoryObserved`);
+   - keeps the directory-observed owner keys tentative in `PendingRedeem` until the owner's `ShareAccept` proof verifies (never persisting an unverified pin beforehand);
    - sends E2EE `Control::ShareRedeem { proof = HMAC(k_auth, "redeem" ‖ owner ‖ grantee) }`.
-3. **Owner.** The owner enforces any `for_participant` restriction locally, fetches the grantee's keys from the directory, and requires them to equal the keys in the envelope. It then recomputes the proof with its **true** keys, so a server that substituted keys fails here. On success the owner:
+3. **Owner.** The owner enforces any `for_participant` restriction locally, fetches the grantee's keys from the directory, and checks identity binding under the pinned signing key (tolerating certified KEM rotation). It then recomputes the proof with its **true** keys, so a server that substituted keys fails here. On success the owner:
    - pins the grantee at `VerifiedByLink`;
    - creates the `Grant` (default intents `{ask, inform, request_action}`: action requests pass G4 and are decided at G11; `handoff` needs a local `allow_intent`), persists the session-grant index and the link's `k_auth` by grant in the `SecretStore`;
    - replies `Control::ShareAccept`.
 
-   The grantee verifies the accept proof and upgrades the owner to `VerifiedByLink`.
+   The grantee verifies the accept proof and pins the owner at `VerifiedByLink`.
 4. **Bidirectional pairing (`tunnel.rs`, ICR AUTO-LIVE-001).** As soon as the grantee has a local agent endpoint (`mcp.connect` / view `ConnectShareUrl`, or in place on the next `ask` / `listen` for an older accepted link) it creates or reuses its local session `S_B` (`is_grantee = true`, `LiveReadOnly`), stores a mirror `GrantSnapshot` with the SAME grant id authorizing the owner's device, registers `S_B` best effort (`Directory::connect_grant`), and sends `Control::SessionConnect` (proof = `share_link_proof(k_auth, Grantee, grantee_keys, owner_keys)`). The owner verifies the grant, the pinned `VerifiedByLink` sender, and the proof (when it still holds `k_auth`), then stores a `ReceivedShareRecord` keyed by the grant pointing at `S_B`, so either side can `ask` the other with no reverse link. `sync_server_sessions` never stops grantee sessions the server does not list.
 5. **Revoke & Close (`share.rs`, `tunnel.rs`).** `revoke_share` and `mcp.close_session` support symmetric teardown from either side:
    - **Owner closes:** stops the session, cancels in-flight jobs, rejects pending holds, cleans up open tickets / confined turns / tainted leases on revoked grants, sends `Control::GrantRevoked` to grantees BEFORE revoking server share links and stopping the server session, drops reverse routes, prunes LAN routes, refreshes views, and calls `Engine::bump()` so parked listeners with no remaining active interest exit with `WaitResult::Idle`.
@@ -193,7 +193,7 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
 
 **`AnswerRouter`.** Dispatches by `Route::AutoAnswer(mode)`. `default_answerers` returns `[Mode 1, Mode 2]`, both sharing the injected `WorkerRuntime`.
 
-**`ApiWorker` (`api_worker.rs`).** A bounded tool loop whose dispatcher is a closed `match` over exactly `list_files`, `read_file`, and `grep`. Any other tool name gets an error result and nothing runs. Every tool result is pre-scanned before it reaches the model: Critical findings are withheld, lower severities redacted, and results capped at 16 KiB. The budget is `max_tool_calls`; once it is spent, no tools are offered.
+**`ApiWorker` (`api_worker.rs`).** A bounded tool loop whose dispatcher is a closed `match` over exactly `list_files`, `read_file`, and `grep`. Any other tool name gets an error result and nothing runs. Every tool result (both success and error outputs) is pre-scanned before it reaches the model: Critical findings are withheld, lower severities redacted, and results truncated at 16 KiB UTF-8-safe bytes. Truncated or refused model completions escalate to the owner rather than auto-replying. The budget is `max_tool_calls`; once it is spent, no tools are offered.
 
 **`HttpModelClient` (`model.rs`).**
 - Speaks Anthropic Messages (`/v1/messages`, `x-api-key`, `anthropic-version: 2023-06-01`) or OpenAI-compatible Chat Completions (`/v1/chat/completions`, bearer key), using `reqwest` with rustls.
@@ -217,15 +217,12 @@ Records retry with jittered exponential backoff (5 s doubling, capped at 600 s) 
 
 ## Interface change requests
 
-These are filed here because a new `docs/architecture/icr/*.md` file would change the generated `AGENTS.md` resolver, which this work package does not own.
+These are tracked here alongside the engine architecture guide:
 
-- **WP3-001 `policy::escalate`.** Add `pub fn escalate(delivery: Cleared<InboundDelivery>, reason: HoldReason, chips: Vec<String>, now: Timestamp) -> Cleared<HeldRequest>` to `agentchat-policy`.
-  - **Current shim:** answerer escalations and DLP-held drafts re-run `evaluate_inbound` with `owner_paused = true`, which yields the hold. The real reason is kept as the hold's `display_reason` in memory; after a restart, restored cards show `Paused`.
-- **WP3-002 client-chosen `ShareId`.** The owner must seal the descriptor and verifier before the server assigns a `ShareId`, but `CreateShareRequest` has no id field.
-  - **Current shim:** both sides use the HKDF salt `ShareId::from_ulid(shared_session.ulid())`. The WP-6 landing page must use the same salt (`ShareRecord.shared_session` is public).
-  - **Proposal:** add `share: ShareId` to `CreateShareRequest` and use it as the salt.
+- **WP3-001 `policy::escalate_cleared` (Implemented).** `agentchat-policy` provides `pub fn escalate_cleared(delivery: &Cleared<InboundDelivery>, reason: HoldReason, chips: &[String], now: Timestamp) -> Option<Cleared<HeldRequest>>`, so answerer escalations, `NoAnswer`, confinement failures, and DLP-held drafts preserve their exact `HoldReason` and sanitized risk chips across restarts without re-running `evaluate_inbound`.
+- **WP3-002 client-chosen `ShareId` (Implemented).** `share_session` mints a distinct `ShareId` client-side, uses `link.share` as the HKDF salt for `k_desc` / `k_auth` / `t_redeem` (matching the landing-page WebCrypto vector), and submits it via `Directory::create_share_with_id`.
 - **WP3-003 `ports::RepoAccess`.** Promote the engine's `RepoOpener` closure to a `ports` trait. While answering may not depend on engine, the closure avoids a dependency edge.
-- **WP3-004 `ClientKind::Cli` confirm codes.** The code is shown only as a non-severe risk chip on the approval card. A dedicated `ApprovalCard.confirm_code` field would be cleaner.
+- **WP3-004 `ClientKind::Cli` confirm codes.** The code is shown only as a non-severe risk chip on the approval card (for both regular holds and `ActionHold`s). A dedicated `ApprovalCard.confirm_code` field would be cleaner.
 
 ## Tests
 

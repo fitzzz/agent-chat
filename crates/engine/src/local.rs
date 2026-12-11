@@ -183,10 +183,15 @@ impl Engine {
             PENDING_LOOPBACK_INDEX_AAD,
             &index,
         )
-        .await
+        .await?;
+        self.state()
+            .pending_loopback_ids
+            .insert(env.envelope_id.clone());
+        Ok(())
     }
 
     pub(crate) async fn clear_pending_loopback(&self, envelope_id: &EnvelopeId) {
+        self.state().pending_loopback_ids.remove(envelope_id);
         let _guard = self.inner.secrets_lock.lock().await;
         let _ = self
             .inner
@@ -229,7 +234,7 @@ impl Engine {
                 self.clear_pending_loopback(&id).await;
                 continue;
             };
-            let outcome = self.handle_local_loopback(env).await;
+            let outcome = self.handle_local_loopback_inner(env, true).await;
             if outcome == crate::pipeline::inbound::InboundOutcome::Processed {
                 resumed += 1;
             }
@@ -384,6 +389,7 @@ impl Engine {
         caller: &Caller,
         link: &ShareLink,
     ) -> Result<Option<ConnectResult>, EngineError> {
+        let _pair_guard = self.inner.pair_lock.lock().await;
         let now = self.now();
         let owner_share = self
             .state()
@@ -399,6 +405,15 @@ impl Engine {
         if !proofs_match(&derived.key_auth_key, owner_share.key_auth.as_slice()) {
             return Err(EngineError::Invalid(
                 "share link secret does not match".to_string(),
+            ));
+        }
+        if owner_share
+            .for_participant
+            .as_ref()
+            .is_some_and(|expected| expected != &self.me().participant)
+        {
+            return Err(EngineError::Forbidden(
+                "share link is restricted to a different participant".to_string(),
             ));
         }
 
@@ -420,7 +435,6 @@ impl Engine {
             ));
         }
 
-        let _pair_guard = self.inner.pair_lock.lock().await;
         let session_b = self.ensure_local_session(&ep_b).await?;
 
         // Idempotent reuse when these two sessions are already paired locally.

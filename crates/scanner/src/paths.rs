@@ -89,6 +89,19 @@ pub struct PathCandidate<'a> {
 pub(crate) struct PathFence {
     shared_roots: Vec<String>,
     deny: GlobSet,
+    deny_dirs: GlobSet,
+}
+
+fn build_glob(pat: &str) -> Result<globset::Glob, RulePackError> {
+    GlobBuilder::new(pat)
+        .case_insensitive(true)
+        .literal_separator(true)
+        .backslash_escape(true)
+        .build()
+        .map_err(|err| RulePackError::InvalidGlob {
+            glob: pat.to_string(),
+            message: err.to_string(),
+        })
 }
 
 impl PathFence {
@@ -97,26 +110,39 @@ impl PathFence {
         extra_deny: &[String],
     ) -> Result<Self, RulePackError> {
         let mut builder = GlobSetBuilder::new();
+        let mut dir_builder = GlobSetBuilder::new();
         for pat in DEFAULT_DENY_GLOBS
             .iter()
             .copied()
             .chain(extra_deny.iter().map(String::as_str))
         {
-            let glob = GlobBuilder::new(pat)
-                .case_insensitive(true)
-                .literal_separator(true)
-                .backslash_escape(true)
-                .build()
-                .map_err(|err| RulePackError::InvalidGlob {
-                    glob: pat.to_string(),
-                    message: err.to_string(),
-                })?;
-            builder.add(glob);
+            if let Some(dir_pat) = pat.strip_suffix("/**") {
+                builder.add(build_glob(pat)?);
+                if !dir_pat.is_empty() {
+                    dir_builder.add(build_glob(dir_pat)?);
+                }
+            } else if let Some(dir_pat) = pat.strip_suffix('/') {
+                let dir_pat = dir_pat.trim_end_matches('/');
+                if !dir_pat.is_empty() {
+                    builder.add(build_glob(&format!("{dir_pat}/**"))?);
+                    dir_builder.add(build_glob(dir_pat)?);
+                } else {
+                    builder.add(build_glob(pat)?);
+                }
+            } else {
+                builder.add(build_glob(pat)?);
+            }
         }
         let deny = builder.build().map_err(|err| RulePackError::InvalidGlob {
             glob: "<set>".to_string(),
             message: err.to_string(),
         })?;
+        let deny_dirs = dir_builder
+            .build()
+            .map_err(|err| RulePackError::InvalidGlob {
+                glob: "<dir-set>".to_string(),
+                message: err.to_string(),
+            })?;
         let mut roots = Vec::with_capacity(shared_roots.len());
         for root in shared_roots {
             let trimmed = root.trim();
@@ -133,6 +159,7 @@ impl PathFence {
         Ok(Self {
             shared_roots: roots,
             deny,
+            deny_dirs,
         })
     }
 
@@ -148,15 +175,16 @@ impl PathFence {
         if self.deny.is_match(norm) {
             return true;
         }
-        // Also test every ancestor directory so `secrets` (dir) itself is denied, and
-        // prefixes like `.ssh` are denied even when requested without a trailing file.
+        // Test every real ancestor path (including `norm` itself) against directory-subtree
+        // patterns only, so protected directories like `secrets` or `.ssh` are denied when
+        // requested directly while file rules like `src/x` or `src/?` never deny sibling files.
         let mut acc = String::new();
         for comp in norm.split('/') {
             if !acc.is_empty() {
                 acc.push('/');
             }
             acc.push_str(comp);
-            if self.deny.is_match(format!("{acc}/x").as_str()) {
+            if self.deny_dirs.is_match(acc.as_str()) {
                 return true;
             }
         }
@@ -384,5 +412,29 @@ mod tests {
         );
         let all = PathFence::new(&[".".to_string()], &[]).unwrap();
         assert!(all.check(&ok("src/lib.rs")).is_ok());
+    }
+
+    #[test]
+    fn file_deny_globs_do_not_block_sibling_files() {
+        let f = PathFence::new(
+            &[".".to_string()],
+            &[
+                "src/x".to_string(),
+                "docs/?".to_string(),
+                "private/".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(f.check(&ok("src/x")), Err(PathDenied::DeniedGlob));
+        assert_eq!(f.check(&ok("src/ok.rs")).unwrap(), "src/ok.rs");
+        assert_eq!(f.check(&ok("docs/a")), Err(PathDenied::DeniedGlob));
+        assert_eq!(f.check(&ok("docs/readme.md")).unwrap(), "docs/readme.md");
+        assert_eq!(f.check(&ok("private")), Err(PathDenied::DeniedGlob));
+        assert_eq!(
+            f.check(&ok("private/secret.txt")),
+            Err(PathDenied::DeniedGlob)
+        );
+        assert_eq!(f.check(&ok(".ssh")), Err(PathDenied::DeniedGlob));
+        assert_eq!(f.check(&ok("a/secrets")), Err(PathDenied::DeniedGlob));
     }
 }

@@ -98,14 +98,24 @@ pub async fn build_shared_pack(
     let files = repo.list().await.unwrap_or_default();
     let mut read_bytes = 0usize;
     for rel in files.into_iter().take(MAX_PACK_FILES) {
-        if read_bytes >= MAX_PACK_READ_BYTES {
+        let remaining = MAX_PACK_READ_BYTES.saturating_sub(read_bytes);
+        if remaining == 0 {
             break;
         }
         let Ok(file) = repo.read(&rel, None, None).await else {
             continue;
         };
-        read_bytes = read_bytes.saturating_add(file.content.len());
-        let lines: Vec<&str> = file.content.lines().collect();
+        let bounded_content = if file.content.len() > remaining {
+            let mut end = remaining;
+            while end > 0 && !file.content.is_char_boundary(end) {
+                end -= 1;
+            }
+            &file.content[..end]
+        } else {
+            file.content.as_str()
+        };
+        read_bytes = read_bytes.saturating_add(bounded_content.len());
+        let lines: Vec<&str> = bounded_content.lines().collect();
         for (chunk_idx, chunk) in lines.chunks(CHUNK_LINES).enumerate() {
             let start = chunk_idx * CHUNK_LINES + 1;
             let end = start + chunk.len() - 1;
@@ -126,25 +136,51 @@ pub async fn build_shared_pack(
     }
     let docs: Vec<String> = candidates.iter().map(|c| c.text.clone()).collect();
     let mut pack = ContextPack::default();
-    let mut used = 0usize;
+    let wrapper_bytes = "<shared_context>\n</shared_context>".len();
+    let mut used = wrapper_bytes;
     for (idx, _score) in bm25::rank(question, &docs) {
         let Some(item) = candidates.get(idx) else {
             continue;
         };
-        match prescan(scanner, &item.text) {
-            Prescan::Drop => pack.dropped_critical = pack.dropped_critical.saturating_add(1),
-            Prescan::Keep(text, redactions) => {
-                if used.saturating_add(text.len()) > budget_chars {
-                    continue;
-                }
-                used = used.saturating_add(text.len());
-                pack.redactions = pack.redactions.saturating_add(redactions);
-                pack.items.push(PackItem {
-                    text,
-                    ..item.clone()
-                });
+        let (label, label_redactions) = match prescan(scanner, &item.label) {
+            Prescan::Drop => {
+                pack.dropped_critical = pack.dropped_critical.saturating_add(1);
+                continue;
             }
+            Prescan::Keep(l, n) => (l, n),
+        };
+        let (text, text_redactions) = match prescan(scanner, &item.text) {
+            Prescan::Drop => {
+                pack.dropped_critical = pack.dropped_critical.saturating_add(1);
+                continue;
+            }
+            Prescan::Keep(t, n) => (t, n),
+        };
+        let next_num = pack.items.len() + 1;
+        let rendered_block = format!("[{next_num}] {label}\n{text}\n\n");
+        // Defense-in-depth scan over the combined rendered block in case label + body join
+        // across a secret boundary.
+        let combined_redactions = match prescan(scanner, &rendered_block) {
+            Prescan::Drop => {
+                pack.dropped_critical = pack.dropped_critical.saturating_add(1);
+                continue;
+            }
+            Prescan::Keep(_, n) => n,
+        };
+        if used.saturating_add(rendered_block.len()) > budget_chars {
+            continue;
         }
+        used = used.saturating_add(rendered_block.len());
+        pack.redactions = pack
+            .redactions
+            .saturating_add(label_redactions)
+            .saturating_add(text_redactions)
+            .saturating_add(combined_redactions);
+        pack.items.push(PackItem {
+            label,
+            text,
+            ..item.clone()
+        });
     }
     pack
 }
@@ -156,26 +192,44 @@ pub fn render_session_snapshot(
     scanner: &Scanner,
     max_chars: usize,
 ) -> (String, u32) {
-    let mut out = String::from("<owner_session_snapshot read_only=\"true\">\n");
+    let opening = "<owner_session_snapshot read_only=\"true\">\n";
+    let closing = "</owner_session_snapshot>";
+    if max_chars < opening.len().saturating_add(closing.len()) {
+        return (String::new(), 0);
+    }
+    let mut out = String::from(opening);
     let mut redactions = 0u32;
     for excerpt in &ctx.excerpts {
+        let Prescan::Keep(scanned_source, src_n) = prescan(scanner, &excerpt.source) else {
+            redactions = redactions.saturating_add(1);
+            continue;
+        };
         let (clean, _) = agentchat_policy::sanitize(&excerpt.content);
         let Prescan::Keep(text, n) = prescan(scanner, &clean) else {
             redactions = redactions.saturating_add(1);
             continue;
         };
-        redactions = redactions.saturating_add(n);
-        let block = format!(
-            "--- {} ---\n{}\n",
-            agentchat_policy::SafeLabel::new(&excerpt.source),
-            text
-        );
-        if out.len().saturating_add(block.len()) > max_chars {
+        let safe_source = agentchat_policy::SafeLabel::new(&scanned_source);
+        let block = format!("--- {safe_source} ---\n{text}\n");
+        let Prescan::Keep(final_block, blk_n) = prescan(scanner, &block) else {
+            redactions = redactions.saturating_add(1);
+            continue;
+        };
+        if out
+            .len()
+            .saturating_add(final_block.len())
+            .saturating_add(closing.len())
+            > max_chars
+        {
             break;
         }
-        out.push_str(&block);
+        redactions = redactions
+            .saturating_add(src_n)
+            .saturating_add(n)
+            .saturating_add(blk_n);
+        out.push_str(&final_block);
     }
-    out.push_str("</owner_session_snapshot>");
+    out.push_str(closing);
     (out, redactions)
 }
 

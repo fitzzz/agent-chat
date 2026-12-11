@@ -53,13 +53,14 @@ enum TransmitOutcome {
     WillRetry,
 }
 
-/// Jittered exponential backoff for outbox retries.
+/// Jittered exponential backoff for outbox retries (5 s base doubling, capped at 600 s).
 #[must_use]
 pub fn backoff_secs(attempts: u32, jitter: u64) -> u64 {
-    let exp = RETRY_BASE_S.saturating_mul(1u64 << attempts.min(7));
-    let capped = exp.min(RETRY_MAX_S);
-    let spread = (capped / 5).max(1);
-    capped - spread / 2 + jitter % spread
+    let shift = attempts.saturating_sub(1).min(7);
+    let exp = RETRY_BASE_S.saturating_mul(1u64 << shift);
+    let base = exp.min(RETRY_MAX_S);
+    let spread = (base / 5).max(1);
+    (base - spread / 2 + jitter % spread).min(RETRY_MAX_S)
 }
 
 impl Engine {
@@ -83,10 +84,12 @@ impl Engine {
             return Ok(SendOutcome::Blocked(ReasonCode::TooLarge));
         }
         let needs_receipt = !matches!(body.kind, BodyKind::Control(Control::Receipt { .. }));
+        let request_task = matches!(body.kind, BodyKind::Request(_)).then(|| body.task.clone());
         let pending_redeem_share = match &body.kind {
             BodyKind::Control(Control::ShareRedeem { share, .. }) => Some(share.clone()),
             _ => None,
         };
+        let scanner = self.current_scanner();
         let verdict = evaluate_outbound(
             body,
             &OutboundContext {
@@ -96,7 +99,7 @@ impl Engine {
                 tainted_turn_active,
                 allow_redacted_low: true,
             },
-            &self.inner.scanner,
+            &scanner,
         );
         let (cleared, redactions) = match verdict {
             OutboundVerdict::Send(c) => (c, 0),
@@ -215,6 +218,7 @@ impl Engine {
                 to: to.clone(),
                 requires_receipt: needs_receipt,
                 expires_at,
+                task: request_task,
             },
         );
         self.persist_outbox_meta().await;
@@ -288,13 +292,17 @@ impl Engine {
                     ?code,
                     "envelope permanently rejected; marking outbox Failed"
                 );
-                self.state().outbox_meta.remove(id);
+                let removed = self.state().outbox_meta.remove(id);
                 self.persist_outbox_meta().await;
                 let _ = self
                     .inner
                     .store
                     .outbox_set(id, OutboxState::Failed, attempts, now)
                     .await;
+                if let Some(task) = removed.and_then(|m| m.task) {
+                    self.fail_outbound_task(&task, agentchat_protocol::TaskState::Rejected, code)
+                        .await;
+                }
                 TransmitOutcome::Rejected(code)
             }
             Err(err) => {
@@ -309,21 +317,54 @@ impl Engine {
         }
     }
 
+    async fn fail_outbound_task(
+        &self,
+        task: &agentchat_protocol::TaskId,
+        state: agentchat_protocol::TaskState,
+        reason: ReasonCode,
+    ) {
+        let updated = {
+            let mut st = self.state();
+            let removed_stored = st.outbound_tickets.remove(task).is_some();
+            let mut changed = removed_stored;
+            if let Some(t) = st.tickets.get_mut(task)
+                && t.direction == crate::engine::Direction::Outbound
+                && t.is_open()
+            {
+                t.state = state;
+                t.reason = Some(reason);
+                changed = true;
+            }
+            changed
+        };
+        if updated {
+            self.persist_outbound_tickets().await;
+            let _ = self
+                .inner
+                .store
+                .task_set(task, state, Some(reason), None)
+                .await;
+            self.bump();
+        }
+    }
+
     /// Re-sends every due `Reserved`/`Sent` outbox record with its IDENTICAL sealed envelope
     /// (crash boundaries 1 and 2; the receiver deduplicates on `EnvelopeId`). Expired records
     /// (`expires_at <= now`) or permanently rejected records transition to `OutboxState::Failed`
-    /// and stop retrying.
+    /// and fail any open outbound request ticket so waiters never hang (ES-12).
     pub async fn retry_outbox(&self) -> usize {
         let now = self.now();
-        let Ok(due) = self.inner.store.outbox_due(now).await else {
-            return 0;
-        };
-        let mut sent = 0;
+        let mut expired_tasks: Vec<agentchat_protocol::TaskId> = Vec::new();
         let mut pruned_meta = false;
+        let due = self.inner.store.outbox_due(now).await.unwrap_or_default();
+        let mut sent = 0;
         for rec in due {
             if rec.expires_at <= now {
-                if self.state().outbox_meta.remove(&rec.envelope_id).is_some() {
+                if let Some(meta) = self.state().outbox_meta.remove(&rec.envelope_id) {
                     pruned_meta = true;
+                    if let Some(task) = meta.task {
+                        expired_tasks.push(task);
+                    }
                 }
                 let _ = self
                     .inner
@@ -350,8 +391,35 @@ impl Engine {
             .await;
             sent += 1;
         }
+        // Also sweep expired outbox_meta entries that SqliteStore::outbox_due already marked
+        // Failed before returning due rows (ES-12).
+        {
+            let mut st = self.state();
+            let expired_ids: Vec<EnvelopeId> = st
+                .outbox_meta
+                .iter()
+                .filter(|(_, m)| m.expires_at <= now)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in expired_ids {
+                if let Some(meta) = st.outbox_meta.remove(&id) {
+                    pruned_meta = true;
+                    if let Some(task) = meta.task {
+                        expired_tasks.push(task);
+                    }
+                }
+            }
+        }
         if pruned_meta {
             self.persist_outbox_meta().await;
+        }
+        for task in expired_tasks {
+            self.fail_outbound_task(
+                &task,
+                agentchat_protocol::TaskState::Failed,
+                ReasonCode::Expired,
+            )
+            .await;
         }
         sent
     }
@@ -413,7 +481,12 @@ mod tests {
         let b = backoff_secs(3, 0);
         let c = backoff_secs(30, 0);
         assert!(a < b);
+        assert!(a <= RETRY_BASE_S);
         assert!(c <= RETRY_MAX_S);
-        assert!(backoff_secs(1, 1_000_000) <= RETRY_BASE_S * 2 + RETRY_BASE_S);
+        // Sweep jitter values at saturation: delay must NEVER exceed RETRY_MAX_S (ES-13).
+        for j in 0..200 {
+            assert!(backoff_secs(30, j) <= RETRY_MAX_S);
+        }
+        assert!(backoff_secs(1, 1_000_000) <= RETRY_BASE_S + RETRY_BASE_S / 5);
     }
 }

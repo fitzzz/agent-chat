@@ -1831,7 +1831,8 @@ async fn grant_expiry_enforced_and_muted_grant_cannot_be_overwritten_by_re_redee
     unmuted.muted = false;
     alice.store.put_grant(&unmuted).await.unwrap();
     w.clock.advance_ms(180_000);
-    let ask_res = bob
+    // ES-19: grantee-side discovery & routing also enforces the grant deadline locally.
+    let ask_err = bob
         .engine
         .ask(
             &bob.me_mcp(),
@@ -1846,8 +1847,59 @@ async fn grant_expiry_enforced_and_muted_grant_cannot_be_overwritten_by_re_redee
             },
         )
         .await
-        .unwrap();
-    assert_eq!(ask_res.state, TaskState::Rejected);
+        .unwrap_err();
+    assert!(matches!(ask_err, EngineError::NotFound(_)));
+    // Owner side also rejects a raw envelope carrying the expired grant.
+    let raw_req = agentchat_protocol::EnvelopeBody {
+        thread: ThreadId::from_timestamp_and_random(T0 + 200_000, [7; 10]),
+        task: TaskId::from_timestamp_and_random(T0 + 200_000, [8; 10]),
+        seq: 0,
+        hops: 0,
+        target: Some(rec.session.clone()),
+        binding_generation: 0,
+        kind: agentchat_protocol::BodyKind::Request(agentchat_protocol::Request {
+            intent: Intent::Ask,
+            text: "Are you still open?".into(),
+            refs: vec![],
+            turn_budget: None,
+        }),
+    };
+    let raw_hdr = agentchat_protocol::EnvelopeHeader {
+        v: agentchat_protocol::PROTOCOL_VERSION,
+        id: agentchat_protocol::EnvelopeId::from_timestamp_and_random(T0 + 200_000, [9; 10]),
+        from: bob.addr.clone(),
+        to: alice.addr.clone(),
+        to_kem_key: alice.engine.public_keys().kem_key_id,
+        grant: rec.grant.clone(),
+        sent_at: w.clock.now(),
+        ttl_s: 600,
+        suite: agentchat_protocol::CipherSuite::X25519ChaCha20,
+    };
+    let raw_sealed = agentchat_crypto::seal_envelope(
+        &raw_hdr,
+        &serde_json::to_vec(&raw_req).unwrap(),
+        &bob.engine.keys_snapshot(),
+        &alice.engine.public_keys(),
+        &mut agentchat_testkit::SeededRng::new(99),
+    )
+    .unwrap();
+    let inbound_outcome = alice
+        .engine
+        .handle_incoming(agentchat_ports::Incoming {
+            envelope: raw_sealed,
+            ack: agentchat_ports::AckToken {
+                link: agentchat_ports::LinkKind::Relay,
+                cursor: 999,
+                envelope_id: raw_hdr.id.clone(),
+            },
+            received_via: agentchat_ports::LinkKind::Relay,
+        })
+        .await;
+    assert_eq!(
+        inbound_outcome,
+        agentchat_engine::pipeline::inbound::InboundOutcome::Processed
+    );
+    assert!(alice.engine.pending_holds().is_empty());
 }
 
 #[tokio::test]
@@ -1906,6 +1958,34 @@ async fn control_receipt_and_grant_revoked_enforce_object_ownership() {
         .await;
     assert_eq!(
         outcome,
+        agentchat_engine::pipeline::inbound::InboundOutcome::Dropped("g4:control_grant_mismatch")
+    );
+    // 1b. Even if Carol matches header.grant == body.grant == ab.grant, owner check blocks it.
+    let mut matched_header = header.clone();
+    matched_header.id = agentchat_protocol::EnvelopeId::from_timestamp_and_random(T0, [13; 10]);
+    matched_header.grant = ab.grant.clone();
+    let matched_sealed = agentchat_crypto::seal_envelope(
+        &matched_header,
+        &serde_json::to_vec(&forged_revoke).unwrap(),
+        &carol.engine.keys_snapshot(),
+        &bob.engine.public_keys(),
+        &mut agentchat_testkit::SeededRng::new(45),
+    )
+    .unwrap();
+    let matched_outcome = bob
+        .engine
+        .handle_incoming(agentchat_ports::Incoming {
+            envelope: matched_sealed,
+            ack: agentchat_ports::AckToken {
+                link: agentchat_ports::LinkKind::Relay,
+                cursor: 903,
+                envelope_id: matched_header.id.clone(),
+            },
+            received_via: agentchat_ports::LinkKind::Relay,
+        })
+        .await;
+    assert_eq!(
+        matched_outcome,
         agentchat_engine::pipeline::inbound::InboundOutcome::Dropped(
             "grant revocation not authorized by owner"
         )

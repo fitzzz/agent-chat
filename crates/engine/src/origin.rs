@@ -753,7 +753,7 @@ impl Engine {
             return;
         }
         for turn in &downgraded {
-            self.write_marker(turn).await;
+            let _ = self.write_marker(turn).await;
             if let Some(session) = turn.session.clone() {
                 let (peer_display, _) = self.peer_display(&turn.peer).await;
                 self.inner

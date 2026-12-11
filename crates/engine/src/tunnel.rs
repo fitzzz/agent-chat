@@ -38,6 +38,7 @@ use zeroize::Zeroizing;
 
 use crate::engine::{Caller, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS, sanitize_label};
 use crate::live::ReleaseReason;
+use crate::pipeline::outbound::SendOutcome;
 use crate::share::default_intents;
 
 const GRANT_KEY_AAD: &[u8] = b"agentchat/v1/grant-key";
@@ -105,6 +106,7 @@ impl Engine {
         &self,
         endpoint: &EndpointId,
     ) -> Result<SharedSessionRecord, EngineError> {
+        let _create_guard = self.inner.session_create_lock.lock().await;
         if let Some(existing) = self
             .inner
             .store
@@ -148,7 +150,9 @@ impl Engine {
                 "this connection was revoked".to_string(),
             ));
         }
-        if let Some(existing) = self.inner.store.grant(&record.grant).await? {
+        if let Some(existing) = self.inner.store.grant(&record.grant).await?
+            && !existing.revoked
+        {
             return Ok(existing.session);
         }
         let owner_pin = self
@@ -162,44 +166,18 @@ impl Engine {
             })?;
         let session = self.ensure_local_session(endpoint).await?;
         let summary = self.endpoint_summary(endpoint).await;
+        let mirror_expiry = self.state().grant_expiries.get(&record.grant).copied();
         let grant = GrantSnapshot {
             id: record.grant.clone(),
             session: session.id.clone(),
             grantee_devices: vec![record.owner.clone()],
             intents: default_intents(),
             mode: session.mode,
-            expires_at: None,
+            expires_at: mirror_expiry,
             revoked: false,
             muted: false,
             action_policy: None,
         };
-        self.inner.store.put_grant(&grant).await?;
-        self.state()
-            .session_grants
-            .entry(session.id.clone())
-            .or_default()
-            .insert(grant.id.clone());
-        self.persist_session_grants_fallback().await;
-        match self
-            .inner
-            .directory
-            .connect_grant(
-                &record.grant,
-                &ConnectGrantRequest {
-                    grantee_shared_session: session.id.clone(),
-                    title: session.title.clone(),
-                    runs_in: session.runs_in.clone(),
-                    answering_mode: session.mode,
-                    wakes_by_itself: summary.as_ref().is_some_and(|s| s.wakes_by_itself),
-                },
-            )
-            .await
-        {
-            Ok(()) | Err(DirectoryError::NotImplemented(_)) => {}
-            Err(err) => {
-                tracing::warn!(target: "agentchat::tunnel", %err, "server connect_grant failed; tunnel still works peer-to-peer");
-            }
-        }
         let proof = match self.load_grant_key(&record.grant).await {
             Some(key) => share_link_proof(
                 &key,
@@ -227,8 +205,48 @@ impl Engine {
                 proof: B64(proof),
             }),
         };
-        self.send_body(&record.owner, &record.grant, body, false)
-            .await?;
+        // Persist mirror grant only after verifying SessionConnect is accepted by outbound policy
+        // and link transmission, so a rejected control never leaves a one-sided grant (ES-20).
+        match self
+            .send_body(&record.owner, &record.grant, body, false)
+            .await
+        {
+            Ok(SendOutcome::Sent { .. }) => {}
+            Ok(SendOutcome::Blocked(code)) => return Err(EngineError::Policy(code)),
+            Ok(SendOutcome::Held { .. }) => {
+                return Err(EngineError::Unavailable(
+                    "session connect control message blocked by outbound policy".to_string(),
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+        self.inner.store.put_grant(&grant).await?;
+        self.state()
+            .session_grants
+            .entry(session.id.clone())
+            .or_default()
+            .insert(grant.id.clone());
+        self.persist_session_grants_fallback().await;
+        match self
+            .inner
+            .directory
+            .connect_grant(
+                &record.grant,
+                &ConnectGrantRequest {
+                    grantee_shared_session: session.id.clone(),
+                    title: session.title.clone(),
+                    runs_in: session.runs_in.clone(),
+                    answering_mode: session.mode,
+                    wakes_by_itself: summary.as_ref().is_some_and(|s| s.wakes_by_itself),
+                },
+            )
+            .await
+        {
+            Ok(()) | Err(DirectoryError::NotImplemented(_)) => {}
+            Err(err) => {
+                tracing::warn!(target: "agentchat::tunnel", %err, "server connect_grant failed; tunnel still works peer-to-peer");
+            }
+        }
         self.promote_live_hook_anchor(endpoint).await;
         self.refresh_sessions_view().await;
         self.bump();
@@ -280,6 +298,11 @@ impl Engine {
         caller: &Caller,
         url: &str,
     ) -> Result<ConnectResult, EngineError> {
+        if caller.kind == agentchat_ipc_contract::ClientKind::McpShim && caller.endpoint.is_none() {
+            return Err(EngineError::Forbidden(
+                "no calling session is bound to this connection".to_string(),
+            ));
+        }
         if let Some(ep) = &caller.endpoint
             && self.confined_turn(ep).is_some()
         {
@@ -287,6 +310,7 @@ impl Engine {
                 "connect is blocked during a peer turn".to_string(),
             ));
         }
+        let connect_gen = self.state().connect_cancel_gen;
         // Transparent zero-server local pairing when `url` is an active share on THIS daemon.
         if let Ok(link) = ShareLink::parse_url(url)
             && let Some(local_result) = self.connect_local(caller, &link).await?
@@ -294,9 +318,22 @@ impl Engine {
             return Ok(local_result);
         }
         let opened = self.open_share(url).await?;
+        if self.state().connect_cancel_gen != connect_gen {
+            self.forget_pending_redeem(&opened.share).await;
+            return Err(EngineError::Forbidden(
+                "connection cancelled by close-all".to_string(),
+            ));
+        }
         let accepted = self
             .wait_share_accepted(&opened.share, CONNECT_ACCEPT_WAIT_MS)
             .await;
+        if self.state().connect_cancel_gen != connect_gen {
+            self.state().pending_pairs.remove(&opened.share);
+            self.forget_pending_redeem(&opened.share).await;
+            return Err(EngineError::Forbidden(
+                "connection cancelled by close-all".to_string(),
+            ));
+        }
         let Some(record) = accepted else {
             // Only register a deferred pair if `ShareAccept` did not arrive within the inline wait,
             // preventing a concurrent race between `complete_pending_pair` and `connect_share`.
@@ -401,9 +438,30 @@ impl Engine {
             .filter(|p| !p.revoked && p.trust >= TrustLevel::VerifiedByLink)
             .ok_or_else(|| EngineError::Forbidden("grantee device not verified".to_string()))?;
         if let Some(key) = self.load_grant_key(grant).await {
-            let expected =
-                share_link_proof(&key, ShareRole::Grantee, &pin.keys, &self.public_keys());
-            if !proofs_match(&expected, proof) {
+            let my_bundle = self.inner.identity.keys_snapshot();
+            let my_keys_list = my_bundle.all_public_keys();
+            let mut grantee_candidates = vec![pin.keys.clone()];
+            if let Ok(devices) = self
+                .inner
+                .directory
+                .devices(&header.from.participant)
+                .await
+                && let Some(dir_dev) = devices
+                    .into_iter()
+                    .find(|d| d.id == header.from.device && !d.revoked)
+                && dir_dev.keys.sign == pin.keys.sign
+                && agentchat_crypto::verify_kem_cert(&dir_dev.keys, self.now()).is_ok()
+                && !grantee_candidates.contains(&dir_dev.keys)
+            {
+                grantee_candidates.push(dir_dev.keys);
+            }
+            let valid = grantee_candidates.iter().any(|gk| {
+                my_keys_list.iter().any(|ok| {
+                    let expected = share_link_proof(&key, ShareRole::Grantee, gk, ok);
+                    proofs_match(&expected, proof)
+                })
+            });
+            if !valid {
                 return Err(EngineError::Forbidden(
                     "session connect proof mismatch".to_string(),
                 ));
@@ -431,7 +489,8 @@ impl Engine {
     /// Cleans up open tickets, holds, leases, and active confined turns belonging to a closed or
     /// disconnected grant without prematurely bumping progress waiters.
     pub(crate) async fn cleanup_closed_grant(&self, grant: &GrantId, peer: Option<&DeviceAddr>) {
-        let (closed_tickets, removed_outbound, stale_holds, lease_removed, confined_eps) = {
+        self.cancel_jobs_for_grant(grant, peer);
+        let (closed_tickets, removed_outbound, inbox_changed, stale_holds, lease_removed, confined_eps) = {
             let mut st = self.state();
             let mut closed_tickets = Vec::new();
             let mut removed_outbound = false;
@@ -451,11 +510,29 @@ impl Engine {
                 }
                 st.live_deliveries.remove(tk);
             }
-            if !closed_tickets.is_empty() {
-                st.inbox.retain(|e| {
-                    !(e.live_capability.is_some() && closed_tickets.contains(&e.item.ticket))
-                });
-            }
+            let before_inbox = st.inbox.len();
+            // Remove ALL pending Request inbox entries for closed tickets or this grant
+            // (including owner-approved ApproveLive entries with live_capability == None),
+            // while preserving DaemonNotice (closing notices) and completed Reply items (ES-24).
+            let grant_tickets: BTreeSet<agentchat_protocol::TaskId> = st
+                .tickets
+                .iter()
+                .filter(|(_, t)| t.grant == *grant && peer.is_none_or(|p| t.peer == *p))
+                .map(|(tk, _)| tk.clone())
+                .collect();
+            st.inbox.retain(|e| {
+                let is_req = e.item.item_kind.unwrap_or(InboxItemKind::Request)
+                    == InboxItemKind::Request;
+                if !is_req {
+                    return true;
+                }
+                let matches_ticket = closed_tickets.contains(&e.item.ticket)
+                    || grant_tickets.contains(&e.item.ticket);
+                let matches_grant = e.peer_route_grant.as_ref() == Some(grant)
+                    && peer.is_none_or(|p| e.peer.as_ref() == Some(p));
+                !(matches_ticket || matches_grant)
+            });
+            let inbox_changed = st.inbox.len() != before_inbox;
             let hold_ids: Vec<_> = st
                 .holds
                 .iter()
@@ -481,10 +558,12 @@ impl Engine {
             if peer.is_none() {
                 st.thread_auto_turns.retain(|(g, _), _| g != grant);
                 st.thread_auto_turns_order.retain(|(g, _)| g != grant);
+                st.grant_expiries.remove(grant);
             }
             (
                 closed_tickets,
                 removed_outbound,
+                inbox_changed,
                 stale_holds,
                 lease_removed,
                 confined_eps,
@@ -492,6 +571,9 @@ impl Engine {
         };
         if removed_outbound {
             self.persist_outbound_tickets().await;
+        }
+        if inbox_changed {
+            self.persist_inbox().await;
         }
         if !closed_tickets.is_empty() {
             for tk in &closed_tickets {
@@ -836,21 +918,21 @@ impl Engine {
 
     /// Grantee "Disconnect": tell the owner to drop this device's route, then forget locally.
     /// Returns `true` when the `Control::SessionDisconnect` envelope was queued/sent to the owner.
-    pub(crate) async fn disconnect_received(
+    pub(crate) async fn disconnect_received_from(
         &self,
         record: &ReceivedShareRecord,
+        explicit_initiator: Option<&EndpointId>,
     ) -> Result<bool, EngineError> {
         if self.is_local_pair_grant(&record.grant) {
-            let initiator_ep = self.local_pair_by_grant(&record.grant).map(|p| {
+            let inferred = self.local_pair_by_grant(&record.grant).map(|p| {
                 if record.grant == p.grant_b_to_a {
                     p.ep_b
                 } else {
                     p.ep_a
                 }
             });
-            return self
-                .teardown_local_pair(&record.grant, initiator_ep.as_ref())
-                .await;
+            let initiator = explicit_initiator.or(inferred.as_ref());
+            return self.teardown_local_pair(&record.grant, initiator).await;
         }
         let local = self.inner.store.grant(&record.grant).await?;
         let local_session_id = local
@@ -868,10 +950,11 @@ impl Engine {
                 session: local_session_id,
             }),
         };
-        let notified = self
-            .send_body(&record.owner, &record.grant, body, false)
-            .await
-            .is_ok();
+        let notified = matches!(
+            self.send_body(&record.owner, &record.grant, body, false)
+                .await,
+            Ok(SendOutcome::Sent { .. })
+        );
         self.cleanup_closed_grant(&record.grant, Some(&record.owner))
             .await;
         if let Some(g) = &local {

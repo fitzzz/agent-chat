@@ -68,15 +68,20 @@ impl Engine {
         let origin_evidence = self
             .ticket(&delivery.get().body.task)
             .and_then(|t| t.origin_evidence);
-        self.register_hold(
-            held,
-            None,
-            Vec::new(),
-            draft,
-            opened.cloned(),
-            origin_evidence,
-        )
-        .await;
+        if let Err(err) = self
+            .register_hold(
+                held,
+                None,
+                Vec::new(),
+                draft,
+                opened.cloned(),
+                origin_evidence,
+            )
+            .await
+        {
+            tracing::warn!(target: "agentchat::holds", %err, "failed to durably persist escalated hold");
+            self.reject_request(delivery, ReasonCode::Unavailable).await;
+        }
     }
 
     pub(crate) async fn escalate(
@@ -99,10 +104,12 @@ impl Engine {
         draft: Option<String>,
         opened: Option<Opened>,
         origin_evidence: Option<OriginEvidence>,
-    ) -> HoldId {
+    ) -> Result<HoldId, EngineError> {
         let id = self.inner.ids.hold();
         let record = to_record(&held, &self.inner.identity.clearance);
-        let _ = self.inner.store.hold_put(&id, &record).await;
+        // Propagate store failure (ES-46): never emit HoldAdded or announce HeldForOwner
+        // without a durable hold record.
+        self.inner.store.hold_put(&id, &record).await?;
         if let Some(ref draft_text) = draft {
             self.persist_hold_draft(&id, Some(draft_text)).await;
         }
@@ -161,7 +168,7 @@ impl Engine {
             session.as_ref(),
         );
         self.bump();
-        id
+        Ok(id)
     }
 
     #[allow(
@@ -180,7 +187,7 @@ impl Engine {
     ) -> HoldEntry {
         let h = held.get();
         let reason = display_reason.unwrap_or(h.reason);
-        let session = h.body.target.clone();
+        let session = h.effective_target().cloned();
         let session_title = match &session {
             Some(s) => self.session_record(s).await.map_or_else(
                 |_| "a shared session".to_string(),
@@ -208,8 +215,9 @@ impl Engine {
             severe: false,
         });
         let draft_display = draft.as_ref().map(|text| {
-            let report = self.inner.scanner.scan(text);
-            self.inner.scanner.redact(text, &report).0
+            let scanner = self.current_scanner();
+            let report = scanner.scan(text);
+            scanner.redact(text, &report).0
         });
         let card = ApprovalCard {
             hold: id.clone(),
@@ -278,6 +286,24 @@ impl Engine {
             }
             match restore(&record, &self.inner.identity.clearance) {
                 Some(held) => {
+                    // Reconcile terminal tasks before restoring holds (ES-46): if a prior
+                    // decision committed a terminal task state before hold_take completed, prune
+                    // the stale hold rather than resurrecting it.
+                    let task_id = held.get().body.task.clone();
+                    if let Ok(Some((state, _, _))) = self.inner.store.task_get(&task_id).await
+                        && matches!(
+                            state,
+                            TaskState::Completed
+                                | TaskState::Rejected
+                                | TaskState::Canceled
+                                | TaskState::Failed
+                        )
+                    {
+                        let _ = self.inner.store.hold_take(&id).await;
+                        self.persist_hold_draft(&id, None).await;
+                        self.persist_hold_origin(&id, None).await;
+                        continue;
+                    }
                     let restored_draft = self.load_hold_draft(&id).await;
                     let restored_origin = self.load_hold_origin(&id).await;
                     let entry = self
@@ -318,6 +344,7 @@ impl Engine {
                         seq: h.body.seq,
                         created_at: h.received_at,
                         waiting: 0,
+                        content_waiters: 0,
                         live_approved: false,
                     };
                     self.write_hold_popup_token(&id);
@@ -357,7 +384,9 @@ impl Engine {
             ));
         }
         if self.state().action_holds.contains_key(hold) {
-            return self.decide_action(caller, hold, decision).await;
+            return self
+                .decide_action(caller, hold, decision, confirm_code)
+                .await;
         }
         let entry = self
             .state()
@@ -383,11 +412,12 @@ impl Engine {
                 | OwnerDecision::AllowActionForSession
         );
         if live_release {
-            // Serialize overlapping live approvals per endpoint BEFORE verifying presence or
-            // taking the hold so the hold stays intact if another tainted turn is still active.
+            // Serialize overlapping live approvals (both tainted leases and active/reserved
+            // automatic confined turns, ES-34) per endpoint BEFORE verifying presence or taking
+            // the hold so the hold stays intact if another live turn is still active.
             if let Some(session_id) = &entry.session
                 && let Ok(record) = self.session_record(session_id).await
-                && self.active_lease(&record.endpoint).is_some()
+                && self.endpoint_has_active_live_turn(&record.endpoint)
             {
                 return reinsert(
                     self,
@@ -398,11 +428,29 @@ impl Engine {
                     ),
                 );
             }
+            if decision == OwnerDecision::AllowActionForSession
+                && let Some(session_id) = &entry.session
+                && let Err(err) = self
+                    .validate_session_action_policy(
+                        caller,
+                        session_id,
+                        Some(agentchat_protocol::ActionPolicy::AllowEveryoneHere),
+                        crate::engine::ChangeOrigin::Local,
+                    )
+                    .await
+            {
+                return reinsert(self, entry, err);
+            }
             let presence = &self.inner.platform.presence;
             // AUTO-LIVE-001 polkit rule: a per-request approval clicked on an authenticated
             // local desktop surface never asks for user presence; standing widenings
             // ("Allow this session") and CLI approvals still do.
-            let needs_presence = !(caller.kind.is_human_surface() && decision.is_per_request());
+            // (Note: `AllowActionForSession` with a session already verified presence via
+            // `validate_session_action_policy` above.)
+            let already_verified =
+                decision == OwnerDecision::AllowActionForSession && entry.session.is_some();
+            let needs_presence =
+                !already_verified && !(caller.kind.is_human_surface() && decision.is_per_request());
             if needs_presence && presence.available().await {
                 match presence
                     .verify("Approve a teammate's request in your live session")
@@ -417,10 +465,11 @@ impl Engine {
                         );
                     }
                 }
-            } else if !(caller.kind.is_human_surface()
-                || (caller.kind == ClientKind::Cli
-                    && caller.tty
-                    && confirm_code == Some(entry.confirm_code.as_str())))
+            } else if needs_presence
+                && !(caller.kind.is_human_surface()
+                    || (caller.kind == ClientKind::Cli
+                        && caller.tty
+                        && confirm_code == Some(entry.confirm_code.as_str())))
             {
                 return reinsert(
                     self,
@@ -432,10 +481,10 @@ impl Engine {
                 );
             }
             // Re-check atomically right after async presence verification in case a concurrent
-            // approval claimed the endpoint while the user was confirming.
+            // approval or automatic turn claimed the endpoint while the user was confirming (ES-34).
             if let Some(session_id) = &entry.session
                 && let Ok(record) = self.session_record(session_id).await
-                && self.active_lease(&record.endpoint).is_some()
+                && self.endpoint_has_active_live_turn(&record.endpoint)
             {
                 return reinsert(
                     self,
@@ -450,7 +499,11 @@ impl Engine {
         if decision == OwnerDecision::SendEditedReply {
             return self.send_edited_reply(hold, entry, edited_reply).await;
         }
-        let _ = self.inner.store.hold_take(hold).await;
+        // Propagate store failure on hold removal (ES-46): if durable removal fails, keep the
+        // hold actionable in memory and return an error rather than claiming resolved.
+        if let Err(err) = self.inner.store.hold_take(hold).await {
+            return reinsert(self, entry, err.into());
+        }
         self.persist_hold_draft(hold, None).await;
         self.persist_hold_origin(hold, None).await;
         self.clear_hold_popup_token(hold);
@@ -470,9 +523,14 @@ impl Engine {
         };
         if decision != OwnerDecision::Decline {
             let key = (grant.clone(), body.thread.clone());
-            let mut st = self.state();
-            st.thread_auto_turns.remove(&key);
-            st.thread_auto_turns_order.retain(|k| k != &key);
+            let changed = {
+                let mut st = self.state();
+                st.thread_auto_turns_order.retain(|k| k != &key);
+                st.thread_auto_turns.remove(&key).is_some()
+            };
+            if changed {
+                self.persist_rate_state().await;
+            }
         }
         let now = self.now();
         let outcome = match decision {
@@ -500,6 +558,8 @@ impl Engine {
                     TaskState::Rejected,
                     Some(ReasonCode::PolicyDenied),
                 );
+                self.forget_stored_inbound_ticket(&body.task).await;
+                self.remove_local_task_bridge(&body.task).await;
                 self.record_activity(
                     ActivityEventKind::OwnerDeclined,
                     "Declined a request.",
@@ -542,11 +602,12 @@ impl Engine {
                     && let Some(s) = &session
                 {
                     let _ = self
-                        .inner
-                        .store
-                        .set_session_action_policy(
+                        .apply_session_action_policy_local(
                             s,
                             Some(agentchat_protocol::ActionPolicy::AllowEveryoneHere),
+                            agentchat_protocol::ActionPolicy::AllowEveryoneHere,
+                            true,
+                            true,
                         )
                         .await;
                 }
@@ -594,12 +655,25 @@ impl Engine {
             BodyKind::Request(r) => r.intent,
             _ => Intent::Ask,
         };
-        {
+        let stored_ticket = {
             let mut st = self.state();
             if let Some(existing) = st.leases.get(&record.endpoint)
                 && existing.expires_at > now
                 && existing.turns_left > 0
                 && existing.ticket != task
+            {
+                return Err(EngineError::Unavailable(
+                    "another live request is already active in this session".to_string(),
+                ));
+            }
+            if st
+                .turns
+                .get(&record.endpoint)
+                .is_some_and(|t| t.ticket != task)
+                || st
+                    .live_turn_reservations
+                    .get(&record.endpoint)
+                    .is_some_and(|(_, tk)| tk != &task)
             {
                 return Err(EngineError::Unavailable(
                     "another live request is already active in this session".to_string(),
@@ -633,12 +707,14 @@ impl Engine {
                 seq: d.body.seq,
                 created_at: now,
                 waiting: 0,
+                content_waiters: 0,
                 live_approved: true,
             });
             ticket.live_approved = true;
             ticket.endpoint = Some(record.endpoint.clone());
             ticket.state = TaskState::Working;
             ticket.reason = None;
+            let ticket_snap = ticket.clone();
             st.inbox.push(InboxEntry {
                 endpoint: Some(record.endpoint.clone()),
                 item: InboxItem {
@@ -663,9 +739,16 @@ impl Engine {
                 origin_evidence,
                 peer_route_grant: Some(d.grant.clone()),
             });
-        }
+            ticket_snap
+        };
+        let _ = self
+            .inner
+            .store
+            .task_set(&task, TaskState::Working, None, None)
+            .await;
+        self.record_stored_inbound_ticket(&stored_ticket).await;
         self.persist_leases().await;
-        self.persist_inbox().await;
+        self.persist_inbox_strict().await?;
         self.record_activity(
             ActivityEventKind::OwnerApproved,
             "Approved a request for your live session.",
@@ -719,6 +802,20 @@ impl Engine {
             let h = entry.held.get();
             (h.from.clone(), h.grant.clone(), h.body.clone())
         };
+        let _reply_claim = match self.try_claim_reply(&body.task) {
+            Ok(guard) => guard,
+            Err(err) => {
+                self.state().holds.insert(hold.clone(), entry);
+                return Err(err);
+            }
+        };
+        if self
+            .ticket(&body.task)
+            .is_some_and(|t| !t.can_resume_inbound())
+        {
+            self.state().holds.insert(hold.clone(), entry);
+            return Err(EngineError::Invalid("ticket is already closed".to_string()));
+        }
         let wire_task = self
             .bridge_receiver_to_asker(&body.task)
             .unwrap_or_else(|| body.task.clone());
@@ -727,7 +824,7 @@ impl Engine {
             task: wire_task,
             seq: body.seq.saturating_add(1),
             hops: 0,
-            target: body.target.clone(),
+            target: entry.session.clone().or_else(|| body.target.clone()),
             binding_generation: body.binding_generation,
             kind: BodyKind::Reply(Reply {
                 text,
@@ -745,26 +842,32 @@ impl Engine {
         };
         match self.send_body(&from, &grant, reply, false).await {
             Ok(SendOutcome::Sent { redactions, .. }) => {
-                let _ = self.inner.store.hold_take(hold).await;
-                self.persist_hold_draft(hold, None).await;
-                self.persist_hold_origin(hold, None).await;
-                self.clear_hold_popup_token(hold);
-                self.remove_local_task_bridge(&body.task).await;
-                {
-                    let key = (grant.clone(), body.thread.clone());
-                    let mut st = self.state();
-                    st.thread_auto_turns.remove(&key);
-                    st.thread_auto_turns_order.retain(|k| k != &key);
-                }
-                self.inner
-                    .views
-                    .emit(&DomainEvent::HoldResolved { hold: hold.clone() });
                 let _ = self
                     .inner
                     .store
                     .task_set(&body.task, TaskState::Completed, None, None)
                     .await;
                 self.set_ticket_state(&body.task, TaskState::Completed, None);
+                self.forget_stored_inbound_ticket(&body.task).await;
+                if let Err(err) = self.inner.store.hold_take(hold).await {
+                    tracing::warn!(target: "agentchat::holds", %hold, %err, "hold_take failed after edited reply sent; terminal task prevents resurrection");
+                }
+                self.persist_hold_draft(hold, None).await;
+                self.persist_hold_origin(hold, None).await;
+                self.clear_hold_popup_token(hold);
+                self.remove_local_task_bridge(&body.task).await;
+                let reset_turns = {
+                    let key = (grant.clone(), body.thread.clone());
+                    let mut st = self.state();
+                    st.thread_auto_turns_order.retain(|k| k != &key);
+                    st.thread_auto_turns.remove(&key).is_some()
+                };
+                if reset_turns {
+                    self.persist_rate_state().await;
+                }
+                self.inner
+                    .views
+                    .emit(&DomainEvent::HoldResolved { hold: hold.clone() });
                 self.record_activity(
                     ActivityEventKind::OwnerApproved,
                     "Sent your reply.",

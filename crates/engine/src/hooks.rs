@@ -156,7 +156,7 @@ impl Engine {
         caller: &Caller,
         params: &HookEventParams,
     ) -> Result<Value, EngineError> {
-        self.hook_event_from_peer(caller, None, params).await
+        self.hook_event_inner(caller, None, false, params).await
     }
 
     /// Async IPC entrypoint for `hook.event` carrying the kernel-attested `peer_pid` so
@@ -166,6 +166,16 @@ impl Engine {
         &self,
         caller: &Caller,
         peer_pid: Option<Pid>,
+        params: &HookEventParams,
+    ) -> Result<Value, EngineError> {
+        self.hook_event_inner(caller, peer_pid, true, params).await
+    }
+
+    async fn hook_event_inner(
+        &self,
+        caller: &Caller,
+        peer_pid: Option<Pid>,
+        require_process_anchor: bool,
         params: &HookEventParams,
     ) -> Result<Value, EngineError> {
         let event = params.event.to_ascii_lowercase();
@@ -178,7 +188,14 @@ impl Engine {
         }
         if let Some(endpoint) = caller.endpoint.as_ref()
             && let Some(resp) = self
-                .confined_hook_event(endpoint, peer_pid, &params.harness, &event, &params.payload)
+                .confined_hook_event(
+                    endpoint,
+                    peer_pid,
+                    require_process_anchor,
+                    &params.harness,
+                    &event,
+                    &params.payload,
+                )
                 .await
         {
             return Ok(resp);
