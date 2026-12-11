@@ -10,7 +10,7 @@ checks: []
 
 ## Tamper-Proof Lock (Rule A13)
 
-`ARCH_LOCK_SHA256: dc329bf5722fc268ca5898c4c88675e9acfec6e20d0912d5f2eed4ec94e6a6d0`
+`ARCH_LOCK_SHA256: 90ea8df274d1b745789477872517d3c3d9afbbebea0ba33800dbec093ae35e69`
 
 Any intentional change to `arch.toml` or `deny.toml` must update this hash in the same commit. Parallel WP-1..WP-6 branches may never modify `arch.toml`, `deny.toml`, or this file.
 

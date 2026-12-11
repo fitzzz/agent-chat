@@ -11,3 +11,7 @@ ring = 0
 
 [lints]
 workspace = true
+
+[build-dependencies]
+serde.workspace = true
+toml.workspace = true

@@ -174,7 +174,10 @@ crossterm    = "0.29"
 keyring-core = "1.1.0"
 
 # Linux-ONLY crates (STRICTLY quarantined to crates/platform-linux)
+gtk4                              = { version = "0.11", features = ["v4_16"] }
+gtk4-layer-shell                  = "0.9"
 ksni                              = { version = "0.3.8", default-features = false, features = ["tokio"] }
+pango                             = { version = "0.22", features = ["v1_56"] }
 zbus                              = { version = "5", default-features = false, features = ["tokio"] }
 zbus-secret-service-keyring-store = { version = "1.0.1", default-features = false, features = ["rt-tokio-crypto-rust"] }
 

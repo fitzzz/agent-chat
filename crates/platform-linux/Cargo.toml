@@ -25,11 +25,11 @@ agentchat-policy.workspace = true
 agentchat-protocol.workspace = true
 agentchat-viewmodel.workspace = true
 async-trait.workspace = true
-gtk4 = { version = "0.11", features = ["v4_16"], optional = true }
-gtk4-layer-shell = { version = "0.9", optional = true }
+gtk4 = { workspace = true, optional = true }
+gtk4-layer-shell = { workspace = true, optional = true }
 keyring-core.workspace = true
 ksni = { workspace = true, optional = true }
-pango = { version = "0.22", features = ["v1_56"], optional = true }
+pango = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing.workspace = true
 zbus = { workspace = true, optional = true }

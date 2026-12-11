@@ -25,6 +25,27 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), PlatformEr
     os::write_private_file(path, contents)
 }
 
+/// Reads the OS-native hostname file when available on Unix/Linux.
+#[must_use]
+pub fn os_hostname() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let paths: &[&str] = &["/proc/sys/kernel/hostname", "/etc/hostname"];
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let paths: &[&str] = &["/etc/hostname"];
+    #[cfg(not(unix))]
+    let paths: &[&str] = &[];
+
+    for path in paths {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Creates `dir` (and parents) with owner-only (`0700` on Unix) permissions.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), PlatformError> {
     #[cfg(unix)]

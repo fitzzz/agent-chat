@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
   "description": "`close_session` MCP tool params — ZERO caller-session args (Law L9).",
   "properties": {
     "peer": {

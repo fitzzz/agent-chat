@@ -39,7 +39,7 @@ shared_transitive_prefixes = [
   "wayland-",
   "x11",
   "xcb",
-  "gtk",
+  "gtk*",
   "glib",
   "gio",
   "ashpd",
@@ -56,7 +56,7 @@ daemon_transitive_prefixes = [
   "notify-rust",
   "wayland-",
   "x11",
-  "gtk",
+  "gtk*",
   "ashpd",
 ]
 
@@ -94,7 +94,8 @@ banned_workspace_exact = [
 ]
 
 [source_scan]
-# Rule A6: Forbidden OS tokens in Ring 0-2, platform-portable, apps/{cli,mcp,server}
+# Rule A6: Forbidden OS tokens in Ring 0-2, platform-portable, apps/{cli,mcp,server,daemon,tray}
+# (except allowlisted_files)
 forbidden_tokens = [
   "cfg(target_os",
   "cfg(unix",
@@ -121,9 +122,9 @@ rmcp = ["agentchat-mcp"]
 agent-client-protocol = ["agentchat-connector-acp"]
 ratatui = ["agentchat-cli"]
 crossterm = ["agentchat-cli"]
-ksni = ["agentchat-platform-linux", "agentchat-tray"]
-zbus = ["agentchat-platform-linux", "agentchat-daemon", "agentchat-tray"]
-zbus-secret-service-keyring-store = ["agentchat-platform-linux", "agentchat-daemon"]
+ksni = ["agentchat-platform-linux"]
+zbus = ["agentchat-platform-linux"]
+zbus-secret-service-keyring-store = ["agentchat-platform-linux"]
 
 [isolation]
 # Rule A8: Strict engine & server isolation

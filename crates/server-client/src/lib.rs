@@ -52,13 +52,33 @@ pub use relay::{INCOMING_CHANNEL_CAPACITY, RELAY_HELLO_DOMAIN, RelayMode, RelayT
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ERROR_BODY: usize = 200;
+/// Maximum bytes read from an error HTTP response before UTF-8 decoding and truncation.
+const MAX_ERROR_READ_BYTES: usize = 4 * 1024;
+/// Maximum bytes read from an ordinary JSON control-plane REST response.
+const MAX_REST_JSON_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bytes read from `GET /api/v1/mailbox` (100 * 256 KiB envelopes + base64/JSON headroom).
+pub(crate) const MAX_MAILBOX_PAGE_BYTES: usize = 40 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerClientConfig {
     pub base_url: String,
     pub device_id: Option<DeviceId>,
     pub bearer_token: Option<Zeroizing<String>>,
     pub allow_insecure_http: bool,
+}
+
+impl fmt::Debug for ServerClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerClientConfig")
+            .field("base_url", &self.base_url)
+            .field("device_id", &self.device_id)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .finish()
+    }
 }
 
 /// Proves possession of the device's Ed25519 identity key during the relay handshake.
@@ -177,6 +197,55 @@ fn status_err(status: StatusCode, body: String) -> DirectoryError {
         }
         other => DirectoryError::Network(format!("HTTP {other}: {body}")),
     }
+}
+
+/// Streams a response body up to `max_bytes`, failing closed without buffering unbounded payloads.
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, DirectoryError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(DirectoryError::Network(format!(
+            "response body ({len} bytes) exceeds {max_bytes}-byte limit"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(net_err)? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(DirectoryError::Network(format!(
+                "response body exceeds {max_bytes}-byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Reads at most `MAX_ERROR_READ_BYTES` of an error response body for bounded diagnostics.
+async fn read_bounded_error_text(mut resp: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_ERROR_READ_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_ERROR_READ_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+async fn read_bounded_json<T: DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, DirectoryError> {
+    let bytes = read_bounded_bytes(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(net_err)
 }
 
 /// Returns `true` when `url` targets an exact loopback host (`localhost`, `127.0.0.1`, or `::1`).
@@ -367,7 +436,7 @@ impl Core {
         if status.is_success() {
             Ok(resp)
         } else {
-            Err(status_err(status, resp.text().await.unwrap_or_default()))
+            Err(status_err(status, read_bounded_error_text(resp).await))
         }
     }
 
@@ -379,11 +448,10 @@ impl Core {
         authed: bool,
     ) -> Result<T, DirectoryError> {
         let url = self.endpoint(segments)?;
-        self.execute(method, url, body, authed, DEFAULT_REQUEST_TIMEOUT)
-            .await?
-            .json()
-            .await
-            .map_err(net_err)
+        let resp = self
+            .execute(method, url, body, authed, DEFAULT_REQUEST_TIMEOUT)
+            .await?;
+        read_bounded_json(resp, MAX_REST_JSON_BYTES).await
     }
 
     async fn send_empty<B: Serialize + ?Sized>(
@@ -403,11 +471,20 @@ impl Core {
         url: Url,
         timeout: Duration,
     ) -> Result<T, DirectoryError> {
-        self.execute::<()>(Method::GET, url, None, true, timeout)
-            .await?
-            .json()
+        self.get_url_bounded(url, timeout, MAX_REST_JSON_BYTES)
             .await
-            .map_err(net_err)
+    }
+
+    pub(crate) async fn get_url_bounded<T: DeserializeOwned>(
+        &self,
+        url: Url,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<T, DirectoryError> {
+        let resp = self
+            .execute::<()>(Method::GET, url, None, true, timeout)
+            .await?;
+        read_bounded_json(resp, max_bytes).await
     }
 }
 
@@ -482,8 +559,10 @@ impl ServerClient {
         self.inner.core.relay.wake();
     }
 
-    /// Replaces the target server URL live without restarting the daemon, resetting any active
-    /// relay session so it reconnects to the new server.
+    /// Replaces the target server URL live without restarting the daemon. When the normalized
+    /// server base (including any tenant path prefix) changes, any prior server's device
+    /// credentials and relay mailbox state are cleared atomically so bearer tokens never leak
+    /// across servers.
     pub fn reconfigure_url(
         &self,
         base_url: &str,
@@ -495,41 +574,55 @@ impl ServerClient {
             allow_insecure_http || (parsed.scheme() == "http" && is_loopback_url(&parsed));
         let endpoint = build_endpoint_config(base_url, allow_http)?;
         let changed = {
-            let mut guard = self
+            let mut ep_guard = self
                 .inner
                 .core
                 .endpoint
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            let changed = guard.base != endpoint.base;
-            *guard = endpoint;
+            let mut auth_guard = self
+                .inner
+                .core
+                .auth
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let changed = ep_guard.base != endpoint.base;
+            *ep_guard = endpoint;
+            if changed {
+                auth_guard.device = None;
+                auth_guard.token = None;
+            }
             changed
         };
         if changed {
-            let has_creds = self.inner.core.credentials().is_some();
-            self.inner.core.relay.reset_session(true, has_creds);
+            self.inner.core.relay.reset_session(true, false);
         }
         Ok(())
     }
 
     /// Replaces the device credentials (e.g. loaded from the OS keyring at startup or after
-    /// RFC 8628 approval) and wakes/reconnects the relay session.
+    /// RFC 8628 approval) and wakes/reconnects the relay session. Switching to a different device
+    /// clears mailbox cursors so old deliveries and ACKs never cross device boundaries.
     pub fn set_credentials(&self, device: DeviceId, bearer_token: Zeroizing<String>) {
-        let changed = {
+        let (changed, device_changed) = {
             let mut auth = self
                 .inner
                 .core
                 .auth
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
+            let device_changed = auth
+                .device
+                .as_ref()
+                .is_some_and(|prev| prev != &device);
             let changed = auth.device.as_ref() != Some(&device)
                 || auth.token.as_deref().map(String::as_str) != Some(bearer_token.as_str());
             auth.device = Some(device);
             auth.token = Some(bearer_token);
-            changed
+            (changed, device_changed)
         };
         if changed {
-            self.inner.core.relay.reset_session(false, true);
+            self.inner.core.relay.reset_session(device_changed, true);
         } else {
             self.inner.core.relay.wake();
         }
@@ -606,7 +699,8 @@ impl ServerClient {
         true
     }
 
-    /// Stops the background relay session.
+    /// Stops the background relay session, immediately publishing `Disconnected` and failing
+    /// pending WebSocket waiters while preserving same-mailbox carry-over ACKs.
     pub fn stop_relay(&self) {
         if let Some(task) = self
             .inner
@@ -617,17 +711,20 @@ impl ServerClient {
         {
             task.abort();
         }
+        let has_creds = self.inner.core.credentials().is_some();
+        self.inner.core.relay.stop_session(has_creds);
     }
 
     /// Runs the RFC 8628 polling loop for a started device login until it is approved,
     /// denied, or expired, honouring the server's `interval_s`, `expires_in_s`, and `slow_down`.
+    /// Installs credentials on approval.
     pub async fn complete_device_login(
         &self,
         start: &DeviceLoginStartResponse,
     ) -> Result<DeviceLoginPollResponse, DirectoryError> {
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(u64::from(start.expires_in_s));
-        let mut interval = Duration::from_secs(u64::from(start.interval_s));
+        let mut interval = Duration::from_secs(u64::from(start.interval_s.max(1)));
         let req = DeviceLoginPollRequest {
             device_code: start.device_code.clone(),
         };
@@ -642,7 +739,17 @@ impl ServerClient {
                         None => bumped,
                     };
                 }
-                PollLoginOutcome::Response(done) => return Ok(done),
+                PollLoginOutcome::Response(done) => {
+                    if let DeviceLoginPollResponse::Approved {
+                        device,
+                        bearer_token,
+                        ..
+                    } = &done
+                    {
+                        self.set_credentials(device.clone(), Zeroizing::new(bearer_token.clone()));
+                    }
+                    return Ok(done);
+                }
             }
             if tokio::time::Instant::now() + interval >= deadline {
                 return Ok(DeviceLoginPollResponse::Expired);
@@ -651,6 +758,8 @@ impl ServerClient {
         }
     }
 
+    /// Side-effect-free RFC 8628 token poll: never mutates client credentials so a cancelled or
+    /// superseded login cannot silently reauthenticate after sign-out.
     async fn poll_device_login_raw(
         &self,
         req: &DeviceLoginPollRequest,
@@ -667,30 +776,31 @@ impl ServerClient {
             .map_err(net_err)?;
         let status = resp.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let text = resp.text().await.unwrap_or_default();
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            let text = read_bounded_error_text(resp).await;
             if let Ok(body) = serde_json::from_str::<serde_json::Value>(&text)
                 && body.get("error").and_then(serde_json::Value::as_str) == Some("slow_down")
             {
                 let suggested = body
                     .get("interval_s")
                     .and_then(serde_json::Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok());
+                    .and_then(|v| u32::try_from(v).ok())
+                    .or(retry_after);
                 return Ok(PollLoginOutcome::SlowDown(suggested));
+            }
+            if let Some(secs) = retry_after {
+                return Ok(PollLoginOutcome::SlowDown(Some(secs)));
             }
             return Err(status_err(status, text));
         }
         if !status.is_success() {
-            return Err(status_err(status, resp.text().await.unwrap_or_default()));
+            return Err(status_err(status, read_bounded_error_text(resp).await));
         }
-        let parsed: DeviceLoginPollResponse = resp.json().await.map_err(net_err)?;
-        if let DeviceLoginPollResponse::Approved {
-            device,
-            bearer_token,
-            ..
-        } = &parsed
-        {
-            self.set_credentials(device.clone(), Zeroizing::new(bearer_token.clone()));
-        }
+        let parsed: DeviceLoginPollResponse = read_bounded_json(resp, MAX_REST_JSON_BYTES).await?;
         Ok(PollLoginOutcome::Response(parsed))
     }
 
@@ -724,12 +834,18 @@ impl ServerClient {
             }
             Err(err) => return Err(LinkError::Unreachable(err.to_string())),
         };
-        match resp.json::<MailboxPostOutcome>().await {
+        match read_bounded_json::<MailboxPostOutcome>(resp, MAX_REST_JSON_BYTES).await {
             Ok(MailboxPostOutcome::Accepted { live, .. }) => Ok(if live {
                 Disposition::DeliveredLive
             } else {
                 Disposition::QueuedOffline
             }),
+            Ok(MailboxPostOutcome::Rejected {
+                code: ReasonCode::RateLimited,
+                ..
+            }) => Err(LinkError::Unreachable(
+                "relay rate limited (retryable)".into(),
+            )),
             Ok(MailboxPostOutcome::Rejected { code, .. }) => Err(LinkError::Rejected(code)),
             Err(err) => Err(LinkError::Io(err.to_string())),
         }
@@ -767,6 +883,16 @@ impl Directory for ServerClient {
         match self.poll_device_login_raw(req).await? {
             PollLoginOutcome::Response(resp) => Ok(resp),
             PollLoginOutcome::SlowDown(_) => Ok(DeviceLoginPollResponse::Pending),
+        }
+    }
+
+    async fn poll_device_login_hinted(
+        &self,
+        req: &DeviceLoginPollRequest,
+    ) -> Result<(DeviceLoginPollResponse, Option<u32>), DirectoryError> {
+        match self.poll_device_login_raw(req).await? {
+            PollLoginOutcome::Response(resp) => Ok((resp, None)),
+            PollLoginOutcome::SlowDown(hint) => Ok((DeviceLoginPollResponse::Pending, Some(hint.unwrap_or(5)))),
         }
     }
 
@@ -932,7 +1058,7 @@ impl Directory for ServerClient {
         if resp.status() == StatusCode::NO_CONTENT {
             return Ok(None);
         }
-        resp.json().await.map(Some).map_err(net_err)
+        read_bounded_json(resp, MAX_REST_JSON_BYTES).await.map(Some)
     }
 
     async fn list_sessions(&self) -> Result<Vec<ManagedSessionDto>, DirectoryError> {
@@ -1066,7 +1192,7 @@ impl Link for ServerClient {
         let core = &self.inner.core;
         let header: EnvelopeHeader = serde_json::from_slice(envelope.hdr.as_bytes())
             .map_err(|e| LinkError::Io(format!("malformed envelope header: {e}")))?;
-        let waiter = core.relay.register_pending(header.id.clone());
+        let (waiter_token, waiter) = core.relay.register_pending(header.id.clone());
         if core.relay.ws_send(ClientFrame::Send {
             envelope: envelope.clone(),
         }) {
@@ -1078,15 +1204,23 @@ impl Link for ServerClient {
                         Disposition::QueuedOffline
                     });
                 }
+                Ok(Ok(ServerFrame::Rejected {
+                    code: ReasonCode::RateLimited,
+                    ..
+                })) => {
+                    return Err(LinkError::Unreachable(
+                        "relay rate limited (retryable)".into(),
+                    ));
+                }
                 Ok(Ok(ServerFrame::Rejected { code, .. })) => {
                     return Err(LinkError::Rejected(code));
                 }
                 // Socket dropped or timed out: fall back to the HTTPS mailbox (idempotent on
                 // EnvelopeId at the recipient).
-                _ => core.relay.forget_pending(&header.id),
+                _ => core.relay.forget_pending(&header.id, waiter_token),
             }
         } else {
-            core.relay.forget_pending(&header.id);
+            core.relay.forget_pending(&header.id, waiter_token);
         }
         self.post_envelope(envelope).await
     }
@@ -1094,14 +1228,26 @@ impl Link for ServerClient {
     fn incoming(&self) -> BoxStream<'static, Incoming> {
         self.start_relay();
         let holder = Arc::clone(&self.inner.core.relay.incoming_rx);
-        Box::pin(stream::unfold(holder, |holder| async move {
-            let mut guard = holder.lock().await;
-            let item = match guard.as_mut() {
-                Some(rx) => rx.recv().await,
-                None => None,
-            };
-            drop(guard);
-            item.map(|msg| (msg, holder))
+        let core = Arc::clone(&self.inner.core);
+        Box::pin(stream::unfold((holder, core), |(holder, core)| async move {
+            loop {
+                let item = {
+                    let mut guard = holder.lock().await;
+                    match guard.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => None,
+                    }
+                };
+                match item {
+                    Some((gen_id, msg)) => {
+                        if gen_id == core.relay.mailbox_generation() {
+                            return Some((msg, (holder, core)));
+                        }
+                        // Drop stale-generation item queued before a server/device reset.
+                    }
+                    None => return None,
+                }
+            }
         }))
     }
 
@@ -1110,7 +1256,7 @@ impl Link for ServerClient {
             return Err(LinkError::Io("ack token belongs to another link".into()));
         }
         let core = &self.inner.core;
-        let (should_ack, sent_over_ws) = core.relay.ack_cursor(token.cursor);
+        let (should_ack, sent_over_ws) = core.relay.ack_cursor(token.cursor, &token.envelope_id);
         if !should_ack || sent_over_ws {
             return Ok(());
         }
@@ -1127,7 +1273,10 @@ impl Link for ServerClient {
         if token.link != LinkKind::Relay {
             return Err(LinkError::Io("nack token belongs to another link".into()));
         }
-        self.inner.core.relay.nack_cursor(token.cursor);
+        self.inner
+            .core
+            .relay
+            .nack_cursor(token.cursor, &token.envelope_id);
         Ok(())
     }
 

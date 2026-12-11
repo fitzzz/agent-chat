@@ -1117,3 +1117,330 @@ async fn keyed_audit_chain_verifies_and_fails_closed_on_tampering_or_missing_key
     .unwrap();
     assert_eq!(keyed.verify_audit_chain().await.unwrap(), 3);
 }
+
+#[tokio::test]
+async fn audit_append_rejects_modified_interior_record_and_interior_gap() {
+    // TC-10: audit_append must fail closed when an earlier record was altered or deleted even if
+    // the tip row's seq and hash still match the sealed head.
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = open(&path);
+    for n in 1..=3 {
+        store.audit_append(&receipt(n)).await.unwrap();
+    }
+    let conn = raw(&path);
+    let original: Vec<u8> = conn
+        .query_row("SELECT record FROM audit WHERE seq = 1", [], |r| r.get(0))
+        .unwrap();
+    let forged = serde_json::to_vec(&receipt(88)).unwrap();
+    conn.execute("UPDATE audit SET record = ?1 WHERE seq = 1", [&forged])
+        .unwrap();
+    assert_eq!(
+        store.audit_append(&receipt(4)).await.unwrap_err(),
+        StoreError::AuditTampered { seq: 1 }
+    );
+    conn.execute("UPDATE audit SET record = ?1 WHERE seq = 1", [&original])
+        .unwrap();
+    // Now delete an interior row (seq 2) while leaving tip (seq 3) intact.
+    conn.execute("DELETE FROM audit WHERE seq = 2", []).unwrap();
+    assert_eq!(
+        store.audit_append(&receipt(4)).await.unwrap_err(),
+        StoreError::AuditTampered { seq: 2 }
+    );
+}
+
+#[tokio::test]
+async fn local_settings_are_authenticated_against_plaintext_tampering_and_deletion() {
+    // TC-06: modifying, deleting, or injecting plaintext local_settings rows fails closed.
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = open(&path);
+    store
+        .put_local_setting("account_allow_own_computer_actions", "false")
+        .await
+        .unwrap();
+    store
+        .put_local_setting("account_restrict_reads_to_workspace", "true")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_local_setting("account_allow_own_computer_actions")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("false")
+    );
+
+    let conn = raw(&path);
+    // 1. Overwriting with bare plaintext "true" fails closed.
+    conn.execute(
+        "UPDATE local_settings SET value = 'true' WHERE key = 'account_allow_own_computer_actions'",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(
+        store
+            .get_local_setting("account_allow_own_computer_actions")
+            .await,
+        Err(StoreError::Integrity(_))
+    ));
+
+    // 2. Deleting a restrictive setting row fails closed because the manifest still records it.
+    conn.execute(
+        "DELETE FROM local_settings WHERE key = 'account_restrict_reads_to_workspace'",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(
+        store
+            .get_local_setting("account_restrict_reads_to_workspace")
+            .await,
+        Err(StoreError::Integrity(_))
+    ));
+
+    // 3. Injecting an unauthenticated key fails closed.
+    conn.execute(
+        "INSERT INTO local_settings (key, value) VALUES ('injected', 'true')",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(
+        store.get_local_setting("injected").await,
+        Err(StoreError::Integrity(_))
+    ));
+}
+
+#[tokio::test]
+async fn notes_aad_authenticates_session_membership() {
+    // TC-09: mutating plaintext notes.session cannot move a note into another session's scope.
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = open(&path);
+    let s1 = session(10, "alpha");
+    let s2 = session(11, "beta");
+    store.put_shared_session(&s1).await.unwrap();
+    store.put_shared_session(&s2).await.unwrap();
+    let note_id = NoteId::from_timestamp_and_random(NOW.0, rand10(12));
+    store
+        .publish_note(&SharedNote {
+            id: note_id.clone(),
+            session: s1.id.clone(),
+            title: "Alpha Secret".into(),
+            body: "Only for alpha".into(),
+            created_at: NOW,
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.notes_for_share(&s1.id).await.unwrap().len(), 1);
+    assert!(store.notes_for_share(&s2.id).await.unwrap().is_empty());
+
+    let conn = raw(&path);
+    conn.execute(
+        "UPDATE notes SET session = ?1 WHERE id = ?2",
+        rusqlite::params![s2.id.as_str(), note_id.as_str()],
+    )
+    .unwrap();
+    assert!(matches!(
+        store.notes_for_share(&s2.id).await,
+        Err(StoreError::Integrity(_))
+    ));
+}
+
+#[tokio::test]
+async fn one_corrupt_hold_does_not_hide_valid_holds_and_reports_tamper_count() {
+    // TC-07: hold_list / hold_list_checked preserve valid holds while reporting tampered rows.
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = open(&path);
+    let h1 = HoldId::from_timestamp_and_random(NOW.0, rand10(110));
+    let h2 = HoldId::from_timestamp_and_random(NOW.0, rand10(111));
+    let rec = |n: u8| HeldRecord {
+        payload_json: format!("{{\"n\":{n}}}"),
+        receipt_json: "{}".into(),
+        mac: [n; 32],
+    };
+    store.hold_put(&h1, &rec(1)).await.unwrap();
+    store.hold_put(&h2, &rec(2)).await.unwrap();
+
+    let conn = raw(&path);
+    conn.execute(
+        "UPDATE holds SET record_ct = X'deadbeef' WHERE id = ?1",
+        [h1.as_str()],
+    )
+    .unwrap();
+
+    let (valid, tampered) = store.hold_list_checked().await.unwrap();
+    assert_eq!(valid, vec![(h2.clone(), rec(2))]);
+    assert_eq!(tampered, 1);
+    assert_eq!(store.hold_list().await.unwrap(), vec![(h2, rec(2))]);
+    assert!(matches!(
+        store.hold_take(&h1).await,
+        Err(StoreError::Integrity(_))
+    ));
+}
+
+#[tokio::test]
+async fn sqlite_list_grants_returns_all_persisted_grants() {
+    // TC-08: SqliteStore implements list_grants directly from authenticated SQLite rows.
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = open(&path);
+    let s = session(120, "api");
+    store.put_shared_session(&s).await.unwrap();
+    let g1 = grant_for(&s.id, 121);
+    let g2 = grant_for(&s.id, 122);
+    store.put_grant(&g1).await.unwrap();
+    store.put_grant(&g2).await.unwrap();
+
+    let mut listed = store.list_grants().await.unwrap();
+    listed.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    assert_eq!(listed, vec![g1, g2]);
+}
+
+#[tokio::test]
+async fn set_session_action_policy_is_transactional_and_rejects_stopped_sessions() {
+    // TC-05: updating action_policy on a stopped session fails closed instead of reviving it.
+    use agentchat_protocol::ActionPolicy;
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = open(&path);
+    let mut s = session(130, "billing");
+    store.put_shared_session(&s).await.unwrap();
+    store
+        .set_mode(&s.id, AnsweringMode::LiveReadOnly)
+        .await
+        .unwrap();
+    store
+        .set_session_action_policy(&s.id, Some(ActionPolicy::AllowOwnComputers))
+        .await
+        .unwrap();
+    let after = store.get_shared_session(&s.id).await.unwrap().unwrap();
+    assert_eq!(after.mode, AnsweringMode::LiveReadOnly);
+    assert_eq!(after.binding_generation, 1);
+    assert_eq!(after.action_policy, Some(ActionPolicy::AllowOwnComputers));
+
+    s = after;
+    s.stopped = true;
+    store.put_shared_session(&s).await.unwrap();
+    assert!(matches!(
+        store
+            .set_session_action_policy(&s.id, Some(ActionPolicy::AllowEveryoneHere))
+            .await,
+        Err(StoreError::Integrity(_))
+    ));
+    let reloaded = store.get_shared_session(&s.id).await.unwrap().unwrap();
+    assert!(reloaded.stopped);
+    assert_eq!(reloaded.action_policy, Some(ActionPolicy::AllowOwnComputers));
+}
+
+#[tokio::test]
+async fn outbox_failed_cannot_regress_and_corrupt_due_row_is_quarantined() {
+    // TC-30 & TC-32: Failed rows cannot be revived to Reserved/Sent, and a malformed due row
+    // is quarantined without stalling healthy rows or rolling back expiry sweeps.
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = open(&path);
+    let to = addr(2);
+    let good = env_id(140);
+    let bad = env_id(141);
+    let expired = env_id(142);
+
+    store
+        .outbox_reserve(
+            cleared(&good, "healthy"),
+            &to,
+            &sealed_for(&good, &to),
+            NOW,
+            NOW.saturating_add_secs(600),
+        )
+        .await
+        .unwrap();
+    store
+        .outbox_reserve(
+            cleared(&bad, "will corrupt"),
+            &to,
+            &sealed_for(&bad, &to),
+            NOW,
+            NOW.saturating_add_secs(600),
+        )
+        .await
+        .unwrap();
+    store
+        .outbox_reserve(
+            cleared(&expired, "expired"),
+            &to,
+            &sealed_for(&expired, &to),
+            NOW,
+            NOW.saturating_add_secs(1),
+        )
+        .await
+        .unwrap();
+
+    // Corrupt `bad`'s sealed_json in SQLite.
+    let conn = raw(&path);
+    conn.execute(
+        "UPDATE outbox SET sealed_json = '{not valid json' WHERE envelope_id = ?1",
+        [bad.as_str()],
+    )
+    .unwrap();
+
+    let due = store
+        .outbox_due(NOW.saturating_add_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].envelope_id, good);
+    assert_eq!(store.outbox_state(&bad).unwrap(), Some(OutboxState::Failed));
+    assert_eq!(
+        store.outbox_state(&expired).unwrap(),
+        Some(OutboxState::Failed)
+    );
+
+    // Attempting to revive a Failed row back to Sent or Reserved must leave it Failed.
+    store
+        .outbox_set(&expired, OutboxState::Sent, 2, NOW)
+        .await
+        .unwrap();
+    store
+        .outbox_set(&expired, OutboxState::Reserved, 3, NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.outbox_state(&expired).unwrap(),
+        Some(OutboxState::Failed)
+    );
+}
+
+#[tokio::test]
+async fn inbox_pending_enumeration_and_processed_state() {
+    // TC-01 store support: pending inbox envelopes remain enumerable until marked processed.
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = open(&path);
+    let me = addr(5);
+    let id1 = env_id(150);
+    let id2 = env_id(151);
+    let s1 = sealed_for(&id1, &me);
+    let s2 = sealed_for(&id2, &me);
+
+    assert_eq!(store.inbox_accept(&s1, &id1, NOW).await.unwrap(), Accepted::New);
+    assert_eq!(
+        store
+            .inbox_accept(&s2, &id2, NOW.saturating_add_secs(1))
+            .await
+            .unwrap(),
+        Accepted::New
+    );
+    assert_eq!(store.inbox_is_processed(&id1).await.unwrap(), Some(false));
+    let pending = store.inbox_list_pending().await.unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].0, id1);
+    assert_eq!(pending[1].0, id2);
+
+    assert!(store.inbox_mark_processed(&id1, NOW).await.unwrap());
+    assert_eq!(store.inbox_is_processed(&id1).await.unwrap(), Some(true));
+    let pending = store.inbox_list_pending().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, id2);
+}

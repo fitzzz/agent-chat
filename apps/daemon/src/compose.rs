@@ -519,13 +519,8 @@ pub fn detect_device_name() -> String {
             return trimmed.to_string();
         }
     }
-    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
+    if let Some(name) = platform_select::os_hostname() {
+        return name;
     }
     for key in ["HOSTNAME", "COMPUTERNAME"] {
         if let Ok(raw) = std::env::var(key) {

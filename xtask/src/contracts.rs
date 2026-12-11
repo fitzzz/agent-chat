@@ -1,9 +1,35 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Result, bail};
 use schemars::schema_for;
 use ts_rs::TS as _;
+
+fn collect_schema_files(dir: &Path, root: &Path, out: &mut BTreeSet<String>) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_schema_files(&path, root, out)?;
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".schema.json"))
+        {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.insert(rel);
+        }
+    }
+    Ok(())
+}
 
 fn write_or_check(
     path: &Path,
@@ -247,10 +273,19 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         ),
     ];
 
+    let mut expected_schemas = BTreeSet::new();
     for (rel, schema) in schemas {
+        expected_schemas.insert(rel.to_string());
         let mut pretty = serde_json::to_string_pretty(&schema)?;
         pretty.push('\n');
         write_or_check(&root.join(rel), &pretty, check, &mut mismatches)?;
+    }
+
+    // TC-57: detect orphan *.schema.json files left behind under contracts/ after renames.
+    let mut on_disk = BTreeSet::new();
+    collect_schema_files(&root.join("contracts"), root, &mut on_disk)?;
+    for extra in on_disk.difference(&expected_schemas) {
+        mismatches.push(format!("ORPHAN schema file: {extra}"));
     }
 
     let ts_out = generate_ts_contracts();

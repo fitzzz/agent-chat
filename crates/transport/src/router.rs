@@ -25,6 +25,10 @@ const MAX_PARKED_PER_ENVELOPE: usize = 16;
 /// A first copy that is never acked (daemon failed before `inbox_accept`) stops suppressing
 /// later copies after this long, so a relay re-delivery can still reach the daemon.
 const PENDING_DEDUP_TTL_MS: u64 = 60_000;
+/// Short suppression window after transport ACK to coalesce concurrent direct+relay failover
+/// duplicates while still letting later sender outbox retries reach the engine's durable
+/// duplicate receipt-resend path if an end-to-end receipt was lost.
+const ACKED_DEDUP_TTL_MS: u64 = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouterConfig {
@@ -62,8 +66,9 @@ enum Seen {
         since: Timestamp,
         parked: Vec<AckToken>,
     },
-    /// First copy durably accepted and acked; later duplicates are acked on arrival.
-    Acked,
+    /// First copy durably accepted and acked; immediate duplicates within `ACKED_DEDUP_TTL_MS`
+    /// are acked on arrival, while later sender retries resurface to allow receipt recovery.
+    Acked { at: Timestamp },
 }
 
 #[derive(Debug, Default)]
@@ -74,7 +79,7 @@ struct DedupWindow {
 }
 
 enum Verdict {
-    Surface,
+    Surface { release_parked: Vec<AckToken> },
     Park,
     AckNow,
 }
@@ -83,20 +88,40 @@ impl DedupWindow {
     fn observe(&mut self, token: &AckToken, now: Timestamp) -> Verdict {
         match self.entries.get_mut(&token.envelope_id) {
             None => {
-                self.insert(
+                let evicted = self.insert(
                     token.envelope_id.clone(),
                     Seen::Pending {
                         since: now,
                         parked: Vec::new(),
                     },
                 );
-                Verdict::Surface
+                Verdict::Surface {
+                    release_parked: evicted,
+                }
             }
-            Some((_, Seen::Acked)) => Verdict::AckNow,
+            Some((_, Seen::Acked { at })) => {
+                if now.as_millis().saturating_sub(at.as_millis()) > ACKED_DEDUP_TTL_MS {
+                    let evicted = self.insert(
+                        token.envelope_id.clone(),
+                        Seen::Pending {
+                            since: now,
+                            parked: Vec::new(),
+                        },
+                    );
+                    Verdict::Surface {
+                        release_parked: evicted,
+                    }
+                } else {
+                    Verdict::AckNow
+                }
+            }
             Some((_, Seen::Pending { since, parked })) => {
                 if now.as_millis().saturating_sub(since.as_millis()) > PENDING_DEDUP_TTL_MS {
                     *since = now;
-                    Verdict::Surface
+                    let stale_parked = std::mem::take(parked);
+                    Verdict::Surface {
+                        release_parked: stale_parked,
+                    }
                 } else {
                     if !parked.contains(token) && parked.len() < MAX_PARKED_PER_ENVELOPE {
                         parked.push(token.clone());
@@ -107,15 +132,15 @@ impl DedupWindow {
         }
     }
 
-    /// Marks `id` acked and returns any parked duplicate tokens that now need acking.
-    fn acked(&mut self, id: &EnvelopeId) -> Vec<AckToken> {
+    /// Marks `id` acked at `now` and returns any parked duplicate tokens that now need acking.
+    fn acked(&mut self, id: &EnvelopeId, now: Timestamp) -> Vec<AckToken> {
         if let Some((_, entry)) = self.entries.get_mut(id) {
-            return match std::mem::replace(entry, Seen::Acked) {
+            return match std::mem::replace(entry, Seen::Acked { at: now }) {
                 Seen::Pending { parked, .. } => parked,
-                Seen::Acked => Vec::new(),
+                Seen::Acked { .. } => Vec::new(),
             };
         }
-        self.insert(id.clone(), Seen::Acked);
+        let _ = self.insert(id.clone(), Seen::Acked { at: now });
         Vec::new()
     }
 
@@ -130,15 +155,22 @@ impl DedupWindow {
         Vec::new()
     }
 
-    fn insert(&mut self, id: EnvelopeId, seen: Seen) {
+    fn insert(&mut self, id: EnvelopeId, seen: Seen) -> Vec<AckToken> {
         self.next_gen = self.next_gen.wrapping_add(1);
         let generation = self.next_gen;
-        self.entries.insert(id.clone(), (generation, seen));
+        let mut released = Vec::new();
+        if let Some((_, Seen::Pending { parked, .. })) =
+            self.entries.insert(id.clone(), (generation, seen))
+        {
+            released.extend(parked);
+        }
         self.order.push_back((generation, id));
-        self.evict();
+        released.extend(self.evict());
+        released
     }
 
-    fn evict(&mut self) {
+    fn evict(&mut self) -> Vec<AckToken> {
+        let mut released = Vec::new();
         while self.entries.len() > DEDUP_CAPACITY || self.order.len() > DEDUP_CAPACITY * 2 {
             let Some((old_gen, old_id)) = self.order.pop_front() else {
                 break;
@@ -147,10 +179,12 @@ impl DedupWindow {
                 .entries
                 .get(&old_id)
                 .is_some_and(|(current_gen, _)| *current_gen == old_gen)
+                && let Some((_, Seen::Pending { parked, .. })) = self.entries.remove(&old_id)
             {
-                self.entries.remove(&old_id);
+                released.extend(parked);
             }
         }
+        released
     }
 }
 
@@ -298,7 +332,14 @@ impl Link for HybridRouter {
                     .unwrap_or_else(|e| e.into_inner())
                     .observe(&item.ack, clock.now());
                 match verdict {
-                    Verdict::Surface => Some(item),
+                    Verdict::Surface { release_parked } => {
+                        for stale in release_parked {
+                            if let Err(err) = links.nack_on(stale).await {
+                                tracing::debug!(error = %err, "failed to release stale parked token");
+                            }
+                        }
+                        Some(item)
+                    }
                     Verdict::Park => None,
                     Verdict::AckNow => {
                         if let Err(err) = links.ack_on(item.ack).await {
@@ -313,18 +354,20 @@ impl Link for HybridRouter {
 
     async fn ack(&self, token: AckToken) -> Result<(), LinkError> {
         let id = token.envelope_id.clone();
-        self.links.ack_on(token).await?;
+        // Commit local acceptance state and drain all parked tokens independently of whether
+        // the network ACK call succeeds (the link owns carry-over retry for failed HTTP ACKs).
         let parked = self
             .dedup
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .acked(&id);
+            .acked(&id, self.clock.now());
+        let first_res = self.links.ack_on(token).await;
         for dup in parked {
             if let Err(err) = self.links.ack_on(dup).await {
                 tracing::debug!(error = %err, "failed to ack parked duplicate");
             }
         }
-        Ok(())
+        first_res
     }
 
     async fn nack(&self, token: AckToken) -> Result<(), LinkError> {
@@ -378,6 +421,15 @@ impl Link for HybridRouter {
         direct
     }
 
+    async fn revoke_all_peers(&self) -> Result<(), LinkError> {
+        let direct = match &self.links.direct {
+            Some(direct) => direct.revoke_all_peers().await,
+            None => Ok(()),
+        };
+        self.links.relay.revoke_all_peers().await?;
+        direct
+    }
+
     async fn update_peer_candidates(
         &self,
         peer: &DeviceAddr,
@@ -417,24 +469,35 @@ mod tests {
         let mut w = DedupWindow::default();
         let first = token(1, LinkKind::Direct, 1);
         let dup = token(1, LinkKind::Relay, 7);
-        assert!(matches!(w.observe(&first, Timestamp(0)), Verdict::Surface));
+        assert!(matches!(
+            w.observe(&first, Timestamp(0)),
+            Verdict::Surface { .. }
+        ));
         assert!(matches!(w.observe(&dup, Timestamp(10)), Verdict::Park));
-        assert_eq!(w.acked(&first.envelope_id), vec![dup.clone()]);
+        assert_eq!(w.acked(&first.envelope_id, Timestamp(15)), vec![dup.clone()]);
         assert!(matches!(w.observe(&dup, Timestamp(20)), Verdict::AckNow));
+        // After ACKED_DEDUP_TTL_MS, a retry resurfaces so the engine can re-send a lost receipt.
+        assert!(matches!(
+            w.observe(&dup, Timestamp(15 + ACKED_DEDUP_TTL_MS + 1)),
+            Verdict::Surface { .. }
+        ));
     }
 
     #[test]
     fn dedup_window_resurfaces_stale_unacked_copies_and_is_bounded() {
         let mut w = DedupWindow::default();
         let first = token(2, LinkKind::Relay, 1);
-        assert!(matches!(w.observe(&first, Timestamp(0)), Verdict::Surface));
+        assert!(matches!(
+            w.observe(&first, Timestamp(0)),
+            Verdict::Surface { .. }
+        ));
         assert!(matches!(
             w.observe(&first, Timestamp(PENDING_DEDUP_TTL_MS + 1)),
-            Verdict::Surface
+            Verdict::Surface { .. }
         ));
         for n in 0..(DEDUP_CAPACITY + 10) {
             let id = EnvelopeId::from_timestamp_and_random(n as u64 + 10, [3; 10]);
-            w.acked(&id);
+            w.acked(&id, Timestamp(n as u64));
         }
         assert!(w.entries.len() <= DEDUP_CAPACITY);
         assert!(w.order.len() <= DEDUP_CAPACITY * 2);
@@ -449,20 +512,20 @@ mod tests {
         // Observe E0 then nack it (leaving its stale generation at the front of `order`).
         assert!(matches!(
             w.observe(&e0_relay, Timestamp(0)),
-            Verdict::Surface
+            Verdict::Surface { .. }
         ));
         assert!(w.nacked(&e0_relay.envelope_id).is_empty());
 
         // Fill DEDUP_CAPACITY - 1 distinct IDs so `order.len() == DEDUP_CAPACITY` with E0 at front.
         for n in 0..(DEDUP_CAPACITY - 1) {
             let id = EnvelopeId::from_timestamp_and_random(n as u64 + 100, [5; 10]);
-            w.acked(&id);
+            w.acked(&id, Timestamp(n as u64));
         }
 
         // Re-observing E0 from Relay must NOT self-evict, so Direct's copy is parked.
         assert!(matches!(
             w.observe(&e0_relay, Timestamp(10)),
-            Verdict::Surface
+            Verdict::Surface { .. }
         ));
         assert!(matches!(
             w.observe(&e0_direct, Timestamp(11)),
