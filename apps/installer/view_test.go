@@ -226,9 +226,9 @@ func TestWordmarkIsCrispAndFits(t *testing.T) {
 		}
 		plain += ansi.Strip(r)
 	}
-	// Quarter-cell detail: corners and the diagonal use quadrant blocks.
-	if !strings.ContainsAny(plain, "▗▖▘▝▚▞▟▙▜▛") {
-		t.Error("the wordmark should use quadrant blocks for its corners and diagonal")
+	// Bold half-block pixel font matching Prototype 1.
+	if !strings.ContainsAny(plain, "█▀▄") {
+		t.Error("the wordmark should use bold half-block glyphs")
 	}
 	if strings.TrimSpace(ansi.Strip(rows[0])) != "" {
 		t.Error("letters at rest should leave headroom above for the bounce")

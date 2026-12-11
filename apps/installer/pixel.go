@@ -7,119 +7,45 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
-// The wordmark typeface. Every "pixel" is a quarter of a terminal cell (half
-// a cell wide, half a cell tall), drawn with the quadrant block characters.
-// That doubles the horizontal detail of plain half blocks, which is what
-// lets the stems stay an even weight, the corners round off and the N keep a
-// true diagonal. Letters still move in half-cell steps as they drop in.
-
-const glyphH = 8 // pixel rows per letter: four terminal rows
+// A bold bitmap typeface. Each "pixel" is half a terminal cell tall, so a
+// letter can bounce in half-cell steps: twice as smooth as moving whole rows.
 
 const (
-	letterGap = 2 // pixels between letters: one cell
-	wordGap   = 6 // pixels between words: three cells
+	glyphW = 6
+	glyphH = 5
 )
 
 var pixelFont = map[rune][glyphH]string{
-	'A': {
-		".##########.",
-		"##........##",
-		"##........##",
-		"##........##",
-		"############",
-		"##........##",
-		"##........##",
-		"##........##",
-	},
-	'G': {
-		".##########.",
-		"##..........",
-		"##..........",
-		"##..........",
-		"##....######",
-		"##........##",
-		"##........##",
-		".##########.",
-	},
-	'E': {
-		"############",
-		"##..........",
-		"##..........",
-		"#########...",
-		"##..........",
-		"##..........",
-		"##..........",
-		"############",
-	},
-	'N': {
-		"###.......##",
-		"####......##",
-		"##.##.....##",
-		"##..##....##",
-		"##...##...##",
-		"##....##..##",
-		"##.....##.##",
-		"##......####",
-	},
-	'T': {
-		"############",
-		".....##.....",
-		".....##.....",
-		".....##.....",
-		".....##.....",
-		".....##.....",
-		".....##.....",
-		".....##.....",
-	},
-	'C': {
-		".###########",
-		"##..........",
-		"##..........",
-		"##..........",
-		"##..........",
-		"##..........",
-		"##..........",
-		".###########",
-	},
-	'H': {
-		"##........##",
-		"##........##",
-		"##........##",
-		"############",
-		"##........##",
-		"##........##",
-		"##........##",
-		"##........##",
-	},
-}
-
-// quadrants maps the four pixels of a cell to its block character. Bit 0 is
-// the upper left pixel, bit 1 upper right, bit 2 lower left, bit 3 lower right.
-var quadrants = [16]string{
-	" ", "▘", "▝", "▀", "▖", "▌", "▞", "▛",
-	"▗", "▚", "▐", "▜", "▄", "▙", "▟", "█",
-}
-
-// wordmarkPixels is the width of a word in pixels.
-func wordmarkPixels(word string) int {
-	w, prevLetter := 0, false
-	for _, r := range word {
-		if r == ' ' {
-			w += wordGap
-			prevLetter = false
-			continue
-		}
-		if prevLetter {
-			w += letterGap
-		}
-		w += len(pixelFont[r][0])
-		prevLetter = true
-	}
-	return w
+	'A': {".####.", "##..##", "######", "##..##", "##..##"},
+	'G': {".#####", "##....", "##.###", "##..##", ".####."},
+	'E': {"######", "##....", "#####.", "##....", "######"},
+	'N': {"##..##", "###.##", "######", "##.###", "##..##"},
+	'T': {"######", "..##..", "..##..", "..##..", "..##.."},
+	'C': {".#####", "##....", "##....", "##....", ".#####"},
+	'H': {"##..##", "##..##", "######", "##..##", "##..##"},
+	'R': {"#####.", "##..##", "#####.", "##.##.", "##..##"},
+	'D': {"#####.", "##..##", "##..##", "##..##", "#####."},
+	'Y': {"##..##", "##..##", ".####.", "..##..", "..##.."},
+	'O': {".####.", "##..##", "##..##", "##..##", ".####."},
+	'L': {"##....", "##....", "##....", "##....", "######"},
+	'S': {".#####", "##....", ".####.", "....##", "#####."},
 }
 
 // wordmarkWidth is how many cells a word needs.
-func wordmarkWidth(word string) int { return (wordmarkPixels(word) + 1) / 2 }
+func wordmarkWidth(word string) int {
+	w := 0
+	for i, r := range word {
+		if i > 0 {
+			w++
+		}
+		if r == ' ' {
+			w += 2
+		} else {
+			w += glyphW
+		}
+	}
+	return w
+}
 
 // letterCount is the number of drawable letters (spaces excluded).
 func letterCount(word string) int {
@@ -134,67 +60,54 @@ func letterCount(word string) int {
 
 // renderWordmark draws a word on a canvas `rows` cells tall. offsets holds a
 // vertical offset in pixels per letter (negative = above its resting place);
-// shimmer is the x position, in cells, of a travelling highlight (negative =
-// none).
+// shimmer is the x position of a travelling highlight (negative = none).
 func renderWordmark(th theme, word string, rows int, offsets []float64, shimmer float64) []string {
 	width := wordmarkWidth(word)
-	wpx, hpx := width*2, rows*2
+	hpx := rows * 2
 	rest := hpx - glyphH // resting top pixel row: letters sit on the floor
 	grid := make([][]bool, hpx)
 	for i := range grid {
-		grid[i] = make([]bool, wpx)
+		grid[i] = make([]bool, width)
 	}
 
-	x, li, prevLetter := 0, 0, false
-	for _, r := range word {
+	x, li := 0, 0
+	for i, r := range word {
+		if i > 0 {
+			x++
+		}
 		if r == ' ' {
-			x += wordGap
-			prevLetter = false
+			x += 2
 			continue
 		}
-		if prevLetter {
-			x += letterGap
-		}
-		prevLetter = true
-		g := pixelFont[r]
+		g, ok := pixelFont[r]
 		off := 0.0
 		if li < len(offsets) {
 			off = offsets[li]
 		}
 		li++
 		top := rest + int(math.Round(off))
-		for gy := 0; gy < glyphH; gy++ {
-			py := top + gy
-			if py < 0 || py >= hpx {
-				continue
-			}
-			for gx := 0; gx < len(g[gy]); gx++ {
-				if g[gy][gx] == '#' && x+gx < wpx {
-					grid[py][x+gx] = true
+		if ok {
+			for gy := 0; gy < glyphH; gy++ {
+				py := top + gy
+				if py < 0 || py >= hpx {
+					continue
+				}
+				for gx := 0; gx < glyphW; gx++ {
+					if g[gy][gx] == '#' {
+						grid[py][x+gx] = true
+					}
 				}
 			}
 		}
-		x += len(g[0])
+		x += glyphW
 	}
 
 	out := make([]string, rows)
 	for row := 0; row < rows; row++ {
 		var b strings.Builder
 		for cx := 0; cx < width; cx++ {
-			bits := 0
-			if grid[row*2][cx*2] {
-				bits |= 1
-			}
-			if grid[row*2][cx*2+1] {
-				bits |= 2
-			}
-			if grid[row*2+1][cx*2] {
-				bits |= 4
-			}
-			if grid[row*2+1][cx*2+1] {
-				bits |= 8
-			}
-			if bits == 0 {
+			up, down := grid[row*2][cx], grid[row*2+1][cx]
+			if !up && !down {
 				b.WriteByte(' ')
 				continue
 			}
@@ -207,7 +120,15 @@ func renderWordmark(th theme, word string, rows int, offsets []float64, shimmer 
 				d := (float64(cx) - shimmer) / 5
 				col = mix(col, th.white, 0.75*math.Exp(-d*d))
 			}
-			b.WriteString(lipgloss.NewStyle().Foreground(col).Render(quadrants[bits]))
+			st := lipgloss.NewStyle().Foreground(col)
+			switch {
+			case up && down:
+				b.WriteString(st.Render("█"))
+			case up:
+				b.WriteString(st.Render("▀"))
+			default:
+				b.WriteString(st.Render("▄"))
+			}
 		}
 		out[row] = b.String()
 	}
