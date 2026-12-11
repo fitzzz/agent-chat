@@ -582,3 +582,120 @@ fn env_overrides_and_workspace_flag_route_paths_honestly() {
         )
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_agy_1_5_24_compat_and_stale_override_cleanup_preserve_symlink_siblings_and_0600_mode() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let env = TestEnv::new("agy-1-5-24-e2e");
+    write_executable_script(&env.bin_dir.join("agy"), "#!/bin/sh\necho 'agy 1.5.24'\n");
+
+    let dotfiles = env.root.join("dotfiles");
+    std::fs::create_dir_all(&dotfiles).unwrap();
+    let real_mcp = dotfiles.join("mcp_config.json");
+    std::fs::write(
+        &real_mcp,
+        r#"{
+  // Dotfiles-managed Antigravity MCP config
+  "mcpServers": {
+    "higgsfield": {
+      "command": "npx",
+      "args": ["-y", "higgsfield-mcp"]
+    },
+    "agent-chat": {
+      "command": "agentchat-mcp",
+      "args": ["--park", "background"],
+      "timeoutSeconds": -1,
+      "tools": {
+        "listen": { "eager": true, "background": "always" },
+        "ask": { "eager": false },
+        "inbox": { "eager": false },
+        "reply": { "eager": false },
+        "close_session": { "eager": false }
+      }
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&real_mcp, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let agy_dir = env.home.join(".gemini").join("config");
+    std::fs::create_dir_all(&agy_dir).unwrap();
+    let link_mcp = agy_dir.join("mcp_config.json");
+    symlink(&real_mcp, &link_mcp).unwrap();
+
+    // 1. clients plan --enable agy --json reports 1.5.24 warning, fix_command, and restart_note.
+    let plan_out = env.run(&["clients", "plan", "--enable", "agy", "--json"]);
+    assert_eq!(plan_out.status.code(), Some(0));
+    let plan_doc: Value = serde_json::from_slice(&plan_out.stdout).unwrap();
+    assert_eq!(plan_doc["contract_version"], 1);
+    assert!(
+        plan_doc["restart_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("Restart open sessions")),
+        "missing restart_note: {plan_doc}"
+    );
+    let mcp_edit = plan_doc["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"].as_str().unwrap().ends_with("mcp_config.json"))
+        .expect("missing agy mcp edit");
+    assert_eq!(mcp_edit["fix_command"], "agy update");
+    assert!(
+        mcp_edit["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| {
+                let s = w.as_str().unwrap();
+                s.contains("1.5.24") && s.contains("eager/alwaysLoad") && s.contains("hook error")
+            }),
+        "missing 1.5.24 warning: {mcp_edit}"
+    );
+
+    // 2. clients apply --enable agy --yes cleanly overwrites stale overrides while preserving
+    //    sibling servers, symlink, and 0600 permissions.
+    let apply_out = env.run(&["clients", "apply", "--enable", "agy", "--yes", "--json"]);
+    assert_eq!(
+        apply_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    assert!(
+        std::fs::symlink_metadata(&link_mcp)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink was detached!"
+    );
+    let mode = std::fs::metadata(&real_mcp).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "permissions changed from 0600 to {mode:o}");
+
+    let after_raw = std::fs::read_to_string(&real_mcp).unwrap();
+    assert!(after_raw.contains("// Dotfiles-managed Antigravity MCP config"));
+    assert!(after_raw.contains("\"higgsfield\""));
+    assert!(!after_raw.contains("\"eager\": false"));
+    assert!(after_raw.contains("\"listen\""));
+
+    // 3. doctor --json emits agy_version_warning with severity=warn and fix_command="agy update".
+    let doc_out = env.run(&["doctor", "--json"]);
+    let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    let agy_warn = doc_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["harness"] == "agy" && f["code"] == "agy_version_warning")
+        .expect("doctor missing agy_version_warning");
+    assert_eq!(agy_warn["severity"], "warn");
+    assert_eq!(agy_warn["fix_command"], "agy update");
+    assert!(
+        agy_warn["message"]
+            .as_str()
+            .unwrap()
+            .contains("eager/alwaysLoad")
+    );
+}

@@ -65,6 +65,12 @@ type manualStep struct {
 	name, reason, snippet string
 }
 
+// applyWarning is a deduplicated warning from clients plan or doctor, paired
+// with an optional CLI-suggested fix command.
+type applyWarning struct {
+	harness, message, fix string
+}
+
 type applyState struct {
 	phase   int
 	run     int // bumps on every start, so late results are ignored
@@ -82,8 +88,33 @@ type applyState struct {
 	replanned       bool
 	attempts        int
 	manual          []manualStep
+	warnings        []applyWarning
+	restartNote     string
 	failure         string
 	notes           int // rows that ended as a warning or a failure
+}
+
+// recordWarning stores a non-empty warning once (deduped by message), filling
+// in a fix command if a later source supplies one.
+func (a *applyState) recordWarning(harness, msg, fix string) {
+	msg = oneLine(msg)
+	fix = oneLine(fix)
+	if msg == "" {
+		return
+	}
+	for i := range a.warnings {
+		if a.warnings[i].message == msg {
+			if a.warnings[i].fix == "" && fix != "" {
+				a.warnings[i].fix = fix
+			}
+			return
+		}
+	}
+	a.warnings = append(a.warnings, applyWarning{
+		harness: oneLine(harness),
+		message: msg,
+		fix:     fix,
+	})
 }
 
 // applyMsg is the result of one CLI command.
@@ -326,6 +357,11 @@ func (m *model) finishStep(res applyMsg) {
 			m.failApply(res.err.Error())
 			return
 		}
+		for _, e := range res.plan.Edits {
+			for _, w := range e.Warnings {
+				a.recordWarning(e.Harness, w, e.FixCommand)
+			}
+		}
 		if blocked := res.plan.blockedIDs(); len(blocked) > 0 {
 			// The CLI refuses a plan with a blocked target, so set those
 			// harnesses aside, keep the CLI's own reason and snippet for the
@@ -368,6 +404,8 @@ func (m *model) finishStep(res applyMsg) {
 			m.commitHarnesses()
 			a.idx++
 			a.done++
+		} else if note := oneLine(res.plan.RestartNote); note != "" {
+			a.restartNote = note
 		}
 		m.next()
 
@@ -434,46 +472,62 @@ func (m *model) commitHarnesses() {
 	}
 }
 
-// maxDoctorNotes is how many failed checks get a row of their own.
+// maxDoctorNotes is how many warning or failed checks get a row of their own.
 const maxDoctorNotes = 3
 
-// showDoctor turns the real doctor report into rows: one for the background
-// service, one for the overall health check, and one for each check that did
-// not pass, with the command the CLI suggests to fix it.
+// showDoctor turns the real doctor report and any plan warnings into rows:
+// one for the background service, one for the overall health check, and one
+// for each failure or warning, with the command the CLI suggests to fix it.
 func (m *model) showDoctor(res applyMsg) {
 	a := &m.apply
 	svc, doc := a.row("service"), a.row("doctor")
+	var items []applyRow
 	if res.err != nil {
 		svc.state = rowWarn
 		doc.state, doc.detail, doc.fix = rowWarn, "could not run", brandCLI+" doctor"
+	} else {
+		svc.state, doc.state = rowOK, rowOK
+		m.pops["task:service"], m.pops["task:doctor"] = 1, 1
+		hasFail := false
+		for _, f := range res.report.Findings {
+			if !f.OK || f.Severity == "fail" {
+				hasFail = true
+				if f.Category == "state" || f.Category == "daemon" {
+					svc.state = rowFail
+				}
+				items = append(items, applyRow{
+					key:   "f:" + f.Code,
+					state: rowFail,
+					label: oneLine(f.Message),
+					fix:   oneLine(f.FixCommand),
+				})
+				continue
+			}
+			if f.Severity == "warn" {
+				a.recordWarning(f.Harness, f.Message, f.FixCommand)
+			}
+		}
+		if hasFail || !res.report.Healthy {
+			doc.state = rowWarn
+		}
+	}
+	for i, w := range a.warnings {
+		items = append(items, applyRow{
+			key:   fmt.Sprintf("w:%d", i),
+			state: rowWarn,
+			label: w.message,
+			fix:   w.fix,
+		})
+	}
+	if len(items) == 0 {
 		return
 	}
-	svc.state, doc.state = rowOK, rowOK
-	m.pops["task:service"], m.pops["task:doctor"] = 1, 1
-	var bad []Finding
-	for _, f := range res.report.Findings {
-		if f.OK {
-			continue
-		}
-		bad = append(bad, f)
-		if f.Category == "state" || f.Category == "daemon" {
-			svc.state = rowFail
-		}
-	}
-	if len(bad) == 0 && res.report.Healthy {
-		return
-	}
-	doc.state = rowWarn
-	for i, f := range bad {
+	for i, r := range items {
 		if i == maxDoctorNotes {
 			a.rows = append(a.rows, applyRow{key: "more", state: rowWarn,
-				label: fmt.Sprintf("and %d more", len(bad)-maxDoctorNotes), fix: brandCLI + " doctor"})
+				label: fmt.Sprintf("and %d more", len(items)-maxDoctorNotes), fix: brandCLI + " doctor"})
 			break
 		}
-		st := rowFail
-		if f.Severity == "warn" {
-			st = rowWarn
-		}
-		a.rows = append(a.rows, applyRow{key: "f:" + f.Code, state: st, label: oneLine(f.Message), fix: oneLine(f.FixCommand)})
+		a.rows = append(a.rows, r)
 	}
 }

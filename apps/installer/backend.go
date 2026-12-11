@@ -110,14 +110,17 @@ type Plan struct {
 	ContractVersion int             `json:"contract_version"`
 	HasBlocked      bool            `json:"has_blocked"`
 	Edits           []PlanEdit      `json:"edits"`
+	RestartNote     string          `json:"restart_note"`
 }
 
 // PlanEdit is the part of one planned file change the installer surfaces.
 type PlanEdit struct {
-	Harness string       `json:"harness"`
-	Action  string       `json:"action"`
-	Blocked *PlanBlocked `json:"blocked"`
-	Notes   []string     `json:"notes"`
+	Harness    string       `json:"harness"`
+	Action     string       `json:"action"`
+	Blocked    *PlanBlocked `json:"blocked"`
+	Notes      []string     `json:"notes"`
+	Warnings   []string     `json:"warnings"`
+	FixCommand string       `json:"fix_command"`
 }
 
 // PlanBlocked is why the CLI will not touch a file, and what to add by hand.

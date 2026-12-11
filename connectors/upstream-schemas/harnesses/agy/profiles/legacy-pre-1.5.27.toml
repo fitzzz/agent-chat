@@ -2,11 +2,13 @@ id = "agy-legacy-pre-1.5.27"
 harness = "agy"
 
 [provenance]
-status = "verified_binary"
+status = "verified_live"
 verified_versions = ["1.5.24", "1.5.25", "1.5.26"]
 verified_oses = ["linux"]
-verified_date = "2026-12-10"
+verified_date = "2026-12-11"
 evidence = [
+  "live dogfood 2026-12-11 on Linux x86_64 (agy 1.5.24 inside Paseo agy acp): share_session hot-loaded and succeeded as a false positive, while all 5 eager/_meta[\"antigravity/alwaysLoad\"] MCP tools (ask, close_session, inbox, reply, listen) appeared in neither direct declarations nor Lazy:, failing with `tool inbox is not enabled for server agent-chat`; mcp_config.json edits (including eager=false) did not hot-reload into the running ACP process",
+  "verified Paseo recovery against runAcpProvider and paseo.sh docs: run `agy update && agentchat clients apply --enable agy --yes`, Settings -> Providers -> Antigravity -> Refresh, then `paseo daemon restart` when idle (restores Antigravity chats via ACP session resume)",
   "embedded changelog in agy 1.5.28 documents <1.5.25 blocking every matching tool call on hook error and <1.5.27 silently allowing PreToolUse deny on tools without static permission resources",
 ]
 
@@ -14,6 +16,16 @@ evidence = [
 version_scheme = "semver"
 version_req = "<1.5.27"
 os = ["linux", "macos", "windows"]
+
+[compat]
+min_recommended_version = "1.5.27"
+upgrade_command = "agy update"
+reapply_command = "agentchat clients apply --enable agy --yes"
+requires_session_restart = true
+hot_reload_on_mcp_config_edit = false
+eager_always_load_broken_req = "<=1.5.24"
+hook_error_fail_closed_req = "<1.5.25"
+pre_tool_use_deny_gap_req = "<1.5.27"
 
 [[files]]
 role = "mcp"
@@ -51,10 +63,14 @@ preserve_array_index = true
 timeout_s = 35
 wire_profile = "agy_protojson_v1"
 confinement_enforced = false
-fails_open_on_error = true
+fails_open_on_error = false
+fails_open_on_error_since = "1.5.25"
 requires_trust_review = false
 
 [follow_ups]
+upgrade_command = "agy update"
+requires_session_restart = true
 notices = [
-  "Upgrade Antigravity to >=1.5.27: earlier versions do not enforce PreToolUse confinement deny on all tools, and <1.5.25 blocks all matching tool calls on hook error.",
+  "Run `agy update` (>=1.5.27) and restart open Antigravity/Paseo sessions: agy <=1.5.24 fails to load eager/alwaysLoad MCP tools in agy acp/Paseo and blocks matching tool calls on hook error; <1.5.27 has a PreToolUse confinement deny gap.",
+  "Editing mcp_config.json does not hot-reload eager MCP tools into an already-running agy or agy acp process; start a fresh session after updating.",
 ]

@@ -210,9 +210,35 @@ func receiptLines(m *model) []string {
 		p(shellRow(th, dot, "Closed", "Nothing was changed. Run it again any time."))
 	default:
 		p(shellRow(th, th.ok.Render("✓"), "Ready", brandName+" is ready on this PC"))
+		if m.apply.restartNote != "" {
+			for i, l := range wrap(m.apply.restartNote, 64) {
+				if i == 0 {
+					p(shellRow(th, dot, "Restart", l))
+				} else {
+					p(shellRow(th, " ", "", l))
+				}
+			}
+		}
 		p("")
 		p(shellRow(th, th.gradientText("→", true), "Next step", "Copy and paste the message below to one of your agents:"))
 		p(shellRow(th, " ", "", th.code.Bold(true).Render(sharePrompt)))
+	}
+	if !m.demo {
+		for _, w := range m.apply.warnings {
+			p("")
+			for i, l := range wrap(w.message, 64) {
+				if i == 0 {
+					p(shellRow(th, th.warn.Render("!"), "Warning", l))
+				} else {
+					p(shellRow(th, " ", "", l))
+				}
+			}
+			if w.fix != "" {
+				for _, l := range wrap(printable(w.fix), 64) {
+					p(shellRow(th, " ", "", th.code.Render(l)))
+				}
+			}
+		}
 	}
 	// A harness whose config the CLI would not edit (read-only, Nix): hand
 	// over the CLI's own reason and snippet, where they can be copied.

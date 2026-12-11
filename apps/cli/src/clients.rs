@@ -647,21 +647,36 @@ fn probe_codex_hooks_feature(codex_path: &Path) -> Option<bool> {
     None
 }
 
-fn agy_version_warning(probed: &ProbedBinary) -> Option<String> {
+struct VersionAdvisory {
+    message: String,
+    fix_command: String,
+}
+
+fn agy_version_advisory(probed: &ProbedBinary) -> Option<VersionAdvisory> {
     let (maj, min, pat) = probed.semver?;
     if (maj, min, pat) < (1, 5, 25) {
-        return Some(format!(
-            "Antigravity {} (< 1.5.25) blocks every matching tool call on hook error; upgrade to >= 1.5.27.",
-            probed.version
-        ));
+        return Some(VersionAdvisory {
+            message: format!(
+                "Antigravity {} (< 1.5.25) drops eager/alwaysLoad MCP tools in agy acp/Paseo and blocks matching tool calls on hook error; upgrade to >= 1.5.27 and restart open sessions.",
+                probed.version
+            ),
+            fix_command: "agy update".to_string(),
+        });
     }
     if (maj, min, pat) < (1, 5, 27) {
-        return Some(format!(
-            "Antigravity {} (< 1.5.27) has a PreToolUse confinement deny gap on tools without static permission resources; upgrade to >= 1.5.27.",
-            probed.version
-        ));
+        return Some(VersionAdvisory {
+            message: format!(
+                "Antigravity {} (< 1.5.27) has a PreToolUse confinement deny gap on tools without static permission resources; upgrade to >= 1.5.27 and restart open sessions.",
+                probed.version
+            ),
+            fix_command: "agy update".to_string(),
+        });
     }
     None
+}
+
+fn agy_version_warning(probed: &ProbedBinary) -> Option<String> {
+    agy_version_advisory(probed).map(|a| a.message)
 }
 
 /// Action to take on one configuration file.
@@ -717,6 +732,7 @@ pub struct PlannedEdit {
     pub deltas: Vec<StructuralDelta>,
     pub notes: Vec<String>,
     pub warnings: Vec<String>,
+    pub fix_command: Option<String>,
     pub blocked: Option<BlockedEdit>,
     pub created_containers: Vec<String>,
     pub removed_containers: Vec<String>,
@@ -735,6 +751,7 @@ impl fmt::Debug for PlannedEdit {
             .field("deltas", &self.deltas)
             .field("notes", &self.notes)
             .field("warnings", &self.warnings)
+            .field("fix_command", &self.fix_command)
             .field("blocked", &self.blocked)
             .finish()
     }
@@ -759,6 +776,8 @@ pub struct PlannedEditSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<BlockedEdit>,
 }
 
@@ -779,6 +798,7 @@ impl PlannedEdit {
             deltas: self.deltas.clone(),
             notes: self.notes.clone(),
             warnings: self.warnings.clone(),
+            fix_command: self.fix_command.clone(),
             blocked: self.blocked.clone(),
         }
     }
@@ -926,6 +946,20 @@ pub struct ClientPlanDocument {
     pub disable: Vec<String>,
     pub has_blocked: bool,
     pub edits: Vec<PlannedEditSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_note: Option<String>,
+}
+
+fn plan_restart_note(enabling: bool, edits: &[PlannedEdit]) -> Option<String> {
+    if enabling
+        && edits
+            .iter()
+            .any(|e| e.blocked.is_none() && e.action != EditAction::Delete)
+    {
+        Some("Restart open sessions (or Paseo daemon) to load Agent Chat.".to_string())
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1310,6 +1344,7 @@ fn build_planned_edit(
         deltas,
         notes,
         warnings,
+        fix_command: None,
         blocked,
         created_containers,
         removed_containers,
@@ -2492,10 +2527,10 @@ fn plan_single_harness_edits(
                     "listen": { "eager": true, "background": "always" }
                 }
             });
-            let agy_warn = if !opts.remove {
+            let agy_advisory = if !opts.remove {
                 probe_harness_binary(ctx, ClientHarness::Agy)
                     .as_ref()
-                    .and_then(agy_version_warning)
+                    .and_then(agy_version_advisory)
             } else {
                 None
             };
@@ -2509,8 +2544,9 @@ fn plan_single_harness_edits(
                 mcp_notes,
                 ledger,
             )? {
-                if let Some(w) = &agy_warn {
-                    e.warnings.push(w.clone());
+                if let Some(adv) = &agy_advisory {
+                    e.warnings.push(adv.message.clone());
+                    e.fix_command.get_or_insert_with(|| adv.fix_command.clone());
                 }
                 edits.push(e);
             }
@@ -2518,8 +2554,9 @@ fn plan_single_harness_edits(
             if let Some(mut e) =
                 upsert_agy_hook_file(hooks_path, &ctx.cli_bin, ctx.os, opts.remove, ledger)?
             {
-                if let Some(w) = agy_warn {
-                    e.warnings.push(w);
+                if let Some(adv) = agy_advisory {
+                    e.warnings.push(adv.message);
+                    e.fix_command.get_or_insert(adv.fix_command);
                 }
                 edits.push(e);
             }
@@ -2724,6 +2761,9 @@ pub fn render_diff(edit: &PlannedEdit, out: &mut dyn Write) -> Result<(), CliErr
 
     for warning in &edit.warnings {
         writeln!(out, "Warning: {warning}").map_err(io)?;
+    }
+    if let Some(fix) = &edit.fix_command {
+        writeln!(out, "Fix: {fix}").map_err(io)?;
     }
     for note in &edit.notes {
         writeln!(out, "Note: {note}").map_err(io)?;
@@ -3138,6 +3178,7 @@ pub fn run_client_setup(
                 Vec::new()
             },
             has_blocked: edits.iter().any(|e| e.blocked.is_some()),
+            restart_note: plan_restart_note(!opts.remove, &edits),
             edits: edits.iter().map(PlannedEdit::summary).collect(),
         };
         let line = serde_json::to_string_pretty(&doc).map_err(|e| CliError::Io(e.to_string()))?;
@@ -3487,6 +3528,7 @@ pub fn plan_clients_delta(
         enable: enable_set.iter().map(|h| h.slug().to_string()).collect(),
         disable: disable_set.iter().map(|h| h.slug().to_string()).collect(),
         has_blocked: edits.iter().any(|e| e.blocked.is_some()),
+        restart_note: plan_restart_note(!enable_set.is_empty(), &edits),
         edits: edits.iter().map(PlannedEdit::summary).collect(),
     };
     Ok((doc, edits))
@@ -4228,14 +4270,14 @@ pub fn check_client_configs(ctx: &ClientContext) -> Vec<CoherenceCheck> {
     let agy_expected = agy_global_mcp || ledger.configured_harnesses.contains("agy");
     check_agy_hooks(ctx, &ctx.agy_hooks_path(), agy_expected, &mut checks);
     if let Some(probed) = probe_harness_binary(ctx, ClientHarness::Agy)
-        && let Some(warning) = agy_version_warning(&probed)
+        && let Some(advisory) = agy_version_advisory(&probed)
     {
         checks.push(CoherenceCheck::warn(
             "agy",
             "agy_version_warning",
             None,
-            warning,
-            None,
+            advisory.message,
+            Some(advisory.fix_command),
         ));
     }
 
@@ -4990,6 +5032,7 @@ mod tests {
             deltas: Vec::new(),
             notes: Vec::new(),
             warnings: Vec::new(),
+            fix_command: None,
             blocked: None,
             created_containers: Vec::new(),
             removed_containers: Vec::new(),
@@ -5007,6 +5050,7 @@ mod tests {
             deltas: Vec::new(),
             notes: Vec::new(),
             warnings: Vec::new(),
+            fix_command: None,
             blocked: None,
             created_containers: Vec::new(),
             removed_containers: Vec::new(),
@@ -5028,5 +5072,198 @@ mod tests {
         perms.set_readonly(false);
         std::fs::set_permissions(&ro_dir, perms).unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agy_1_5_24_warning_surfaces_in_list_plan_and_doctor_with_fix_command() {
+        let (root, mut ctx) = temp_ctx("agy-1-5-24-compat");
+        ctx.probed_versions
+            .insert("agy".to_string(), "1.5.24".to_string());
+
+        // 1. clients list --json
+        let list = list_clients(&ctx, false);
+        let agy_item = list.clients.iter().find(|c| c.id == "agy").unwrap();
+        assert_eq!(agy_item.warnings.len(), 1);
+        assert!(agy_item.warnings[0].contains("1.5.24"));
+        assert!(agy_item.warnings[0].contains("eager/alwaysLoad"));
+        assert!(agy_item.warnings[0].contains("agy acp/Paseo"));
+        assert!(agy_item.warnings[0].contains("hook error"));
+        assert!(agy_item.warnings[0].contains("1.5.27"));
+
+        // 2. clients plan --json
+        let (plan_doc, _) =
+            plan_clients_delta(&ctx, &["agy".to_string()], &[], false, false).unwrap();
+        assert_eq!(plan_doc.contract_version, CLIENTS_CONTRACT_VERSION);
+        assert!(
+            plan_doc
+                .restart_note
+                .as_deref()
+                .is_some_and(|n| n.contains("Restart open sessions")),
+            "expected restart_note in plan_doc: {plan_doc:?}"
+        );
+        assert!(!plan_doc.edits.is_empty());
+        for edit in &plan_doc.edits {
+            assert!(
+                edit.warnings
+                    .iter()
+                    .any(|w| w.contains("eager/alwaysLoad") && w.contains("hook error")),
+                "expected 1.5.24 warning on edit: {edit:?}"
+            );
+            assert_eq!(edit.fix_command.as_deref(), Some("agy update"));
+        }
+
+        // 3. doctor check_client_configs
+        let checks = check_client_configs(&ctx);
+        let warn = checks
+            .iter()
+            .find(|c| c.harness == "agy" && c.code == "agy_version_warning")
+            .expect("expected agy_version_warning check");
+        assert!(warn.ok);
+        assert_eq!(warn.severity, CheckSeverity::Warn);
+        assert!(warn.message.contains("eager/alwaysLoad"));
+        assert!(warn.message.contains("hook error"));
+        assert_eq!(warn.fix_command.as_deref(), Some("agy update"));
+
+        // 4. 1.5.26 warns about PreToolUse confinement deny gap with `agy update`
+        ctx.probed_versions
+            .insert("agy".to_string(), "1.5.26".to_string());
+        let checks_26 = check_client_configs(&ctx);
+        let warn_26 = checks_26
+            .iter()
+            .find(|c| c.harness == "agy" && c.code == "agy_version_warning")
+            .expect("expected 1.5.26 warning");
+        assert!(warn_26.message.contains("PreToolUse confinement deny gap"));
+        assert_eq!(warn_26.fix_command.as_deref(), Some("agy update"));
+
+        // 5. 1.5.27 produces no version warning
+        ctx.probed_versions
+            .insert("agy".to_string(), "1.5.27".to_string());
+        let checks_27 = check_client_configs(&ctx);
+        assert!(
+            !checks_27
+                .iter()
+                .any(|c| c.harness == "agy" && c.code == "agy_version_warning")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clients_apply_enable_agy_overwrites_stale_tool_overrides_preserving_siblings() {
+        let (root, ctx) = temp_ctx("agy-overwrite-stale");
+        let mcp_path = ctx.agy_mcp_path(false);
+        std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+        let initial = r#"{
+  // keep user comment
+  "mcpServers": {
+    "higgsfield": {
+      "command": "npx",
+      "args": ["-y", "higgsfield-mcp"]
+    },
+    "agent-chat": {
+      "command": "/opt/bin/agentchat-mcp",
+      "args": ["--park", "background"],
+      "timeoutSeconds": -1,
+      "tools": {
+        "listen": { "eager": true, "background": "always" },
+        "ask": { "eager": false },
+        "inbox": { "eager": false },
+        "reply": { "eager": false },
+        "close_session": { "eager": false }
+      }
+    }
+  }
+}
+"#;
+        std::fs::write(&mcp_path, initial).unwrap();
+
+        let (plan_doc, _) =
+            plan_clients_delta(&ctx, &["agy".to_string()], &[], false, false).unwrap();
+        let mcp_edit = plan_doc
+            .edits
+            .iter()
+            .find(|e| e.path == mcp_path.to_string_lossy())
+            .expect("expected update edit for stale tool overrides");
+        assert_eq!(mcp_edit.action, EditAction::Update);
+
+        let result = apply_plan_document(&ctx, &plan_doc).unwrap();
+        assert!(
+            result
+                .updated_paths
+                .iter()
+                .any(|p| p == &mcp_path.to_string_lossy())
+        );
+
+        let after_raw = std::fs::read_to_string(&mcp_path).unwrap();
+        assert!(after_raw.contains("// keep user comment"));
+        let parsed = crate::jsonc::parse_jsonc_value(&after_raw).unwrap();
+        assert_eq!(parsed["mcpServers"]["higgsfield"]["command"], "npx");
+        assert_eq!(
+            parsed["mcpServers"]["higgsfield"]["args"],
+            json!(["-y", "higgsfield-mcp"])
+        );
+        assert_eq!(
+            parsed["mcpServers"]["agent-chat"],
+            json!({
+                "command": "/opt/bin/agentchat-mcp",
+                "args": ["--park", "background"],
+                "timeoutSeconds": -1,
+                "tools": {
+                    "listen": { "eager": true, "background": "always" }
+                }
+            })
+        );
+
+        // Second plan is now a clean no-op with no restart_note.
+        let (plan_after, _) =
+            plan_clients_delta(&ctx, &["agy".to_string()], &[], false, false).unwrap();
+        assert!(plan_after.edits.is_empty());
+        assert!(plan_after.restart_note.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upstream_agy_schema_profiles_parse_and_capture_legacy_constraints() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../connectors/upstream-schemas/harnesses/agy/profiles");
+
+        let legacy_raw = std::fs::read_to_string(root.join("legacy-pre-1.5.27.toml")).unwrap();
+        let legacy: toml::Value = toml::from_str(&legacy_raw).unwrap();
+        assert_eq!(legacy["id"].as_str(), Some("agy-legacy-pre-1.5.27"));
+        assert_eq!(legacy["provenance"]["status"].as_str(), Some("verified_live"));
+        assert_eq!(legacy["applies"]["version_req"].as_str(), Some("<1.5.27"));
+        assert_eq!(
+            legacy["compat"]["upgrade_command"].as_str(),
+            Some("agy update")
+        );
+        assert_eq!(
+            legacy["compat"]["requires_session_restart"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            legacy["compat"]["hot_reload_on_mcp_config_edit"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            legacy["compat"]["eager_always_load_broken_req"].as_str(),
+            Some("<=1.5.24")
+        );
+        assert_eq!(
+            legacy["follow_ups"]["upgrade_command"].as_str(),
+            Some("agy update")
+        );
+        assert_eq!(
+            legacy["follow_ups"]["requires_session_restart"].as_bool(),
+            Some(true)
+        );
+
+        let modern_raw = std::fs::read_to_string(root.join("1.5.27.toml")).unwrap();
+        let modern: toml::Value = toml::from_str(&modern_raw).unwrap();
+        assert_eq!(modern["id"].as_str(), Some("agy-1.5.27"));
+        assert_eq!(
+            modern["follow_ups"]["requires_session_restart"].as_bool(),
+            Some(true)
+        );
     }
 }

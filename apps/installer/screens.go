@@ -542,14 +542,24 @@ func (m *model) viewApply(cw, bodyH int) block {
 	}
 	out = append(out, th.dim.Render("$ ")+th.code.Render(clip(cmd, bw-2)), "")
 
-	// The list shrinks to fit a short window: fixes first, then harness rows
-	// fold into one line.
+	// The list shrinks to fit a short window: wrapped warning text first, then
+	// harness rows fold into one line, then fixes.
 	room := bodyH - len(out) - 2
 	rows := a.rows
-	lines := func(withFix bool) int {
+	labelLines := func(r applyRow, withWrap bool) []string {
+		if withWrap && r.state >= rowWarn && r.detail == "" {
+			ls := wrap(r.label, max(8, bw-2))
+			if len(ls) > 3 {
+				ls = append(ls[:2], clip(strings.Join(ls[2:], " "), max(8, bw-2)))
+			}
+			return ls
+		}
+		return []string{clip(r.label, bw-2)}
+	}
+	lines := func(rs []applyRow, withWrap, withFix bool) int {
 		n := 0
-		for _, r := range rows {
-			n++
+		for _, r := range rs {
+			n += len(labelLines(r, withWrap))
 			if withFix && r.fix != "" && r.state >= rowWarn {
 				n++
 			}
@@ -559,37 +569,59 @@ func (m *model) viewApply(cw, bodyH int) block {
 	if a.phase == applyFailed {
 		room -= 3
 	}
-	withFix := lines(true) <= room
-	if lines(withFix) > room {
+	withWrap, withFix := true, true
+	switch {
+	case lines(rows, true, true) <= room:
+	case lines(rows, false, true) <= room:
+		withWrap = false
+	default:
 		rows = foldHarnessRows(rows)
+		switch {
+		case lines(rows, true, true) <= room:
+		case lines(rows, false, true) <= room:
+			withWrap = false
+		default:
+			withWrap, withFix = false, false
+		}
 	}
 	for _, r := range rows {
 		if room <= 0 {
 			break
 		}
-		room--
-		label := clip(r.label, bw-2)
+		parts := labelLines(r, withWrap)
+		first := parts[0]
 		detail := ""
 		if r.detail != "" {
-			detail = th.dim.Render("  " + clip(r.detail, max(0, bw-4-ansi.StringWidth(label))))
+			detail = th.dim.Render("  " + clip(r.detail, max(0, bw-4-ansi.StringWidth(first))))
 		}
+		room--
 		switch r.state {
 		case rowOK:
 			tick := lipgloss.NewStyle().Foreground(m.popColor("task:"+r.key, th.green)).Bold(true).Render("✓")
-			out = append(out, tick+" "+th.body.Render(label)+detail)
+			out = append(out, tick+" "+th.body.Render(first)+detail)
 		case rowRunning:
-			out = append(out, m.spin()+" "+th.strong.Render(label)+detail)
+			out = append(out, m.spin()+" "+th.strong.Render(first)+detail)
 		case rowWarn:
-			out = append(out, th.warn.Bold(true).Render("!")+" "+th.body.Render(label)+detail)
+			out = append(out, th.warn.Bold(true).Render("!")+" "+th.body.Render(first)+detail)
 		case rowFail:
-			out = append(out, th.bad.Bold(true).Render("✗")+" "+th.body.Render(label)+detail)
+			out = append(out, th.bad.Bold(true).Render("✗")+" "+th.body.Render(first)+detail)
 		default:
-			out = append(out, th.dim.Render("· "+label)+detail)
+			out = append(out, th.dim.Render("· "+first)+detail)
+		}
+		for _, cont := range parts[1:] {
+			if room <= 0 {
+				break
+			}
+			room--
+			out = append(out, "  "+th.body.Render(cont))
 		}
 		if withFix && r.fix != "" && r.state >= rowWarn && room > 0 {
 			room--
 			out = append(out, "  "+th.dim.Render("$ ")+th.code.Render(clip(r.fix, bw-4)))
 		}
+	}
+	if a.phase == applyDone && a.restartNote != "" && room >= 2 {
+		out = append(out, "", th.dim.Render("· ")+th.mute.Render(clip(a.restartNote, bw-2)))
 	}
 
 	// At 100% the page stops here and waits for enter.

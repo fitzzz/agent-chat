@@ -919,6 +919,9 @@ pub fn clients_plan(
     for edit in &edits {
         render_diff(edit, &mut out)?;
     }
+    if let Some(note) = &doc.restart_note {
+        println!("Note: {note}");
+    }
     Ok(())
 }
 
@@ -960,7 +963,7 @@ pub fn clients_apply(
         let plan_doc = read_plan_document(&mut locked)?;
         apply_plan_document(&ctx, &plan_doc)?
     } else {
-        let (_, edits) = plan_clients_delta(&ctx, &enable, &disable, workspace, claude_channel)?;
+        let (doc, edits) = plan_clients_delta(&ctx, &enable, &disable, workspace, claude_channel)?;
         if edits.is_empty() {
             let empty = crate::clients::ApplyResult {
                 contract_version: CLIENTS_CONTRACT_VERSION,
@@ -983,6 +986,9 @@ pub fn clients_apply(
             let mut out = std::io::stdout();
             for edit in &edits {
                 render_diff(edit, &mut out)?;
+            }
+            if let Some(note) = &doc.restart_note {
+                writeln!(out, "Note: {note}").map_err(io_err)?;
             }
             write!(out, "Apply these changes? [y/N]: ").map_err(io_err)?;
             out.flush().map_err(io_err)?;
@@ -1710,6 +1716,11 @@ pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
                 CheckSeverity::Fail => "✗",
             };
             println!("{icon} {message}");
+            if severity != CheckSeverity::Ok
+                && let Some(fix) = &fix_command
+            {
+                println!("  fix: {fix}");
+            }
         }
         findings.push(DoctorFinding {
             ok,

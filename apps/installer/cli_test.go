@@ -300,3 +300,26 @@ func TestOneLineScrubsOutsideText(t *testing.T) {
 		t.Fatalf("control characters or dashes survived: %q", got)
 	}
 }
+
+func TestPlanWarningsFixAndRestartNoteAreParsed(t *testing.T) {
+	const warnMsg = "Antigravity 1.5.24 (< 1.5.25) drops eager/alwaysLoad MCP tools in agy acp/Paseo; upgrade to >= 1.5.27."
+	const restartMsg = "Restart open sessions (or Paseo daemon) to load Agent Chat."
+	f := newFake(t, func(s *fakeState) {
+		s.PlanWarnings = map[string][]string{"agy": {warnMsg}}
+		s.PlanFixes = map[string]string{"agy": "agy update"}
+		s.RestartNote = restartMsg
+	})
+	plan, err := f.be.Plan(bg(), []string{"agy"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.RestartNote != restartMsg {
+		t.Fatalf("restart_note = %q, want %q", plan.RestartNote, restartMsg)
+	}
+	if len(plan.Edits) != 1 || len(plan.Edits[0].Warnings) != 1 || plan.Edits[0].Warnings[0] != warnMsg {
+		t.Fatalf("plan warnings lost: %+v", plan.Edits)
+	}
+	if plan.Edits[0].FixCommand != "agy update" {
+		t.Fatalf("plan fix_command = %q, want agy update", plan.Edits[0].FixCommand)
+	}
+}
