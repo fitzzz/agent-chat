@@ -14,6 +14,7 @@ pub fn routes(route: &mut Router) {
     route.get("/s-assets/landing.js", landing::script);
     route.get("/s-assets/landing.css", landing::stylesheet);
     route.get("/s-assets/InterVariable.woff2", landing::inter_font);
+    route.get("/install/manifest", install::manifest);
     route.get("/install.sh", install::shell_script);
     route.get("/install/unix", install::shell_script);
     route.get("/install.ps1", install::powershell_script);

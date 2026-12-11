@@ -128,8 +128,14 @@ pause 0.25
 OS=$(uname -s 2>/dev/null || echo unknown)
 ARCH=$(uname -m 2>/dev/null || echo unknown)
 case "$OS" in
-  Linux) os="linux"; OS_NAME="Linux" ;;
-  Darwin) os="darwin"; OS_NAME="macOS" ;;
+  Linux)
+    os="linux"; OS_NAME="Linux"
+    STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-chat"
+    ;;
+  Darwin)
+    os="darwin"; OS_NAME="macOS"
+    STATE_DIR="$HOME/Library/Application Support/dev.agentchat.agent-chat/state"
+    ;;
   *) fail "System" "$OS is not supported by this installer." "On Windows, use install.ps1." ;;
 esac
 case "$ARCH" in
@@ -145,9 +151,17 @@ TMP=$(mktemp -d 2>/dev/null || mktemp -d -t agentchat)
 SRC="$TMP/unpack"
 mkdir -p "$SRC"
 
+CHANNEL="script"
+ARCHIVE_SHA=""
+VERSION_STR=""
+
 if [ -n "$FROM" ]; then
+  CHANNEL="local"
   [ -d "$FROM" ] || fail "Installer" "$FROM is not a folder."
   SRC=$(CDPATH= cd -- "$FROM" && pwd)
+  if [ -f "$SRC/version.txt" ]; then
+    VERSION_STR=$(awk '{print $1; exit}' "$SRC/version.txt" 2>/dev/null || true)
+  fi
   total=0
   for bin in $REQUIRED $OPTIONAL; do
     if [ -f "$SRC/$bin" ]; then total=$(( total + $(wc -c < "$SRC/$bin" | tr -d ' ') )); fi
@@ -190,6 +204,10 @@ else
   if tar -tzf "$TMP/$ARCHIVE" | grep -E '^/|(^|/)\.\.(/|$)' >/dev/null 2>&1; then
     fail "Verified" "The archive contains unsafe paths."
   fi
+  ARCHIVE_SHA="$got"
+  if fetch "$RELEASES/version.txt" "$TMP/version.txt" 2>/dev/null; then
+    VERSION_STR=$(awk '{print $1; exit}' "$TMP/version.txt" 2>/dev/null || true)
+  fi
   tar -xzf "$TMP/$ARCHIVE" -C "$SRC"
   row "Verified" "$(short_sum "$got")"
 fi
@@ -210,13 +228,70 @@ done
 # 3. Install for this user. Each file lands under a temporary name and is then
 # moved into place, so a running copy is never cut short.
 mkdir -p "$BIN_DIR" || fail "Installer" "Could not create $BIN_DIR."
+INSTALLED_JSON=""
 for bin in $REQUIRED $OPTIONAL; do
   src=$(find_bin "$bin")
   [ -n "$src" ] || continue
   cp "$src" "$BIN_DIR/.$bin.new.$$" && chmod 0755 "$BIN_DIR/.$bin.new.$$" && mv -f "$BIN_DIR/.$bin.new.$$" "$BIN_DIR/$bin" ||
     { rm -f "$BIN_DIR/.$bin.new.$$"; fail "Installer" "Could not write $BIN_DIR/$bin."; }
   INSTALLED=1
+  if [ -n "$INSTALLED_JSON" ]; then
+    INSTALLED_JSON="$INSTALLED_JSON,\"$bin\""
+  else
+    INSTALLED_JSON="\"$bin\""
+  fi
 done
+
+# Seed state_dir/install.json receipt (and server_url when --server was passed)
+# so `agentchat update` preserves install channel, release origin, and server URL.
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+if [ -d "$STATE_DIR" ]; then
+  if [ -n "$SERVER" ]; then
+    printf '%s\n' "$SERVER" > "$STATE_DIR/.server_url.new.$$" &&
+      chmod 0600 "$STATE_DIR/.server_url.new.$$" &&
+      mv -f "$STATE_DIR/.server_url.new.$$" "$STATE_DIR/server_url" ||
+      rm -f "$STATE_DIR/.server_url.new.$$"
+  fi
+  RECEIPT_ORIGIN=""
+  RECEIPT_RELEASES=""
+  if [ "$CHANNEL" = "script" ]; then
+    RECEIPT_RELEASES="$RELEASES"
+    case "$RELEASES" in
+      file://*) RECEIPT_ORIGIN="$RELEASES" ;;
+      *://*) RECEIPT_ORIGIN=$(printf '%s' "$RELEASES" | awk -F/ '{print $1 "//" $3}') ;;
+    esac
+  fi
+  {
+    printf '{\n'
+    printf '  "receipt_version": 1,\n'
+    printf '  "channel": "%s",\n' "$CHANNEL"
+    printf '  "bin_dir": "%s",\n' "$BIN_DIR"
+    if [ -n "$SERVER" ]; then
+      printf '  "server_url": "%s",\n' "$SERVER"
+    fi
+    if [ -n "$RECEIPT_RELEASES" ]; then
+      printf '  "releases_url": "%s",\n' "$RECEIPT_RELEASES"
+    fi
+    if [ -n "$RECEIPT_ORIGIN" ]; then
+      printf '  "releases_origin": "%s",\n' "$RECEIPT_ORIGIN"
+    fi
+    if [ -n "$VERSION_STR" ] || [ -n "$ARCHIVE_SHA" ]; then
+      printf '  "current": {\n'
+      printf '    "version": "%s"' "$VERSION_STR"
+      if [ -n "$ARCHIVE_SHA" ]; then
+        printf ',\n    "archive_sha256": "%s"\n' "$ARCHIVE_SHA"
+      else
+        printf '\n'
+      fi
+      printf '  },\n'
+    fi
+    printf '  "binaries": [%s]\n' "$INSTALLED_JSON"
+    printf '}\n'
+  } > "$STATE_DIR/.install.json.new.$$" &&
+    chmod 0600 "$STATE_DIR/.install.json.new.$$" &&
+    mv -f "$STATE_DIR/.install.json.new.$$" "$STATE_DIR/install.json" ||
+    rm -f "$STATE_DIR/.install.json.new.$$"
+fi
 
 # 4. Background service. On Linux with a systemd user session the daemon gets
 # a user unit and is started now. Anywhere else the agentchat CLI starts
