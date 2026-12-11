@@ -38,19 +38,19 @@ func (m *model) viewWelcome(cw, bodyH int) block {
 	}
 	var out []string
 
-	ww, wh := wordmarkWidth(), wordmarkHeight()
-	if cw >= ww && bodyH >= wh+4 {
-		reveal := 1.0
-		if !m.noMotion && wf < 42 {
-			reveal = math.Max(0, math.Min(1, float64(wf)/36))
+	ww := wordmarkWidth(brandWordmark)
+	if cw >= ww && bodyH >= 12 {
+		offs := make([]float64, len(m.letters))
+		for i, s := range m.letters {
+			offs[i] = -math.Abs(s.pos) // reflect: letters bounce on the floor
 		}
 		shimmer := -1.0
 		if wf > 150 && !m.noMotion {
-			if x := float64((wf-150)%360)*1.5 - 16; x < float64(ww)+28 {
+			if x := float64((wf-150)%360)*1.5 - 14; x < float64(ww)+22 {
 				shimmer = x
 			}
 		}
-		for _, l := range renderWordmark(th, reveal, shimmer) {
+		for _, l := range renderWordmark(th, brandWordmark, 5, offs, shimmer) {
 			out = append(out, center(l, cw))
 		}
 	} else {
@@ -63,11 +63,7 @@ func (m *model) viewWelcome(cw, bodyH int) block {
 		f := math.Min(1, float64(wf-welcomeTaglineAt)/22)
 		tag = lipgloss.NewStyle().Foreground(mix(th.line, th.text, f)).Render(welcomeTagline)
 	}
-	if bodyH <= wh+5 {
-		out = append(out, center(tag, cw), "")
-	} else {
-		out = append(out, center(tag, cw), "", "")
-	}
+	out = append(out, center(tag, cw), "", "")
 	out = append(out, center(m.viewWelcomeCTA(), cw))
 	return block{out, cw}
 }
@@ -83,7 +79,7 @@ func (m *model) viewWelcomeCTA() string {
 	var b strings.Builder
 	for i := 0; i < n; i++ {
 		if i < 5 {
-			b.WriteString(th.keycap.Render(string(cta[i])))
+			b.WriteString(th.accent.Bold(true).Render(string(cta[i])))
 		} else {
 			b.WriteString(th.body.Render(string(cta[i])))
 		}
@@ -114,7 +110,7 @@ func (m *model) viewWelcomeCTA() string {
 
 // signInRows keeps the page the same height in every phase, so nothing jumps
 // when the URL field opens or the connection track appears.
-const signInRows = 12
+const signInRows = 13
 
 func (m *model) viewSignIn(cw, bodyH int) block {
 	th := m.th
@@ -232,7 +228,7 @@ func (m *model) viewChoice(choice, bw int) []string {
 			m.urlInput.SetWidth(max(8, inner-5))
 			pad := lipgloss.NewStyle().Background(th.surface).Render(" ")
 			field := pad + m.urlInput.View()
-			rows = append(rows, shiftLine("  "+field, int(math.Round(m.shake.pos)), inner))
+			rows = append(rows, "", shiftLine("  "+field, int(math.Round(m.shake.pos)), inner))
 		}
 	}
 	if focused {
@@ -297,8 +293,11 @@ const toolsHeading = "Which harnesses would you like to connect to " + brandName
 func (m *model) viewTools(cw, bodyH int) block {
 	th := m.th
 	bw := min(cw, max(46, lipgloss.Width(toolsHeading)))
-	lw := min(bw, 46) // the list keeps its calm narrow column under the heading
+	lw := min(bw, 36) // keep toggles close to harness names under the heading
 	head := []string{center(th.title.Render(clip(toolsHeading, bw)), bw), ""}
+	if bodyH >= 20 {
+		head = append(head, "")
+	}
 
 	if !m.clientsKnown {
 		body := center(m.spin()+" "+th.mute.Render("Looking for coding harnesses…"), bw)
@@ -343,12 +342,7 @@ func (m *model) viewTools(cw, bodyH int) block {
 	}
 
 	var list []string
-	count := ""
-	if len(det) > 0 {
-		on, of := m.selectedCount()
-		count = fmt.Sprintf("%d of %d", on, of)
-	}
-	list = append(list, section("DETECTED ON THIS PC", count))
+	list = append(list, section("DETECTED ON THIS PC", ""))
 	if len(det) == 0 {
 		list = append(list, th.mute.Render("  None yet. Install one, then run setup again."))
 	}

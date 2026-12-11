@@ -7,88 +7,129 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
-// wordmarkArt is a negative-space sticker ASCII wordmark for AGENT CHAT,
-// inspired by Charm's VHS neofetch art. Every row has the same display width.
-var wordmarkArt = []string{
-	`     ,qppp,      ,,q@WWWp,,  ,qpWWWWp,,,pqppppp,,,,,,,pq@WWWWWp,  `,
-	`   dGGGG#GGGWp,qWGG#GG@GGGWGGGG#GG@GGGGWG#GG@GGGG#GGWGGGG#GG@GGGW `,
-	`  @GG[     GGGGWGW        GGG#       GG#}    TGG   $GG}        $G}`,
-	" $GGW      $GGGG[    @WW GGGGG    WWWGGG}      G   $GGGWW    WWGG`",
-	`]#GG    %   GGGG    G     GWGG       WGG}          $GGGGG    #GGW `,
-	`GGG          GGG    TWW   GGGG    WWWGGG}   G      $GGGGG    GGG  `,
-	`GGW    WWW   ]GGG         GGGW       GGW}   GG     $G#GGG    GG[  `,
-	"`GWWWWGGGGWWWWGGGGGWW#W@WWGGGGWW#W@WWGGGWWWWGGGWWWWGGGGGGWWWWGW   ",
-	"  `\"^WGGGGGT      ]GGW   $GG    GGG#GW     GG#GG         GGGW`    ",
-	"      ]GGG        GGGG   $GG    GGGGG      ]GGGGp       qGG`      ",
-	"      {#G[   WGGG#GGGG          GWGG    $   $GG#GGW   $GG#`       ",
-	`      ]GGW   $GGGGGGGG    pp    GGGW         GGGGGW   $GGW        `,
-	"       GG#        G#GG   $GG    GGG           GGG#W   $WG`        ",
-	`        NGGWW    @GGGG   $GGb  dGGW   @GGGb   GGGGG   GG^         `,
-	"          \"NGGGGGW^\"\"^^WW#WW##WW#WW##WW#WW#WW^\"```\"^#^\"           ",
+// A bold bitmap typeface. Each "pixel" is half a terminal cell tall, so a
+// letter can bounce in half-cell steps: twice as smooth as moving whole rows.
+
+const (
+	glyphW = 6
+	glyphH = 5
+)
+
+var pixelFont = map[rune][glyphH]string{
+	'A': {".####.", "##..##", "######", "##..##", "##..##"},
+	'G': {".#####", "##....", "##.###", "##..##", ".####."},
+	'E': {"######", "##....", "#####.", "##....", "######"},
+	'N': {"##..##", "###.##", "######", "##.###", "##..##"},
+	'T': {"######", "..##..", "..##..", "..##..", "..##.."},
+	'C': {".#####", "##....", "##....", "##....", ".#####"},
+	'H': {"##..##", "##..##", "######", "##..##", "##..##"},
+	'R': {"#####.", "##..##", "#####.", "##.##.", "##..##"},
+	'D': {"#####.", "##..##", "##..##", "##..##", "#####."},
+	'Y': {"##..##", "##..##", ".####.", "..##..", "..##.."},
+	'O': {".####.", "##..##", "##..##", "##..##", ".####."},
+	'L': {"##....", "##....", "##....", "##....", "######"},
+	'S': {".#####", "##....", ".####.", "....##", "#####."},
 }
 
-func wordmarkWidth() int {
-	if len(wordmarkArt) == 0 {
-		return 0
+// wordmarkWidth is how many cells a word needs.
+func wordmarkWidth(word string) int {
+	w := 0
+	for i, r := range word {
+		if i > 0 {
+			w++
+		}
+		if r == ' ' {
+			w += 2
+		} else {
+			w += glyphW
+		}
 	}
-	return len(wordmarkArt[0])
+	return w
 }
 
-func wordmarkHeight() int {
-	return len(wordmarkArt)
+// letterCount is the number of drawable letters (spaces excluded).
+func letterCount(word string) int {
+	n := 0
+	for _, r := range word {
+		if r != ' ' {
+			n++
+		}
+	}
+	return n
 }
 
-// renderWordmark draws the ASCII sticker wordmark with the brand gradient.
-// reveal runs 0..1 as a diagonal entrance sweep; shimmer is the x position of
-// a travelling highlight (negative = none).
-func renderWordmark(th theme, reveal, shimmer float64) []string {
-	width := wordmarkWidth()
-	rows := wordmarkHeight()
+// renderWordmark draws a word on a canvas `rows` cells tall. offsets holds a
+// vertical offset in pixels per letter (negative = above its resting place);
+// shimmer is the x position of a diagonal gloss sweep (negative = none).
+func renderWordmark(th theme, word string, rows int, offsets []float64, shimmer float64) []string {
+	width := wordmarkWidth(word)
+	hpx := rows * 2
+	rest := hpx - glyphH // resting top pixel row: letters sit on the floor
+	grid := make([][]bool, hpx)
+	for i := range grid {
+		grid[i] = make([]bool, width)
+	}
+
+	x, li := 0, 0
+	for i, r := range word {
+		if i > 0 {
+			x++
+		}
+		if r == ' ' {
+			x += 2
+			continue
+		}
+		g, ok := pixelFont[r]
+		off := 0.0
+		if li < len(offsets) {
+			off = offsets[li]
+		}
+		li++
+		top := rest + int(math.Round(off))
+		if ok {
+			for gy := 0; gy < glyphH; gy++ {
+				py := top + gy
+				if py < 0 || py >= hpx {
+					continue
+				}
+				for gx := 0; gx < glyphW; gx++ {
+					if g[gy][gx] == '#' {
+						grid[py][x+gx] = true
+					}
+				}
+			}
+		}
+		x += glyphW
+	}
+
 	out := make([]string, rows)
-
-	// Diagonal coordinate spans 0 .. (width - 1) + (rows - 1)*1.4
-	maxDiag := float64(width-1) + float64(rows-1)*1.4
-	front := reveal*(maxDiag+14) - 2
-
-	for row, line := range wordmarkArt {
+	for row := 0; row < rows; row++ {
 		var b strings.Builder
 		for cx := 0; cx < width; cx++ {
-			ch := line[cx]
-			if ch == ' ' {
+			up, down := grid[row*2][cx], grid[row*2+1][cx]
+			if !up && !down {
 				b.WriteByte(' ')
 				continue
 			}
-			diag := float64(cx) + float64(row)*1.4
-			if reveal < 1 {
-				dist := front - diag
-				if dist <= 0 {
-					b.WriteByte(' ')
-					continue
-				}
-				f := 0.0
-				if width > 1 {
-					f = float64(cx) / float64(width-1)
-				}
-				col := th.brandAt(f)
-				if dist < 10 {
-					t := dist / 10
-					// Leading bright spark that settles smoothly into the gradient.
-					col = mix(th.white, col, t)
-				}
-				b.WriteString(lipgloss.NewStyle().Foreground(col).Render(string(ch)))
-				continue
-			}
-
 			f := 0.0
 			if width > 1 {
 				f = float64(cx) / float64(width-1)
 			}
 			col := th.brandAt(f)
 			if shimmer >= 0 {
-				d := (float64(cx) + float64(row)*1.2 - shimmer) / 5.5
-				col = mix(col, th.white, 0.72*math.Exp(-d*d))
+				// Diagonal gloss sheen sweeping smoothly across the wordmark.
+				d := (float64(cx) + float64(row)*1.6 - shimmer) / 5.5
+				col = mix(col, th.white, 0.78*math.Exp(-d*d))
 			}
-			b.WriteString(lipgloss.NewStyle().Foreground(col).Render(string(ch)))
+			st := lipgloss.NewStyle().Foreground(col)
+			switch {
+			case up && down:
+				b.WriteString(st.Render("█"))
+			case up:
+				b.WriteString(st.Render("▀"))
+			default:
+				b.WriteString(st.Render("▄"))
+			}
 		}
 		out[row] = b.String()
 	}

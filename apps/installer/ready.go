@@ -30,15 +30,18 @@ func (m *model) viewReady(cw, bodyH int) block {
 	compact := !wide && bodyH < 24
 
 	out := []string{center(m.viewHeadline(), W), ""}
+	if wide {
+		out = append(out, "")
+	}
 	next := m.viewNextStep(W, wide, compact)
 	m.cards = nil
 
-	// Above Next step: the tracker, (a blank when there is room,) the two
-	// terminals with their title bars and header gap, and the bracket under
-	// them, followed by a blank line before the Next step box.
+	// Above Next step: the tracker, breathing room, the two terminals with
+	// their title bars and chrome divider, and the bracket under them,
+	// followed by a blank line before the Next step box.
 	maxRows, air := 7, 0
 	if wide {
-		maxRows, air = 8, 1
+		maxRows, air = 8, 2
 	}
 	// Height budget: headline+blank (len(out)) + tracker (1) + air +
 	// demo box chrome (4: top border, title bar, header blank, bottom border) +
@@ -136,7 +139,7 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 	// its left so the button stays anchored on the right edge.
 	btnBg := m.popColor("copied", th.violet)
 	btnBase := n().Bold(true).Foreground(th.onAccent).Background(btnBg)
-	btn := btnBase.Render(" ") + btnBase.Underline(true).Render("C") + btnBase.Render("opy prompt ")
+	btn := btnBase.Render(" ") + btnBase.Underline(true).Render("C") + btnBase.Render("opy Prompt ")
 	pill := btn
 	if p := m.copied.pos; p > 0.12 {
 		pad := strings.Repeat(" ", max(0, min(3, int(math.Round(p*2)))))
@@ -146,12 +149,7 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 	}
 
 	var body []string
-	head := badge.String() + "  " + guide
-	if lipgloss.Width(head) > inner {
-		body = append(body, badge.String(), guide)
-	} else {
-		body = append(body, head)
-	}
+	body = append(body, guide)
 	if !compact {
 		body = append(body, "")
 	}
@@ -176,6 +174,15 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 	lines := strings.Split(frame.Render(strings.Join(body, "\n")), "\n")
 	for i, l := range lines {
 		lines[i] = padTo(l, W)
+	}
+	// Embed the gradient Next step badge directly into the top border line.
+	if len(lines) > 0 {
+		bStr := " " + badge.String() + " "
+		bw := ansi.StringWidth(bStr)
+		col := max(2, padX)
+		if col+bw < W-1 {
+			lines[0] = ansi.Cut(lines[0], 0, col) + bStr + ansi.Cut(lines[0], col+bw, W)
+		}
 	}
 	return lines
 }
@@ -215,7 +222,7 @@ func (m *model) viewTracker(stage int) string {
 const (
 	demoAsk          = "Share this session on " + brandName + " and give me the link"
 	demoLink         = "agentchat.app/s/k7f2"
-	demoShared       = "Shared: " + demoLink
+	demoShared       = "Share this: " + demoLink
 	demoConnected    = "Connected over " + brandName
 	demoColleagueAsk = "Share our onboarding flow research summary and designs."
 	demoYourRepo     = "crm-platform"
@@ -493,7 +500,8 @@ func (m *model) termBox(title, place string, rows []string, w int, edge, accent 
 
 	out := []string{bs.Render("╭" + strings.Repeat("─", inner) + "╮")}
 	out = append(out, bs.Render("│")+padTo(head, inner)+bs.Render("│"))
-	out = append(out, bs.Render("│")+strings.Repeat(" ", inner)+bs.Render("│"))
+	div := lipgloss.NewStyle().Foreground(mix(edge, th.line, 0.35)).Render(strings.Repeat("▔", inner))
+	out = append(out, bs.Render("│")+div+bs.Render("│"))
 	for _, r := range rows {
 		out = append(out, bs.Render("│")+" "+padTo(r, inner-2)+" "+bs.Render("│"))
 	}

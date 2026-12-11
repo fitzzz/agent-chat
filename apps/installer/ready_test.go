@@ -59,15 +59,21 @@ func TestReadyLeadsWithTheHeadlineAndOneNextStep(t *testing.T) {
 		if !found {
 			t.Errorf("%v: the prompt must sit on a single line:\n%s", sz, s)
 		}
-		if !strings.Contains(s, "Copy prompt") {
+		if !strings.Contains(s, "Copy Prompt") {
 			t.Errorf("%v: the copy button is missing:\n%s", sz, s)
 		}
-		if strings.Contains(s, "c  Copy prompt") || strings.Contains(s, "c Copy prompt") {
+		if strings.Contains(s, "c  Copy Prompt") || strings.Contains(s, "c Copy Prompt") {
 			t.Errorf("%v: the copy button should not carry a leading c keycap:\n%s", sz, s)
+		}
+		if badgeRow := row(s, nextStepLabel); badgeRow < 0 || !strings.Contains(lines[badgeRow], "╭") || !strings.Contains(lines[badgeRow], "╮") {
+			t.Errorf("%v: Next step badge should sit in the top border of the callout box:\n%s", sz, s)
+		}
+		if !strings.Contains(s, "▔") {
+			t.Errorf("%v: demo windows should have a chrome divider beneath the title bar:\n%s", sz, s)
 		}
 		raw := m.View().Content
 		if !strings.Contains(raw, ";4;") && !strings.Contains(raw, "[4;") && !strings.Contains(raw, ";4m") {
-			t.Errorf("%v: the C in Copy prompt should be underlined as a key mnemonic", sz)
+			t.Errorf("%v: the C in Copy Prompt should be underlined as a key mnemonic", sz)
 		}
 	}
 }
@@ -162,7 +168,7 @@ func TestDemoScriptIsTheRealWorkflow(t *testing.T) {
 	if s.stage != 0 || s.rightOpen {
 		t.Fatalf("step 1 is yours alone: %+v", s)
 	}
-	if got := text(s.left); got != "Share this session on Agent Chat and give me the link | Shared: agentchat.app/s/k7f2" {
+	if got := text(s.left); got != "Share this session on Agent Chat and give me the link | Share this: agentchat.app/s/k7f2" {
 		t.Fatalf("step 1 script: %q", got)
 	}
 	// Step 2: send it to a colleague.

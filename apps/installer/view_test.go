@@ -200,42 +200,38 @@ func TestWelcomeTypesItsPromptIn(t *testing.T) {
 
 func TestWordmarkIsCrispAndFits(t *testing.T) {
 	th := newTheme(true)
-	ww, wh := wordmarkWidth(), wordmarkHeight()
-	if ww > 76 {
-		t.Fatalf("the wordmark needs %d cells, more than an 80-column window gives", ww)
+	if w := wordmarkWidth(brandWordmark); w > 76 {
+		t.Fatalf("the wordmark needs %d cells, more than an 80-column window gives", w)
 	}
-	if wh+4 > 20 {
-		t.Fatalf("the wordmark needs %d rows, too tall for an 80x24 window", wh)
-	}
-	for i, row := range wordmarkArt {
-		if len(row) != ww {
-			t.Errorf("wordmark row %d has width %d, want %d", i, len(row), ww)
-		}
-		for _, r := range row {
-			if r < 32 || r > 126 {
-				t.Errorf("wordmark row %d contains non-ASCII rune %q", i, r)
+	for r, g := range pixelFont {
+		for _, row := range g {
+			if len(row) != len(g[0]) {
+				t.Errorf("glyph %c has ragged rows", r)
 			}
 		}
 	}
-	rows := renderWordmark(th, 1, -1)
-	if len(rows) != wh {
-		t.Fatalf("expected %d rows, got %d", wh, len(rows))
+	for _, r := range brandWordmark {
+		if _, ok := pixelFont[r]; !ok && r != ' ' {
+			t.Errorf("no glyph for %c", r)
+		}
+	}
+	rows := renderWordmark(th, brandWordmark, 5, make([]float64, letterCount(brandWordmark)), -1)
+	if len(rows) != 5 {
+		t.Fatalf("expected 5 rows, got %d", len(rows))
 	}
 	plain := ""
-	for i, r := range rows {
-		if w := ansi.StringWidth(r); w != ww {
-			t.Errorf("wordmark row %d is %d cells, want %d", i, w, ww)
+	for _, r := range rows {
+		if w := ansi.StringWidth(r); w != wordmarkWidth(brandWordmark) {
+			t.Errorf("wordmark row is %d cells, want %d", w, wordmarkWidth(brandWordmark))
 		}
 		plain += ansi.Strip(r)
 	}
-	if !strings.ContainsAny(plain, "G@#W") {
-		t.Error("the wordmark should render Charm-style ASCII sticker glyphs")
+	// Bold half-block pixel font matching Prototype 1.
+	if !strings.ContainsAny(plain, "█▀▄") {
+		t.Error("the wordmark should use bold half-block glyphs")
 	}
-	hidden := renderWordmark(th, 0, -1)
-	for i, r := range hidden {
-		if strings.TrimSpace(ansi.Strip(r)) != "" {
-			t.Errorf("wordmark row %d should start clear at reveal=0, got %q", i, ansi.Strip(r))
-		}
+	if strings.TrimSpace(ansi.Strip(rows[0])) != "" {
+		t.Error("letters at rest should leave headroom above for the bounce")
 	}
 }
 
@@ -276,7 +272,7 @@ func TestToolsPageHeadingAndToggles(t *testing.T) {
 		if !strings.Contains(s, "Which harnesses would you like to connect to Agent Chat?") {
 			t.Fatalf("%v: the single-line heading is missing:\n%s", sz, s)
 		}
-		for _, old := range []string{"Choose your coding tools", "Agent Chat connects the ones you select", "[✓]", "[ ]"} {
+		for _, old := range []string{"Choose your coding tools", "Agent Chat connects the ones you select", "[✓]", "[ ]", " of "} {
 			if strings.Contains(s, old) {
 				t.Errorf("%v: %q should be gone", sz, old)
 			}
