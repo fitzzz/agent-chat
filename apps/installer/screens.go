@@ -65,7 +65,7 @@ func (m *model) viewWelcome(cw, bodyH int) block {
 			}
 		}
 		mark := renderWordmark(th, brandWordmark, wordmarkRows, offs, shimmer)
-		if m.intro.on {
+		if m.intro.on && m.intro.kind == introPulse {
 			// The opening pulse is uncovering the page: the wordmark glows
 			// white where the wave has just left and cools as it moves on.
 			x0, y0, _ := m.welcomeMark()
@@ -73,6 +73,20 @@ func (m *model) viewWelcome(cw, bodyH int) block {
 			mark = renderWordmarkGlow(th, brandWordmark, wordmarkRows, func(cx, row int) float64 {
 				return introWake(trail, x0+cx, y0+row, m.width, m.height)
 			})
+		}
+		if m.hideMark {
+			// The spring intro draws the wordmark pixel by pixel. Its cells
+			// hold an empty braille pattern meanwhile: invisible, but still
+			// the page, so the backdrop gives way exactly as it will after.
+			mark = mark[:0]
+			for _, line := range wordmarkCells(brandWordmark, wordmarkRows) {
+				mark = append(mark, strings.Map(func(r rune) rune {
+					if r == ' ' {
+						return r
+					}
+					return '\u2800'
+				}, string(line)))
+			}
 		}
 		for _, l := range mark {
 			out = append(out, center(l, cw))
@@ -89,7 +103,7 @@ func (m *model) viewWelcome(cw, bodyH int) block {
 	}
 	out = append(out, center(tag, cw), "", "")
 	out = append(out, center(m.viewWelcomeCTA(), cw))
-	return block{out, cw}
+	return block{lines: out, w: cw}
 }
 
 // viewWelcomeCTA types the call to action in, one character at a time, then
@@ -159,7 +173,7 @@ func (m *model) viewSignIn(cw, bodyH int) block {
 		for len(out) < signInRows-1 {
 			out = append(out, "")
 		}
-		return block{append(out, last), bw}
+		return block{lines: append(out, last), w: bw}
 
 	case signConnecting:
 		out = []string{
@@ -204,12 +218,8 @@ func (m *model) viewSignIn(cw, bodyH int) block {
 		for _, l := range m.viewSignGreeting(bw) {
 			out = append(out, center(l, bw))
 		}
-		out = append(out,
-			"",
-			center(m.viewWire(bw), bw),
-			"",
-			center(m.cta("Press enter to continue"), bw),
-		)
+		// The track has done its job: the greeting and the vortex breathe.
+		out = append(out, "", center(m.cta("Press enter to continue"), bw))
 	}
 
 	// Every other phase sits in the middle of the same fixed-height page.
@@ -222,7 +232,7 @@ func (m *model) viewSignIn(cw, bodyH int) block {
 	for len(page) < signInRows {
 		page = append(page, "")
 	}
-	return block{page, bw}
+	return block{lines: page, w: bw}
 }
 
 // viewChoice draws one sign-in choice as a card. The two are peers: same
@@ -298,34 +308,27 @@ func (m *model) viewSignGreeting(bw int) []string {
 	width := max(len(r0), len(r1))
 	n := m.signGreetTyped(bw)
 
-	bg := th.surface
-	lead := lipgloss.NewStyle().Foreground(th.amber).Background(bg).Bold(true).Render("✦")
-	sp := lipgloss.NewStyle().Background(bg).Render(" ")
-
-	renderLine := func(runes []rune, typed int, showCursor, sparkle bool) string {
+	// The gradient text sits straight on the terminal's own background,
+	// left-aligned inside the rainbow border.
+	renderLine := func(runes []rune, typed int, showCursor bool) string {
 		var b strings.Builder
-		if sparkle {
-			b.WriteString(sp + lead + sp + sp)
-		} else {
-			b.WriteString(sp + sp + sp + sp)
-		}
+		b.WriteString("  ")
 		for i := 0; i < typed; i++ {
 			f := 0.0
 			if len(runes) > 1 {
 				f = float64(i) / float64(len(runes)-1)
 			}
-			st := lipgloss.NewStyle().Bold(true).Foreground(th.brandAt(f)).Background(bg)
-			b.WriteString(st.Render(string(runes[i])))
+			b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(th.brandAt(f)).Render(string(runes[i])))
 		}
 		used := typed
 		if showCursor {
-			b.WriteString(lipgloss.NewStyle().Foreground(th.violet).Background(bg).Render("▏"))
+			b.WriteString(lipgloss.NewStyle().Foreground(th.violet).Render("▏"))
 			used++
 		}
 		if rem := width - used; rem > 0 {
-			b.WriteString(lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", rem)))
+			b.WriteString(strings.Repeat(" ", rem))
 		}
-		b.WriteString(sp + sp)
+		b.WriteString("  ")
 		return b.String()
 	}
 
@@ -335,12 +338,11 @@ func (m *model) viewSignGreeting(bw int) []string {
 	cur0 := typing && n < len(r0)
 	cur1 := typing && n >= len(r0)
 
-	content := renderLine(r0, n0, cur0, true) + "\n" + renderLine(r1, n1, cur1, false)
+	content := renderLine(r0, n0, cur0) + "\n" + renderLine(r1, n1, cur1)
 	card := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForegroundBlend(th.violet, th.pink, th.coral, th.amber, th.coral, th.pink, th.violet).
-		BorderForegroundBlendOffset(int(m.borderPhase)).
-		Background(bg)
+		BorderForegroundBlendOffset(int(m.borderPhase))
 	return strings.Split(card.Render(content), "\n")
 }
 
@@ -411,7 +413,7 @@ func (m *model) viewTools(cw, bodyH int) block {
 		if m.clientsErr != "" {
 			body = center(th.warn.Render(clip(m.clientsErr, bw)), bw)
 		}
-		return block{append(head, body), bw}
+		return block{lines: append(head, body), w: bw}
 	}
 
 	det, more := m.detected(), m.others()
@@ -467,7 +469,7 @@ func (m *model) viewTools(cw, bodyH int) block {
 	for _, l := range list {
 		out = append(out, pad+padTo(l, lw))
 	}
-	return block{out, bw}
+	return block{lines: out, w: bw}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -484,7 +486,7 @@ func (m *model) viewSafety(cw, bodyH int) block {
 		if m.settingsErr != "" {
 			body = center(th.warn.Render(clip("Could not read your settings. Press r to try again.", bw)), bw)
 		}
-		return block{append(out, body), bw}
+		return block{lines: append(out, body), w: bw}
 	}
 
 	for i, title := range safetyTitles {
@@ -510,7 +512,7 @@ func (m *model) viewSafety(cw, bodyH int) block {
 			out = append(out, "")
 		}
 	}
-	return block{out, bw}
+	return block{lines: out, w: bw}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -534,13 +536,6 @@ func (m *model) viewApply(cw, bodyH int) block {
 
 	pct := int(math.Round(math.Max(0, math.Min(1, m.progress.pos)) * 100))
 	out = append(out, meter(th, bw-5, m.progress.pos)+" "+th.strong.Render(fmt.Sprintf("%3d%%", pct)), "")
-
-	// One quiet line shows the real command behind the current step.
-	cmd := ""
-	if len(a.steps) > 0 {
-		cmd = a.steps[min(a.idx, len(a.steps)-1)].cmd
-	}
-	out = append(out, th.dim.Render("$ ")+th.code.Render(clip(cmd, bw-2)), "")
 
 	// The list shrinks to fit a short window: wrapped warning text first, then
 	// harness rows fold into one line, then fixes.
@@ -636,7 +631,7 @@ func (m *model) viewApply(cw, bodyH int) block {
 		}
 		last = center(m.cta("Press enter to try again"), bw)
 	}
-	return block{append(out, "", last), bw}
+	return block{lines: append(out, "", last), w: bw}
 }
 
 // foldHarnessRows replaces the per-harness rows with a single summary line,

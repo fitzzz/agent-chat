@@ -111,6 +111,15 @@ func newIntroModel(t *testing.T, be Backend, w, h int, o options) *model {
 
 func screen(m *model) string { return ansi.Strip(m.View().Content) }
 
+// pageScreen is screen without the backdrop, for tests about a page's own
+// layout (which lines are blank, how many lines of text it has).
+func pageScreen(m *model) string {
+	was := m.backdrop
+	m.backdrop = backdropOff
+	defer func() { m.backdrop = was }()
+	return screen(m)
+}
+
 // finishApply runs frames until Apply stops moving.
 func finishApply(t *testing.T, m *model) {
 	t.Helper()
@@ -120,7 +129,11 @@ func finishApply(t *testing.T, m *model) {
 	if m.apply.phase == applyRunning {
 		t.Fatal("apply never finished")
 	}
-	frames(m, 120) // let the bar settle
+	// Let the bar settle, and stop there: a clean finish then moves on to Go
+	// Live by itself after a moment, which the callers press enter to skip.
+	for i := 0; i < 600 && !m.progress.settled(); i++ {
+		frames(m, 1)
+	}
 }
 
 func TestFirstRunJourneyAgainstTheCLI(t *testing.T) {
@@ -196,13 +209,13 @@ func TestFirstRunJourneyAgainstTheCLI(t *testing.T) {
 		t.Fatalf("safety settings on the CLI side: %+v", st)
 	}
 
-	// It stops at 100% and waits: time alone never advances it.
-	frames(m, 600)
+	// A clean finish rests at 100% (enter moves on at once; a moment later
+	// it moves on by itself, see TestApplyMovesOnOnlyWhenClean).
 	if m.step != stepApply {
-		t.Fatal("Apply must wait for enter at 100%")
+		t.Fatal("Apply should rest at 100% first")
 	}
 	s := screen(m)
-	for _, want := range []string{"Setup complete", "100%", "$ agentchat doctor", "✓ Antigravity", "✓ Background service", "✓ Health check", "Press enter to continue"} {
+	for _, want := range []string{"Setup complete", "100%", "✓ Antigravity", "✓ Background service", "✓ Health check", "Press enter to continue"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("the finished Apply page is missing %q:\n%s", want, s)
 		}
@@ -366,8 +379,8 @@ func TestSelfHostedTypingAndEnter(t *testing.T) {
 	}
 	wantCall(t, f, "setup --server https://chat.jqs-acme.test --json\tstdin=handle")
 	frames(m, 80)
-	if s := screen(m); !strings.Contains(s, "‹ chat.jqs-acme.test") {
-		t.Fatalf("the track should end at the self-hosted host:\n%s", s)
+	if m.signServer != "https://chat.jqs-acme.test" || strings.Contains(screen(m), "This PC ›") {
+		t.Fatalf("signed in to the typed server, with the track put away (server %q):\n%s", m.signServer, screen(m))
 	}
 }
 

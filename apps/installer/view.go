@@ -16,6 +16,9 @@ import (
 type block struct {
 	lines []string
 	w     int
+	// slideBy rows push the block's lines from slideFrom on down the window
+	// (clipped above the key bar), for a part of the page sliding into place.
+	slideFrom, slideBy int
 }
 
 // View composes the same three regions on every step: header and step tabs,
@@ -66,19 +69,25 @@ func (m *model) frameLines() []string {
 	for _, l := range m.viewHeader(cw) {
 		lines = append(lines, padTo(strings.Repeat(" ", mx)+l, m.width))
 	}
-	for i := 0; i < top; i++ {
-		lines = append(lines, blank)
+	body := make([]string, bodyH)
+	for i := range body {
+		body[i] = blank
 	}
-	for _, l := range page.lines {
-		lines = append(lines, padTo(pad+padTo(l, w), m.width))
+	for i, l := range page.lines {
+		r := top + i
+		if page.slideBy > 0 && i >= page.slideFrom {
+			r += page.slideBy
+		}
+		if r < bodyH {
+			body[r] = padTo(pad+padTo(l, w), m.width)
+		}
 	}
-	for len(lines) < 2+bodyH {
-		lines = append(lines, blank)
-	}
+	lines = append(lines, body...)
 	for _, l := range m.viewFooter(cw) {
 		lines = append(lines, padTo(strings.Repeat(" ", mx)+l, m.width))
 	}
-	return m.overlayConfetti(lines)
+	m.knock = clearing(page.lines, left, 2+top)
+	return m.paintBackdrop(lines, m.knock)
 }
 
 func (m *model) viewTooSmall() string {

@@ -100,8 +100,10 @@ func (c rgb) mix(d rgb, f float64) rgb {
 
 // intro is the pulse's clock, plus what it caches for the current window.
 type intro struct {
-	on    bool
-	frame int
+	on     bool
+	frame  int
+	kind   introKind   // pulse or spring
+	spring springState // the spring intro's particles and trails
 
 	w, h  int
 	dark  bool
@@ -202,6 +204,9 @@ func (m *model) startIntro() {
 	}
 	m.intro.on, m.intro.frame = true, 0
 	m.welcomeFrame = 0
+	if m.intro.kind == introSpring {
+		m.startSpring()
+	}
 	m.ctaArrow.set(ctaArrowPark)
 	for i := range m.letters {
 		m.letters[i].set(letterPark)
@@ -213,8 +218,12 @@ func (m *model) advanceIntro() {
 		return // wait for the window: the first frame belongs to the top-left corner
 	}
 	m.intro.frame++
-	m.welcomeFrame = max(0, introWelcomeAtEnd-(introFrames-m.intro.frame))
-	if m.intro.frame >= introFrames {
+	total := m.introTotal()
+	if m.intro.kind == introSpring && m.intro.frame >= springStart {
+		m.advanceSpring()
+	}
+	m.welcomeFrame = max(0, introWelcomeAtEnd-(total-m.intro.frame))
+	if m.intro.frame >= total {
 		m.intro.on = false
 		for i := range m.letters {
 			m.letters[i].set(0) // wordmark is already seated in place
@@ -230,6 +239,14 @@ func (m *model) skipIntro() {
 		return
 	}
 	m.intro.on = false
+	if m.intro.kind == introSpring {
+		// The particles land at once: Welcome carries on from the settled wordmark.
+		m.welcomeFrame = max(m.welcomeFrame, introWelcomeAtEnd)
+		for i := range m.letters {
+			m.letters[i].set(0)
+		}
+		return
+	}
 	_, trail := introFronts(m.intro.frame)
 	at := 1.0 // the middle of the screen
 	if x, y, ok := m.welcomeMark(); ok && m.width > 0 && m.height > 0 {
@@ -322,6 +339,16 @@ const (
 // introLines draws one frame of the pulse: exactly m.height lines, each
 // exactly m.width cells.
 func (m *model) introLines() []string {
+	if m.intro.kind == introSpring {
+		return m.springLines()
+	}
+	return m.pulseLines()
+}
+
+// pulseLines draws one frame of the colour-grid sweep. Before the spring
+// intro it leaves the wordmark out: no silhouette on the tiles and none
+// underneath, since the particles bring it in.
+func (m *model) pulseLines() []string {
 	in := &m.intro
 	w, h := m.width, m.height
 	in.fit(w, h, m.th)
@@ -329,11 +356,15 @@ func (m *model) introLines() []string {
 	dark := m.th.dark
 
 	// Welcome is only laid out once the way out has uncovered some of it.
+	spring := in.kind == introSpring
 	var under []string
 	if trail >= introGone {
+		m.hideMark = spring
 		under = m.frameLines()
+		m.hideMark = false
 	}
 	markX, markY, mark := m.welcomeMark()
+	mark = mark && !spring
 	ww, wh := wordmarkWidth(brandWordmark), wordmarkRows
 
 	tick3 := uint32(in.frame/3) * 0x9e3779b9

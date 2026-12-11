@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"image"
 	"image/color"
 	"math"
@@ -69,9 +70,11 @@ func (m *model) viewReady(cw, bodyH int) block {
 
 	m.copyRect = image.Rect(0, len(out), W, len(out)+len(next))
 	m.cards = append(m.cards, m.copyRect)
+	from := len(out)
 	out = append(out, next...)
 	out = append(out, installed...)
-	return block{out, W}
+	// Next Step (with its caption) slides up into place from below.
+	return block{lines: out, w: W, slideFrom: from, slideBy: int(math.Round(math.Max(0, m.nsSlide.pos)))}
 }
 
 // nextStepPadX is the horizontal inner padding shared by the Next Step box
@@ -163,7 +166,7 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 	for _, l := range wrapped {
 		lw = max(lw, ansi.StringWidth(l))
 	}
-	quote := th.dim.Render("\"")
+	quote := th.mute.Render("\"")
 	for idx, l := range wrapped {
 		runes := []rune(" " + padTo(l, lw) + " ")
 		var pb strings.Builder
@@ -275,10 +278,12 @@ const (
 	demoYourRepo     = "crm-platform"
 	demoTheirRepo    = "feature-research"
 
-	demoTypeAt            = 45                                          // you start typing
+	demoShowAt            = 30                                          // your terminal waits half a second, then fades in
+	demoShowFrames        = 24                                          // over this long
+	demoTypeAt            = demoShowAt + demoShowFrames + 6             // you start typing
 	demoTypeStep          = 3                                           // frames per character
 	demoSendAt            = demoTypeAt + len(demoAsk)*demoTypeStep + 18 // you press enter
-	demoReplyAt           = demoSendAt + 55                             // your agent answers with the link
+	demoReplyAt           = demoSendAt + 55                             // your agent streams back the link
 	demoOpenAt            = demoReplyAt + 80                            // step 2: the colleague's terminal opens
 	demoChipAt            = demoOpenAt + 35                             // the link sets off towards it
 	demoPasteAt           = demoChipAt + 45                             // and lands: pasted in one chunk
@@ -289,10 +294,38 @@ const (
 	demoMsg1At            = demoColleagueTypeAt + len(demoColleagueAsk)*demoColleagueTypeStep + 18 // colleague's agent sends it across
 	demoMsg2At            = demoMsg1At + 160                                                       // your agent answers
 	demoMsg3At            = demoMsg2At + 190                                                       // and the colleague's agent follows up
-	demoFadeAt            = demoMsg3At + demoHop + 240                                             // hold the finished frame for 4s before dimming
-	demoLoop              = demoFadeAt + 40
+	demoFadeAt            = demoMsg3At + len(demoTalk3)*demoStreamNum/demoStreamDen + 240          // hold the finished frame 4 s after the last reply streams in
+	demoFadeFrames        = 36                                                                     // then everything fades out together
+	demoGoneFrames        = 60                                                                     // and the area stays empty for a second
+	demoLoop              = demoFadeAt + demoFadeFrames + demoGoneFrames
 	demoHop               = 46 // frames a message takes to cross to the other terminal
+
+	// Agent replies stream in a word at a time, a little brisker than a
+	// person types: demoStreamNum/demoStreamDen frames a character.
+	demoStreamNum, demoStreamDen = 5, 4
+
+	demoTalk1 = "Sent summary and prototype files."
+	demoTalk2 = "Got the spec. Checked the CRM repo: we can reuse the intake route and add co-owner signing."
+	demoTalk3 = "Great. Sharing the edge-case notes and screen copy next."
 )
+
+// demoStream is how much of an agent's reply has streamed in by frame t
+// when it started at frame at: whole words, the way a model streams tokens,
+// and whether it is still going.
+func demoStream(text string, t, at int) (string, bool) {
+	n := (t - at) * demoStreamDen / demoStreamNum
+	if n >= len(text) {
+		return text, false
+	}
+	if n <= 0 {
+		return "", true
+	}
+	cut := strings.LastIndexByte(text[:n+1], ' ')
+	if cut < 0 {
+		return "", true
+	}
+	return text[:cut], true
+}
 
 // demoTalk is the exchange between the two agents.
 var demoTalk = [3]struct {
@@ -300,9 +333,9 @@ var demoTalk = [3]struct {
 	fromRight bool // spoken by the colleague's agent
 	text      string
 }{
-	{demoMsg1At, true, "Sent summary and prototype files."},
-	{demoMsg2At, false, "Got the spec. Checked the CRM repo: we can reuse the intake route and add co-owner signing."},
-	{demoMsg3At, true, "Great. Sharing the edge-case notes and screen copy next."},
+	{demoMsg1At, true, demoTalk1},
+	{demoMsg2At, false, demoTalk2},
+	{demoMsg3At, true, demoTalk3},
 }
 
 type lineKind int
@@ -328,7 +361,9 @@ type scene struct {
 	wire        int     // the line between them: 0 none, 1 connecting, 2 connected
 	packet      int     // a message is crossing: +1 left to right, -1 right to left
 	stage       int     // which tracker step is lit: 0, 1 or 2
-	fade        float64 // 0 → 1 as the loop ends
+	fade        float64 // 0 → 1 as the loop ends: everything fades to the background
+	show        float64 // 0 → 1 as your terminal first fades in
+	gone        bool    // the demo area is empty, between loops
 }
 
 func demoScene(t int) scene {
@@ -346,13 +381,14 @@ func demoScene(t int) scene {
 	}
 	switch {
 	case t >= demoReplyAt:
-		s.left = append(s.left, termLine{kind: lineAgent, text: demoShared})
+		text, going := demoStream(demoShared, t, demoReplyAt)
+		s.left = append(s.left, termLine{kind: lineAgent, text: text, cursor: going})
 	case t >= demoSendAt:
 		s.left = append(s.left, termLine{kind: lineSpin, text: "Sharing via MCP…"})
 	}
 
 	// The colleague's agent, in the research workspace.
-	s.rightOpen = t >= demoOpenAt && t < demoFadeAt
+	s.rightOpen = t >= demoOpenAt && t < demoFadeAt+demoFadeFrames
 	s.chip = t >= demoChipAt && t < demoPasteAt
 	switch {
 	case t >= demoPasteAt:
@@ -386,7 +422,8 @@ func demoScene(t int) scene {
 		if t < msg.at {
 			break
 		}
-		line := termLine{kind: lineAgent, text: msg.text}
+		text, going := demoStream(msg.text, t, msg.at)
+		line := termLine{kind: lineAgent, text: text, cursor: going}
 		if msg.fromRight {
 			s.right = append(s.right, line)
 		} else {
@@ -415,9 +452,17 @@ func demoScene(t int) scene {
 	case t >= demoOpenAt:
 		s.stage = 1
 	}
-	if t >= demoFadeAt {
-		s.fade = math.Min(1, float64(t-demoFadeAt)/24)
+	switch {
+	case t < demoShowAt:
+	case t < demoShowAt+demoShowFrames:
+		s.show = float64(t-demoShowAt) / demoShowFrames
+	default:
+		s.show = 1
 	}
+	if t >= demoFadeAt {
+		s.fade = math.Min(1, float64(t-demoFadeAt)/demoFadeFrames)
+	}
+	s.gone = t < demoShowAt || t >= demoFadeAt+demoFadeFrames
 	return s
 }
 
@@ -430,9 +475,11 @@ func (m *model) startDemo() {
 	m.chip.set(0)
 	m.packet.set(0)
 	m.packetDir = 0
+	m.nsSlide.set(float64(m.height))
 	if m.noMotion {
 		m.demoT = demoRest
 		m.termPop.set(1)
+		m.nsSlide.set(0)
 	}
 }
 
@@ -442,8 +489,13 @@ func (m *model) advanceDemo() {
 	}
 	m.demoT++
 	if m.demoT >= demoLoop {
-		m.demoT = 0
+		// A second of empty space has passed: your terminal fades in again.
+		m.demoT = demoShowAt
 		m.termPop.set(0)
+	}
+	// Next Step slides up from below a moment after the headline.
+	if m.demoT >= 8 {
+		m.nsSlide.target = 0
 	}
 	sc := demoScene(m.demoT)
 	m.termPop.target = b2f(sc.rightOpen)
@@ -466,8 +518,9 @@ func (m *model) advanceDemo() {
 // window has height for it, keeping the icons calm and uniform.
 func (m *model) termRows(lines []termLine, w, rows int, fade float64) []string {
 	th := m.th
+	bg := m.demoBg()
 	tone := func(c color.Color) lipgloss.Style {
-		return lipgloss.NewStyle().Foreground(mix(c, th.line, fade))
+		return lipgloss.NewStyle().Foreground(mix(c, bg, fade))
 	}
 	spaced := rows >= 8
 	var out []string
@@ -536,9 +589,10 @@ func (m *model) termRows(lines []termLine, w, rows int, fade float64) []string {
 // then the screen.
 func (m *model) termBox(title, place string, rows []string, w int, edge, accent color.Color, fade float64) []string {
 	th := m.th
-	tone := func(c color.Color) color.Color { return mix(c, th.line, fade) }
+	bg := m.demoBg()
+	tone := func(c color.Color) color.Color { return mix(c, bg, fade) }
 	bs := lipgloss.NewStyle().Foreground(edge)
-	bar := lipgloss.NewStyle().Background(mix(th.surface, th.line, fade*0.5))
+	bar := lipgloss.NewStyle().Background(mix(th.surface, bg, fade))
 	inner := w - 2
 
 	dots := ""
@@ -562,7 +616,7 @@ func (m *model) termBox(title, place string, rows []string, w int, edge, accent 
 
 	out := []string{bs.Render("╭" + strings.Repeat("─", inner) + "╮")}
 	out = append(out, bs.Render("│")+padTo(head, inner)+bs.Render("│"))
-	div := lipgloss.NewStyle().Foreground(mix(edge, th.line, 0.35)).Render(strings.Repeat("▔", inner))
+	div := lipgloss.NewStyle().Foreground(mix(mix(edge, th.line, 0.35), bg, fade)).Render(strings.Repeat("▔", inner))
 	out = append(out, bs.Render("│")+div+bs.Render("│"))
 	for _, r := range rows {
 		out = append(out, bs.Render("│")+" "+padTo(r, inner-2)+" "+bs.Render("│"))
@@ -582,6 +636,35 @@ func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) 
 	tw := (W - gap) / 2
 	H := rows + 4 // top edge, title bar, chrome divider, the screen, bottom edge
 	sc := demoScene(m.demoT)
+	if sc.gone && !m.noMotion {
+		// Before your terminal fades in, and for a second between loops,
+		// the demo area is simply empty.
+		out := make([]string, H)
+		for i := range out {
+			out[i] = strings.Repeat(" ", W)
+		}
+		return out, nil
+	}
+	bg := m.demoBg()
+	fadeL := math.Max(sc.fade, 1-sc.show) // your terminal also fades in at first
+	// A terminal's border flashes as a message lands in it.
+	landed := func(right bool) float64 {
+		p := 0.0
+		at := func(t0 int) {
+			if age := m.demoT - t0; age >= 0 && age < 30 && !m.noMotion {
+				p = math.Max(p, 1-float64(age)/30)
+			}
+		}
+		if right {
+			at(demoPasteAt)
+		}
+		for _, msg := range demoTalk {
+			if msg.fromRight != right {
+				at(msg.at + demoHop)
+			}
+		}
+		return p
+	}
 
 	pop := math.Max(0, math.Min(1, m.termPop.pos))
 	if m.noMotion {
@@ -596,7 +679,7 @@ func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) 
 	rightFull := pop > 0.06 && rw == tw && rh == H
 	// The connector only exists once both windows are in place.
 	joined := sc.wire > 0 && lx == 0 && rightFull
-	dim := func(c color.Color) color.Color { return mix(c, th.line, sc.fade) }
+	dim := func(c color.Color) color.Color { return mix(c, bg, sc.fade) }
 
 	// Each title bar names the workspace its agent is in, but only when both
 	// bars have room for it: the two windows always match.
@@ -616,20 +699,20 @@ func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) 
 	}
 
 	// Yours.
-	leftRows := m.termRows(sc.left, tw-4, rows, sc.fade)
+	leftRows := m.termRows(sc.left, tw-4, rows, fadeL)
 	linkRow := len(leftRows) + 2 // the row of the newest line inside the box
 	for len(leftRows) < rows {
 		leftRows = append(leftRows, "")
 	}
 	left := m.termBox(yourTitle, yourPlace, leftRows, tw,
-		dim(mix(th.line, th.violet, 0.6)), th.violet, sc.fade)
+		mix(mix(mix(th.line, th.violet, 0.6), th.white, 0.55*landed(false)), bg, fadeL), th.violet, fadeL)
 	layers := []*lipgloss.Layer{lipgloss.NewLayer(strings.Join(left, "\n")).X(lx).Y(0)}
 	cards = append(cards, image.Rect(lx, 0, lx+tw, H))
 
 	// The colleague's: it grows out of the centre of its half.
 	if pop > 0.06 {
 		w, h := rw, rh
-		edge := dim(mix(th.line, th.pink, 0.6))
+		edge := dim(mix(mix(th.line, th.pink, 0.6), th.white, 0.55*landed(true)))
 		var right []string
 		if rightFull {
 			rightRows := m.termRows(sc.right, tw-4, rows, sc.fade)
@@ -645,10 +728,10 @@ func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) 
 		cards = append(cards, image.Rect(x, y, x+w, y+h))
 	}
 
-	// The line through the middle: ◆───◆, with a spark for each message.
+	// The bridge through the gap: a braided current, a comet per message.
 	mid := 3 + rows/2
 	if joined {
-		layers = append(layers, lipgloss.NewLayer(m.viewLink(rx-tw, sc, pk)).X(tw).Y(mid).Z(1))
+		layers = append(layers, lipgloss.NewLayer(strings.Join(m.viewBridge(rx-tw, sc, pk), "\n")).X(tw).Y(mid-1).Z(1))
 	}
 
 	// The link in flight.
@@ -676,38 +759,95 @@ func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) 
 	return out, cards
 }
 
-// viewLink is the transferring connector between the two terminals. While
-// they connect it is a faint dashed line. Connected, it is ◆───◆. When a
-// message crosses, a bright spark runs along it with a gradient trail and the
-// end it is heading for lights up.
-func (m *model) viewLink(n int, sc scene, pk float64) string {
+// demoBg is the terminal's background, the colour the demo fades into.
+func (m *model) demoBg() color.Color {
+	b := m.bgColor()
+	return color.RGBA{R: b.r, G: b.g, B: b.b, A: 255}
+}
+
+// viewBridge is the link between the two terminals: three rows of braille
+// across the gap. While they connect, a faint dashed strand with a bead
+// running along it. Connected, two strands braid across, pinched at the
+// ends, with a soft current flowing the way the last message went. A message
+// rides it as a bright comet with a tapering tail through the brand colours.
+func (m *model) viewBridge(n int, sc scene, pk float64) []string {
 	th := m.th
-	rest := mix(th.line, th.violet, 0.45)
-	var b strings.Builder
-	for i := 0; i < n; i++ {
-		f := float64(i) / float64(max(1, n-1))
-		glyph, c, bold := "─", rest, false
-		if sc.wire < 2 {
-			glyph, c = "╌", th.line
-		} else if i == 0 || i == n-1 {
-			glyph, c = "◆", mix(th.line, th.brandAt(f), 0.75)
-		}
-		if pk >= 0 {
-			d := math.Abs(float64(i) - pk*float64(n-1))
-			switch {
-			case d < 0.5:
-				glyph, c, bold = "●", th.white, true
-				if i == 0 || i == n-1 {
-					glyph = "◆"
-				}
-			case d < 3.5:
-				c = mix(th.brandAt(f), rest, d/3.5)
-				if glyph == "─" {
-					glyph = "━"
-				}
+	var l loomLayer
+	l.reset(n, 3)
+	W, cy := float64(2*n), 6.0
+	t := float64(m.frame) / fps
+	if m.noMotion {
+		t = 0 // at rest, one pose
+	}
+	violet, orchid, pink, amber := toRGB(th.violet), rgb{0xD9, 0x6B, 0xFF}, toRGB(th.pink), toRGB(th.amber)
+	if !th.dark {
+		orchid = rgb{0xA2, 0x3B, 0xD0}
+	}
+	dir := 1.0
+	if sc.packet < 0 {
+		dir = -1
+	}
+	if sc.wire < 2 {
+		for x := 0; x < 2*n; x++ {
+			if x%3 == 0 {
+				l.dot(float64(x), cy, violet, 0.35)
 			}
 		}
-		b.WriteString(lipgloss.NewStyle().Foreground(mix(c, th.line, sc.fade)).Bold(bold).Render(glyph))
+		l.dot(math.Mod(t*0.7, 1)*W, cy, pink, 0.9)
+	} else {
+		for x := 0.0; x < W; x += 0.5 {
+			f := x / W
+			pinch := math.Sin(f * math.Pi)
+			flow := 0.5 + 0.5*math.Sin(f*14-dir*t*5)
+			for k := 0; k < 2; k++ {
+				y := cy + 3.2*pinch*math.Sin(f*math.Pi*2+float64(k)*math.Pi+t*1.6)
+				l.dot(x, y, violet.mix(orchid, f).mix(pink, 0.4*flow), 0.3+0.35*flow)
+			}
+		}
+		for _, x := range []float64{0, W - 1} {
+			l.dot(x, cy, orchid, 0.9)
+			l.dot(x, cy-1, orchid, 0.6)
+			l.dot(x, cy+1, orchid, 0.6)
+		}
 	}
-	return b.String()
+	if pk >= 0 {
+		head := pk * (W - 1)
+		for k := 0; k < 16; k++ {
+			x := head - dir*float64(k)*0.9
+			if x < 0 || x >= W {
+				continue
+			}
+			fade := 1 - float64(k)/16
+			c := ramp(fade, violet, orchid, pink, amber)
+			if th.dark {
+				c = c.mix(toRGB(th.white), 0.45*fade*fade*fade)
+			}
+			f := x / W
+			for kk := 0; kk < 2; kk++ {
+				y := cy + 3.2*math.Sin(f*math.Pi)*math.Sin(f*math.Pi*2+float64(kk)*math.Pi+t*1.6)
+				l.dot(x, y, c, math.Pow(fade, 1.2))
+			}
+			if k < 2 {
+				l.dot(x, cy, c, 1)
+				l.dot(x, cy-1, c, 0.9)
+				l.dot(x, cy+1, c, 0.9)
+			}
+		}
+	}
+	bg := m.bgColor()
+	out := make([]string, 3)
+	for y := 0; y < 3; y++ {
+		var b strings.Builder
+		for x := 0; x < n; x++ {
+			i := y*n + x
+			if l.bits[i] == 0 {
+				b.WriteByte(' ')
+				continue
+			}
+			c := bg.mix(l.col[i], math.Min(1, 0.25+0.85*float64(l.ink[i]))*(1-sc.fade))
+			fmt.Fprintf(&b, "\x1b[38;2;%d;%d;%dm%c\x1b[m", c.r, c.g, c.b, rune(0x2800+int(l.bits[i])))
+		}
+		out[y] = b.String()
+	}
+	return out
 }

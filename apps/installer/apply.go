@@ -92,6 +92,7 @@ type applyState struct {
 	restartNote     string
 	failure         string
 	notes           int // rows that ended as a warning or a failure
+	settled         int // frames a clean finish has rested at 100%
 }
 
 // recordWarning stores a non-empty warning once (deduped by message), filling
@@ -471,6 +472,9 @@ func (m *model) commitHarnesses() {
 		m.baseline[id] = false
 	}
 }
+
+// applyAutoFrames is how long a clean finish rests at 100% before Go Live.
+const applyAutoFrames = 42 // 0.7 s
 
 // maxDoctorNotes is how many warning or failed checks get a row of their own.
 const maxDoctorNotes = 3

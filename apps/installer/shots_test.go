@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"image"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -21,6 +23,26 @@ func TestShots(t *testing.T) {
 	dark := os.Getenv("AGENTCHAT_SHOTS_LIGHT") == ""
 	f := newFake(t, func(s *fakeState) { s.Setup = "manual" })
 	m := newTestModel(t, f.be, w, h, options{forceDark: &dark})
+	// AGENTCHAT_SHOTS_BACKDROP=medium|off pictures the other backdrop strengths.
+	level := backdropSubtle
+	for l := backdropSubtle; l < backdropLevels; l++ {
+		if os.Getenv("AGENTCHAT_SHOTS_BACKDROP") == l.String() {
+			level = l
+		}
+	}
+	m.backdrop = level
+	// AGENTCHAT_SHOTS_STYLE=wave|loom|matrix and AGENTCHAT_SHOTS_HALO=framed
+	// picture the other backdrops and the framed clearing.
+	if st, ok := parseBackdropStyle(os.Getenv("AGENTCHAT_SHOTS_STYLE")); ok {
+		m.style = st
+	}
+	if os.Getenv("AGENTCHAT_SHOTS_HALO") == "framed" {
+		m.halo = haloFramed
+	}
+	var r, g, b uint8
+	if n, _ := fmt.Sscanf(os.Getenv("AGENTCHAT_SHOTS_BG"), "%02x%02x%02x", &r, &g, &b); n == 3 {
+		m.bg, m.bgKnown = rgb{r, g, b}, true
+	}
 	n := 0
 	save := func(name string) {
 		n++
@@ -30,7 +52,12 @@ func TestShots(t *testing.T) {
 		}
 	}
 	// The opening pulse, every sixth frame, then Welcome as it hands over.
-	pulse := newIntroModel(t, f.be, w, h, options{forceDark: &dark})
+	// AGENTCHAT_SHOTS_INTRO=spring pictures the spring intro instead.
+	kind, _ := parseIntroKind(os.Getenv("AGENTCHAT_SHOTS_INTRO"))
+	pulse := newIntroModel(t, f.be, w, h, options{forceDark: &dark, intro: kind})
+	pulse.backdrop = level
+	pulse.bg, pulse.bgKnown = m.bg, m.bgKnown
+	pulse.style, pulse.halo = m.style, m.halo
 	for i := 0; pulse.intro.on; i++ {
 		if i%6 == 0 {
 			p := filepath.Join(dir, fmt.Sprintf("%s-00-intro-%03d.ans", size, i))
@@ -48,7 +75,9 @@ func TestShots(t *testing.T) {
 	frames(m, 200)
 	save("welcome")
 	press(m, "enter")
-	frames(m, 10)
+	frames(m, 18)
+	save("xfade")
+	frames(m, 40)
 	save("signin")
 	press(m, "down")
 	frames(m, 30)
@@ -77,7 +106,9 @@ func TestShots(t *testing.T) {
 	st.Setup = "manual"
 	saveFake(f.dir, st)
 	press(m, "enter")
-	frames(m, 90)
+	frames(m, 16)
+	save("signin-flare")
+	frames(m, 74)
 	save("signin-done")
 
 	press(m, "enter")
@@ -99,8 +130,10 @@ func TestShots(t *testing.T) {
 	finishApply(t, m)
 	save("apply-done")
 	press(m, "enter")
-	for _, at := range []int{30, demoSendAt - 30, demoReplyAt + 20, demoOpenAt + 10, demoChipAt + 22, demoPasteAt + 3,
-		demoLinkedAt + 20, demoMsg1At + 22, demoMsg2At + 18, demoMsg3At + 26, demoRest - 60, demoFadeAt + 14} {
+	frames(m, 6)
+	save("golive-enter")
+	for _, at := range []int{40, demoSendAt - 30, demoReplyAt + 20, demoOpenAt + 10, demoChipAt + 22, demoPasteAt + 3,
+		demoLinkedAt + 20, demoMsg1At + 22, demoMsg2At + 18, demoMsg2At + 70, demoMsg3At + 26, demoRest - 60, demoFadeAt + 14} {
 		for m.demoT < at {
 			frames(m, 1)
 		}
@@ -109,5 +142,38 @@ func TestShots(t *testing.T) {
 			frames(m, 14)
 		}
 		save(fmt.Sprintf("ready-t%04d", at))
+	}
+}
+
+// TestBackdropShots saves the bare ribbons (no page, no clearing) at a few
+// window sizes and moments when AGENTCHAT_SHOTS_DIR is set, to judge the
+// motion itself. AGENTCHAT_SHOTS_BG=RRGGBB stands in for the terminal's
+// background (for example a dark green theme).
+func TestBackdropShots(t *testing.T) {
+	dir := os.Getenv("AGENTCHAT_SHOTS_DIR")
+	if dir == "" {
+		t.Skip("set AGENTCHAT_SHOTS_DIR to save backdrop frames")
+	}
+	dark := os.Getenv("AGENTCHAT_SHOTS_LIGHT") == ""
+	for _, size := range [][2]int{{80, 24}, {120, 38}, {200, 60}, {70, 50}} {
+		for l := backdropSubtle; l < backdropOff; l++ {
+			for _, at := range []int{0, 60, 120, 180, 240, 300} {
+				m := newModel(newDemoBackend(), options{forceDark: &dark})
+				m.width, m.height, m.backdrop, m.waveT = size[0], size[1], l, at*waveStep
+				var r, g, b uint8
+				if n, _ := fmt.Sscanf(os.Getenv("AGENTCHAT_SHOTS_BG"), "%02x%02x%02x", &r, &g, &b); n == 3 {
+					m.bg, m.bgKnown = rgb{r, g, b}, true
+				}
+				lines := make([]string, size[1])
+				for i := range lines {
+					lines[i] = strings.Repeat(" ", size[0])
+				}
+				lines = m.paintBackdrop(lines, image.Rectangle{})
+				p := filepath.Join(dir, fmt.Sprintf("bare-%dx%d-%s-t%03d.ans", size[0], size[1], l, at))
+				if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 	}
 }
