@@ -36,17 +36,17 @@ func (m *model) viewReady(cw, bodyH int) block {
 	next := m.viewNextStep(W, wide, compact)
 	m.cards = nil
 
-	// Above Next step: the tracker, breathing room, the two terminals with
-	// their title bars and chrome divider, and the bracket under them,
-	// followed by a blank line before the Next step box.
-	maxRows, air := 7, 0
+	// Above Next Step: the tracker, breathing room, and the two terminals with
+	// their title bars and chrome divider, followed by a gap before the Next
+	// Step box.
+	maxRows, air, afterGap := 7, 0, 1
 	if wide {
-		maxRows, air = 8, 2
+		maxRows, air, afterGap = 12, 2, 1
 	}
-	// Height budget: headline+blank (len(out)) + tracker (1) + air +
-	// demo box chrome (4: top border, title bar, header blank, bottom border) +
-	// bracket (1) + blank before Next step (1) + Next step (len(next)).
-	rows := min(maxRows, bodyH-len(out)-1-air-4-1-1-len(next))
+	// Height budget: headline+blanks (len(out)) + tracker (1) + air +
+	// demo box chrome (4: top border, title bar, divider, bottom border) +
+	// afterGap + Next Step (len(next)).
+	rows := min(maxRows, bodyH-len(out)-1-air-4-afterGap-len(next))
 	switch {
 	case canDemo && rows >= 4:
 		out = append(out, center(m.viewTracker(demoScene(m.demoT).stage), W))
@@ -58,7 +58,9 @@ func (m *model) viewReady(cw, bodyH int) block {
 			m.cards = append(m.cards, c.Add(image.Pt(0, len(out))))
 		}
 		out = append(out, demo...)
-		out = append(out, "")
+		for i := 0; i < afterGap; i++ {
+			out = append(out, "")
+		}
 	case bodyH-len(out)-len(next) >= 2:
 		out = append(out, center(th.mute.Render(clip("Your agent replies with a link. Send it to a colleague.", W)), W), "")
 	}
@@ -94,7 +96,7 @@ func (m *model) viewHeadline() string {
 	return b.String()
 }
 
-const nextStepLabel = "Next step"
+const nextStepLabel = "Next Step"
 
 // viewNextStep is the hero: a box with a rainbow border that slowly travels
 // round it (Lip Gloss border blending), ONE Next step badge, the exact prompt
@@ -111,7 +113,7 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 	}
 	inner := W - 2 - padX*2
 
-	guide := th.body.Render("Copy and paste this into ") + th.strong.Render("one of your open agent sessions")
+	guide := th.body.Render("Copy and paste this into ") + th.strong.Render("one of your open agent sessions:")
 
 	// The one badge: its fill runs through the brand gradient.
 	var badge strings.Builder
@@ -220,7 +222,7 @@ func (m *model) viewTracker(stage int) string {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const (
-	demoAsk          = "Share this session on " + brandName + " and give me the link"
+	demoAsk          = "Share this session on " + brandName
 	demoLink         = "agentchat.app/s/k7f2"
 	demoShared       = "Share this: " + demoLink
 	demoConnected    = "Connected over " + brandName
@@ -415,27 +417,42 @@ func (m *model) advanceDemo() {
 
 // termRows renders a terminal's lines into at most `rows` rows of width w,
 // wrapping long lines and keeping the newest at the bottom, the way a real
-// terminal scrolls. bullet is the colour of this terminal's agent.
-func (m *model) termRows(lines []termLine, w, rows int, fade float64, bullet color.Color) []string {
+// terminal scrolls. Distinct beats are separated by a blank line when the
+// window has height for it, keeping the icons calm and uniform.
+func (m *model) termRows(lines []termLine, w, rows int, fade float64) []string {
 	th := m.th
 	tone := func(c color.Color) lipgloss.Style {
 		return lipgloss.NewStyle().Foreground(mix(c, th.line, fade))
 	}
+	spaced := rows >= 8
 	var out []string
-	for _, l := range lines {
-		var mark string
+	for idx, l := range lines {
+		if spaced && idx > 0 {
+			prev := lines[idx-1].kind
+			// Keep a pasted link tightly paired with its immediate connecting/connected line.
+			paired := prev == lineUser && (l.kind == lineOK || l.kind == lineSpin)
+			if !paired {
+				out = append(out, "")
+			}
+		}
+		var prefix, cont string
 		text := tone(th.text)
+		wrapW := max(8, w)
 		switch l.kind {
 		case lineUser:
-			mark = tone(th.violet).Bold(true).Render(">")
+			prefix, cont = tone(th.muted).Render(">")+" ", "  "
+			wrapW = max(8, w-2)
 		case lineAgent:
-			mark = tone(bullet).Render("●")
+			prefix, cont = "", ""
 		case lineSpin:
 			f := spinner.MiniDot.Frames
-			mark = tone(th.pink).Render(f[(m.frame/5)%len(f)])
+			prefix, cont = tone(th.muted).Render(f[(m.frame/5)%len(f)])+" ", "  "
 			text = tone(th.muted)
+			wrapW = max(8, w-2)
 		case lineOK:
-			mark = tone(th.green).Bold(true).Render("✓")
+			prefix, cont = tone(th.muted).Render("✓")+" ", "  "
+			text = tone(th.muted)
+			wrapW = max(8, w-2)
 		}
 		link := tone(th.amber).Underline(true)
 		if l.flash > 0 {
@@ -444,19 +461,19 @@ func (m *model) termRows(lines []termLine, w, rows int, fade float64, bullet col
 		}
 		parts := []string{""}
 		if l.text != "" {
-			parts = wrap(l.text, max(8, w-2))
+			parts = wrap(l.text, wrapW)
 		}
 		for i, p := range parts {
-			row := "  "
+			row := cont
 			if i == 0 {
-				row = mark + " "
+				row = prefix
 			}
 			if at := strings.Index(p, demoLink); at >= 0 {
 				row += text.Render(p[:at]) + link.Render(demoLink) + text.Render(p[at+len(demoLink):])
 			} else {
 				row += text.Render(p)
 			}
-			if l.cursor && i == len(parts)-1 && (m.frame/28)%2 == 0 && ansi.StringWidth(p) < w-2 {
+			if l.cursor && i == len(parts)-1 && (m.frame/28)%2 == 0 && ansi.StringWidth(p) < wrapW {
 				row += tone(th.text).Render("█")
 			}
 			out = append(out, row)
@@ -469,10 +486,9 @@ func (m *model) termRows(lines []termLine, w, rows int, fade float64, bullet col
 }
 
 // termBox frames rows as a small terminal window: a title bar with the three
-// window dots, the title and the workspace it is open in, then the screen.
-// tee > 0 puts a junction in the bottom edge at that column, where the
-// bracket below hangs from.
-func (m *model) termBox(title, place string, rows []string, w int, edge, accent color.Color, fade float64, tee int) []string {
+// window dots, the title and the workspace it is open in, a chrome divider,
+// then the screen.
+func (m *model) termBox(title, place string, rows []string, w int, edge, accent color.Color, fade float64) []string {
 	th := m.th
 	tone := func(c color.Color) color.Color { return mix(c, th.line, fade) }
 	bs := lipgloss.NewStyle().Foreground(edge)
@@ -505,24 +521,20 @@ func (m *model) termBox(title, place string, rows []string, w int, edge, accent 
 	for _, r := range rows {
 		out = append(out, bs.Render("│")+" "+padTo(r, inner-2)+" "+bs.Render("│"))
 	}
-	bottom := []rune("╰" + strings.Repeat("─", inner) + "╯")
-	if tee > 0 && tee < len(bottom)-1 {
-		bottom[tee] = '┬'
-	}
-	return append(out, bs.Render(string(bottom)))
+	return append(out, bs.Render("╰"+strings.Repeat("─", inner)+"╯"))
 }
 
 // viewDemo composes the miniature with the Lip Gloss compositor. Your
 // terminal starts alone in the middle. When the colleague's terminal opens
 // (one spring) yours glides aside to make room, and the link hops across the
 // gap (a second spring) and is pasted in one piece. Once they are connected a
-// line joins them through the middle, and a bracket labelled Agent Chat joins
-// them underneath: every message lights both as it crosses (a third spring).
+// line joins them through the middle, and every message lights it as it
+// crosses (a third spring).
 func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) {
 	th := m.th
 	const gap = 6
 	tw := (W - gap) / 2
-	H := rows + 4 // top edge, title bar, header gap, the screen, bottom edge
+	H := rows + 4 // top edge, title bar, chrome divider, the screen, bottom edge
 	sc := demoScene(m.demoT)
 
 	pop := math.Max(0, math.Min(1, m.termPop.pos))
@@ -536,17 +548,13 @@ func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) 
 	rw := max(10, min(tw, int(math.Round(pop*float64(tw)))))
 	rh := max(4, min(H, int(math.Round(pop*float64(H)))))
 	rightFull := pop > 0.06 && rw == tw && rh == H
-	// The connectors only exist once both windows are in place.
+	// The connector only exists once both windows are in place.
 	joined := sc.wire > 0 && lx == 0 && rightFull
-	tee := 0
-	if joined {
-		tee = tw / 2
-	}
 	dim := func(c color.Color) color.Color { return mix(c, th.line, sc.fade) }
 
 	// Each title bar names the workspace its agent is in, but only when both
 	// bars have room for it: the two windows always match.
-	const yourTitle, theirTitle = "Your agent", "Colleague's agent"
+	const yourTitle, theirTitle = "Your Agent", "Colleague's Agent"
 	yourPlace, theirPlace := demoYourRepo, demoTheirRepo
 	if tw-2 < 9+len(theirTitle)+len(theirPlace)+1 {
 		yourPlace, theirPlace = "", ""
@@ -562,13 +570,13 @@ func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) 
 	}
 
 	// Yours.
-	leftRows := m.termRows(sc.left, tw-4, rows, sc.fade, th.violet)
+	leftRows := m.termRows(sc.left, tw-4, rows, sc.fade)
 	linkRow := len(leftRows) + 2 // the row of the newest line inside the box
 	for len(leftRows) < rows {
 		leftRows = append(leftRows, "")
 	}
 	left := m.termBox(yourTitle, yourPlace, leftRows, tw,
-		dim(mix(th.line, th.violet, 0.6)), th.violet, sc.fade, tee)
+		dim(mix(th.line, th.violet, 0.6)), th.violet, sc.fade)
 	layers := []*lipgloss.Layer{lipgloss.NewLayer(strings.Join(left, "\n")).X(lx).Y(0)}
 	cards = append(cards, image.Rect(lx, 0, lx+tw, H))
 
@@ -578,11 +586,11 @@ func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) 
 		edge := dim(mix(th.line, th.pink, 0.6))
 		var right []string
 		if rightFull {
-			rightRows := m.termRows(sc.right, tw-4, rows, sc.fade, th.pink)
+			rightRows := m.termRows(sc.right, tw-4, rows, sc.fade)
 			for len(rightRows) < rows {
 				rightRows = append(rightRows, "")
 			}
-			right = m.termBox(theirTitle, theirPlace, rightRows, tw, edge, th.pink, sc.fade, tee)
+			right = m.termBox(theirTitle, theirPlace, rightRows, tw, edge, th.pink, sc.fade)
 		} else {
 			right = box("", make([]string, h-2), w, edge)
 		}
@@ -610,17 +618,12 @@ func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) 
 			Y(max(0, min(H-1, int(math.Round(y))))).Z(2))
 	}
 
-	// The bracket underneath, hanging from both terminals.
-	if joined {
-		layers = append(layers, lipgloss.NewLayer(m.viewBridge(rx+1, sc, pk)).X(tw/2).Y(H))
-	}
-
-	canvas := lipgloss.NewCanvas(W, H+1).Compose(lipgloss.NewCompositor(layers...))
+	canvas := lipgloss.NewCanvas(W, H).Compose(lipgloss.NewCompositor(layers...))
 	out := strings.Split(canvas.Render(), "\n")
-	for len(out) < H+1 {
+	for len(out) < H {
 		out = append(out, "")
 	}
-	out = out[:H+1]
+	out = out[:H]
 	for i, l := range out {
 		out[i] = padTo(l, W)
 	}
@@ -657,49 +660,6 @@ func (m *model) viewLink(n int, sc scene, pk float64) string {
 					glyph = "━"
 				}
 			}
-		}
-		b.WriteString(lipgloss.NewStyle().Foreground(mix(c, th.line, sc.fade)).Bold(bold).Render(glyph))
-	}
-	return b.String()
-}
-
-// viewBridge is the bracket under the two terminals: ╰──── Agent Chat ────╯.
-// It rests in a quiet line colour. When a message travels, a violet to orange
-// glow follows it along the bracket and the name lights up.
-func (m *model) viewBridge(n int, sc scene, pk float64) string {
-	th := m.th
-	label := []rune(" " + brandName + " ")
-	ls := (n - len(label)) / 2
-	rest := mix(th.line, th.violet, 0.3)
-	if sc.wire < 2 {
-		rest = th.line
-	}
-	var b strings.Builder
-	for i := 0; i < n; i++ {
-		f := float64(i) / float64(max(1, n-1))
-		glow := 0.0
-		if pk >= 0 {
-			d := (float64(i) - pk*float64(n-1)) / 7
-			glow = math.Exp(-d * d)
-		}
-		c := mix(rest, th.brandAt(f), glow)
-		glyph, bold := "─", false
-		switch {
-		case i == 0:
-			glyph = "╰"
-		case i == n-1:
-			glyph = "╯"
-		case i >= ls && i < ls+len(label) && n > len(label)+4:
-			glyph = string(label[i-ls])
-			c = mix(th.muted, th.brandAt(f), math.Max(glow, b2f(pk >= 0)*0.6))
-			if sc.wire < 2 {
-				c = th.faint
-			}
-			bold = pk >= 0
-		case glow > 0.55:
-			glyph = "━"
-		case sc.wire < 2:
-			glyph = "╌"
 		}
 		b.WriteString(lipgloss.NewStyle().Foreground(mix(c, th.line, sc.fade)).Bold(bold).Render(glyph))
 	}

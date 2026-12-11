@@ -27,7 +27,7 @@ const (
 	stepCount
 )
 
-var stepNames = [stepCount]string{"Welcome", "Sign in", "Tools", "Safety", "Apply", "Ready"}
+var stepNames = [stepCount]string{"Welcome", "Sign in", "Tools", "Safety", "Apply", "Go Live"}
 
 // Sign-in phases.
 const (
@@ -1295,6 +1295,6 @@ func (m *model) bindings() []key.Binding {
 		}
 		return []key.Binding{quit}
 	default:
-		return []key.Binding{kb("c", "copy prompt"), kb("r", "confetti"), kb("enter", "done"), quit}
+		return []key.Binding{kb("c", "copy prompt"), kb("r", "confetti"), kb("enter", "done")}
 	}
 }

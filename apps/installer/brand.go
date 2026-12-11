@@ -11,7 +11,7 @@ const (
 )
 
 // sharePrompt is the one thing the person takes away from setup.
-const sharePrompt = "Share this session on " + brandName + " and give me the link."
+const sharePrompt = "Share this session on " + brandName + "."
 
 // selfHostedExample is the placeholder in the Self-hosted URL field.
 const selfHostedExample = "https://chat.your-company.com"

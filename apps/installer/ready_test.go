@@ -65,8 +65,11 @@ func TestReadyLeadsWithTheHeadlineAndOneNextStep(t *testing.T) {
 		if strings.Contains(s, "c  Copy Prompt") || strings.Contains(s, "c Copy Prompt") {
 			t.Errorf("%v: the copy button should not carry a leading c keycap:\n%s", sz, s)
 		}
+		if !strings.Contains(s, "one of your open agent sessions:") {
+			t.Errorf("%v: the prompt instruction should end with a colon:\n%s", sz, s)
+		}
 		if badgeRow := row(s, nextStepLabel); badgeRow < 0 || !strings.Contains(lines[badgeRow], "╭") || !strings.Contains(lines[badgeRow], "╮") {
-			t.Errorf("%v: Next step badge should sit in the top border of the callout box:\n%s", sz, s)
+			t.Errorf("%v: Next Step badge should sit in the top border of the callout box:\n%s", sz, s)
 		}
 		if !strings.Contains(s, "▔") {
 			t.Errorf("%v: demo windows should have a chrome divider beneath the title bar:\n%s", sz, s)
@@ -92,19 +95,12 @@ func TestTrackerSitsAboveTheTerminals(t *testing.T) {
 		m := readyModel(t, sz[0], sz[1], options{})
 		at(m, demoMsg2At+60)
 		s := screen(m)
-		hero, tracker, panes, bridge := row(s, nextStepLabel), row(s, "1  Ask for a link"), row(s, "● ● ●  Your agent"), 0
-		last := 0
-		for i, l := range strings.Split(s, "\n") {
-			if strings.Contains(l, "╰") && strings.Contains(l, "Agent Chat") && strings.Contains(l, "╯") {
-				last = i
-			}
+		hero, tracker, panes := row(s, nextStepLabel), row(s, "1  Ask for a link"), row(s, "● ● ●  Your Agent")
+		if hero < 0 || tracker < 0 || panes < 0 {
+			t.Fatalf("%v: hero=%d tracker=%d panes=%d\n%s", sz, hero, tracker, panes, s)
 		}
-		bridge = last
-		if hero < 0 || tracker < 0 || panes < 0 || bridge <= 0 {
-			t.Fatalf("%v: hero=%d tracker=%d panes=%d bridge=%d\n%s", sz, hero, tracker, panes, bridge, s)
-		}
-		if !(tracker < panes && panes < bridge && bridge < hero) {
-			t.Fatalf("%v: order must be tracker, terminals, bracket, hero: %d %d %d %d\n%s", sz, tracker, panes, bridge, hero, s)
+		if !(tracker < panes && panes < hero) {
+			t.Fatalf("%v: order must be tracker, terminals, hero: %d %d %d\n%s", sz, tracker, panes, hero, s)
 		}
 		for _, want := range []string{"1  Ask for a link", "2  Send it to a colleague", "Your agents talk"} {
 			if !strings.Contains(s, want) {
@@ -124,27 +120,24 @@ func TestPanesAreTerminalsWithTheRightNames(t *testing.T) {
 		}
 		at(m, demoMsg3At+80)
 		s := screen(m)
-		if !strings.Contains(s, "● ● ●  Your agent") || !strings.Contains(s, "● ● ●  Colleague's agent") {
+		if !strings.Contains(s, "● ● ●  Your Agent") || !strings.Contains(s, "● ● ●  Colleague's Agent") {
 			t.Fatalf("%v: each pane needs window dots and its title:\n%s", sz, s)
+		}
+		footer := strings.Split(s, "\n")[sz[1]-1]
+		if strings.Contains(footer, "q quit") {
+			t.Errorf("%v: Ready footer should omit q quit: %q", sz, footer)
 		}
 		for _, banned := range []string{"Your session", "Colleague's session", "HOW IT WORKS", "flaky"} {
 			if strings.Contains(s, banned) {
 				t.Errorf("%v: %q must not appear", sz, banned)
 			}
 		}
-		if !strings.Contains(s, "● Got the spec.") || !strings.Contains(s, "● Great. Sharing") {
-			t.Errorf("%v: agent replies should start with the ● bullet:\n%s", sz, s)
+		if !strings.Contains(s, "Got the spec.") || !strings.Contains(s, "Great. Sharing") {
+			t.Errorf("%v: agent replies should appear cleanly without noisy bullets:\n%s", sz, s)
 		}
-		// The bracket hangs from both terminals and carries the name.
-		ok := false
-		for _, l := range strings.Split(s, "\n") {
-			l = strings.TrimSpace(l)
-			if strings.HasPrefix(l, "╰") && strings.HasSuffix(l, "╯") && strings.Contains(l, " Agent Chat ") {
-				ok = true
-			}
-		}
-		if !ok || strings.Count(s, "┬") != 2 {
-			t.Errorf("%v: the Agent Chat bracket should join both terminals:\n%s", sz, s)
+		// The old bottom Agent Chat bracket should be gone.
+		if strings.Contains(s, "┬") {
+			t.Errorf("%v: bottom bracket tees should be gone:\n%s", sz, s)
 		}
 	}
 	// With room to spare, each title bar also names its workspace.
@@ -168,7 +161,7 @@ func TestDemoScriptIsTheRealWorkflow(t *testing.T) {
 	if s.stage != 0 || s.rightOpen {
 		t.Fatalf("step 1 is yours alone: %+v", s)
 	}
-	if got := text(s.left); got != "Share this session on Agent Chat and give me the link | Share this: agentchat.app/s/k7f2" {
+	if got := text(s.left); got != "Share this session on Agent Chat | Share this: agentchat.app/s/k7f2" {
 		t.Fatalf("step 1 script: %q", got)
 	}
 	// Step 2: send it to a colleague.
@@ -284,28 +277,20 @@ func TestConnectorsLightUpWhenAMessageCrosses(t *testing.T) {
 	if lit == calm {
 		t.Fatal("nothing changed while the message crossed")
 	}
-	// The spark is in the gap between the terminals, and the bracket glows.
-	sparkRow, bracket := "", ""
+	// The spark is in the gap between the terminals.
+	sparkRow := ""
 	for _, l := range strings.Split(s, "\n") {
 		if strings.Contains(l, "│◆") || strings.Contains(l, "◆│") || (strings.Contains(l, "━") && strings.Contains(l, "│") && strings.Contains(l, "●")) {
 			sparkRow = l
-		}
-		if strings.Contains(l, "╰") && strings.Contains(l, "Agent Chat") {
-			bracket = l
 		}
 	}
 	if !strings.Contains(sparkRow, "━") {
 		t.Errorf("the transfer connector should carry a bright trail:\n%s", s)
 	}
-	if !strings.Contains(bracket, "━") {
-		t.Errorf("the Agent Chat bracket should glow under the packet: %q", bracket)
-	}
-	// Once it has landed, both go quiet again.
+	// Once it has landed, the transfer connector goes quiet again.
 	at(m, demoMsg1At+demoHop+40)
-	for _, l := range strings.Split(screen(m), "\n") {
-		if strings.Contains(l, "╰") && strings.Contains(l, "Agent Chat") && strings.Contains(l, "━") {
-			t.Errorf("the bracket should rest once the message has landed: %q", l)
-		}
+	if n := strings.Count(screen(m), "◆"); n != 2 {
+		t.Errorf("the transfer connector should return to two diamonds once landed, saw %d", n)
 	}
 }
 
