@@ -113,6 +113,10 @@ type model struct {
 	bg       rgb // the terminal's background, once it has told us
 	bgKnown  bool
 	knock    image.Rectangle // the clearing around the page on the last frame
+	waveT    int             // the ribbons' clock, in frames
+	waveWait bool            // a slow ribbon tick is on its way
+	swell    spring          // an energy swell on every step change
+	glide    spring          // the ribbons' pose, gliding to each step's own
 
 	// welcome
 	intro        intro // the opening pulse that plays before Welcome loads
@@ -207,6 +211,8 @@ func newModel(be Backend, o options) *model {
 	m.ctaArrow = newSpring(7, 0.45)
 	m.ctaArrow.set(ctaArrowPark)
 	m.pops = map[string]float64{}
+	m.swell = newSpring(5.5, 0.5) // a swell that rolls through and dies away
+	m.glide = newSpring(3.2, 1.0) // an unhurried glide, settled in about two seconds
 	m.letters = bouncyLetters(letterCount(brandWordmark))
 
 	m.selected = map[string]bool{}
@@ -483,13 +489,21 @@ func (m *model) Init() tea.Cmd {
 // Update is the Bubble Tea entry point: it handles the message, then keeps
 // the frame loop running for as long as something is moving.
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if _, ok := msg.(frameMsg); ok {
+	switch msg.(type) {
+	case frameMsg:
 		m.ticking = false
+	case waveTickMsg:
+		m.waveWait = false
 	}
 	cmd := m.handle(msg)
-	if !m.ticking && m.needsFrames() {
+	switch {
+	case !m.ticking && m.needsFrames():
 		m.ticking = true
 		cmd = tea.Batch(cmd, frameTick())
+	case !m.ticking && !m.waveWait && m.waveAlive():
+		// Nothing else moves: the ribbons wake on their own slower beat.
+		m.waveWait = true
+		cmd = tea.Batch(cmd, waveTick())
 	}
 	return m, cmd
 }
@@ -513,6 +527,10 @@ func (m *model) handle(msg tea.Msg) tea.Cmd {
 
 	case frameMsg:
 		m.advance()
+	case waveTickMsg:
+		if !m.ticking {
+			m.waveT += waveStep
+		}
 
 	case statusMsg:
 		m.onStatus(msg)
@@ -615,7 +633,7 @@ func (m *model) needsFrames() bool {
 
 func (m *model) allSprings() []*spring {
 	out := []*spring{&m.tabX, &m.tabW, &m.shake, &m.progress, &m.selfOpen, &m.wireOpen, &m.wire, &m.wireFill,
-		&m.termPop, &m.chip, &m.packet, &m.copied, &m.whirl, &m.ctaArrow}
+		&m.termPop, &m.chip, &m.packet, &m.copied, &m.whirl, &m.ctaArrow, &m.swell, &m.glide}
 	for i := range m.letters {
 		out = append(out, &m.letters[i])
 	}
@@ -634,6 +652,7 @@ func (m *model) allSprings() []*spring {
 func (m *model) advance() {
 	m.frame++
 	m.stepFrame++
+	m.waveT++
 
 	switch m.step {
 	case stepWelcome:
@@ -715,6 +734,7 @@ func (m *model) goTo(s step) {
 	m.stepFrame = 0
 	m.hint, m.hintFrame = "", 0
 	m.syncTabs(false)
+	m.kickWave()
 
 	switch s {
 	case stepSignIn:

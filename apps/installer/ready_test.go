@@ -40,7 +40,7 @@ func TestReadyLeadsWithTheHeadlineAndOneNextStep(t *testing.T) {
 				t.Fatalf("%v t=%d: %q appears %d times, want exactly 1:\n%s", sz, m.demoT, nextStepLabel, n, s)
 			}
 		}
-		s := screen(m)
+		s := pageScreen(m)
 		lines := strings.Split(s, "\n")
 		first := ""
 		for _, l := range lines[2:] {

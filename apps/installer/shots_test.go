@@ -31,6 +31,10 @@ func TestShots(t *testing.T) {
 		}
 	}
 	m.backdrop = level
+	var r, g, b uint8
+	if n, _ := fmt.Sscanf(os.Getenv("AGENTCHAT_SHOTS_BG"), "%02x%02x%02x", &r, &g, &b); n == 3 {
+		m.bg, m.bgKnown = rgb{r, g, b}, true
+	}
 	n := 0
 	save := func(name string) {
 		n++
@@ -42,6 +46,7 @@ func TestShots(t *testing.T) {
 	// The opening pulse, every sixth frame, then Welcome as it hands over.
 	pulse := newIntroModel(t, f.be, w, h, options{forceDark: &dark})
 	pulse.backdrop = level
+	pulse.bg, pulse.bgKnown = m.bg, m.bgKnown
 	for i := 0; pulse.intro.on; i++ {
 		if i%6 == 0 {
 			p := filepath.Join(dir, fmt.Sprintf("%s-00-intro-%03d.ans", size, i))
@@ -123,26 +128,34 @@ func TestShots(t *testing.T) {
 	}
 }
 
-// TestBackdropShots saves the bare backdrop (no page, no clearing) at a few
-// window sizes when AGENTCHAT_SHOTS_DIR is set, to judge the picture itself.
+// TestBackdropShots saves the bare ribbons (no page, no clearing) at a few
+// window sizes and moments when AGENTCHAT_SHOTS_DIR is set, to judge the
+// motion itself. AGENTCHAT_SHOTS_BG=RRGGBB stands in for the terminal's
+// background (for example a dark green theme).
 func TestBackdropShots(t *testing.T) {
 	dir := os.Getenv("AGENTCHAT_SHOTS_DIR")
 	if dir == "" {
 		t.Skip("set AGENTCHAT_SHOTS_DIR to save backdrop frames")
 	}
 	dark := os.Getenv("AGENTCHAT_SHOTS_LIGHT") == ""
-	for _, size := range [][2]int{{80, 24}, {120, 38}, {160, 48}, {200, 60}, {70, 50}} {
+	for _, size := range [][2]int{{80, 24}, {120, 38}, {200, 60}, {70, 50}} {
 		for l := backdropSubtle; l < backdropOff; l++ {
-			m := newModel(newDemoBackend(), options{forceDark: &dark, noMotion: true})
-			m.width, m.height, m.backdrop = size[0], size[1], l
-			lines := make([]string, size[1])
-			for i := range lines {
-				lines[i] = strings.Repeat(" ", size[0])
-			}
-			lines = m.paintBackdrop(lines, image.Rectangle{})
-			p := filepath.Join(dir, fmt.Sprintf("bare-%dx%d-%s.ans", size[0], size[1], l))
-			if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
-				t.Fatal(err)
+			for _, at := range []int{0, 60, 120, 180, 240, 300} {
+				m := newModel(newDemoBackend(), options{forceDark: &dark})
+				m.width, m.height, m.backdrop, m.waveT = size[0], size[1], l, at*waveStep
+				var r, g, b uint8
+				if n, _ := fmt.Sscanf(os.Getenv("AGENTCHAT_SHOTS_BG"), "%02x%02x%02x", &r, &g, &b); n == 3 {
+					m.bg, m.bgKnown = rgb{r, g, b}, true
+				}
+				lines := make([]string, size[1])
+				for i := range lines {
+					lines[i] = strings.Repeat(" ", size[0])
+				}
+				lines = m.paintBackdrop(lines, image.Rectangle{})
+				p := filepath.Join(dir, fmt.Sprintf("bare-%dx%d-%s-t%03d.ans", size[0], size[1], l, at))
+				if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 	}
