@@ -131,9 +131,12 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 		prompt = append(prompt, chip.Render(padTo(l, lw)))
 	}
 
-	// The copy button (right-aligned, solid violet), with the Copied! badge
-	// springing out to its left so the button stays anchored on the right edge.
-	btn := n().Bold(true).Foreground(th.onAccent).Background(m.popColor("copied", th.violet)).Padding(0, 1).Render("Copy prompt")
+	// The copy button (right-aligned, solid violet, with an underlined C
+	// mnemonic for the 'c' shortcut), with the Copied! badge springing out to
+	// its left so the button stays anchored on the right edge.
+	btnBg := m.popColor("copied", th.violet)
+	btnBase := n().Bold(true).Foreground(th.onAccent).Background(btnBg)
+	btn := btnBase.Render(" ") + btnBase.Underline(true).Render("C") + btnBase.Render("opy prompt ")
 	pill := btn
 	if p := m.copied.pos; p > 0.12 {
 		pad := strings.Repeat(" ", max(0, min(3, int(math.Round(p*2)))))

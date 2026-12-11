@@ -3,11 +3,10 @@ package main
 // Every product name the installer prints lives here, mirroring the tokens in
 // the repository's brand.toml, so a rename is a one-file change.
 const (
-	brandName     = "Agent Chat" // brand.toml display_name
-	brandWordmark = "AGENT CHAT" // the pixel wordmark on Welcome
-	brandCLI      = "agentchat"  // brand.toml [bins] cli
-	brandSelf     = "agentchat-install"
-	brandEnv      = "AGENTCHAT_" // brand.toml env_prefix
+	brandName = "Agent Chat" // brand.toml display_name
+	brandCLI  = "agentchat"  // brand.toml [bins] cli
+	brandSelf = "agentchat-install"
+	brandEnv  = "AGENTCHAT_" // brand.toml env_prefix
 )
 
 // sharePrompt is the one thing the person takes away from setup.

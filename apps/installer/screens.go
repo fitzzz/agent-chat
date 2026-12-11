@@ -38,19 +38,19 @@ func (m *model) viewWelcome(cw, bodyH int) block {
 	}
 	var out []string
 
-	ww := wordmarkWidth(brandWordmark)
-	if cw >= ww && bodyH >= 12 {
-		offs := make([]float64, len(m.letters))
-		for i, s := range m.letters {
-			offs[i] = -math.Abs(s.pos) // reflect: letters bounce on the floor
+	ww, wh := wordmarkWidth(), wordmarkHeight()
+	if cw >= ww && bodyH >= wh+4 {
+		reveal := 1.0
+		if !m.noMotion && wf < 42 {
+			reveal = math.Max(0, math.Min(1, float64(wf)/36))
 		}
 		shimmer := -1.0
 		if wf > 150 && !m.noMotion {
-			if x := float64((wf-150)%360)*1.5 - 14; x < float64(ww)+14 {
+			if x := float64((wf-150)%360)*1.5 - 16; x < float64(ww)+28 {
 				shimmer = x
 			}
 		}
-		for _, l := range renderWordmark(th, brandWordmark, 5, offs, shimmer) {
+		for _, l := range renderWordmark(th, reveal, shimmer) {
 			out = append(out, center(l, cw))
 		}
 	} else {
@@ -63,7 +63,11 @@ func (m *model) viewWelcome(cw, bodyH int) block {
 		f := math.Min(1, float64(wf-welcomeTaglineAt)/22)
 		tag = lipgloss.NewStyle().Foreground(mix(th.line, th.text, f)).Render(welcomeTagline)
 	}
-	out = append(out, center(tag, cw), "", "")
+	if bodyH <= wh+5 {
+		out = append(out, center(tag, cw), "")
+	} else {
+		out = append(out, center(tag, cw), "", "")
+	}
 	out = append(out, center(m.viewWelcomeCTA(), cw))
 	return block{out, cw}
 }

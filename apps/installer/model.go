@@ -109,7 +109,6 @@ type model struct {
 
 	// welcome
 	welcomeFrame int
-	letters      []spring
 	ctaArrow     spring
 
 	// sign in
@@ -198,7 +197,6 @@ func newModel(be Backend, o options) *model {
 	m.ctaArrow = newSpring(7, 0.45)
 	m.ctaArrow.set(ctaArrowPark)
 	m.pops = map[string]float64{}
-	m.letters = bouncyLetters(letterCount(brandWordmark))
 
 	m.selected = map[string]bool{}
 	m.baseline = map[string]bool{}
@@ -218,20 +216,8 @@ func newModel(be Backend, o options) *model {
 	return m
 }
 
-// letterPark is where wordmark letters wait, in pixels above their resting place.
-const letterPark = -14
-
 // ctaArrowPark is how far right the closing chevron waits before it settles.
 const ctaArrowPark = 5
-
-func bouncyLetters(n int) []spring {
-	out := make([]spring, n)
-	for i := range out {
-		out[i] = newSpring(9, 0.4)
-		out[i].set(letterPark) // parked above the canvas until their turn
-	}
-	return out
-}
 
 func (m *model) applyTheme() {
 	th := m.th
@@ -613,9 +599,6 @@ func (m *model) needsFrames() bool {
 func (m *model) allSprings() []*spring {
 	out := []*spring{&m.tabX, &m.tabW, &m.shake, &m.progress, &m.selfOpen, &m.wireOpen, &m.wire, &m.wireFill,
 		&m.termPop, &m.chip, &m.packet, &m.copied, &m.whirl, &m.ctaArrow}
-	for i := range m.letters {
-		out = append(out, &m.letters[i])
-	}
 	for i := range m.safetyKnob {
 		out = append(out, &m.safetyKnob[i])
 	}
@@ -635,11 +618,6 @@ func (m *model) advance() {
 	switch m.step {
 	case stepWelcome:
 		m.welcomeFrame++
-		for i := range m.letters {
-			if m.welcomeFrame >= 4+i*4 {
-				m.letters[i].target = 0
-			}
-		}
 		if m.welcomeTyped() >= len([]rune(welcomeCTA)) {
 			m.ctaArrow.target = 0
 		}

@@ -65,6 +65,10 @@ func TestReadyLeadsWithTheHeadlineAndOneNextStep(t *testing.T) {
 		if strings.Contains(s, "c  Copy prompt") || strings.Contains(s, "c Copy prompt") {
 			t.Errorf("%v: the copy button should not carry a leading c keycap:\n%s", sz, s)
 		}
+		raw := m.View().Content
+		if !strings.Contains(raw, ";4;") && !strings.Contains(raw, "[4;") && !strings.Contains(raw, ";4m") {
+			t.Errorf("%v: the C in Copy prompt should be underlined as a key mnemonic", sz)
+		}
 	}
 }
 
