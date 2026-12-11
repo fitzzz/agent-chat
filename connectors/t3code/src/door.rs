@@ -152,7 +152,13 @@ const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 /// RFC 3174 SHA-1 used exclusively for RFC 6455 `Sec-WebSocket-Accept` handshake validation.
 fn sha1_digest(input: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let bit_len = (input.len() as u64).wrapping_mul(8);
     let mut msg = Vec::with_capacity(input.len() + 72);
     msg.extend_from_slice(input);

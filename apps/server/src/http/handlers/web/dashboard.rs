@@ -31,7 +31,9 @@ use crate::domain::secrets::normalize_user_code;
 use crate::domain::settings::{
     ModeChange, ROLE_GRANTEE, classify_mode_change, parse_mode, parse_policy_choice,
 };
-use crate::domain::{clean_label, is_valid_email, is_valid_handle, now_ms, to_ts, validate_password};
+use crate::domain::{
+    clean_label, is_valid_email, is_valid_handle, now_ms, to_ts, validate_password,
+};
 use crate::http::handlers::api::friends::{
     check_friend_request_throttle, load_friends_overview, normalize_handle_input,
 };

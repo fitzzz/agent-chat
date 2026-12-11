@@ -219,7 +219,9 @@ impl DedicatedConnection {
             if n == 0 {
                 return Err(DaemonError::Unavailable("connection closed".into()));
             }
-            let payload_len = buf.len().saturating_sub(usize::from(buf.last() == Some(&b'\n')));
+            let payload_len = buf
+                .len()
+                .saturating_sub(usize::from(buf.last() == Some(&b'\n')));
             if u64::try_from(payload_len).unwrap_or(u64::MAX) > IPC_MAX_FRAME_BYTES {
                 return Err(DaemonError::Protocol("frame too large".into()));
             }
@@ -692,7 +694,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn codex_session_hint_rehandshakes_only_when_thread_changes_and_handles_none_and_concurrency() {
+    async fn codex_session_hint_rehandshakes_only_when_thread_changes_and_handles_none_and_concurrency()
+     {
         let (dir, target) = temp_target("codex-hint");
         let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
         let release_first = Arc::new(tokio::sync::Notify::new());
@@ -845,7 +848,9 @@ mod tests {
             )
             .await;
             let _call1 = read_json_line(&mut l1).await.unwrap();
-            w1.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"res").await.unwrap();
+            w1.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"res")
+                .await
+                .unwrap();
             w1.flush().await.unwrap();
 
             // Connection 2 replies cleanly.
@@ -868,7 +873,10 @@ mod tests {
         let client = DaemonClient::new(target)
             .with_timeouts(Duration::from_millis(500), Duration::from_millis(80));
         let err = client.call("mcp.ask", &json!({})).await.unwrap_err();
-        assert!(matches!(err, DaemonError::DisconnectedUncertain { .. }), "{err:?}");
+        assert!(
+            matches!(err, DaemonError::DisconnectedUncertain { .. }),
+            "{err:?}"
+        );
         let ok = client.call("daemon.status", &json!({})).await.unwrap();
         assert_eq!(ok["running"], true);
         server.await.unwrap();

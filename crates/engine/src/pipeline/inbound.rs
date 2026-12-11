@@ -1250,9 +1250,7 @@ impl Engine {
                 }
                 true
             }
-            Route::AutoLiveReadOnly => {
-                self.on_auto_live(&opened, delivery, false, evidence).await
-            }
+            Route::AutoLiveReadOnly => self.on_auto_live(&opened, delivery, false, evidence).await,
             Route::AutoLiveAct => self.on_auto_live(&opened, delivery, true, evidence).await,
             // Unreachable from `evaluate_inbound` by construction (only `policy::release`).
             Route::LiveSession => true,
@@ -1346,11 +1344,9 @@ impl Engine {
             self.live_ask_capability(&session)
         };
         let was_uncertain = self.state().uncertain_ring_tasks.contains(&d.body.task);
-        let existing_inbox = self
-            .state()
-            .inbox
-            .iter()
-            .any(|e| e.item.ticket == d.body.task && e.endpoint.as_ref() == Some(&session.endpoint));
+        let existing_inbox = self.state().inbox.iter().any(|e| {
+            e.item.ticket == d.body.task && e.endpoint.as_ref() == Some(&session.endpoint)
+        });
         self.open_inbound_ticket(&header, &d.body, Some(evidence.clone()))
             .await;
         let stored_ticket = {
@@ -1411,9 +1407,7 @@ impl Engine {
                 });
             }
             if self.persist_inbox_strict().await.is_err() {
-                self.state()
-                    .inbox
-                    .retain(|e| e.item.ticket != d.body.task);
+                self.state().inbox.retain(|e| e.item.ticket != d.body.task);
                 return false;
             }
             self.persist_live_deliveries().await;
@@ -1717,11 +1711,9 @@ impl Engine {
             }
             _ => self.turns_remaining(&d.body.thread),
         };
-        let dup = self
-            .state()
-            .inbox
-            .iter()
-            .any(|e| e.item.ticket == d.body.task && e.item.item_kind == Some(InboxItemKind::Inform));
+        let dup = self.state().inbox.iter().any(|e| {
+            e.item.ticket == d.body.task && e.item.item_kind == Some(InboxItemKind::Inform)
+        });
         if !dup {
             self.state().inbox.push(InboxEntry {
                 endpoint: Some(session.endpoint.clone()),
@@ -1764,14 +1756,8 @@ impl Engine {
         let _ = self.inner.endpoints.note(&session.endpoint, note).await;
         // Send terminal Completed status after durable note acceptance so the sender's Inform
         // ticket completes cleanly (ES-11).
-        self.send_status(
-            &header.from,
-            &d.grant,
-            &d.body,
-            TaskState::Completed,
-            None,
-        )
-        .await;
+        self.send_status(&header.from, &d.grant, &d.body, TaskState::Completed, None)
+            .await;
         self.bump();
         true
     }

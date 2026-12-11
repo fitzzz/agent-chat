@@ -139,9 +139,9 @@ pub fn validate_server_origin(raw: &str) -> Result<String, &'static str> {
         return Err("APP_URL must use http or https");
     }
     if rest.is_empty()
-        || rest.chars().any(|c| {
-            c.is_control() || c.is_whitespace() || matches!(c, '@' | '?' | '#' | '\\')
-        })
+        || rest
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '?' | '#' | '\\'))
     {
         return Err("APP_URL contains invalid characters, userinfo, query, or fragment");
     }

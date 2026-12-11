@@ -447,9 +447,7 @@ impl Connector for HerdrConnector {
                 Err(e) => last_err = Some(e),
             }
         }
-        if !any_ok
-            && let Some(err) = last_err
-        {
+        if !any_ok && let Some(err) = last_err {
             return Err(err);
         }
         if !new_bindings.is_empty() {

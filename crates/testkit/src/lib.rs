@@ -40,8 +40,8 @@ use agentchat_ports::{
 };
 use agentchat_protocol::{
     ActionPolicy, AnsweringMode, B64, DeviceAddr, DeviceId, EnvelopeHeader, EnvelopeId, GrantId,
-    HoldId, ParticipantId, ReasonCode, SealedEnvelope, ShareId, SharedSessionId, TaskId,
-    TaskState, Timestamp,
+    HoldId, ParticipantId, ReasonCode, SealedEnvelope, ShareId, SharedSessionId, TaskId, TaskState,
+    Timestamp,
 };
 use agentchat_server_contract::{
     ActivityEventDto, ConnectGrantRequest, CreateShareRequest, DeviceLoginPollRequest,
@@ -211,9 +211,10 @@ impl Store for InMemoryStore {
         expires_at: Timestamp,
     ) -> Result<(), StoreError> {
         let envelope_id = message.receipt().envelope_id.clone();
-        let header: EnvelopeHeader = serde_json::from_slice(sealed.hdr.as_bytes()).map_err(|e| {
-            StoreError::Integrity(format!("sealed envelope header is malformed: {e}"))
-        })?;
+        let header: EnvelopeHeader =
+            serde_json::from_slice(sealed.hdr.as_bytes()).map_err(|e| {
+                StoreError::Integrity(format!("sealed envelope header is malformed: {e}"))
+            })?;
         if header.id != envelope_id {
             return Err(StoreError::Integrity(
                 "sealed envelope id does not match the policy receipt".into(),
@@ -1855,7 +1856,9 @@ mod tests {
 
     fn mint_test_doorbell() -> Cleared<Doorbell> {
         use agentchat_crypto::{DeviceKeys, DeviceSecret, open_envelope, seal_envelope};
-        use agentchat_policy::{InboundContext, InboundVerdict, Limits, build_doorbell, evaluate_inbound};
+        use agentchat_policy::{
+            InboundContext, InboundVerdict, Limits, build_doorbell, evaluate_inbound,
+        };
         use agentchat_protocol::{
             AnsweredBy, BodyKind, CipherSuite, EnvelopeBody, KemKeyId, PROTOCOL_VERSION,
             Provenance, Reply, ThreadId,
@@ -1972,7 +1975,8 @@ mod tests {
         // Missing PID must not silently bind.
         assert_eq!(eps.bind_client(None, &ShimContext::default()).await, None);
         assert_eq!(
-            eps.bind_client(Some(Pid(42)), &ShimContext::default()).await,
+            eps.bind_client(Some(Pid(42)), &ShimContext::default())
+                .await,
             Some(ep.clone())
         );
 
@@ -1989,7 +1993,10 @@ mod tests {
                 accept(false);
             }
         });
-        let outcome = eps.ring(&ep, bell.clone(), RingMode::IdleOrQueue).await.unwrap();
+        let outcome = eps
+            .ring(&ep, bell.clone(), RingMode::IdleOrQueue)
+            .await
+            .unwrap();
         rejector.await.unwrap();
         assert_eq!(outcome, DeliveryOutcome::Queued);
 
@@ -2079,7 +2086,13 @@ mod tests {
 
         // Valid reserve + transition to Sent + duplicate reserve keeps Sent state.
         store
-            .outbox_reserve(cleared.clone(), &to, &sealed, Timestamp(100), Timestamp(500))
+            .outbox_reserve(
+                cleared.clone(),
+                &to,
+                &sealed,
+                Timestamp(100),
+                Timestamp(500),
+            )
             .await
             .unwrap();
         store

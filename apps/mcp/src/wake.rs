@@ -21,9 +21,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::daemon::{
-    ACK_TIMEOUT, CONNECT_TIMEOUT, DaemonError, DaemonTarget, DedicatedConnection,
-};
+use crate::daemon::{ACK_TIMEOUT, CONNECT_TIMEOUT, DaemonError, DaemonTarget, DedicatedConnection};
 
 /// Spec backoff schedule on daemon disconnect/restart (milliseconds).
 pub const DEFAULT_BACKOFF_MS: &[u64] = &[250, 500, 1_000, 2_000, 5_000];
@@ -550,7 +548,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio_util::sync::CancellationToken;
 
-    use super::{WakeClient, WaitLoopError, parse_wait_result};
+    use super::{WaitLoopError, WakeClient, parse_wait_result};
     use crate::daemon::{CODEX_SESSION_MARKER, DaemonError, DaemonTarget};
 
     fn temp_target(label: &str) -> (std::path::PathBuf, DaemonTarget) {
@@ -697,7 +695,9 @@ mod tests {
                         "id": wait_req["id"],
                         "result": { "outcome": "idle" }
                     });
-                    w.write_all(format!("{wait_resp}\n").as_bytes()).await.unwrap();
+                    w.write_all(format!("{wait_resp}\n").as_bytes())
+                        .await
+                        .unwrap();
                     w.flush().await.unwrap();
                 }
             }

@@ -1402,14 +1402,13 @@ impl Engine {
             return RevalidateOutcome::Keep(Some(orig_cap));
         }
         let current_cap = self.live_ask_capability(&session);
-        let effective_cap =
-            if orig_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
-                || current_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
-            {
-                agentchat_policy::confine::ConfineCapability::ReadOnly
-            } else {
-                agentchat_policy::confine::ConfineCapability::WorkspaceActions
-            };
+        let effective_cap = if orig_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
+            || current_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
+        {
+            agentchat_policy::confine::ConfineCapability::ReadOnly
+        } else {
+            agentchat_policy::confine::ConfineCapability::WorkspaceActions
+        };
         RevalidateOutcome::Keep(Some(effective_cap))
     }
 
@@ -1521,7 +1520,9 @@ impl Engine {
                         st.inbox.retain(|e| {
                             !(e.endpoint.as_ref() == Some(ep)
                                 && e.item.ticket == entry.item.ticket
-                                && e.lease.as_ref().is_some_and(|(d, c)| d == delivery && *c == conn))
+                                && e.lease
+                                    .as_ref()
+                                    .is_some_and(|(d, c)| d == delivery && *c == conn))
                         });
                     }
                     if reserved_live_ticket.as_ref() == Some(&entry.item.ticket) {
@@ -1536,7 +1537,9 @@ impl Engine {
                         st.inbox.retain(|e| {
                             !(e.endpoint.as_ref() == Some(ep)
                                 && e.item.ticket == entry.item.ticket
-                                && e.lease.as_ref().is_some_and(|(d, c)| d == delivery && *c == conn))
+                                && e.lease
+                                    .as_ref()
+                                    .is_some_and(|(d, c)| d == delivery && *c == conn))
                         });
                         st.live_deliveries.remove(&entry.item.ticket)
                     };
@@ -1557,7 +1560,9 @@ impl Engine {
                         st.inbox.retain(|e| {
                             !(e.endpoint.as_ref() == Some(ep)
                                 && e.item.ticket == entry.item.ticket
-                                && e.lease.as_ref().is_some_and(|(d, c)| d == delivery && *c == conn))
+                                && e.lease
+                                    .as_ref()
+                                    .is_some_and(|(d, c)| d == delivery && *c == conn))
                         });
                         st.live_deliveries.remove(&entry.item.ticket)
                     };

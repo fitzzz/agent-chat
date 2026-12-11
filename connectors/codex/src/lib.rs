@@ -351,7 +351,11 @@ fn unique_writer_lock_thread(codex_home: &Path) -> Option<String> {
         }
         // Only treat the lock file as live proof if an OS file lock is actively held on it;
         // an unlocked leftover file is stale and must be ignored (CM-42).
-        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else {
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        else {
             continue;
         };
         match file.try_lock() {

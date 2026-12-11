@@ -127,12 +127,7 @@ impl ReviewState {
             .and_then(|h| self.cards.iter().position(|c| c.hold.to_string() == *h))
             .unwrap_or(0)
             .min(self.cards.len().saturating_sub(1));
-        if self
-            .current()
-            .map(|c| c.hold.to_string())
-            .as_deref()
-            != selected.as_deref()
-        {
+        if self.current().map(|c| c.hold.to_string()).as_deref() != selected.as_deref() {
             self.scroll = 0;
         }
         let choices = self.current().map_or(0, |c| c.choices.len());
@@ -424,7 +419,9 @@ impl ReviewState {
             (None, Some(s)) => {
                 format!("{s}   ↑↓ request  ←→ choice  PgUp/PgDn scroll  Enter choose  q quit")
             }
-            (None, None) => "↑↓ request  ←→ choice  PgUp/PgDn scroll  Enter choose  q quit".to_string(),
+            (None, None) => {
+                "↑↓ request  ←→ choice  PgUp/PgDn scroll  Enter choose  q quit".to_string()
+            }
         };
         Paragraph::new(text).block(Block::default().borders(Borders::ALL))
     }

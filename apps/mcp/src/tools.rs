@@ -114,7 +114,9 @@ pub(crate) fn extract_codex_thread_meta(meta: &MetaObject) -> Result<Option<Stri
         };
         if let Some(raw_tid) = obj.get("thread_id").or_else(|| obj.get("threadId")) {
             let Some(tid) = raw_tid.as_str().map(str::trim) else {
-                return Err("malformed `_meta.x-codex-turn-metadata.thread_id`: expected string".into());
+                return Err(
+                    "malformed `_meta.x-codex-turn-metadata.thread_id`: expected string".into(),
+                );
             };
             if is_valid_codex_thread_id(tid) {
                 return Ok(Some(tid.to_string()));
@@ -695,7 +697,10 @@ impl AgentChatMcp {
         let caller = extract_codex_thread_meta(&context.meta)
             .map_err(|msg| ErrorData::invalid_params(msg, None))?;
         let Ok(map) = self.task_owners.lock() else {
-            return Err(ErrorData::internal_error("task ownership state poisoned", None));
+            return Err(ErrorData::internal_error(
+                "task ownership state poisoned",
+                None,
+            ));
         };
         let Some(owner) = map.get(task_id) else {
             return Err(ErrorData::invalid_params(
@@ -845,11 +850,7 @@ impl AgentChatMcp {
             .map_err(|e| e.to_string())
     }
 
-    async fn call_find_peer(
-        &self,
-        p: FindPeerParams,
-        codex_hint: Option<&str>,
-    ) -> CallToolResult {
+    async fn call_find_peer(&self, p: FindPeerParams, codex_hint: Option<&str>) -> CallToolResult {
         match self.forward("mcp.find_peer", &p, codex_hint).await {
             Ok(v) => structured(v.clone(), v.to_string()),
             Err(e) => tool_error(e),
@@ -1093,11 +1094,7 @@ impl AgentChatMcp {
         structured(value, result.summary)
     }
 
-    async fn call_connect(
-        &self,
-        p: ConnectParams,
-        codex_hint: Option<&str>,
-    ) -> CallToolResult {
+    async fn call_connect(&self, p: ConnectParams, codex_hint: Option<&str>) -> CallToolResult {
         let value = match self.forward("mcp.connect", &p, codex_hint).await {
             Ok(v) => v,
             Err(e) => return tool_error(e),
@@ -1173,11 +1170,7 @@ impl AgentChatMcp {
         }
     }
 
-    async fn call_status(
-        &self,
-        p: TicketStatusParams,
-        codex_hint: Option<&str>,
-    ) -> CallToolResult {
+    async fn call_status(&self, p: TicketStatusParams, codex_hint: Option<&str>) -> CallToolResult {
         let value = match self.forward("mcp.status", &p, codex_hint).await {
             Ok(v) => v,
             Err(e) => return tool_error(e),
@@ -1620,7 +1613,11 @@ mod tests {
             let tool = all_tools.iter().find(|t| t.name == name).unwrap();
             let ann = tool.annotations.as_ref().unwrap();
             assert_eq!(ann.read_only_hint, Some(false), "{name} consumes messages");
-            assert_eq!(ann.idempotent_hint, Some(false), "{name} is single-consumer");
+            assert_eq!(
+                ann.idempotent_hint,
+                Some(false),
+                "{name} is single-consumer"
+            );
             assert_eq!(ann.open_world_hint, Some(false));
         }
     }

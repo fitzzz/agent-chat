@@ -104,11 +104,7 @@ impl T3CodeConnector {
             .list_processes()
             .into_iter()
             .filter(|p| {
-                let name = p
-                    .name
-                    .trim()
-                    .trim_end_matches(".exe")
-                    .to_ascii_lowercase();
+                let name = p.name.trim().trim_end_matches(".exe").to_ascii_lowercase();
                 matches!(name.as_str(), "t3code" | "t3-code")
             })
             .map(|p| ProcessRef {

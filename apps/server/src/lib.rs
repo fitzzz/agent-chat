@@ -73,8 +73,9 @@ pub fn configure() -> ApplicationBuilder {
             app.instance(store::users::Users);
             app.singleton(async |app| {
                 let config = app.config();
-                domain::validate_server_origin(&config.app.url)
-                    .map_err(|reason| laravel::abort_with(500, format!("invalid APP_URL: {reason}")))?;
+                domain::validate_server_origin(&config.app.url).map_err(|reason| {
+                    laravel::abort_with(500, format!("invalid APP_URL: {reason}"))
+                })?;
                 ServerIdentity::from_config(
                     config.section::<ServerSettings>(),
                     config.app.key.as_deref(),
@@ -94,7 +95,10 @@ pub fn configure() -> ApplicationBuilder {
             auth.session::<store::users::Users>();
         })
         .with_middleware(|middleware, config| {
-            if let Some(raw_proxies) = config.section::<ServerSettings>().trusted_proxies.as_deref()
+            if let Some(raw_proxies) = config
+                .section::<ServerSettings>()
+                .trusted_proxies
+                .as_deref()
             {
                 let proxies: Vec<&str> = raw_proxies
                     .split(',')

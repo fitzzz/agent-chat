@@ -548,6 +548,10 @@ async fn live_ws_reconciles_missed_hub_wakeup_and_missed_revocation(app: Applica
     );
 
     // 2. Revoke the device directly in DB WITHOUT sending Signal::Revoked (simulates missed revocation, SV-06).
-    assert!(app::store::devices::revoke(p.alice.device_pk, p.alice.user_pk).await.unwrap());
+    assert!(
+        app::store::devices::revoke(p.alice.device_pk, p.alice.user_pk)
+            .await
+            .unwrap()
+    );
     assert_eq!(sess.closed().await, CLOSE_POLICY);
 }

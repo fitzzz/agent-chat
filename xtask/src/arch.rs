@@ -1487,7 +1487,9 @@ pub fn run_self_tests() -> Result<()> {
         "#[cfg(test)]\nfn test_only_helper() { let _ = cfg!(unix); }\nfn prod_fn() { #[cfg(target_os = \"linux\")] {} }\n#[cfg(test)]\nmod tests { fn hidden() { std::os::unix(); } }",
     );
     if !prod_after_test_helper.contains("cfg(target_os") {
-        bail!("self-test failed: A6 production scan missed cfg(target_os) after earlier #[cfg(test)] helper");
+        bail!(
+            "self-test failed: A6 production scan missed cfg(target_os) after earlier #[cfg(test)] helper"
+        );
     }
     if prod_after_test_helper.contains("std::os::") {
         bail!("self-test failed: trailing #[cfg(test)] mod should be stripped");
@@ -1560,7 +1562,16 @@ gtk4 = { version = "0.11", optional = true }
     }
 
     // TC-54: A14 must reject unchecked license-file without SPDX expression or reviewed exception
-    if check_a14_license("opaque-crate", "1.0.0", None, Some("LICENSE"), &allowed, &[]).is_none() {
+    if check_a14_license(
+        "opaque-crate",
+        "1.0.0",
+        None,
+        Some("LICENSE"),
+        &allowed,
+        &[],
+    )
+    .is_none()
+    {
         bail!("self-test failed: A14 accepted unchecked license-file");
     }
 

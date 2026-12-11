@@ -118,7 +118,11 @@ impl Listeners {
         should_retire: impl Fn(ListenerKind) -> bool,
         on_state_change: Arc<dyn Fn(EndpointId) + Send + Sync>,
     ) {
-        let retired: Vec<(EndpointId, Option<mpsc::Sender<ListenerWake>>, Option<AbortHandle>)> = {
+        let retired: Vec<(
+            EndpointId,
+            Option<mpsc::Sender<ListenerWake>>,
+            Option<AbortHandle>,
+        )> = {
             let mut states = self.lock();
             let keys: Vec<EndpointId> = states
                 .iter()

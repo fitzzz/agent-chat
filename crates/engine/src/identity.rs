@@ -187,7 +187,10 @@ impl LocalIdentity {
             return Ok(None);
         }
         if let (Some(bound), Some(expected)) = (
-            stored.enrolled_server.as_deref().and_then(canonical_server_url),
+            stored
+                .enrolled_server
+                .as_deref()
+                .and_then(canonical_server_url),
             expected_server.and_then(canonical_server_url),
         ) && bound != expected
         {
@@ -290,15 +293,15 @@ impl LocalIdentity {
                 s
             }
         };
-        let view_key = match parse_key32(KEY_VIEW, secrets.get(KEY_VIEW).await.map_err(secret_err)?)?
-        {
-            Some(s) => s,
-            None => {
-                let s = ids.bytes32();
-                secrets.put(KEY_VIEW, &s).await.map_err(secret_err)?;
-                s
-            }
-        };
+        let view_key =
+            match parse_key32(KEY_VIEW, secrets.get(KEY_VIEW).await.map_err(secret_err)?)? {
+                Some(s) => s,
+                None => {
+                    let s = ids.bytes32();
+                    secrets.put(KEY_VIEW, &s).await.map_err(secret_err)?;
+                    s
+                }
+            };
         let mut stored: StoredIdentity =
             match secrets.get(KEY_IDENTITY).await.map_err(secret_err)? {
                 Some(raw) => serde_json::from_slice(&raw)

@@ -998,7 +998,8 @@ async fn retry_pending_pages(core: &Core, epoch: u64, mailbox_gen: u64, nonblock
     let mut hit_backpressure = false;
 
     for _ in 0..MAX_RETRY_PAGES_PER_PASS {
-        if core.relay.reset_generation() != epoch || core.relay.mailbox_generation() != mailbox_gen {
+        if core.relay.reset_generation() != epoch || core.relay.mailbox_generation() != mailbox_gen
+        {
             return false;
         }
         let Ok(page) = core.fetch_page(after, 0).await else {
@@ -1155,7 +1156,8 @@ async fn ws_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<()
     let mut retry_backoff = tuning.reconnect_min;
     let mut retry_deadline: Option<tokio::time::Instant> = None;
     loop {
-        if core.relay.reset_generation() != epoch || core.relay.mailbox_generation() != mailbox_gen {
+        if core.relay.reset_generation() != epoch || core.relay.mailbox_generation() != mailbox_gen
+        {
             break;
         }
         if retry_deadline.is_none() && lock(&core.relay.book).has_retry_pending() {
@@ -1316,7 +1318,8 @@ async fn reack_over_http(core: &Core, mailbox_gen: u64) {
 
 async fn drain_available_pages(core: &Core, epoch: u64, mailbox_gen: u64) {
     loop {
-        if core.relay.reset_generation() != epoch || core.relay.mailbox_generation() != mailbox_gen {
+        if core.relay.reset_generation() != epoch || core.relay.mailbox_generation() != mailbox_gen
+        {
             break;
         }
         let before = lock(&core.relay.book).max_delivered;
@@ -1462,11 +1465,17 @@ async fn sse_session(core: &Arc<Core>, epoch: u64, mailbox_gen: u64) -> Result<(
     Ok(())
 }
 
-async fn surface_page(core: &Core, page: MailboxPage, epoch: u64, mailbox_gen: u64) -> BTreeSet<u64> {
+async fn surface_page(
+    core: &Core,
+    page: MailboxPage,
+    epoch: u64,
+    mailbox_gen: u64,
+) -> BTreeSet<u64> {
     core.relay.head.store(page.head, Ordering::SeqCst);
     let mut seen = BTreeSet::new();
     for item in page.items {
-        if core.relay.reset_generation() != epoch || core.relay.mailbox_generation() != mailbox_gen {
+        if core.relay.reset_generation() != epoch || core.relay.mailbox_generation() != mailbox_gen
+        {
             return seen;
         }
         seen.insert(item.cursor);
@@ -1595,7 +1604,10 @@ mod tests {
         assert_eq!(book.resume_after(), 2);
         // Acking 5 out-of-order emits a single-row ACK for 5 while keeping resume_after at 2.
         assert!(book.ack(5, &e5));
-        assert!(!book.ack(5, &e5), "duplicate ACK for cursor 5 is suppressed");
+        assert!(
+            !book.ack(5, &e5),
+            "duplicate ACK for cursor 5 is suppressed"
+        );
         assert_eq!(book.resume_after(), 2);
         // Once cursor 3 is acked, it ALSO emits a single-row ACK for 3 and advances resume_after.
         assert!(book.ack(3, &e3));
@@ -1669,12 +1681,36 @@ mod tests {
 
     #[test]
     fn no_proxy_matching_handles_domains_ports_and_wildcards() {
-        assert!(host_matches_no_proxy("localhost", 8080, "localhost,127.0.0.1"));
-        assert!(host_matches_no_proxy("api.internal.local", 443, ".internal.local"));
-        assert!(host_matches_no_proxy("internal.local", 443, ".internal.local"));
-        assert!(!host_matches_no_proxy("evilinternal.local", 443, ".internal.local"));
-        assert!(host_matches_no_proxy("chat.example.com", 443, "chat.example.com:443"));
-        assert!(!host_matches_no_proxy("chat.example.com", 8443, "chat.example.com:443"));
+        assert!(host_matches_no_proxy(
+            "localhost",
+            8080,
+            "localhost,127.0.0.1"
+        ));
+        assert!(host_matches_no_proxy(
+            "api.internal.local",
+            443,
+            ".internal.local"
+        ));
+        assert!(host_matches_no_proxy(
+            "internal.local",
+            443,
+            ".internal.local"
+        ));
+        assert!(!host_matches_no_proxy(
+            "evilinternal.local",
+            443,
+            ".internal.local"
+        ));
+        assert!(host_matches_no_proxy(
+            "chat.example.com",
+            443,
+            "chat.example.com:443"
+        ));
+        assert!(!host_matches_no_proxy(
+            "chat.example.com",
+            8443,
+            "chat.example.com:443"
+        ));
         assert!(host_matches_no_proxy("anything.test", 443, "*"));
     }
 }

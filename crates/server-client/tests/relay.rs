@@ -704,7 +704,10 @@ async fn server_change_clears_credentials_and_isolates_mailbox_acks() {
     let (bob, bob_a_addr) = enrolled(&server_a, 42, 42);
     let bob_link = bob.relay_link();
     let mut bob_in = bob_link.incoming();
-    eventually("bob on server A WS", || bob.relay_mode() == RelayMode::WebSocket).await;
+    eventually("bob on server A WS", || {
+        bob.relay_mode() == RelayMode::WebSocket
+    })
+    .await;
 
     // Leave one unacknowledged delivery from server A.
     let ea = envelope(101, &alice_a_addr, &bob_a_addr);
@@ -728,7 +731,10 @@ async fn server_change_clears_credentials_and_isolates_mailbox_acks() {
     let bob_b_tok = server_b.enroll(&bob_b_addr, &bob_b_keys);
     bob.set_credentials(bob_b_addr.device.clone(), Zeroizing::new(bob_b_tok));
     bob.set_relay_prover(Arc::new(bob_b_keys));
-    eventually("bob on server B WS", || bob.relay_mode() == RelayMode::WebSocket).await;
+    eventually("bob on server B WS", || {
+        bob.relay_mode() == RelayMode::WebSocket
+    })
+    .await;
 
     let eb = envelope(102, &alice_b_addr, &bob_b_addr);
     alice_b.relay_link().send(&bob_b_addr, &eb).await.unwrap();

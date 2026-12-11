@@ -261,7 +261,9 @@ fn match_host(
     let fg_matches: Vec<usize> = hosts
         .iter()
         .enumerate()
-        .filter(|(_, h)| meta_u64(&h.session, META_FOREGROUND_PID) == Some(u64::from(process.pid.0)))
+        .filter(|(_, h)| {
+            meta_u64(&h.session, META_FOREGROUND_PID) == Some(u64::from(process.pid.0))
+        })
         .map(|(i, _)| i)
         .collect();
     if fg_matches.len() == 1 {

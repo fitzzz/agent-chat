@@ -308,14 +308,10 @@ async fn unicode_search_and_presence_expiry_and_batched_queries(app: Application
 
     // 1. Non-ASCII uppercase display/device names match case-insensitively on SQLite (SV-64).
     let alice_user = user("alice").await;
-    let elodie_user = app::store::users::create(
-        "elodie",
-        "Élodie",
-        "elodie@example.com",
-        support::PASSWORD,
-    )
-    .await
-    .unwrap();
+    let elodie_user =
+        app::store::users::create("elodie", "Élodie", "elodie@example.com", support::PASSWORD)
+            .await
+            .unwrap();
     let alice = enroll(&app, &alice_user, "alice-laptop", 21).await;
     let elodie = enroll(&app, &elodie_user, "Écran-Pro", 22).await;
     befriend(alice_user.id, elodie_user.id).await;
@@ -381,7 +377,13 @@ async fn unicode_search_and_presence_expiry_and_batched_queries(app: Application
 
     for i in 0..12 {
         let u = user(&format!("peer{i}")).await;
-        let _d = enroll(&app, &u, &format!("peer-box-{i}"), 30 + u8::try_from(i).unwrap()).await;
+        let _d = enroll(
+            &app,
+            &u,
+            &format!("peer-box-{i}"),
+            30 + u8::try_from(i).unwrap(),
+        )
+        .await;
         befriend(alice_user.id, u.id).await;
     }
     let dir_large = count_queries("/api/v1/directory", Some(&alice.token)).await;

@@ -999,7 +999,10 @@ impl ConnectorHost {
         let probe = detached_instance.probe().await;
         let healthy = matches!(&probe, Ok(r) if r.available);
         if healthy {
-            let probed_ver = probe.ok().and_then(|r| r.harness_version).or(harness_version);
+            let probed_ver = probe
+                .ok()
+                .and_then(|r| r.harness_version)
+                .or(harness_version);
             {
                 let mut slots = write(&self.slots);
                 let Some(slot) = slots.iter_mut().find(|s| s.id == candidate.id) else {
@@ -1190,29 +1193,28 @@ impl ConnectorHost {
             let graph_ref = Arc::clone(&self.graph);
             let listeners_ref = Arc::clone(&self.listeners);
             let ring_locks_ref = Arc::clone(&self.ring_locks);
-            let on_grace_expire =
-                move |ep_id: EndpointId,
-                      retained_bell: Cleared<Doorbell>,
-                      retained_mode: RingMode| {
-                    tokio::spawn(async move {
-                        let ep_lock = acquire_weak_ring_lock(&ring_locks_ref, &ep_id);
-                        let _guard = ep_lock.lock().await;
-                        if listeners_ref.is_active(&ep_id) {
-                            return;
-                        }
-                        let current = read(&graph_ref).get(&ep_id).cloned();
-                        if let Some(ep) = current {
-                            let _ = ring_from_step2(
-                                &slots_ref,
-                                &mcp_ref,
-                                &ep,
-                                &retained_bell,
-                                retained_mode,
-                            )
-                            .await;
-                        }
-                    });
-                };
+            let on_grace_expire = move |ep_id: EndpointId,
+                                        retained_bell: Cleared<Doorbell>,
+                                        retained_mode: RingMode| {
+                tokio::spawn(async move {
+                    let ep_lock = acquire_weak_ring_lock(&ring_locks_ref, &ep_id);
+                    let _guard = ep_lock.lock().await;
+                    if listeners_ref.is_active(&ep_id) {
+                        return;
+                    }
+                    let current = read(&graph_ref).get(&ep_id).cloned();
+                    if let Some(ep) = current {
+                        let _ = ring_from_step2(
+                            &slots_ref,
+                            &mcp_ref,
+                            &ep,
+                            &retained_bell,
+                            retained_mode,
+                        )
+                        .await;
+                    }
+                });
+            };
             match self
                 .listeners
                 .offer(

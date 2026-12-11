@@ -459,13 +459,20 @@ async fn single_use_share_binds_to_first_redeeming_device_and_revocation_retry_c
         .assert_status(410);
 
     // Simulate a partial device revocation (only devices.revoked_at set) and verify retry cleans up children (SV-07).
-    assert!(app::store::devices::revoke(alice.device_pk, alice_user.id).await.unwrap());
+    assert!(
+        app::store::devices::revoke(alice.device_pk, alice_user.id)
+            .await
+            .unwrap()
+    );
     app.post(format!("/devices/{}/revoke", alice.id))
         .acting_as(&alice_user)
         .await
         .assert_redirect();
-    app.assert_database_missing("grants", json!({ "public_id": g1.as_str(), "revoked_at": null }))
-        .await;
+    app.assert_database_missing(
+        "grants",
+        json!({ "public_id": g1.as_str(), "revoked_at": null }),
+    )
+    .await;
     app.assert_database_missing(
         "shares",
         json!({ "public_id": share.id.as_str(), "revoked_at": null }),

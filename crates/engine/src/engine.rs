@@ -701,13 +701,7 @@ impl Engine {
 
     /// Returns a snapshot of the current Outbound Scanner.
     pub(crate) fn current_scanner(&self) -> Arc<Scanner> {
-        Arc::clone(
-            &self
-                .inner
-                .scanner
-                .read()
-                .unwrap_or_else(|e| e.into_inner()),
-        )
+        Arc::clone(&self.inner.scanner.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Adds or replaces exact local secret fingerprints by label and swaps the shared scanner
@@ -1919,10 +1913,7 @@ impl Engine {
         }
         // First drop old terminal tickets past the retention threshold.
         st.tickets.retain(|tk, t| {
-            t.is_open()
-                || t.waiting > 0
-                || pinned.contains(tk)
-                || t.created_at >= cutoff
+            t.is_open() || t.waiting > 0 || pinned.contains(tk) || t.created_at >= cutoff
         });
         // Then cap total remaining terminal tickets at MAX_TERMINAL_TICKETS (evicting oldest).
         let mut terminal: Vec<(Timestamp, TaskId)> = st

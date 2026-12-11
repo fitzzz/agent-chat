@@ -1061,7 +1061,11 @@ async fn pack_and_snapshot_prescan_labels_and_enforce_rendered_budgets() {
     let pack = build_shared_pack("config event_id", &EmptyRepoReader, &notes, &scanner, 120).await;
     let rendered = pack.render();
     assert!(!rendered.contains(marker));
-    assert!(rendered.len() <= 120, "rendered len {} > 120", rendered.len());
+    assert!(
+        rendered.len() <= 120,
+        "rendered len {} > 120",
+        rendered.len()
+    );
 
     let ctx = SessionContext {
         excerpts: vec![
@@ -1129,10 +1133,8 @@ async fn worktree_modifications_are_not_attributed_to_clean_head() {
 fn workspace_dotenv_secret_collector_parses_secret_keys_safely() {
     use crate::collect_workspace_dotenv_secrets;
 
-    let root = std::env::temp_dir().join(format!(
-        "agentchat-answering-dotenv-{}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("agentchat-answering-dotenv-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(

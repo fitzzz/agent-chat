@@ -1292,8 +1292,7 @@ fn redact_delta_value(val: &Value) -> Value {
                                     if let Some(e) = tobj.get("eager").and_then(Value::as_bool) {
                                         safe_t.insert("eager".to_string(), Value::Bool(e));
                                     }
-                                    if let Some(bg) =
-                                        tobj.get("background").and_then(Value::as_str)
+                                    if let Some(bg) = tobj.get("background").and_then(Value::as_str)
                                     {
                                         safe_t.insert(
                                             "background".to_string(),
@@ -1569,11 +1568,7 @@ fn is_agentchat_hook_command(cmd: &str, harness: &str) -> bool {
 }
 
 fn is_wildcard_pretool_matcher(group: &Value) -> bool {
-    group
-        .get("matcher")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        == Some("*")
+    group.get("matcher").and_then(Value::as_str).map(str::trim) == Some("*")
 }
 
 fn is_agentchat_hook_entry(val: &Value, harness: &str) -> bool {
@@ -2681,7 +2676,8 @@ fn plan_codex_toml_edit(
             return Ok(None);
         }
         let mut removed_containers = Vec::new();
-        if servers_tbl.is_empty() && ledger.container_created_by_us(&target.real_path, "mcp_servers")
+        if servers_tbl.is_empty()
+            && ledger.container_created_by_us(&target.real_path, "mcp_servers")
         {
             doc.remove("mcp_servers");
             removed_containers.push("mcp_servers".to_string());
@@ -3516,18 +3512,14 @@ fn apply_edits_locked(state_dir: &Path, edits: &[PlannedEdit]) -> Result<ApplyRe
                             orig_bytes,
                             disk_perms[rev_idx].clone(),
                         ) {
-                            rollback_failures.push(format!(
-                                "{}: {rb_err}",
-                                prev_edit.real_path.display()
-                            ));
+                            rollback_failures
+                                .push(format!("{}: {rb_err}", prev_edit.real_path.display()));
                         }
                     } else if let Err(rb_err) = std::fs::remove_file(&prev_edit.real_path)
                         && rb_err.kind() != std::io::ErrorKind::NotFound
                     {
-                        rollback_failures.push(format!(
-                            "{}: {rb_err}",
-                            prev_edit.real_path.display()
-                        ));
+                        rollback_failures
+                            .push(format!("{}: {rb_err}", prev_edit.real_path.display()));
                     }
                 }
                 if rollback_failures.is_empty() {
@@ -3728,8 +3720,9 @@ pub fn rollback_transaction(state_dir: &Path, tx_id: &str) -> Result<RollbackRes
             RollbackStep::Delete { entry } => {
                 let real_path = PathBuf::from(&entry.real_path);
                 if real_path.exists() {
-                    std::fs::remove_file(&real_path)
-                        .map_err(|e| CliError::Io(format!("remove {}: {e}", real_path.display())))?;
+                    std::fs::remove_file(&real_path).map_err(|e| {
+                        CliError::Io(format!("remove {}: {e}", real_path.display()))
+                    })?;
                     deleted_paths.push(entry.path.clone());
                 }
             }
@@ -3750,7 +3743,12 @@ pub fn rollback_transaction(state_dir: &Path, tx_id: &str) -> Result<RollbackRes
         } else {
             ledger.created_containers.insert(
                 key,
-                entry.ledger_before.prev_containers.iter().cloned().collect(),
+                entry
+                    .ledger_before
+                    .prev_containers
+                    .iter()
+                    .cloned()
+                    .collect(),
             );
         }
         if !entry.ledger_before.harness.is_empty() {
@@ -4590,15 +4588,15 @@ fn check_agy_hooks(
                 ));
                 return;
             }
-            let pretool_wildcard = set
-                .get("PreToolUse")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter().any(|group| {
-                        is_wildcard_pretool_matcher(group)
-                            && is_agentchat_hook_entry(group, "agy")
-                    })
-                });
+            let pretool_wildcard =
+                set.get("PreToolUse")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|group| {
+                            is_wildcard_pretool_matcher(group)
+                                && is_agentchat_hook_entry(group, "agy")
+                        })
+                    });
             if !pretool_wildcard {
                 checks.push(CoherenceCheck::fail(
                     "agy",
@@ -6006,11 +6004,14 @@ mod tests {
 
         let checks = check_client_configs(&ctx);
         assert!(
-            checks.iter().any(|c| c.code == "pretool_matcher_narrow" && !c.ok),
+            checks
+                .iter()
+                .any(|c| c.code == "pretool_matcher_narrow" && !c.ok),
             "expected pretool_matcher_narrow failure: {checks:?}"
         );
 
-        let edits = plan_edits(&ctx, ClientHarness::Claude, &ClientSetupOptions::default()).unwrap();
+        let edits =
+            plan_edits(&ctx, ClientHarness::Claude, &ClientSetupOptions::default()).unwrap();
         let hook_edit = edits
             .iter()
             .find(|e| e.path.ends_with("settings.json"))
@@ -6050,16 +6051,28 @@ mod tests {
         let (plan_doc, edits) =
             plan_clients_delta(&ctx, &["claude".to_string()], &[], false, false).unwrap();
         let plan_json = serde_json::to_string_pretty(&plan_doc).unwrap();
-        assert!(!plan_json.contains(secret), "owned secret leaked in plan: {plan_json}");
+        assert!(
+            !plan_json.contains(secret),
+            "owned secret leaked in plan: {plan_json}"
+        );
         for e in &edits {
             let dbg = format!("{e:?}");
             assert!(!dbg.contains(secret), "owned secret leaked in Debug: {dbg}");
         }
 
         // CM-18: structured hook parser rejects chained commands and non-agentchat wrappers.
-        assert!(is_agentchat_hook_command("/opt/bin/agentchat hook claude PreToolUse", "claude"));
-        assert!(is_agentchat_hook_command("'/opt/my dir/agentchat' hook codex Stop", "codex"));
-        assert!(!is_agentchat_hook_command("echo 'agentchat hook claude PreToolUse'", "claude"));
+        assert!(is_agentchat_hook_command(
+            "/opt/bin/agentchat hook claude PreToolUse",
+            "claude"
+        ));
+        assert!(is_agentchat_hook_command(
+            "'/opt/my dir/agentchat' hook codex Stop",
+            "codex"
+        ));
+        assert!(!is_agentchat_hook_command(
+            "echo 'agentchat hook claude PreToolUse'",
+            "claude"
+        ));
         assert!(!is_agentchat_hook_command(
             "/opt/bin/agentchat hook claude PreToolUse && rm -rf /tmp/x",
             "claude"
@@ -6089,7 +6102,11 @@ mod tests {
         std::fs::write(&claude_mcp, "{\n  \"human\": \"edit\"\n}\n").unwrap();
         let err = rollback_transaction(&ctx.state_dir, &applied.tx_id).unwrap_err();
         assert!(err.to_string().contains("modified after the transaction"));
-        assert!(std::fs::read_to_string(&claude_mcp).unwrap().contains("human"));
+        assert!(
+            std::fs::read_to_string(&claude_mcp)
+                .unwrap()
+                .contains("human")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6109,7 +6126,10 @@ mod tests {
             ..ClientSetupOptions::default()
         };
         let edits = plan_edits(&ctx, ClientHarness::Codex, &remove_opts).unwrap();
-        let toml_edit = edits.iter().find(|e| e.path.ends_with("config.toml")).unwrap();
+        let toml_edit = edits
+            .iter()
+            .find(|e| e.path.ends_with("config.toml"))
+            .unwrap();
         assert!(
             toml_edit.after.contains("[mcp_servers]"),
             "user-owned [mcp_servers] table was pruned: {}",

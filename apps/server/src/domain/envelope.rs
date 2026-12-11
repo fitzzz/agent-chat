@@ -160,6 +160,9 @@ mod tests {
         while serde_json::to_string(&over_cap).unwrap().len() <= MAX_ENVELOPE_BYTES {
             over_cap.ct.0.push(0);
         }
-        assert_eq!(serialize_and_check_size(&over_cap), Err(ReasonCode::TooLarge));
+        assert_eq!(
+            serialize_and_check_size(&over_cap),
+            Err(ReasonCode::TooLarge)
+        );
     }
 }

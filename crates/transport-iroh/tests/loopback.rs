@@ -384,17 +384,28 @@ async fn key_rotation_revokes_old_key_and_revoke_works_after_candidate_removal()
     let bob_pk = bob.transport_public_key();
 
     bob.allow_peer(&alice_addr, &old_pk).await.unwrap();
-    bob.update_peer_candidates(&alice_addr, Some(&old_pk), &[loopback_candidate(&alice_old)])
-        .await
-        .unwrap();
+    bob.update_peer_candidates(
+        &alice_addr,
+        Some(&old_pk),
+        &[loopback_candidate(&alice_old)],
+    )
+    .await
+    .unwrap();
     assert!(bob_allow.contains(&old_pk));
 
     // Rotate Alice to new_pk: old_pk must be revoked immediately from Bob's allowlist!
     bob.allow_peer(&alice_addr, &new_pk).await.unwrap();
-    bob.update_peer_candidates(&alice_addr, Some(&new_pk), &[loopback_candidate(&alice_new)])
-        .await
-        .unwrap();
-    assert!(!bob_allow.contains(&old_pk), "rotated-out key must be revoked");
+    bob.update_peer_candidates(
+        &alice_addr,
+        Some(&new_pk),
+        &[loopback_candidate(&alice_new)],
+    )
+    .await
+    .unwrap();
+    assert!(
+        !bob_allow.contains(&old_pk),
+        "rotated-out key must be revoked"
+    );
     assert!(bob_allow.contains(&new_pk));
 
     // Confirm alice_old is rejected at handshake.
@@ -534,7 +545,10 @@ fn rank_and_cap_candidates_enforces_server_limit_and_prefers_lan_private_address
     addrs.push(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 1), 41641))); // duplicate
 
     let capped = agentchat_transport_iroh::rank_and_cap_candidates(addrs);
-    assert_eq!(capped.len(), agentchat_transport_iroh::MAX_DIRECT_CANDIDATES);
+    assert_eq!(
+        capped.len(),
+        agentchat_transport_iroh::MAX_DIRECT_CANDIDATES
+    );
     assert!(capped.iter().all(|c| c.starts_with("192.168.1.")));
     assert!(!capped.iter().any(|c| c.starts_with("0.0.0.0")));
     assert!(!capped.iter().any(|c| c.starts_with("127.0.0.1")));

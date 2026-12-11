@@ -34,7 +34,11 @@ fn require_nonempty(field: &str, value: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn require_token(field: &str, value: &str, extra_ok: impl Fn(char) -> bool) -> Result<(), Box<dyn Error>> {
+fn require_token(
+    field: &str,
+    value: &str,
+    extra_ok: impl Fn(char) -> bool,
+) -> Result<(), Box<dyn Error>> {
     require_nonempty(field, value)?;
     if !value
         .chars()
@@ -49,7 +53,9 @@ fn validate(cfg: &BrandConfig) -> Result<(), Box<dyn Error>> {
     require_nonempty("product_name", &cfg.product_name)?;
     require_nonempty("display_name", &cfg.display_name)?;
     require_token("slug", &cfg.slug, |c| c == '-' || c == '_')?;
-    require_token("url_scheme", &cfg.url_scheme, |c| matches!(c, '+' | '-' | '.'))?;
+    require_token("url_scheme", &cfg.url_scheme, |c| {
+        matches!(c, '+' | '-' | '.')
+    })?;
     if !cfg
         .url_scheme
         .chars()

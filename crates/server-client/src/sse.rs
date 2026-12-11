@@ -28,10 +28,7 @@ impl SseParser {
                 let end = self.buf.len() - 1;
                 if end > self.max_event_bytes {
                     self.buf.clear();
-                    return Err(format!(
-                        "SSE event exceeds {} bytes",
-                        self.max_event_bytes
-                    ));
+                    return Err(format!("SSE event exceeds {} bytes", self.max_event_bytes));
                 }
                 let text = String::from_utf8_lossy(&self.buf[..end]);
                 let mut data: Option<String> = None;
@@ -66,10 +63,7 @@ impl SseParser {
             };
             if self.buf.len() >= max_buffered {
                 self.buf.clear();
-                return Err(format!(
-                    "SSE event exceeds {} bytes",
-                    self.max_event_bytes
-                ));
+                return Err(format!("SSE event exceeds {} bytes", self.max_event_bytes));
             }
             self.buf.push(b);
         }
@@ -113,7 +107,9 @@ mod tests {
 
         // Multiple individually valid events whose combined chunk size exceeds max_event_bytes pass.
         let mut p = SseParser::new(10);
-        let out = p.push(b"data: 1234\n\ndata: 5678\n\ndata: abcd\n\n").unwrap();
+        let out = p
+            .push(b"data: 1234\n\ndata: 5678\n\ndata: abcd\n\n")
+            .unwrap();
         assert_eq!(out, vec!["1234", "5678", "abcd"]);
     }
 }

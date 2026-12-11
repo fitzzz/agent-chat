@@ -214,11 +214,8 @@ pub(crate) async fn apply_account_action_policy_in_tx(
     allow: bool,
 ) -> laravel::Result<()> {
     users::set_allow_own_computer_actions(user_id, allow).await?;
-    settings::expire_pending_account_requests(
-        user_id,
-        SettingRequestKind::EnableOwnComputerActions,
-    )
-    .await
+    settings::expire_pending_account_requests(user_id, SettingRequestKind::EnableOwnComputerActions)
+        .await
 }
 
 /// Writes the account-wide flag, supersedes any pending `EnableOwnComputerActions` request on

@@ -1,11 +1,12 @@
 //! Wires the frozen WP-0 adapter factories into `DaemonParts` and runs the engine.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use agentchat_answering::{
     AnsweringConfig, ApiWorker, EmptyRepoReader, FsRepoReader, HttpModelClient, ModelEndpoint,
-    ModelFlavor, TrackedFiles, default_answerers, default_scanner,
+    ModelFlavor, SharedScanner, TrackedFiles, collect_workspace_dotenv_secrets,
+    default_answerers_with_shared_scanner, default_scanner,
 };
 use agentchat_brand::Brand;
 use agentchat_connector_api::{ConnectorEnv, ConnectorFactory};
@@ -289,6 +290,7 @@ fn parse_model_profile(text: &str) -> Option<ModelEndpoint> {
 /// `SecretStore` profile), falling back cleanly to [`UnconfiguredRuntime`] when none is set.
 pub async fn build_worker_runtime(
     secrets: &dyn SecretStore,
+    shared_scanner: SharedScanner,
 ) -> (Arc<dyn WorkerRuntime>, Option<NamedSecret>) {
     let env_endpoint = || -> Option<ModelEndpoint> {
         let base_url = std::env::var("AGENTCHAT_MODEL_URL").ok()?;
@@ -346,7 +348,10 @@ pub async fn build_worker_runtime(
         .map(|k| NamedSecret::new("model:api_key", k.as_bytes().to_vec()));
     match HttpModelClient::new(endpoint) {
         Ok(client) => (
-            Arc::new(ApiWorker::new(Arc::new(client), default_scanner())),
+            Arc::new(ApiWorker::with_shared_scanner(
+                Arc::new(client),
+                shared_scanner,
+            )),
             secret,
         ),
         Err(err) => {
@@ -410,9 +415,7 @@ fn acquire_instance_lock(state_dir: &Path) -> Result<std::fs::File, String> {
             "another agentchatd instance is already running for {}",
             state_dir.display()
         )),
-        Err(std::fs::TryLockError::Error(e)) => {
-            Err(format!("lock {}: {e}", lock_path.display()))
-        }
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("lock {}: {e}", lock_path.display())),
     }
 }
 
@@ -422,6 +425,7 @@ pub struct ComposedDaemon {
     pub direct_link: Option<Arc<IrohLink>>,
     pub configured_server_url: Option<String>,
     pub local_secrets: Vec<NamedSecret>,
+    pub shared_scanner: SharedScanner,
     _instance_lock: std::fs::File,
 }
 
@@ -483,9 +487,12 @@ pub async fn compose(
     };
     let configured_server_url = explicit_server_url.or(saved_server_url);
 
-    let saved_device_id = LocalIdentity::load_enrolled_device(platform.secrets.as_ref())
-        .await
-        .map_err(|e| format!("load enrolled device: {e}"))?;
+    let saved_device_id = LocalIdentity::load_enrolled_device_for_server(
+        platform.secrets.as_ref(),
+        configured_server_url.as_deref(),
+    )
+    .await
+    .map_err(|e| format!("load enrolled device: {e}"))?;
     let saved_bearer = platform
         .secrets
         .get(BEARER_TOKEN_KEY)
@@ -523,9 +530,7 @@ pub async fn compose(
         allow_insecure_http: effective_insecure_http,
     })
     .map_err(|e| format!("server client: {e}"))?;
-    if !server_origin_changed
-        && let (Some(device), Some(token)) = (saved_device_id, saved_bearer)
-    {
+    if !server_origin_changed && let (Some(device), Some(token)) = (saved_device_id, saved_bearer) {
         server.set_credentials_str(device, token);
     }
     server.set_relay_prover(Arc::new(DeviceSecret::from_bytes(device_secret)));
@@ -559,14 +564,17 @@ pub async fn compose(
     };
     // No compat-feed signing keys are trusted until a signed release pins them (Law L8).
     let endpoints = Arc::new(ConnectorHost::new(env, connector_factories(), Vec::new()));
-    let (worker_runtime, model_secret) = build_worker_runtime(platform.secrets.as_ref()).await;
+    let shared_scanner: SharedScanner = Arc::new(RwLock::new(default_scanner()));
+    let (worker_runtime, model_secret) =
+        build_worker_runtime(platform.secrets.as_ref(), Arc::clone(&shared_scanner)).await;
     if let Some(secret) = model_secret {
         extra_secrets.push(secret);
     }
-    let answerers = default_answerers(
+    let answerers = default_answerers_with_shared_scanner(
         AnsweringConfig::default(),
         worker_runtime,
         Arc::clone(&platform.sandbox),
+        Arc::clone(&shared_scanner),
     );
     let local_secrets = collect_local_secrets(extra_secrets);
 
@@ -584,6 +592,7 @@ pub async fn compose(
         direct_link,
         configured_server_url,
         local_secrets,
+        shared_scanner,
         _instance_lock: instance_lock,
     })
 }
@@ -635,6 +644,13 @@ pub async fn run(
             platform_select::write_private_file(path, contents).map_err(|e| e.to_string())
         })),
         local_secrets: composed.local_secrets,
+        shared_scanner: Some(composed.shared_scanner),
+        workspace_secret_collector: Some(Arc::new(|root| {
+            collect_workspace_dotenv_secrets(root)
+                .into_iter()
+                .map(|(label, value)| NamedSecret::new(label, value))
+                .collect()
+        })),
         ..DaemonConfig::default()
     };
     let direct_link = composed.direct_link;

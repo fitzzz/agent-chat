@@ -90,18 +90,20 @@ impl<'de> Deserialize<'de> for SessionActionPolicyPayload {
             to: Option<Value>,
         }
         let raw = Raw::deserialize(deserializer)?;
-        let parse_val =
-            |v: Value| -> Result<Option<agentchat_protocol::ActionPolicy>, D::Error> {
-                if v.is_null() {
-                    Ok(None)
-                } else {
-                    serde_json::from_value(v)
-                        .map(Some)
-                        .map_err(serde::de::Error::custom)
-                }
-            };
+        let parse_val = |v: Value| -> Result<Option<agentchat_protocol::ActionPolicy>, D::Error> {
+            if v.is_null() {
+                Ok(None)
+            } else {
+                serde_json::from_value(v)
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        };
         let mut resolved: Option<Option<agentchat_protocol::ActionPolicy>> = None;
-        for candidate in [raw.action_policy, raw.policy, raw.to].into_iter().flatten() {
+        for candidate in [raw.action_policy, raw.policy, raw.to]
+            .into_iter()
+            .flatten()
+        {
             let parsed = parse_val(candidate)?;
             if let Some(prev) = resolved {
                 if prev != parsed {
@@ -244,12 +246,8 @@ impl Engine {
         let session = self
             .validate_set_mode(caller, session_id, mode, origin)
             .await?;
-        self.apply_set_mode_local(
-            &session,
-            mode,
-            origin == ChangeOrigin::Local,
-        )
-        .await
+        self.apply_set_mode_local(&session, mode, origin == ChangeOrigin::Local)
+            .await
     }
 
     async fn validate_set_mode(
@@ -514,8 +512,7 @@ impl Engine {
                         applied += 1;
                     }
                     if server_action_policy != local.action_policy
-                        && !self
-                            .is_session_action_policy_widening(&local, server_action_policy)
+                        && !self.is_session_action_policy_widening(&local, server_action_policy)
                         && self
                             .set_session_action_policy(
                                 &system,
@@ -1114,9 +1111,7 @@ impl Engine {
             .and_then(canonical_origin);
         let new_origin = canonical_origin(&normalized);
         let origin_changed = prev_origin != new_origin
-            || (self.is_enrolled()
-                && enrolled_origin.is_some()
-                && enrolled_origin != new_origin)
+            || (self.is_enrolled() && enrolled_origin.is_some() && enrolled_origin != new_origin)
             || (self.is_enrolled() && prev_origin.is_none());
 
         // Cancel any in-flight login poll and serialize against poll_login commits.
@@ -1267,11 +1262,22 @@ impl Engine {
         login_server: Option<String>,
     ) {
         use agentchat_server_contract::{DeviceLoginPollRequest, DeviceLoginPollResponse};
+        let mut current_interval_s = interval_s.max(1);
+        let max_total = std::time::Duration::from_secs(
+            current_interval_s.saturating_mul(attempts.max(1)).max(1),
+        );
+        let deadline = tokio::time::Instant::now() + max_total;
         for _ in 0..attempts.max(1) {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = std::time::Duration::from_secs(current_interval_s)
+                .min(deadline.saturating_duration_since(now));
             tokio::select! {
                 () = self.inner.shutdown.cancelled() => return,
                 () = cancel.cancelled() => return,
-                () = tokio::time::sleep(std::time::Duration::from_secs(interval_s)) => {}
+                () = tokio::time::sleep(wait) => {}
             }
             if self.inner.shutdown.is_cancelled()
                 || cancel.is_cancelled()
@@ -1282,7 +1288,7 @@ impl Engine {
             let resp = self
                 .inner
                 .directory
-                .poll_device_login(&DeviceLoginPollRequest {
+                .poll_device_login_hinted(&DeviceLoginPollRequest {
                     device_code: device_code.clone(),
                 })
                 .await;
@@ -1290,8 +1296,13 @@ impl Engine {
                 return;
             }
             match resp {
-                Ok(DeviceLoginPollResponse::Pending) | Err(_) => {}
-                Ok(DeviceLoginPollResponse::Expired | DeviceLoginPollResponse::Denied) => {
+                Ok((DeviceLoginPollResponse::Pending, hint_s)) => {
+                    if let Some(next_s) = hint_s {
+                        current_interval_s = current_interval_s.max(u64::from(next_s)).clamp(1, 60);
+                    }
+                }
+                Err(_) => {}
+                Ok((DeviceLoginPollResponse::Expired | DeviceLoginPollResponse::Denied, _)) => {
                     self.inner
                         .views
                         .emit(&DomainEvent::SetupUpdated(SetupView::EnterServer {
@@ -1300,13 +1311,16 @@ impl Engine {
                         }));
                     return;
                 }
-                Ok(DeviceLoginPollResponse::Approved {
-                    participant,
-                    device,
-                    display_name,
-                    bearer_token,
-                    ..
-                }) => {
+                Ok((
+                    DeviceLoginPollResponse::Approved {
+                        participant,
+                        device,
+                        display_name,
+                        bearer_token,
+                        ..
+                    },
+                    _,
+                )) => {
                     // Serialize credential commit against concurrent sign_out / set_server.
                     let _auth = self.inner.auth_lock.lock().await;
                     if self.inner.shutdown.is_cancelled()
@@ -1414,8 +1428,10 @@ impl Engine {
             st.login_generation = st.login_generation.wrapping_add(1);
         }
         let _auth = self.inner.auth_lock.lock().await;
-        // 2. Clear ServerClient in-memory bearer credentials & disconnect/reset live relay session.
+        // 2. Clear ServerClient in-memory bearer credentials, disconnect/reset live relay
+        //    session, and revoke all admitted LAN peers/connections (TC-13).
         self.inner.directory.clear_credentials().await?;
+        let _ = self.inner.link.revoke_all_peers().await;
         // 3. Delete persisted bearer token (propagate non-NotFound errors).
         match self
             .inner

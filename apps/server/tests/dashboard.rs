@@ -898,10 +898,26 @@ async fn flash_status_password_bounds_composite_connectors_and_linking_correlati
         .assert_session_has("status", "Password updated.");
 
     // 3. users::create enforces valid email and dispatches login by identifier syntax (SV-67).
-    assert!(app::store::users::create("bob", "Bob", "alice", PASSWORD).await.is_err());
-    assert!(app::store::users::create("bob", "Bob", "", PASSWORD).await.is_err());
-    assert!(app::store::users::create(".", "Dot", "dot@example.com", PASSWORD).await.is_err());
-    assert!(app::store::users::create("..", "DotDot", "dotdot@example.com", PASSWORD).await.is_err());
+    assert!(
+        app::store::users::create("bob", "Bob", "alice", PASSWORD)
+            .await
+            .is_err()
+    );
+    assert!(
+        app::store::users::create("bob", "Bob", "", PASSWORD)
+            .await
+            .is_err()
+    );
+    assert!(
+        app::store::users::create(".", "Dot", "dot@example.com", PASSWORD)
+            .await
+            .is_err()
+    );
+    assert!(
+        app::store::users::create("..", "DotDot", "dotdot@example.com", PASSWORD)
+            .await
+            .is_err()
+    );
 
     // 4. Connector catalog matches composite `"Codex in Herdr"` labels (SV-49).
     let (mut body, _) = support::share_request(&alice_dev, &ShareOptions::default(), 71);
@@ -915,8 +931,12 @@ async fn flash_status_password_bounds_composite_connectors_and_linking_correlati
     devices_page.assert_ok().assert_inertia().satisfies(
         "connectors",
         |connectors: Vec<serde_json::Value>| {
-            connectors.iter().any(|c| c["id"] == "codex" && c["enabled"] == true)
-                && connectors.iter().any(|c| c["id"] == "herdr" && c["enabled"] == true)
+            connectors
+                .iter()
+                .any(|c| c["id"] == "codex" && c["enabled"] == true)
+                && connectors
+                    .iter()
+                    .any(|c| c["id"] == "herdr" && c["enabled"] == true)
         },
     );
 

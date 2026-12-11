@@ -611,10 +611,7 @@ impl ServerClient {
                 .auth
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            let device_changed = auth
-                .device
-                .as_ref()
-                .is_some_and(|prev| prev != &device);
+            let device_changed = auth.device.as_ref().is_some_and(|prev| prev != &device);
             let changed = auth.device.as_ref() != Some(&device)
                 || auth.token.as_deref().map(String::as_str) != Some(bearer_token.as_str());
             auth.device = Some(device);
@@ -892,7 +889,9 @@ impl Directory for ServerClient {
     ) -> Result<(DeviceLoginPollResponse, Option<u32>), DirectoryError> {
         match self.poll_device_login_raw(req).await? {
             PollLoginOutcome::Response(resp) => Ok((resp, None)),
-            PollLoginOutcome::SlowDown(hint) => Ok((DeviceLoginPollResponse::Pending, Some(hint.unwrap_or(5)))),
+            PollLoginOutcome::SlowDown(hint) => {
+                Ok((DeviceLoginPollResponse::Pending, Some(hint.unwrap_or(5))))
+            }
         }
     }
 
@@ -1229,26 +1228,29 @@ impl Link for ServerClient {
         self.start_relay();
         let holder = Arc::clone(&self.inner.core.relay.incoming_rx);
         let core = Arc::clone(&self.inner.core);
-        Box::pin(stream::unfold((holder, core), |(holder, core)| async move {
-            loop {
-                let item = {
-                    let mut guard = holder.lock().await;
-                    match guard.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => None,
-                    }
-                };
-                match item {
-                    Some((gen_id, msg)) => {
-                        if gen_id == core.relay.mailbox_generation() {
-                            return Some((msg, (holder, core)));
+        Box::pin(stream::unfold(
+            (holder, core),
+            |(holder, core)| async move {
+                loop {
+                    let item = {
+                        let mut guard = holder.lock().await;
+                        match guard.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => None,
                         }
-                        // Drop stale-generation item queued before a server/device reset.
+                    };
+                    match item {
+                        Some((gen_id, msg)) => {
+                            if gen_id == core.relay.mailbox_generation() {
+                                return Some((msg, (holder, core)));
+                            }
+                            // Drop stale-generation item queued before a server/device reset.
+                        }
+                        None => return None,
                     }
-                    None => return None,
                 }
-            }
-        }))
+            },
+        ))
     }
 
     async fn ack(&self, token: AckToken) -> Result<(), LinkError> {

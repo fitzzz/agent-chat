@@ -102,9 +102,7 @@ async fn bearer_tokens_and_device_login_are_refused_over_plain_http(app: Applica
         .header("x-forwarded-for", "198.51.100.7")
         .json(support::login_request("laptop", &keys.public_keys()))
         .await;
-    start
-        .assert_ok()
-        .assert_header("cache-control", "no-store");
+    start.assert_ok().assert_header("cache-control", "no-store");
     let start_json = start.json();
     let device_code = start_json["device_code"].as_str().unwrap().to_owned();
     let user_code = start_json["user_code"].as_str().unwrap().to_owned();
@@ -113,7 +111,11 @@ async fn bearer_tokens_and_device_login_are_refused_over_plain_http(app: Applica
         .await
         .unwrap()
         .unwrap();
-    assert!(app::store::logins::decide(login.id, alice.id, true).await.unwrap());
+    assert!(
+        app::store::logins::decide(login.id, alice.id, true)
+            .await
+            .unwrap()
+    );
 
     // Plain HTTP poll of an approved code MUST be refused (403) and MUST NOT consume the code!
     app.post("/api/v1/device-login/token")

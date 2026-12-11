@@ -781,9 +781,17 @@ mod tests {
             "beta regression",
         )
         .unwrap();
-        assert!(pre_entry.version_req.matches(&"2.5.0-beta.1".parse().unwrap()));
+        assert!(
+            pre_entry
+                .version_req
+                .matches(&"2.5.0-beta.1".parse().unwrap())
+        );
         assert!(!pre_entry.version_req.matches(&"2.5.0".parse().unwrap()));
-        assert!(!pre_entry.version_req.matches(&"2.5.0-beta.2".parse().unwrap()));
+        assert!(
+            !pre_entry
+                .version_req
+                .matches(&"2.5.0-beta.2".parse().unwrap())
+        );
     }
 
     #[test]

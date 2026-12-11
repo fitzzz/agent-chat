@@ -78,7 +78,10 @@ pub struct Hub {
     namespace: String,
     #[cfg_attr(
         not(any(feature = "redis", test)),
-        allow(dead_code, reason = "instance_id is used for redis fan-in deduplication")
+        allow(
+            dead_code,
+            reason = "instance_id is used for redis fan-in deduplication"
+        )
     )]
     instance_id: String,
 }

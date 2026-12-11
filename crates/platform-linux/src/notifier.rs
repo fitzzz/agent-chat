@@ -248,13 +248,12 @@ impl Notifier for FreedesktopNotifier {
             .receive_notification_closed()
             .await
             .map_err(|e| dbus_err("subscribe NotificationClosed", &e))?;
-        let mut owner_changed = if let Ok(dbus_proxy) =
-            zbus::fdo::DBusProxy::new(proxy.inner().connection()).await
-        {
-            dbus_proxy.receive_name_owner_changed().await.ok()
-        } else {
-            None
-        };
+        let mut owner_changed =
+            if let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(proxy.inner().connection()).await {
+                dbus_proxy.receive_name_owner_changed().await.ok()
+            } else {
+                None
+            };
         let ids = Arc::clone(&self.ids);
         let task = tokio::spawn(async move {
             loop {

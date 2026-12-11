@@ -584,9 +584,7 @@ impl RemovalStats {
         self.controls_stripped = self
             .controls_stripped
             .saturating_add(other.controls_stripped);
-        self.escapes_stripped = self
-            .escapes_stripped
-            .saturating_add(other.escapes_stripped);
+        self.escapes_stripped = self.escapes_stripped.saturating_add(other.escapes_stripped);
         self.bidi_stripped = self.bidi_stripped.saturating_add(other.bidi_stripped);
         self.zero_width_stripped = self
             .zero_width_stripped
@@ -1094,7 +1092,10 @@ fn collect_ref_strings(r: &ContentRef, out: &mut Vec<String>) {
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "internal helper threading policy state")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper threading policy state"
+)]
 fn hold(
     mut ev: Eval,
     stage: Stage,

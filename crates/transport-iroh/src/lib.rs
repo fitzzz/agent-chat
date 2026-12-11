@@ -387,11 +387,7 @@ pub fn rank_and_cap_candidates(addrs: impl IntoIterator<Item = SocketAddr>) -> V
             IpAddr::V4(v4) if v4.is_private() => 0,
             IpAddr::V6(v6) if (v6.segments()[0] & 0xfe00) == 0xfc00 => 1, // ULA fc00::/7
             IpAddr::V4(v4) if !v4.is_link_local() && !v4.is_loopback() => 2,
-            IpAddr::V6(v6)
-                if (v6.segments()[0] & 0xffc0) != 0xfe80 && !v6.is_loopback() =>
-            {
-                3
-            }
+            IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) != 0xfe80 && !v6.is_loopback() => 3,
             IpAddr::V4(v4) if v4.is_link_local() => 4,
             IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => 5,
             IpAddr::V4(_) => 6,
@@ -738,31 +734,34 @@ impl Link for IrohLink {
     fn incoming(&self) -> BoxStream<'static, Incoming> {
         let holder = Arc::clone(&self.incoming_rx);
         let shared = Arc::clone(&self.shared);
-        Box::pin(stream::unfold((holder, shared), |(holder, shared)| async move {
-            loop {
-                let item = {
-                    let mut guard = holder.lock().await;
-                    match guard.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => None,
-                    }
-                };
-                match item {
-                    Some(msg) => {
-                        let still_waiting = shared
-                            .pending_acks
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .contains_key(&msg.ack.cursor);
-                        if still_waiting {
-                            return Some((msg, (holder, shared)));
+        Box::pin(stream::unfold(
+            (holder, shared),
+            |(holder, shared)| async move {
+                loop {
+                    let item = {
+                        let mut guard = holder.lock().await;
+                        match guard.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => None,
                         }
-                        // Stream already timed out and reset before being dequeued; drop stale item.
+                    };
+                    match item {
+                        Some(msg) => {
+                            let still_waiting = shared
+                                .pending_acks
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .contains_key(&msg.ack.cursor);
+                            if still_waiting {
+                                return Some((msg, (holder, shared)));
+                            }
+                            // Stream already timed out and reset before being dequeued; drop stale item.
+                        }
+                        None => return None,
                     }
-                    None => return None,
                 }
-            }
-        }))
+            },
+        ))
     }
 
     async fn ack(&self, token: AckToken) -> Result<(), LinkError> {
@@ -882,8 +881,7 @@ impl Link for IrohLink {
         self.shared.allowlist.clear();
         for key in keys {
             self.shared.lookup.remove_endpoint_info(key);
-            self.shared
-                .close_connections_for_key(key, b"signed out");
+            self.shared.close_connections_for_key(key, b"signed out");
         }
         // Also close any remaining pooled/active connections that were admitted directly via PeerAllowlist.
         let extra_pool: Vec<Connection> = self

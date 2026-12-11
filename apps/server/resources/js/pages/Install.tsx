@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Layout } from '../components/Layout';
 import { DownloadIcon } from '../components/Icons';
 import { downloadOsLabel } from '../shared';
@@ -6,30 +6,57 @@ import type { InstallCommand, InstallPage } from '../types/contracts';
 
 export default function Install(props: InstallPage) {
   const [selectedOs, setSelectedOs] = useState<string>(props.install_commands[0]?.os ?? 'linux');
-  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copiedOs, setCopiedOs] = useState<string | null>(null);
   const [copiedServer, setCopiedServer] = useState(false);
+  const cmdTimerRef = useRef<number | null>(null);
+  const serverTimerRef = useRef<number | null>(null);
+  const cmdSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (cmdTimerRef.current !== null) window.clearTimeout(cmdTimerRef.current);
+      if (serverTimerRef.current !== null) window.clearTimeout(serverTimerRef.current);
+    };
+  }, []);
 
   const selectedCommand: InstallCommand | undefined =
     props.install_commands.find((c) => c.os === selectedOs) ?? props.install_commands[0];
 
   const selectAndCopy = async (command: InstallCommand) => {
     setSelectedOs(command.os);
+    const seq = ++cmdSeqRef.current;
+    if (cmdTimerRef.current !== null) {
+      window.clearTimeout(cmdTimerRef.current);
+      cmdTimerRef.current = null;
+    }
+    setCopiedOs(null);
     try {
       await navigator.clipboard.writeText(command.command);
-      setCopiedCmd(true);
-      window.setTimeout(() => setCopiedCmd(false), 1800);
+      if (cmdSeqRef.current !== seq) return;
+      setCopiedOs(command.os);
+      cmdTimerRef.current = window.setTimeout(() => {
+        setCopiedOs((cur) => (cur === command.os ? null : cur));
+        cmdTimerRef.current = null;
+      }, 1800);
     } catch {
-      // Clipboard unavailable.
+      if (cmdSeqRef.current === seq) setCopiedOs(null);
     }
   };
 
   const copyServer = async () => {
+    if (serverTimerRef.current !== null) {
+      window.clearTimeout(serverTimerRef.current);
+      serverTimerRef.current = null;
+    }
     try {
       await navigator.clipboard.writeText(props.server_url);
       setCopiedServer(true);
-      window.setTimeout(() => setCopiedServer(false), 1800);
+      serverTimerRef.current = window.setTimeout(() => {
+        setCopiedServer(false);
+        serverTimerRef.current = null;
+      }, 1800);
     } catch {
-      // Clipboard unavailable.
+      setCopiedServer(false);
     }
   };
 
@@ -73,7 +100,7 @@ export default function Install(props: InstallPage) {
                   className="btn small secondary"
                   onClick={() => selectAndCopy(selectedCommand)}
                 >
-                  {copiedCmd ? 'Copied' : 'Copy command'}
+                  {copiedOs === selectedCommand.os ? 'Copied' : 'Copy command'}
                 </button>
               </div>
               <div className="command-code">{selectedCommand.command}</div>

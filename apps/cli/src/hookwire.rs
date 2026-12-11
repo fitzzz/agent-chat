@@ -433,9 +433,9 @@ pub fn marker_denies(
             let restrict_reads = marker.capability == ConfineCapability::ReadOnly
                 || read_scope == ReadScope::WorkspaceOnly;
             let path_ok = if is_read {
-                tool_paths(tool_input)
-                    .iter()
-                    .all(|p| offline_read_allowed(p, cwd.as_deref(), &effective_roots, restrict_reads))
+                tool_paths(tool_input).iter().all(|p| {
+                    offline_read_allowed(p, cwd.as_deref(), &effective_roots, restrict_reads)
+                })
             } else {
                 tool_paths(tool_input)
                     .iter()
@@ -688,10 +688,8 @@ mod tests {
 
     #[test]
     fn offline_markers_block_symlink_escapes_and_oversized_or_non_regular_markers() {
-        let base = std::env::temp_dir().join(format!(
-            "agentchat-hookwire-sec-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("agentchat-hookwire-sec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let marker_dir = base.join("confine");
         let repo = base.join("repo");

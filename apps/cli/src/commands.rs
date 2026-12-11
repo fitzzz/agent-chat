@@ -268,7 +268,11 @@ pub async fn share(
         )
         .await
         .map_err(daemon)?;
-    println!("Shared {} ({}).", result.session, copy::mode_label(result.mode));
+    println!(
+        "Shared {} ({}).",
+        result.session,
+        copy::mode_label(result.mode)
+    );
     println!("Send this link to your teammate:\n  {}", result.share_url);
     if !result.wakes_by_itself {
         println!("This session can't be woken automatically; answers arrive when you're back.");
@@ -357,7 +361,8 @@ pub async fn open_link(target: &Target, raw: &str, notify_desktop: bool) -> Resu
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or("the share link was rejected or expired");
-                    let err = CliError::Daemon(format!("could not connect to share link: {reason}"));
+                    let err =
+                        CliError::Daemon(format!("could not connect to share link: {reason}"));
                     if notify_desktop {
                         send_desktop_toast("Could not open share link", &err.to_string(), true);
                     }
@@ -368,7 +373,9 @@ pub async fn open_link(target: &Target, raw: &str, notify_desktop: bool) -> Resu
                         (Some(title), Some(owner)) => format!(
                             "Joined \"{title}\" from {owner}. Your local agents can message it now."
                         ),
-                        _ => "Share link accepted. Your local agents can message it now.".to_string(),
+                        _ => {
+                            "Share link accepted. Your local agents can message it now.".to_string()
+                        }
                     };
                     println!("{msg}");
                     if notify_desktop {
@@ -3377,7 +3384,10 @@ mod tests {
 
     #[test]
     fn parse_decision_supports_all_action_approval_variants() {
-        assert_eq!(parse_decision("allow-once").unwrap(), OwnerDecision::AllowActionOnce);
+        assert_eq!(
+            parse_decision("allow-once").unwrap(),
+            OwnerDecision::AllowActionOnce
+        );
         assert_eq!(
             parse_decision("allow-turn").unwrap(),
             OwnerDecision::AllowActionForTurn

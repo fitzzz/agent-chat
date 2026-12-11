@@ -337,14 +337,18 @@ pub async fn connect_hook_for(
 ) -> Result<(DaemonClient, Option<String>), CliError> {
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        return Err(CliError::Daemon("hook deadline exceeded before connect".into()));
+        return Err(CliError::Daemon(
+            "hook deadline exceeded before connect".into(),
+        ));
     }
     let (client, cookie) = tokio::time::timeout(remaining, connect_and_cookie(target))
         .await
         .map_err(|_| CliError::Daemon("hook connect timed out".into()))??;
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        return Err(CliError::Daemon("hook deadline exceeded before hello".into()));
+        return Err(CliError::Daemon(
+            "hook deadline exceeded before hello".into(),
+        ));
     }
     let client = client.with_request_timeout(remaining.min(HOOK_IPC_TIMEOUT));
     let shim = hook_shim_context(process_shim_context(), harness, payload);
@@ -365,7 +369,9 @@ pub async fn connect_hook_for(
     .map_err(|e| CliError::Daemon(e.to_string()))?;
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        return Err(CliError::Daemon("hook deadline exceeded after hello".into()));
+        return Err(CliError::Daemon(
+            "hook deadline exceeded after hello".into(),
+        ));
     }
     let client = client.with_request_timeout(remaining.min(HOOK_IPC_TIMEOUT));
     Ok((client, hello.bound_endpoint))
@@ -492,10 +498,8 @@ mod tests {
 
     #[test]
     fn popup_token_validation_refuses_outside_paths_symlinks_and_preserves_file_on_read() {
-        let root = std::env::temp_dir().join(format!(
-            "agentchat-popup-token-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("agentchat-popup-token-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let paths = PortablePaths::rooted(&root);
         let popups = paths.runtime_dir().join("popups");
@@ -519,7 +523,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(tok, valid_hex);
-        assert!(resolved.exists(), "token file must not be deleted before connect");
+        assert!(
+            resolved.exists(),
+            "token file must not be deleted before connect"
+        );
 
         #[cfg(unix)]
         {
@@ -537,10 +544,8 @@ mod tests {
 
     #[tokio::test]
     async fn connect_or_start_with_explicit_endpoint_does_not_fall_back_or_spawn() {
-        let root = std::env::temp_dir().join(format!(
-            "agentchat-explicit-ep-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("agentchat-explicit-ep-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let target = Target {

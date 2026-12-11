@@ -679,7 +679,7 @@ async fn nack_releases_pending_dedup_entry_for_immediate_redelivery() {
 
 #[tokio::test]
 async fn failed_ack_still_commits_dedup_and_acks_parked_duplicates_and_ttl_resurfaces_receipt_retry()
-{
+ {
     // TC-03 & TC-34:
     // 1. A failed network ACK must still transition the router's dedup entry to Acked and ack
     //    parked duplicates so fresh retries are never parked indefinitely.

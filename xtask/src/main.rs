@@ -119,13 +119,17 @@ mod tests {
         assert!(Cli::try_parse_from(["xtask", "brand", "chek"]).is_err());
         assert!(Cli::try_parse_from(["xtask", "stubs", "typo"]).is_err());
         assert!(matches!(
-            Cli::try_parse_from(["xtask", "brand", "check"]).unwrap().command,
+            Cli::try_parse_from(["xtask", "brand", "check"])
+                .unwrap()
+                .command,
             Command::Brand {
                 action: BrandAction::Check
             }
         ));
         assert!(matches!(
-            Cli::try_parse_from(["xtask", "brand", "generate"]).unwrap().command,
+            Cli::try_parse_from(["xtask", "brand", "generate"])
+                .unwrap()
+                .command,
             Command::Brand {
                 action: BrandAction::Generate
             }

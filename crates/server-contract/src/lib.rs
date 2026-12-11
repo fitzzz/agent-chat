@@ -421,10 +421,9 @@ pub mod relay {
                     .debug_struct("Prove")
                     .field("signature", signature)
                     .finish(),
-                Self::Send { envelope } => f
-                    .debug_struct("Send")
-                    .field("envelope", envelope)
-                    .finish(),
+                Self::Send { envelope } => {
+                    f.debug_struct("Send").field("envelope", envelope).finish()
+                }
                 Self::Ack { cursor } => f.debug_struct("Ack").field("cursor", cursor).finish(),
                 Self::Presence {
                     transport_key,

@@ -26,7 +26,11 @@ pub fn escape_systemd_exec(exec: &str) -> Result<String, PlatformError> {
     }
     let doubled_pct = exec.replace('%', "%%");
     let needs_quote = doubled_pct.chars().any(|c| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ';' | '$' | '`' | '&' | '|' | '<' | '>')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '\\' | ';' | '$' | '`' | '&' | '|' | '<' | '>'
+            )
     });
     if !needs_quote {
         return Ok(doubled_pct);
@@ -51,8 +55,21 @@ pub fn escape_desktop_exec(exec: &str) -> Result<String, PlatformError> {
         c.is_whitespace()
             || matches!(
                 c,
-                '"' | '\'' | '\\' | '`' | '$' | '>' | '<' | '~' | '|' | '&' | ';' | '*' | '?' | '#'
-                    | '(' | ')'
+                '"' | '\''
+                    | '\\'
+                    | '`'
+                    | '$'
+                    | '>'
+                    | '<'
+                    | '~'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '('
+                    | ')'
             )
     });
     if !needs_quote {
@@ -448,7 +465,10 @@ mod tests {
 
     #[test]
     fn exec_escaping_handles_spaces_percents_quotes_and_rejects_control_chars() {
-        assert_eq!(escape_systemd_exec("/usr/bin/agentchatd").unwrap(), "/usr/bin/agentchatd");
+        assert_eq!(
+            escape_systemd_exec("/usr/bin/agentchatd").unwrap(),
+            "/usr/bin/agentchatd"
+        );
         assert_eq!(
             escape_systemd_exec("/opt/My Dir/100%/agentchatd").unwrap(),
             "\"/opt/My Dir/100%%/agentchatd\""

@@ -287,10 +287,8 @@ fn v4_authenticate_settings_and_notes(
         .map_err(sql_err)?;
         manifest.insert(key, value);
     }
-    let (m_ct, m_nonce) = at_rest.seal_json(
-        &aad("meta", "value", META_LOCAL_SETTINGS_AUTH),
-        &manifest,
-    )?;
+    let (m_ct, m_nonce) =
+        at_rest.seal_json(&aad("meta", "value", META_LOCAL_SETTINGS_AUTH), &manifest)?;
     tx.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -336,7 +334,13 @@ fn v4_authenticate_settings_and_notes(
             "UPDATE notes
              SET title_ct = ?2, title_nonce = ?3, body_ct = ?4, body_nonce = ?5
              WHERE id = ?1",
-            params![id, new_title_ct, new_title_nonce, new_body_ct, new_body_nonce],
+            params![
+                id,
+                new_title_ct,
+                new_title_nonce,
+                new_body_ct,
+                new_body_nonce
+            ],
         )
         .map_err(sql_err)?;
     }

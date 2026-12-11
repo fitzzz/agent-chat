@@ -314,9 +314,8 @@ async fn ip_poll_throttle_returns_structured_slow_down_and_expired_certs_never_m
     // 1. Per-IP poll throttle returns the same structured RFC 8628 `slow_down` JSON as early polls (SV-46).
     let ip = [198, 51, 100, 99];
     let key = "device-login-poll:198.51.100.99";
-    let limit = laravel::rate_limit::Limit::per_minute(
-        app::domain::limits::DEVICE_LOGIN_POLLS_PER_MINUTE,
-    );
+    let limit =
+        laravel::rate_limit::Limit::per_minute(app::domain::limits::DEVICE_LOGIN_POLLS_PER_MINUTE);
     for _ in 0..app::domain::limits::DEVICE_LOGIN_POLLS_PER_MINUTE {
         laravel::rate_limit::hit(key, limit).await.unwrap();
     }

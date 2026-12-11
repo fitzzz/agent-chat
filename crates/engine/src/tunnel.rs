@@ -441,11 +441,7 @@ impl Engine {
             let my_bundle = self.inner.identity.keys_snapshot();
             let my_keys_list = my_bundle.all_public_keys();
             let mut grantee_candidates = vec![pin.keys.clone()];
-            if let Ok(devices) = self
-                .inner
-                .directory
-                .devices(&header.from.participant)
-                .await
+            if let Ok(devices) = self.inner.directory.devices(&header.from.participant).await
                 && let Some(dir_dev) = devices
                     .into_iter()
                     .find(|d| d.id == header.from.device && !d.revoked)
@@ -490,7 +486,14 @@ impl Engine {
     /// disconnected grant without prematurely bumping progress waiters.
     pub(crate) async fn cleanup_closed_grant(&self, grant: &GrantId, peer: Option<&DeviceAddr>) {
         self.cancel_jobs_for_grant(grant, peer);
-        let (closed_tickets, removed_outbound, inbox_changed, stale_holds, lease_removed, confined_eps) = {
+        let (
+            closed_tickets,
+            removed_outbound,
+            inbox_changed,
+            stale_holds,
+            lease_removed,
+            confined_eps,
+        ) = {
             let mut st = self.state();
             let mut closed_tickets = Vec::new();
             let mut removed_outbound = false;
@@ -521,8 +524,8 @@ impl Engine {
                 .map(|(tk, _)| tk.clone())
                 .collect();
             st.inbox.retain(|e| {
-                let is_req = e.item.item_kind.unwrap_or(InboxItemKind::Request)
-                    == InboxItemKind::Request;
+                let is_req =
+                    e.item.item_kind.unwrap_or(InboxItemKind::Request) == InboxItemKind::Request;
                 if !is_req {
                     return true;
                 }

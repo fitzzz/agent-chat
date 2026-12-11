@@ -194,13 +194,12 @@ async fn sends_are_rate_limited_per_device(app: Application) {
     // Stored `size_bytes` equals the exact canonical serialized JSON byte length (SV-52).
     let expected_size = i64::try_from(serde_json::to_string(&retry_env).unwrap().len()).unwrap();
     let retry_id_str = retry_id.as_str();
-    let stored_size: i64 = laravel::db::query!(
-        "SELECT size_bytes FROM mailbox WHERE envelope_id = {retry_id_str}"
-    )
-    .scalar::<i64>()
-    .await
-    .unwrap()
-    .unwrap();
+    let stored_size: i64 =
+        laravel::db::query!("SELECT size_bytes FROM mailbox WHERE envelope_id = {retry_id_str}")
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(stored_size, expected_size);
 
     let alice_key = format!("relay-send:{}", p.alice.device_pk);

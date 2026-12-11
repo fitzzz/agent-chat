@@ -654,7 +654,8 @@ pub fn parse_jsonc_value_with_options(
         }
         clean.push_str(&body[tok.span.start..tok.span.end]);
     }
-    serde_json::from_str::<Value>(&clean).map_err(|e| JsoncError::Syntax(sanitize_serde_json_error(&e)))
+    serde_json::from_str::<Value>(&clean)
+        .map_err(|e| JsoncError::Syntax(sanitize_serde_json_error(&e)))
 }
 
 /// Parses a JSONC string (stripping optional UTF-8 BOM, `//` and `/* */` comments, and valid
@@ -1201,7 +1202,13 @@ pub fn surgical_upsert_object_entry(
         }
     }
 
-    if cur_obj.entries.iter().filter(|e| e.key == insert_key).count() > 1 {
+    if cur_obj
+        .entries
+        .iter()
+        .filter(|e| e.key == insert_key)
+        .count()
+        > 1
+    {
         return Err(JsoncError::DuplicateKey {
             key: insert_key.to_string(),
         });

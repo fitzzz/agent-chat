@@ -119,7 +119,9 @@ impl NdjsonRpcClient {
                     ));
                 }
                 if buf.len() > MAX_REPLY_BYTES {
-                    return Err(DoorError::Drift("RPC reply exceeded size limit".to_string()));
+                    return Err(DoorError::Drift(
+                        "RPC reply exceeded size limit".to_string(),
+                    ));
                 }
                 let text = std::str::from_utf8(&buf)
                     .map_err(|_| DoorError::Drift("non-UTF-8 RPC line".to_string()))?;

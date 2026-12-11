@@ -154,6 +154,7 @@ async fn enroll_via_server_client(
         panic!("expected approved login, got {poll:?}");
     };
     assert_eq!(participant, owner.participant().unwrap());
+    client.set_credentials(device.clone(), Zeroizing::new(bearer_token.clone()));
 
     let prover: Arc<dyn agentchat_server_client::RelayProver> = keys.clone();
     client.set_relay_prover(prover);

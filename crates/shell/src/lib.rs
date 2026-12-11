@@ -603,10 +603,7 @@ pub async fn run_shell(
         false
     };
 
-    let explicit_endpoint = cfg
-        .endpoint
-        .clone()
-        .filter(|e| !e.trim().is_empty());
+    let explicit_endpoint = cfg.endpoint.clone().filter(|e| !e.trim().is_empty());
     let delay = cfg.reconnect_delay.unwrap_or(RECONNECT_DELAY);
     let screens = subscribed_screens(cfg.enable_loopback_bridge);
     let mut shell = Shell {

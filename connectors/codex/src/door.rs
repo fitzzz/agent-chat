@@ -46,7 +46,10 @@ const QUEUE_CLI_ENV_ALLOWLIST: [&str; 15] = [
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DoorError {
-    Rejected { code: i64, message: String },
+    Rejected {
+        code: i64,
+        message: String,
+    },
     Timeout,
     /// Transport loss or malformed acknowledgement after the request frame was sent (delivery is
     /// ambiguous; callers must return `DeliveryOutcome::Uncertain` and never double-ring).
@@ -224,7 +227,13 @@ pub(crate) async fn read_frame<S: AsyncRead + Unpin>(
 const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 fn sha1_digest(input: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let bit_len = (input.len() as u64).wrapping_mul(8);
     let mut msg = Vec::with_capacity(input.len() + 72);
     msg.extend_from_slice(input);

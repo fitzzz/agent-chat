@@ -36,7 +36,12 @@ fn request_origin(request: &Request) -> laravel::Result<String> {
         .and_then(|v| v.split(',').next())
         .map(str::trim)
         .filter(|v| !v.is_empty())
-        .or_else(|| request.header("host").map(str::trim).filter(|v| !v.is_empty()))
+        .or_else(|| {
+            request
+                .header("host")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        })
         .ok_or_else(|| laravel::abort_with(400, "missing Host header"))?;
     if raw_host
         .bytes()

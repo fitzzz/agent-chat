@@ -323,7 +323,15 @@ impl Engine {
         let engine = self.clone();
         self.inner.tasks.spawn(async move {
             engine
-                .run_answer_job(delivery, opened, mode, session, answerer, token, owner_released)
+                .run_answer_job(
+                    delivery,
+                    opened,
+                    mode,
+                    session,
+                    answerer,
+                    token,
+                    owner_released,
+                )
                 .await;
         });
     }
@@ -479,9 +487,9 @@ impl Engine {
         Box::pin(async move {
             let d = delivery.get();
             let grant = self.effective_grant(&d.grant, &d.body).await;
-            let Some(grant) = grant.filter(|g| {
-                !g.revoked && !g.muted && g.expires_at.is_none_or(|e| e > self.now())
-            }) else {
+            let Some(grant) = grant
+                .filter(|g| !g.revoked && !g.muted && g.expires_at.is_none_or(|e| e > self.now()))
+            else {
                 self.reject_request(&delivery, ReasonCode::NotAuthorized)
                     .await;
                 return;
@@ -699,7 +707,10 @@ impl Engine {
             agentchat_protocol::TaskId,
             agentchat_policy::DeliveryRecord,
         > = self
-            .get_encrypted_secret("agentchat/pending-answer-jobs", b"agentchat/v1/pending-answers")
+            .get_encrypted_secret(
+                "agentchat/pending-answer-jobs",
+                b"agentchat/v1/pending-answers",
+            )
             .await
             .unwrap_or_default();
         map.insert(task, record);
@@ -718,7 +729,10 @@ impl Engine {
             agentchat_protocol::TaskId,
             agentchat_policy::DeliveryRecord,
         > = self
-            .get_encrypted_secret("agentchat/pending-answer-jobs", b"agentchat/v1/pending-answers")
+            .get_encrypted_secret(
+                "agentchat/pending-answer-jobs",
+                b"agentchat/v1/pending-answers",
+            )
             .await
             .unwrap_or_default();
         if map.remove(task).is_some() {

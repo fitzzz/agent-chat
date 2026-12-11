@@ -244,7 +244,10 @@ async fn es05_es06_unread_live_and_mid_turn_delivery_survive_restart() {
 
     let settled = bob.engine.wait_ticket(&asked.ticket, 2_000).await.unwrap();
     assert_eq!(settled.state, TaskState::Completed);
-    assert_eq!(settled.reply_text.as_deref(), Some("Yes, survived restart!"));
+    assert_eq!(
+        settled.reply_text.as_deref(),
+        Some("Yes, survived restart!")
+    );
 
     // End the Cooling turn via Stop.
     let _ = alice
@@ -442,7 +445,11 @@ async fn es09_es10_loopback_last_turn_budget_and_restart_persistence() {
         identity,
     );
     let bg = CancellationToken::new();
-    tokio::spawn(engine.clone().run_background_every(bg.clone(), Duration::from_secs(3_600)));
+    tokio::spawn(
+        engine
+            .clone()
+            .run_background_every(bg.clone(), Duration::from_secs(3_600)),
+    );
 
     engine.record_hook_heartbeat(&ep_a, "claude");
     engine.record_hook_heartbeat(&ep_b, "claude");
@@ -800,7 +807,13 @@ async fn es24_revoke_purges_unread_approved_live_request() {
     let hold_id = alice.engine.pending_holds()[0].0.clone();
     alice
         .engine
-        .decide(&Node::shell(), &hold_id, OwnerDecision::ApproveLive, None, None)
+        .decide(
+            &Node::shell(),
+            &hold_id,
+            OwnerDecision::ApproveLive,
+            None,
+            None,
+        )
         .await
         .unwrap();
 
@@ -1475,7 +1488,13 @@ async fn es45_concurrent_replies_only_send_once() {
     let hold_id = alice.engine.pending_holds()[0].0.clone();
     alice
         .engine
-        .decide(&Node::shell(), &hold_id, OwnerDecision::ApproveLive, None, None)
+        .decide(
+            &Node::shell(),
+            &hold_id,
+            OwnerDecision::ApproveLive,
+            None,
+            None,
+        )
         .await
         .unwrap();
     let (inbox, _) = alice
@@ -1532,7 +1551,11 @@ async fn es51_explicit_id_beats_matching_title_and_ambiguous_name_rejected() {
         .await
         .unwrap();
     let o1 = bob.engine.open_share(&s1.share_url).await.unwrap();
-    let _ = bob.engine.wait_share_accepted(&o1.share, 2_000).await.unwrap();
+    let _ = bob
+        .engine
+        .wait_share_accepted(&o1.share, 2_000)
+        .await
+        .unwrap();
 
     // Carol shares a session whose title equals Alice's exact session ID!
     let s2 = carol
@@ -1550,7 +1573,11 @@ async fn es51_explicit_id_beats_matching_title_and_ambiguous_name_rejected() {
         .await
         .unwrap();
     let o2 = bob.engine.open_share(&s2.share_url).await.unwrap();
-    let _ = bob.engine.wait_share_accepted(&o2.share, 2_000).await.unwrap();
+    let _ = bob
+        .engine
+        .wait_share_accepted(&o2.share, 2_000)
+        .await
+        .unwrap();
 
     // Querying s1's explicit session ID MUST reach s1, never Carol's s2.
     let res = bob
@@ -1588,7 +1615,11 @@ async fn es51_explicit_id_beats_matching_title_and_ambiguous_name_rejected() {
         .await
         .unwrap();
     let o3 = bob.engine.open_share(&s3.share_url).await.unwrap();
-    let _ = bob.engine.wait_share_accepted(&o3.share, 2_000).await.unwrap();
+    let _ = bob
+        .engine
+        .wait_share_accepted(&o3.share, 2_000)
+        .await
+        .unwrap();
 
     let ambig = bob
         .engine

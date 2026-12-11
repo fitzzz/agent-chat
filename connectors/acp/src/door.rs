@@ -269,7 +269,9 @@ impl AcpProcessDoor {
             reader_in_flight.store(0, Ordering::SeqCst);
             let mut waiters = reader_pending.lock().await;
             for (_, tx) in std::mem::take(&mut *waiters) {
-                let _ = tx.send(Err(DoorError::Unreachable("ACP process exited".to_string())));
+                let _ = tx.send(Err(DoorError::Unreachable(
+                    "ACP process exited".to_string(),
+                )));
             }
         });
         let stdin: Arc<Mutex<BoxWriter>> = Arc::new(Mutex::new(Box::new(stdin)));

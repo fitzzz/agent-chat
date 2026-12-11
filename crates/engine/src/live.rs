@@ -45,7 +45,9 @@ use agentchat_protocol::{
 use agentchat_server_contract::{
     UpdateAccountActionPolicyRequest, UpdateSessionActionPolicyRequest,
 };
-use agentchat_viewmodel::{ActionRequestView, ActiveTurnBanner, ApprovalCard, DomainEvent, RiskChip};
+use agentchat_viewmodel::{
+    ActionRequestView, ActiveTurnBanner, ApprovalCard, DomainEvent, RiskChip,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -1157,13 +1159,20 @@ impl Engine {
                 .await,
             Ok(Some(v)) if v == "true"
         );
-        let restrict_reads = matches!(
-            self.inner
-                .store
-                .get_local_setting(ACCOUNT_RESTRICT_READS_TO_WORKSPACE_KEY)
-                .await,
-            Ok(Some(v)) if v == "true"
-        );
+        let restrict_reads = match self
+            .inner
+            .store
+            .get_local_setting(ACCOUNT_RESTRICT_READS_TO_WORKSPACE_KEY)
+            .await
+        {
+            Ok(Some(v)) => v == "true",
+            Ok(None) => false,
+            // Fail closed to workspace-only reads if the tamper-checked setting store errors (TC-06).
+            Err(err) => {
+                tracing::warn!(target: "agentchat::live", %err, "failed to load workspace read scope; failing closed to workspace-only");
+                true
+            }
+        };
         {
             let mut st = self.state();
             st.allow_own_computer_actions = on;
@@ -1919,9 +1928,10 @@ impl Engine {
         }
         // Restore parked action holds whose turn survived restart (ES-33).
         for (hold_id, saved) in saved_actions {
-            let turn_active = self.state().turns.get(&saved.endpoint).is_some_and(|t| {
-                t.ticket == saved.ticket && t.phase == ConfinePhase::Answering
-            });
+            let turn_active =
+                self.state().turns.get(&saved.endpoint).is_some_and(|t| {
+                    t.ticket == saved.ticket && t.phase == ConfinePhase::Answering
+                });
             if !turn_active {
                 actions_pruned = true;
                 continue;
@@ -2009,10 +2019,7 @@ impl Engine {
         let mut persisted_any = false;
         let mut banners: Vec<(SharedSessionId, String, bool, Timestamp)> = Vec::new();
         for (ticket, capability) in released {
-            let Some(t) = self
-                .ticket(&ticket)
-                .filter(|t| t.can_resume_inbound())
-            else {
+            let Some(t) = self.ticket(&ticket).filter(|t| t.can_resume_inbound()) else {
                 return Err(EngineError::NotFound(format!("inbound ticket {ticket}")));
             };
             let harness = self
@@ -2500,7 +2507,10 @@ impl Engine {
                     if renew_marker {
                         t.marker_expires_at = now.saturating_add_secs(self.marker_ttl_s());
                     }
-                    ((shadow_moved || renew_marker).then(|| t.clone()), renew_marker)
+                    (
+                        (shadow_moved || renew_marker).then(|| t.clone()),
+                        renew_marker,
+                    )
                 }
                 None => (None, false),
             }
@@ -2575,7 +2585,10 @@ impl Engine {
             let mut st = self.state();
             if let Some(t) = st.turns.get_mut(endpoint)
                 && t.ticket == turn.ticket
-                && let Some(pos) = t.allow_once_digests.iter().position(|d| *d == action_digest)
+                && let Some(pos) = t
+                    .allow_once_digests
+                    .iter()
+                    .position(|d| *d == action_digest)
             {
                 t.allow_once_digests.remove(pos);
                 true

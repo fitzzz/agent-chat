@@ -15,9 +15,9 @@ use agentchat_protocol::{AnsweringMode, BodyKind, Intent};
 use agentchat_scanner::Scanner;
 use async_trait::async_trait;
 
-use crate::{AnsweringConfig, SharedScanner};
 use crate::pack::{CHARS_PER_TOKEN, build_shared_pack, render_session_snapshot};
 use crate::sensitivity::classify;
+use crate::{AnsweringConfig, SharedScanner};
 
 /// Maximum citations attached to a draft (matches `Limits::max_refs`).
 pub const MAX_SOURCES: usize = 32;
@@ -171,14 +171,8 @@ impl SharedContextAnswerer {
         // NOTE: `scope.session_context` is deliberately never read in Mode 1.
         let budget = self.cfg.max_context_tokens.saturating_mul(CHARS_PER_TOKEN);
         let scanner = self.current_scanner();
-        let pack = build_shared_pack(
-            question,
-            scope.repo.as_ref(),
-            scope.notes,
-            &scanner,
-            budget,
-        )
-        .await;
+        let pack =
+            build_shared_pack(question, scope.repo.as_ref(), scope.notes, &scanner, budget).await;
         if pack.is_empty() {
             record_metric(
                 AnsweringMode::SharedContextOnly,
@@ -357,14 +351,8 @@ impl SideHelperAnswerer {
         }
         let budget = self.cfg.max_context_tokens.saturating_mul(CHARS_PER_TOKEN);
         let scanner = self.current_scanner();
-        let pack = build_shared_pack(
-            question,
-            scope.repo.as_ref(),
-            scope.notes,
-            &scanner,
-            budget,
-        )
-        .await;
+        let pack =
+            build_shared_pack(question, scope.repo.as_ref(), scope.notes, &scanner, budget).await;
         let (snapshot, snap_redactions) = scope.session_context.map_or_else(
             || (String::new(), 0),
             |ctx| render_session_snapshot(ctx, &scanner, MAX_SNAPSHOT_CHARS),

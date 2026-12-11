@@ -1045,11 +1045,12 @@ pub async fn inactive_session_peers(
     let cutoff = now - devices::ONLINE_WINDOW_MS;
     let owner_side = db::query!(
         "SELECT g.shared_session_id, u.id AS user_id, u.public_id AS user_public_id, u.handle, \
-         u.name AS display_name, gd.name AS device_name, gd.last_seen_at AS device_last_seen_at, \
-         gd.revoked_at AS device_revoked_at, \
+         u.name AS display_name, gd.public_id AS device_public_id, gd.name AS device_name, \
+         gd.last_seen_at AS device_last_seen_at, gd.revoked_at AS device_revoked_at, \
          EXISTS(SELECT 1 FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL \
                 AND d.last_seen_at >= {cutoff}) AS any_online, \
-         gs.title AS session_title, gs.runs_in AS session_runs_in \
+         gs.public_id AS peer_session_public_id, gs.title AS session_title, \
+         gs.runs_in AS session_runs_in \
          FROM grants g JOIN users u ON u.id = g.grantee_user_id \
          LEFT JOIN devices gd ON gd.public_id = g.grantee_device_id \
          LEFT JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
@@ -1060,11 +1061,13 @@ pub async fn inactive_session_peers(
     .await?;
     let grantee_side = db::query!(
         "SELECT gs.id AS shared_session_id, ou.id AS user_id, ou.public_id AS user_public_id, \
-         ou.handle, ou.name AS display_name, od.name AS device_name, \
-         od.last_seen_at AS device_last_seen_at, od.revoked_at AS device_revoked_at, \
+         ou.handle, ou.name AS display_name, od.public_id AS device_public_id, \
+         od.name AS device_name, od.last_seen_at AS device_last_seen_at, \
+         od.revoked_at AS device_revoked_at, \
          EXISTS(SELECT 1 FROM devices d WHERE d.user_id = ou.id AND d.revoked_at IS NULL \
                 AND d.last_seen_at >= {cutoff}) AS any_online, \
-         s.title AS session_title, s.runs_in AS session_runs_in \
+         s.public_id AS peer_session_public_id, s.title AS session_title, \
+         s.runs_in AS session_runs_in \
          FROM grants g JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
          JOIN shared_sessions s ON s.id = g.shared_session_id \
          JOIN devices od ON od.id = s.device_id JOIN users ou ON ou.id = od.user_id \
@@ -1076,9 +1079,11 @@ pub async fn inactive_session_peers(
     let mut out: HashMap<i64, Vec<SessionPeerRow>> = HashMap::new();
     for row in owner_side.into_iter().chain(grantee_side) {
         let list = out.entry(row.shared_session_id).or_default();
-        let duplicate = list
-            .iter()
-            .any(|seen| seen.user_id == row.user_id && seen.device_name == row.device_name);
+        let duplicate = list.iter().any(|seen| {
+            seen.user_id == row.user_id
+                && seen.device_public_id == row.device_public_id
+                && seen.peer_session_public_id == row.peer_session_public_id
+        });
         if !duplicate {
             list.push(row);
         }

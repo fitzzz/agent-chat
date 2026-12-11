@@ -136,7 +136,10 @@ pub fn full(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
 /// The full menu keyed by snapshot generation and target identity (hold/request/session/token)
 /// so reordered lists never misdirect a stale click.
 #[must_use]
-pub fn full_with_gen(view: &TrayView, generation: u64) -> (TrayModel, BTreeMap<String, MenuTarget>) {
+pub fn full_with_gen(
+    view: &TrayView,
+    generation: u64,
+) -> (TrayModel, BTreeMap<String, MenuTarget>) {
     let mut targets = BTreeMap::new();
     let mut items = vec![TrayMenuItem::Header {
         label: view.headline.clone(),

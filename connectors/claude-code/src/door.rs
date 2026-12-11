@@ -15,7 +15,10 @@ const MAX_TRANSCRIPT_READ_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DoorError {
-    Rejected { code: i64, message: String },
+    Rejected {
+        code: i64,
+        message: String,
+    },
     Timeout,
     /// Post-write transport loss or malformed acknowledgement (delivery ambiguous; never double-ring).
     Uncertain(String),
@@ -94,7 +97,9 @@ impl Door for InboxSocketDoor {
                 ));
             }
             if u64::try_from(ack_buf.len()).unwrap_or(u64::MAX) > MAX_ACK_BYTES {
-                return Err(DoorError::Uncertain("inbox ack exceeded size limit".to_string()));
+                return Err(DoorError::Uncertain(
+                    "inbox ack exceeded size limit".to_string(),
+                ));
             }
             let ack_text = std::str::from_utf8(&ack_buf)
                 .map_err(|_| DoorError::Uncertain("non-UTF-8 inbox ack".to_string()))?;

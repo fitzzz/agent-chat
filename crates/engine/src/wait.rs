@@ -135,6 +135,11 @@ impl Engine {
         peer: Option<Pid>,
         params: WaitParams,
     ) -> Result<(WaitResult, Option<DeliveryId>, Option<WakeAcceptGuard>), EngineError> {
+        if !agentchat_ipc_contract::wait_listener_allowed(caller.kind, params.kind) {
+            return Err(EngineError::Forbidden(
+                "listener kind is not permitted for this IPC client".to_string(),
+            ));
+        }
         let ep = caller.endpoint.clone().ok_or_else(|| {
             EngineError::Forbidden("no calling session is bound to this connection".to_string())
         })?;

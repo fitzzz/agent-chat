@@ -101,9 +101,7 @@ struct StoredPendingRedeem {
 
 fn normalize_shared_root(raw: &str) -> Option<String> {
     let trimmed = raw.trim().replace('\\', "/");
-    let stripped = trimmed
-        .trim_start_matches("./")
-        .trim_end_matches('/');
+    let stripped = trimmed.trim_start_matches("./").trim_end_matches('/');
     if stripped.is_empty() || stripped == "." {
         return (!trimmed.is_empty()).then(|| ".".to_string());
     }
@@ -123,7 +121,10 @@ fn root_covers(existing: &str, candidate: &str) -> bool {
 
 /// Returns `true` when `next` grants access to any folder not already covered by `prev`.
 fn shared_paths_widened(prev: &[String], next: &[String]) -> bool {
-    let prev_norm: Vec<String> = prev.iter().filter_map(|p| normalize_shared_root(p)).collect();
+    let prev_norm: Vec<String> = prev
+        .iter()
+        .filter_map(|p| normalize_shared_root(p))
+        .collect();
     for cand in next {
         let Some(c_norm) = normalize_shared_root(cand) else {
             return true;
@@ -820,6 +821,12 @@ impl Engine {
             return;
         };
         let Some(p) = presences.into_iter().find(|p| p.device == peer.device) else {
+            // Authoritative empty/absent presence clears stale direct LAN candidates (TC-26).
+            let _ = self
+                .inner
+                .link
+                .update_peer_candidates(peer, None, &[])
+                .await;
             return;
         };
         if let Some(key) = &p.transport_key {
@@ -828,6 +835,12 @@ impl Engine {
                 .inner
                 .link
                 .update_peer_candidates(peer, Some(key.as_bytes()), &p.direct_candidates)
+                .await;
+        } else {
+            let _ = self
+                .inner
+                .link
+                .update_peer_candidates(peer, None, &[])
                 .await;
         }
     }
@@ -1267,8 +1280,12 @@ impl Engine {
         }
         let mut owner_candidates = vec![pending.owner_keys.clone()];
         let mut proof_ok = my_candidates.iter().any(|me_k| {
-            let expected =
-                share_link_proof(&pending.key_auth, ShareRole::Owner, &pending.owner_keys, me_k);
+            let expected = share_link_proof(
+                &pending.key_auth,
+                ShareRole::Owner,
+                &pending.owner_keys,
+                me_k,
+            );
             proofs_match(&expected, proof)
         });
         let mut latest_owner_keys = pending.owner_keys.clone();
@@ -1858,7 +1875,10 @@ impl Engine {
                 .ok()
                 .flatten()
                 .map_or_else(|| "this computer".to_string(), |s| s.title);
-            if self.teardown_local_pair(&pair.grant_b_to_a, Some(ep)).await? {
+            if self
+                .teardown_local_pair(&pair.grant_b_to_a, Some(ep))
+                .await?
+            {
                 notified_peers = notified_peers.saturating_add(1);
             }
             closed.push(ClosedSessionSummary {
@@ -2139,9 +2159,9 @@ impl Engine {
             1 => match targets.pop() {
                 Some(Target::Local(s)) => self.revoke_share_detailed(caller, &s.id).await,
                 Some(Target::Received(r)) => {
-                self.close_matched_received(&r, caller.endpoint.as_ref())
-                    .await
-            }
+                    self.close_matched_received(&r, caller.endpoint.as_ref())
+                        .await
+                }
                 None => Ok((Vec::new(), 0)),
             },
             _ => {

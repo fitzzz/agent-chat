@@ -30,10 +30,7 @@ fn slow_down_response() -> Response {
     let next_interval = DEVICE_LOGIN_INTERVAL_S + 5;
     (
         StatusCode::TOO_MANY_REQUESTS,
-        [
-            ("cache-control", "no-store"),
-            ("retry-after", "10"),
-        ],
+        [("cache-control", "no-store"), ("retry-after", "10")],
         Json(serde_json::json!({
             "error": "slow_down",
             "interval_s": next_interval,

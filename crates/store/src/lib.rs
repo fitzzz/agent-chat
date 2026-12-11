@@ -312,7 +312,11 @@ pub(crate) struct AtRest {
 }
 
 impl AtRest {
-    pub(crate) fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
+    pub(crate) fn seal(
+        &self,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
         let mut rng = UnwrapErr(SysRng);
         let (ct, nonce) = seal_at_rest(&self.key, aad, plaintext, &mut rng)
             .map_err(|e| StoreError::Integrity(e.to_string()))?;
@@ -1043,7 +1047,8 @@ impl SqliteInner {
                     participant: parse_id(&participant, ParticipantId::parse)?,
                     device: parse_id(&device, DeviceId::parse)?,
                 };
-                let sealed: SealedEnvelope = serde_json::from_str(&sealed_json).map_err(json_err)?;
+                let sealed: SealedEnvelope =
+                    serde_json::from_str(&sealed_json).map_err(json_err)?;
                 let header = header_of(&sealed)?;
                 if header.id != envelope_id || header.to != to {
                     return Err(StoreError::Integrity(
@@ -1127,7 +1132,9 @@ impl SqliteInner {
         Ok(changed > 0)
     }
 
-    fn inbox_list_pending(&self) -> Result<Vec<(EnvelopeId, SealedEnvelope, Timestamp)>, StoreError> {
+    fn inbox_list_pending(
+        &self,
+    ) -> Result<Vec<(EnvelopeId, SealedEnvelope, Timestamp)>, StoreError> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(

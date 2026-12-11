@@ -684,10 +684,12 @@ impl ShareLink {
         let mut secret_b64: Option<&str> = None;
         for pair in fragment.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
-                match k {
-                    "v" => version = Some(v),
-                    "k" => secret_b64 = Some(v),
-                    _ => {}
+                if k == "v" {
+                    if version.replace(v).is_some() {
+                        return Err(ShareLinkError::UnsupportedVersion(v.to_string()));
+                    }
+                } else if k == "k" && secret_b64.replace(v).is_some() {
+                    return Err(ShareLinkError::InvalidSecret);
                 }
             }
         }
@@ -783,6 +785,18 @@ mod tests {
         assert!(url.contains("#v=1&k="));
         let parsed = ShareLink::parse_url(&url).unwrap();
         assert_eq!(parsed, link);
+
+        // Duplicate `v` or `k` fragment parameters are rejected (SV-44).
+        let dup_v = format!("{url}&v=1");
+        assert!(matches!(
+            ShareLink::parse_url(&dup_v),
+            Err(ShareLinkError::UnsupportedVersion(_))
+        ));
+        let dup_k = format!("{url}&k={}", URL_SAFE_NO_PAD.encode([0xCD; 32]));
+        assert!(matches!(
+            ShareLink::parse_url(&dup_k),
+            Err(ShareLinkError::InvalidSecret)
+        ));
 
         let dbg = format!("{link:?}");
         assert!(dbg.contains("[REDACTED]"));

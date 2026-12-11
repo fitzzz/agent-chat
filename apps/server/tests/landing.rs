@@ -281,35 +281,33 @@ async fn piped_install_script_validates_archives_and_runs_isolated(app: Applicat
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
-    let run_script = |script: &str,
-                      args: &[&str],
-                      home: &std::path::Path,
-                      stub_bin: &std::path::Path| {
-        let mut child = Command::new("sh")
-            .args(args)
-            .env("HOME", home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", home.join(".local/share"))
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    stub_bin.display(),
-                    std::env::var("PATH").unwrap_or_default()
-                ),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        if let Err(err) = child.stdin.take().unwrap().write_all(script.as_bytes())
-            && err.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            panic!("failed writing script to sh stdin: {err}");
-        }
-        child.wait_with_output().unwrap()
-    };
+    let run_script =
+        |script: &str, args: &[&str], home: &std::path::Path, stub_bin: &std::path::Path| {
+            let mut child = Command::new("sh")
+                .args(args)
+                .env("HOME", home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", home.join(".local/share"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        stub_bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            if let Err(err) = child.stdin.take().unwrap().write_all(script.as_bytes())
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                panic!("failed writing script to sh stdin: {err}");
+            }
+            child.wait_with_output().unwrap()
+        };
 
     // 1. Default test server has no AGENTCHAT_RELEASES_URL: script must fail cleanly without touching HOME.
     let no_rel_script = app.get("/install.sh").await.assert_ok().text().to_owned();
@@ -324,7 +322,10 @@ async fn piped_install_script_validates_archives_and_runs_isolated(app: Applicat
         &home,
         &stub_bin,
     );
-    assert!(!out.status.success(), "missing releases URL must exit nonzero");
+    assert!(
+        !out.status.success(),
+        "missing releases URL must exit nonzero"
+    );
     assert!(!home.join(".local/bin").exists());
 
     // 2. Reject unsafe --server overrides before any work.
@@ -360,7 +361,14 @@ async fn piped_install_script_validates_archives_and_runs_isolated(app: Applicat
         ),
     )
     .unwrap();
-    assert!(Command::new("chmod").arg("+x").arg(&curl_stub).status().unwrap().success());
+    assert!(
+        Command::new("chmod")
+            .arg("+x")
+            .arg(&curl_stub)
+            .status()
+            .unwrap()
+            .success()
+    );
 
     // Fake systemctl & xdg-mime so host services are never touched.
     let service_log = root.path().join("service.log");
@@ -368,10 +376,20 @@ async fn piped_install_script_validates_archives_and_runs_isolated(app: Applicat
         let p = stub_bin.join(tool);
         std::fs::write(
             &p,
-            format!("#!/bin/sh\necho \"{tool} $*\" >> \"{}\"\n", service_log.display()),
+            format!(
+                "#!/bin/sh\necho \"{tool} $*\" >> \"{}\"\n",
+                service_log.display()
+            ),
         )
         .unwrap();
-        assert!(Command::new("chmod").arg("+x").arg(&p).status().unwrap().success());
+        assert!(
+            Command::new("chmod")
+                .arg("+x")
+                .arg(&p)
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     // 3a. Archive missing a required binary must fail BEFORE installing anything or touching services.
@@ -390,7 +408,10 @@ async fn piped_install_script_validates_archives_and_runs_isolated(app: Applicat
         &home,
         &stub_bin,
     );
-    assert!(!partial_out.status.success(), "missing required binaries must fail");
+    assert!(
+        !partial_out.status.success(),
+        "missing required binaries must fail"
+    );
     assert!(!home.join(".local/bin/agentchat").exists());
     assert!(!service_log.exists());
 

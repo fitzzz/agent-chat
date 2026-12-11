@@ -1331,7 +1331,10 @@ async fn set_session_action_policy_is_transactional_and_rejects_stopped_sessions
     ));
     let reloaded = store.get_shared_session(&s.id).await.unwrap().unwrap();
     assert!(reloaded.stopped);
-    assert_eq!(reloaded.action_policy, Some(ActionPolicy::AllowOwnComputers));
+    assert_eq!(
+        reloaded.action_policy,
+        Some(ActionPolicy::AllowOwnComputers)
+    );
 }
 
 #[tokio::test]
@@ -1385,10 +1388,7 @@ async fn outbox_failed_cannot_regress_and_corrupt_due_row_is_quarantined() {
     )
     .unwrap();
 
-    let due = store
-        .outbox_due(NOW.saturating_add_secs(10))
-        .await
-        .unwrap();
+    let due = store.outbox_due(NOW.saturating_add_secs(10)).await.unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].envelope_id, good);
     assert_eq!(store.outbox_state(&bad).unwrap(), Some(OutboxState::Failed));
@@ -1424,7 +1424,10 @@ async fn inbox_pending_enumeration_and_processed_state() {
     let s1 = sealed_for(&id1, &me);
     let s2 = sealed_for(&id2, &me);
 
-    assert_eq!(store.inbox_accept(&s1, &id1, NOW).await.unwrap(), Accepted::New);
+    assert_eq!(
+        store.inbox_accept(&s1, &id1, NOW).await.unwrap(),
+        Accepted::New
+    );
     assert_eq!(
         store
             .inbox_accept(&s2, &id2, NOW.saturating_add_secs(1))

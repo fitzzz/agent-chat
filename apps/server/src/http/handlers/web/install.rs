@@ -125,7 +125,21 @@ mod tests {
         assert!(!ps1.contains("__"));
         assert!(render(INSTALL_SH, "https://x\"; rm -rf ~; \"", "").is_err());
         assert!(render(INSTALL_SH, "https://x$(id)", "").is_err());
-        assert!(render(INSTALL_SH, "https://chat.example.com", "http://evil.example/releases").is_err());
-        assert!(render(INSTALL_SH, "https://chat.example.com", "http://127.0.0.1:9999/releases").is_ok());
+        assert!(
+            render(
+                INSTALL_SH,
+                "https://chat.example.com",
+                "http://evil.example/releases"
+            )
+            .is_err()
+        );
+        assert!(
+            render(
+                INSTALL_SH,
+                "https://chat.example.com",
+                "http://127.0.0.1:9999/releases"
+            )
+            .is_ok()
+        );
     }
 }

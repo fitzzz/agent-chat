@@ -1223,11 +1223,29 @@ mod tests {
     #[test]
     fn hook_clients_are_restricted_to_hook_rewake_listener_kind() {
         // TC-37
-        assert!(wait_listener_allowed(ClientKind::Hook, ListenerKind::HookRewake));
-        assert!(!wait_listener_allowed(ClientKind::Hook, ListenerKind::ToolResult));
-        assert!(!wait_listener_allowed(ClientKind::Hook, ListenerKind::Channel));
-        assert!(wait_listener_allowed(ClientKind::McpShim, ListenerKind::ToolResult));
-        assert!(wait_listener_allowed(ClientKind::McpShim, ListenerKind::Channel));
-        assert!(wait_listener_allowed(ClientKind::McpShim, ListenerKind::HookRewake));
+        assert!(wait_listener_allowed(
+            ClientKind::Hook,
+            ListenerKind::HookRewake
+        ));
+        assert!(!wait_listener_allowed(
+            ClientKind::Hook,
+            ListenerKind::ToolResult
+        ));
+        assert!(!wait_listener_allowed(
+            ClientKind::Hook,
+            ListenerKind::Channel
+        ));
+        assert!(wait_listener_allowed(
+            ClientKind::McpShim,
+            ListenerKind::ToolResult
+        ));
+        assert!(wait_listener_allowed(
+            ClientKind::McpShim,
+            ListenerKind::Channel
+        ));
+        assert!(wait_listener_allowed(
+            ClientKind::McpShim,
+            ListenerKind::HookRewake
+        ));
     }
 }

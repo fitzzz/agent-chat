@@ -276,10 +276,10 @@ impl Engine {
 
     /// Restores MAC-verified holds after a restart (tampered records are discarded).
     pub(crate) async fn restore_holds(&self) -> u32 {
-        let Ok(records) = self.inner.store.hold_list().await else {
+        let Ok((records, store_tampered)) = self.inner.store.hold_list_checked().await else {
             return 0;
         };
-        let mut tampered = 0u32;
+        let mut tampered = store_tampered;
         for (id, record) in records {
             if self.state().holds.contains_key(&id) {
                 continue;

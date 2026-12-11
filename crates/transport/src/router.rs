@@ -474,7 +474,10 @@ mod tests {
             Verdict::Surface { .. }
         ));
         assert!(matches!(w.observe(&dup, Timestamp(10)), Verdict::Park));
-        assert_eq!(w.acked(&first.envelope_id, Timestamp(15)), vec![dup.clone()]);
+        assert_eq!(
+            w.acked(&first.envelope_id, Timestamp(15)),
+            vec![dup.clone()]
+        );
         assert!(matches!(w.observe(&dup, Timestamp(20)), Verdict::AckNow));
         // After ACKED_DEDUP_TTL_MS, a retry resurfaces so the engine can re-send a lost receipt.
         assert!(matches!(

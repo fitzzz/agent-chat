@@ -900,9 +900,15 @@ async fn peer_activity_cannot_distort_owners_hold_counters_and_distinct_peers_st
     )
     .await;
     let grant2 = redeem(&app, &bob_same_name, &share2).await;
-    connect(&app, &p.bob, &p.grant, &grantee_session_id(90), "Bob Session 1")
-        .await
-        .assert_no_content();
+    connect(
+        &app,
+        &p.bob,
+        &p.grant,
+        &grantee_session_id(90),
+        "Bob Session 1",
+    )
+    .await
+    .assert_no_content();
     connect(
         &app,
         &bob_same_name,
