@@ -129,17 +129,29 @@ async fn decide(client: &DaemonClient, params: &ApprovalDecideParams) -> Result<
 pub async fn status(target: &Target, json_out: bool) -> Result<(), CliError> {
     if json_out {
         match connect(target, None).await {
-            Ok(client) => {
+            Ok(mut client) => {
                 let s: DaemonStatusResult = client
                     .request("daemon.status", &json!({}))
                     .await
                     .map_err(daemon)?;
+                let account = if s.server_url.is_some() {
+                    match first_snapshot(&mut client, Screen::Setup).await {
+                        Ok(ViewSnapshot {
+                            state: ScreenState::Setup(SetupView::Ready { account, .. }),
+                            ..
+                        }) if !account.trim().is_empty() => Some(account),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let doc = json!({
                     "contract_version": CLIENTS_CONTRACT_VERSION,
                     "running": s.running,
                     "connected": s.connected,
                     "server_url": s.server_url,
                     "default_server_url": Brand::CURRENT.default_server_url,
+                    "account": account,
                     "active_sessions": s.active_sessions,
                     "pending_holds": s.pending_holds,
                     "paused": s.paused,
@@ -156,6 +168,7 @@ pub async fn status(target: &Target, json_out: bool) -> Result<(), CliError> {
                     "connected": false,
                     "server_url": Value::Null,
                     "default_server_url": Brand::CURRENT.default_server_url,
+                    "account": Value::Null,
                     "active_sessions": 0,
                     "pending_holds": 0,
                     "paused": false,

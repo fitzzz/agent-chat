@@ -154,9 +154,13 @@ func fakeCLI(dir string, args []string) int {
 		if s.Server != "" {
 			server = s.Server
 		}
+		var account interface{}
+		if s.SignedIn {
+			account = "Fitz"
+		}
 		return out(map[string]interface{}{
 			"contract_version": s.Contract, "running": s.Running, "connected": s.SignedIn,
-			"server_url": server, "default_server_url": s.Default,
+			"server_url": server, "default_server_url": s.Default, "account": account,
 			"active_sessions": 0, "pending_holds": 0, "paused": false,
 		})
 

@@ -58,7 +58,7 @@ func (d *demoBackend) Status(ctx context.Context) (Status, error) {
 	defer d.mu.Unlock()
 	s := Status{ContractVersion: contractVersion, DefaultServerURL: demoServer}
 	if d.signed {
-		s.Running, s.Connected, s.ServerURL = true, true, d.server
+		s.Running, s.Connected, s.ServerURL, s.Account = true, true, d.server, "Fitz"
 	}
 	return s, nil
 }
