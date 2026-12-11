@@ -108,6 +108,7 @@ type model struct {
 	pops       map[string]float64
 
 	// welcome
+	intro        intro // the opening pulse that plays before Welcome loads
 	welcomeFrame int
 	letters      []spring
 	ctaArrow     spring
@@ -215,6 +216,7 @@ func newModel(be Backend, o options) *model {
 
 	m.help = help.New()
 	m.applyTheme()
+	m.startIntro()
 	return m
 }
 
@@ -624,10 +626,14 @@ func (m *model) advance() {
 
 	switch m.step {
 	case stepWelcome:
-		m.welcomeFrame++
-		for i := range m.letters {
-			if m.welcomeFrame >= 4+i*4 {
-				m.letters[i].target = 0
+		if m.intro.on {
+			m.advanceIntro()
+		} else {
+			m.welcomeFrame++
+			for i := range m.letters {
+				if m.welcomeFrame >= 4+i*4 {
+					m.letters[i].target = 0
+				}
 			}
 		}
 		if m.welcomeTyped() >= len([]rune(welcomeCTA)) {
@@ -994,11 +1000,19 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 
+	// Any key but quit skips the opening pulse and lands on Welcome.
+	if m.introShowing() {
+		m.skipIntro()
+		return nil
+	}
+
 	switch m.step {
 	case stepWelcome:
 		switch k {
 		case "enter", "space", "right", "l":
 			m.goTo(stepSignIn)
+		case "r":
+			m.startIntro()
 		}
 
 	case stepSignIn:
@@ -1257,7 +1271,10 @@ func (m *model) bindings() []key.Binding {
 	quit := kb("q", "quit")
 	switch m.step {
 	case stepWelcome:
-		return []key.Binding{kb("enter", "set up"), quit}
+		if m.noMotion {
+			return []key.Binding{kb("enter", "set up"), quit}
+		}
+		return []key.Binding{kb("enter", "set up"), kb("r", "replay intro"), quit}
 	case stepSignIn:
 		switch m.signPhase {
 		case signLoading:

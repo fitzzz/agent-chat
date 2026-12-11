@@ -19,7 +19,8 @@ type block struct {
 }
 
 // View composes the same three regions on every step: header and step tabs,
-// the centred page, and the key bar. Confetti is layered on last.
+// the centred page, and the key bar. Confetti is layered on last. The one
+// exception is the opening pulse, which takes the whole window, edge to edge.
 func (m *model) View() tea.View {
 	var v tea.View
 	v.AltScreen = true
@@ -29,6 +30,10 @@ func (m *model) View() tea.View {
 	}
 	if m.width < minWidth || m.height < minHeight {
 		v.SetContent(m.viewTooSmall())
+		return v
+	}
+	if m.introShowing() {
+		v.SetContent(strings.Join(m.introLines(), "\n"))
 		return v
 	}
 	v.SetContent(strings.Join(m.frameLines(), "\n"))

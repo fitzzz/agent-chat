@@ -17,6 +17,8 @@ import (
 
 // Everything that moves in this installer is a Harmonica spring (or, for the
 // confetti, a Harmonica projectile) stepped at a steady 60 frames a second.
+// The opening pulse in intro.go rides the same frame clock, as a pure function
+// of its frame counter.
 
 const fps = 60
 

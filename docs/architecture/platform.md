@@ -105,7 +105,7 @@ installer's own executable, then `PATH`. A missing CLI prints a plain shell note
 
 | Step | CLI commands | Notes |
 | --- | --- | --- |
-| Welcome | `status --json`, `settings show --json`, `clients list --json` | Read-only, run in the background while the wordmark drops in and the prompt types itself. |
+| Welcome | `status --json`, `settings show --json`, `clients list --json` | Read-only, run in the background while the full-console Lip Gloss 2D colour-grid opening pulse sweeps into the wordmark (`r` replays; any key skips; `--reduced-motion` bypasses) and the prompt types itself. |
 | Sign in | `setup [--server <url>] --json` | `Agent Chat` and `Self-hosted` are peer choices; Self-hosted reveals an editable URL field (https anywhere, plain http only on loopback, checked before the CLI is called). NDJSON events (`connecting`, `browser_opened`, `signed_in`, `already_signed_in`, `error`) drive the `This PC › ━━━ ‹ Agent Chat` track; `callback: false` shows the link and code. `esc`/`q` interrupts the child, then kills it after 2 s. A PC that `status` reports as signed in skips `setup` and offers `s` to switch server (always with an explicit `--server`). |
 | Tools | none (uses `clients list`) | First run pre-selects every `detected` harness; later runs pre-select `configured` ones. Undetected harnesses are listed but only selectable when still `configured`. |
 | Safety | none (uses `settings show`) | Exactly two switches: `allow_own_computer_actions` and `restrict_reads_to_workspace`. Reloaded after sign-in because a stopped daemon reports defaults. Nothing is written here. |

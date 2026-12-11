@@ -11,8 +11,9 @@ import (
 // letter can bounce in half-cell steps: twice as smooth as moving whole rows.
 
 const (
-	glyphW = 6
-	glyphH = 5
+	glyphW       = 6
+	glyphH       = 5
+	wordmarkRows = 5
 )
 
 var pixelFont = map[rune][glyphH]string{
@@ -130,6 +131,87 @@ func renderWordmark(th theme, word string, rows int, offsets []float64, shimmer 
 			default:
 				b.WriteString(st.Render("▄"))
 			}
+		}
+		out[row] = b.String()
+	}
+	return out
+}
+
+// wordmarkCells returns the resting half-block rune grid for a word on a
+// canvas `rows` cells tall (' ', '█', '▀', or '▄').
+func wordmarkCells(word string, rows int) [][]rune {
+	width := wordmarkWidth(word)
+	hpx := rows * 2
+	rest := hpx - glyphH
+	grid := make([][]bool, hpx)
+	for i := range grid {
+		grid[i] = make([]bool, width)
+	}
+	x := 0
+	for i, r := range word {
+		if i > 0 {
+			x++
+		}
+		if r == ' ' {
+			x += 2
+			continue
+		}
+		if g, ok := pixelFont[r]; ok {
+			for gy := 0; gy < glyphH; gy++ {
+				py := rest + gy
+				if py < 0 || py >= hpx {
+					continue
+				}
+				for gx := 0; gx < glyphW; gx++ {
+					if g[gy][gx] == '#' {
+						grid[py][x+gx] = true
+					}
+				}
+			}
+		}
+		x += glyphW
+	}
+	out := make([][]rune, rows)
+	for row := 0; row < rows; row++ {
+		line := make([]rune, width)
+		for cx := 0; cx < width; cx++ {
+			up, down := grid[row*2][cx], grid[row*2+1][cx]
+			switch {
+			case up && down:
+				line[cx] = '█'
+			case up:
+				line[cx] = '▀'
+			case down:
+				line[cx] = '▄'
+			default:
+				line[cx] = ' '
+			}
+		}
+		out[row] = line
+	}
+	return out
+}
+
+// renderWordmarkGlow draws the resting wordmark with each cell lifted towards
+// white by glow(cx, row), 0..1. The opening pulse uses it to leave the
+// wordmark glowing behind the departing wave.
+func renderWordmarkGlow(th theme, word string, rows int, glow func(cx, row int) float64) []string {
+	cells := wordmarkCells(word, rows)
+	width := wordmarkWidth(word)
+	out := make([]string, rows)
+	for row, line := range cells {
+		var b strings.Builder
+		for cx, r := range line {
+			if r == ' ' {
+				b.WriteByte(' ')
+				continue
+			}
+			f := 0.0
+			if width > 1 {
+				f = float64(cx) / float64(width-1)
+			}
+			col := mix(th.brandAt(f), th.white, glow(cx, row))
+			b.WriteString(lipgloss.NewStyle().Foreground(col).Render(string(r)))
 		}
 		out[row] = b.String()
 	}

@@ -29,6 +29,18 @@ func TestShots(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The opening pulse, every sixth frame, then Welcome as it hands over.
+	pulse := newIntroModel(t, f.be, w, h, options{forceDark: &dark})
+	for i := 0; pulse.intro.on; i++ {
+		if i%6 == 0 {
+			p := filepath.Join(dir, fmt.Sprintf("%s-00-intro-%03d.ans", size, i))
+			if err := os.WriteFile(p, []byte(pulse.View().Content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		frames(pulse, 1)
+	}
+
 	frames(m, 40)
 	save("welcome-dropping")
 	frames(m, 60)

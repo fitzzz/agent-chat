@@ -30,6 +30,20 @@ func (m *model) welcomeTyped() int {
 	return max(0, min(n, (m.welcomeFrame-welcomeCTAAt)/welcomeTypeStep))
 }
 
+// welcomeMark is where the big wordmark's top-left cell sits on screen, and
+// whether this window has room for it at all. The opening pulse draws the
+// wordmark in the same cells, so the two line up exactly.
+func (m *model) welcomeMark() (x, y int, ok bool) {
+	cw, mx := m.column()
+	bodyH := m.height - 4
+	ww := wordmarkWidth(brandWordmark)
+	if cw < ww || bodyH < 12 {
+		return 0, 0, false
+	}
+	const rows = wordmarkRows + 5 // wordmark, gap, tagline, two gaps, CTA
+	return mx + (cw-ww)/2, 2 + (bodyH-rows)/2, true
+}
+
 func (m *model) viewWelcome(cw, bodyH int) block {
 	th := m.th
 	wf := m.welcomeFrame
@@ -50,7 +64,17 @@ func (m *model) viewWelcome(cw, bodyH int) block {
 				shimmer = x
 			}
 		}
-		for _, l := range renderWordmark(th, brandWordmark, 5, offs, shimmer) {
+		mark := renderWordmark(th, brandWordmark, wordmarkRows, offs, shimmer)
+		if m.intro.on {
+			// The opening pulse is uncovering the page: the wordmark glows
+			// white where the wave has just left and cools as it moves on.
+			x0, y0, _ := m.welcomeMark()
+			_, trail := introFronts(m.intro.frame)
+			mark = renderWordmarkGlow(th, brandWordmark, wordmarkRows, func(cx, row int) float64 {
+				return introWake(trail, x0+cx, y0+row, m.width, m.height)
+			})
+		}
+		for _, l := range mark {
 			out = append(out, center(l, cw))
 		}
 	} else {

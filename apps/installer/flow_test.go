@@ -91,8 +91,16 @@ func frames(m *model, n int) bool {
 }
 
 // newTestModel builds a model at a given size with the first look at this PC
-// already done.
+// already done and the opening pulse skipped, so it starts on Welcome.
 func newTestModel(t *testing.T, be Backend, w, h int, o options) *model {
+	t.Helper()
+	m := newIntroModel(t, be, w, h, o)
+	m.skipIntro()
+	return m
+}
+
+// newIntroModel is newTestModel with the opening pulse still to play.
+func newIntroModel(t *testing.T, be Backend, w, h int, o options) *model {
 	t.Helper()
 	m := newModel(be, o)
 	t.Cleanup(m.cancel)
