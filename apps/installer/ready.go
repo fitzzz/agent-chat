@@ -115,17 +115,11 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 
 	guide := th.body.Render("Copy and paste this into ") + th.strong.Render("one of your open agent sessions:")
 
-	// The one badge: its fill runs through the brand gradient.
-	var badge strings.Builder
-	label := []rune(" " + nextStepLabel + " ")
-	for i, r := range label {
-		f := float64(i) / float64(len(label)-1) * 0.55
-		badge.WriteString(n().Bold(true).Italic(true).Foreground(th.onAccent).Background(th.brandAt(f)).Render(string(r)))
-	}
+	// Plain gradient text for the top-border title (no pill background).
+	title := th.gradientText(nextStepLabel, true)
 
-	// The prompt sits on one line whenever the window allows it, so a mouse
-	// selection can never pick up a line break. c copies it either way.
-	chip := n().Bold(true).Foreground(th.text).Background(th.surface).Padding(0, 1)
+	// The prompt sits on one line whenever the window allows it, wearing the
+	// brand gradient fill so it is the unmistakable focal point to copy.
 	var prompt []string
 	wrapped := wrap(sharePrompt, max(8, inner-2))
 	lw := 0
@@ -133,21 +127,26 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 		lw = max(lw, ansi.StringWidth(l))
 	}
 	for _, l := range wrapped {
-		prompt = append(prompt, chip.Render(padTo(l, lw)))
+		runes := []rune(" " + padTo(l, lw) + " ")
+		var pb strings.Builder
+		for i, r := range runes {
+			f := float64(i) / float64(max(1, len(runes)-1)) * 0.72
+			bg := m.popColor("copied", th.brandAt(f))
+			pb.WriteString(n().Bold(true).Foreground(th.onAccent).Background(bg).Render(string(r)))
+		}
+		prompt = append(prompt, pb.String())
 	}
 
-	// The copy button (right-aligned, solid violet, with an underlined C
-	// mnemonic for the 'c' shortcut), with the Copied! badge springing out to
-	// its left so the button stays anchored on the right edge.
-	btnBg := m.popColor("copied", th.violet)
-	btnBase := n().Bold(true).Foreground(th.onAccent).Background(btnBg)
-	btn := btnBase.Render(" ") + btnBase.Underline(true).Render("C") + btnBase.Render("opy Prompt ")
-	pill := btn
+	// Right-aligned Charm keyboard hint (no button chrome, keeping native mouse
+	// text selection intact), with the Copied! badge springing in to its left.
+	hint := th.accent.Render("→") + " " + th.mute.Render("Press ") +
+		th.accent.Bold(true).Render("c") + th.mute.Render(" to copy")
+	pill := hint
 	if p := m.copied.pos; p > 0.12 {
 		pad := strings.Repeat(" ", max(0, min(3, int(math.Round(p*2)))))
 		copied := n().Bold(true).Foreground(th.onAccent).Background(m.popColor("copied", th.pink)).
 			Render(pad + "✓ Copied!" + pad)
-		pill = copied + "  " + btn
+		pill = copied + "  " + hint
 	}
 
 	var body []string
@@ -177,13 +176,13 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 	for i, l := range lines {
 		lines[i] = padTo(l, W)
 	}
-	// Embed the gradient Next step badge directly into the top border line.
+	// Embed the Next Step title directly into the top border line.
 	if len(lines) > 0 {
-		bStr := " " + badge.String() + " "
-		bw := ansi.StringWidth(bStr)
+		tStr := " " + title + " "
+		tw := ansi.StringWidth(tStr)
 		col := max(2, padX)
-		if col+bw < W-1 {
-			lines[0] = ansi.Cut(lines[0], 0, col) + bStr + ansi.Cut(lines[0], col+bw, W)
+		if col+tw < W-1 {
+			lines[0] = ansi.Cut(lines[0], 0, col) + tStr + ansi.Cut(lines[0], col+tw, W)
 		}
 	}
 	return lines

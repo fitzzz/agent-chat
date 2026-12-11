@@ -59,24 +59,20 @@ func TestReadyLeadsWithTheHeadlineAndOneNextStep(t *testing.T) {
 		if !found {
 			t.Errorf("%v: the prompt must sit on a single line:\n%s", sz, s)
 		}
-		if !strings.Contains(s, "Copy Prompt") {
-			t.Errorf("%v: the copy button is missing:\n%s", sz, s)
+		if !strings.Contains(s, "Press c to copy") {
+			t.Errorf("%v: the copy hint is missing:\n%s", sz, s)
 		}
-		if strings.Contains(s, "c  Copy Prompt") || strings.Contains(s, "c Copy Prompt") {
-			t.Errorf("%v: the copy button should not carry a leading c keycap:\n%s", sz, s)
+		if strings.Contains(s, "Copy Prompt") || strings.Contains(s, "Copy prompt") {
+			t.Errorf("%v: fake Copy Prompt button should be replaced by Press c to copy:\n%s", sz, s)
 		}
 		if !strings.Contains(s, "one of your open agent sessions:") {
 			t.Errorf("%v: the prompt instruction should end with a colon:\n%s", sz, s)
 		}
 		if badgeRow := row(s, nextStepLabel); badgeRow < 0 || !strings.Contains(lines[badgeRow], "╭") || !strings.Contains(lines[badgeRow], "╮") {
-			t.Errorf("%v: Next Step badge should sit in the top border of the callout box:\n%s", sz, s)
+			t.Errorf("%v: Next Step title should sit in the top border of the callout box:\n%s", sz, s)
 		}
 		if !strings.Contains(s, "▔") {
 			t.Errorf("%v: demo windows should have a chrome divider beneath the title bar:\n%s", sz, s)
-		}
-		raw := m.View().Content
-		if !strings.Contains(raw, ";4;") && !strings.Contains(raw, "[4;") && !strings.Contains(raw, ";4m") {
-			t.Errorf("%v: the C in Copy Prompt should be underlined as a key mnemonic", sz)
 		}
 	}
 }
