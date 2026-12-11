@@ -659,3 +659,66 @@ func TestPreflightFailureIsShownWithRetry(t *testing.T) {
 		t.Fatalf("retry should look at this PC again (phase %d)", m.signPhase)
 	}
 }
+
+func TestHarnessVersionWarningSurfacesOnApplyAndDedupesWithDoctor(t *testing.T) {
+	const warnMsg = "Antigravity 1.5.24 (< 1.5.25) drops eager/alwaysLoad MCP tools in agy acp/Paseo and blocks matching tool calls on hook error; upgrade to >= 1.5.27 and restart open sessions."
+	const restartMsg = "Restart open sessions (or Paseo daemon) to load Agent Chat."
+	f := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.PlanWarnings = map[string][]string{"agy": {warnMsg}}
+		s.PlanFixes = map[string]string{"agy": "agy update"}
+		s.RestartNote = restartMsg
+		s.DoctorWarnings = []Finding{
+			{
+				OK:         true,
+				Severity:   "warn",
+				Category:   "client",
+				Harness:    "agy",
+				Code:       "agy_version_warning",
+				Message:    warnMsg,
+				FixCommand: "agy update",
+			},
+		}
+	})
+	m := newTestModel(t, f.be, 120, 38, options{})
+	press(m, "enter", "enter", "enter", "enter")
+	finishApply(t, m)
+	if m.apply.phase != applyDone {
+		t.Fatalf("version warning must not fail setup: %s", m.apply.failure)
+	}
+	if len(m.apply.warnings) != 1 {
+		t.Fatalf("identical plan and doctor warnings must be deduped to 1, got %+v", m.apply.warnings)
+	}
+	s := screen(m)
+	for _, want := range []string{"Setup finished, with a note", "! Antigravity 1.5.24", "$ agy update", restartMsg, "Press enter to continue"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("Apply screen missing %q:\n%s", want, s)
+		}
+	}
+	if count := strings.Count(s, "$ agy update"); count != 1 {
+		t.Errorf("expected $ agy update once, saw %d:\n%s", count, s)
+	}
+	// Ready screen stays visually untouched (no warning banner crowding Go Live).
+	press(m, "enter")
+	if m.step != stepReady {
+		t.Fatal("enter should advance from Apply to Ready")
+	}
+	if rs := screen(m); strings.Contains(rs, "agy update") {
+		t.Fatalf("Go Live screen should remain clean:\n%s", rs)
+	}
+}
+
+func TestPlanOnlyWarningWithoutDoctorWarningStillSurfaces(t *testing.T) {
+	const warnMsg = "Claude Code disableAllHooks is true; hooks will not run until disabled."
+	f := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.PlanWarnings = map[string][]string{"claude": {warnMsg}}
+	})
+	m := newTestModel(t, f.be, 120, 38, options{})
+	press(m, "enter", "enter", "enter", "enter")
+	finishApply(t, m)
+	s := screen(m)
+	if !strings.Contains(s, "Setup finished, with a note") || !strings.Contains(s, "! Claude Code disableAllHooks") {
+		t.Fatalf("plan-only warning must never be swallowed:\n%s", s)
+	}
+}

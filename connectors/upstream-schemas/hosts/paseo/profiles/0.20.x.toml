@@ -32,4 +32,5 @@ commands = [
 notices = [
   "Prefer bundled headless <appdir>/resources/bin/paseo over Electron AppRun to avoid headless crashes and startup log noise on stdout.",
   "Always pass explicit --behavior steer --no-wait --json because external callers without PASEO_AGENT_ID default to interrupt.",
+  "After upgrading Antigravity (`agy update`), refresh Antigravity in Paseo (Settings -> Providers -> Antigravity -> Refresh) and run `paseo daemon restart` when idle so long-running `agy acp` processes pick up the new binary and eager MCP tools while preserving chat history via ACP session resume.",
 ]

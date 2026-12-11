@@ -3,17 +3,17 @@ descriptor_name = "antigravity"
 display_name = "Antigravity"
 
 [provenance]
-status = "verified_binary"
-verified_versions = ["1.5.28"]
+status = "verified_live"
+verified_versions = ["1.5.24", "1.5.28"]
 verified_oses = ["linux"]
-verified_date = "2026-12-10"
+verified_date = "2026-12-11"
 evidence = [
+  "live dogfood 2026-12-11 on Linux x86_64: agy 1.5.24 inside Paseo `agy acp` dropped eager/_meta[\"antigravity/alwaysLoad\"] MCP tools and did not hot-reload mcp_config.json edits until `agy update` (>=1.5.27) + fresh session restart",
   "agy --help confirms `agy acp --stdio` on 1.5.28",
-  "live ACP handshake over stdio remains unverified",
 ]
 
 [acp]
 acp_supported = true
 command = "agy"
 args = ["acp", "--stdio"]
-version_req = ">=1.5.0"
+version_req = ">=1.5.27"

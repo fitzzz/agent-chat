@@ -80,6 +80,27 @@ func TestShellExitSummaries(t *testing.T) {
 	if !strings.Contains(joined, "  ! By hand    Cursor: the file is read-only") || !strings.Contains(joined, "               {\n                 \"a\": 1\n               }") {
 		t.Fatalf("manual step summary:\n%s", joined)
 	}
+
+	// Harness version warnings and restart note appear calmly in the receipt.
+	m = bare(t, options{})
+	m.completed, m.mutated = true, true
+	m.apply.restartNote = "Restart open sessions (or Paseo daemon) to load Agent Chat."
+	m.apply.warnings = []applyWarning{{
+		harness: "agy",
+		message: "Antigravity 1.5.24 (< 1.5.25) drops eager/alwaysLoad MCP tools in agy acp/Paseo; upgrade to >= 1.5.27.",
+		fix:     "agy update",
+	}}
+	got = receipt(m)
+	joined = strings.Join(got, "\n")
+	for _, want := range []string{
+		"  · Restart    Restart open sessions (or Paseo daemon) to load Agent Chat.",
+		"  ! Warning    Antigravity 1.5.24",
+		"               agy update",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("warning/restart summary missing %q:\n%s", want, joined)
+		}
+	}
 }
 
 func TestShellSummariesFitEightyColumnsWithNoDashes(t *testing.T) {
@@ -89,6 +110,15 @@ func TestShellSummariesFitEightyColumnsWithNoDashes(t *testing.T) {
 		func(m *model) { m.signedNow = true },
 		func(m *model) { m.mutated = true },
 		func(m *model) { m.demo = true },
+		func(m *model) {
+			m.completed, m.mutated = true, true
+			m.apply.restartNote = "Restart open sessions (or Paseo daemon) to load Agent Chat."
+			m.apply.warnings = []applyWarning{{
+				harness: "agy",
+				message: "Antigravity 1.5.24 (< 1.5.25) drops eager/alwaysLoad MCP tools in agy acp/Paseo and blocks matching tool calls on hook error; upgrade to >= 1.5.27 and restart open sessions.",
+				fix:     "agy update",
+			}}
+		},
 	}
 	for i, v := range variants {
 		m := bare(t, options{})

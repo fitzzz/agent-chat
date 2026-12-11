@@ -82,6 +82,8 @@ fails_open_on_error = true
 requires_trust_review = false
 
 [follow_ups]
+requires_session_restart = true
 notices = [
+  "Restart open Antigravity or Paseo (`agy acp`) sessions after connecting or updating so eager MCP tools load cleanly.",
   "Workspace .agents/mcp_config.json remains unverified; prefer user-scope ~/.gemini/config/mcp_config.json.",
 ]

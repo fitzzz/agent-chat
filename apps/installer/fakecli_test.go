@@ -29,20 +29,24 @@ func TestMain(m *testing.M) {
 
 // fakeState is everything the fake remembers between calls.
 type fakeState struct {
-	Contract   int          `json:"contract"`
-	SignedIn   bool         `json:"signed_in"`
-	Running    bool         `json:"running"`
-	Server     string       `json:"server"`
-	Default    string       `json:"default"`
-	Own        bool         `json:"own"`
-	Reads      bool         `json:"reads"`
-	Clients    []fakeClient `json:"clients"`
-	Setup      string       `json:"setup"`       // ok, error, hang, manual
-	Blocked    []string     `json:"blocked"`     // harnesses whose files are read-only
-	StaleOnce  bool         `json:"stale_once"`  // the first apply reports a stale plan
-	DoctorFail bool         `json:"doctor_fail"` // doctor reports a failed check
-	OwnRefused bool         `json:"own_refused"` // the presence check is declined
-	LastPlan   string       `json:"last_plan"`
+	Contract       int                 `json:"contract"`
+	SignedIn       bool                `json:"signed_in"`
+	Running        bool                `json:"running"`
+	Server         string              `json:"server"`
+	Default        string              `json:"default"`
+	Own            bool                `json:"own"`
+	Reads          bool                `json:"reads"`
+	Clients        []fakeClient        `json:"clients"`
+	Setup          string              `json:"setup"`       // ok, error, hang, manual
+	Blocked        []string            `json:"blocked"`     // harnesses whose files are read-only
+	StaleOnce      bool                `json:"stale_once"`  // the first apply reports a stale plan
+	DoctorFail     bool                `json:"doctor_fail"` // doctor reports a failed check
+	DoctorWarnings []Finding           `json:"doctor_warnings,omitempty"`
+	PlanWarnings   map[string][]string `json:"plan_warnings,omitempty"`
+	PlanFixes      map[string]string   `json:"plan_fixes,omitempty"`
+	RestartNote    string              `json:"restart_note,omitempty"`
+	OwnRefused     bool                `json:"own_refused"` // the presence check is declined
+	LastPlan       string              `json:"last_plan"`
 }
 
 type fakeClient struct {
@@ -227,6 +231,12 @@ func fakeCLI(dir string, args []string) int {
 					}
 				}
 			}
+			if ws := s.PlanWarnings[id]; len(ws) > 0 {
+				e["warnings"] = ws
+			}
+			if fix := s.PlanFixes[id]; fix != "" {
+				e["fix_command"] = fix
+			}
 			edits = append(edits, e)
 		}
 		for _, id := range enable {
@@ -238,6 +248,9 @@ func fakeCLI(dir string, args []string) int {
 		plan := map[string]interface{}{
 			"contract_version": s.Contract, "workspace": false, "claude_channel": false,
 			"enable": enable, "disable": disable, "has_blocked": blocked, "edits": edits,
+		}
+		if s.RestartNote != "" && len(enable) > 0 {
+			plan["restart_note"] = s.RestartNote
 		}
 		raw, _ := json.MarshalIndent(plan, "", "  ")
 		s.LastPlan = string(raw)
@@ -293,6 +306,16 @@ func fakeCLI(dir string, args []string) int {
 					"harness": c.ID, "code": c.ID + "_mcp_ok", "message": c.ID + " config is coherent"})
 			}
 		}
+		for _, w := range s.DoctorWarnings {
+			item := map[string]interface{}{
+				"ok": true, "severity": "warn", "category": "client",
+				"harness": w.Harness, "code": w.Code, "message": w.Message,
+			}
+			if w.FixCommand != "" {
+				item["fix_command"] = w.FixCommand
+			}
+			findings = append(findings, item)
+		}
 		if s.DoctorFail {
 			findings = append(findings, map[string]interface{}{"ok": false, "severity": "fail", "category": "daemon",
 				"code": "peers_connected", "message": "connected to peers", "fix_command": "agentchat setup"})
@@ -301,6 +324,16 @@ func fakeCLI(dir string, args []string) int {
 			"contract_version": s.Contract, "healthy": !s.DoctorFail, "findings": findings,
 		}, "", "  ")
 		fmt.Println(string(raw))
+		for _, w := range s.DoctorWarnings {
+			item := map[string]interface{}{
+				"ok": true, "severity": "warn", "category": "client",
+				"harness": w.Harness, "code": w.Code, "message": w.Message,
+			}
+			if w.FixCommand != "" {
+				item["fix_command"] = w.FixCommand
+			}
+			findings = append(findings, item)
+		}
 		if s.DoctorFail {
 			return fail(1, "some checks failed") // the real CLI exits non-zero too
 		}

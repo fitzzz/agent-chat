@@ -448,3 +448,24 @@ func TestUpdateKeepsFramesRunningOnlyWhenNeeded(t *testing.T) {
 		t.Fatal("Update should schedule a frame while something moves")
 	}
 }
+
+func TestApplyWarningAndRestartNoteFitAllWindowSizes(t *testing.T) {
+	const warnMsg = "Antigravity 1.5.24 (< 1.5.25) drops eager/alwaysLoad MCP tools in agy acp/Paseo and blocks matching tool calls on hook error; upgrade to >= 1.5.27 and restart open sessions."
+	const restartMsg = "Restart open sessions (or Paseo daemon) to load Agent Chat."
+	for _, sz := range [][2]int{{120, 38}, {80, 24}, {64, 20}} {
+		f := newFake(t, func(s *fakeState) {
+			s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+			s.PlanWarnings = map[string][]string{"agy": {warnMsg}}
+			s.PlanFixes = map[string]string{"agy": "agy update"}
+			s.RestartNote = restartMsg
+			s.DoctorWarnings = []Finding{{
+				OK: true, Severity: "warn", Category: "client",
+				Harness: "agy", Code: "agy_version_warning", Message: warnMsg, FixCommand: "agy update",
+			}}
+		})
+		m := newTestModel(t, f.be, sz[0], sz[1], options{noMotion: true})
+		press(m, "enter", "enter", "enter", "enter")
+		finishApply(t, m)
+		checkFrame(t, m, fmt.Sprintf("%dx%d apply with warning", sz[0], sz[1]))
+	}
+}

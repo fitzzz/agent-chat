@@ -3,11 +3,12 @@ display_name = "Antigravity"
 profiles = ["1.5.27", "legacy-pre-1.5.27"]
 
 [provenance]
-status = "verified_binary"
-verified_versions = ["1.5.27", "1.5.28"]
+status = "verified_live"
+verified_versions = ["1.5.24", "1.5.27", "1.5.28"]
 verified_oses = ["linux"]
-verified_date = "2026-12-10"
+verified_date = "2026-12-11"
 evidence = [
+  "live dogfood 2026-12-11 on Linux x86_64: agy 1.5.24 inside Paseo agy acp failed to load eager/alwaysLoad MCP tools until `agy update` + fresh session restart",
   "agy --version -> 1.5.28",
   "agy mcp --help and embedded changelog inspection on Linux x86_64",
   "macOS and Windows native runtime paths remain unverified",
