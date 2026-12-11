@@ -111,6 +111,15 @@ func newIntroModel(t *testing.T, be Backend, w, h int, o options) *model {
 
 func screen(m *model) string { return ansi.Strip(m.View().Content) }
 
+// pageScreen is screen without the backdrop, for tests about a page's own
+// layout (which lines are blank, how many lines of text it has).
+func pageScreen(m *model) string {
+	was := m.backdrop
+	m.backdrop = backdropOff
+	defer func() { m.backdrop = was }()
+	return screen(m)
+}
+
 // finishApply runs frames until Apply stops moving.
 func finishApply(t *testing.T, m *model) {
 	t.Helper()

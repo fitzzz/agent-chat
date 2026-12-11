@@ -78,7 +78,9 @@ func (m *model) frameLines() []string {
 	for _, l := range m.viewFooter(cw) {
 		lines = append(lines, padTo(strings.Repeat(" ", mx)+l, m.width))
 	}
-	return m.overlayConfetti(lines)
+	lines = m.overlayConfetti(lines)
+	m.knock = clearing(page.lines, left, 2+top)
+	return m.paintBackdrop(lines, m.knock)
 }
 
 func (m *model) viewTooSmall() string {

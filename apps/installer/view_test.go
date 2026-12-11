@@ -284,7 +284,7 @@ func TestSignedInTypesSingularityGreeting(t *testing.T) {
 			t.Fatalf("singularity greeting skipped length %d: it must type one character at a time", n)
 		}
 	}
-	s := screen(m)
+	s := pageScreen(m)
 	if !strings.Contains(s, want) {
 		t.Fatalf("finished signed-in screen should show %q:\n%s", want, s)
 	}
@@ -372,7 +372,7 @@ func TestSafetyShowsOnlyTheTwoRealSettings(t *testing.T) {
 		m := newTestModel(t, f.be, sz[0], sz[1], options{})
 		press(m, "enter", "enter", "enter")
 		frames(m, 30)
-		s := screen(m)
+		s := pageScreen(m)
 		body := strings.Split(s, "\n")
 		body = body[2 : len(body)-2] // the page, without header and key bar
 		var text []string

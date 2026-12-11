@@ -126,6 +126,17 @@ that command to finish. Flags: `--demo` (a simulated backend that starts no proc
 shows a `demo` tag), `--server <url>`, `--agentchat-bin`, `--reduced-motion`, `--light`/`--dark`, `--plain`.
 Without a terminal it prints a read-only report and the command to run. Zero em dashes anywhere.
 
+Backdrop (prototype, `backdrop.go`): behind every page sits Hokusai's *Great Wave off Kanagawa* (public domain)
+in dim ASCII ink, after the Lip Gloss layout example's dim character field behind a dialog. The art ships as an
+embedded 240x240 grey ink map (`greatwave.png`, `//go:embed`; zero runtime file I/O or network), sculpted offline
+(blur, levels, edge trace, hand-traced wave back and hollow strokes, a clean Fuji snowcap and outline). Per window
+size, theme, background and strength it is resampled once (2:1 cell aspect, crop toward the crest and Fuji with up to
+1.25x squash, percentile contrast stretch over the visible crop, cell-scale unsharp) into a 9-step ASCII ramp
+(`.:-=+*#%@`) and 7 shades blended from the terminal's reported background toward Prussian blue. It fills only blank
+cells between the header and the key bar, never the padded clearing around the page block (full block height, content
+width + 4 cells, + 1 row), so page text, header, key bar and confetti are untouched and the opening pulse uncovers
+Welcome and the wave together. `b` (except while typing in the Self-hosted field) cycles subtle, medium and off.
+
 ### `packaging/install.sh`
 
 POSIX `sh` bootstrap for `curl ... | sh` on Linux and macOS (`x86_64`, `aarch64`). It prints `◖◗ Agent Chat`,
@@ -178,7 +189,7 @@ identity and skip sign-in:
 `mise run installer:check` (part of `mise run verify`) runs `gofmt -l`, `go vet ./...`, and `go test ./...` in
 `apps/installer`. The tests re-execute the test binary as a fake `agentchat` and drive the real `cliBackend`
 through every subprocess contract (argv, stdin kind, JSON, cancel), walk every screen frame-exact at `120x38` and
-`80x24`, check the Ready demo invariants (one `Next step`, link pasted in one frame, 18-22 s loop), run
+`80x24`, check that the backdrop never changes a page cell, the header, the key bar or the clearing (`backdrop_test.go`), check the Ready demo invariants (one `Next step`, link pasted in one frame, 18-22 s loop), run
 `packaging/install.sh` against a stub `systemctl` in a throwaway `HOME`, and fail the build if config logic
 (`TestZeroConfigLogicInGo`) or an em dash (`TestNoEmOrEnDashAnywhere`) appears. PTY and screenshot evidence stays
 outside Git (`AGENTCHAT_SHOTS_DIR` must point outside the repo).

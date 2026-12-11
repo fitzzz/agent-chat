@@ -107,6 +107,13 @@ type model struct {
 	shake      spring
 	pops       map[string]float64
 
+	// the Great Wave backdrop behind every page (backdrop.go)
+	backdrop backdropLevel
+	bd       backdrop
+	bg       rgb // the terminal's background, once it has told us
+	bgKnown  bool
+	knock    image.Rectangle // the clearing around the page on the last frame
+
 	// welcome
 	intro        intro // the opening pulse that plays before Welcome loads
 	welcomeFrame int
@@ -499,6 +506,9 @@ func (m *model) handle(msg tea.Msg) tea.Cmd {
 		if !m.themeForced {
 			m.th = newTheme(msg.IsDark())
 			m.applyTheme()
+		}
+		if msg.Color != nil && msg.IsDark() == m.th.dark {
+			m.bg, m.bgKnown = toRGB(msg.Color), true
 		}
 
 	case frameMsg:
@@ -1015,6 +1025,12 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 
+	// b cycles the backdrop on every page, except while typing an address.
+	if k == "b" && !m.editingURL() {
+		m.cycleBackdrop()
+		return nil
+	}
+
 	switch m.step {
 	case stepWelcome:
 		switch k {
@@ -1282,9 +1298,9 @@ func (m *model) bindings() []key.Binding {
 	switch m.step {
 	case stepWelcome:
 		if m.noMotion {
-			return []key.Binding{kb("enter", "set up"), quit}
+			return []key.Binding{kb("enter", "set up"), kb("b", "backdrop"), quit}
 		}
-		return []key.Binding{kb("enter", "set up"), kb("r", "replay intro"), quit}
+		return []key.Binding{kb("enter", "set up"), kb("r", "replay intro"), kb("b", "backdrop"), quit}
 	case stepSignIn:
 		switch m.signPhase {
 		case signLoading:

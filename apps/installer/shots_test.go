@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"image"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -21,6 +23,14 @@ func TestShots(t *testing.T) {
 	dark := os.Getenv("AGENTCHAT_SHOTS_LIGHT") == ""
 	f := newFake(t, func(s *fakeState) { s.Setup = "manual" })
 	m := newTestModel(t, f.be, w, h, options{forceDark: &dark})
+	// AGENTCHAT_SHOTS_BACKDROP=medium|off pictures the other backdrop strengths.
+	level := backdropSubtle
+	for l := backdropSubtle; l < backdropLevels; l++ {
+		if os.Getenv("AGENTCHAT_SHOTS_BACKDROP") == l.String() {
+			level = l
+		}
+	}
+	m.backdrop = level
 	n := 0
 	save := func(name string) {
 		n++
@@ -31,6 +41,7 @@ func TestShots(t *testing.T) {
 	}
 	// The opening pulse, every sixth frame, then Welcome as it hands over.
 	pulse := newIntroModel(t, f.be, w, h, options{forceDark: &dark})
+	pulse.backdrop = level
 	for i := 0; pulse.intro.on; i++ {
 		if i%6 == 0 {
 			p := filepath.Join(dir, fmt.Sprintf("%s-00-intro-%03d.ans", size, i))
@@ -109,5 +120,30 @@ func TestShots(t *testing.T) {
 			frames(m, 14)
 		}
 		save(fmt.Sprintf("ready-t%04d", at))
+	}
+}
+
+// TestBackdropShots saves the bare backdrop (no page, no clearing) at a few
+// window sizes when AGENTCHAT_SHOTS_DIR is set, to judge the picture itself.
+func TestBackdropShots(t *testing.T) {
+	dir := os.Getenv("AGENTCHAT_SHOTS_DIR")
+	if dir == "" {
+		t.Skip("set AGENTCHAT_SHOTS_DIR to save backdrop frames")
+	}
+	dark := os.Getenv("AGENTCHAT_SHOTS_LIGHT") == ""
+	for _, size := range [][2]int{{80, 24}, {120, 38}, {160, 48}, {200, 60}, {70, 50}} {
+		for l := backdropSubtle; l < backdropOff; l++ {
+			m := newModel(newDemoBackend(), options{forceDark: &dark, noMotion: true})
+			m.width, m.height, m.backdrop = size[0], size[1], l
+			lines := make([]string, size[1])
+			for i := range lines {
+				lines[i] = strings.Repeat(" ", size[0])
+			}
+			lines = m.paintBackdrop(lines, image.Rectangle{})
+			p := filepath.Join(dir, fmt.Sprintf("bare-%dx%d-%s.ans", size[0], size[1], l))
+			if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }
