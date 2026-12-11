@@ -1,0 +1,479 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+)
+
+// Apply is the only step that changes this PC. It runs the real CLI, one
+// command at a time, in a fixed order:
+//
+//  1. agentchat clients plan + clients apply, when a harness was switched
+//  2. agentchat settings ..., for each safety switch that was changed
+//  3. agentchat doctor
+//
+// and then stops at 100% until the person presses enter.
+
+const (
+	applyIdle = iota
+	applyRunning
+	applyDone
+	applyFailed
+)
+
+type rowState int
+
+const (
+	rowPending rowState = iota
+	rowRunning
+	rowOK
+	rowWarn
+	rowFail
+)
+
+// applyRow is one line of the Apply page.
+type applyRow struct {
+	key    string
+	label  string
+	state  rowState
+	detail string // a quiet word after the label
+	fix    string // a command that would put a problem right
+}
+
+type applyKind int
+
+const (
+	kindPlan applyKind = iota
+	kindApply
+	kindOwn
+	kindReads
+	kindDoctor
+)
+
+// applyStep is one CLI command.
+type applyStep struct {
+	kind applyKind
+	cmd  string // the quiet "$ agentchat ..." preview
+}
+
+// manualStep is a harness the CLI would not edit (a read-only or Nix-managed
+// file), with the CLI's own reason and the snippet to add by hand.
+type manualStep struct {
+	name, reason, snippet string
+}
+
+type applyState struct {
+	phase   int
+	run     int // bumps on every start, so late results are ignored
+	steps   []applyStep
+	idx     int
+	done    int // commands finished, for the progress bar
+	dwell   int // frames the current command has been on screen
+	result  *applyMsg
+	rows    []applyRow
+	reveal  int  // harness rows still to tick over, one at a time
+	started bool // the first command has been sent
+
+	enable, disable []string
+	plan            Plan
+	replanned       bool
+	attempts        int
+	manual          []manualStep
+	failure         string
+	notes           int // rows that ended as a warning or a failure
+}
+
+// applyMsg is the result of one CLI command.
+type applyMsg struct {
+	run    int
+	kind   applyKind
+	err    error
+	plan   Plan
+	value  bool
+	report DoctorReport
+}
+
+// minDwell keeps each command on screen long enough to read.
+const minDwell = 20
+
+// writing reports whether the running command changes files or settings.
+func (a *applyState) writing() bool {
+	if a.idx >= len(a.steps) {
+		return false
+	}
+	switch a.steps[a.idx].kind {
+	case kindApply, kindOwn, kindReads:
+		return true
+	}
+	return false
+}
+
+// stateWord is the word shown beside a setting.
+func stateWord(on bool) string {
+	if on {
+		return "On"
+	}
+	return "Off"
+}
+
+func cmdline(args ...string) string { return brandCLI + " " + strings.Join(args, " ") }
+
+func (m *model) startApply() {
+	a := &m.apply
+	run := a.run + 1
+	*a = applyState{phase: applyRunning, run: run}
+	a.enable, a.disable = m.harnessDelta()
+	m.quitting = false
+	m.progress.set(0)
+
+	if len(a.enable)+len(a.disable) == 0 {
+		a.rows = append(a.rows, applyRow{key: "harness", label: "Coding harnesses already up to date", state: rowOK})
+	} else {
+		a.steps = append(a.steps,
+			applyStep{kindPlan, cmdline(planArgs(a.enable, a.disable)...)},
+			applyStep{kindApply, cmdline(applyArgs...)})
+		for _, id := range a.enable {
+			a.rows = append(a.rows, applyRow{key: "h:" + id, label: m.clientName(id)})
+		}
+		for _, id := range a.disable {
+			a.rows = append(a.rows, applyRow{key: "h:" + id, label: m.clientName(id), detail: "disconnect"})
+		}
+	}
+	if m.settingsKnown {
+		if m.safety[safetyOwn] != m.safetyBase[safetyOwn] {
+			a.steps = append(a.steps, applyStep{kindOwn, cmdline("settings", "own-computer-actions", onOff(m.safety[safetyOwn]))})
+			a.rows = append(a.rows, applyRow{key: "own", label: safetyTitles[safetyOwn], detail: stateWord(m.safety[safetyOwn])})
+		}
+		if m.safety[safetyReads] != m.safetyBase[safetyReads] {
+			a.steps = append(a.steps, applyStep{kindReads, cmdline("settings", "workspace-only-reads", onOff(m.safety[safetyReads]))})
+			a.rows = append(a.rows, applyRow{key: "reads", label: safetyTitles[safetyReads], detail: stateWord(m.safety[safetyReads])})
+		}
+	}
+	a.steps = append(a.steps, applyStep{kindDoctor, cmdline("doctor")})
+	a.rows = append(a.rows,
+		applyRow{key: "service", label: "Background service"},
+		applyRow{key: "doctor", label: "Health check"})
+}
+
+// runStep starts the current command.
+func (m *model) runStep() tea.Cmd {
+	a := &m.apply
+	run, be := a.run, m.be
+	st := a.steps[a.idx]
+	a.dwell, a.result = 0, nil
+	switch st.kind {
+	case kindPlan:
+		a.setHarnessRows(rowRunning)
+		enable, disable := a.enable, a.disable
+		return m.call(func(ctx context.Context) tea.Msg {
+			p, err := be.Plan(ctx, enable, disable)
+			return applyMsg{run: run, kind: kindPlan, err: err, plan: p}
+		})
+	case kindApply:
+		m.mutated = true
+		plan := a.plan
+		return m.call(func(ctx context.Context) tea.Msg {
+			_, err := be.Apply(ctx, plan)
+			return applyMsg{run: run, kind: kindApply, err: err}
+		})
+	case kindOwn:
+		m.mutated = true
+		a.row("own").state = rowRunning
+		on := m.safety[safetyOwn]
+		if on {
+			m.say("Confirm on this PC if it asks.")
+		}
+		return m.call(func(ctx context.Context) tea.Msg {
+			v, err := be.SetOwnComputerActions(ctx, on)
+			return applyMsg{run: run, kind: kindOwn, err: err, value: v}
+		})
+	case kindReads:
+		m.mutated = true
+		a.row("reads").state = rowRunning
+		on := m.safety[safetyReads]
+		return m.call(func(ctx context.Context) tea.Msg {
+			v, err := be.SetWorkspaceOnlyReads(ctx, on)
+			return applyMsg{run: run, kind: kindReads, err: err, value: v}
+		})
+	default:
+		a.row("service").state = rowRunning
+		a.row("doctor").state = rowRunning
+		return m.call(func(ctx context.Context) tea.Msg {
+			r, err := be.Doctor(ctx)
+			return applyMsg{run: run, kind: kindDoctor, err: err, report: r}
+		})
+	}
+}
+
+// row finds a row by key. A missing key gets a scratch row, so callers never
+// have to check.
+func (a *applyState) row(key string) *applyRow {
+	for i := range a.rows {
+		if a.rows[i].key == key {
+			return &a.rows[i]
+		}
+	}
+	return &applyRow{}
+}
+
+func (a *applyState) setHarnessRows(s rowState) {
+	for i := range a.rows {
+		if strings.HasPrefix(a.rows[i].key, "h:") && a.rows[i].state != rowWarn {
+			a.rows[i].state = s
+		}
+	}
+}
+
+// advanceApply runs once a frame. It starts the first command when the page
+// has landed, and consumes each result once it has been on screen a moment.
+func (m *model) advanceApply() {
+	a := &m.apply
+	if a.phase != applyRunning {
+		return
+	}
+	if !a.started {
+		if m.stepFrame < 14 {
+			return // the page is still landing
+		}
+		a.started = true
+		m.pending = append(m.pending, m.runStep())
+		return
+	}
+	a.dwell++
+	// Harness rows tick over one at a time after the real write lands.
+	if a.reveal > 0 && a.dwell%5 == 0 {
+		for i := range a.rows {
+			if strings.HasPrefix(a.rows[i].key, "h:") && a.rows[i].state == rowRunning {
+				a.rows[i].state = rowOK
+				m.pops["task:"+a.rows[i].key] = 1
+				a.reveal--
+				break
+			}
+		}
+		if a.reveal > 0 {
+			return
+		}
+	}
+	if a.result == nil || a.dwell < minDwell || a.reveal > 0 {
+		return
+	}
+	res := *a.result
+	a.result = nil
+	m.finishStep(res)
+}
+
+// next moves on to the following command, or finishes.
+func (m *model) next() {
+	a := &m.apply
+	a.idx++
+	a.done++
+	m.progress.target = min(1, float64(a.done)/float64(max(1, len(a.steps))))
+	if m.quitting {
+		m.pending = append(m.pending, m.quit())
+		return
+	}
+	if a.idx >= len(a.steps) {
+		a.phase = applyDone
+		a.notes = 0
+		for _, r := range a.rows {
+			if r.state == rowWarn || r.state == rowFail {
+				a.notes++
+			}
+		}
+		m.progress.target = 1
+		return
+	}
+	m.pending = append(m.pending, m.runStep())
+}
+
+func (m *model) failApply(msg string) {
+	a := &m.apply
+	a.phase = applyFailed
+	a.failure = msg
+	for i := range a.rows {
+		if a.rows[i].state == rowRunning {
+			a.rows[i].state = rowFail
+		}
+	}
+	m.nudge()
+	if m.quitting {
+		m.pending = append(m.pending, m.quit())
+	}
+}
+
+func without(ids, drop []string) []string {
+	var out []string
+	for _, id := range ids {
+		keep := true
+		for _, d := range drop {
+			keep = keep && id != d
+		}
+		if keep {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (m *model) finishStep(res applyMsg) {
+	a := &m.apply
+	switch res.kind {
+	case kindPlan:
+		if res.err != nil {
+			m.failApply(res.err.Error())
+			return
+		}
+		if blocked := res.plan.blockedIDs(); len(blocked) > 0 {
+			// The CLI refuses a plan with a blocked target, so set those
+			// harnesses aside, keep the CLI's own reason and snippet for the
+			// person, and plan the rest again.
+			for _, e := range res.plan.Edits {
+				if e.Blocked == nil {
+					continue
+				}
+				a.manual = append(a.manual, manualStep{m.clientName(e.Harness), oneLine(e.Blocked.Reason), e.Blocked.ManualSnippet})
+			}
+			for _, id := range blocked {
+				r := a.row("h:" + id)
+				r.state, r.detail = rowWarn, "needs a manual step"
+			}
+			a.enable, a.disable = without(a.enable, blocked), without(a.disable, blocked)
+			if len(a.enable)+len(a.disable) > 0 {
+				if !a.replanned {
+					a.replanned = true
+					a.steps[a.idx].cmd = cmdline(planArgs(a.enable, a.disable)...)
+					m.pending = append(m.pending, m.runStep())
+					return
+				}
+				// Still blocked on a second look: leave the rest alone.
+				for i := range a.rows {
+					if strings.HasPrefix(a.rows[i].key, "h:") && a.rows[i].state == rowRunning {
+						a.rows[i].state, a.rows[i].detail = rowWarn, "not changed"
+					}
+				}
+				a.enable, a.disable = nil, nil
+			}
+			a.idx++ // nothing left to write: skip clients apply
+			a.done++
+			m.next()
+			return
+		}
+		a.plan = res.plan
+		if len(res.plan.Edits) == 0 {
+			// Already as asked: there is nothing to write.
+			a.setHarnessRows(rowOK)
+			m.commitHarnesses()
+			a.idx++
+			a.done++
+		}
+		m.next()
+
+	case kindApply:
+		if res.err != nil {
+			// A harness may rewrite its own config between plan and apply.
+			// The CLI then refuses the stale plan, so plan once more.
+			if a.attempts < 1 {
+				a.attempts++
+				a.idx--
+				a.done--
+				m.pending = append(m.pending, m.runStep())
+				return
+			}
+			m.failApply(res.err.Error())
+			return
+		}
+		m.commitHarnesses()
+		for _, r := range a.rows {
+			if strings.HasPrefix(r.key, "h:") && r.state == rowRunning {
+				a.reveal++
+			}
+		}
+		if m.noMotion {
+			a.setHarnessRows(rowOK)
+			a.reveal = 0
+		}
+		m.next()
+
+	case kindOwn, kindReads:
+		i, key := safetyOwn, "own"
+		if res.kind == kindReads {
+			i, key = safetyReads, "reads"
+		}
+		r := a.row(key)
+		if res.err != nil {
+			// Not fatal: the setting simply stays as it was.
+			r.state, r.detail = rowWarn, "not changed: "+res.err.Error()
+			m.safety[i] = m.safetyBase[i]
+			m.safetyKnob[i].target = b2f(m.safety[i])
+		} else {
+			r.state, r.detail = rowOK, stateWord(res.value)
+			m.safety[i], m.safetyBase[i] = res.value, res.value
+			m.safetyKnob[i].target = b2f(res.value)
+			m.pops["task:"+key] = 1
+		}
+		m.next()
+
+	case kindDoctor:
+		m.showDoctor(res)
+		m.next()
+	}
+}
+
+// commitHarnesses records that the harness switches are now what is on disk,
+// so going back and applying again does not repeat the work.
+func (m *model) commitHarnesses() {
+	a := &m.apply
+	for _, id := range a.enable {
+		m.baseline[id] = true
+	}
+	for _, id := range a.disable {
+		m.baseline[id] = false
+	}
+}
+
+// maxDoctorNotes is how many failed checks get a row of their own.
+const maxDoctorNotes = 3
+
+// showDoctor turns the real doctor report into rows: one for the background
+// service, one for the overall health check, and one for each check that did
+// not pass, with the command the CLI suggests to fix it.
+func (m *model) showDoctor(res applyMsg) {
+	a := &m.apply
+	svc, doc := a.row("service"), a.row("doctor")
+	if res.err != nil {
+		svc.state = rowWarn
+		doc.state, doc.detail, doc.fix = rowWarn, "could not run", brandCLI+" doctor"
+		return
+	}
+	svc.state, doc.state = rowOK, rowOK
+	m.pops["task:service"], m.pops["task:doctor"] = 1, 1
+	var bad []Finding
+	for _, f := range res.report.Findings {
+		if f.OK {
+			continue
+		}
+		bad = append(bad, f)
+		if f.Category == "state" || f.Category == "daemon" {
+			svc.state = rowFail
+		}
+	}
+	if len(bad) == 0 && res.report.Healthy {
+		return
+	}
+	doc.state = rowWarn
+	for i, f := range bad {
+		if i == maxDoctorNotes {
+			a.rows = append(a.rows, applyRow{key: "more", state: rowWarn,
+				label: fmt.Sprintf("and %d more", len(bad)-maxDoctorNotes), fix: brandCLI + " doctor"})
+			break
+		}
+		st := rowFail
+		if f.Severity == "warn" {
+			st = rowWarn
+		}
+		a.rows = append(a.rows, applyRow{key: "f:" + f.Code, state: st, label: oneLine(f.Message), fix: oneLine(f.FixCommand)})
+	}
+}

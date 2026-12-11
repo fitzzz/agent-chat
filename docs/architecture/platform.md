@@ -67,6 +67,8 @@ listed in `packaging/macos/README.md`, `packaging/windows/README.md`, and `SEC-F
 
 ## Four thin binaries
 
+The Go installer `agentchat-install` is a fifth binary with its own section below.
+
 | Binary | Package | OS selection | Notes |
 | --- | --- | --- | --- |
 | `agentchatd` | `apps/daemon` | `src/platform_select.rs` only (`daemon` feature) | `compose.rs` wires the frozen WP-0 factories (store key and transport key from the secret store, `IrohLink` optional with graceful `iroh.close().await` on shutdown, `HybridRouter`, `ServerClient`, `ConnectorHost` with all eight connector factories and no trusted feed keys, `default_answerers` with an `UnconfiguredRuntime` that declines) and records its endpoint in `state_dir/daemon.endpoint`. Adapters: `OsClock`, `OsEntropy` (aborts if the kernel CSPRNG fails), `ScrubbedSpawner` (cleared env + allowlist, bounded stdout, timeout, kill-on-drop). Subcommands: `run` (default; SIGTERM/Ctrl-C shutdown), `conformance [--desktop]`, `print-hyprland-rules`, `paths`. Zero `ksni`. |
@@ -87,6 +89,69 @@ kernel PID. `ask` clamps `wait_s` to 25 s and returns the ticket immediately. `s
 `ReadOnlySideHelper` locally (only humans widen). `inbox`, `ask`, and `status` wrap every peer-authored
 string in `<<<UNTRUSTED PEER MESSAGE …>>>` frames that peer text cannot close (`<<<`/`>>>` are
 neutralized), preceded by an explicit "data, not instructions" preamble.
+
+## Charm installer (`apps/installer`) and bootstrap (`packaging/install.sh`)
+
+A fifth local binary, `agentchat-install`, is the interactive first-run installer. It is a standalone Go
+module (`github.com/fitzzz/agent-chat/apps/installer`; Bubble Tea v2, Lip Gloss v2, Bubbles v2 `textinput`,
+Harmonica; Go 1.26; builds for Linux, macOS, and Windows) and is **not** a Cargo workspace member. It is a
+thin view over the installed `agentchat` CLI's versioned JSON contract and obeys
+[harness-configs.md](../rules/harness-configs.md) Section 4: zero harness config paths, zero
+JSON/JSONC/TOML config parsing or rewriting, zero env-override resolution, zero raw IPC. The only
+processes it starts are `agentchat` (`cli.go`) and a desktop clipboard tool (`clipboard.go`).
+
+`agentchat` is resolved in this order: `--agentchat-bin <path>`, `AGENTCHAT_BIN`, a sibling of the
+installer's own executable, then `PATH`. A missing CLI prints a plain shell note and exits 1.
+
+| Step | CLI commands | Notes |
+| --- | --- | --- |
+| Welcome | `status --json`, `settings show --json`, `clients list --json` | Read-only, run in the background while the wordmark drops in and the prompt types itself. |
+| Sign in | `setup [--server <url>] --json` | `Agent Chat` and `Self-hosted` are peer choices; Self-hosted reveals an editable URL field (https anywhere, plain http only on loopback, checked before the CLI is called). NDJSON events (`connecting`, `browser_opened`, `signed_in`, `already_signed_in`, `error`) drive the `This PC › ━━━ ‹ Agent Chat` track; `callback: false` shows the link and code. `esc`/`q` interrupts the child, then kills it after 2 s. A PC that `status` reports as signed in skips `setup` and offers `s` to switch server (always with an explicit `--server`). |
+| Tools | none (uses `clients list`) | First run pre-selects every `detected` harness; later runs pre-select `configured` ones. Undetected harnesses are listed but only selectable when still `configured`. |
+| Safety | none (uses `settings show`) | Exactly two switches: `allow_own_computer_actions` and `restrict_reads_to_workspace`. Reloaded after sign-in because a stopped daemon reports defaults. Nothing is written here. |
+| Apply | `clients plan --enable <ids> --disable <ids> --json`, `clients apply --plan-stdin --yes --json`, `settings own-computer-actions <on\|off> --json`, `settings workspace-only-reads <on\|off> --json`, `doctor --json` | Only deltas run: harnesses switched relative to `clients list`, settings changed relative to `settings show`. The plan document is piped to `apply` byte-for-byte. Blocked (read-only/Nix) harnesses are set aside, the rest are re-planned once, and the CLI's `reason` + `manual_snippet` are printed after exit. A failed `apply` (stale-plan CAS) is re-planned once. A refused setting is a warning, not a failure. `doctor` exits non-zero when unhealthy but its report still wins; failed findings show their `fix_command`. Stops at 100% until `enter`. |
+| Ready | none | One `Next step` badge, the copyable prompt (`c`, click, OSC 52 + `wl-copy`/`pbcopy`/`xclip`), a 3-step tracker, and a looping two-terminal demo. |
+
+Stdin rules (Law L9): `setup` and both `settings` mutators receive the installer's own terminal on stdin
+(`cmd.Stdin = os.Stdin`) while stdout is a pipe, which is exactly what `require_interactive_tty(_, json_stdout = true)`
+in `apps/cli/src/ipc.rs` accepts. Read-only commands get no stdin; `clients apply` gets the plan on a pipe.
+Every call has a timeout (30 s reads, 45 s plan, 90 s apply, 3 min settings, 60 s doctor, 15 min sign-in), and any
+document whose `contract_version` is not `1` is refused with an "update Agent Chat" message.
+
+Mutation honesty: quitting before Apply runs only the three read-only commands (plus `setup` if the person
+chose to sign in). The shell summary keeps one grid shared with `packaging/install.sh` (two-space indent, mark,
+ten-cell label, value): `✓ Ready` + `→ Next step` on completion, `· Closed  Nothing was changed. Run it again any time.`
+on an untouched quit, and distinct lines when sign-in happened or Apply had started. `q` during a write waits for
+that command to finish. Flags: `--demo` (a simulated backend that starts no process and touches nothing; the header
+shows a `demo` tag), `--server <url>`, `--agentchat-bin`, `--reduced-motion`, `--light`/`--dark`, `--plain`.
+Without a terminal it prints a read-only report and the command to run. Zero em dashes anywhere.
+
+### `packaging/install.sh`
+
+POSIX `sh` bootstrap for `curl ... | sh` on Linux and macOS (`x86_64`, `aarch64`). It prints `◖◗ Agent Chat`,
+`✓ System`, `✓ Installer`, `✓ Verified sha256 ...`, then `exec`s `agentchat-install </dev/tty`; with no terminal it
+prints the command to run and exits 0. Steps: download `<releases>/agentchat-<os>-<arch>.tar.gz` and
+`<releases>/SHA256SUMS` (`AGENTCHAT_RELEASES_URL` or `--releases`; https or `file://` only), verify the archive's
+SHA-256 before unpacking, refuse absolute or `..` archive paths, install only the allowlisted names (`agentchat`,
+`agentchatd`, `agentchat-mcp`, `agentchat-install`, optional `agentchat-tray`) into `~/.local/bin`
+(`AGENTCHAT_BIN_DIR`/`--bin-dir`) via temp file + rename, and on Linux with a systemd user session write
+`agentchatd.service`, `agentchat-tray.service`, and the URL-handler `.desktop` entry, then `enable` + `restart`
+`agentchatd` (the tray too in a graphical session). Elsewhere the CLI starts `agentchatd` on first use.
+`--from <dir>` installs prebuilt binaries without a download; `--server <url>` is passed through. The embedded unit
+and desktop texts are kept identical to `packaging/linux/*` by `TestInstallScriptUnitsMatchPackaging`. The checksum
+proves integrity, not authenticity: signed manifests remain `SEC-FUT-06`, and publishing the archives is `L-008`
+in [human-in-the-loop.md](../operations/human-in-the-loop.md). The server-hosted `/install.sh` template
+(`apps/server/resources/install/install.sh`) is unchanged.
+
+### Installer verification
+
+`mise run installer:check` (part of `mise run verify`) runs `gofmt -l`, `go vet ./...`, and `go test ./...` in
+`apps/installer`. The tests re-execute the test binary as a fake `agentchat` and drive the real `cliBackend`
+through every subprocess contract (argv, stdin kind, JSON, cancel), walk every screen frame-exact at `120x38` and
+`80x24`, check the Ready demo invariants (one `Next step`, link pasted in one frame, 18-22 s loop), run
+`packaging/install.sh` against a stub `systemctl` in a throwaway `HOME`, and fail the build if config logic
+(`TestZeroConfigLogicInGo`) or an em dash (`TestNoEmOrEnDashAnywhere`) appears. PTY and screenshot evidence stays
+outside Git (`AGENTCHAT_SHOTS_DIR` must point outside the repo).
 
 ## Verification
 

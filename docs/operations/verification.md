@@ -22,6 +22,7 @@ checks:
 | `lint` | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Workspace lints (`unsafe_code`, `unwrap_used`, `expect_used`, `panic`, `todo`) + `clippy.toml` disallowed OS sockets/time/env APIs. |
 | `test` | `cargo nextest run --workspace --locked --no-fail-fast` + `cargo test --workspace --locked --doc` | All workspace unit, integration, conformance, and doc tests. |
 | `web:check` | `node tools/npm-licenses.mjs --check-web` | When `apps/server/node_modules` exists or `AGENTCHAT_REQUIRE_WEB=1`: TS typecheck, Vite build, and npm OSI license audit. |
+| `installer:check` | `gofmt -l` + `go vet ./...` + `go test ./...` in `apps/installer` (Go 1.26 via `mise`) | Charm Go installer: fake-`agentchat` subprocess contract tests, frame-exact screens at `120x38`/`80x24`, `packaging/install.sh` behavior against stubs, zero config logic in Go, zero em dashes. See [platform.md](../architecture/platform.md). |
 | `deny` | `cargo deny` (when installed; mandatory in CI) | Secondary RUSTSEC advisory, ban, and license verification via `deny.toml`. |
 
 ## Work-Package Ownership Gate

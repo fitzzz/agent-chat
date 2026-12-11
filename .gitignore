@@ -7,6 +7,14 @@ out/
 .venv/
 __pycache__/
 
+# Go installer build outputs and local caches (apps/installer)
+apps/installer/agentchat-install
+apps/installer/installer
+apps/installer/agentchat-install.exe
+apps/installer/*.test
+.gocache/
+.shots/
+
 # Local secrets and environment files
 .env
 .env.*

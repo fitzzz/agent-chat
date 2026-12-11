@@ -1,0 +1,116 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/charmbracelet/x/ansi"
+)
+
+func receipt(m *model) []string {
+	var out []string
+	for _, l := range receiptLines(m) {
+		out = append(out, ansi.Strip(l))
+	}
+	return out
+}
+
+func bare(t *testing.T, o options) *model {
+	t.Helper()
+	d := newDemoBackend()
+	d.pace = 0
+	m := newModel(d, o)
+	t.Cleanup(m.cancel)
+	return m
+}
+
+// The lines left in the shell keep Prototype 1's grid (two-space indent,
+// mark, ten-cell label, value) and only ever say what is true.
+func TestShellExitSummaries(t *testing.T) {
+	// Quit before anything happened.
+	m := bare(t, options{})
+	got := receipt(m)
+	if len(got) != 3 || got[1] != "  · Closed     Nothing was changed. Run it again any time." {
+		t.Fatalf("closed summary: %q", got)
+	}
+
+	// Finished.
+	m = bare(t, options{})
+	m.completed, m.mutated = true, true
+	got = receipt(m)
+	want := []string{
+		"",
+		"  ✓ Ready      Agent Chat is ready on this PC",
+		"",
+		"  → Next step  Paste this into one of your open agent sessions:",
+		"               " + sharePrompt,
+		"",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("ready summary:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	// Signed in during this run, then quit: "nothing was changed" would be untrue.
+	m = bare(t, options{})
+	m.signedNow = true
+	if got := receipt(m)[1]; got != "  · Closed     Signed in. Nothing else was changed. Run it again any time." {
+		t.Fatalf("signed-in summary: %q", got)
+	}
+
+	// Quit after Apply started writing.
+	m = bare(t, options{})
+	m.mutated = true
+	if got := receipt(m)[1]; !strings.HasPrefix(got, "  · Closed     Setup stopped part way.") {
+		t.Fatalf("part-way summary: %q", got)
+	}
+
+	// A rehearsal never claims this PC is ready.
+	m = bare(t, options{demo: true})
+	m.completed = true
+	if got := strings.Join(receipt(m), "\n"); strings.Contains(got, "Ready") || !strings.Contains(got, "· Demo       Nothing was changed.") {
+		t.Fatalf("demo summary: %q", got)
+	}
+
+	// A manual step is handed over with the CLI's reason and snippet.
+	m = bare(t, options{})
+	m.completed = true
+	m.apply.manual = []manualStep{{"Cursor", "the file is read-only", "{\n  \"a\": 1\n}"}}
+	got = receipt(m)
+	joined := strings.Join(got, "\n")
+	if !strings.Contains(joined, "  ! By hand    Cursor: the file is read-only") || !strings.Contains(joined, "               {\n                 \"a\": 1\n               }") {
+		t.Fatalf("manual step summary:\n%s", joined)
+	}
+}
+
+func TestShellSummariesFitEightyColumnsWithNoDashes(t *testing.T) {
+	variants := []func(*model){
+		func(m *model) {},
+		func(m *model) { m.completed, m.mutated = true, true },
+		func(m *model) { m.signedNow = true },
+		func(m *model) { m.mutated = true },
+		func(m *model) { m.demo = true },
+	}
+	for i, v := range variants {
+		m := bare(t, options{})
+		v(m)
+		for _, l := range receipt(m) {
+			if w := ansi.StringWidth(l); w > 79 {
+				t.Errorf("variant %d: %d cells wide, would wrap at 80 columns: %q", i, w, l)
+			}
+			if strings.ContainsAny(l, "\u2014\u2013") {
+				t.Errorf("variant %d: em or en dash in %q", i, l)
+			}
+			// The value column is the same on every row.
+			if len([]rune(l)) > 15 && strings.TrimSpace(l) != "" && l[:2] != "  " {
+				t.Errorf("variant %d: row is not on the two-space grid: %q", i, l)
+			}
+		}
+	}
+	th := newTheme(true)
+	if got := ansi.Strip(shellRow(th, "✓", "System", "Linux x86_64")); got != "  ✓ System     Linux x86_64" {
+		t.Fatalf("grid row: %q", got)
+	}
+	if got := ansi.Strip(brandLine(th)); got != "  ◖◗ Agent Chat" {
+		t.Fatalf("brand line: %q", got)
+	}
+}

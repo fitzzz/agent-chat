@@ -40,6 +40,8 @@ const OWNED_PATHS = {
     'apps/tray/**',
     'apps/cli/**',
     'apps/mcp/**',
+    'apps/installer/**',
+    'packaging/install.sh',
     'packaging/linux/**',
     'packaging/macos/**',
     'packaging/windows/**',

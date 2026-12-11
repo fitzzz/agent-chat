@@ -2,6 +2,7 @@
 read_when: Editing harness configs, MCP/hook setup, doctor checks, or schemas
 paths:
   - "apps/cli/src/clients.rs"
+  - "apps/installer/**"
   - "connectors/upstream-schemas/**"
 checks: []
 ---
@@ -104,6 +105,8 @@ Every config reader, planner, mutator, and diagnostic check MUST obey all 12 rul
   - `agentchat clients rollback <tx_id> --json`: atomic restore from transaction backup.
   - `agentchat doctor --json`: structured health + per-harness findings with stable codes and `fix_command` hints.
 - **Forbidden in Go and shell scripts:** harness config path tables, env-override resolution, JSON/JSONC/TOML parsing or rewriting, hook shell quoting, version range matching, and backup/symlink logic.
+- **Enforced by tests:** `apps/installer/hygiene_test.go` (`TestZeroConfigLogicInGo`, `TestOnlyDocumentedCommandsAreSent`) fails `mise run installer:check` if the Go sources name a harness config path or key, read or write a file, open a socket, or start any process other than `agentchat` and a clipboard tool. `packaging/install.sh` (the `curl | sh` bootstrap) only downloads, verifies, and installs binaries and systemd user units; it never reads or edits a harness config. Wiring details: [platform.md](../architecture/platform.md).
+- **Plan round-trip:** the installer pipes the exact bytes printed by `clients plan --json` into `clients apply --plan-stdin`; it never edits or re-serializes a plan. A plan with `has_blocked: true` is refused by the CLI, so the installer sets the blocked harnesses aside, re-plans the rest once, and prints the CLI's `reason` and `manual_snippet` verbatim.
 - **Human Authority (Law L9):** `agentchat setup` and `agentchat clients` stay in `PROTECTED_COMMAND_TOKENS` (blocked during confined peer turns). Interactive `setup` without `--yes` requires a TTY; `--yes` is permitted only on explicit client config apply (never on `approve`, `review`, `session policy`, or `settings own-computer-actions`).
 
 ## 5. Versioned Schema Registry & Self-Updating Policy

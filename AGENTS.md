@@ -56,6 +56,7 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | `**/*` | [.ai/rules/security-and-secrets.md](.ai/rules/security-and-secrets.md) |
 | `apps/**` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
 | `apps/cli/src/clients.rs` | [docs/rules/harness-configs.md](docs/rules/harness-configs.md) |
+| `apps/installer/**` | [docs/rules/harness-configs.md](docs/rules/harness-configs.md) |
 | `apps/mcp/**` | [.ai/rules/connector-gotchas.md](.ai/rules/connector-gotchas.md) |
 | `apps/server/**` | [docs/architecture/server.md](docs/architecture/server.md) |
 | `arch.toml` | [docs/architecture/boundaries.md](docs/architecture/boundaries.md) |

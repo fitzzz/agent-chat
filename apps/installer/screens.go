@@ -1,0 +1,552 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"strings"
+
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 1 · Welcome
+// ─────────────────────────────────────────────────────────────────────────────
+
+const (
+	welcomeTaglineAt = 30
+	welcomeCTAAt     = 58
+	welcomeTypeStep  = 2 // frames per typed character
+	welcomeCTA       = "enter to set up on this computer"
+	welcomeTagline   = "Let your AI agents talk to your teammates' agents."
+)
+
+// welcomeTyped is how many characters of the call to action are on screen.
+func (m *model) welcomeTyped() int {
+	n := len([]rune(welcomeCTA))
+	if m.noMotion {
+		return n
+	}
+	return max(0, min(n, (m.welcomeFrame-welcomeCTAAt)/welcomeTypeStep))
+}
+
+func (m *model) viewWelcome(cw, bodyH int) block {
+	th := m.th
+	wf := m.welcomeFrame
+	if m.noMotion {
+		wf += 10000
+	}
+	var out []string
+
+	ww := wordmarkWidth(brandWordmark)
+	if cw >= ww && bodyH >= 12 {
+		offs := make([]float64, len(m.letters))
+		for i, s := range m.letters {
+			offs[i] = -math.Abs(s.pos) // reflect: letters bounce on the floor
+		}
+		shimmer := -1.0
+		if wf > 150 && !m.noMotion {
+			if x := float64((wf-150)%360)*1.5 - 14; x < float64(ww)+14 {
+				shimmer = x
+			}
+		}
+		for _, l := range renderWordmark(th, brandWordmark, 5, offs, shimmer) {
+			out = append(out, center(l, cw))
+		}
+	} else {
+		out = append(out, center(th.gradientText(brandName, true), cw))
+	}
+	out = append(out, "")
+
+	tag := ""
+	if wf >= welcomeTaglineAt {
+		f := math.Min(1, float64(wf-welcomeTaglineAt)/22)
+		tag = lipgloss.NewStyle().Foreground(mix(th.line, th.text, f)).Render(welcomeTagline)
+	}
+	out = append(out, center(tag, cw), "", "")
+	out = append(out, center(m.viewWelcomeCTA(), cw))
+	return block{out, cw}
+}
+
+// viewWelcomeCTA types the call to action in, one character at a time, then
+// lets the closing chevron spring into place beside it. The line keeps one
+// width throughout, so nothing shifts while it types.
+func (m *model) viewWelcomeCTA() string {
+	th := m.th
+	cta := []rune(welcomeCTA)
+	n := m.welcomeTyped()
+	const room = ctaArrowPark + 2 // cells kept after the text for the chevron
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		if i < 5 {
+			b.WriteString(th.keycap.Render(string(cta[i])))
+		} else {
+			b.WriteString(th.body.Render(string(cta[i])))
+		}
+	}
+	switch {
+	case n == 0 && (m.welcomeFrame < welcomeCTAAt && !m.noMotion):
+		// nothing yet
+	case n < len(cta):
+		b.WriteString(lipgloss.NewStyle().Foreground(th.violet).Render("▏"))
+	default:
+		off := 0
+		if !m.noMotion {
+			off = min(ctaArrowPark, int(math.Round(math.Abs(m.ctaArrow.pos))))
+		}
+		warm := 0.5 - 0.5*math.Cos(float64(m.frame)*0.045)
+		if m.noMotion {
+			warm = 1
+		}
+		arrow := lipgloss.NewStyle().Bold(true).Foreground(mix(th.violet, th.amber, warm)).Render("›")
+		b.WriteString(strings.Repeat(" ", 1+off) + arrow)
+	}
+	return padTo(b.String(), len(cta)+room)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2 · Sign in
+// ─────────────────────────────────────────────────────────────────────────────
+
+// signInRows keeps the page the same height in every phase, so nothing jumps
+// when the URL field opens or the connection track appears.
+const signInRows = 12
+
+func (m *model) viewSignIn(cw, bodyH int) block {
+	th := m.th
+	bw := min(cw, 58)
+	var out []string
+
+	switch m.signPhase {
+	case signLoading:
+		out = []string{
+			center(th.title.Render("Sign in"), bw),
+			center(m.spin()+" "+th.mute.Render("Checking this PC…"), bw),
+		}
+
+	case signChoose:
+		out = m.heading("Sign in", "Your browser opens to sign in or create an account.", bw)
+		out = append(out, m.viewChoice(choiceCloud, bw)...)
+		out = append(out, m.viewChoice(choiceSelf, bw)...)
+		last := center(m.cta("Press enter to open your browser"), bw)
+		if m.urlErr != "" {
+			last = center(th.warn.Render(clip(m.urlErr, bw)), bw)
+		}
+		for len(out) < signInRows-1 {
+			out = append(out, "")
+		}
+		return block{append(out, last), bw}
+
+	case signConnecting:
+		out = []string{
+			center(th.title.Render("Sign in"), bw),
+			center(m.spin()+" "+th.mute.Render(m.signStatus), bw),
+			"",
+			center(m.viewWire(bw), bw),
+		}
+		if m.signManual && m.signURL != "" {
+			// No browser could be opened here (a headless or remote
+			// machine): show where to go and the code to confirm.
+			out = append(out, "", center(th.body.Render("Open this link in any browser:"), bw))
+			for _, l := range hardWrap(oneLine(m.signURL), bw) {
+				out = append(out, center(th.code.Underline(true).Render(l), bw))
+			}
+			if m.signCode != "" {
+				out = append(out, center(th.mute.Render("Confirm the code ")+th.strong.Render(oneLine(m.signCode)), bw))
+			}
+		}
+
+	case signError:
+		title := "Sign-in did not finish"
+		if !m.statusKnown {
+			title = "Could not check this PC"
+		}
+		out = []string{center(th.warn.Bold(true).Render("!")+" "+th.title.Render(title), bw), ""}
+		msg := wrap(m.signErr, bw-4)
+		if len(msg) > 3 {
+			msg = append(msg[:2], clip(strings.Join(msg[2:], " "), bw-4))
+		}
+		for _, l := range msg {
+			out = append(out, shiftLine(center(th.mute.Render(l), bw), int(math.Round(m.shake.pos)), bw))
+		}
+		out = append(out, "", center(m.cta("Press enter to try again"), bw))
+
+	case signDone:
+		tick := lipgloss.NewStyle().Foreground(m.popColor("signin", th.green)).Bold(true).Render("✓")
+		who := ""
+		if m.signAccount != "" {
+			who = th.dim.Render(clip(m.signAccount, bw))
+		}
+		out = []string{
+			center(tick+" "+th.title.Render("Signed in"), bw),
+			center(who, bw),
+			"",
+			center(m.viewWire(bw), bw),
+			"",
+			center(m.cta("Press enter to continue"), bw),
+		}
+	}
+
+	// Every other phase sits in the middle of the same fixed-height page.
+	top := max(0, (signInRows-len(out))/2)
+	page := make([]string, 0, signInRows)
+	for i := 0; i < top; i++ {
+		page = append(page, "")
+	}
+	page = append(page, out...)
+	for len(page) < signInRows {
+		page = append(page, "")
+	}
+	return block{page, bw}
+}
+
+// viewChoice draws one sign-in choice as a card. The two are peers: same
+// indent, same weight, and the one in focus wears the brand gradient. Under
+// Self-hosted, focus unfolds a real text field for the server address.
+func (m *model) viewChoice(choice, bw int) []string {
+	th := m.th
+	focused := m.signChoice == choice
+	name, tag := brandName, "Default"
+	if choice == choiceSelf {
+		name, tag = "Self-hosted", "Your own server"
+	}
+	inner := bw - 4
+	n := th.mute.Render(name)
+	if focused {
+		n = th.strong.Render(name)
+	}
+	t := th.dim.Render(tag)
+	gap := max(1, inner-2-lipgloss.Width(n)-lipgloss.Width(t))
+	rows := []string{m.arrow(focused) + n + strings.Repeat(" ", gap) + t}
+
+	if choice == choiceSelf {
+		open := m.selfOpen.pos
+		if m.noMotion {
+			open = b2f(focused)
+		}
+		if open > 0.5 {
+			m.urlInput.SetWidth(max(8, inner-5))
+			bar := lipgloss.NewStyle().Foreground(th.violet).Background(th.surface).Render("▌")
+			field := bar + m.urlInput.View()
+			rows = append(rows, shiftLine("  "+field, int(math.Round(m.shake.pos)), inner))
+		}
+	}
+	if focused {
+		return gradBox(th, rows, bw)
+	}
+	return box("", rows, bw, th.line)
+}
+
+// viewWire draws the line between this PC and Agent Chat. It is not on screen
+// until sign-in starts: then it unfolds from the middle on a spring, and a
+// dot rides a second spring back and forth along it while the browser does
+// its part. Once signed in, the line fills in from both ends. The chevrons
+// face inward, onto the line.
+func (m *model) viewWire(bw int) string {
+	th := m.th
+	far := clip(m.signLabel(), 24)
+	full := max(8, min(bw-17-lipgloss.Width(far), 30))
+	open := m.wireOpen.pos
+	if m.noMotion {
+		open = 1
+	}
+	n := int(math.Round(open * float64(full)))
+	n = max(0, min(full+2, n))
+	label := lipgloss.NewStyle().Foreground(mix(th.line, th.text, math.Min(1, math.Max(0, open)*1.6)))
+
+	var b strings.Builder
+	b.WriteString(label.Render("This PC") + " " + lipgloss.NewStyle().Foreground(th.violet).Bold(true).Render("›") + " ")
+	p := math.Max(0, math.Min(1, m.wire.pos)) * float64(max(1, n-1))
+	half := math.Max(1, float64(n-1)/2)
+	for i := 0; i < n; i++ {
+		f := float64(i) / float64(max(1, n-1))
+		switch m.signPhase {
+		case signConnecting:
+			d := math.Abs(float64(i) - p)
+			switch {
+			case d < 0.5:
+				b.WriteString(lipgloss.NewStyle().Foreground(th.brandAt(f)).Bold(true).Render("●"))
+			case d < 6:
+				b.WriteString(lipgloss.NewStyle().Foreground(mix(th.brandAt(f), th.line, d/6)).Render("━"))
+			default:
+				b.WriteString(th.rule.Render("╌"))
+			}
+		default:
+			edge := math.Min(float64(i), float64(n-1-i)) / half
+			if edge <= m.wireFill.pos {
+				b.WriteString(lipgloss.NewStyle().Foreground(th.brandAt(f)).Render("━"))
+			} else {
+				b.WriteString(th.rule.Render("╌"))
+			}
+		}
+	}
+	b.WriteString(" " + lipgloss.NewStyle().Foreground(th.amber).Bold(true).Render("‹") + " " + label.Render(far))
+	return b.String()
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 3 · Tools: which harnesses to connect
+// ─────────────────────────────────────────────────────────────────────────────
+
+const toolsHeading = "Which harnesses would you like to connect to " + brandName + "?"
+
+func (m *model) viewTools(cw, bodyH int) block {
+	th := m.th
+	bw := min(cw, max(46, lipgloss.Width(toolsHeading)))
+	lw := min(bw, 46) // the list keeps its calm narrow column under the heading
+	head := []string{center(th.title.Render(clip(toolsHeading, bw)), bw), ""}
+
+	if !m.clientsKnown {
+		body := center(m.spin()+" "+th.mute.Render("Looking for coding harnesses…"), bw)
+		if m.clientsErr != "" {
+			body = center(th.warn.Render(clip(m.clientsErr, bw)), bw)
+		}
+		return block{append(head, body), bw}
+	}
+
+	det, more := m.detected(), m.others()
+	rows := m.selectable()
+	focusID := ""
+	if m.cur < len(rows) {
+		focusID = rows[m.cur].ID
+	}
+	section := func(label, tail string) string {
+		l, t := th.label.Render(label), th.dim.Render(tail)
+		return l + strings.Repeat(" ", max(1, lw-lipgloss.Width(l)-lipgloss.Width(t))) + t
+	}
+	line := func(c Client) string {
+		on, focused, live := m.selected[c.ID], c.ID == focusID, c.Selectable()
+		name := th.mute.Render(c.Name())
+		switch {
+		case !live:
+			name = th.dim.Render(c.Name())
+		case focused:
+			name = th.strong.Render(c.Name())
+		case on:
+			name = th.body.Render(c.Name())
+		}
+		pos := b2f(on)
+		if k := m.knobs[c.ID]; k != nil {
+			pos = k.pos
+		}
+		left := m.arrow(focused) + name
+		sw := pill(th, pos, live)
+		l := left + strings.Repeat(" ", max(2, lw-lipgloss.Width(left)-lipgloss.Width(sw))) + sw
+		if focused {
+			l = shiftLine(l, int(math.Round(m.shake.pos)), lw)
+		}
+		return l
+	}
+
+	var list []string
+	count := ""
+	if len(det) > 0 {
+		on, of := m.selectedCount()
+		count = fmt.Sprintf("%d of %d", on, of)
+	}
+	list = append(list, section("DETECTED ON THIS PC", count))
+	if len(det) == 0 {
+		list = append(list, th.mute.Render("  None yet. Install one, then run setup again."))
+	}
+	for _, c := range det {
+		list = append(list, line(c))
+	}
+	if len(more) > 0 && len(head)+len(list)+2+len(more) <= bodyH {
+		list = append(list, "", section("ALSO SUPPORTED", "Not on this PC"))
+		for _, c := range more {
+			list = append(list, line(c))
+		}
+	}
+	out := head
+	pad := strings.Repeat(" ", (bw-lw)/2)
+	for _, l := range list {
+		out = append(out, pad+padTo(l, lw))
+	}
+	return block{out, bw}
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4 · Safety: the two real account-wide settings, and nothing else
+// ─────────────────────────────────────────────────────────────────────────────
+
+func (m *model) viewSafety(cw, bodyH int) block {
+	th := m.th
+	bw := min(cw, 54)
+	out := []string{center(th.title.Render("Safety"), bw), ""}
+
+	if !m.settingsKnown {
+		body := center(m.spin()+" "+th.mute.Render("Reading your settings…"), bw)
+		if m.settingsErr != "" {
+			body = center(th.warn.Render(clip("Could not read your settings. Press r to try again.", bw)), bw)
+		}
+		return block{append(out, body), bw}
+	}
+
+	for i, title := range safetyTitles {
+		focused := i == m.safetyCur
+		t := th.body.Render(title)
+		if focused {
+			t = th.strong.Render(title)
+		}
+		// The word and the switch always agree, and both flip with space.
+		state := th.mute.Render("Off")
+		if m.safety[i] {
+			state = th.gradientText(" On", true)
+		}
+		right := state + "  " + pill(th, m.safetyKnob[i].pos, true)
+		left := m.arrow(focused) + t
+		gap := max(2, bw-lipgloss.Width(left)-lipgloss.Width(right))
+		l := left + strings.Repeat(" ", gap) + right
+		if focused {
+			l = shiftLine(l, int(math.Round(m.shake.pos)), bw)
+		}
+		out = append(out, l)
+		if i < len(safetyTitles)-1 {
+			out = append(out, "")
+		}
+	}
+	return block{out, bw}
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 5 · Apply
+// ─────────────────────────────────────────────────────────────────────────────
+
+func (m *model) viewApply(cw, bodyH int) block {
+	th := m.th
+	a := &m.apply
+	bw := min(cw, 52)
+	title := "Setting up " + brandName
+	switch {
+	case a.phase == applyDone && a.notes == 0:
+		title = "Setup complete"
+	case a.phase == applyDone:
+		title = "Setup finished, with a note"
+	case a.phase == applyFailed:
+		title = "Setup needs another try"
+	}
+	out := []string{center(th.title.Render(title), bw), ""}
+
+	pct := int(math.Round(math.Max(0, math.Min(1, m.progress.pos)) * 100))
+	out = append(out, meter(th, bw-5, m.progress.pos)+" "+th.strong.Render(fmt.Sprintf("%3d%%", pct)), "")
+
+	// One quiet line shows the real command behind the current step.
+	cmd := ""
+	if len(a.steps) > 0 {
+		cmd = a.steps[min(a.idx, len(a.steps)-1)].cmd
+	}
+	out = append(out, th.dim.Render("$ ")+th.code.Render(clip(cmd, bw-2)), "")
+
+	// The list shrinks to fit a short window: fixes first, then harness rows
+	// fold into one line.
+	room := bodyH - len(out) - 2
+	rows := a.rows
+	lines := func(withFix bool) int {
+		n := 0
+		for _, r := range rows {
+			n++
+			if withFix && r.fix != "" && r.state >= rowWarn {
+				n++
+			}
+		}
+		return n
+	}
+	if a.phase == applyFailed {
+		room -= 3
+	}
+	withFix := lines(true) <= room
+	if lines(withFix) > room {
+		rows = foldHarnessRows(rows)
+	}
+	for _, r := range rows {
+		if room <= 0 {
+			break
+		}
+		room--
+		label := clip(r.label, bw-2)
+		detail := ""
+		if r.detail != "" {
+			detail = th.dim.Render("  " + clip(r.detail, max(0, bw-4-ansi.StringWidth(label))))
+		}
+		switch r.state {
+		case rowOK:
+			tick := lipgloss.NewStyle().Foreground(m.popColor("task:"+r.key, th.green)).Bold(true).Render("✓")
+			out = append(out, tick+" "+th.body.Render(label)+detail)
+		case rowRunning:
+			out = append(out, m.spin()+" "+th.strong.Render(label)+detail)
+		case rowWarn:
+			out = append(out, th.warn.Bold(true).Render("!")+" "+th.body.Render(label)+detail)
+		case rowFail:
+			out = append(out, th.bad.Bold(true).Render("✗")+" "+th.body.Render(label)+detail)
+		default:
+			out = append(out, th.dim.Render("· "+label)+detail)
+		}
+		if withFix && r.fix != "" && r.state >= rowWarn && room > 0 {
+			room--
+			out = append(out, "  "+th.dim.Render("$ ")+th.code.Render(clip(r.fix, bw-4)))
+		}
+	}
+
+	// At 100% the page stops here and waits for enter.
+	last := ""
+	switch a.phase {
+	case applyDone:
+		last = center(m.cta("Press enter to continue"), bw)
+	case applyFailed:
+		out = append(out, "")
+		for _, l := range wrap(a.failure, bw)[:min(2, len(wrap(a.failure, bw)))] {
+			out = append(out, shiftLine(th.warn.Render(clip(l, bw)), int(math.Round(m.shake.pos)), bw))
+		}
+		last = center(m.cta("Press enter to try again"), bw)
+	}
+	return block{append(out, "", last), bw}
+}
+
+// foldHarnessRows replaces the per-harness rows with a single summary line,
+// keeping any that need attention.
+func foldHarnessRows(rows []applyRow) []applyRow {
+	var out []applyRow
+	n, state, at := 0, rowOK, -1
+	for _, r := range rows {
+		if !strings.HasPrefix(r.key, "h:") || r.state == rowWarn || r.state == rowFail {
+			out = append(out, r)
+			continue
+		}
+		if at < 0 {
+			at = len(out)
+			out = append(out, applyRow{})
+		}
+		n++
+		if r.state < state {
+			state = r.state
+		}
+	}
+	if at >= 0 {
+		out[at] = applyRow{key: "h:all", label: plural(n, "coding harness"), state: state}
+	}
+	return out
+}
+
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
+	}
+	if strings.HasSuffix(word, "s") {
+		return fmt.Sprintf("%d %ses", n, word)
+	}
+	return fmt.Sprintf("%d %ss", n, word)
+}
+
+// hardWrap splits a string with no spaces (a URL) into rows of at most w.
+func hardWrap(s string, w int) []string {
+	if w < 8 {
+		w = 8
+	}
+	r := []rune(s)
+	var out []string
+	for len(r) > w {
+		out = append(out, string(r[:w]))
+		r = r[w:]
+	}
+	return append(out, string(r))
+}

@@ -1,5 +1,6 @@
 [tools]
 node = "26"
+go = "1.26"
 "github:nextest-rs/nextest" = "cargo-nextest-0.9.143"
 
 [env]
@@ -54,6 +55,15 @@ run = [
 description = "Check apps/server TS types, Vite bundle, and npm OSI licenses (required when node_modules present or AGENTCHAT_REQUIRE_WEB=1)"
 run = "node tools/npm-licenses.mjs --check-web"
 
+[tasks."installer:check"]
+description = "Check gofmt, go vet, and go test for the Charm Go installer (apps/installer) and packaging/install.sh"
+dir = "apps/installer"
+run = [
+  "test -z \"$(gofmt -l .)\"",
+  "go vet ./...",
+  "go test ./...",
+]
+
 [tasks.deny]
 description = "Run cargo-deny when installed (enforced hermetically locally by arch:check and required in CI)"
 run = "if command -v cargo-deny >/dev/null 2>&1; then cargo deny --all-features check bans licenses sources; else echo 'SKIP cargo-deny not installed locally (enforced hermetically by arch:check and in CI)'; fi"
@@ -69,6 +79,7 @@ run = [
   "mise run lint",
   "mise run test",
   "mise run web:check",
+  "mise run installer:check",
   "mise run deny",
 ]
 
