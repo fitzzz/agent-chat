@@ -1,11 +1,7 @@
 package main
 
 import (
-	"image"
-	"image/color"
 	"math"
-	"math/rand"
-	"sort"
 	"strings"
 	"time"
 
@@ -15,8 +11,8 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// Everything that moves in this installer is a Harmonica spring (or, for the
-// confetti, a Harmonica projectile) stepped at a steady 60 frames a second.
+// Everything that moves in this installer is a Harmonica spring stepped at a
+// steady 60 frames a second.
 // The opening pulse in intro.go rides the same frame clock, as a pure function
 // of its frame counter.
 
@@ -164,121 +160,4 @@ func clip(s string, w int) string {
 		return s
 	}
 	return ansi.Truncate(s, w, "…")
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Confetti: Harmonica projectiles under gravity, drawn behind the text and
-// behind the boxes, so the page stays readable while it rains.
-// ─────────────────────────────────────────────────────────────────────────────
-
-type particle struct {
-	p     *harmonica.Projectile
-	glyph string
-	col   color.Color
-	life  int
-}
-
-var confettiGlyphs = []string{"▪", "◆", "▴", "✦", "•", "▬", "▾", "✧"}
-
-func (m *model) burst(n int) {
-	if m.noMotion || m.width == 0 {
-		return
-	}
-	rng := rand.New(rand.NewSource(int64(m.frame) + 42))
-	w, h := float64(m.width), float64(m.height)
-	gravity := harmonica.Vector{Y: 26}
-	cols := []color.Color{m.th.violet, m.th.pink, m.th.coral, m.th.amber}
-	for i := 0; i < n; i++ {
-		// two cannons in the bottom corners firing up and inward
-		fromLeft := i%2 == 0
-		x := 2.0
-		vx := 14 + rng.Float64()*46
-		if !fromLeft {
-			x = w - 3
-			vx = -vx
-		}
-		vy := -(24 + rng.Float64()*30) * math.Min(1.25, math.Max(0.7, h/32))
-		pt := harmonica.NewProjectile(frameDelta,
-			harmonica.Point{X: x, Y: h - 2},
-			harmonica.Vector{X: vx, Y: vy},
-			gravity)
-		m.confetti = append(m.confetti, particle{
-			p:     pt,
-			glyph: confettiGlyphs[rng.Intn(len(confettiGlyphs))],
-			col:   cols[rng.Intn(len(cols))],
-		})
-	}
-}
-
-func (m *model) stepConfetti() {
-	if len(m.confetti) == 0 {
-		return
-	}
-	alive := m.confetti[:0]
-	for _, c := range m.confetti {
-		pos := c.p.Update()
-		c.life++
-		if pos.Y < float64(m.height)+1 && c.life < fps*8 {
-			alive = append(alive, c)
-		}
-	}
-	m.confetti = alive
-}
-
-// behindCard reports whether a screen cell is covered by one of the page's
-// boxes. Confetti falls behind those, which keeps them calm and readable.
-func (m *model) behindCard(x, y int) bool {
-	p := image.Pt(x-m.blockX, y-m.blockY)
-	for _, c := range m.cards {
-		if p.In(c) {
-			return true
-		}
-	}
-	return false
-}
-
-// overlayConfetti paints particles only onto blank cells.
-func (m *model) overlayConfetti(lines []string) []string {
-	if len(m.confetti) == 0 {
-		return lines
-	}
-	type dot struct {
-		x     int
-		glyph string
-	}
-	rows := map[int][]dot{}
-	for _, c := range m.confetti {
-		pos := c.p.Position()
-		x, y := int(math.Round(pos.X)), int(math.Round(pos.Y))
-		if y < 0 || y >= len(lines) || x < 0 || x >= m.width || m.behindCard(x, y) {
-			continue
-		}
-		rows[y] = append(rows[y], dot{x, lipgloss.NewStyle().Foreground(c.col).Render(c.glyph)})
-	}
-	for y, dots := range rows {
-		line := padTo(lines[y], m.width)
-		plain := []rune(ansi.Strip(line))
-		if len(plain) != m.width {
-			continue // a wide glyph is on this line; leave it untouched
-		}
-		sort.Slice(dots, func(i, j int) bool { return dots[i].x < dots[j].x })
-		var b strings.Builder
-		prev := 0
-		for _, d := range dots {
-			if d.x < prev || plain[d.x] != ' ' {
-				continue
-			}
-			// keep a cell of air around text, so confetti never squeezes
-			// between two words or hugs a letter
-			if (d.x > 0 && plain[d.x-1] != ' ') || (d.x+1 < len(plain) && plain[d.x+1] != ' ') {
-				continue
-			}
-			b.WriteString(ansi.Cut(line, prev, d.x))
-			b.WriteString(d.glyph)
-			prev = d.x + 1
-		}
-		b.WriteString(ansi.Cut(line, prev, m.width))
-		lines[y] = b.String()
-	}
-	return lines
 }

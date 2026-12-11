@@ -304,9 +304,6 @@ func TestReducedMotionShowsTheFinishedExchange(t *testing.T) {
 			t.Errorf("the still frame should show the completed state, missing %q", want)
 		}
 	}
-	if len(m.confetti) != 0 {
-		t.Error("no confetti with motion off")
-	}
 }
 
 func TestCopyKeyClickAndBadge(t *testing.T) {
@@ -357,41 +354,6 @@ func TestCopyKeyClickAndBadge(t *testing.T) {
 	}
 	if m.View().MouseMode != tea.MouseModeNone {
 		t.Fatal("the Ready page must keep MouseMode off so native terminal text highlighting works")
-	}
-}
-
-func TestConfettiStaysBehindBoxesAndText(t *testing.T) {
-	m := readyModel(t, 120, 38, options{})
-	if len(m.confetti) == 0 {
-		t.Fatal("arriving on Ready should fire confetti")
-	}
-	before := len(m.confetti)
-	press(m, "r")
-	if len(m.confetti) <= before {
-		t.Fatal("r should fire more confetti")
-	}
-	glyphs := strings.Join(confettiGlyphs, "")
-	for i := 0; i < 240; i++ {
-		frames(m, 1)
-		lines := strings.Split(screen(m), "\n")
-		for _, c := range m.cards {
-			for y := c.Min.Y; y < c.Max.Y; y++ {
-				r := []rune(lines[m.blockY+y])
-				// The outer cells of a card are its border: confetti must
-				// never replace them, and never appear inside.
-				for x := c.Min.X; x < c.Max.X && m.blockX+x < len(r); x++ {
-					ch := r[m.blockX+x]
-					if x == c.Min.X || x == c.Max.X-1 {
-						if strings.ContainsRune(glyphs, ch) && ch != '•' {
-							t.Fatalf("frame %d: confetti %q replaced a border at (%d,%d)", i, ch, x, y)
-						}
-					}
-				}
-			}
-		}
-		if !strings.Contains(screen(m), sharePrompt) {
-			t.Fatalf("frame %d: confetti broke the prompt", i)
-		}
 	}
 }
 

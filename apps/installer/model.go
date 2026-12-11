@@ -67,6 +67,8 @@ type options struct {
 	nativeClip bool   // also hand copied text to wl-copy / pbcopy / xclip
 	demo       bool   // the backend is a rehearsal
 	server     string // a server to offer on the Sign in step (--server)
+	backdrop   backdropStyle
+	intro      introKind
 }
 
 type model struct {
@@ -108,15 +110,22 @@ type model struct {
 	pops       map[string]float64
 
 	// the Great Wave backdrop behind every page (backdrop.go)
-	backdrop backdropLevel
-	bd       backdrop
-	bg       rgb // the terminal's background, once it has told us
-	bgKnown  bool
-	knock    image.Rectangle // the clearing around the page on the last frame
-	waveT    int             // the ribbons' clock, in frames
-	waveWait bool            // a slow ribbon tick is on its way
-	swell    spring          // an energy swell on every step change
-	glide    spring          // the ribbons' pose, gliding to each step's own
+	backdrop  backdropLevel
+	bd        backdrop
+	bg        rgb // the terminal's background, once it has told us
+	bgKnown   bool
+	knock     image.Rectangle // the clearing around the page on the last frame
+	hideMark  bool            // Welcome leaves the wordmark to the spring intro
+	waveT     int             // the ribbons' clock, in frames
+	wavePhase float64         // and where that has carried them, in seconds of drift
+	halo      haloMode
+	style     backdropStyle // the picture behind the pages (v switches)
+	bursts    loomBursts    // the last packet bursts and rain cascade
+	celebrate spring        // Go Live's celebration, faded in and out
+	shock     spring        // the shockwave's radius, 0 to 1
+	waveWait  bool          // a slow ribbon tick is on its way
+	swell     spring        // an energy swell on every step change
+	glide     spring        // the ribbons' pose, gliding to each step's own
 
 	// welcome
 	intro        intro // the opening pulse that plays before Welcome loads
@@ -174,19 +183,19 @@ type model struct {
 	blockX      int // where the centred page sits, for mouse hit tests
 	blockY      int
 	copyRect    image.Rectangle   // the Next step box, relative to the page
-	cards       []image.Rectangle // boxes confetti falls behind, relative to the page
+	cards       []image.Rectangle // the page's boxes, relative to the page: the backdrop never shows inside them
 
 	hint      string
 	hintFrame int
 	pending   []tea.Cmd
 	quitting  bool // asked to quit while a change was being written
 
-	confetti []particle
-	help     help.Model
+	help help.Model
 }
 
 func newModel(be Backend, o options) *model {
-	m := &model{be: be, noMotion: o.noMotion, nativeClip: o.nativeClip, demo: o.demo, wantServer: strings.TrimSpace(o.server)}
+	m := &model{be: be, noMotion: o.noMotion, nativeClip: o.nativeClip, demo: o.demo, wantServer: strings.TrimSpace(o.server), style: o.backdrop}
+	m.intro.kind = o.intro
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.busy = &sync.WaitGroup{}
 	dark := true
@@ -213,6 +222,8 @@ func newModel(be Backend, o options) *model {
 	m.pops = map[string]float64{}
 	m.swell = newSpring(5.5, 0.5) // a swell that rolls through and dies away
 	m.glide = newSpring(3.2, 1.0) // an unhurried glide, settled in about two seconds
+	m.celebrate = newSpring(2.4, 1.0)
+	m.shock = newSpring(3.4, 1.0) // fast out of the page, easing as it spreads
 	m.letters = bouncyLetters(letterCount(brandWordmark))
 
 	m.selected = map[string]bool{}
@@ -529,7 +540,7 @@ func (m *model) handle(msg tea.Msg) tea.Cmd {
 		m.advance()
 	case waveTickMsg:
 		if !m.ticking {
-			m.waveT += waveStep
+			m.advanceWave(waveStep)
 		}
 
 	case statusMsg:
@@ -620,7 +631,7 @@ func (m *model) needsFrames() bool {
 			return true // the demo loops
 		}
 	}
-	if len(m.confetti) > 0 || m.hintFrame > 0 || len(m.pops) > 0 || m.copiedFor > 0 {
+	if m.hintFrame > 0 || len(m.pops) > 0 || m.copiedFor > 0 {
 		return true
 	}
 	for _, s := range m.allSprings() {
@@ -633,7 +644,7 @@ func (m *model) needsFrames() bool {
 
 func (m *model) allSprings() []*spring {
 	out := []*spring{&m.tabX, &m.tabW, &m.shake, &m.progress, &m.selfOpen, &m.wireOpen, &m.wire, &m.wireFill,
-		&m.termPop, &m.chip, &m.packet, &m.copied, &m.whirl, &m.ctaArrow, &m.swell, &m.glide}
+		&m.termPop, &m.chip, &m.packet, &m.copied, &m.whirl, &m.ctaArrow, &m.swell, &m.glide, &m.celebrate, &m.shock}
 	for i := range m.letters {
 		out = append(out, &m.letters[i])
 	}
@@ -652,7 +663,7 @@ func (m *model) allSprings() []*spring {
 func (m *model) advance() {
 	m.frame++
 	m.stepFrame++
-	m.waveT++
+	m.advanceWave(1)
 
 	switch m.step {
 	case stepWelcome:
@@ -712,7 +723,6 @@ func (m *model) advance() {
 	if !m.noMotion {
 		m.borderPhase += 0.3 + m.whirl.pos
 	}
-	m.stepConfetti()
 }
 
 func (m *model) say(hint string) {
@@ -740,6 +750,7 @@ func (m *model) goTo(s step) {
 	case stepSignIn:
 		if m.signPhase == signDone {
 			m.signGreetFrame = 0
+			m.flareWave()
 		}
 		m.focusURL()
 	case stepApply:
@@ -747,7 +758,7 @@ func (m *model) goTo(s step) {
 	case stepReady:
 		m.completed = true
 		m.startDemo()
-		m.burst(90)
+		m.surgeWave()
 	}
 }
 
@@ -782,6 +793,7 @@ func (m *model) onStatus(msg statusMsg) {
 		if !wants {
 			m.signPhase = signDone
 			m.signGreetFrame = 0
+			m.flareWave()
 			m.wireOpen.set(1)
 			m.wire.set(0.5)
 			m.wireFill.set(1)
@@ -997,6 +1009,7 @@ func (m *model) onSignDone(err error) tea.Cmd {
 	}
 	m.signPhase = signDone
 	m.signGreetFrame = 0
+	m.flareWave()
 	m.wireOpen.target = 1
 	m.wire.target = 0.5
 	m.wireFill.target = 1
@@ -1042,6 +1055,14 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 
+	// i on Welcome switches the intro (pulse or spring) and plays it.
+	if k == "i" && m.step == stepWelcome {
+		m.intro.kind = (m.intro.kind + 1) % introKinds
+		m.startIntro()
+		m.say("Intro: " + m.intro.kind.String() + " (i to switch · r to replay)")
+		return nil
+	}
+
 	// Any key but quit skips the opening pulse and lands on Welcome.
 	if m.introShowing() {
 		m.skipIntro()
@@ -1051,6 +1072,16 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	// b cycles the backdrop on every page, except while typing an address.
 	if k == "b" && !m.editingURL() {
 		m.cycleBackdrop()
+		return nil
+	}
+	// f switches how the ribbons give way to the page.
+	if k == "f" && !m.editingURL() {
+		m.cycleHalo()
+		return nil
+	}
+	// v switches the picture itself.
+	if k == "v" && !m.editingURL() {
+		m.cycleStyle()
 		return nil
 	}
 
@@ -1098,7 +1129,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		case "c", "y":
 			return m.copyPrompt()
 		case "r", "space":
-			m.burst(70)
+			m.surgeWave()
 		}
 	}
 	return nil
@@ -1193,6 +1224,9 @@ func (m *model) keySignIn(msg tea.KeyPressMsg, k string) tea.Cmd {
 		switch k {
 		case "enter", "space", "right", "l":
 			m.goTo(stepTools)
+		case "r":
+			m.signGreetFrame = 0 // the greeting types again, and the flare rolls out
+			m.flareWave()
 		case "s":
 			m.signPhase = signChoose
 			m.selfOpen.set(b2f(m.signChoice == choiceSelf))
@@ -1361,6 +1395,9 @@ func (m *model) bindings() []key.Binding {
 		}
 		return []key.Binding{quit}
 	default:
-		return []key.Binding{kb("c", "copy prompt"), kb("r", "confetti"), kb("enter", "done")}
+		if m.noMotion {
+			return []key.Binding{kb("c", "copy prompt"), kb("enter", "done")}
+		}
+		return []key.Binding{kb("c", "copy prompt"), kb("r", "pulse"), kb("enter", "done")}
 	}
 }

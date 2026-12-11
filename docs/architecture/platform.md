@@ -105,12 +105,12 @@ installer's own executable, then `PATH`. A missing CLI prints a plain shell note
 
 | Step | CLI commands | Notes |
 | --- | --- | --- |
-| Welcome | `status --json`, `settings show --json`, `clients list --json` | Read-only, run in the background while the full-console Lip Gloss 2D colour-grid opening pulse sweeps into the wordmark (`r` replays; any key skips; `--reduced-motion` bypasses) and the prompt types itself. |
-| Sign in | `setup [--server <url>] --json` | `Agent Chat` and `Self-hosted` are peer choices; Self-hosted reveals an editable URL field (https anywhere, plain http only on loopback, checked before the CLI is called). NDJSON events (`connecting`, `browser_opened`, `signed_in`, `already_signed_in`, `error`) drive the `This PC › ━━━ ‹ Agent Chat` track; `callback: false` shows the link and code. `esc`/`q` interrupts the child, then kills it after 2 s. A PC that `status` reports as signed in skips `setup` and offers `s` to switch server (always with an explicit `--server`). |
+| Welcome | `status --json`, `settings show --json`, `clients list --json` | Read-only, run in the background while the full-console Lip Gloss 2D colour-grid opening pulse sweeps into the wordmark, or with `--intro spring` every lit half-block pixel of the wordmark flies in from a scatter on two Harmonica springs with phosphor trails and lands pixel for pixel on the settled wordmark (`springintro.go`; `i` switches intro and plays it; `r` replays; any key skips; `--reduced-motion` bypasses) and the prompt types itself. |
+| Sign in | `setup [--server <url>] --json` | `Agent Chat` and `Self-hosted` are peer choices; Self-hosted reveals an editable URL field (https anywhere, plain http only on loopback, checked before the CLI is called). NDJSON events (`connecting`, `browser_opened`, `signed_in`, `already_signed_in`, `error`) drive the `This PC › ━━━ ‹ Agent Chat` track; `callback: false` shows the link and code. `esc`/`q` interrupts the child, then kills it after 2 s. A PC that `status` reports as signed in skips `setup` and offers `s` to switch server (always with an explicit `--server`). Signed in, the two-line greeting types into a rainbow-bordered plaque with no fill and no glyph, left-aligned on the terminal background; a fresh sign-in (and `r`) sends a golden flare across the backdrop's accretion disk and replays the greeting. |
 | Tools | none (uses `clients list`) | First run pre-selects every `detected` harness; later runs pre-select `configured` ones. Undetected harnesses are listed but only selectable when still `configured`. |
 | Safety | none (uses `settings show`) | Exactly two switches: `allow_own_computer_actions` and `restrict_reads_to_workspace`. Reloaded after sign-in because a stopped daemon reports defaults. Nothing is written here. |
 | Apply | `clients plan --enable <ids> --disable <ids> --json`, `clients apply --plan-stdin --yes --json`, `settings own-computer-actions <on\|off> --json`, `settings workspace-only-reads <on\|off> --json`, `doctor --json` | Only deltas run: harnesses switched relative to `clients list`, settings changed relative to `settings show`. The plan document is piped to `apply` byte-for-byte. Blocked (read-only/Nix) harnesses are set aside, the rest are re-planned once, and the CLI's `reason` + `manual_snippet` are printed after exit. A failed `apply` (stale-plan CAS) is re-planned once. A refused setting is a warning, not a failure. `doctor` exits non-zero when unhealthy but its report still wins; failed findings and deduplicated harness warnings (`PlanEdit.warnings` + `doctor` `severity: "warn"`, such as `agy < 1.5.27`) show as calm amber rows with their `fix_command` on Apply and in the exit receipt. When the CLI plan includes a `restart_note`, Apply and the exit receipt show a quiet one-line reminder to restart open sessions (or the Paseo daemon) without crowding Go Live. Stops at 100% until `enter`. |
-| Ready | none | One `Next step` badge, the copyable prompt (`c`, click, OSC 52 + `wl-copy`/`pbcopy`/`xclip`), a 3-step tracker, and a looping two-terminal demo. |
+| Ready | none | One `Next step` badge, the copyable prompt (`c`, click, OSC 52 + `wl-copy`/`pbcopy`/`xclip`), a 3-step tracker, and a looping two-terminal demo. No confetti: arriving opens a celebration in the backdrop (a cascade, burst or shockwave), and `r pulse` sends another (hidden with `--reduced-motion`). |
 
 Stdin rules (Law L9): `setup` and both `settings` mutators receive the installer's own terminal on stdin
 (`cmd.Stdin = os.Stdin`) while stdout is a pipe, which is exactly what `require_interactive_tty(_, json_stdout = true)`
@@ -123,24 +123,34 @@ chose to sign in). The shell summary keeps one grid shared with `packaging/insta
 ten-cell label, value): `✓ Ready` + `→ Next step` on completion, `· Closed  Nothing was changed. Run it again any time.`
 on an untouched quit, and distinct lines when sign-in happened or Apply had started. `q` during a write waits for
 that command to finish. Flags: `--demo` (a simulated backend that starts no process and touches nothing; the header
-shows a `demo` tag), `--server <url>`, `--agentchat-bin`, `--reduced-motion`, `--light`/`--dark`, `--plain`.
+shows a `demo` tag), `--server <url>`, `--agentchat-bin`, `--reduced-motion`, `--light`/`--dark`, `--plain`, `--backdrop auto|wave|singularity|loom|matrix`,
+`--intro pulse|spring`.
 Without a terminal it prints a read-only report and the command to run. Zero em dashes anywhere.
 
-Backdrop (prototype, `backdrop.go`): behind every page, procedural violet ASCII ribbons glide through generous
-empty space, after the Lip Gloss layout example's dim character field behind a dialog. There is no artwork and no
-embedded asset: four ribbons (a fall from the top left, a thin rising sweep, a broad swell along the bottom, a short
-curl from the top right) are bands around wandering sine centre lines, placed in window fractions and measured in
-square units (2:1 cells), so they fit any size or orientation. Each twists as it travels (wide and lit face on, a thin
-line edge on) with a bright ridge along folds facing the viewer. Glyphs sit on every other column from the ramp
-`-=+*#%@`, coloured deep indigo (edge) to royal violet (body) to lavender (ridge), blended from the terminal's reported
-background (subtle 70% dark / 48% light of the way to the ink, medium 95%) so they read on black, slate, green or white.
-The field is recomputed at most 20 times a second and cached between clock steps; on each step change a Harmonica
-spring swells the ribbons and another glides them to that step's pose. When nothing else moves, the 60 fps frame loop
-stops and a separate 20 fps `waveTickMsg` advances the ribbons; with `--reduced-motion` or the backdrop off nothing
-ticks, and reduced motion rests on one fixed pose. Ribbons fill only blank cells between the header and the key bar,
-never the padded clearing around the page block (full block height, content width + 4 cells, + 1 row), so page text,
-header, key bar and confetti are untouched and the opening pulse uncovers Welcome and the ribbons together. `b` (except
-while typing in the Self-hosted field) cycles subtle, medium and off.
+Backdrops (prototype: `backdrop.go`, `singularity.go`, `loom.go`, `matrix.go`): behind every page a procedural ASCII
+picture plays in generous empty space, after the Lip Gloss layout example's dim character field behind a dialog. There is
+no artwork and no embedded asset; each picture is a pure function of one ribbon clock (seconds of drift, quickened on Go
+Live) and a few Harmonica springs, cached per clock step and recomputed at most 20 times a second.
+
+| Style | What it is | Celebration |
+| --- | --- | --- |
+| `wave` | Four twisting ribbons (sine centre lines, twist-driven width, specular ridge) on every other column from `-=+*#%@`: deep violet edges, a body along the brand gradient (violet, orchid, pink), coral to amber glints on ridges. A step change swells them and glides them to that step's pose. | Go Live: two more ribbons fade in, the rhythm quickens, a warm shimmer sweeps, and a shockwave ring rolls out from the page. |
+| `singularity` | A faithful port of charm-lab's Singularity Sign-in black hole (fable-5-2-medium `singularity.go`): circular event-horizon shadow, a tilted accretion disk crossing in front of its lower half with the original log-spiral swirl, texture and `1 + 0.3 cos` Doppler beaming, the lensed photon ring, the ` .·:;+*x%#@` ramp in the hot palette (deep purple, violet, pink, orange, yellow, white) with its faint glow behind each glyph, and a twinkling starfield. Where the original painted black it paints nothing (the shadow is the terminal background, glows blend from it), and the hole sits in the free rows above the page, scaled to fit. | A fresh sign-in (and `r`) flashes the ring and sends the original's 140 outward motes. |
+| `loom` | The real harnesses (`claude`, `codex`, `cursor`, `gemini`, `opencode`, `zed`, `antigravity`) as quiet dots and labels on a slow squircle orbit near the window's edge; braille quadratic Bézier comets bowed outward around the page, brand-gradient heads and fading tails, landing ripples that light the harness, a faint neighbour mesh and dim drifting stars. A harness and its label show whole or not at all. No relay box, no made-up names. | A step change bursts from one harness to three; Go Live and `r` send from every harness at once. |
+| `matrix` | A faithful port of charm-lab's Glyph Rain (opus-5-5-high `aurora.go` drawRain) with only the glyphs swapped: all 45 half-width katakana (U+FF71..U+FF9D), digits and `:."*+-<>\|_`, each one cell wide (tested). Streams on `x = i*2`, 6 to 24 long at 0.15 to 0.60 rows a frame, mutating `(seed + y*7 + int(t*4)*(k%3)) % len`, bold white heads, `#FF5FAF` to `#B04CD8` to `#6B50FF` tails fading towards the background, and the dim violet two-glyph wall shimmering with fbm. Each stream keeps its speed and length and takes a fresh seed per pass, so the rain is a pure function of the clock. | Arriving on Go Live (and `r`), a curtain of bright drops falls in from the top, opening from the middle, as the steady rain fades in. |
+
+`auto` (the default) plays `wave` on Welcome, Tools, Safety and Apply, `singularity` on Sign in, and `matrix` on Go
+Live (faded in behind the arrival cascade). `v` cycles `auto`, `wave`, `singularity`, `loom`, `matrix` on any page,
+`b` cycles strength (`subtle`, `medium`, `off`), and `f` cycles how the picture gives way to the page: `feathered`
+(default; a distance field from each page line's text span, a row counting two columns, leaves nothing within 3 columns
+or 1 row and tapers back to full strength by 13 columns, or 7 for the two ported shaders; the header and key bar keep no
+margin) or `framed` (the padded clearing with a faint
+rounded hairline blended from the background, drawn only along the clearing's real edges; Go Live keeps a plain
+clearing). All three keys are ignored while typing in the Self-hosted field. Every shade is blended from the terminal's
+reported background. The picture only ever writes glyphs into blank cells between the header and the key bar; every
+other byte of the page, including styled blanks such as the prompt pill, is copied through in one pass with the page's
+style restored after each glyph. When nothing else moves the 60 fps frame loop stops and a 20 fps `waveTickMsg` moves the
+picture; with `--reduced-motion` or the backdrop off nothing ticks and each style rests on one pose.
 
 ### `packaging/install.sh`
 

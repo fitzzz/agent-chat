@@ -100,8 +100,10 @@ func (c rgb) mix(d rgb, f float64) rgb {
 
 // intro is the pulse's clock, plus what it caches for the current window.
 type intro struct {
-	on    bool
-	frame int
+	on     bool
+	frame  int
+	kind   introKind   // pulse or spring
+	spring springState // the spring intro's particles and trails
 
 	w, h  int
 	dark  bool
@@ -202,6 +204,9 @@ func (m *model) startIntro() {
 	}
 	m.intro.on, m.intro.frame = true, 0
 	m.welcomeFrame = 0
+	if m.intro.kind == introSpring {
+		m.startSpring()
+	}
 	m.ctaArrow.set(ctaArrowPark)
 	for i := range m.letters {
 		m.letters[i].set(letterPark)
@@ -213,8 +218,13 @@ func (m *model) advanceIntro() {
 		return // wait for the window: the first frame belongs to the top-left corner
 	}
 	m.intro.frame++
-	m.welcomeFrame = max(0, introWelcomeAtEnd-(introFrames-m.intro.frame))
-	if m.intro.frame >= introFrames {
+	total := introFrames
+	if m.intro.kind == introSpring {
+		total = springFrames
+		m.advanceSpring()
+	}
+	m.welcomeFrame = max(0, introWelcomeAtEnd-(total-m.intro.frame))
+	if m.intro.frame >= total {
 		m.intro.on = false
 		for i := range m.letters {
 			m.letters[i].set(0) // wordmark is already seated in place
@@ -230,6 +240,14 @@ func (m *model) skipIntro() {
 		return
 	}
 	m.intro.on = false
+	if m.intro.kind == introSpring {
+		// The particles land at once: Welcome carries on from the settled wordmark.
+		m.welcomeFrame = max(m.welcomeFrame, introWelcomeAtEnd)
+		for i := range m.letters {
+			m.letters[i].set(0)
+		}
+		return
+	}
 	_, trail := introFronts(m.intro.frame)
 	at := 1.0 // the middle of the screen
 	if x, y, ok := m.welcomeMark(); ok && m.width > 0 && m.height > 0 {
@@ -322,6 +340,9 @@ const (
 // introLines draws one frame of the pulse: exactly m.height lines, each
 // exactly m.width cells.
 func (m *model) introLines() []string {
+	if m.intro.kind == introSpring {
+		return m.springLines()
+	}
 	in := &m.intro
 	w, h := m.width, m.height
 	in.fit(w, h, m.th)

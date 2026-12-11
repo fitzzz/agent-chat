@@ -31,6 +31,14 @@ func TestShots(t *testing.T) {
 		}
 	}
 	m.backdrop = level
+	// AGENTCHAT_SHOTS_STYLE=wave|loom|matrix and AGENTCHAT_SHOTS_HALO=framed
+	// picture the other backdrops and the framed clearing.
+	if st, ok := parseBackdropStyle(os.Getenv("AGENTCHAT_SHOTS_STYLE")); ok {
+		m.style = st
+	}
+	if os.Getenv("AGENTCHAT_SHOTS_HALO") == "framed" {
+		m.halo = haloFramed
+	}
 	var r, g, b uint8
 	if n, _ := fmt.Sscanf(os.Getenv("AGENTCHAT_SHOTS_BG"), "%02x%02x%02x", &r, &g, &b); n == 3 {
 		m.bg, m.bgKnown = rgb{r, g, b}, true
@@ -44,9 +52,12 @@ func TestShots(t *testing.T) {
 		}
 	}
 	// The opening pulse, every sixth frame, then Welcome as it hands over.
-	pulse := newIntroModel(t, f.be, w, h, options{forceDark: &dark})
+	// AGENTCHAT_SHOTS_INTRO=spring pictures the spring intro instead.
+	kind, _ := parseIntroKind(os.Getenv("AGENTCHAT_SHOTS_INTRO"))
+	pulse := newIntroModel(t, f.be, w, h, options{forceDark: &dark, intro: kind})
 	pulse.backdrop = level
 	pulse.bg, pulse.bgKnown = m.bg, m.bgKnown
+	pulse.style, pulse.halo = m.style, m.halo
 	for i := 0; pulse.intro.on; i++ {
 		if i%6 == 0 {
 			p := filepath.Join(dir, fmt.Sprintf("%s-00-intro-%03d.ans", size, i))
@@ -93,7 +104,9 @@ func TestShots(t *testing.T) {
 	st.Setup = "manual"
 	saveFake(f.dir, st)
 	press(m, "enter")
-	frames(m, 90)
+	frames(m, 16)
+	save("signin-flare")
+	frames(m, 74)
 	save("signin-done")
 
 	press(m, "enter")
