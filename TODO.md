@@ -17,8 +17,13 @@ Design and build as part of (or right alongside) the first real release:
   - Exact UI/UX for both sides (sender and receiver, human and agent) when a version/capability mismatch occurs.
   - Exact self-update strategy (background download, non-disruptive restart preserving active sessions, rollback, and signed release archives — also linked to `SEC-FUT-06` and `L-007` in `docs/operations/human-in-the-loop.md`).
 
-### 2. Retire Temporary Tailscale Alpha Distribution Server (`L-007`) *(Stated by Fitz, 2026-12-10)*
-- Once the real signed release pipeline and self-update strategy ship, remove `agentchat-alpha-dist.service` (via `console@workstation` / Dotfiles), remove the temporary Tailscale ACL rule (`alex@example.com -> 192.0.2.10 tcp:8765`), and retire `~/.local/share/agent-work/agent-chat-alpha-dist/`.
+### 2. Retire Temporary Tailscale Alpha Server, Lum ACL & Office Reset Script (`L-007`) *(Stated by Fitz, 2026-12-10, updated 2026-12-11)*
+- Public releases now serve from Laravel Cloud (`/install/unix` + Cloudflare R2 bucket `agent-chat-releases`).
+- Once Lum and Fitz have each run `curl -fsSL https://agent-chat-production-aqqdz8.laravel.cloud/install/unix | sh` once (rewiring `agentchat-update` off Tailscale), we no longer need the Tailscale alpha path:
+  - Remove `agentchat-alpha-dist.service` on Threadripper (via `console@workstation` / Dotfiles).
+  - Remove Lum's temporary Tailscale ACL rule (`alex@example.com -> 192.0.2.10 tcp:8765`).
+  - Remove the one-off `~/reset-agentchat.sh` on `office-pc`.
+  - Retire local `~/.local/share/agent-work/agent-chat-alpha-dist/www/` once release CI (`L-008`) replaces local R2 publishing.
 
 ### 3. Surface Opt-In "Workspace-Only Peer Reads" (`1b`) in Web Settings, Tray & Charm Installer *(Stated by Fitz, 2026-12-10)*
 - Daemon IPC (`account.set_read_scope`) and CLI (`agentchat settings workspace-only-reads on|off`) ship first with `1a` as default (`off`).
