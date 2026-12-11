@@ -74,7 +74,7 @@ func TestShellExitSummaries(t *testing.T) {
 	// A manual step is handed over with the CLI's reason and snippet.
 	m = bare(t, options{})
 	m.completed = true
-	m.apply.manual = []manualStep{{"Cursor", "the file is read-only", "{\n  \"a\": 1\n}"}}
+	m.apply.manual = []manualStep{{name: "Cursor", reason: "the file is read-only", snippet: "{\n  \"a\": 1\n}"}}
 	got = receipt(m)
 	joined := strings.Join(got, "\n")
 	if !strings.Contains(joined, "  ! By hand    Cursor: the file is read-only") || !strings.Contains(joined, "               {\n                 \"a\": 1\n               }") {

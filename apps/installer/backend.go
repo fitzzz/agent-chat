@@ -59,13 +59,16 @@ type ClientList struct {
 }
 
 // Client is one coding harness as the CLI sees it. The installer shows the
-// name and the three booleans and nothing else: paths, versions and file
-// states stay the CLI's business.
+// name and its connection state and nothing else: paths, versions and file
+// details stay the CLI's business.
 type Client struct {
-	ID          string `json:"id"`
-	DisplayName string `json:"display_name"`
-	Detected    bool   `json:"detected"`
-	Configured  bool   `json:"configured"`
+	ID              string `json:"id"`
+	DisplayName     string `json:"display_name"`
+	Detected        bool   `json:"detected"`
+	Configured      bool   `json:"configured"`
+	HooksSupported  bool   `json:"hooks_supported,omitempty"`
+	HooksConfigured bool   `json:"hooks_configured,omitempty"`
+	Disabled        bool   `json:"disabled,omitempty"`
 }
 
 // Name is the label shown for a harness, cleaned of anything that could
@@ -77,9 +80,28 @@ func (c Client) Name() string {
 	return oneLine(c.ID)
 }
 
+// HasAnyConfig reports whether either MCP or hooks are currently present.
+func (c Client) HasAnyConfig() bool { return c.Configured || c.HooksConfigured }
+
+// NeedsRepair reports whether the harness has an incomplete or orphaned install.
+func (c Client) NeedsRepair() bool {
+	if c.Disabled {
+		return false
+	}
+	if c.Configured && c.HooksSupported && !c.HooksConfigured {
+		return true
+	}
+	return !c.Configured && c.HooksConfigured
+}
+
+// FullyConnected reports whether the harness is enabled and complete.
+func (c Client) FullyConnected() bool {
+	return c.Configured && !c.Disabled && (!c.HooksSupported || c.HooksConfigured)
+}
+
 // Selectable reports whether the person can switch this harness: it is on
-// this PC, or it was connected earlier and can still be disconnected.
-func (c Client) Selectable() bool { return c.Detected || c.Configured }
+// this PC, or it has existing configuration that can still be repaired or removed.
+func (c Client) Selectable() bool { return c.Detected || c.HasAnyConfig() }
 
 // SetupEvent is one NDJSON line from `agentchat setup --json`.
 type SetupEvent struct {
@@ -116,6 +138,7 @@ type Plan struct {
 // PlanEdit is the part of one planned file change the installer surfaces.
 type PlanEdit struct {
 	Harness    string       `json:"harness"`
+	Path       string       `json:"path,omitempty"`
 	Action     string       `json:"action"`
 	Blocked    *PlanBlocked `json:"blocked"`
 	Notes      []string     `json:"notes"`

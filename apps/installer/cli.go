@@ -37,9 +37,28 @@ const (
 	doctorTimeout  = 60 * time.Second // doctor
 	setupTimeout   = 15 * time.Minute // sign-in waits for the browser
 	killGrace      = 2 * time.Second  // after an interrupt, before a hard stop
-	maxOutputBytes = 4 << 20          // plenty for any JSON document
+	maxOutputBytes = 4 << 20          // plenty for general JSON documents
+	maxPlanBytes   = 2 << 20          // matches CLI clients apply --plan-stdin limit
 	maxErrorBytes  = 16 << 10         // stderr kept for error messages
 )
+
+// checkExecutable verifies that path exists, is a regular file, and is runnable.
+func checkExecutable(path string) error {
+	st, err := os.Stat(path)
+	if err != nil {
+		return errors.New("not found")
+	}
+	if st.IsDir() {
+		return errors.New("is a directory, not an executable")
+	}
+	if !st.Mode().IsRegular() {
+		return errors.New("is not a regular file")
+	}
+	if runtime.GOOS != "windows" && st.Mode().Perm()&0o111 == 0 {
+		return errors.New("is not executable")
+	}
+	return nil
+}
 
 // resolveCLI finds the agentchat binary: an explicit path, the env override
 // used by tests, a sibling of this installer, then PATH.
@@ -52,14 +71,18 @@ func resolveCLI(flagPath string) (string, error) {
 		if explicit == "" {
 			continue
 		}
-		if _, err := os.Stat(explicit); err != nil {
-			return "", fmt.Errorf("%s was not found at %s", brandCLI, explicit)
+		abs, err := filepath.Abs(explicit)
+		if err != nil {
+			return "", fmt.Errorf("%s path %s could not be resolved: %v", brandCLI, explicit, err)
 		}
-		return explicit, nil
+		if err := checkExecutable(abs); err != nil {
+			return "", fmt.Errorf("%s at %s %v", brandCLI, explicit, err)
+		}
+		return abs, nil
 	}
 	if self, err := os.Executable(); err == nil {
 		sibling := filepath.Join(filepath.Dir(self), name)
-		if st, err := os.Stat(sibling); err == nil && !st.IsDir() {
+		if checkExecutable(sibling) == nil {
 			return sibling, nil
 		}
 	}
@@ -69,15 +92,24 @@ func resolveCLI(flagPath string) (string, error) {
 	return "", fmt.Errorf("the %s command was not found", brandCLI)
 }
 
-// capped is a writer that keeps the first max bytes and drops the rest.
+// capped is a writer that keeps up to max bytes and flags overflow so callers
+// fail closed instead of processing a truncated JSON document.
 type capped struct {
-	buf bytes.Buffer
-	max int
+	buf       bytes.Buffer
+	max       int
+	truncated bool
 }
 
 func (c *capped) Write(p []byte) (int, error) {
-	if room := c.max - c.buf.Len(); room > 0 {
-		c.buf.Write(p[:min(len(p), room)])
+	room := c.max - c.buf.Len()
+	if room > 0 {
+		n := min(len(p), room)
+		c.buf.Write(p[:n])
+		if len(p) > n {
+			c.truncated = true
+		}
+	} else if len(p) > 0 {
+		c.truncated = true
 	}
 	return len(p), nil
 }
@@ -100,6 +132,10 @@ func (b *cliBackend) command(ctx context.Context, args ...string) *exec.Cmd {
 // person's terminal when tty is set, the given bytes when input is not nil,
 // and empty otherwise.
 func (b *cliBackend) run(ctx context.Context, timeout time.Duration, tty bool, input []byte, args ...string) ([]byte, error) {
+	return b.runCapped(ctx, timeout, maxOutputBytes, tty, input, args...)
+}
+
+func (b *cliBackend) runCapped(ctx context.Context, timeout time.Duration, limit int, tty bool, input []byte, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := b.command(ctx, args...)
@@ -109,7 +145,7 @@ func (b *cliBackend) run(ctx context.Context, timeout time.Duration, tty bool, i
 	case input != nil:
 		cmd.Stdin = bytes.NewReader(input)
 	}
-	out := &capped{max: maxOutputBytes}
+	out := &capped{max: limit}
 	errOut := &capped{max: maxErrorBytes}
 	cmd.Stdout, cmd.Stderr = out, errOut
 	err := cmd.Run()
@@ -119,7 +155,23 @@ func (b *cliBackend) run(ctx context.Context, timeout time.Duration, tty bool, i
 		}
 		return out.buf.Bytes(), cliError(args, errOut.buf.String(), err)
 	}
+	if out.truncated {
+		return nil, fmt.Errorf("%s %s output exceeded %d bytes", brandCLI, strings.Join(args[:min(2, len(args))], " "), limit)
+	}
 	return out.buf.Bytes(), nil
+}
+
+// stalePlanError marks a confirmed pre-commit compare-and-swap conflict from
+// `clients apply`, so Apply only retries that exact condition.
+type stalePlanError struct {
+	msg string
+}
+
+func (e stalePlanError) Error() string { return e.msg }
+
+func isStalePlanError(err error) bool {
+	var se stalePlanError
+	return errors.As(err, &se)
 }
 
 // ctxError explains a stopped command in words a person can act on.
@@ -140,7 +192,12 @@ func cliError(args []string, stderr string, err error) error {
 			continue
 		}
 		l = strings.TrimPrefix(l, brandCLI+": ")
-		return errors.New(oneLine(l))
+		msg := oneLine(l)
+		if len(args) >= 2 && args[0] == "clients" && args[1] == "apply" &&
+			strings.Contains(strings.ToLower(msg), "stale plan") {
+			return stalePlanError{msg: msg}
+		}
+		return errors.New(msg)
 	}
 	return fmt.Errorf("%s %s failed: %v", brandCLI, strings.Join(args[:min(2, len(args))], " "), err)
 }
@@ -214,14 +271,15 @@ func planArgs(enable, disable []string) []string {
 
 func (b *cliBackend) Plan(ctx context.Context, enable, disable []string) (Plan, error) {
 	var p Plan
-	out, err := b.run(ctx, planTimeout, false, nil, planArgs(enable, disable)...)
+	out, err := b.runCapped(ctx, planTimeout, maxPlanBytes, false, nil, planArgs(enable, disable)...)
 	if err != nil {
 		return p, err
 	}
 	if err := decode(brandCLI+" clients plan", out, &p, &p.ContractVersion); err != nil {
 		return p, err
 	}
-	p.Raw = append(json.RawMessage(nil), bytes.TrimSpace(out)...)
+	// Preserve the exact stdout bytes so clients apply receives an unmodified document.
+	p.Raw = append(json.RawMessage(nil), out...)
 	return p, nil
 }
 
@@ -231,6 +289,9 @@ func (b *cliBackend) Apply(ctx context.Context, plan Plan) (ApplyResult, error) 
 	var r ApplyResult
 	if len(plan.Raw) == 0 {
 		return r, errors.New("there is no plan to apply")
+	}
+	if len(plan.Raw) > maxPlanBytes {
+		return r, fmt.Errorf("plan document exceeds %d bytes", maxPlanBytes)
 	}
 	out, err := b.run(ctx, applyTimeout, false, plan.Raw, applyArgs...)
 	if err != nil {

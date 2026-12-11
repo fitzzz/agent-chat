@@ -375,7 +375,7 @@ func TestReducedMotionShowsTheFinishedExchange(t *testing.T) {
 	}
 }
 
-func TestCopyKeyClickAndBadge(t *testing.T) {
+func TestCopyKeyAndBadge(t *testing.T) {
 	m := readyModel(t, 120, 38, options{})
 	cmd := m.handle(keyMsg("c"))
 	if cmd == nil || m.copies != 1 {
@@ -410,16 +410,6 @@ func TestCopyKeyClickAndBadge(t *testing.T) {
 	frames(m, fps*3)
 	if strings.Contains(screen(m), "Copied!") {
 		t.Fatal("the badge should tuck away again")
-	}
-	// A click on the Next step box copies too.
-	x, y := m.blockX+m.copyRect.Min.X+3, m.blockY+m.copyRect.Min.Y+1
-	m.handle(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
-	if m.copies != 2 {
-		t.Fatal("a click on the Next step box should copy")
-	}
-	m.handle(tea.MouseClickMsg{X: 0, Y: 0, Button: tea.MouseLeft})
-	if m.copies != 2 {
-		t.Fatal("a click elsewhere should not copy")
 	}
 	if m.View().MouseMode != tea.MouseModeNone {
 		t.Fatal("the Ready page must keep MouseMode off so native terminal text highlighting works")

@@ -110,8 +110,15 @@ func (d *demoBackend) Plan(ctx context.Context, enable, disable []string) (Plan,
 	if err := d.beat(ctx, 1); err != nil {
 		return Plan{}, err
 	}
+	edits := make([]PlanEdit, 0, len(enable)+len(disable))
+	for _, id := range enable {
+		edits = append(edits, PlanEdit{Harness: id, Action: "update"})
+	}
+	for _, id := range disable {
+		edits = append(edits, PlanEdit{Harness: id, Action: "delete"})
+	}
 	raw, _ := json.Marshal(demoPlan{ContractVersion: contractVersion, Enable: enable, Disable: disable})
-	return Plan{Raw: raw, ContractVersion: contractVersion}, nil
+	return Plan{Raw: raw, ContractVersion: contractVersion, Edits: edits}, nil
 }
 
 func (d *demoBackend) Apply(ctx context.Context, plan Plan) (ApplyResult, error) {

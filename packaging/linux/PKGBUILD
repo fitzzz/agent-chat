@@ -6,12 +6,12 @@ pkgdesc="Cross-harness agent-to-agent chat for teammates' coding agents"
 arch=('x86_64' 'aarch64')
 url="https://github.com/agent-chat/agent-chat"
 license=('Apache-2.0')
-depends=('gcc-libs' 'glibc')
+depends=('gcc-libs' 'glibc' 'gtk4>=4.16' 'gtk4-layer-shell' 'pango>=1.56')
 optdepends=('bubblewrap: sandboxed side-helper workers'
             'polkit: OS confirmation for approvals'
             'gnome-keyring: Secret Service keychain'
             'xdg-terminal-exec: review popups outside Omarchy')
-makedepends=('cargo')
+makedepends=('cargo' 'pkgconf')
 source=()
 
 build() {

@@ -100,22 +100,30 @@ func (m *model) installedNote(W int, wide bool) []string {
 			names = append(names, c.Name())
 		}
 	}
-	if len(names) == 0 {
-		return nil
-	}
-	sort.Slice(names, func(i, j int) bool {
-		li, lj := strings.ToLower(names[i]), strings.ToLower(names[j])
-		if li != lj {
-			return li < lj
-		}
-		return names[i] < names[j]
-	})
 	padX := nextStepPadX(W, wide)
 	indent := 1 + padX
 	inner := max(8, W-2-padX*2)
 	lead := strings.Repeat(" ", indent)
+	var text string
+	switch {
+	case len(names) == 0 && len(m.clients) > 0 && !m.demo:
+		text = "No coding harness is connected yet. Run " + brandCLI + " doctor or set up again."
+	case len(m.apply.failures) > 0 && !m.demo:
+		text = "Resolve the failed checks shown on exit, or run " + brandCLI + " doctor."
+	case len(names) == 0:
+		return nil
+	default:
+		sort.Slice(names, func(i, j int) bool {
+			li, lj := strings.ToLower(names[i]), strings.ToLower(names[j])
+			if li != lj {
+				return li < lj
+			}
+			return names[i] < names[j]
+		})
+		text = "Installed on " + strings.Join(names, ", ")
+	}
 	var out []string
-	for _, line := range wrap("Installed on "+strings.Join(names, ", "), inner) {
+	for _, line := range wrap(text, inner) {
 		out = append(out, padTo(lead+m.th.dim.Render(line), W))
 	}
 	return out
@@ -125,7 +133,11 @@ func (m *model) installedNote(W int, wide bool) []string {
 // across it, left to right, and is gone.
 func (m *model) viewHeadline() string {
 	th := m.th
-	runes := []rune(brandName + " is ready on this PC")
+	headline := brandName + " is ready on this PC"
+	if m.readyDegraded() {
+		headline = brandName + " needs attention on this PC"
+	}
+	runes := []rune(headline)
 	sweep := -1.0
 	if !m.noMotion && m.stepFrame < 110 {
 		sweep = float64(m.stepFrame)*0.5 - 10

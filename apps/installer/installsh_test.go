@@ -284,7 +284,11 @@ func TestInstallScriptUnitsMatchPackaging(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := strings.ReplaceAll(m[1], "$BIN_DIR/", "/usr/bin/") + "\n"
+		got := m[1]
+		got = strings.ReplaceAll(got, "$EXEC_DAEMON", "/usr/bin/agentchatd")
+		got = strings.ReplaceAll(got, "$EXEC_TRAY", "/usr/bin/agentchat-tray")
+		got = strings.ReplaceAll(got, "$EXEC_CLI", "/usr/bin/agentchat")
+		got += "\n"
 		if got != string(want) {
 			t.Errorf("install.sh's %s has drifted from packaging/linux/%s:\n--- install.sh\n%s\n--- packaging\n%s", marker, file, got, want)
 		}
@@ -317,6 +321,173 @@ func TestInstallScriptIsPlainPosixSh(t *testing.T) {
 	for _, banned := range []string{".claude", ".codex", ".gemini", "mcp_config", "settings.json", "config.toml", "mcpServers"} {
 		if strings.Contains(string(raw), banned) {
 			t.Errorf("install.sh mentions %q: config logic belongs in the agentchat CLI", banned)
+		}
+	}
+}
+
+// IP-19: Plain HTTP release URLs must be rejected before any downloader runs.
+func TestInstallScriptRejectsPlainHTTPReleaseURL(t *testing.T) {
+	e := newShEnv(t)
+	out, err := e.run("--releases", "http://insecure.example/releases")
+	if err == nil || !strings.Contains(out, "https://") {
+		t.Fatalf("plain http release URL must be rejected: %v\n%s", err, out)
+	}
+	if got := e.installed(); len(got) != 0 {
+		t.Fatalf("nothing may be installed on rejected http URL, found %v", got)
+	}
+}
+
+// IP-20: Local --from checksum verification must cover nested binaries and
+// reject unlisted, mismatched, or duplicate binaries before installing.
+func TestInstallScriptFromChecksumsNestedAndDuplicates(t *testing.T) {
+	e := newShEnv(t)
+	from := filepath.Join(e.release, "local-nested")
+	nested := filepath.Join(from, "sub")
+	_ = os.MkdirAll(nested, 0o755)
+	e.fakeBins(from)
+	// Move one required binary into a subdirectory and omit it from SHA256SUMS.
+	if err := os.Rename(filepath.Join(from, "agentchatd"), filepath.Join(nested, "agentchatd")); err != nil {
+		t.Fatal(err)
+	}
+	var sums strings.Builder
+	for _, b := range installBins {
+		if b == "agentchatd" {
+			continue
+		}
+		raw, _ := os.ReadFile(filepath.Join(from, b))
+		fmt.Fprintf(&sums, "%x  %s\n", sha256.Sum256(raw), b)
+	}
+	_ = os.WriteFile(filepath.Join(from, "SHA256SUMS"), []byte(sums.String()), 0o644)
+
+	out, err := e.run("--from", from)
+	if err == nil || !strings.Contains(out, "checksum") {
+		t.Fatalf("unlisted nested binary must fail checksum check: %v\n%s", err, out)
+	}
+	if len(e.installed()) != 0 {
+		t.Fatalf("nothing should be installed on missing nested checksum, got %v", e.installed())
+	}
+
+	// Add the matching nested entry; installation should now succeed.
+	raw, _ := os.ReadFile(filepath.Join(nested, "agentchatd"))
+	fmt.Fprintf(&sums, "%x  sub/agentchatd\n", sha256.Sum256(raw))
+	_ = os.WriteFile(filepath.Join(from, "SHA256SUMS"), []byte(sums.String()), 0o644)
+	out, err = e.run("--from", from)
+	if err != nil {
+		t.Fatalf("fully checksummed nested --from should install: %v\n%s", err, out)
+	}
+
+	// Duplicate binary names in --from must be rejected.
+	e2 := newShEnv(t)
+	_ = os.WriteFile(filepath.Join(from, "agentchatd"), raw, 0o755)
+	out, err = e2.run("--from", from)
+	if err == nil || !strings.Contains(out, "Multiple copies") {
+		t.Fatalf("duplicate binary names must fail: %v\n%s", err, out)
+	}
+}
+
+// IP-22: Archives containing symlinks must be rejected before extraction.
+func TestInstallScriptRejectsArchiveSymlinks(t *testing.T) {
+	e := newShEnv(t)
+	sentinel := filepath.Join(e.home, "secret-sentinel.txt")
+	_ = os.WriteFile(sentinel, []byte("DO-NOT-COPY"), 0o600)
+
+	osName := map[string]string{"linux": "linux", "darwin": "darwin"}[runtime.GOOS]
+	arch := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH]
+	if osName == "" || arch == "" {
+		t.Skip("unsupported OS/arch")
+	}
+	name := fmt.Sprintf("agentchat-%s-%s.tar.gz", osName, arch)
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, b := range installBins {
+		if b == "agentchat" {
+			_ = tw.WriteHeader(&tar.Header{
+				Name:     "agentchat/agentchat",
+				Typeflag: tar.TypeSymlink,
+				Linkname: sentinel,
+				Mode:     0o777,
+			})
+			continue
+		}
+		body := []byte("#!/bin/sh\necho ok\n")
+		_ = tw.WriteHeader(&tar.Header{Name: "agentchat/" + b, Mode: 0o755, Size: int64(len(body))})
+		_, _ = tw.Write(body)
+	}
+	_ = tw.Close()
+	_ = gz.Close()
+	_ = os.WriteFile(filepath.Join(e.release, name), buf.Bytes(), 0o644)
+	sum := sha256.Sum256(buf.Bytes())
+	_ = os.WriteFile(filepath.Join(e.release, "SHA256SUMS"), []byte(fmt.Sprintf("%x  %s\n", sum, name)), 0o644)
+
+	out, err := e.run("--releases", "file://"+e.release)
+	if err == nil || !strings.Contains(out, "links or special files") {
+		t.Fatalf("symlink in archive must be rejected: %v\n%s", err, out)
+	}
+	if len(e.installed()) != 0 {
+		t.Fatalf("nothing may be installed from symlink archive, found %v", e.installed())
+	}
+}
+
+// IP-27, IP-29, IP-30: Spaces/% in BIN_DIR are escaped cleanly, directory
+// collisions fail before writing, and noninteractive output quotes the path.
+func TestInstallScriptEscapesSpecialBinDirAndPreflightsDirs(t *testing.T) {
+	e := newShEnv(t)
+	e.bin = filepath.Join(e.home, "my bin%1")
+	from := filepath.Join(e.release, "local")
+	_ = os.MkdirAll(from, 0o755)
+	e.fakeBins(from)
+
+	out, err := e.run("--from", from, "--server", "https://chat.acme.test")
+	if err != nil {
+		t.Fatalf("install.sh with spaces and percent failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "'"+e.bin+"/agentchat-install' --server https://chat.acme.test") {
+		t.Fatalf("noninteractive handoff must shell-quote custom BIN_DIR:\n%s", out)
+	}
+	if runtime.GOOS == "linux" {
+		unit, err := os.ReadFile(filepath.Join(e.home, ".config", "systemd", "user", "agentchatd.service"))
+		if err != nil || !strings.Contains(string(unit), `ExecStart="`+filepath.Join(e.home, "my bin%%1", "agentchatd")+`"`) {
+			t.Fatalf("systemd ExecStart was not escaped properly: %v\n%s", err, unit)
+		}
+		handler, err := os.ReadFile(filepath.Join(e.home, ".local", "share", "applications", "agentchat-url-handler.desktop"))
+		if err != nil || !strings.Contains(string(handler), `Exec="`+filepath.Join(e.home, "my bin%%1", "agentchat")+`" open-url %u`) {
+			t.Fatalf("desktop Exec was not escaped properly: %v\n%s", err, handler)
+		}
+	}
+
+	// Directory at target binary path must fail before installing anything.
+	e2 := newShEnv(t)
+	_ = os.MkdirAll(filepath.Join(e2.bin, "agentchat-mcp"), 0o755)
+	out, err = e2.run("--from", from)
+	if err == nil || !strings.Contains(out, "is a directory") {
+		t.Fatalf("directory at binary target must fail preflight: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(e2.bin, "agentchat")); err == nil {
+		t.Fatal("preflight failure must not have installed earlier binaries")
+	}
+}
+
+// IP-66: Service and xdg-mime failures must surface warnings instead of hiding.
+func TestInstallScriptSurfacesServiceAndXdgMimeFailures(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("systemd/xdg-mime check is Linux-only")
+	}
+	e := newShEnv(t)
+	// systemctl answers show-environment OK, then fails enable/restart/daemon-reload.
+	_ = os.WriteFile(filepath.Join(e.stubs, "systemctl"), []byte("#!/bin/sh\nif [ \"$2\" = \"show-environment\" ]; then exit 0; fi\nexit 1\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(e.stubs, "xdg-mime"), []byte("#!/bin/sh\nexit 1\n"), 0o755)
+	from := filepath.Join(e.release, "local")
+	_ = os.MkdirAll(from, 0o755)
+	e.fakeBins(from)
+
+	out, err := e.run("--from", from)
+	if err != nil {
+		t.Fatalf("service warnings should not abort binary install: %v\n%s", err, out)
+	}
+	for _, want := range []string{"Could not reload systemd user units", "The background service did not start", "Could not register the agentchat:// link handler"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected warning %q in output:\n%s", want, out)
 		}
 	}
 }

@@ -154,7 +154,7 @@ func TestFirstRunJourneyAgainstTheCLI(t *testing.T) {
 	if m.signPhase != signDone || !m.signedNow {
 		t.Fatalf("expected to be signed in, phase %d (%s)", m.signPhase, m.signErr)
 	}
-	wantCall(t, f, "setup --json\tstdin=handle")
+	wantCall(t, f, "setup --server "+fakeDefaultServer+" --json\tstdin=handle")
 	frames(m, 60)
 	if s := screen(m); !strings.Contains(s, "✓ Signed in") || !strings.Contains(s, "Press enter to continue") {
 		t.Fatalf("the signed-in page is wrong:\n%s", s)

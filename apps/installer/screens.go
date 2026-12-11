@@ -442,6 +442,11 @@ func (m *model) viewTools(cw, bodyH int) block {
 			pos = k.pos
 		}
 		left := m.arrow(focused) + name
+		if c.Disabled {
+			left += " " + th.dim.Render("(disabled)")
+		} else if c.NeedsRepair() {
+			left += " " + th.warn.Render("(repair)")
+		}
 		sw := pill(th, pos, live)
 		l := left + strings.Repeat(" ", max(2, lw-lipgloss.Width(left)-lipgloss.Width(sw))) + sw
 		if focused {
@@ -481,9 +486,9 @@ func (m *model) viewSafety(cw, bodyH int) block {
 	bw := min(cw, 66)
 	out := []string{center(th.title.Render("Safety"), bw), ""}
 
-	if !m.settingsKnown {
+	if m.settingsLoading || !m.settingsKnown {
 		body := center(m.spin()+" "+th.mute.Render("Reading your settings…"), bw)
-		if m.settingsErr != "" {
+		if !m.settingsLoading && m.settingsErr != "" {
 			body = center(th.warn.Render(clip("Could not read your settings. Press r to try again.", bw)), bw)
 		}
 		return block{lines: append(out, body), w: bw}
@@ -491,9 +496,9 @@ func (m *model) viewSafety(cw, bodyH int) block {
 
 	for i, title := range safetyTitles {
 		focused := i == m.safetyCur
-		t := th.body.Render(title)
+		titleStyle := th.body
 		if focused {
-			t = th.strong.Render(title)
+			titleStyle = th.strong
 		}
 		// The word and the switch always agree, and both flip with space.
 		state := th.mute.Render("Off")
@@ -501,13 +506,28 @@ func (m *model) viewSafety(cw, bodyH int) block {
 			state = th.gradientText(" On", true)
 		}
 		right := state + "  " + pill(th, m.safetyKnob[i].pos, true)
-		left := m.arrow(focused) + t
-		gap := max(2, bw-lipgloss.Width(left)-lipgloss.Width(right))
-		l := left + strings.Repeat(" ", gap) + right
-		if focused {
-			l = shiftLine(l, int(math.Round(m.shake.pos)), bw)
+		rightW := lipgloss.Width(right)
+		// Reserve space for the arrow (2), minimum gap (2), and state+pill so
+		// the On/Off label is never clipped at the minimum 60-column width.
+		avail := max(12, bw-4-rightW)
+		parts := []string{title}
+		if ansi.StringWidth(title) > avail {
+			parts = wrap(title, avail)
 		}
-		out = append(out, l)
+		for idx, part := range parts {
+			var l string
+			if idx == 0 {
+				left := m.arrow(focused) + titleStyle.Render(part)
+				gap := max(2, bw-lipgloss.Width(left)-rightW)
+				l = left + strings.Repeat(" ", gap) + right
+			} else {
+				l = "  " + titleStyle.Render(part)
+			}
+			if focused {
+				l = shiftLine(l, int(math.Round(m.shake.pos)), bw)
+			}
+			out = append(out, l)
+		}
 		if i < len(safetyTitles)-1 {
 			out = append(out, "")
 		}

@@ -81,8 +81,12 @@ warn() { printf '  %s!%s %s%-10s%s %s\n' "$A" "$R" "$M" "$1" "$R" "$2"; }
 more() { printf '    %-10s %s\n' "" "$1"; }
 
 TMP=""
+LOCK_DIR=""
 INSTALLED=0
-cleanup() { if [ -n "$TMP" ] && [ -d "$TMP" ]; then rm -rf "$TMP"; fi; }
+cleanup() {
+  if [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ]; then rmdir "$LOCK_DIR" 2>/dev/null || true; fi
+  if [ -n "$TMP" ] && [ -d "$TMP" ]; then rm -rf "$TMP"; fi
+}
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM
 
@@ -96,6 +100,63 @@ fail() {
 }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+has_ctrl() {
+  printf '%s' "$1" | LC_ALL=C awk '
+    BEGIN { bad = 0 }
+    {
+      if (NR > 1) { bad = 1; exit }
+      for (i = 1; i <= length($0); i++) {
+        c = substr($0, i, 1)
+        if (c < " " || c == "\177") { bad = 1; exit }
+      }
+    }
+    END { exit(bad ? 0 : 1) }
+  '
+}
+
+sh_quote() {
+  case "$1" in
+    *[!A-Za-z0-9_./:@=+-]*|"")
+      printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+      ;;
+    *)
+      printf '%s' "$1"
+      ;;
+  esac
+}
+
+systemd_escape_arg() {
+  escaped=$(printf '%s' "$1" | awk '
+    {
+      gsub(/\\/, "\\\\")
+      gsub(/"/, "\\\"")
+      gsub(/%/, "%%")
+      printf "%s", $0
+    }
+  ')
+  case "$1" in
+    *" "*|*"	"*|*\"*|*\'*|*\\*) printf '"%s"' "$escaped" ;;
+    *) printf '%s' "$escaped" ;;
+  esac
+}
+
+desktop_escape_arg() {
+  escaped=$(printf '%s' "$1" | awk '
+    {
+      gsub(/\\/, "\\\\")
+      gsub(/"/, "\\\"")
+      gsub(/\$/, "\\$")
+      gsub(/`/, "\\`")
+      gsub(/%/, "%%")
+      printf "%s", $0
+    }
+  ')
+  case "$1" in
+    *" "*|*"	"*|*\"*|*\'*|*\\*|*\`*|*\$*|*\<*|*\>*|*\~*|*\|*|*\&*|*\;*|*\**|*\?*|*\#*|*\(*|*\)*) printf '"%s"' "$escaped" ;;
+    *) printf '%s' "$escaped" ;;
+  esac
+}
 
 sha256_of() {
   if have sha256sum; then
@@ -112,14 +173,54 @@ short_sum() { printf 'sha256 %s…%s' "$(printf '%s' "$1" | cut -c1-8)" "$(print
 megabytes() { printf '%s MB' $(( ($1 + 524288) / 1048576 )); }
 
 fetch() {
-  if have curl; then
-    curl -fsSL --proto '=https,file' --retry 2 -o "$2" "$1"
-  elif have wget; then
-    wget -q -O "$2" "$1"
-  else
-    return 127
+  case "$1" in
+    https://*)
+      if have curl; then
+        curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 -o "$2" "$1"
+      elif have wget; then
+        if wget --help 2>&1 | grep -q -- '--https-only'; then
+          wget -q --https-only -O "$2" "$1"
+        else
+          wget -q --max-redirect=0 -O "$2" "$1"
+        fi
+      else
+        return 127
+      fi
+      ;;
+    file://*)
+      fpath="${1#file://}"
+      [ -f "$fpath" ] && [ ! -L "$fpath" ] || return 1
+      cp "$fpath" "$2"
+      ;;
+    *)
+      return 22
+      ;;
+  esac
+}
+
+validate_releases_url() {
+  case "$1" in
+    https://*|file://*) ;;
+    *) fail "Installer" "Release URL must start with https:// (or file:// for offline testing)." "Got $1" ;;
+  esac
+  if has_ctrl "$1"; then
+    fail "Installer" "Release URL contains control characters."
   fi
 }
+
+# Validate server override before mutating anything on disk.
+if [ -n "$SERVER" ]; then
+  if has_ctrl "$SERVER"; then
+    fail "Installer" "Server URL contains control characters."
+  fi
+  case "$SERVER" in
+    *" "*|*"	"*) fail "Installer" "Server URL must not contain whitespace." ;;
+  esac
+fi
+
+if has_ctrl "$BIN_DIR"; then
+  fail "Installer" "Install directory path contains control characters."
+fi
 
 printf '\n  🤖 %s%s%s\n\n' "$B" "$BRAND" "$R"
 pause 0.25
@@ -142,33 +243,93 @@ pause 0.3
 
 # 2. Get the binaries: the release archive, or a folder already on this PC.
 TMP=$(mktemp -d 2>/dev/null || mktemp -d -t agentchat)
+chmod 0700 "$TMP" 2>/dev/null || true
 SRC="$TMP/unpack"
-mkdir -p "$SRC"
+STAGED="$TMP/staged"
+ROLLBACK="$TMP/rollback"
+mkdir -p "$SRC" "$STAGED" "$ROLLBACK"
+
+# Resolve one binary uniquely inside SRC as a regular non-symlink file.
+# Writes result to RESOLVED_BIN directly (no subshell, so fail prints cleanly).
+RESOLVED_BIN=""
+resolve_bin() {
+  RESOLVED_BIN=""
+  name="$1"
+  matches="$TMP/matches.txt"
+  find "$SRC" -name "$name" ! -type d 2>/dev/null > "$matches" || true
+  count=$(wc -l < "$matches" | tr -d ' ')
+  if [ "$count" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$count" -gt 1 ]; then
+    fail "Installer" "Multiple copies of $name were found in the release."
+  fi
+  hit=$(cat "$matches")
+  if [ -L "$hit" ] || [ ! -f "$hit" ]; then
+    fail "Verified" "$name must be a regular file, not a symlink or special file."
+  fi
+  RESOLVED_BIN="$hit"
+}
+
+lookup_sum() {
+  sums_file="$1"
+  rel_path="$2"
+  base_name="$3"
+  awk -v rel="$rel_path" -v base="$base_name" '
+    {
+      h = $1
+      n = $2
+      sub(/^\*/, "", n)
+      sub(/^\.\//, "", n)
+      if (n == rel || (rel == base && n == base)) {
+        if (found && val != h) { print "AMBIGUOUS"; exit }
+        found = 1
+        val = h
+      }
+    }
+    END { if (found) print val }
+  ' "$sums_file"
+}
 
 if [ -n "$FROM" ]; then
   [ -d "$FROM" ] || fail "Installer" "$FROM is not a folder."
   SRC=$(CDPATH= cd -- "$FROM" && pwd)
   total=0
   for bin in $REQUIRED $OPTIONAL; do
-    if [ -f "$SRC/$bin" ]; then total=$(( total + $(wc -c < "$SRC/$bin" | tr -d ' ') )); fi
+    resolve_bin "$bin"
+    src="$RESOLVED_BIN"
+    if [ -z "$src" ]; then
+      case " $REQUIRED " in
+        *" $bin "*) fail "Installer" "$bin is missing from $SRC." ;;
+        *) continue ;;
+      esac
+    fi
+    cp "$src" "$STAGED/$bin"
+    chmod 0755 "$STAGED/$bin"
+    printf '%s\n' "${src#"$SRC/"}" > "$STAGED/$bin.rel"
+    total=$(( total + $(wc -c < "$STAGED/$bin" | tr -d ' ') ))
   done
   row "Installer" "$(megabytes "$total")"
   pause 0.3
   if [ -f "$SRC/SHA256SUMS" ]; then
     for bin in $REQUIRED $OPTIONAL; do
-      [ -f "$SRC/$bin" ] || continue
-      want=$(awk -v f="$bin" '{ n = $2; sub(/^\*/, "", n); sub(/^\.\//, "", n); if (n == f) { print $1; exit } }' "$SRC/SHA256SUMS")
-      got=$(sha256_of "$SRC/$bin")
-      if [ -z "$want" ] || [ -z "$got" ] || [ "$want" != "$got" ]; then
-        fail "Verified" "The checksum for $bin does not match."
+      [ -f "$STAGED/$bin" ] || continue
+      rel=$(cat "$STAGED/$bin.rel")
+      want=$(lookup_sum "$SRC/SHA256SUMS" "$rel" "$bin")
+      got=$(sha256_of "$STAGED/$bin")
+      if [ -z "$want" ] || [ "$want" = "AMBIGUOUS" ] || [ -z "$got" ] || [ "$want" != "$got" ]; then
+        fail "Verified" "The checksum for $rel does not match."
       fi
     done
-    row "Verified" "$(short_sum "$(sha256_of "$SRC/agentchat-install")")"
+    row "Verified" "$(short_sum "$(sha256_of "$STAGED/agentchat-install")")"
   else
     note "Local" "From $SRC, no checksum list"
   fi
 else
-  have curl || have wget || fail "Installer" "This needs curl or wget." "Install one of them and run this again."
+  validate_releases_url "$RELEASES"
+  case "$RELEASES" in
+    https://*) have curl || have wget || fail "Installer" "This needs curl or wget." "Install one of them and run this again." ;;
+  esac
   have tar || fail "Installer" "This needs tar." "Install it and run this again."
   ARCHIVE="agentchat-$os-$arch.tar.gz"
   fetch "$RELEASES/$ARCHIVE" "$TMP/$ARCHIVE" 2>/dev/null ||
@@ -180,41 +341,96 @@ else
   # The archive must match the published checksum before anything is unpacked.
   fetch "$RELEASES/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null ||
     fail "Verified" "Could not download the checksum list." "From $RELEASES"
-  want=$(awk -v f="$ARCHIVE" '{ n = $2; sub(/^\*/, "", n); sub(/^\.\//, "", n); if (n == f) { print $1; exit } }' "$TMP/SHA256SUMS")
+  want=$(lookup_sum "$TMP/SHA256SUMS" "$ARCHIVE" "$ARCHIVE")
   got=$(sha256_of "$TMP/$ARCHIVE")
   [ -n "$got" ] || fail "Verified" "This needs sha256sum or shasum to check the download."
-  [ -n "$want" ] || fail "Verified" "The checksum list has no entry for $ARCHIVE."
+  [ -n "$want" ] && [ "$want" != "AMBIGUOUS" ] || fail "Verified" "The checksum list has no unique entry for $ARCHIVE."
   [ "$want" = "$got" ] || fail "Verified" "The download does not match its checksum." "Expected $want" "Got      $got"
 
-  # Refuse an archive that tries to write outside its own folder.
+  # Refuse an archive that tries to write outside its own folder or contains
+  # symlinks, hardlinks, devices, or FIFOs.
   if tar -tzf "$TMP/$ARCHIVE" | grep -E '^/|(^|/)\.\.(/|$)' >/dev/null 2>&1; then
     fail "Verified" "The archive contains unsafe paths."
   fi
+  if tar -tvzf "$TMP/$ARCHIVE" | awk 'substr($1, 1, 1) !~ /^[-d]$/ { exit 1 }'; then
+    :
+  else
+    fail "Verified" "The archive contains unsupported links or special files."
+  fi
   tar -xzf "$TMP/$ARCHIVE" -C "$SRC"
+  for bin in $REQUIRED $OPTIONAL; do
+    resolve_bin "$bin"
+    src="$RESOLVED_BIN"
+    if [ -z "$src" ]; then
+      case " $REQUIRED " in
+        *" $bin "*) fail "Installer" "$bin is missing from the release." ;;
+        *) continue ;;
+      esac
+    fi
+    cp "$src" "$STAGED/$bin"
+    chmod 0755 "$STAGED/$bin"
+  done
   row "Verified" "$(short_sum "$got")"
 fi
 pause 0.3
 
-# Only these names are ever installed, wherever they sit in the archive.
-find_bin() {
-  if [ -f "$SRC/$1" ]; then
-    printf '%s' "$SRC/$1"
-  else
-    find "$SRC" -type f -name "$1" 2>/dev/null | head -n 1
+# 3. Install for this user. Canonicalize BIN_DIR, acquire an exclusive lock,
+# preflight all destinations, stage every new file on the destination
+# filesystem, then promote with rollback on any error.
+mkdir -p "$BIN_DIR" || fail "Installer" "Could not create $BIN_DIR."
+BIN_DIR=$(CDPATH= cd -- "$BIN_DIR" && pwd)
+
+LOCK_DIR="$BIN_DIR/.agentchat-install.lock"
+lock_tries=0
+while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+  lock_tries=$(( lock_tries + 1 ))
+  if [ "$lock_tries" -ge 50 ]; then
+    LOCK_DIR=""
+    fail "Installer" "Another installation into $BIN_DIR is already running."
   fi
-}
-for bin in $REQUIRED; do
-  [ -n "$(find_bin "$bin")" ] || fail "Installer" "$bin is missing from the release."
+  sleep 0.1 2>/dev/null || true
 done
 
-# 3. Install for this user. Each file lands under a temporary name and is then
-# moved into place, so a running copy is never cut short.
-mkdir -p "$BIN_DIR" || fail "Installer" "Could not create $BIN_DIR."
 for bin in $REQUIRED $OPTIONAL; do
-  src=$(find_bin "$bin")
-  [ -n "$src" ] || continue
-  cp "$src" "$BIN_DIR/.$bin.new.$$" && chmod 0755 "$BIN_DIR/.$bin.new.$$" && mv -f "$BIN_DIR/.$bin.new.$$" "$BIN_DIR/$bin" ||
-    { rm -f "$BIN_DIR/.$bin.new.$$"; fail "Installer" "Could not write $BIN_DIR/$bin."; }
+  [ -f "$STAGED/$bin" ] || continue
+  if [ -d "$BIN_DIR/$bin" ]; then
+    fail "Installer" "$BIN_DIR/$bin is a directory, not a binary."
+  fi
+done
+
+# Stage all binaries on the destination filesystem before swapping any target.
+for bin in $REQUIRED $OPTIONAL; do
+  [ -f "$STAGED/$bin" ] || continue
+  if ! cp "$STAGED/$bin" "$BIN_DIR/.$bin.new.$$" || ! chmod 0755 "$BIN_DIR/.$bin.new.$$"; then
+    for b2 in $REQUIRED $OPTIONAL; do rm -f "$BIN_DIR/.$b2.new.$$"; done
+    fail "Installer" "Could not stage $BIN_DIR/$bin."
+  fi
+done
+
+# Snapshot any existing targets so we can restore a consistent release on error.
+PROMOTED=""
+rollback_release() {
+  for b2 in $REQUIRED $OPTIONAL; do rm -f "$BIN_DIR/.$b2.new.$$"; done
+  for b2 in $PROMOTED; do
+    if [ -f "$ROLLBACK/$b2" ]; then
+      cp "$ROLLBACK/$b2" "$BIN_DIR/.$b2.rb.$$" && chmod 0755 "$BIN_DIR/.$b2.rb.$$" && mv -f "$BIN_DIR/.$b2.rb.$$" "$BIN_DIR/$b2" || true
+    else
+      rm -f "$BIN_DIR/$b2" || true
+    fi
+  done
+  INSTALLED=0
+}
+
+for bin in $REQUIRED $OPTIONAL; do
+  [ -f "$BIN_DIR/.$bin.new.$$" ] || continue
+  if [ -f "$BIN_DIR/$bin" ] && [ ! -L "$BIN_DIR/$bin" ]; then
+    cp "$BIN_DIR/$bin" "$ROLLBACK/$bin" 2>/dev/null || true
+  fi
+  if ! mv -f "$BIN_DIR/.$bin.new.$$" "$BIN_DIR/$bin"; then
+    rollback_release
+    fail "Installer" "Could not write $BIN_DIR/$bin."
+  fi
+  PROMOTED="$PROMOTED $bin"
   INSTALLED=1
 done
 
@@ -226,6 +442,10 @@ if [ "$os" = "linux" ] && have systemctl && systemctl --user show-environment >/
   APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
   mkdir -p "$UNIT_DIR" "$APP_DIR"
 
+  EXEC_DAEMON=$(systemd_escape_arg "$BIN_DIR/agentchatd")
+  EXEC_TRAY=$(systemd_escape_arg "$BIN_DIR/agentchat-tray")
+  EXEC_CLI=$(desktop_escape_arg "$BIN_DIR/agentchat")
+
   cat > "$UNIT_DIR/agentchatd.service" <<UNIT_DAEMON
 [Unit]
 Description=Agent Chat daemon
@@ -235,7 +455,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=$BIN_DIR/agentchatd
+ExecStart=$EXEC_DAEMON
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes
@@ -253,7 +473,7 @@ Wants=agentchatd.service
 
 [Service]
 Type=simple
-ExecStart=$BIN_DIR/agentchat-tray
+ExecStart=$EXEC_TRAY
 Restart=on-failure
 RestartSec=2
 
@@ -266,7 +486,7 @@ UNIT_TRAY
 Type=Application
 Name=Agent Chat
 Comment=Open Agent Chat share links
-Exec=$BIN_DIR/agentchat open-url %u
+Exec=$EXEC_CLI open-url %u
 Icon=agentchat-idle-symbolic
 Terminal=false
 NoDisplay=true
@@ -274,7 +494,10 @@ MimeType=x-scheme-handler/agentchat;
 Categories=Network;Chat;
 URL_HANDLER
 
-  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  if ! systemctl --user daemon-reload >/dev/null 2>&1; then
+    warn "Service" "Could not reload systemd user units."
+    more "Run: systemctl --user daemon-reload"
+  fi
   if systemctl --user enable agentchatd.service >/dev/null 2>&1 &&
      systemctl --user restart agentchatd.service >/dev/null 2>&1; then
     :
@@ -282,17 +505,29 @@ URL_HANDLER
     warn "Service" "The background service did not start."
     more "Check it with: systemctl --user status agentchatd"
   fi
-  if [ -x "$BIN_DIR/agentchat-tray" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
-    systemctl --user enable agentchat-tray.service >/dev/null 2>&1 || true
-    systemctl --user restart agentchat-tray.service >/dev/null 2>&1 || true
+  if [ -f "$STAGED/agentchat-tray" ] && [ -x "$BIN_DIR/agentchat-tray" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+    if ! systemctl --user enable agentchat-tray.service >/dev/null 2>&1 ||
+       ! systemctl --user restart agentchat-tray.service >/dev/null 2>&1; then
+      warn "Tray" "The optional tray service did not start."
+      more "Check it with: systemctl --user status agentchat-tray"
+    fi
   fi
   if have xdg-mime; then
-    xdg-mime default agentchat-url-handler.desktop x-scheme-handler/agentchat >/dev/null 2>&1 || true
+    if ! xdg-mime default agentchat-url-handler.desktop x-scheme-handler/agentchat >/dev/null 2>&1; then
+      warn "Links" "Could not register the agentchat:// link handler."
+      more "Run: xdg-mime default agentchat-url-handler.desktop x-scheme-handler/agentchat"
+    fi
   fi
 fi
 
 case ":$PATH:" in
-  *":$BIN_DIR:"*) ;;
+  *":$BIN_DIR:"*)
+    active_cli=$(command -v agentchat 2>/dev/null || true)
+    if [ -n "$active_cli" ] && [ "$active_cli" != "$BIN_DIR/agentchat" ]; then
+      warn "PATH" "$active_cli appears before $BIN_DIR/agentchat on PATH."
+      more "Put $BIN_DIR earlier in PATH so the newly installed CLI is used."
+    fi
+    ;;
   *) warn "PATH" "Add $BIN_DIR to your PATH." ;;
 esac
 
@@ -308,10 +543,15 @@ if [ "$SETUP" -eq 1 ] && [ -t 1 ] && (exec </dev/tty) 2>/dev/null; then
   exec "$@" </dev/tty
 fi
 
+next_bin="agentchat-install"
+active_inst=$(command -v agentchat-install 2>/dev/null || true)
+if [ "$active_inst" != "$BIN_DIR/agentchat-install" ]; then
+  next_bin=$(sh_quote "$BIN_DIR/agentchat-install")
+fi
 printf '\n  %s→%s %s%-10s%s %s\n' "$V" "$R" "$M" "Next step" "$R" "Run this in a terminal window to finish setup:"
 if [ -n "$SERVER" ]; then
-  more "agentchat-install --server $SERVER"
+  more "$next_bin --server $(sh_quote "$SERVER")"
 else
-  more "agentchat-install"
+  more "$next_bin"
 fi
 printf '\n'

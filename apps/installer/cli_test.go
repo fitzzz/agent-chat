@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -266,12 +267,26 @@ func TestContractVersionMismatchIsRefused(t *testing.T) {
 
 func TestResolveCLIOrder(t *testing.T) {
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "agentchat")
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	bin := filepath.Join(dir, "agentchat"+ext)
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	other := filepath.Join(dir, "other")
-	_ = os.WriteFile(other, []byte("#!/bin/sh\n"), 0o755)
+	other := filepath.Join(dir, "other"+ext)
+	if err := os.WriteFile(other, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subdir := filepath.Join(dir, "adir")
+	if err := os.Mkdir(subdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nonExec := filepath.Join(dir, "noexec"+ext)
+	if err := os.WriteFile(nonExec, []byte("plain"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	t.Setenv("AGENTCHAT_BIN", bin)
 	if got, err := resolveCLI(""); err != nil || got != bin {
@@ -283,8 +298,36 @@ func TestResolveCLIOrder(t *testing.T) {
 	if _, err := resolveCLI(filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("a missing explicit path must be an error, not a silent fallback")
 	}
+	if _, err := resolveCLI(subdir); err == nil {
+		t.Fatal("a directory passed as --agentchat-bin must fail")
+	}
+	if runtime.GOOS != "windows" {
+		if _, err := resolveCLI(nonExec); err == nil {
+			t.Fatal("a non-executable file passed as --agentchat-bin must fail")
+		}
+	}
+
+	// A bare relative filename in CWD must resolve to the absolute file in CWD,
+	// never fall through to a different executable in PATH.
+	cwdDir := t.TempDir()
+	localBin := filepath.Join(cwdDir, "agentchat"+ext)
+	if err := os.WriteFile(localBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(cwdDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldWD) })
 	t.Setenv("AGENTCHAT_BIN", "")
 	t.Setenv("PATH", dir)
+	if got, err := resolveCLI("agentchat" + ext); err != nil || got != localBin {
+		t.Fatalf("relative explicit path should resolve to CWD absolute path %q, got %q (%v)", localBin, got, err)
+	}
+
 	if got, err := resolveCLI(""); err != nil || got != bin {
 		t.Fatalf("PATH lookup: %q %v", got, err)
 	}
