@@ -52,7 +52,7 @@ const (
 // safetyTitles are the two account-wide safety settings Agent Chat has
 // today. Their values come from `agentchat settings show --json`.
 var safetyTitles = [2]string{
-	"Allow actions from my other computers",
+	"Allow agents to run actions I request from other PCs",
 	"Allow peers to read outside the working directory",
 }
 

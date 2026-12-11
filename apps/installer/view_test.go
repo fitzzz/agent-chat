@@ -352,7 +352,7 @@ func TestSafetyShowsOnlyTheTwoRealSettings(t *testing.T) {
 		if text[0] != "Safety" {
 			t.Errorf("%v: heading %q", sz, text[0])
 		}
-		if !strings.Contains(text[1], "Allow actions from my other computers") || !strings.Contains(text[1], "Off") || !strings.Contains(text[1], "●━━━") {
+		if !strings.Contains(text[1], "Allow agents to run actions I request from other PCs") || !strings.Contains(text[1], "Off") || !strings.Contains(text[1], "●━━━") {
 			t.Errorf("%v: first row should read Off from the CLI: %q", sz, text[1])
 		}
 		if !strings.Contains(text[2], "Allow peers to read outside the working directory") || !strings.Contains(text[2], "Off") || !strings.Contains(text[2], "●━━━") {

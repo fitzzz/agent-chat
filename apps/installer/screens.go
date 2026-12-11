@@ -371,7 +371,7 @@ func (m *model) viewTools(cw, bodyH int) block {
 
 func (m *model) viewSafety(cw, bodyH int) block {
 	th := m.th
-	bw := min(cw, 64)
+	bw := min(cw, 66)
 	out := []string{center(th.title.Render("Safety"), bw), ""}
 
 	if !m.settingsKnown {
@@ -415,7 +415,7 @@ func (m *model) viewSafety(cw, bodyH int) block {
 func (m *model) viewApply(cw, bodyH int) block {
 	th := m.th
 	a := &m.apply
-	bw := min(cw, 62)
+	bw := min(cw, 74)
 	title := "Setting up " + brandName
 	switch {
 	case a.phase == applyDone && a.notes == 0:

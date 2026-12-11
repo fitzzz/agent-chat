@@ -569,7 +569,7 @@ func TestRefusedSettingStaysAsItWas(t *testing.T) {
 	if m.safety[safetyOwn] || f.state().Own {
 		t.Fatal("a refused setting must read Off again")
 	}
-	if s := screen(m); !strings.Contains(s, "! Allow actions from my other computers") {
+	if s := screen(m); !strings.Contains(s, "! Allow agents to run actions I request from other PCs") {
 		t.Fatalf("the refused setting should be flagged:\n%s", s)
 	}
 }
