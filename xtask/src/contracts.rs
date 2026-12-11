@@ -201,6 +201,10 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
             ))?,
         ),
         (
+            "contracts/ipc/account-settings-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::AccountSettingsResult))?,
+        ),
+        (
             "contracts/ipc/device-confirm-own.schema.json",
             serde_json::to_value(schema_for!(agentchat_ipc_contract::DeviceConfirmOwnParams))?,
         ),

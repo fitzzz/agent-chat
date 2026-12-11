@@ -93,7 +93,7 @@ enum Command {
         /// Apply client configuration changes without an interactive confirmation prompt (valid only with `--client`).
         #[arg(long)]
         yes: bool,
-        /// Emit machine-readable JSON output (valid only with `--client` and `--dry-run` or `--yes`).
+        /// Emit machine-readable JSON output (NDJSON progress for sign-in, or JSON plan/apply with `--client`).
         #[arg(long)]
         json: bool,
     },
@@ -103,7 +103,11 @@ enum Command {
         command: ClientsCommand,
     },
     /// Show whether Agent Chat is running and connected.
-    Status,
+    Status {
+        /// Emit machine-readable JSON output (`contract_version: 1`).
+        #[arg(long)]
+        json: bool,
+    },
     /// List agent sessions on this machine and how they are shared.
     Sessions,
     /// Share the current session with a teammate.
@@ -264,15 +268,27 @@ enum SessionCommand {
 
 #[derive(Debug, Subcommand)]
 enum SettingsCommand {
+    /// Show current account safety settings on this computer.
+    Show {
+        /// Emit machine-readable JSON output (`contract_version: 1`).
+        #[arg(long)]
+        json: bool,
+    },
     /// Let your other linked computers make changes without asking (off by default).
     OwnComputerActions {
         /// on | off
         state: String,
+        /// Emit machine-readable JSON output (`contract_version: 1`).
+        #[arg(long)]
+        json: bool,
     },
     /// Restrict peer-turn file reads strictly to the active workspace (off by default).
     WorkspaceOnlyReads {
         /// on | off
         state: String,
+        /// Emit machine-readable JSON output (`contract_version: 1`).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -368,7 +384,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             ),
             ClientsCommand::Rollback { tx_id, json } => commands::clients_rollback(&tx_id, json),
         },
-        Command::Status => commands::status(&target()?).await,
+        Command::Status { json } => commands::status(&target()?, json).await,
         Command::Sessions => commands::sessions(&target()?).await,
         Command::Share { title, mode, paths } => {
             let mode = mode.as_deref().map(commands::parse_mode).transpose()?;
@@ -404,13 +420,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             commands::session_policy(&target()?, &session, policy).await
         }
         Command::Settings { command } => match command {
-            SettingsCommand::OwnComputerActions { state } => {
+            SettingsCommand::Show { json } => commands::settings_show(&target()?, json).await,
+            SettingsCommand::OwnComputerActions { state, json } => {
                 let on = commands::parse_on_off(&state)?;
-                commands::own_computer_actions(&target()?, on).await
+                commands::own_computer_actions(&target()?, on, json).await
             }
-            SettingsCommand::WorkspaceOnlyReads { state } => {
+            SettingsCommand::WorkspaceOnlyReads { state, json } => {
                 let on = commands::parse_on_off(&state)?;
-                commands::workspace_only_reads(&target()?, on).await
+                commands::workspace_only_reads(&target()?, on, json).await
             }
         },
         Command::Devices { command } => match command.unwrap_or(DevicesCommand::List) {
@@ -558,7 +575,7 @@ mod tests {
         assert!(matches!(
             settings.command,
             Command::Settings {
-                command: SettingsCommand::OwnComputerActions { ref state }
+                command: SettingsCommand::OwnComputerActions { ref state, json: false }
             } if state == "off"
         ));
         let connect_cmd =

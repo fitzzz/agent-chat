@@ -94,7 +94,10 @@ Every config reader, planner, mutator, and diagnostic check MUST obey all 12 rul
 
 **Single source of truth in Rust; zero config logic in Go or shell (Law L5).**
 
-- The upcoming **Charm Go installer** (Bubble Tea / Huh) and any post-install harness picker or tray configurator MUST be thin views over the installed `agentchat` binary's versioned JSON CLI:
+- The **Charm Go installer** (`apps/installer/`, binary `agentchat-install`) and any post-install harness picker or tray configurator MUST be thin views over the installed `agentchat` binary's versioned JSON CLI:
+  - `agentchat status --json`: current daemon/server/connection state plus `default_server_url` (exits 0 with `running: false` if daemon is not started yet).
+  - `agentchat setup [--server <url>] [--no-browser] --json`: interactive TTY-on-stdin sign-in streaming flushed NDJSON events (`already_signed_in`, `connecting`, `browser_opened`, `signed_in`, `error`) and auto-starting `agentchatd`.
+  - `agentchat settings show --json`, `agentchat settings own-computer-actions <on|off> --json`, and `agentchat settings workspace-only-reads <on|off> --json`: read and mutate the real local safety toggles (mutators require real stdin TTY under Law L9).
   - `agentchat clients list --json [--workspace]`: shim-safe detection, probed versions, provenance/schema match, symlink/mode/writable metadata, current install state.
   - `agentchat clients plan --enable <ids> --disable <ids> [--workspace] [--claude-channel] --json`: redacted subtree-only structural diff, `before_sha256`, symlink badges, Nix/read-only blockers + copyable manual snippets, and post-install approval notices.
   - `agentchat clients apply --plan-stdin --yes --json`: locked SHA-256 compare-and-swap commit with `<state_dir>/backups/<tx_id>/` backups and multi-file rollback.

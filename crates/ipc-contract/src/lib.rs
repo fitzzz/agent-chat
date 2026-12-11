@@ -101,6 +101,8 @@ pub enum IpcMethod {
     AccountSetActionPolicy,
     #[serde(rename = "account.set_read_scope")]
     AccountSetReadScope,
+    #[serde(rename = "account.settings")]
+    AccountSettings,
     #[serde(rename = "mcp.close_session")]
     McpCloseSession,
     #[serde(rename = "device.list")]
@@ -168,7 +170,7 @@ pub const fn method_allowed(client: ClientKind, method: IpcMethod, is_tty: bool)
             ClientKind::Cli => is_tty,
             ClientKind::McpShim | ClientKind::Hook => false,
         },
-        IpcMethod::DeviceList => matches!(
+        IpcMethod::DeviceList | IpcMethod::AccountSettings => matches!(
             client,
             ClientKind::Cli | ClientKind::Shell | ClientKind::View | ClientKind::Popup
         ),
@@ -731,6 +733,13 @@ pub struct AccountSetActionPolicyParams {
 /// harness tool-output spill files).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct AccountSetReadScopeParams {
+    pub restrict_reads_to_workspace: bool,
+}
+
+/// `account.settings` response (read-only account safety toggles on this computer).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AccountSettingsResult {
+    pub allow_own_computer_actions: bool,
     pub restrict_reads_to_workspace: bool,
 }
 

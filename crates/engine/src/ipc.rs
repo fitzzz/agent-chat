@@ -739,6 +739,7 @@ impl IpcServer {
                     .await?;
                 Ok(json!({ "restrict_reads_to_workspace": on }))
             }
+            IpcMethod::AccountSettings => to_value(&engine.account_settings(&caller)?),
             IpcMethod::DeviceList => to_value(&engine.list_own_devices(&caller).await?),
             IpcMethod::DeviceConfirmOwn => {
                 let p: DeviceConfirmOwnParams = params(raw)?;

@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use agentchat_brand::Brand;
 use agentchat_ipc_contract::{
-    AccountSetActionPolicyParams, AccountSetReadScopeParams, ApprovalDecideParams, CloseParams,
-    CloseSessionResult, DaemonStatusResult, DeviceConfirmOwnParams, DeviceForgetOwnParams,
-    DeviceListResult, HookEventParams, InboxParams, InboxResult, OwnDeviceSummary, ShareOpenParams,
-    ShareSessionParams, ShareSessionResult, ShareSetActionPolicyParams, ViewDispatchParams,
-    ViewSubscribeParams,
+    AccountSetActionPolicyParams, AccountSetReadScopeParams, AccountSettingsResult,
+    ApprovalDecideParams, CloseParams, CloseSessionResult, DaemonStatusResult,
+    DeviceConfirmOwnParams, DeviceForgetOwnParams, DeviceListResult, HookEventParams, InboxParams,
+    InboxResult, OwnDeviceSummary, ShareOpenParams, ShareSessionParams, ShareSessionResult,
+    ShareSetActionPolicyParams, ViewDispatchParams, ViewSubscribeParams,
 };
 use agentchat_platform_api::{AppPaths as _, SecretStoreStatus};
 use agentchat_platform_portable::ENDPOINT_FILE;
@@ -33,7 +33,8 @@ use crate::clients::{
 use crate::confirm::{extract_confirm_code, matches};
 use crate::hookwire::{HookEvent, malformed_stdin_denies, marker_denies, verified_output};
 use crate::ipc::{
-    Target, connect, connect_hook_for, connect_or_start, require_tty, take_popup_token,
+    Target, connect, connect_hook_for, connect_or_start, connect_or_start_with_json_tty,
+    require_interactive_tty, require_tty, take_popup_token,
 };
 use crate::links::share_url;
 use crate::review::{Action, ReviewMode, ReviewState};
@@ -125,7 +126,47 @@ async fn decide(client: &DaemonClient, params: &ApprovalDecideParams) -> Result<
     Ok(())
 }
 
-pub async fn status(target: &Target) -> Result<(), CliError> {
+pub async fn status(target: &Target, json_out: bool) -> Result<(), CliError> {
+    if json_out {
+        match connect(target, None).await {
+            Ok(client) => {
+                let s: DaemonStatusResult = client
+                    .request("daemon.status", &json!({}))
+                    .await
+                    .map_err(daemon)?;
+                let doc = json!({
+                    "contract_version": CLIENTS_CONTRACT_VERSION,
+                    "running": s.running,
+                    "connected": s.connected,
+                    "server_url": s.server_url,
+                    "default_server_url": Brand::CURRENT.default_server_url,
+                    "active_sessions": s.active_sessions,
+                    "pending_holds": s.pending_holds,
+                    "paused": s.paused,
+                });
+                let text =
+                    serde_json::to_string_pretty(&doc).map_err(|e| CliError::Io(e.to_string()))?;
+                println!("{text}");
+                return Ok(());
+            }
+            Err(_) => {
+                let doc = json!({
+                    "contract_version": CLIENTS_CONTRACT_VERSION,
+                    "running": false,
+                    "connected": false,
+                    "server_url": Value::Null,
+                    "default_server_url": Brand::CURRENT.default_server_url,
+                    "active_sessions": 0,
+                    "pending_holds": 0,
+                    "paused": false,
+                });
+                let text =
+                    serde_json::to_string_pretty(&doc).map_err(|e| CliError::Io(e.to_string()))?;
+                println!("{text}");
+                return Ok(());
+            }
+        }
+    }
     let client = connect(target, None).await?;
     let s: DaemonStatusResult = client
         .request("daemon.status", &json!({}))
@@ -445,11 +486,50 @@ pub fn resolve_setup_server(explicit: Option<String>, daemon_default: Option<&st
     Brand::CURRENT.default_server_url.to_owned()
 }
 
+fn emit_ndjson(out: &mut dyn std::io::Write, payload: &Value) -> Result<(), CliError> {
+    let line = serde_json::to_string(payload).map_err(|e| CliError::Io(e.to_string()))?;
+    writeln!(out, "{line}").map_err(io_err)?;
+    out.flush().map_err(io_err)?;
+    Ok(())
+}
+
+struct SetupRunOpts {
+    server: Option<String>,
+    no_browser: bool,
+    json_out: bool,
+    wait: Duration,
+}
+
+#[cfg(test)]
 async fn setup_with_client_and_opener<F, Fut>(
     client: &mut DaemonClient,
     server: Option<String>,
     no_browser: bool,
     wait: Duration,
+    out: &mut dyn std::io::Write,
+    open_browser: F,
+) -> Result<(), CliError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    setup_with_client_and_mode(
+        client,
+        SetupRunOpts {
+            server,
+            no_browser,
+            json_out: false,
+            wait,
+        },
+        out,
+        open_browser,
+    )
+    .await
+}
+
+async fn setup_with_client_and_mode<F, Fut>(
+    client: &mut DaemonClient,
+    opts: SetupRunOpts,
     out: &mut dyn std::io::Write,
     mut open_browser: F,
 ) -> Result<(), CliError>
@@ -457,6 +537,12 @@ where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
+    let SetupRunOpts {
+        server,
+        no_browser,
+        json_out,
+        wait,
+    } = opts;
     let initial = first_snapshot(client, Screen::Setup).await?;
     let existing_default = match &initial.state {
         ScreenState::Setup(SetupView::Ready {
@@ -464,8 +550,20 @@ where
             server: current_server,
             device_fp,
         }) if server.is_none() => {
-            writeln!(out, "Signed in as {account} on {current_server}.").map_err(io_err)?;
-            writeln!(out, "This device's safety number: {device_fp}").map_err(io_err)?;
+            if json_out {
+                emit_ndjson(
+                    out,
+                    &json!({
+                        "event": "already_signed_in",
+                        "account": account,
+                        "server": current_server,
+                        "device_fp": device_fp,
+                    }),
+                )?;
+            } else {
+                writeln!(out, "Signed in as {account} on {current_server}.").map_err(io_err)?;
+                writeln!(out, "This device's safety number: {device_fp}").map_err(io_err)?;
+            }
             return Ok(());
         }
         ScreenState::Setup(SetupView::EnterServer { default_url, .. }) => default_url.clone(),
@@ -473,7 +571,22 @@ where
     };
 
     let target_server = resolve_setup_server(server, existing_default.as_deref());
-    dispatch(client, ViewIntent::SetServer { url: target_server }).await?;
+    if json_out {
+        emit_ndjson(
+            out,
+            &json!({
+                "event": "connecting",
+                "server": target_server,
+            }),
+        )?;
+    }
+    dispatch(
+        client,
+        ViewIntent::SetServer {
+            url: target_server.clone(),
+        },
+    )
+    .await?;
     let started = dispatch_value(client, ViewIntent::StartSignIn).await?;
 
     let mut last_code: Option<String> = None;
@@ -486,7 +599,19 @@ where
                              out: &mut dyn std::io::Write,
                              last_code: &mut Option<String>|
      -> Result<(), CliError> {
-        writeln!(out, "Open {verify_url} and confirm the code {code}.").map_err(io_err)?;
+        if json_out {
+            emit_ndjson(
+                out,
+                &json!({
+                    "event": "browser_opened",
+                    "url": verify_url,
+                    "fallback_code": code,
+                    "callback": false,
+                }),
+            )?;
+        } else {
+            writeln!(out, "Open {verify_url} and confirm the code {code}.").map_err(io_err)?;
+        }
         *last_code = Some(code.to_owned());
         Ok(())
     };
@@ -508,8 +633,20 @@ where
                 let _ = tx.send(listener.wait_for_decision().await);
             });
             if open_browser(browser_url.clone()).await.is_ok() {
-                writeln!(out, "Opening your browser to sign in...").map_err(io_err)?;
-                writeln!(out, "If it does not open, visit {browser_url}").map_err(io_err)?;
+                if json_out {
+                    emit_ndjson(
+                        out,
+                        &json!({
+                            "event": "browser_opened",
+                            "url": browser_url,
+                            "fallback_code": code,
+                            "callback": true,
+                        }),
+                    )?;
+                } else {
+                    writeln!(out, "Opening your browser to sign in...").map_err(io_err)?;
+                    writeln!(out, "If it does not open, visit {browser_url}").map_err(io_err)?;
+                }
                 using_browser_callback = true;
                 callback_rx = Some(rx);
                 last_code = Some(code.to_owned());
@@ -554,7 +691,17 @@ where
                     server,
                     device_fp,
                 } => {
-                    if using_browser_callback {
+                    if json_out {
+                        emit_ndjson(
+                            out,
+                            &json!({
+                                "event": "signed_in",
+                                "account": account,
+                                "server": server,
+                                "device_fp": device_fp,
+                            }),
+                        )?;
+                    } else if using_browser_callback {
                         writeln!(out, "Signed in.").map_err(io_err)?;
                     } else {
                         writeln!(out, "Signed in as {account} on {server}.").map_err(io_err)?;
@@ -576,17 +723,42 @@ where
                                 let _ = tx.send(listener.wait_for_decision().await);
                             });
                             if open_browser(browser_url.clone()).await.is_ok() {
-                                writeln!(out, "Opening your browser to sign in...")
-                                    .map_err(io_err)?;
-                                writeln!(out, "If it does not open, visit {browser_url}")
-                                    .map_err(io_err)?;
+                                if json_out {
+                                    emit_ndjson(
+                                        out,
+                                        &json!({
+                                            "event": "browser_opened",
+                                            "url": browser_url,
+                                            "fallback_code": code,
+                                            "callback": true,
+                                        }),
+                                    )?;
+                                } else {
+                                    writeln!(out, "Opening your browser to sign in...")
+                                        .map_err(io_err)?;
+                                    writeln!(out, "If it does not open, visit {browser_url}")
+                                        .map_err(io_err)?;
+                                }
                                 using_browser_callback = true;
                                 callback_rx = Some(rx);
                                 last_code = Some(code.clone());
                                 continue;
                             }
                         }
-                        writeln!(out, "Open {url} and confirm the code {code}.").map_err(io_err)?;
+                        if json_out {
+                            emit_ndjson(
+                                out,
+                                &json!({
+                                    "event": "browser_opened",
+                                    "url": url,
+                                    "fallback_code": code,
+                                    "callback": false,
+                                }),
+                            )?;
+                        } else {
+                            writeln!(out, "Open {url} and confirm the code {code}.")
+                                .map_err(io_err)?;
+                        }
                         last_code = Some(code.clone());
                     }
                 }
@@ -612,15 +784,14 @@ pub async fn setup(
     client_harness: Option<String>,
     client_opts: ClientSetupOptions,
 ) -> Result<(), CliError> {
-    let any_client_flag = client_opts.dry_run
+    let any_client_only_flag = client_opts.dry_run
         || client_opts.remove
         || client_opts.workspace
         || client_opts.claude_channel
-        || client_opts.yes
-        || client_opts.json;
-    if client_harness.is_none() && any_client_flag {
+        || client_opts.yes;
+    if client_harness.is_none() && any_client_only_flag {
         return Err(CliError::Usage(
-            "`--dry-run`, `--remove`, `--workspace`, `--claude-channel`, `--yes`, and `--json` require `--client <harness>`"
+            "`--dry-run`, `--remove`, `--workspace`, `--claude-channel`, and `--yes` require `--client <harness>`"
                 .to_string(),
         ));
     }
@@ -644,18 +815,31 @@ pub async fn setup(
             return Ok(());
         }
     }
-    require_tty("agentchat setup")?;
-    let mut client = connect_or_start(target, None).await?;
+    let json_out = client_opts.json;
+    require_interactive_tty("agentchat setup", json_out)?;
+    let mut client = connect_or_start_with_json_tty(target, None, json_out).await?;
     let mut out = std::io::stdout();
-    setup_with_client_and_opener(
+    let res = setup_with_client_and_mode(
         &mut client,
-        server,
-        no_browser,
-        SETUP_WAIT,
+        SetupRunOpts {
+            server,
+            no_browser,
+            json_out,
+            wait: SETUP_WAIT,
+        },
         &mut out,
         |url| async move { callback::open_in_browser(&url).await },
     )
-    .await
+    .await;
+    if let Err(ref err) = res
+        && json_out
+    {
+        let _ = emit_ndjson(
+            &mut out,
+            &json!({ "event": "error", "message": err.to_string() }),
+        );
+    }
+    res
 }
 
 /// `agentchat clients list [--workspace] [--json]`.
@@ -1182,14 +1366,75 @@ pub async fn session_policy(
     Ok(())
 }
 
-/// `agentchat settings own-computer-actions <on|off>` (interactive; ON asks for one local
+/// `agentchat settings show [--json]`.
+///
+/// # Errors
+/// Fails when daemon is unreachable in plain text mode or serialization fails.
+pub async fn settings_show(target: &Target, json_out: bool) -> Result<(), CliError> {
+    match connect(target, None).await {
+        Ok(client) => {
+            let s: AccountSettingsResult = client
+                .request("account.settings", &json!({}))
+                .await
+                .map_err(daemon)?;
+            if json_out {
+                let doc = json!({
+                    "contract_version": CLIENTS_CONTRACT_VERSION,
+                    "daemon_running": true,
+                    "allow_own_computer_actions": s.allow_own_computer_actions,
+                    "restrict_reads_to_workspace": s.restrict_reads_to_workspace,
+                });
+                let text =
+                    serde_json::to_string_pretty(&doc).map_err(|e| CliError::Io(e.to_string()))?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Actions from my other computers: {}",
+                    if s.allow_own_computer_actions {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                );
+                println!(
+                    "Workspace-only peer reads: {}",
+                    if s.restrict_reads_to_workspace {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                );
+            }
+            Ok(())
+        }
+        Err(_) if json_out => {
+            let doc = json!({
+                "contract_version": CLIENTS_CONTRACT_VERSION,
+                "daemon_running": false,
+                "allow_own_computer_actions": false,
+                "restrict_reads_to_workspace": false,
+            });
+            let text =
+                serde_json::to_string_pretty(&doc).map_err(|e| CliError::Io(e.to_string()))?;
+            println!("{text}");
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// `agentchat settings own-computer-actions <on|off> [--json]` (interactive; ON asks for one local
 /// confirmation, OFF applies at once).
 ///
 /// # Errors
 /// Not a TTY or the daemon refused.
-pub async fn own_computer_actions(target: &Target, on: bool) -> Result<(), CliError> {
-    require_tty("agentchat settings own-computer-actions")?;
-    let client = connect(target, None).await?;
+pub async fn own_computer_actions(
+    target: &Target,
+    on: bool,
+    json_out: bool,
+) -> Result<(), CliError> {
+    require_interactive_tty("agentchat settings own-computer-actions", json_out)?;
+    let client = connect_or_start_with_json_tty(target, None, json_out).await?;
     let result: Value = client
         .request(
             "account.set_action_policy",
@@ -1203,20 +1448,33 @@ pub async fn own_computer_actions(target: &Target, on: bool) -> Result<(), CliEr
         .get("allow_own_computer_actions")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    println!(
-        "Actions from my other computers: {}",
-        if now_on { "On" } else { "Off" }
-    );
+    if json_out {
+        let doc = json!({
+            "contract_version": CLIENTS_CONTRACT_VERSION,
+            "allow_own_computer_actions": now_on,
+        });
+        let text = serde_json::to_string_pretty(&doc).map_err(|e| CliError::Io(e.to_string()))?;
+        println!("{text}");
+    } else {
+        println!(
+            "Actions from my other computers: {}",
+            if now_on { "On" } else { "Off" }
+        );
+    }
     Ok(())
 }
 
-/// `agentchat settings workspace-only-reads <on|off>` (interactive).
+/// `agentchat settings workspace-only-reads <on|off> [--json]` (interactive).
 ///
 /// # Errors
 /// Not a TTY or the daemon refused.
-pub async fn workspace_only_reads(target: &Target, on: bool) -> Result<(), CliError> {
-    require_tty("agentchat settings workspace-only-reads")?;
-    let client = connect(target, None).await?;
+pub async fn workspace_only_reads(
+    target: &Target,
+    on: bool,
+    json_out: bool,
+) -> Result<(), CliError> {
+    require_interactive_tty("agentchat settings workspace-only-reads", json_out)?;
+    let client = connect_or_start_with_json_tty(target, None, json_out).await?;
     let result: Value = client
         .request(
             "account.set_read_scope",
@@ -1230,7 +1488,14 @@ pub async fn workspace_only_reads(target: &Target, on: bool) -> Result<(), CliEr
         .get("restrict_reads_to_workspace")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if now_on {
+    if json_out {
+        let doc = json!({
+            "contract_version": CLIENTS_CONTRACT_VERSION,
+            "restrict_reads_to_workspace": now_on,
+        });
+        let text = serde_json::to_string_pretty(&doc).map_err(|e| CliError::Io(e.to_string()))?;
+        println!("{text}");
+    } else if now_on {
         println!(
             "Workspace-only peer reads: On (peer turns can only read files inside the active workspace)"
         );

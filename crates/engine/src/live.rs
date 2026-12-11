@@ -627,6 +627,23 @@ impl Engine {
             });
     }
 
+    /// `account.settings` (read-only local safety toggles for CLI/tray/installer surfaces).
+    pub fn account_settings(
+        &self,
+        caller: &Caller,
+    ) -> Result<agentchat_ipc_contract::AccountSettingsResult, EngineError> {
+        if matches!(caller.kind, ClientKind::McpShim | ClientKind::Hook) {
+            return Err(EngineError::Forbidden(
+                "agents cannot read account settings".to_string(),
+            ));
+        }
+        let st = self.state();
+        Ok(agentchat_ipc_contract::AccountSettingsResult {
+            allow_own_computer_actions: st.allow_own_computer_actions,
+            restrict_reads_to_workspace: st.restrict_reads_to_workspace,
+        })
+    }
+
     /// `account.set_read_scope` (local human surfaces only, Law L8).
     ///
     /// `true` (opt-in 1b) restricts peer-turn reads to the active workspace (plus verified harness

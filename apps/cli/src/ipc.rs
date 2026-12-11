@@ -72,12 +72,32 @@ pub fn is_tty() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+/// `true` when stdin is a real interactive terminal (used by `--json` commands invoked by the
+/// interactive Charm installer where stdin stays attached to the human's TTY while stdout is piped).
+#[must_use]
+pub fn is_stdin_tty() -> bool {
+    std::io::stdin().is_terminal()
+}
+
 /// Refuses to continue unless a human is at an interactive terminal.
 ///
 /// # Errors
 /// `NeedsTty` when stdin or stdout is redirected.
 pub fn require_tty(what: &str) -> Result<(), CliError> {
     if is_tty() {
+        Ok(())
+    } else {
+        Err(CliError::NeedsTty(what.to_string()))
+    }
+}
+
+/// Refuses to continue unless a human is at an interactive terminal. When `json_stdout` is `true`,
+/// stdout may be piped (for example to `agentchat-install`), while stdin MUST still be a real TTY.
+///
+/// # Errors
+/// `NeedsTty` when the required interactive terminal is absent.
+pub fn require_interactive_tty(what: &str, json_stdout: bool) -> Result<(), CliError> {
+    if (json_stdout && is_stdin_tty()) || is_tty() {
         Ok(())
     } else {
         Err(CliError::NeedsTty(what.to_string()))
@@ -105,6 +125,18 @@ pub async fn connect(
     target: &Target,
     popup_token: Option<String>,
 ) -> Result<DaemonClient, CliError> {
+    connect_with_json_tty(target, popup_token, false).await
+}
+
+/// Connects and handshakes, treating stdin-only TTY as interactive when `json_stdout` is `true`.
+///
+/// # Errors
+/// Daemon unreachable or handshake refused.
+pub async fn connect_with_json_tty(
+    target: &Target,
+    popup_token: Option<String>,
+    json_stdout: bool,
+) -> Result<DaemonClient, CliError> {
     let (client, cookie) = connect_and_cookie(target).await?;
     let client_kind = if popup_token.is_some() {
         ClientKind::Popup
@@ -118,7 +150,7 @@ pub async fn connect(
             view_contract: Some(VIEW_CONTRACT_VERSION),
             cookie,
             popup_token,
-            tty: is_tty(),
+            tty: is_tty() || (json_stdout && is_stdin_tty()),
             shim: (client_kind == ClientKind::Cli).then(process_shim_context),
         })
         .await
@@ -152,7 +184,19 @@ pub async fn connect_or_start(
     target: &Target,
     popup_token: Option<String>,
 ) -> Result<DaemonClient, CliError> {
-    match connect(target, popup_token.clone()).await {
+    connect_or_start_with_json_tty(target, popup_token, false).await
+}
+
+/// Like [`connect_or_start`], treating stdin-only TTY as interactive when `json_stdout` is `true`.
+///
+/// # Errors
+/// Daemon could not be started or remained unreachable after startup backoff.
+pub async fn connect_or_start_with_json_tty(
+    target: &Target,
+    popup_token: Option<String>,
+    json_stdout: bool,
+) -> Result<DaemonClient, CliError> {
+    match connect_with_json_tty(target, popup_token.clone(), json_stdout).await {
         Ok(client) => return Ok(client),
         Err(CliError::Daemon(_)) => {}
         Err(other) => return Err(other),
@@ -173,7 +217,7 @@ pub async fn connect_or_start(
             endpoint: discover_endpoint(&target.paths, None),
             cookie: target.cookie.clone(),
         };
-        match connect(&refreshed, popup_token.clone()).await {
+        match connect_with_json_tty(&refreshed, popup_token.clone(), json_stdout).await {
             Ok(client) => return Ok(client),
             Err(e) => last_err = Some(e),
         }
