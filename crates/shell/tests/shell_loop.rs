@@ -391,14 +391,32 @@ async fn tray_and_notifications_follow_snapshots_and_clicks_dispatch_tokens() {
     assert!(plain.actions.iter().any(|a| a.id == "shared-files"));
 
     // A tray click sends the presenter-minted token for exactly that choice.
-    let decline_id = format!(
-        "card:1:choice:{}",
-        view.waiting[1]
-            .choices
+    let decline_id = {
+        let model = h.tray.models.lock().unwrap().last().unwrap().clone();
+        let target_label = format!(
+            "{} · {}",
+            view.waiting[1].from_display, view.waiting[1].session_title
+        );
+        model
+            .items
             .iter()
-            .position(|c| c.label == "Decline")
-            .unwrap()
-    );
+            .find_map(|item| match item {
+                agentchat_platform_api::TrayMenuItem::Submenu { label, items }
+                    if label == &target_label =>
+                {
+                    items.iter().find_map(|sub| match sub {
+                        agentchat_platform_api::TrayMenuItem::Action { id, label, .. }
+                            if label == "Decline" =>
+                        {
+                            Some(id.clone())
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("Decline action id present in tray model")
+    };
     let tray_events = h.tray.events.lock().unwrap().clone().unwrap();
     tray_events
         .send(TrayEvent::MenuAction { id: decline_id })
@@ -1171,4 +1189,118 @@ async fn panel_start_failure_falls_back_to_notifications() {
         !*h.panel.stopped.lock().unwrap(),
         "a panel that never started is not stopped"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_menu_id_is_ignored_and_bridge_returns_503_offline() {
+    let h = harness();
+    let listener = h.ipc.bind(ENDPOINT).await.unwrap();
+    let info: Arc<Mutex<Option<BridgeInfo>>> = Arc::default();
+    let sink_info = Arc::clone(&info);
+    let cfg = ShellConfig {
+        enable_loopback_bridge: true,
+        bridge_token: Some([0x55; 32]),
+        bridge_sink: Some(Arc::new(move |i: &BridgeInfo| {
+            *sink_info.lock().unwrap() = Some(i.clone());
+            Ok(())
+        })),
+        ..config()
+    };
+    let shutdown = CancellationToken::new();
+    let shell = tokio::spawn(run_shell(h.platform.clone(), cfg, shutdown.clone()));
+
+    let mut daemon = FakeDaemon::new(listener.accept().await.unwrap());
+    let needs_you = fixture("tray-needs-you");
+    daemon
+        .handshake_with(5, json!({ "snapshots": [&needs_you] }))
+        .await;
+
+    eventually("needs-you tray model", || {
+        h.tray
+            .models
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|m| m.icon == TrayIcon::NeedsYou)
+    })
+    .await;
+    let model1 = h.tray.models.lock().unwrap().last().cloned().unwrap();
+    let stale_choice_id = model1
+        .items
+        .iter()
+        .find_map(|item| match item {
+            TrayMenuItem::Submenu { items, .. } => items.iter().find_map(|sub| match sub {
+                TrayMenuItem::Action { id, .. } => Some(id.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("choice id in gen 1");
+
+    // Push a second snapshot so generation advances; clicking the stale menu id must do nothing.
+    daemon.push(&fixture("tray-idle")).await;
+    eventually("idle tray model", || {
+        h.tray
+            .models
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|m| m.icon == TrayIcon::Idle)
+    })
+    .await;
+    let tx = h.tray.events.lock().unwrap().clone().unwrap();
+    tx.send(TrayEvent::MenuAction {
+        id: stale_choice_id,
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Disconnect daemon: bridge must report offline snapshot and reject dispatch with 503.
+    drop(daemon);
+    eventually("offline tray", || {
+        h.tray
+            .models
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|m| m.icon == TrayIcon::Offline)
+    })
+    .await;
+
+    let bridge = info.lock().unwrap().clone().expect("bridge info");
+    let port: u16 = bridge.url.rsplit(':').next().unwrap().parse().unwrap();
+    let auth = format!("Authorization: Bearer {}\r\n", bridge.token);
+    let host = format!("Host: 127.0.0.1:{port}\r\n");
+    let payload = r#"{"intent":{"intent":"open","screen":"sessions"}}"#;
+    let dispatch_res = http(
+        port,
+        format!(
+            "POST /v1/dispatch HTTP/1.1\r\n{host}{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        ),
+    )
+    .await;
+    assert!(
+        dispatch_res.starts_with("HTTP/1.1 503"),
+        "expected 503 offline dispatch, got: {dispatch_res}"
+    );
+
+    let snap_res = http(
+        port,
+        format!("GET /v1/snapshot/tray HTTP/1.1\r\n{host}{auth}Connection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(snap_res.starts_with("HTTP/1.1 200"), "{snap_res}");
+    assert!(
+        snap_res.contains("\"tone\":\"offline\""),
+        "expected offline tray snapshot, got: {snap_res}"
+    );
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), shell)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

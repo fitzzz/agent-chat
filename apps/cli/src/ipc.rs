@@ -1,7 +1,8 @@
 //! Connecting to `agentchatd` as an interactive CLI, a one-time review popup, or a harness hook.
 
 use std::collections::BTreeMap;
-use std::io::IsTerminal as _;
+use std::io::{IsTerminal as _, Read as _};
+use std::path::{Path, PathBuf};
 
 use agentchat_brand::Brand;
 use agentchat_ipc_contract::{ClientKind, HelloParams, IPC_VERSION, ShimContext};
@@ -14,6 +15,11 @@ use crate::CliError;
 
 /// `agentchat hook` IPC read timeout: longer than `Limits::inbox_wait_max_s` (25 s Wait-or-Park).
 pub const HOOK_IPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(28);
+/// Total end-to-end budget for one `agentchat hook` invocation (connect + hello + `hook.event`),
+/// strictly below the 35 s harness hook timeout so fail-closed output is always emitted on time.
+pub const HOOK_TOTAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Maximum size of a one-time popup token file written under `<runtime_dir>/popups`.
+const MAX_POPUP_TOKEN_BYTES: u64 = 256;
 
 /// Allowlisted host environment markers forwarded to the daemon's `SessionGraph`.
 pub const MARKER_ALLOWLIST: &[&str] = &[
@@ -48,6 +54,9 @@ pub struct Target {
     pub paths: PortablePaths,
     pub endpoint: String,
     pub cookie: Option<String>,
+    /// `true` when the caller explicitly passed `--endpoint` / `AGENTCHAT_ENDPOINT` so auto-start
+    /// never silently spawns or switches to the default daemon endpoint.
+    pub explicit_endpoint: bool,
 }
 
 impl Target {
@@ -56,12 +65,14 @@ impl Target {
     pub fn resolve(endpoint: Option<&str>) -> Result<Self, CliError> {
         let brand = Brand::CURRENT;
         let paths = PortablePaths::for_brand(&brand).map_err(|e| CliError::Usage(e.to_string()))?;
+        let explicit_endpoint = endpoint.is_some_and(|e| !e.trim().is_empty());
         let endpoint = discover_endpoint(&paths, endpoint);
         let cookie = std::env::var(brand.env_var("IPC_COOKIE")).ok();
         Ok(Self {
             paths,
             endpoint,
             cookie,
+            explicit_endpoint,
         })
     }
 }
@@ -117,6 +128,55 @@ async fn connect_and_cookie(target: &Target) -> Result<(DaemonClient, String), C
     Ok((client, cookie))
 }
 
+enum ConnectAttemptError {
+    /// Transport/cookie missing — daemon is not running yet (eligible for auto-start when no
+    /// explicit `--endpoint` override was provided).
+    Unreachable(CliError),
+    /// Connected to a live daemon but handshake/auth was rejected — never auto-start another daemon.
+    Rejected(CliError),
+}
+
+impl ConnectAttemptError {
+    fn into_cli(self) -> CliError {
+        match self {
+            Self::Unreachable(e) | Self::Rejected(e) => e,
+        }
+    }
+}
+
+async fn connect_attempt_with_json_tty(
+    target: &Target,
+    popup_token: Option<String>,
+    json_stdout: bool,
+) -> Result<DaemonClient, ConnectAttemptError> {
+    let (client, cookie) = connect_and_cookie(target)
+        .await
+        .map_err(ConnectAttemptError::Unreachable)?;
+    let client_kind = if popup_token.is_some() {
+        ClientKind::Popup
+    } else {
+        ClientKind::Cli
+    };
+    client
+        .hello_with(&HelloParams {
+            client: client_kind,
+            ipc_version: IPC_VERSION,
+            view_contract: Some(VIEW_CONTRACT_VERSION),
+            cookie,
+            popup_token,
+            tty: is_tty() || (json_stdout && is_stdin_tty()),
+            shim: (client_kind == ClientKind::Cli).then(process_shim_context),
+        })
+        .await
+        .map_err(|e| match e {
+            agentchat_shell::ShellError::Rejected { .. } => {
+                ConnectAttemptError::Rejected(CliError::Daemon(e.to_string()))
+            }
+            other => ConnectAttemptError::Unreachable(CliError::Daemon(other.to_string())),
+        })?;
+    Ok(client)
+}
+
 /// Connects and handshakes. A popup token switches the client kind to `Popup`.
 ///
 /// # Errors
@@ -137,25 +197,9 @@ pub async fn connect_with_json_tty(
     popup_token: Option<String>,
     json_stdout: bool,
 ) -> Result<DaemonClient, CliError> {
-    let (client, cookie) = connect_and_cookie(target).await?;
-    let client_kind = if popup_token.is_some() {
-        ClientKind::Popup
-    } else {
-        ClientKind::Cli
-    };
-    client
-        .hello_with(&HelloParams {
-            client: client_kind,
-            ipc_version: IPC_VERSION,
-            view_contract: Some(VIEW_CONTRACT_VERSION),
-            cookie,
-            popup_token,
-            tty: is_tty() || (json_stdout && is_stdin_tty()),
-            shim: (client_kind == ClientKind::Cli).then(process_shim_context),
-        })
+    connect_attempt_with_json_tty(target, popup_token, json_stdout)
         .await
-        .map_err(|e| CliError::Daemon(e.to_string()))?;
-    Ok(client)
+        .map_err(ConnectAttemptError::into_cli)
 }
 
 fn resolve_daemon_bin() -> std::path::PathBuf {
@@ -189,6 +233,10 @@ pub async fn connect_or_start(
 
 /// Like [`connect_or_start`], treating stdin-only TTY as interactive when `json_stdout` is `true`.
 ///
+/// When `target.explicit_endpoint` is set, never spawns a default daemon or switches away from the
+/// explicitly requested endpoint. When a live daemon rejects handshake/auth, surfaces that error
+/// immediately instead of spawning a second daemon.
+///
 /// # Errors
 /// Daemon could not be started or remained unreachable after startup backoff.
 pub async fn connect_or_start_with_json_tty(
@@ -196,10 +244,14 @@ pub async fn connect_or_start_with_json_tty(
     popup_token: Option<String>,
     json_stdout: bool,
 ) -> Result<DaemonClient, CliError> {
-    match connect_with_json_tty(target, popup_token.clone(), json_stdout).await {
+    match connect_attempt_with_json_tty(target, popup_token.clone(), json_stdout).await {
         Ok(client) => return Ok(client),
-        Err(CliError::Daemon(_)) => {}
-        Err(other) => return Err(other),
+        Err(ConnectAttemptError::Rejected(err)) => return Err(err),
+        Err(ConnectAttemptError::Unreachable(err)) => {
+            if target.explicit_endpoint {
+                return Err(err);
+            }
+        }
     }
 
     let daemon_bin = resolve_daemon_bin();
@@ -216,10 +268,12 @@ pub async fn connect_or_start_with_json_tty(
             paths: target.paths.clone(),
             endpoint: discover_endpoint(&target.paths, None),
             cookie: target.cookie.clone(),
+            explicit_endpoint: false,
         };
-        match connect_with_json_tty(&refreshed, popup_token.clone(), json_stdout).await {
+        match connect_attempt_with_json_tty(&refreshed, popup_token.clone(), json_stdout).await {
             Ok(client) => return Ok(client),
-            Err(e) => last_err = Some(e),
+            Err(ConnectAttemptError::Rejected(err)) => return Err(err),
+            Err(ConnectAttemptError::Unreachable(e)) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| {
@@ -269,21 +323,34 @@ pub fn hook_shim_context(
     base
 }
 
-/// Connects and handshakes as `ClientKind::Hook` for harness lifecycle callbacks.
+/// Connects and handshakes as `ClientKind::Hook` for harness lifecycle callbacks within a single
+/// overall `deadline`, returning the client (already capped to the remaining budget) and the
+/// daemon's `bound_endpoint`.
 ///
 /// # Errors
-/// Daemon unreachable or handshake refused.
+/// Daemon unreachable, handshake refused, or deadline exceeded.
 pub async fn connect_hook_for(
     target: &Target,
     harness: &str,
     payload: &serde_json::Value,
-) -> Result<DaemonClient, CliError> {
-    let (client, cookie) = connect_and_cookie(target).await?;
-    // Covers the daemon's 25 s Wait-or-Park action escalation plus IPC slack.
-    let client = client.with_request_timeout(HOOK_IPC_TIMEOUT);
+    deadline: tokio::time::Instant,
+) -> Result<(DaemonClient, Option<String>), CliError> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(CliError::Daemon("hook deadline exceeded before connect".into()));
+    }
+    let (client, cookie) = tokio::time::timeout(remaining, connect_and_cookie(target))
+        .await
+        .map_err(|_| CliError::Daemon("hook connect timed out".into()))??;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(CliError::Daemon("hook deadline exceeded before hello".into()));
+    }
+    let client = client.with_request_timeout(remaining.min(HOOK_IPC_TIMEOUT));
     let shim = hook_shim_context(process_shim_context(), harness, payload);
-    client
-        .hello_with(&HelloParams {
+    let hello = tokio::time::timeout(
+        remaining,
+        client.hello_with(&HelloParams {
             client: ClientKind::Hook,
             ipc_version: IPC_VERSION,
             view_contract: None,
@@ -291,20 +358,96 @@ pub async fn connect_hook_for(
             popup_token: None,
             tty: false,
             shim: Some(shim),
-        })
-        .await
-        .map_err(|e| CliError::Daemon(e.to_string()))?;
-    Ok(client)
+        }),
+    )
+    .await
+    .map_err(|_| CliError::Daemon("hook handshake timed out".into()))?
+    .map_err(|e| CliError::Daemon(e.to_string()))?;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(CliError::Daemon("hook deadline exceeded after hello".into()));
+    }
+    let client = client.with_request_timeout(remaining.min(HOOK_IPC_TIMEOUT));
+    Ok((client, hello.bound_endpoint))
 }
 
-/// Reads and deletes a one-time popup token file (absent file = no token).
-#[must_use]
-pub fn take_popup_token(path: Option<&std::path::Path>) -> Option<String> {
-    let path = path?;
-    let token = std::fs::read_to_string(path).ok()?;
-    let _ = std::fs::remove_file(path);
-    let token = token.trim().to_string();
-    (!token.is_empty()).then_some(token)
+/// Validates and reads a one-time popup token file WITHOUT deleting it yet.
+///
+/// Enforces that `path` is a non-symlink regular file (`<= 256` bytes) whose canonical location
+/// lives inside `<runtime_dir>/popups` and whose trimmed contents are a 64-char hex token.
+/// Callers must remove the returned canonical path only after `connect()` succeeds so a failed
+/// connection does not destroy the token and an attacker-supplied `--token-file` can never cause
+/// arbitrary file deletion.
+///
+/// # Errors
+/// Returns `CliError::Usage` if `path` is outside `<runtime_dir>/popups`, is a symlink, or does
+/// not contain a valid popup token.
+pub fn read_validated_popup_token(
+    target: &Target,
+    path: Option<&Path>,
+) -> Result<Option<(String, PathBuf)>, CliError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CliError::Usage(format!(
+                "cannot inspect popup token file {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CliError::Usage(
+            "popup token file must be a regular file, not a symlink or directory".into(),
+        ));
+    }
+    if meta.len() > MAX_POPUP_TOKEN_BYTES {
+        return Err(CliError::Usage("popup token file is too large".into()));
+    }
+    let popups_dir = target.paths.runtime_dir().join("popups");
+    let canon_dir = std::fs::canonicalize(&popups_dir).map_err(|_| {
+        CliError::Usage(format!(
+            "popup token file must live inside {}",
+            popups_dir.display()
+        ))
+    })?;
+    let canon_path = std::fs::canonicalize(path).map_err(|e| {
+        CliError::Usage(format!(
+            "cannot resolve popup token file {}: {e}",
+            path.display()
+        ))
+    })?;
+    if !canon_path.starts_with(&canon_dir) || canon_path == canon_dir {
+        return Err(CliError::Usage(format!(
+            "refusing popup token file outside {}",
+            canon_dir.display()
+        )));
+    }
+    let file = std::fs::File::open(&canon_path).map_err(|e| {
+        CliError::Usage(format!(
+            "cannot read popup token file {}: {e}",
+            canon_path.display()
+        ))
+    })?;
+    let mut raw = Vec::new();
+    file.take(MAX_POPUP_TOKEN_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| CliError::Usage(format!("cannot read popup token file: {e}")))?;
+    if raw.len() as u64 > MAX_POPUP_TOKEN_BYTES {
+        return Err(CliError::Usage("popup token file is too large".into()));
+    }
+    let text = String::from_utf8(raw)
+        .map_err(|_| CliError::Usage("popup token file is not valid UTF-8".into()))?;
+    let token = text.trim().to_string();
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CliError::Usage(
+            "popup token file does not contain a valid 64-hex-character token".into(),
+        ));
+    }
+    Ok(Some((token, canon_path)))
 }
 
 #[cfg(test)]
@@ -345,5 +488,72 @@ mod tests {
         );
         assert_eq!(bad.cwd, None);
         assert!(!bad.markers.contains_key("CODEX_SESSION_ID"));
+    }
+
+    #[test]
+    fn popup_token_validation_refuses_outside_paths_symlinks_and_preserves_file_on_read() {
+        let root = std::env::temp_dir().join(format!(
+            "agentchat-popup-token-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = PortablePaths::rooted(&root);
+        let popups = paths.runtime_dir().join("popups");
+        std::fs::create_dir_all(&popups).unwrap();
+        let target = Target {
+            paths,
+            endpoint: root.join("daemon.sock").to_string_lossy().into_owned(),
+            cookie: Some("00".repeat(32)),
+            explicit_endpoint: true,
+        };
+
+        let outside = root.join("victim.txt");
+        let valid_hex = "a".repeat(64);
+        std::fs::write(&outside, &valid_hex).unwrap();
+        assert!(read_validated_popup_token(&target, Some(&outside)).is_err());
+        assert!(outside.exists(), "outside file must never be deleted");
+
+        let valid_path = popups.join("tok.txt");
+        std::fs::write(&valid_path, format!("{valid_hex}\n")).unwrap();
+        let (tok, resolved) = read_validated_popup_token(&target, Some(&valid_path))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tok, valid_hex);
+        assert!(resolved.exists(), "token file must not be deleted before connect");
+
+        #[cfg(unix)]
+        {
+            let link = popups.join("link.txt");
+            std::os::unix::fs::symlink(&valid_path, &link).unwrap();
+            assert!(read_validated_popup_token(&target, Some(&link)).is_err());
+        }
+
+        let bad_hex = popups.join("bad.txt");
+        std::fs::write(&bad_hex, "not-a-hex-token").unwrap();
+        assert!(read_validated_popup_token(&target, Some(&bad_hex)).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn connect_or_start_with_explicit_endpoint_does_not_fall_back_or_spawn() {
+        let root = std::env::temp_dir().join(format!(
+            "agentchat-explicit-ep-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = Target {
+            paths: PortablePaths::rooted(&root),
+            endpoint: root.join("nonexistent.sock").to_string_lossy().into_owned(),
+            cookie: Some("00".repeat(32)),
+            explicit_endpoint: true,
+        };
+        let started = tokio::time::Instant::now();
+        let err = connect_or_start(&target, None).await.unwrap_err();
+        assert!(matches!(err, CliError::Daemon(_)));
+        // Must fail immediately instead of sleeping 3 seconds polling the default endpoint.
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

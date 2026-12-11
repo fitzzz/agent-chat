@@ -61,6 +61,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             let handle = start_mock_server(MockModelConfig {
                 bind_addr: addr,
                 scenario,
+                ..MockModelConfig::default()
             })
             .await
             .map_err(|e| e.to_string())?;

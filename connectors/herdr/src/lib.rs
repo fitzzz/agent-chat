@@ -13,9 +13,9 @@
 
 mod door;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use agentchat_connector_api::{
     BoxStream, Capability, Connector, ConnectorEnv, ConnectorError, ConnectorEvent,
@@ -81,11 +81,24 @@ pub fn map_status(status: &Value) -> SessionState {
     }
 }
 
+fn map_door_err(e: DoorError) -> ConnectorError {
+    match e {
+        DoorError::Rejected { code, message } => {
+            ConnectorError::Unavailable(format!("hc error {code}: {message}"))
+        }
+        DoorError::Timeout | DoorError::Uncertain(_) => ConnectorError::Timeout,
+        DoorError::Unreachable(m) => ConnectorError::Unavailable(m),
+        DoorError::Drift(m) => ConnectorError::Drift(m),
+    }
+}
+
 /// The Herdr connector.
 pub struct HerdrConnector {
     manifest: ConnectorManifest,
     env: ConnectorEnv,
     door: Arc<dyn Door>,
+    /// Binds each discovered terminal address to its originating `hc` control socket (CM-41).
+    terminal_endpoints: Mutex<BTreeMap<String, String>>,
 }
 
 impl core::fmt::Debug for HerdrConnector {
@@ -102,6 +115,7 @@ impl HerdrConnector {
             manifest,
             env,
             door,
+            terminal_endpoints: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -124,14 +138,26 @@ impl HerdrConnector {
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, ConnectorError> {
-        self.door.call(method, params).await.map_err(|e| match e {
-            DoorError::Rejected { code, message } => {
-                ConnectorError::Unavailable(format!("hc error {code}: {message}"))
-            }
-            DoorError::Timeout => ConnectorError::Timeout,
-            DoorError::Unreachable(m) => ConnectorError::Unavailable(m),
-            DoorError::Drift(m) => ConnectorError::Drift(m),
-        })
+        self.door.call(method, params).await.map_err(map_door_err)
+    }
+
+    async fn call_for_terminal(
+        &self,
+        terminal: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, DoorError> {
+        let bound = self
+            .terminal_endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(terminal)
+            .cloned();
+        if let Some(ep) = bound {
+            self.door.call_endpoint(&ep, method, params).await
+        } else {
+            self.door.call(method, params).await
+        }
     }
 
     fn session_from(&self, t: &Value) -> Result<Option<DetectedSession>, ConnectorError> {
@@ -221,8 +247,11 @@ impl HerdrConnector {
             "timeout": param_u64(&self.manifest, "draft_wait_s", 60),
         });
         match self
-            .door
-            .call(self.method("send_method", "terminal.send"), params)
+            .call_for_terminal(
+                &session.0,
+                self.method("send_method", "terminal.send"),
+                params,
+            )
             .await
         {
             Ok(result) => Ok(match result.get("turn").and_then(Value::as_u64) {
@@ -232,7 +261,7 @@ impl HerdrConnector {
                 // Text went in but the answer shape is unknown: never claim or retry.
                 None => DeliveryOutcome::Uncertain,
             }),
-            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+            Err(DoorError::Timeout | DoorError::Uncertain(_)) => Ok(DeliveryOutcome::Uncertain),
             Err(DoorError::Rejected { message, .. }) => {
                 let lower = message.to_ascii_lowercase();
                 if lower.contains("draft") {
@@ -288,11 +317,13 @@ impl HerdrConnector {
         }
         let mut labels = Map::new();
         labels.insert(safe_key, json!(value));
-        self.call(
+        self.call_for_terminal(
+            &session.0,
             self.method("label_method", "terminal.label"),
             json!({ "terminal": session.0, "labels": labels }),
         )
         .await
+        .map_err(map_door_err)
         .map(|_| ())
     }
 }
@@ -363,23 +394,69 @@ impl Connector for HerdrConnector {
 
     async fn discover(&self) -> Result<Vec<DetectedSession>, ConnectorError> {
         self.require_rung()?;
-        let result = self
-            .call(
-                self.method("list_method", "terminal.list"),
-                json!({ "all": false }),
-            )
-            .await?;
-        let terminals = result
-            .get("terminals")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                ConnectorError::Drift("terminal.list result lacks `terminals`".to_string())
-            })?;
+        let candidates = self.door.candidate_endpoints();
+        let endpoints_to_query: Vec<Option<String>> = if candidates.is_empty() {
+            vec![None]
+        } else {
+            candidates.into_iter().map(Some).collect()
+        };
         let mut out = Vec::new();
-        for t in terminals {
-            if let Some(s) = self.session_from(t)? {
-                out.push(s);
+        let mut new_bindings = BTreeMap::new();
+        let mut last_err: Option<ConnectorError> = None;
+        let mut any_ok = false;
+        for ep in &endpoints_to_query {
+            let res = match ep {
+                Some(sock) => self
+                    .door
+                    .call_endpoint(
+                        sock,
+                        self.method("list_method", "terminal.list"),
+                        json!({ "all": false }),
+                    )
+                    .await
+                    .map_err(map_door_err),
+                None => {
+                    self.call(
+                        self.method("list_method", "terminal.list"),
+                        json!({ "all": false }),
+                    )
+                    .await
+                }
+            };
+            match res {
+                Ok(result) => {
+                    any_ok = true;
+                    let terminals = result
+                        .get("terminals")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            ConnectorError::Drift(
+                                "terminal.list result lacks `terminals`".to_string(),
+                            )
+                        })?;
+                    for t in terminals {
+                        if let Some(s) = self.session_from(t)? {
+                            if let Some(sock) = ep {
+                                new_bindings.insert(s.native_id.0.clone(), sock.clone());
+                            }
+                            out.push(s);
+                        }
+                    }
+                }
+                Err(ConnectorError::Drift(m)) => return Err(ConnectorError::Drift(m)),
+                Err(e) => last_err = Some(e),
             }
+        }
+        if !any_ok
+            && let Some(err) = last_err
+        {
+            return Err(err);
+        }
+        if !new_bindings.is_empty() {
+            *self
+                .terminal_endpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = new_bindings;
         }
         Ok(out)
     }
@@ -387,11 +464,13 @@ impl Connector for HerdrConnector {
     async fn state(&self, session: &NativeSessionId) -> Result<SessionState, ConnectorError> {
         self.require_rung()?;
         let t = self
-            .call(
+            .call_for_terminal(
+                &session.0,
                 self.method("get_method", "terminal.get"),
                 json!({ "terminal": session.0 }),
             )
-            .await?;
+            .await
+            .map_err(map_door_err)?;
         if t.get("address").is_none() {
             return Err(ConnectorError::Drift(
                 "terminal.get result lacks `address`".to_string(),
@@ -430,11 +509,13 @@ impl Connector for HerdrConnector {
     ) -> Result<SessionContext, ConnectorError> {
         self.require_rung()?;
         let r = self
-            .call(
+            .call_for_terminal(
+                &session.0,
                 self.method("read_method", "terminal.read"),
                 json!({ "terminal": session.0, "lines": param_u64(&self.manifest, "context_lines", 200) }),
             )
-            .await?;
+            .await
+            .map_err(map_door_err)?;
         let text = r.get("text").and_then(Value::as_str).ok_or_else(|| {
             ConnectorError::Drift("terminal.read result lacks `text`".to_string())
         })?;

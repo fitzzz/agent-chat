@@ -20,6 +20,7 @@ pub mod projection;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agentchat_brand::Brand;
@@ -30,16 +31,18 @@ use agentchat_platform_api::{
     NotificationEvent, PanelCommand, PanelEvent, ShellPlatform, SurfaceRequest, TrayEvent,
     TrayModel,
 };
-use agentchat_viewmodel::{Screen, ScreenState, TrayView, ViewIntent, ViewSnapshot};
+use agentchat_viewmodel::{
+    Screen, ScreenState, TrayView, VIEW_CONTRACT_VERSION, ViewIntent, ViewSnapshot,
+};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::alerts::AlertTracker;
-use crate::bridge::{BridgeInfo, Snapshots, screen_name, screen_of, start_bridge};
+use crate::bridge::{BridgeFeed, BridgeInfo, screen_name, screen_of, start_bridge};
 use crate::client::{DaemonClient, decode_subscribe_snapshots, read_cookie};
 use crate::panel::{DecisionRouter, offline_view};
-use crate::projection::{MenuTarget, placeholder, project};
+use crate::projection::{MenuTarget, placeholder, project_with_gen};
 
 /// Persists bridge connection details (the tray writes `ui-bridge.json` with mode `0600`).
 pub type BridgeSink = Arc<dyn Fn(&BridgeInfo) -> Result<(), String> + Send + Sync>;
@@ -121,12 +124,14 @@ struct Shell {
     platform: ShellPlatform,
     tray_running: bool,
     panel_running: bool,
+    menu_generation: u64,
     targets: BTreeMap<String, MenuTarget>,
     current_model: Option<TrayModel>,
     tray_view: Option<TrayView>,
     alerts: AlertTracker,
     decisions: DecisionRouter,
-    snapshots: watch::Sender<Snapshots>,
+    snapshots: watch::Sender<BridgeFeed>,
+    bridge_online: Arc<AtomicBool>,
     tray_rx: mpsc::Receiver<TrayEvent>,
     note_rx: mpsc::Receiver<NotificationEvent>,
     panel_rx: mpsc::Receiver<PanelEvent>,
@@ -139,35 +144,73 @@ impl Shell {
         self.panel_running && self.platform.panel.available()
     }
 
-    async fn panel_send(&self, cmd: PanelCommand) {
-        if self.panel()
-            && let Err(e) = self.platform.panel.send(cmd).await
-        {
-            tracing::warn!(error = %e, "desktop panel update failed");
+    async fn panel_send(&self, cmd: PanelCommand) -> bool {
+        if !self.panel() {
+            return false;
         }
+        if let Err(e) = self.platform.panel.send(cmd).await {
+            tracing::warn!(error = %e, "desktop panel update failed");
+            return false;
+        }
+        true
     }
 
     async fn show_notifications(&mut self, waiting: &[agentchat_viewmodel::ApprovalCard]) {
+        let waiting_keys: std::collections::BTreeSet<String> =
+            waiting.iter().map(|c| c.hold.to_string()).collect();
+        let dismissed_prev: Vec<(String, agentchat_viewmodel::ApprovalCard)> = self
+            .alerts
+            .keys()
+            .filter(|k| !waiting_keys.contains(*k))
+            .filter_map(|k| self.alerts.get(k).cloned().map(|c| (k.clone(), c)))
+            .collect();
         let changes = self.alerts.update(waiting);
-        for key in changes.dismiss {
+        for (key, prev_card) in dismissed_prev {
             if let Err(e) = self.platform.notifier.dismiss(&key).await {
-                tracing::debug!(error = %e, "notification dismiss failed");
+                tracing::debug!(error = %e, "notification dismiss failed; will retry");
+                self.alerts.mark_dismiss_failed(key, prev_card);
             }
         }
         for note in changes.show {
+            let key = note.key.clone();
             if let Err(e) = self.platform.notifier.show(note).await {
-                tracing::warn!(error = %e, "notification failed");
+                tracing::warn!(error = %e, "notification failed; will retry on next snapshot");
+                self.alerts.mark_show_failed(&key);
             }
         }
     }
 
-    /// Mirrors `view` into the panel (or the notification fallback).
+    /// Mirrors `view` into the panel (or falls back to notifications if panel delivery fails).
     async fn route_view(&mut self, view: &TrayView) {
         if self.panel() {
-            self.panel_send(PanelCommand::UpdateTray(view.clone()))
+            let tray_ok = self
+                .panel_send(PanelCommand::UpdateTray(view.clone()))
                 .await;
+            let mut any_decision_failed = false;
             for cmd in self.decisions.update(&view.waiting) {
-                self.panel_send(cmd).await;
+                match cmd {
+                    PanelCommand::ShowDecision(card) => {
+                        let hold = card.hold.clone();
+                        if !self.panel_send(PanelCommand::ShowDecision(card)).await {
+                            self.decisions.mark_show_failed(&hold);
+                            any_decision_failed = true;
+                        }
+                    }
+                    PanelCommand::HideDecision(hold) => {
+                        if !self
+                            .panel_send(PanelCommand::HideDecision(hold.clone()))
+                            .await
+                        {
+                            self.decisions.mark_hide_failed(hold);
+                        }
+                    }
+                    other => {
+                        let _ = self.panel_send(other).await;
+                    }
+                }
+            }
+            if !tray_ok || any_decision_failed {
+                self.show_notifications(&view.waiting).await;
             }
         } else {
             self.show_notifications(&view.waiting).await;
@@ -175,45 +218,60 @@ impl Shell {
     }
 
     async fn apply(&mut self, model: TrayModel, targets: BTreeMap<String, MenuTarget>) {
-        self.targets = targets;
         if self.tray_running
             && self.current_model.as_ref() != Some(&model)
             && let Err(e) = self.platform.tray.apply(model.clone()).await
         {
-            tracing::warn!(error = %e, "tray update failed");
+            tracing::warn!(error = %e, "tray update failed; keeping previous menu map and retrying");
+            return;
         }
+        self.targets = targets;
         self.current_model = Some(model);
     }
 
     async fn on_snapshot(&mut self, snapshot: ViewSnapshot) {
         let screen = screen_of(&snapshot);
-        self.snapshots.send_modify(|all| {
-            all.insert(screen_name(screen).to_string(), snapshot.clone());
+        self.snapshots.send_modify(|feed| {
+            feed.screens
+                .insert(screen_name(screen).to_string(), snapshot.clone());
         });
         if let ScreenState::Tray(view) = snapshot.state {
-            let (model, targets) = project(&view, self.panel());
+            self.menu_generation = self.menu_generation.saturating_add(1);
+            let (model, targets) = project_with_gen(&view, self.panel(), self.menu_generation);
             self.apply(model, targets).await;
             self.route_view(&view).await;
             self.tray_view = Some(view);
         }
     }
 
-    /// The daemon went away: calm offline state, nothing actionable left on screen.
+    /// The daemon went away: calm offline state, nothing actionable left on screen or bridge.
     async fn on_offline(&mut self) {
+        self.bridge_online.store(false, Ordering::Release);
         let (model, targets) = placeholder(&self.brand, false);
         self.apply(model, targets).await;
         self.tray_view = None;
         let view = offline_view(self.brand.display_name);
+        self.snapshots.send_modify(|feed| {
+            feed.generation = feed.generation.saturating_add(1);
+            feed.screens.clear();
+            feed.screens.insert(
+                screen_name(Screen::Tray).to_string(),
+                ViewSnapshot {
+                    v: VIEW_CONTRACT_VERSION,
+                    rev: 0,
+                    state: ScreenState::Tray(view.clone()),
+                },
+            );
+        });
         self.route_view(&view).await;
     }
 
     /// Shows a held request: the floating decision card, or the web portal without a panel.
     async fn review(&self, card: agentchat_viewmodel::ApprovalCard, client: Option<&DaemonClient>) {
-        if self.panel() {
-            self.panel_send(PanelCommand::ShowDecision(card)).await;
-        } else {
-            self.open_web_or("/", client, None).await;
+        if self.panel() && self.panel_send(PanelCommand::ShowDecision(card)).await {
+            return;
         }
+        self.open_web_or("/", client, None).await;
     }
 
     async fn open(&self, request: SurfaceRequest) {
@@ -255,22 +313,20 @@ impl Shell {
                 self.open_web_or("/activity", client, None).await;
             }
             ScreenState::Setup(_) => {
-                if self.panel() {
-                    self.panel_send(PanelCommand::ShowPopover).await;
-                } else {
-                    self.open(SurfaceRequest::Setup).await;
+                if self.panel() && self.panel_send(PanelCommand::ShowPopover).await {
+                    return;
                 }
+                self.open(SurfaceRequest::Setup).await;
             }
             ScreenState::Approvals(_) => {
                 // Every waiting request is inline in the popover; the portal lists them too.
-                if self.panel() {
-                    self.panel_send(PanelCommand::ShowPopover).await;
-                } else {
-                    self.open_web_or("/", client, None).await;
+                if self.panel() && self.panel_send(PanelCommand::ShowPopover).await {
+                    return;
                 }
+                self.open_web_or("/", client, None).await;
             }
             ScreenState::Tray(_) => {
-                self.panel_send(PanelCommand::ShowPopover).await;
+                let _ = self.panel_send(PanelCommand::ShowPopover).await;
             }
         }
     }
@@ -280,7 +336,9 @@ impl Shell {
         match target {
             MenuTarget::Quit => return true,
             MenuTarget::Review(card) => self.review(*card, client).await,
-            MenuTarget::OpenPanel => self.panel_send(PanelCommand::ShowPopover).await,
+            MenuTarget::OpenPanel => {
+                let _ = self.panel_send(PanelCommand::ShowPopover).await;
+            }
             MenuTarget::Dispatch(intent) => {
                 if let Some(resp) = dispatch(client, intent).await {
                     if let Some(url) = openable_web_url(&resp) {
@@ -306,9 +364,7 @@ impl Shell {
             TrayEvent::Activated => {
                 // Left click toggles the native popover. Without a panel, open the web portal
                 // (never a terminal session dump or confirmation-code prompt).
-                if self.panel() {
-                    self.panel_send(PanelCommand::TogglePopover).await;
-                } else {
+                if !self.panel() || !self.panel_send(PanelCommand::TogglePopover).await {
                     self.open_web_or("/", client, None).await;
                 }
                 false
@@ -497,14 +553,22 @@ pub async fn run_shell(
     let (note_tx, note_rx) = mpsc::channel(32);
     let (panel_tx, panel_rx) = mpsc::channel(32);
     let (intent_tx, intent_rx) = mpsc::channel(32);
-    let (snap_tx, snap_rx) = watch::channel(Snapshots::new());
+    let (snap_tx, snap_rx) = watch::channel(BridgeFeed::default());
+    let bridge_online = Arc::new(AtomicBool::new(false));
 
     let bridge_stop = shutdown.child_token();
     let bridge_task = if cfg.enable_loopback_bridge {
         let token = cfg
             .bridge_token
             .ok_or_else(|| ShellError::Bridge("bridge enabled without a token".into()))?;
-        let (info, task) = start_bridge(&token, snap_rx, intent_tx, bridge_stop.clone()).await?;
+        let (info, task) = start_bridge(
+            &token,
+            snap_rx,
+            Arc::clone(&bridge_online),
+            intent_tx,
+            bridge_stop.clone(),
+        )
+        .await?;
         if let Some(sink) = &cfg.bridge_sink {
             sink(&info).map_err(ShellError::Bridge)?;
         }
@@ -539,10 +603,10 @@ pub async fn run_shell(
         false
     };
 
-    let endpoint = cfg
+    let explicit_endpoint = cfg
         .endpoint
         .clone()
-        .unwrap_or_else(|| platform.paths.daemon_socket_name());
+        .filter(|e| !e.trim().is_empty());
     let delay = cfg.reconnect_delay.unwrap_or(RECONNECT_DELAY);
     let screens = subscribed_screens(cfg.enable_loopback_bridge);
     let mut shell = Shell {
@@ -550,12 +614,14 @@ pub async fn run_shell(
         platform,
         tray_running,
         panel_running,
+        menu_generation: 0,
         targets,
         current_model: Some(model),
         tray_view: None,
         alerts: AlertTracker::default(),
         decisions: DecisionRouter::default(),
         snapshots: snap_tx,
+        bridge_online,
         tray_rx,
         note_rx,
         panel_rx,
@@ -566,6 +632,12 @@ pub async fn run_shell(
         if shutdown.is_cancelled() {
             break;
         }
+        let endpoint = explicit_endpoint.clone().unwrap_or_else(|| {
+            discover_recorded_endpoint(
+                &shell.platform.paths.state_dir(),
+                shell.platform.paths.daemon_socket_name(),
+            )
+        });
         match connect(
             &shell.platform,
             &endpoint,
@@ -575,6 +647,11 @@ pub async fn run_shell(
         .await
         {
             Ok((client, initial)) => {
+                shell.bridge_online.store(true, Ordering::Release);
+                shell.snapshots.send_modify(|feed| {
+                    feed.generation = feed.generation.saturating_add(1);
+                    feed.screens.clear();
+                });
                 for snapshot in initial {
                     shell.on_snapshot(snapshot).await;
                 }
@@ -609,4 +686,16 @@ pub async fn run_shell(
         tracing::debug!(error = %e, "panel stop failed");
     }
     Ok(())
+}
+
+/// Reads `<state_dir>/daemon.endpoint` when present and non-empty so implicit shell reconnects
+/// follow the daemon's recorded endpoint just like `agentchat` CLI and `agentchat-mcp`.
+fn discover_recorded_endpoint(state_dir: &std::path::Path, fallback: String) -> String {
+    if let Ok(raw) = std::fs::read_to_string(state_dir.join("daemon.endpoint")) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    fallback
 }

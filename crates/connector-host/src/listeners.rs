@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agentchat_connector_api::RingMode;
 use agentchat_ipc_contract::ListenerKind;
 use agentchat_policy::{Cleared, Doorbell};
 use agentchat_ports::{Clock, EndpointId, ListenerId, ListenerWake, LiveListener};
@@ -40,7 +41,7 @@ enum WakeState {
             reason = "retained for diagnostics and wake-state inspection"
         )]
         since: Timestamp,
-        retained_bell: Option<Cleared<Doorbell>>,
+        retained_bell: Option<(Cleared<Doorbell>, RingMode)>,
         grace_handle: Option<AbortHandle>,
     },
 }
@@ -107,6 +108,52 @@ impl Listeners {
         match self.lock().get(endpoint) {
             Some(WakeState::Parked { kind, .. }) => Some(*kind),
             _ => None,
+        }
+    }
+
+    /// Retires parked listeners matching `should_retire`, notifying them with `Superseded` and
+    /// removing them from the active table (used when a compat feed disables a live MCP rung).
+    pub(crate) fn retire_where(
+        &self,
+        should_retire: impl Fn(ListenerKind) -> bool,
+        on_state_change: Arc<dyn Fn(EndpointId) + Send + Sync>,
+    ) {
+        let retired: Vec<(EndpointId, Option<mpsc::Sender<ListenerWake>>, Option<AbortHandle>)> = {
+            let mut states = self.lock();
+            let keys: Vec<EndpointId> = states
+                .iter()
+                .filter_map(|(ep, st)| match st {
+                    WakeState::Parked { kind, .. } if should_retire(*kind) => Some(ep.clone()),
+                    WakeState::Waking { .. }
+                        if should_retire(ListenerKind::ToolResult)
+                            && should_retire(ListenerKind::Channel) =>
+                    {
+                        Some(ep.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for ep in keys {
+                if let Some(prev) = states.remove(&ep) {
+                    match prev {
+                        WakeState::Parked { tx, .. } => out.push((ep, Some(tx), None)),
+                        WakeState::Waking { grace_handle, .. } => {
+                            out.push((ep, None, grace_handle))
+                        }
+                    }
+                }
+            }
+            out
+        };
+        for (ep, tx, handle) in retired {
+            if let Some(tx) = tx {
+                let _ = tx.try_send(ListenerWake::Superseded);
+            }
+            if let Some(h) = handle {
+                h.abort();
+            }
+            on_state_change(ep);
         }
     }
 
@@ -203,16 +250,21 @@ impl Listeners {
         &self,
         endpoint: &EndpointId,
         bell: Cleared<Doorbell>,
+        mode: RingMode,
         accept_timeout: Duration,
         on_state_change: Arc<dyn Fn(EndpointId) + Send + Sync>,
-        on_grace_expire: impl FnOnce(EndpointId, Cleared<Doorbell>) + Send + 'static,
+        on_grace_expire: impl FnOnce(EndpointId, Cleared<Doorbell>, RingMode) + Send + 'static,
     ) -> Offer {
         let parked_tx = {
             let mut states = self.lock();
             match states.get_mut(endpoint) {
                 None => return Offer::None,
                 Some(WakeState::Waking { retained_bell, .. }) => {
-                    *retained_bell = Some(bell);
+                    let effective_mode = match retained_bell {
+                        Some((_, RingMode::IdleOrQueue)) => RingMode::IdleOrQueue,
+                        _ => mode,
+                    };
+                    *retained_bell = Some((bell, effective_mode));
                     return Offer::Coalesced;
                 }
                 Some(WakeState::Parked { .. }) => match states.remove(endpoint) {
@@ -261,8 +313,8 @@ impl Listeners {
                         };
                         if let Some(maybe_bell) = expired_bell {
                             on_change(ep_owned.clone());
-                            if let Some(retained) = maybe_bell {
-                                on_grace_expire(ep_owned, retained);
+                            if let Some((retained, retained_mode)) = maybe_bell {
+                                on_grace_expire(ep_owned, retained, retained_mode);
                             }
                         }
                     })

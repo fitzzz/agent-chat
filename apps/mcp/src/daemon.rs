@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use agentchat_ipc_contract::{
     ClientKind, HelloParams, IPC_VERSION, JsonRpcRequest, JsonRpcResponse, ShimContext,
@@ -19,6 +20,35 @@ use tokio::sync::Mutex;
 
 /// Largest IPC frame accepted (`policy::Limits::ipc_max_frame_bytes`).
 pub const IPC_MAX_FRAME_BYTES: u64 = 1 << 20;
+
+/// Default timeout for opening and handshaking an IPC connection to `agentchatd`.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default timeout for foreground request/response IPC calls (`ask` can wait up to 25 s).
+pub(crate) const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Default timeout for `mcp.ack` on the dedicated wake connection.
+pub(crate) const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Returns `true` for session-scoped MCP IPC methods that must not run on an unbound shim
+/// connection (`daemon.hello` returned `bound_endpoint: null`).
+#[must_use]
+pub fn requires_bound_endpoint(method: &str) -> bool {
+    matches!(
+        method,
+        "mcp.ask"
+            | "mcp.connect"
+            | "mcp.reply"
+            | "mcp.share_session"
+            | "mcp.inbox"
+            | "mcp.close_session"
+            | "mcp.read_shared"
+            | "mcp.search_shared"
+            | "mcp.status"
+            | "mcp.wait"
+            | "mcp.ack"
+    )
+}
 
 /// Host environment markers forwarded to the daemon's `SessionGraph` (names only from this list).
 /// Only markers actively consumed by `connector-host/src/markers.rs` belong here.
@@ -79,39 +109,81 @@ pub(crate) struct DedicatedConnection {
     reader: BufReader<tokio::io::ReadHalf<Box<dyn IpcStream>>>,
     writer: tokio::io::WriteHalf<Box<dyn IpcStream>>,
     next_id: u64,
+    bound_endpoint: Option<String>,
 }
 
 impl DedicatedConnection {
+    pub(crate) fn bound_endpoint(&self) -> Option<&str> {
+        self.bound_endpoint.as_deref()
+    }
+
     pub(crate) async fn open(target: &DaemonTarget) -> Result<Self, DaemonError> {
-        let endpoint = target.resolve_endpoint().await;
-        let stream = target
-            .ipc
-            .connect(&endpoint)
-            .await
-            .map_err(|e| DaemonError::Unavailable(e.to_string()))?;
-        let cookie = tokio::fs::read(&target.cookie_path)
-            .await
-            .map_err(|e| DaemonError::Unavailable(format!("read ipc.cookie: {e}")))?;
-        let (r, w) = tokio::io::split(stream);
-        let mut conn = Self {
-            reader: BufReader::new(r),
-            writer: w,
-            next_id: 1,
+        Self::open_with_timeout(target, CONNECT_TIMEOUT).await
+    }
+
+    pub(crate) async fn open_with_timeout(
+        target: &DaemonTarget,
+        timeout: Duration,
+    ) -> Result<Self, DaemonError> {
+        let fut = async {
+            let endpoint = target.resolve_endpoint().await;
+            let stream = target
+                .ipc
+                .connect(&endpoint)
+                .await
+                .map_err(|e| DaemonError::Unavailable(e.to_string()))?;
+            let cookie = tokio::fs::read(&target.cookie_path)
+                .await
+                .map_err(|e| DaemonError::Unavailable(format!("read ipc.cookie: {e}")))?;
+            let (r, w) = tokio::io::split(stream);
+            let mut conn = Self {
+                reader: BufReader::new(r),
+                writer: w,
+                next_id: 1,
+                bound_endpoint: None,
+            };
+            let hello = HelloParams {
+                client: ClientKind::McpShim,
+                ipc_version: IPC_VERSION,
+                view_contract: None,
+                cookie: cookie_string(&cookie),
+                popup_token: None,
+                tty: false,
+                shim: Some(target.shim.clone()),
+            };
+            let hello_result = conn.call_raw("daemon.hello", &hello).await?;
+            conn.bound_endpoint = hello_result
+                .get("bound_endpoint")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            Ok(conn)
         };
-        let hello = HelloParams {
-            client: ClientKind::McpShim,
-            ipc_version: IPC_VERSION,
-            view_contract: None,
-            cookie: cookie_string(&cookie),
-            popup_token: None,
-            tty: false,
-            shim: Some(target.shim.clone()),
-        };
-        conn.call("daemon.hello", &hello).await?;
-        Ok(conn)
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| DaemonError::Unavailable("connect/hello timed out".into()))?
     }
 
     pub(crate) async fn call<P: Serialize>(
+        &mut self,
+        method: &str,
+        params: &P,
+    ) -> Result<Value, DaemonError> {
+        self.call_raw(method, params).await
+    }
+
+    pub(crate) async fn call_with_timeout<P: Serialize>(
+        &mut self,
+        method: &str,
+        params: &P,
+        timeout: Duration,
+    ) -> Result<Value, DaemonError> {
+        tokio::time::timeout(timeout, self.call_raw(method, params))
+            .await
+            .map_err(|_| DaemonError::Unavailable(format!("{method} timed out")))?
+    }
+
+    async fn call_raw<P: Serialize>(
         &mut self,
         method: &str,
         params: &P,
@@ -140,14 +212,15 @@ impl DedicatedConnection {
         loop {
             let mut buf = Vec::new();
             let n = (&mut self.reader)
-                .take(IPC_MAX_FRAME_BYTES + 1)
+                .take(IPC_MAX_FRAME_BYTES + 2)
                 .read_until(b'\n', &mut buf)
                 .await
                 .map_err(|e| DaemonError::Unavailable(e.to_string()))?;
             if n == 0 {
                 return Err(DaemonError::Unavailable("connection closed".into()));
             }
-            if u64::try_from(buf.len()).unwrap_or(u64::MAX) > IPC_MAX_FRAME_BYTES {
+            let payload_len = buf.len().saturating_sub(usize::from(buf.last() == Some(&b'\n')));
+            if u64::try_from(payload_len).unwrap_or(u64::MAX) > IPC_MAX_FRAME_BYTES {
                 return Err(DaemonError::Protocol("frame too large".into()));
             }
             let value: Value =
@@ -216,6 +289,26 @@ impl DaemonTarget {
         }
     }
 
+    /// Returns a cloned target with the given optional Codex runtime thread hint applied.
+    /// Passing `None` explicitly clears any `CODEX_SESSION_ID` marker so unhinted calls never
+    /// inherit a previous thread's binding.
+    #[must_use]
+    pub fn with_codex_session_hint(&self, codex_session_id: Option<&str>) -> Self {
+        let mut target = self.clone();
+        match codex_session_id {
+            Some(tid) => {
+                target
+                    .shim
+                    .markers
+                    .insert(CODEX_SESSION_MARKER.to_string(), tid.to_string());
+            }
+            None => {
+                target.shim.markers.remove(CODEX_SESSION_MARKER);
+            }
+        }
+        target
+    }
+
     /// Re-reads `daemon.endpoint` when present so reconnects survive daemon restarts.
     pub async fn resolve_endpoint(&self) -> String {
         if let Some(path) = &self.endpoint_file
@@ -244,6 +337,8 @@ pub struct DaemonClient {
     target: DaemonTarget,
     conn: Mutex<ConnState>,
     next_id: AtomicU64,
+    connect_timeout: Duration,
+    call_timeout: Duration,
 }
 
 impl std::fmt::Debug for DaemonClient {
@@ -274,7 +369,17 @@ impl DaemonClient {
                 codex_session_id: None,
             }),
             next_id: AtomicU64::new(1),
+            connect_timeout: CONNECT_TIMEOUT,
+            call_timeout: DEFAULT_CALL_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_timeouts(mut self, connect_timeout: Duration, call_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.call_timeout = call_timeout;
+        self
     }
 
     #[must_use]
@@ -282,58 +387,81 @@ impl DaemonClient {
         &self.target
     }
 
-    /// Updates Codex's runtime-injected thread identifier (`_meta.threadId` /
-    /// `_meta["x-codex-turn-metadata"].thread_id`) for shared `codex app-server` disambiguation.
-    /// Re-handshakes IPC #1 only when the active thread actually changes.
-    pub async fn set_codex_session_hint(&self, thread_id: &str) {
-        let mut guard = self.conn.lock().await;
-        if guard.codex_session_id.as_deref() != Some(thread_id) {
-            guard.codex_session_id = Some(thread_id.to_string());
-            guard.active = None;
-        }
-    }
-
     async fn open(
         &self,
         codex_session_id: Option<&str>,
     ) -> Result<DedicatedConnection, DaemonError> {
-        let mut target = self.target.clone();
-        if let Some(tid) = codex_session_id {
-            target
-                .shim
-                .markers
-                .insert(CODEX_SESSION_MARKER.to_string(), tid.to_string());
-        }
-        let mut conn = DedicatedConnection::open(&target).await?;
+        let target = self.target.with_codex_session_hint(codex_session_id);
+        let mut conn =
+            DedicatedConnection::open_with_timeout(&target, self.connect_timeout).await?;
         conn.next_id = self.next_id.fetch_add(100, Ordering::Relaxed);
         Ok(conn)
     }
 
-    /// Calls `method`, connecting (and handshaking) on first use.
+    /// Calls `method` without a per-request Codex thread hint.
+    #[cfg(test)]
+    pub async fn call<P: Serialize>(&self, method: &str, params: &P) -> Result<Value, DaemonError> {
+        self.call_with_hint(method, params, None).await
+    }
+
+    /// Calls `method`, atomically selecting or re-handshaking the connection for `codex_session_id`
+    /// under a single lock so concurrent or unhinted requests never inherit another thread's IPC
+    /// binding.
+    ///
+    /// Takes the active connection out of the cache before awaiting I/O so cancelling or dropping
+    /// a call mid-frame can never poison the shared stream.
     ///
     /// Only idempotent read-only methods (`mcp.find_peer`, `mcp.status`, `daemon.status`) are
     /// auto-retried once after a connection drop; mutating methods surface
     /// [`DaemonError::DisconnectedUncertain`] instead of risking duplicate side effects.
     ///
     /// # Errors
-    /// The daemon is unreachable, disconnects mid-call on a mutating method, refuses the call, or
-    /// replies with garbage.
-    pub async fn call<P: Serialize>(&self, method: &str, params: &P) -> Result<Value, DaemonError> {
+    /// The daemon is unreachable, the connection is unbound for a session-scoped method, the call
+    /// disconnects/times out mid-flight, the daemon refuses the call, or replies with garbage.
+    pub async fn call_with_hint<P: Serialize>(
+        &self,
+        method: &str,
+        params: &P,
+        codex_session_id: Option<&str>,
+    ) -> Result<Value, DaemonError> {
         let params =
             serde_json::to_value(params).map_err(|e| DaemonError::Protocol(e.to_string()))?;
         let mut guard = self.conn.lock().await;
+        if guard.codex_session_id.as_deref() != codex_session_id {
+            guard.codex_session_id = codex_session_id.map(str::to_string);
+            guard.active = None;
+        }
         let max_attempts = if is_idempotent_method(method) { 2 } else { 1 };
         for attempt in 0..max_attempts {
-            if guard.active.is_none() {
-                let hint = guard.codex_session_id.clone();
-                guard.active = Some(self.open(hint.as_deref()).await?);
-            }
-            let Some(conn) = guard.active.as_mut() else {
-                continue;
+            // Take the connection out before awaiting I/O so future cancellation drops any
+            // half-written or half-read stream instead of leaving it poisoned in `guard.active`.
+            let mut conn = match guard.active.take() {
+                Some(c) => c,
+                None => self.open(codex_session_id).await?,
             };
-            match conn.call(method, &params).await {
+            if requires_bound_endpoint(method) && conn.bound_endpoint().is_none() {
+                guard.active = Some(conn);
+                return Err(DaemonError::Rejected {
+                    code: -32001,
+                    message: format!(
+                        "session is not bound to an active agent endpoint; refusing `{method}`"
+                    ),
+                });
+            }
+            match conn
+                .call_with_timeout(method, &params, self.call_timeout)
+                .await
+            {
+                Ok(val) => {
+                    guard.active = Some(conn);
+                    return Ok(val);
+                }
+                Err(err @ (DaemonError::Rejected { .. } | DaemonError::Unsupported(_))) => {
+                    guard.active = Some(conn);
+                    return Err(err);
+                }
                 Err(DaemonError::Unavailable(m)) => {
-                    guard.active = None;
+                    drop(conn);
                     if attempt + 1 < max_attempts {
                         tracing::debug!(%method, %m, "daemon connection dropped; retrying idempotent call");
                         continue;
@@ -347,10 +475,13 @@ impl DaemonClient {
                     return Err(DaemonError::Unavailable(m));
                 }
                 Err(DaemonError::Protocol(m)) => {
-                    guard.active = None;
+                    drop(conn);
                     return Err(DaemonError::Protocol(m));
                 }
-                other => return other,
+                Err(err @ DaemonError::DisconnectedUncertain { .. }) => {
+                    drop(conn);
+                    return Err(err);
+                }
             }
         }
         Err(DaemonError::Unavailable("reconnect failed".into()))
@@ -464,7 +595,7 @@ mod tests {
                 reply_ok(
                     &mut w1,
                     &hello1["id"],
-                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": null }),
+                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_test" }),
                 )
                 .await;
                 let call1 = read_json_line(&mut l1).await.unwrap();
@@ -480,7 +611,7 @@ mod tests {
                 reply_ok(
                     &mut w2,
                     &hello2["id"],
-                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": null }),
+                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_test" }),
                 )
                 .await;
                 let call2 = read_json_line(&mut l2).await.unwrap();
@@ -515,7 +646,7 @@ mod tests {
                 reply_ok(
                     &mut w1,
                     &hello1["id"],
-                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": null }),
+                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_test" }),
                 )
                 .await;
                 let call1 = read_json_line(&mut l1).await.unwrap();
@@ -532,7 +663,7 @@ mod tests {
                 reply_ok(
                     &mut w2,
                     &hello2["id"],
-                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": null }),
+                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_test" }),
                 )
                 .await;
                 let call2 = read_json_line(&mut l2).await.unwrap();
@@ -561,77 +692,186 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn codex_session_hint_rehandshakes_only_when_thread_changes() {
+    async fn codex_session_hint_rehandshakes_only_when_thread_changes_and_handles_none_and_concurrency() {
         let (dir, target) = temp_target("codex-hint");
         let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let first_in_flight = Arc::new(tokio::sync::Notify::new());
+        let release_srv = Arc::clone(&release_first);
+        let in_flight_srv = Arc::clone(&first_in_flight);
         let server = tokio::spawn(async move {
-            let mut seen_hints = Vec::new();
-            // Connection 1 handles two calls for thread A without reconnecting.
+            let mut pairings: Vec<(Option<String>, String)> = Vec::new();
+            // Connection 1: thread A, two calls (second held briefly to race concurrent B).
             let conn1 = listener.accept().await.unwrap();
             let (r1, mut w1) = tokio::io::split(conn1.stream);
             let mut l1 = BufReader::new(r1).lines();
             let hello1 = read_json_line(&mut l1).await.unwrap();
-            seen_hints.push(
-                hello1["params"]["shim"]["markers"][CODEX_SESSION_MARKER]
-                    .as_str()
-                    .unwrap()
-                    .to_string(),
-            );
+            let h1 = hello1["params"]["shim"]["markers"]
+                .get(CODEX_SESSION_MARKER)
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
             reply_ok(
                 &mut w1,
                 &hello1["id"],
                 json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_codex_a" }),
             )
             .await;
+            let c1 = read_json_line(&mut l1).await.unwrap();
+            pairings.push((h1.clone(), c1["params"]["tag"].as_str().unwrap().into()));
+            reply_ok(&mut w1, &c1["id"], json!({ "ok": true })).await;
+            let c2 = read_json_line(&mut l1).await.unwrap();
+            pairings.push((h1.clone(), c2["params"]["tag"].as_str().unwrap().into()));
+            in_flight_srv.notify_one();
+            release_srv.notified().await;
+            reply_ok(&mut w1, &c2["id"], json!({ "ok": true })).await;
+
+            // Connection 2 & 3: one None call and one B call (in whatever order waiters acquire the lock).
             for _ in 0..2 {
-                let c = read_json_line(&mut l1).await.unwrap();
-                reply_ok(&mut w1, &c["id"], json!({ "running": true })).await;
+                let conn = listener.accept().await.unwrap();
+                let (r, mut w) = tokio::io::split(conn.stream);
+                let mut l = BufReader::new(r).lines();
+                let hello = read_json_line(&mut l).await.unwrap();
+                let h = hello["params"]["shim"]["markers"]
+                    .get(CODEX_SESSION_MARKER)
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                reply_ok(
+                    &mut w,
+                    &hello["id"],
+                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_any" }),
+                )
+                .await;
+                let c = read_json_line(&mut l).await.unwrap();
+                pairings.push((h, c["params"]["tag"].as_str().unwrap().into()));
+                reply_ok(&mut w, &c["id"], json!({ "ok": true })).await;
             }
-            // Connection 2 opens when Codex switches to thread B.
+            pairings
+        });
+
+        let client = Arc::new(DaemonClient::new(target));
+        let a = "01a26122-aaaa-7000-8000-000000000001";
+        let b = "01a26122-bbbb-7000-8000-000000000002";
+        client
+            .call_with_hint("daemon.status", &json!({"tag": "A1"}), Some(a))
+            .await
+            .unwrap();
+
+        let c_a2 = Arc::clone(&client);
+        let t_a2 = tokio::spawn(async move {
+            c_a2.call_with_hint("daemon.status", &json!({"tag": "A2"}), Some(a))
+                .await
+                .unwrap();
+        });
+        first_in_flight.notified().await;
+
+        let c_none = Arc::clone(&client);
+        let t_none = tokio::spawn(async move {
+            c_none
+                .call_with_hint("daemon.status", &json!({"tag": "NONE"}), None)
+                .await
+                .unwrap();
+        });
+        let c_b = Arc::clone(&client);
+        let t_b = tokio::spawn(async move {
+            c_b.call_with_hint("daemon.status", &json!({"tag": "B1"}), Some(b))
+                .await
+                .unwrap();
+        });
+        tokio::task::yield_now().await;
+        release_first.notify_one();
+
+        t_a2.await.unwrap();
+        t_none.await.unwrap();
+        t_b.await.unwrap();
+        let pairings = server.await.unwrap();
+        assert_eq!(pairings.len(), 4);
+        assert_eq!(pairings[0], (Some(a.to_string()), "A1".to_string()));
+        assert_eq!(pairings[1], (Some(a.to_string()), "A2".to_string()));
+        assert!(pairings.contains(&(None, "NONE".to_string())));
+        assert!(pairings.contains(&(Some(b.to_string()), "B1".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unbound_shim_refuses_session_scoped_methods() {
+        let (dir, target) = temp_target("unbound");
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let server = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(conn.stream);
+            let mut l = BufReader::new(r).lines();
+            let hello = read_json_line(&mut l).await.unwrap();
+            assert_eq!(hello["method"], "daemon.hello");
+            reply_ok(
+                &mut w,
+                &hello["id"],
+                json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": null }),
+            )
+            .await;
+            // Only daemon.status should reach the server; mcp.ask / mcp.connect must be refused locally.
+            let next = read_json_line(&mut l).await.unwrap();
+            assert_eq!(next["method"], "daemon.status");
+            reply_ok(&mut w, &next["id"], json!({ "running": true })).await;
+        });
+
+        let client = DaemonClient::new(target);
+        for method in ["mcp.ask", "mcp.connect"] {
+            let err = client.call(method, &json!({})).await.unwrap_err();
+            assert!(
+                matches!(err, DaemonError::Rejected { code: -32001, .. }),
+                "expected unbound rejection for {method}, got {err:?}"
+            );
+        }
+        let status = client.call("daemon.status", &json!({})).await.unwrap();
+        assert_eq!(status["running"], true);
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stalled_call_times_out_and_next_call_uses_fresh_connection() {
+        let (dir, target) = temp_target("stall-timeout");
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let server = tokio::spawn(async move {
+            // Connection 1 stalls after receiving partial response bytes.
+            let conn1 = listener.accept().await.unwrap();
+            let (r1, mut w1) = tokio::io::split(conn1.stream);
+            let mut l1 = BufReader::new(r1).lines();
+            let hello1 = read_json_line(&mut l1).await.unwrap();
+            reply_ok(
+                &mut w1,
+                &hello1["id"],
+                json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_1" }),
+            )
+            .await;
+            let _call1 = read_json_line(&mut l1).await.unwrap();
+            w1.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"res").await.unwrap();
+            w1.flush().await.unwrap();
+
+            // Connection 2 replies cleanly.
             let conn2 = listener.accept().await.unwrap();
             let (r2, mut w2) = tokio::io::split(conn2.stream);
             let mut l2 = BufReader::new(r2).lines();
             let hello2 = read_json_line(&mut l2).await.unwrap();
-            seen_hints.push(
-                hello2["params"]["shim"]["markers"][CODEX_SESSION_MARKER]
-                    .as_str()
-                    .unwrap()
-                    .to_string(),
-            );
             reply_ok(
                 &mut w2,
                 &hello2["id"],
-                json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_codex_b" }),
+                json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_1" }),
             )
             .await;
-            let c3 = read_json_line(&mut l2).await.unwrap();
-            reply_ok(&mut w2, &c3["id"], json!({ "running": true })).await;
-            seen_hints
+            let call2 = read_json_line(&mut l2).await.unwrap();
+            assert_eq!(call2["method"], "daemon.status");
+            reply_ok(&mut w2, &call2["id"], json!({ "running": true })).await;
+            drop((l1, w1));
         });
 
-        let client = DaemonClient::new(target);
-        client
-            .set_codex_session_hint("01a26122-aaaa-7000-8000-000000000001")
-            .await;
-        client.call("daemon.status", &json!({})).await.unwrap();
-        // Same thread -> reuses connection 1.
-        client
-            .set_codex_session_hint("01a26122-aaaa-7000-8000-000000000001")
-            .await;
-        client.call("daemon.status", &json!({})).await.unwrap();
-        // Different thread -> opens connection 2 with updated CODEX_SESSION_ID.
-        client
-            .set_codex_session_hint("01a26122-bbbb-7000-8000-000000000002")
-            .await;
-        client.call("daemon.status", &json!({})).await.unwrap();
-        let seen = server.await.unwrap();
-        assert_eq!(
-            seen,
-            vec![
-                "01a26122-aaaa-7000-8000-000000000001",
-                "01a26122-bbbb-7000-8000-000000000002"
-            ]
-        );
+        let client = DaemonClient::new(target)
+            .with_timeouts(Duration::from_millis(500), Duration::from_millis(80));
+        let err = client.call("mcp.ask", &json!({})).await.unwrap_err();
+        assert!(matches!(err, DaemonError::DisconnectedUncertain { .. }), "{err:?}");
+        let ok = client.call("daemon.status", &json!({})).await.unwrap();
+        assert_eq!(ok["running"], true);
+        server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -24,6 +24,7 @@ use futures_util::stream;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
+use crate::manifest::validate_connector_id;
 use crate::spawn::{SAFE_ENV, check_argv};
 
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
@@ -86,29 +87,30 @@ impl NdjsonRpcClient {
         params: Value,
         timeout_ms: u64,
     ) -> Result<Value, DoorError> {
-        let stream = self
-            .ipc
-            .connect(&self.endpoint)
-            .await
-            .map_err(|e| DoorError::Unreachable(e.to_string()))?;
-        let (read, mut write) = tokio::io::split(stream);
-        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let mut line = request.to_string();
-        line.push('\n');
-        write
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| DoorError::Unreachable(e.to_string()))?;
-        write
-            .flush()
-            .await
-            .map_err(|e| DoorError::Unreachable(e.to_string()))?;
-        let mut reader = BufReader::new(read);
-        let read_reply = async {
+        let exchange = async {
+            let stream = self
+                .ipc
+                .connect(&self.endpoint)
+                .await
+                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
+            let (read, mut write) = tokio::io::split(stream);
+            let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+            let mut line = request.to_string();
+            line.push('\n');
+            write
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
+            write
+                .flush()
+                .await
+                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
+            let mut reader = BufReader::new(read);
             loop {
-                let mut buf = String::new();
-                let n = reader
-                    .read_line(&mut buf)
+                let mut buf = Vec::new();
+                let n = (&mut reader)
+                    .take((MAX_REPLY_BYTES as u64) + 1)
+                    .read_until(b'\n', &mut buf)
                     .await
                     .map_err(|e| DoorError::Drift(e.to_string()))?;
                 if n == 0 {
@@ -116,9 +118,19 @@ impl NdjsonRpcClient {
                         "connection closed before reply".to_string(),
                     ));
                 }
-                let Ok(msg) = serde_json::from_str::<Value>(buf.trim()) else {
-                    return Err(DoorError::Drift(format!("non-JSON line: {}", buf.trim())));
-                };
+                if buf.len() > MAX_REPLY_BYTES {
+                    return Err(DoorError::Drift("RPC reply exceeded size limit".to_string()));
+                }
+                let text = std::str::from_utf8(&buf)
+                    .map_err(|_| DoorError::Drift("non-UTF-8 RPC line".to_string()))?;
+                let msg = serde_json::from_str::<Value>(text.trim()).map_err(|e| {
+                    DoorError::Drift(format!(
+                        "malformed JSON-RPC line (line {}, col {}, {} bytes)",
+                        e.line(),
+                        e.column(),
+                        buf.len()
+                    ))
+                })?;
                 // Ignore notifications and server->client requests (never answered).
                 if msg.get("method").is_some() {
                     continue;
@@ -129,7 +141,7 @@ impl NdjsonRpcClient {
                 return rpc_result(msg);
             }
         };
-        tokio::time::timeout(Duration::from_millis(timeout_ms), read_reply)
+        tokio::time::timeout(Duration::from_millis(timeout_ms), exchange)
             .await
             .map_err(|_| DoorError::Timeout)?
     }
@@ -236,34 +248,43 @@ impl LoopbackHttp {
         } else {
             self.host.as_str()
         };
-        let mut stream = tokio::net::TcpStream::connect((connect_host, self.port))
-            .await
-            .map_err(|e| DoorError::Unreachable(e.to_string()))?;
-        let payload = body.map(Value::to_string).unwrap_or_default();
-        let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.host,
-            self.port,
-            payload.len()
-        );
-        stream
-            .write_all(head.as_bytes())
-            .await
-            .map_err(|e| DoorError::Unreachable(e.to_string()))?;
-        stream
-            .write_all(payload.as_bytes())
-            .await
-            .map_err(|e| DoorError::Unreachable(e.to_string()))?;
-        let read = async {
+        let exchange = async {
+            let mut stream = tokio::net::TcpStream::connect((connect_host, self.port))
+                .await
+                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
+            let payload = body.map(Value::to_string).unwrap_or_default();
+            let head = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                self.host,
+                self.port,
+                payload.len()
+            );
+            stream
+                .write_all(head.as_bytes())
+                .await
+                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
+            stream
+                .write_all(payload.as_bytes())
+                .await
+                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
             let mut raw = Vec::new();
-            let mut limited = (&mut stream).take(MAX_REPLY_BYTES as u64);
+            let mut limited = (&mut stream).take((MAX_REPLY_BYTES as u64) + 1);
             limited
                 .read_to_end(&mut raw)
                 .await
                 .map_err(|e| DoorError::Drift(e.to_string()))?;
+            if raw.len() > MAX_REPLY_BYTES {
+                return Err(DoorError::Drift(
+                    "HTTP response exceeded size limit".to_string(),
+                ));
+            }
             Ok::<Vec<u8>, DoorError>(raw)
         };
-        let raw = tokio::time::timeout(Duration::from_millis(timeout_ms), read)
+        let raw = tokio::time::timeout(Duration::from_millis(timeout_ms), exchange)
             .await
             .map_err(|_| DoorError::Timeout)??;
         parse_http_response(&raw)
@@ -272,48 +293,92 @@ impl LoopbackHttp {
 
 /// Parses a raw HTTP/1.1 response into JSON (`null` for empty 2xx bodies).
 pub fn parse_http_response(raw: &[u8]) -> Result<Value, DoorError> {
-    let text = String::from_utf8_lossy(raw);
-    let (head, body) = text
-        .split_once("\r\n\r\n")
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| DoorError::Drift("malformed HTTP response".to_string()))?;
+    let head = std::str::from_utf8(&raw[..sep])
+        .map_err(|_| DoorError::Drift("non-UTF-8 HTTP headers".to_string()))?;
+    let raw_body = &raw[sep + 4..];
     let status: i64 = head
-        .split_whitespace()
-        .nth(1)
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| DoorError::Drift("missing HTTP status".to_string()))?;
-    let chunked = head.lines().any(|l| {
-        l.to_ascii_lowercase().starts_with("transfer-encoding:")
-            && l.to_ascii_lowercase().contains("chunked")
+    let chunked = head.lines().skip(1).any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
     });
-    let body = if chunked {
-        dechunk(body)
+    let body_bytes = if chunked {
+        dechunk_bytes(raw_body, MAX_REPLY_BYTES)?
     } else {
-        body.to_string()
+        if raw_body.len() > MAX_REPLY_BYTES {
+            return Err(DoorError::Drift(
+                "HTTP response body exceeded size limit".to_string(),
+            ));
+        }
+        raw_body.to_vec()
     };
+    let body = std::str::from_utf8(&body_bytes)
+        .map_err(|_| DoorError::Drift("non-UTF-8 HTTP body".to_string()))?;
     if !(200..300).contains(&status) {
         return Err(DoorError::Rejected {
             code: status,
-            message: body.chars().take(200).collect(),
+            message: format!("HTTP {status} ({} bytes)", body_bytes.len()),
         });
     }
     if body.trim().is_empty() {
         return Ok(Value::Null);
     }
-    serde_json::from_str(body.trim()).map_err(|e| DoorError::Drift(format!("non-JSON body: {e}")))
+    serde_json::from_str(body.trim()).map_err(|e| {
+        DoorError::Drift(format!(
+            "non-JSON HTTP body (line {}, col {})",
+            e.line(),
+            e.column()
+        ))
+    })
 }
 
-fn dechunk(body: &str) -> String {
-    let mut out = String::new();
-    let mut rest = body;
-    while let Some((size_line, after)) = rest.split_once("\r\n") {
-        let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
-        if size == 0 || after.len() < size {
-            break;
+fn dechunk_bytes(mut rest: &[u8], max_bytes: usize) -> Result<Vec<u8>, DoorError> {
+    let mut out = Vec::new();
+    loop {
+        let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return Err(DoorError::Drift(
+                "truncated chunked HTTP size line".to_string(),
+            ));
+        };
+        let size_line = std::str::from_utf8(&rest[..crlf])
+            .map_err(|_| DoorError::Drift("non-UTF-8 chunk size".to_string()))?;
+        let size_hex = size_line.split(';').next().unwrap_or_default().trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(DoorError::Drift("invalid HTTP chunk size".to_string()));
         }
-        out.push_str(&after[..size]);
-        rest = after[size..].trim_start_matches("\r\n");
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| DoorError::Drift("HTTP chunk size overflow".to_string()))?;
+        rest = &rest[crlf + 2..];
+        if size == 0 {
+            // Empty trailers (`\r\n`) or trailer lines terminated by `\r\n\r\n`.
+            if rest == b"\r\n" || rest.ends_with(b"\r\n\r\n") {
+                return Ok(out);
+            }
+            return Err(DoorError::Drift(
+                "missing chunked HTTP terminator".to_string(),
+            ));
+        }
+        if out.len().saturating_add(size) > max_bytes {
+            return Err(DoorError::Drift(
+                "chunked HTTP body exceeded size limit".to_string(),
+            ));
+        }
+        if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
+            return Err(DoorError::Drift(
+                "truncated or malformed HTTP chunk data".to_string(),
+            ));
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
     }
-    out
 }
 
 /// Reads a JSON pointer as a string (numbers are stringified).
@@ -399,16 +464,70 @@ fn door_from_str(raw: &str) -> Result<DoorKind, ConnectorError> {
         .map_err(|_| ConnectorError::InvalidManifest(format!("unknown door `{raw}`")))
 }
 
+fn is_supported_descriptor_door(door: DoorKind) -> bool {
+    matches!(
+        door,
+        DoorKind::Cli | DoorKind::HostRpc | DoorKind::HttpApi | DoorKind::Hooks
+    )
+}
+
+fn op_capability(name: &str) -> Option<Capability> {
+    match name {
+        "discover" => Some(Capability::Discover),
+        "ring" => Some(Capability::WakeIdle),
+        "note" => Some(Capability::NoteNoWake),
+        "context" => Some(Capability::ReadContext),
+        _ => None,
+    }
+}
+
+fn ensure_regular_dir_no_symlink(path: &std::path::Path) -> Result<(), DoorError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(DoorError::Unreachable(
+                    "hook directory must be a regular directory, not a symlink".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(path).map_err(|err| DoorError::Unreachable(err.to_string()))?;
+            Ok(())
+        }
+        Err(e) => Err(DoorError::Unreachable(e.to_string())),
+    }
+}
+
 impl DescriptorConnector {
-    /// Builds a descriptor connector; the manifest must use `runtime.kind = "descriptor"` and
-    /// every configured operation must use a door that appears in one of its rungs.
+    /// Builds a descriptor connector; the manifest must use `runtime.kind = "descriptor"`, have a
+    /// portable connector ID, and every configured operation must use a supported descriptor door
+    /// declared by its base manifest.
     pub fn new(manifest: ConnectorManifest, env: ConnectorEnv) -> Result<Self, ConnectorError> {
+        Self::with_declared_doors(manifest, env, None)
+    }
+
+    pub(crate) fn with_declared_doors(
+        manifest: ConnectorManifest,
+        env: ConnectorEnv,
+        base_doors: Option<&BTreeSet<DoorKind>>,
+    ) -> Result<Self, ConnectorError> {
         if manifest.runtime != Runtime::Descriptor {
             return Err(ConnectorError::InvalidManifest(
                 "descriptor connector requires runtime.kind = \"descriptor\"".to_string(),
             ));
         }
-        let doors: BTreeSet<DoorKind> = manifest.rungs.iter().map(|r| r.door).collect();
+        validate_connector_id(&manifest.id)?;
+        let effective_doors: BTreeSet<DoorKind> = manifest.rungs.iter().map(|r| r.door).collect();
+        let allowed_doors = base_doors.unwrap_or(&effective_doors);
+        for rung in &manifest.rungs {
+            if !is_supported_descriptor_door(rung.door) {
+                return Err(ConnectorError::InvalidManifest(format!(
+                    "descriptor rung `{}` uses unsupported door {:?}",
+                    rung.id, rung.door
+                )));
+            }
+        }
         let me = Self {
             ceiling: manifest.max_capabilities.clone(),
             timeout_ms: manifest
@@ -421,7 +540,13 @@ impl DescriptorConnector {
         };
         for name in ["discover", "ring", "note", "context"] {
             if let Some(op) = me.op(name)? {
-                if !doors.contains(&op.door) {
+                if !is_supported_descriptor_door(op.door) {
+                    return Err(ConnectorError::InvalidManifest(format!(
+                        "operation `{name}` uses unsupported descriptor door {:?}",
+                        op.door
+                    )));
+                }
+                if !allowed_doors.contains(&op.door) {
                     return Err(ConnectorError::CeilingExceeded(format!(
                         "operation `{name}` uses door {:?} not declared by any rung",
                         op.door
@@ -461,14 +586,25 @@ impl DescriptorConnector {
         self.manifest.params.get(key).and_then(Value::as_str)
     }
 
-    fn rung_enabled(&self, door: DoorKind) -> bool {
-        self.manifest.rungs.iter().any(|r| r.door == door)
+    fn op_rung_enabled(&self, op: &Op, required_cap: Capability) -> bool {
+        let explicit_rung = op.str("rung");
+        self.manifest.rungs.iter().any(|r| {
+            r.door == op.door
+                && r.capabilities.contains(&required_cap)
+                && explicit_rung.is_none_or(|wanted| r.id == wanted)
+        })
     }
 
-    async fn exec(&self, op: &Op, session: &str, text: &str) -> Result<Value, DoorError> {
-        if !self.rung_enabled(op.door) {
+    async fn exec(
+        &self,
+        op: &Op,
+        required_cap: Capability,
+        session: &str,
+        text: &str,
+    ) -> Result<Value, DoorError> {
+        if !self.op_rung_enabled(op, required_cap) {
             return Err(DoorError::Unreachable(format!(
-                "door {:?} disabled",
+                "door {:?} for {required_cap:?} disabled",
                 op.door
             )));
         }
@@ -477,6 +613,12 @@ impl DescriptorConnector {
                 let binary = self
                     .param("binary")
                     .ok_or_else(|| DoorError::Unreachable("params.binary missing".to_string()))?;
+                if session.chars().any(char::is_control) {
+                    return Err(DoorError::Rejected {
+                        code: -1,
+                        message: "invalid control character in session id".to_string(),
+                    });
+                }
                 let args: Vec<String> = op
                     .spec
                     .get("args")
@@ -488,6 +630,10 @@ impl DescriptorConnector {
                             .collect()
                     })
                     .unwrap_or_default();
+                check_argv(&args).map_err(|e| DoorError::Rejected {
+                    code: -1,
+                    message: e.to_string(),
+                })?;
                 let out = self
                     .env
                     .spawner
@@ -509,18 +655,20 @@ impl DescriptorConnector {
                 if out.exit_code != 0 {
                     return Err(DoorError::Rejected {
                         code: i64::from(out.exit_code),
-                        message: String::from_utf8_lossy(&out.stderr)
-                            .chars()
-                            .take(200)
-                            .collect(),
+                        message: format!("CLI exited with code {}", out.exit_code),
                     });
                 }
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 if stdout.trim().is_empty() {
                     return Ok(Value::Null);
                 }
-                serde_json::from_str(stdout.trim())
-                    .map_err(|e| DoorError::Drift(format!("CLI output is not JSON: {e}")))
+                serde_json::from_str(stdout.trim()).map_err(|e| {
+                    DoorError::Drift(format!(
+                        "CLI output is not JSON (line {}, col {})",
+                        e.line(),
+                        e.column()
+                    ))
+                })
             }
             DoorKind::HostRpc => {
                 let endpoint = self
@@ -557,15 +705,26 @@ impl DescriptorConnector {
                 .await
             }
             DoorKind::Hooks => {
-                let dir = self.env.state_dir.join("hooks").join(&self.manifest.id);
-                tokio::fs::create_dir_all(&dir)
-                    .await
+                validate_connector_id(&self.manifest.id)
                     .map_err(|e| DoorError::Unreachable(e.to_string()))?;
-                let line = json!({ "session": session, "text": text }).to_string() + "\n";
+                std::fs::create_dir_all(&self.env.state_dir)
+                    .map_err(|e| DoorError::Unreachable(e.to_string()))?;
+                let hooks_root = self.env.state_dir.join("hooks");
+                ensure_regular_dir_no_symlink(&hooks_root)?;
+                let dir = hooks_root.join(&self.manifest.id);
+                ensure_regular_dir_no_symlink(&dir)?;
                 let path = dir.join("pending-notes.ndjson");
-                let mut file = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
+                if let Ok(meta) = std::fs::symlink_metadata(&path)
+                    && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+                {
+                    return Err(DoorError::Unreachable(
+                        "hook note file must be a regular file, not a symlink".to_string(),
+                    ));
+                }
+                let line = json!({ "session": session, "text": text }).to_string() + "\n";
+                let mut opts = tokio::fs::OpenOptions::new();
+                opts.create(true).append(true);
+                let mut file = opts
                     .open(&path)
                     .await
                     .map_err(|e| DoorError::Unreachable(e.to_string()))?;
@@ -604,7 +763,7 @@ impl DescriptorConnector {
         let Some(op) = self.op("discover")? else {
             return Ok(Vec::new());
         };
-        let raw = self.exec(&op, "", "").await?;
+        let raw = self.exec(&op, Capability::Discover, "", "").await?;
         let items = match op.str("items") {
             Some(ptr) if !ptr.is_empty() => raw.pointer(ptr).cloned().unwrap_or(Value::Null),
             _ => raw,
@@ -659,7 +818,10 @@ impl DescriptorConnector {
         let Some(op) = self.op(op_name)? else {
             return Ok(None);
         };
-        match self.exec(&op, &session.0, text).await {
+        let cap = op_capability(op_name).ok_or_else(|| {
+            ConnectorError::InvalidManifest(format!("unknown operation `{op_name}`"))
+        })?;
+        match self.exec(&op, cap, &session.0, text).await {
             Ok(v) => Ok(Some(v)),
             Err(DoorError::Timeout) => Err(ConnectorError::Timeout),
             Err(e) => Err(e.into()),
@@ -830,7 +992,12 @@ impl ConnectorFactory for DescriptorFactory {
         manifest: ConnectorManifest,
         env: ConnectorEnv,
     ) -> Result<Arc<dyn Connector>, ConnectorError> {
-        Ok(Arc::new(DescriptorConnector::new(manifest, env)?))
+        let base_doors: BTreeSet<DoorKind> = self.manifest.rungs.iter().map(|r| r.door).collect();
+        Ok(Arc::new(DescriptorConnector::with_declared_doors(
+            manifest,
+            env,
+            Some(&base_doors),
+        )?))
     }
 }
 

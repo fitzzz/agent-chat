@@ -48,13 +48,51 @@ const USAGE: &str = "agentchat-tray [--ui-bridge] [--endpoint <daemon endpoint>]
   --conformance  check the desktop tray and notifications on this session, then exit\n\
   Left-click the tray icon for the panel; right-click for the fallback menu.";
 
-fn bridge_config(platform: &ShellPlatform) -> Result<ShellConfig, String> {
+/// Lock file protecting ownership of `ui-bridge.json` when `--ui-bridge` is enabled.
+const BRIDGE_LOCK_FILE: &str = "ui-bridge.lock";
+
+fn acquire_bridge_lock(runtime_dir: &std::path::Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(runtime_dir)
+        .map_err(|e| format!("create runtime dir {}: {e}", runtime_dir.display()))?;
+    let lock_path = runtime_dir.join(BRIDGE_LOCK_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(format!(
+            "refusing symlinked bridge lock file {}",
+            lock_path.display()
+        ));
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(
+            "another agentchat-tray --ui-bridge instance already owns ui-bridge.json".to_string(),
+        ),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("lock {}: {e}", lock_path.display())),
+    }
+}
+
+fn bridge_config(
+    platform: &ShellPlatform,
+    written_contents: Arc<std::sync::Mutex<Option<String>>>,
+) -> Result<ShellConfig, String> {
     let mut token = [0u8; 32];
     platform_select::fill_random(&mut token).map_err(|e| e.to_string())?;
     let file = platform.paths.runtime_dir().join(BRIDGE_FILE);
     let sink = Arc::new(move |info: &BridgeInfo| {
         let json = bridge_file_contents(info);
-        platform_select::write_private_file(&file, json.as_bytes()).map_err(|e| e.to_string())
+        platform_select::write_private_file(&file, json.as_bytes()).map_err(|e| e.to_string())?;
+        if let Ok(mut guard) = written_contents.lock() {
+            *guard = Some(json);
+        }
+        Ok(())
     });
     Ok(ShellConfig {
         enable_loopback_bridge: true,
@@ -102,13 +140,14 @@ async fn run(args: Args) -> Result<(), String> {
         );
         return Ok(());
     }
-    let bridge_file = args
-        .ui_bridge
-        .then(|| platform.paths.runtime_dir().join(BRIDGE_FILE));
-    let mut cfg = if args.ui_bridge {
-        bridge_config(&platform)?
+    let written_bridge_contents = Arc::new(std::sync::Mutex::new(None::<String>));
+    let (_bridge_lock, bridge_file, mut cfg) = if args.ui_bridge {
+        let runtime_dir = platform.paths.runtime_dir();
+        let lock = acquire_bridge_lock(&runtime_dir)?;
+        let cfg = bridge_config(&platform, Arc::clone(&written_bridge_contents))?;
+        (Some(lock), Some(runtime_dir.join(BRIDGE_FILE)), cfg)
     } else {
-        ShellConfig::default()
+        (None, None, ShellConfig::default())
     };
     cfg.endpoint = args
         .endpoint
@@ -123,7 +162,11 @@ async fn run(args: Args) -> Result<(), String> {
     let result = run_shell(platform, cfg, shutdown)
         .await
         .map_err(|e| e.to_string());
-    if let Some(path) = bridge_file {
+    if let Some(path) = bridge_file
+        && let Ok(guard) = written_bridge_contents.lock()
+        && let Some(expected) = guard.as_deref()
+        && std::fs::read_to_string(&path).ok().as_deref() == Some(expected)
+    {
         let _ = std::fs::remove_file(path);
     }
     result

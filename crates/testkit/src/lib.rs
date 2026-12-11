@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agentchat_connector_api::{
     BoxStream, ConnectorError, DeliveryOutcome, RingMode, SessionContext, SpawnOutput, SpawnPort,
@@ -38,9 +39,9 @@ use agentchat_ports::{
     SharedSessionRecord, Store, StoreError, WorkerJob, WorkerOutput, WorkerRuntime,
 };
 use agentchat_protocol::{
-    ActionPolicy, AnsweringMode, B64, DeviceAddr, DeviceId, EnvelopeId, GrantId, HoldId,
-    ParticipantId, ReasonCode, SealedEnvelope, ShareId, SharedSessionId, TaskId, TaskState,
-    Timestamp,
+    ActionPolicy, AnsweringMode, B64, DeviceAddr, DeviceId, EnvelopeHeader, EnvelopeId, GrantId,
+    HoldId, ParticipantId, ReasonCode, SealedEnvelope, ShareId, SharedSessionId, TaskId,
+    TaskState, Timestamp,
 };
 use agentchat_server_contract::{
     ActivityEventDto, ConnectGrantRequest, CreateShareRequest, DeviceLoginPollRequest,
@@ -210,10 +211,24 @@ impl Store for InMemoryStore {
         expires_at: Timestamp,
     ) -> Result<(), StoreError> {
         let envelope_id = message.receipt().envelope_id.clone();
+        let header: EnvelopeHeader = serde_json::from_slice(sealed.hdr.as_bytes()).map_err(|e| {
+            StoreError::Integrity(format!("sealed envelope header is malformed: {e}"))
+        })?;
+        if header.id != envelope_id {
+            return Err(StoreError::Integrity(
+                "sealed envelope id does not match the policy receipt".into(),
+            ));
+        }
+        if &header.to != to {
+            return Err(StoreError::Integrity(
+                "sealed envelope recipient does not match the outbox destination".into(),
+            ));
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.outbox.insert(
-            envelope_id.clone(),
-            OutboxRecord {
+        guard
+            .outbox
+            .entry(envelope_id.clone())
+            .or_insert_with(|| OutboxRecord {
                 envelope_id,
                 to: to.clone(),
                 sealed: sealed.clone(),
@@ -221,8 +236,7 @@ impl Store for InMemoryStore {
                 attempts: 0,
                 next_retry_at: now,
                 expires_at,
-            },
-        );
+            });
         Ok(())
     }
 
@@ -238,6 +252,10 @@ impl Store for InMemoryStore {
             .outbox
             .get_mut(id)
             .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        // `Acknowledged` is terminal (matches SqliteStore).
+        if rec.state == OutboxState::Acknowledged {
+            return Ok(());
+        }
         rec.state = state;
         rec.attempts = attempts;
         rec.next_retry_at = next_retry_at;
@@ -245,7 +263,15 @@ impl Store for InMemoryStore {
     }
 
     async fn outbox_due(&self, now: Timestamp) -> Result<Vec<OutboxRecord>, StoreError> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for rec in guard.outbox.values_mut() {
+            if matches!(rec.state, OutboxState::Reserved | OutboxState::Sent)
+                && rec.expires_at <= now
+            {
+                rec.state = OutboxState::Failed;
+                rec.next_retry_at = now;
+            }
+        }
         Ok(guard
             .outbox
             .values()
@@ -1021,9 +1047,10 @@ impl FakeDirectory {
 
 // --- FakeEndpoints, FakeRepoReader, FakeAnswerer, FakeWorkerRuntime ---
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct EndpointsState {
     endpoints: Vec<EndpointSummary>,
+    peer_bindings: BTreeMap<Pid, EndpointId>,
     rings: Vec<(EndpointId, Doorbell)>,
     notes: Vec<(EndpointId, QuietNote)>,
     contexts: BTreeMap<EndpointId, SessionContext>,
@@ -1036,6 +1063,22 @@ struct EndpointsState {
         ),
     >,
     next_listener: u64,
+    listener_accept_timeout: Duration,
+}
+
+impl Default for EndpointsState {
+    fn default() -> Self {
+        Self {
+            endpoints: Vec::new(),
+            peer_bindings: BTreeMap::new(),
+            rings: Vec::new(),
+            notes: Vec::new(),
+            contexts: BTreeMap::new(),
+            listeners: BTreeMap::new(),
+            next_listener: 0,
+            listener_accept_timeout: Duration::from_secs(2),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1052,6 +1095,18 @@ impl FakeEndpoints {
                 ..EndpointsState::default()
             })),
         }
+    }
+
+    /// Explicitly binds a peer PID to an endpoint (enabling strict PID-to-endpoint matching).
+    pub fn bind_peer(&self, peer: Pid, endpoint: EndpointId) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.peer_bindings.insert(peer, endpoint);
+    }
+
+    /// Configures the timeout waiting for a listener to accept a doorbell.
+    pub fn set_listener_accept_timeout(&self, timeout: Duration) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.listener_accept_timeout = timeout;
     }
 
     pub fn set_context(&self, endpoint: EndpointId, ctx: SessionContext) {
@@ -1079,9 +1134,25 @@ impl Endpoints for FakeEndpoints {
         guard.endpoints.clone()
     }
 
-    async fn bind_client(&self, _peer: Option<Pid>, _shim: &ShimContext) -> Option<EndpointId> {
+    async fn bind_client(&self, peer: Option<Pid>, shim: &ShimContext) -> Option<EndpointId> {
+        // Missing peer identity must never silently bind an endpoint (matches ConnectorHost).
+        let pid = peer?;
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.endpoints.first().map(|e| e.id.clone())
+        if !guard.peer_bindings.is_empty() {
+            return guard.peer_bindings.get(&pid).cloned();
+        }
+        if let Some(cwd) = shim.cwd.as_deref() {
+            let cwd_path = std::path::Path::new(cwd);
+            if let Some(ep) = guard.endpoints.iter().find(|e| {
+                e.cwd.as_deref() == Some(cwd_path) || e.repo_root.as_deref() == Some(cwd_path)
+            }) {
+                return Some(ep.id.clone());
+            }
+        }
+        if guard.endpoints.len() == 1 {
+            return Some(guard.endpoints[0].id.clone());
+        }
+        None
     }
 
     async fn ring(
@@ -1090,10 +1161,16 @@ impl Endpoints for FakeEndpoints {
         doorbell: Cleared<Doorbell>,
         _mode: RingMode,
     ) -> Result<DeliveryOutcome, ConnectorError> {
-        let listener_tx = {
+        let (listener_tx, wakes_by_itself, accept_timeout) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(summary) = guard.endpoints.iter().find(|e| e.id == *endpoint) else {
+                return Err(ConnectorError::SessionNotFound(endpoint.0.clone()));
+            };
+            let wakes = summary.wakes_by_itself;
+            let timeout = guard.listener_accept_timeout;
             guard.rings.push((endpoint.clone(), doorbell.get().clone()));
-            guard.listeners.remove(endpoint).map(|(_, _, tx)| tx)
+            let tx = guard.listeners.remove(endpoint).map(|(_, _, tx)| tx);
+            (tx, wakes, timeout)
         };
         if let Some(tx) = listener_tx {
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -1105,12 +1182,25 @@ impl Endpoints for FakeEndpoints {
                     }),
                 })
                 .is_ok()
-                && matches!(ack_rx.await, Ok(true))
             {
-                return Ok(DeliveryOutcome::Delivered { native_turn: None });
+                return match tokio::time::timeout(accept_timeout, ack_rx).await {
+                    Ok(Ok(true)) => Ok(DeliveryOutcome::Delivered { native_turn: None }),
+                    Ok(Ok(false)) | Ok(Err(_)) => {
+                        if wakes_by_itself {
+                            Ok(DeliveryOutcome::Delivered { native_turn: None })
+                        } else {
+                            Ok(DeliveryOutcome::Queued)
+                        }
+                    }
+                    Err(_) => Ok(DeliveryOutcome::Uncertain),
+                };
             }
         }
-        Ok(DeliveryOutcome::Delivered { native_turn: None })
+        if wakes_by_itself {
+            Ok(DeliveryOutcome::Delivered { native_turn: None })
+        } else {
+            Ok(DeliveryOutcome::Queued)
+        }
     }
 
     async fn note(
@@ -1366,8 +1456,15 @@ impl IpcListener for FakeIpcListener {
 #[async_trait]
 impl LocalIpc for FakeLocalIpc {
     async fn bind(&self, endpoint: &str) -> Result<Box<dyn IpcListener>, PlatformError> {
-        let (tx, rx) = mpsc::unbounded_channel();
         let mut guard = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(endpoint)
+            && !existing.is_closed()
+        {
+            return Err(PlatformError::Io(format!(
+                "endpoint `{endpoint}` is already bound by an active listener"
+            )));
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
         guard.insert(endpoint.to_string(), tx);
         Ok(Box::new(FakeIpcListener {
             endpoint: endpoint.to_string(),
@@ -1741,5 +1838,272 @@ mod tests {
         let exp = Expectations::headless("test-conformance-sock");
         daemon_platform_conforms(&daemon, &exp).await.unwrap();
         shell_platform_conforms(&shell, &exp).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_local_ipc_rejects_duplicate_live_bind_and_allows_rebind_after_drop() {
+        let ipc = FakeLocalIpc::default();
+        let first = ipc.bind("daemon.sock").await.unwrap();
+        let err = match ipc.bind("daemon.sock").await {
+            Ok(_) => panic!("duplicate bind while live listener exists must fail"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, PlatformError::Io(_)));
+        drop(first);
+        let _second = ipc.bind("daemon.sock").await.unwrap();
+    }
+
+    fn mint_test_doorbell() -> Cleared<Doorbell> {
+        use agentchat_crypto::{DeviceKeys, DeviceSecret, open_envelope, seal_envelope};
+        use agentchat_policy::{InboundContext, InboundVerdict, Limits, build_doorbell, evaluate_inbound};
+        use agentchat_protocol::{
+            AnsweredBy, BodyKind, CipherSuite, EnvelopeBody, KemKeyId, PROTOCOL_VERSION,
+            Provenance, Reply, ThreadId,
+        };
+
+        let entropy = SeededEntropy::new(7);
+        let mut rng = entropy.rng();
+        let sender = DeviceKeys::from_secret(
+            &DeviceSecret::from_bytes([7; 32]),
+            KemKeyId::from_timestamp_and_random(1, [1; 10]),
+            Timestamp(4_000_000_000_000),
+            &mut rng,
+        );
+        let recipient = DeviceKeys::from_secret(
+            &DeviceSecret::from_bytes([8; 32]),
+            KemKeyId::from_timestamp_and_random(1, [2; 10]),
+            Timestamp(4_000_000_000_000),
+            &mut rng,
+        );
+        let from_addr = DeviceAddr {
+            participant: ParticipantId::from_timestamp_and_random(1, [1; 10]),
+            device: DeviceId::from_timestamp_and_random(1, [2; 10]),
+        };
+        let to_addr = DeviceAddr {
+            participant: ParticipantId::from_timestamp_and_random(1, [3; 10]),
+            device: DeviceId::from_timestamp_and_random(1, [4; 10]),
+        };
+        let now = Timestamp(1_800_000_000_000);
+        let header = EnvelopeHeader {
+            v: PROTOCOL_VERSION,
+            id: EnvelopeId::from_timestamp_and_random(1, [5; 10]),
+            from: from_addr.clone(),
+            to: to_addr.clone(),
+            to_kem_key: recipient.public_keys().kem_key_id,
+            grant: GrantId::from_timestamp_and_random(1, [6; 10]),
+            sent_at: now,
+            ttl_s: 600,
+            suite: CipherSuite::X25519ChaCha20,
+        };
+        let body = EnvelopeBody {
+            thread: ThreadId::from_timestamp_and_random(1, [7; 10]),
+            task: TaskId::from_timestamp_and_random(1, [8; 10]),
+            seq: 1,
+            hops: 0,
+            target: None,
+            binding_generation: 1,
+            kind: BodyKind::Reply(Reply {
+                text: "done".to_string(),
+                refs: Vec::new(),
+                provenance: Provenance {
+                    answered_by: AnsweredBy::SharedContext,
+                    mode: None,
+                    as_of: now,
+                    needs_owner: false,
+                    redactions: 0,
+                    binding_generation: 1,
+                    sources: Vec::new(),
+                },
+            }),
+        };
+        let sealed = seal_envelope(
+            &header,
+            &serde_json::to_vec(&body).unwrap(),
+            &sender,
+            &recipient.public_keys(),
+            &mut rng,
+        )
+        .unwrap();
+        let opened = open_envelope(
+            &sealed,
+            &from_addr,
+            &sender.public_keys(),
+            &to_addr,
+            &recipient,
+        )
+        .unwrap();
+        let limits = Limits::default();
+        let ctx = InboundContext {
+            now,
+            limits: &limits,
+            already_seen: false,
+            sender_pinned: true,
+            grant: None,
+            matching_open_ticket: true,
+            owner_paused: false,
+            window_requests: 0,
+            budget_exceeded: false,
+            thread_auto_turns: 0,
+            identical_repeat_count: 0,
+            repo_policy: None,
+            live_confinement_active: false,
+            act_grant: None,
+        };
+        let InboundVerdict::Deliver(delivery) = evaluate_inbound(&opened, &body, &ctx) else {
+            panic!("reply must be delivered");
+        };
+        build_doorbell(&delivery, "Alice", "main").unwrap()
+    }
+
+    #[tokio::test]
+    async fn fake_endpoints_rejects_missing_peer_and_reports_listener_rejection_and_timeout() {
+        let ep = EndpointId("ep-pull".into());
+        let eps = FakeEndpoints::new(vec![EndpointSummary {
+            id: ep.clone(),
+            title: "pull".into(),
+            runs_in: "Test".into(),
+            connector_id: "mcp".into(),
+            wakes_by_itself: false,
+            cwd: None,
+            repo_root: None,
+        }]);
+        eps.set_listener_accept_timeout(Duration::from_millis(40));
+
+        // Missing PID must not silently bind.
+        assert_eq!(eps.bind_client(None, &ShimContext::default()).await, None);
+        assert_eq!(
+            eps.bind_client(Some(Pid(42)), &ShimContext::default()).await,
+            Some(ep.clone())
+        );
+
+        let bell = mint_test_doorbell();
+
+        // Listener explicitly rejects -> Queued (never Delivered).
+        let mut listener = eps
+            .attach_listener(&ep, Some(Pid(42)), ListenerKind::ToolResult)
+            .await
+            .unwrap();
+        let rejector = tokio::spawn(async move {
+            use futures_util::StreamExt;
+            if let Some(ListenerWake::Doorbell { accept, .. }) = listener.wakes.next().await {
+                accept(false);
+            }
+        });
+        let outcome = eps.ring(&ep, bell.clone(), RingMode::IdleOrQueue).await.unwrap();
+        rejector.await.unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Queued);
+
+        // Silent listener times out -> Uncertain (never hangs forever).
+        let _silent = eps
+            .attach_listener(&ep, Some(Pid(42)), ListenerKind::ToolResult)
+            .await
+            .unwrap();
+        let outcome = eps.ring(&ep, bell, RingMode::IdleOrQueue).await.unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Uncertain);
+    }
+
+    #[tokio::test]
+    async fn in_memory_outbox_enforces_header_integrity_idempotency_and_terminal_ack() {
+        use agentchat_policy::{Limits, OutboundContext, OutboundVerdict, evaluate_outbound};
+        use agentchat_protocol::{
+            BodyKind, CipherSuite, EnvelopeBody, Intent, KemKeyId, Request, ThreadId,
+        };
+        use agentchat_scanner::{PathPolicy, Scanner};
+
+        let store = InMemoryStore::new();
+        let env_id = EnvelopeId::from_timestamp_and_random(1, [7; 10]);
+        let to = DeviceAddr {
+            participant: ParticipantId::from_timestamp_and_random(1, [1; 10]),
+            device: DeviceId::from_timestamp_and_random(1, [2; 10]),
+        };
+        let other_to = DeviceAddr {
+            participant: ParticipantId::from_timestamp_and_random(1, [3; 10]),
+            device: DeviceId::from_timestamp_and_random(1, [4; 10]),
+        };
+        let header = EnvelopeHeader {
+            v: 1,
+            id: env_id.clone(),
+            from: other_to.clone(),
+            to: to.clone(),
+            to_kem_key: KemKeyId::from_timestamp_and_random(1, [5; 10]),
+            grant: GrantId::from_timestamp_and_random(1, [6; 10]),
+            sent_at: Timestamp(100),
+            ttl_s: 3_600,
+            suite: CipherSuite::X25519ChaCha20,
+        };
+        let sealed = SealedEnvelope {
+            hdr: B64(serde_json::to_vec(&header).unwrap()),
+            enc: B64(vec![0; 32]),
+            ct: B64(vec![1; 16]),
+            sig: B64(vec![2; 64]),
+        };
+        let body = EnvelopeBody {
+            thread: ThreadId::from_timestamp_and_random(1, [8; 10]),
+            task: TaskId::from_timestamp_and_random(1, [9; 10]),
+            seq: 1,
+            hops: 0,
+            target: None,
+            binding_generation: 0,
+            kind: BodyKind::Request(Request {
+                intent: Intent::Ask,
+                text: "hello".to_string(),
+                refs: Vec::new(),
+                turn_budget: None,
+            }),
+        };
+        let scanner = Scanner::with_default_rules(&[], PathPolicy::default(), [0; 16]).unwrap();
+        let limits = Limits::default();
+        let ctx = OutboundContext {
+            envelope_id: env_id.clone(),
+            now: Timestamp(100),
+            limits: &limits,
+            tainted_turn_active: false,
+            allow_redacted_low: false,
+        };
+        let OutboundVerdict::Send(cleared) = evaluate_outbound(body, &ctx, &scanner) else {
+            panic!("clean outbound message must pass policy");
+        };
+
+        // Recipient mismatch rejected.
+        let err = store
+            .outbox_reserve(
+                cleared.clone(),
+                &other_to,
+                &sealed,
+                Timestamp(100),
+                Timestamp(500),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Integrity(_)));
+
+        // Valid reserve + transition to Sent + duplicate reserve keeps Sent state.
+        store
+            .outbox_reserve(cleared.clone(), &to, &sealed, Timestamp(100), Timestamp(500))
+            .await
+            .unwrap();
+        store
+            .outbox_set(&env_id, OutboxState::Sent, 1, Timestamp(150))
+            .await
+            .unwrap();
+        store
+            .outbox_reserve(cleared, &to, &sealed, Timestamp(160), Timestamp(500))
+            .await
+            .unwrap();
+        let due = store.outbox_due(Timestamp(200)).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].state, OutboxState::Sent);
+        assert_eq!(due[0].attempts, 1);
+
+        // Acknowledged is terminal.
+        store
+            .outbox_set(&env_id, OutboxState::Acknowledged, 1, Timestamp(200))
+            .await
+            .unwrap();
+        store
+            .outbox_set(&env_id, OutboxState::Sent, 2, Timestamp(210))
+            .await
+            .unwrap();
+        assert!(store.outbox_due(Timestamp(300)).await.unwrap().is_empty());
     }
 }

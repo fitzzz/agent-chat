@@ -41,15 +41,20 @@ impl Emitter {
         Self { slot }
     }
 
-    pub fn emit(&self, event: PanelEvent) {
+    pub fn emit(&self, event: PanelEvent) -> bool {
         let sender = self.slot.lock().ok().and_then(|g| g.clone());
         match sender {
-            Some(tx) => {
-                if tx.try_send(event).is_err() {
+            Some(tx) => match tx.try_send(event) {
+                Ok(()) => true,
+                Err(_) => {
                     tracing::warn!("panel event dropped (shell busy or gone)");
+                    false
                 }
+            },
+            None => {
+                tracing::debug!("panel event ignored while stopped");
+                false
             }
-            None => tracing::debug!("panel event ignored while stopped"),
         }
     }
 }
@@ -175,7 +180,11 @@ impl PanelUi {
     }
 
     pub fn emit(&self, event: PanelEvent) {
-        self.emitter.emit(event);
+        let _ = self.emitter.emit(event);
+    }
+
+    pub fn try_emit(&self, event: PanelEvent) -> bool {
+        self.emitter.emit(event)
     }
 
     pub fn card_clicked(self: &Rc<Self>, surface: Surface, hold: &HoldId, button: &CardButton) {
@@ -192,8 +201,9 @@ impl PanelUi {
                     tracing::debug!("choice no longer offered; ignoring click");
                     return;
                 };
-                self.emit(event);
-                self.complete(hold, completion_text(button));
+                if self.try_emit(event) {
+                    self.complete(hold, completion_text(button));
+                }
             }
         }
     }
@@ -202,7 +212,11 @@ impl PanelUi {
         let Some(event) = reply_event(hold, text) else {
             return;
         };
-        self.emit(event);
+        if !self.try_emit(event) {
+            // Keep draft intact and leave reply box open when delivery to shell fails.
+            self.save_draft(hold, text.to_string());
+            return;
+        }
         self.drafts.borrow_mut().remove(hold);
         self.end_reply(surface, hold);
         self.complete(

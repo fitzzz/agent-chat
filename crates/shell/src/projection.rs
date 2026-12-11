@@ -61,11 +61,26 @@ fn token_intent(token: &ActionToken) -> MenuTarget {
     })
 }
 
+/// Builds the tray menu for `view` bound to `generation` so stale clicks from an earlier snapshot
+/// cannot collide with a different hold or session shifted into the same positional slot.
+#[must_use]
+pub fn project_with_gen(
+    view: &TrayView,
+    panel: bool,
+    generation: u64,
+) -> (TrayModel, BTreeMap<String, MenuTarget>) {
+    if panel {
+        minimal(view)
+    } else {
+        full_with_gen(view, generation)
+    }
+}
+
 /// Builds the tray menu for `view`: the minimal fallback menu when the desktop panel is
 /// available, the full menu otherwise.
 #[must_use]
 pub fn project(view: &TrayView, panel: bool) -> (TrayModel, BTreeMap<String, MenuTarget>) {
-    if panel { minimal(view) } else { full(view) }
+    project_with_gen(view, panel, 0)
 }
 
 /// The right-click fallback menu next to the native popover.
@@ -115,6 +130,13 @@ pub fn minimal(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
 /// The full menu used when no desktop panel is available.
 #[must_use]
 pub fn full(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
+    full_with_gen(view, 0)
+}
+
+/// The full menu keyed by snapshot generation and target identity (hold/request/session/token)
+/// so reordered lists never misdirect a stale click.
+#[must_use]
+pub fn full_with_gen(view: &TrayView, generation: u64) -> (TrayModel, BTreeMap<String, MenuTarget>) {
     let mut targets = BTreeMap::new();
     let mut items = vec![TrayMenuItem::Header {
         label: view.headline.clone(),
@@ -122,10 +144,11 @@ pub fn full(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
 
     if !view.waiting.is_empty() {
         items.push(TrayMenuItem::Separator);
-        for (i, card) in view.waiting.iter().take(MAX_MENU_CARDS).enumerate() {
+        for card in view.waiting.iter().take(MAX_MENU_CARDS) {
             let mut sub = Vec::new();
             for (j, choice) in card.choices.iter().enumerate() {
-                let id = format!("card:{i}:choice:{j}");
+                let tok_tag: String = choice.token.0.chars().take(12).collect();
+                let id = format!("g{generation}:hold:{}:choice:{j}:{tok_tag}", card.hold);
                 targets.insert(id.clone(), token_intent(&choice.token));
                 sub.push(TrayMenuItem::Action {
                     id,
@@ -133,7 +156,7 @@ pub fn full(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
                     enabled: true,
                 });
             }
-            let review_id = format!("card:{i}:review");
+            let review_id = format!("g{generation}:hold:{}:review", card.hold);
             targets.insert(
                 review_id.clone(),
                 MenuTarget::Review(Box::new(card.clone())),
@@ -151,9 +174,17 @@ pub fn full(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
         }
     }
 
-    for (i, request) in view.setting_requests.iter().enumerate() {
-        let accept = format!("setting:{i}:accept");
-        let decline = format!("setting:{i}:decline");
+    for request in &view.setting_requests {
+        let accept_tag: String = request.accept_token.0.chars().take(12).collect();
+        let decline_tag: String = request.decline_token.0.chars().take(12).collect();
+        let accept = format!(
+            "g{generation}:setting:{}:accept:{accept_tag}",
+            request.request_id
+        );
+        let decline = format!(
+            "g{generation}:setting:{}:decline:{decline_tag}",
+            request.request_id
+        );
         targets.insert(accept.clone(), token_intent(&request.accept_token));
         targets.insert(decline.clone(), token_intent(&request.decline_token));
         items.push(TrayMenuItem::Submenu {
@@ -180,10 +211,10 @@ pub fn full(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
         .collect();
     if !shared.is_empty() {
         let mut sessions = Vec::new();
-        for (i, (row, state)) in shared.iter().enumerate() {
+        for (row, state) in &shared {
             let mut sub = Vec::new();
             for (m, mode) in copy::ANSWERING_MODES.iter().enumerate() {
-                let id = format!("session:{i}:mode:{m}");
+                let id = format!("g{generation}:session:{}:mode:{m}", state.session);
                 targets.insert(
                     id.clone(),
                     MenuTarget::Dispatch(ViewIntent::SetAnsweringMode {
@@ -198,7 +229,7 @@ pub fn full(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
                     enabled: state.mode != *mode,
                 });
             }
-            let stop = format!("session:{i}:stop");
+            let stop = format!("g{generation}:session:{}:stop", state.session);
             targets.insert(
                 stop.clone(),
                 MenuTarget::Dispatch(ViewIntent::StopSharing {
@@ -224,7 +255,8 @@ pub fn full(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
 
     items.push(TrayMenuItem::Separator);
     for (i, action) in view.actions.iter().enumerate() {
-        let id = format!("action:{i}");
+        let tok_tag: String = action.token.0.chars().take(12).collect();
+        let id = format!("g{generation}:action:{i}:{tok_tag}");
         targets.insert(id.clone(), token_intent(&action.token));
         items.push(TrayMenuItem::Action {
             id,

@@ -71,7 +71,7 @@ fn map_err(e: DoorError) -> ConnectorError {
         DoorError::Rejected { code, message } => {
             ConnectorError::Unavailable(format!("claude refused ({code}): {message}"))
         }
-        DoorError::Timeout => ConnectorError::Timeout,
+        DoorError::Timeout | DoorError::Uncertain(_) => ConnectorError::Timeout,
         DoorError::Unreachable(m) => ConnectorError::Unavailable(m),
         DoorError::Drift(m) => ConnectorError::Drift(m),
     }
@@ -282,7 +282,7 @@ impl ClaudeCodeConnector {
                 },
                 _ => DeliveryOutcome::Uncertain,
             }),
-            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+            Err(DoorError::Timeout | DoorError::Uncertain(_)) => Ok(DeliveryOutcome::Uncertain),
             Err(e) => Err(map_err(e)),
         }
     }
@@ -358,7 +358,7 @@ impl Connector for ClaudeCodeConnector {
             if let Some(s) = &socket {
                 metadata.insert("inbox_socket".to_string(), json!(s));
             }
-            if socket.is_none() {
+            if socket.is_none() || (self.daemon_hold() && state == SessionState::Unknown) {
                 metadata.insert("wake_suppressed".to_string(), json!(true));
             }
             let info = self.env.processes.info(process.pid);

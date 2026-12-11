@@ -21,7 +21,7 @@ use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use agentchat_connector_api::{
@@ -97,12 +97,11 @@ pub const DESCRIPTOR_CEILING: [Capability; 5] = [
 ];
 
 /// Doors a declarative descriptor connector may use.
-pub const DESCRIPTOR_DOORS: [DoorKind; 5] = [
+pub const DESCRIPTOR_DOORS: [DoorKind; 4] = [
     DoorKind::Cli,
     DoorKind::HostRpc,
     DoorKind::HttpApi,
     DoorKind::Hooks,
-    DoorKind::McpPull,
 ];
 
 /// Wall-clock `ports::Clock` adapter (the only ambient time read in this crate).
@@ -132,11 +131,20 @@ enum Origin {
     },
 }
 
+fn manifest_single_writer(m: &ConnectorManifest) -> bool {
+    m.params
+        .get("single_writer")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 struct Slot {
     id: String,
     origin: Origin,
     /// Last accepted manifest (compiled default or a verified signed update).
     base: ConnectorManifest,
+    /// Immutable factory constraint: a single-writer host can never be weakened by a manifest update.
+    single_writer: bool,
     ceiling: BTreeSet<Capability>,
     doors: BTreeSet<DoorKind>,
     instance: Arc<dyn Connector>,
@@ -155,19 +163,21 @@ impl Slot {
     }
 
     fn single_writer(&self) -> bool {
-        self.base
-            .params
-            .get("single_writer")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
+        self.single_writer
+    }
+
+    fn has_effective_capability(&self, os: Os, cap: Capability) -> bool {
+        !self.step_down.disable_connector
+            && self.ceiling.contains(&cap)
+            && self
+                .effective_manifest(os)
+                .rungs
+                .iter()
+                .any(|r| r.capabilities.contains(&cap))
     }
 
     fn can_wake(&self, os: Os) -> bool {
-        !self.step_down.disable_connector
-            && self.effective_manifest(os).rungs.iter().any(|r| {
-                r.capabilities.contains(&Capability::WakeIdle)
-                    && self.ceiling.contains(&Capability::WakeIdle)
-            })
+        self.has_effective_capability(os, Capability::WakeIdle)
     }
 }
 
@@ -267,7 +277,8 @@ pub struct ConnectorHost {
     listener_accept_timeout: Duration,
     slots: Arc<RwLock<Vec<Slot>>>,
     graph: Arc<RwLock<SessionGraph>>,
-    ring_locks: Arc<Mutex<BTreeMap<EndpointId, Arc<tokio::sync::Mutex<()>>>>>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    ring_locks: Arc<Mutex<BTreeMap<EndpointId, Weak<tokio::sync::Mutex<()>>>>>,
     feed: Mutex<FeedState>,
     feed_apply_lock: tokio::sync::Mutex<()>,
     changes: broadcast::Sender<EndpointId>,
@@ -348,6 +359,7 @@ impl ConnectorHost {
             id: MCP_CONNECTOR_ID.to_string(),
             doors: manifest::door_ceiling(&mcp_base),
             ceiling: mcp.capability_ceiling(),
+            single_writer: false,
             origin: Origin::BuiltinMcp,
             base: mcp_base,
             instance: Arc::clone(&mcp) as Arc<dyn Connector>,
@@ -382,10 +394,12 @@ impl ConnectorHost {
             match factory.create(effective, env.clone()) {
                 Ok(instance) => {
                     let ceiling = instance.capability_ceiling();
+                    let single_writer = manifest_single_writer(&base);
                     slots.push(Slot {
                         id: base.id.clone(),
                         doors: manifest::door_ceiling(&base),
                         origin: Origin::Factory(factory),
+                        single_writer,
                         base,
                         ceiling,
                         instance,
@@ -409,6 +423,7 @@ impl ConnectorHost {
             listener_accept_timeout: Duration::from_millis(limits.listener_accept_timeout_ms),
             slots: Arc::new(RwLock::new(slots)),
             graph: Arc::new(RwLock::new(SessionGraph::default())),
+            refresh_lock: tokio::sync::Mutex::new(()),
             ring_locks: Arc::new(Mutex::new(BTreeMap::new())),
             feed: Mutex::new(FeedState {
                 last_sequence: persisted.last_sequence,
@@ -511,7 +526,10 @@ impl ConnectorHost {
     ) -> Result<Arc<dyn Connector>, ConnectorError> {
         match &slot.origin {
             Origin::Factory(f) => f.create(manifest, self.env.clone()),
-            Origin::BuiltinMcp => Ok(Arc::clone(&self.mcp) as Arc<dyn Connector>),
+            Origin::BuiltinMcp => {
+                self.mcp.sync_effective_rungs(&manifest);
+                Ok(Arc::clone(&self.mcp) as Arc<dyn Connector>)
+            }
             Origin::Plugin {
                 trust,
                 staged_program,
@@ -525,19 +543,20 @@ impl ConnectorHost {
         }
     }
 
-    /// Probes every connector, recording the harness version used for compat matching.
+    /// Probes every connector, updating the live harness version and recomputing active compat
+    /// step-downs if an installed harness was upgraded or downgraded.
     pub async fn probe_all(&self) -> Vec<ProbeReport> {
+        let _guard = self.feed_apply_lock.lock().await;
         let targets: Vec<(String, Arc<dyn Connector>)> = read(&self.slots)
             .iter()
             .map(|s| (s.id.clone(), s.instance.clone()))
             .collect();
         let mut reports = Vec::new();
+        let mut changed_versions: Vec<(String, Option<String>)> = Vec::new();
         for (id, inst) in targets {
             match inst.probe().await {
                 Ok(report) => {
-                    if let Some(slot) = write(&self.slots).iter_mut().find(|s| s.id == id) {
-                        slot.harness_version.clone_from(&report.harness_version);
-                    }
+                    changed_versions.push((id, report.harness_version.clone()));
                     reports.push(report);
                 }
                 Err(e) => reports.push(ProbeReport {
@@ -552,11 +571,76 @@ impl ConnectorHost {
                 }),
             }
         }
+        let entries = lock(&self.feed).entries.clone();
+        let os = self.env.platform.os;
+        let mut state_changed = false;
+        let mut persisted_updates: Vec<(String, Option<String>, StepDown)> = Vec::new();
+        {
+            let mut slots = write(&self.slots);
+            for (id, new_ver) in changed_versions {
+                let Some(slot) = slots.iter_mut().find(|s| s.id == id) else {
+                    continue;
+                };
+                let ver_changed = slot.harness_version != new_ver;
+                slot.harness_version = new_ver.clone();
+                if !entries.is_empty() || ver_changed {
+                    let recomputed =
+                        compat::step_down_for(&entries, &slot.id, new_ver.as_deref(), os);
+                    if recomputed != slot.step_down {
+                        slot.step_down = recomputed;
+                        let effective = slot.effective_manifest(os);
+                        match self.instantiate(slot, effective) {
+                            Ok(inst) => slot.instance = inst,
+                            Err(e) => {
+                                tracing::warn!(connector = %slot.id, error = %e, "probe step-down rebuild failed; disabling connector");
+                                slot.step_down.disable_connector = true;
+                            }
+                        }
+                        state_changed = true;
+                    }
+                    if ver_changed || state_changed {
+                        persisted_updates.push((slot.id.clone(), new_ver, slot.step_down.clone()));
+                    }
+                }
+            }
+        }
+        if !persisted_updates.is_empty() {
+            let persisted = {
+                let mut feed = lock(&self.feed);
+                for (id, ver, step) in persisted_updates {
+                    match ver {
+                        Some(v) => {
+                            feed.harness_versions.insert(id.clone(), v);
+                        }
+                        None => {
+                            feed.harness_versions.remove(&id);
+                        }
+                    }
+                    if step == StepDown::default() {
+                        feed.step_downs.remove(&id);
+                    } else {
+                        feed.step_downs.insert(id, step);
+                    }
+                }
+                PersistedCompatFeed {
+                    schema: COMPAT_FEED_STATE_SCHEMA,
+                    last_sequence: feed.last_sequence,
+                    entries: feed.entries.clone(),
+                    step_downs: feed.step_downs.clone(),
+                    harness_versions: feed.harness_versions.clone(),
+                }
+            };
+            let _ = save_persisted_compat_feed(&self.env.state_dir, &persisted);
+            self.retire_disabled_listeners();
+        }
         reports
     }
 
     /// Re-discovers every enabled connector and rebuilds the deduplicated `SessionGraph`.
+    /// Serialized so overlapping `list()` and `bind_client()` calls cannot publish an older
+    /// discovery snapshot over a newer binding.
     pub async fn refresh(&self) -> Vec<EndpointSummary> {
+        let _refresh_guard = self.refresh_lock.lock().await;
         struct Target {
             id: String,
             name: String,
@@ -628,12 +712,40 @@ impl ConnectorHost {
         summaries
     }
 
+    fn listener_wake_allowed(&self, ep: &GraphEndpoint) -> bool {
+        if ep.single_writer {
+            return false;
+        }
+        match self.listeners.parked_kind(&ep.id) {
+            Some(kind) => self.mcp_rung_enabled(kind),
+            None => {
+                !self.is_disabled(MCP_CONNECTOR_ID)
+                    && self.listeners.is_active(&ep.id)
+                    && (self.mcp_rung_enabled(ListenerKind::ToolResult)
+                        || self.mcp_rung_enabled(ListenerKind::Channel))
+            }
+        }
+    }
+
+    fn retire_disabled_listeners(&self) {
+        let tool_ok = self.mcp_rung_enabled(ListenerKind::ToolResult);
+        let chan_ok = self.mcp_rung_enabled(ListenerKind::Channel);
+        self.listeners.retire_where(
+            |kind| match kind {
+                ListenerKind::ToolResult => !tool_ok,
+                ListenerKind::Channel => !chan_ok,
+                ListenerKind::HookRewake => false,
+            },
+            self.change_emitter(),
+        );
+    }
+
     fn summaries_of(&self, graph: &SessionGraph) -> Vec<EndpointSummary> {
         graph
             .endpoints()
             .map(|ep| {
                 let mut summary = ep.summary();
-                summary.wakes_by_itself = ep.native_can_wake || self.listeners.is_active(&ep.id);
+                summary.wakes_by_itself = ep.native_can_wake || self.listener_wake_allowed(ep);
                 summary
             })
             .collect()
@@ -663,12 +775,7 @@ impl ConnectorHost {
     }
 
     fn ring_lock_for(&self, endpoint: &EndpointId) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = lock(&self.ring_locks);
-        Arc::clone(
-            locks
-                .entry(endpoint.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
+        acquire_weak_ring_lock(&self.ring_locks, endpoint)
     }
 
     fn change_emitter(&self) -> Arc<dyn Fn(EndpointId) + Send + Sync> {
@@ -718,14 +825,14 @@ impl ConnectorHost {
                 ConnectorError::InvalidManifest(format!("compat feed rejected: {e}"))
             })?;
         }
-        // Learn harness versions where unknown (needed for precise range matching).
-        let unknown: Vec<(String, Arc<dyn Connector>)> = read(&self.slots)
+        // Re-probe installed harness versions so binary upgrades/downgrades are reflected before
+        // evaluating version-scoped compat entries.
+        let targets: Vec<(String, Arc<dyn Connector>)> = read(&self.slots)
             .iter()
-            .filter(|s| s.harness_version.is_none())
             .map(|s| (s.id.clone(), s.instance.clone()))
             .collect();
         let mut learned = BTreeMap::new();
-        for (id, inst) in unknown {
+        for (id, inst) in targets {
             if let Ok(report) = inst.probe().await
                 && let Some(v) = report.harness_version
             {
@@ -749,10 +856,10 @@ impl ConnectorHost {
             slots
                 .iter()
                 .map(|slot| {
-                    let version = slot
-                        .harness_version
-                        .clone()
-                        .or_else(|| learned.get(&slot.id).cloned());
+                    let version = learned
+                        .get(&slot.id)
+                        .cloned()
+                        .or_else(|| slot.harness_version.clone());
                     let step = compat::step_down_for(
                         &feed.entries,
                         &slot.id,
@@ -812,18 +919,21 @@ impl ConnectorHost {
             state.step_downs = persisted.step_downs;
             state.harness_versions = persisted.harness_versions;
         }
+        self.retire_disabled_listeners();
         self.refresh().await;
         Ok(())
     }
 
-    /// Channel 2: verifies, ceiling-checks, swaps in, probes, and auto-rolls-back a signed
-    /// manifest update.
+    /// Channel 2: verifies, ceiling-checks, probes a detached candidate, and atomically swaps in
+    /// a signed manifest update (serialized with compat feed updates so rollbacks never clobber
+    /// concurrent updates or expose unprobed instances).
     pub async fn apply_manifest_update(
         &self,
         bundle: &ManifestBundle,
     ) -> Result<ManifestOutcome, ConnectorError> {
+        let _guard = self.feed_apply_lock.lock().await;
         let candidate = manifest::verify_bundle(bundle, &self.feed_keys)?;
-        let (previous_base, previous_instance, harness_version) = {
+        let (previous_instance, cached_version) = {
             let slots = read(&self.slots);
             let slot = slots.iter().find(|s| s.id == candidate.id).ok_or_else(|| {
                 ConnectorError::InvalidManifest(format!("unknown connector `{}`", candidate.id))
@@ -834,26 +944,26 @@ impl ConnectorHost {
                     "runtime/role changes require local human trust (channel 3)".to_string(),
                 ));
             }
+            if slot.single_writer && !manifest_single_writer(&candidate) {
+                return Err(ConnectorError::CeilingExceeded(
+                    "manifest update cannot remove host single_writer constraint".to_string(),
+                ));
+            }
             if candidate.version <= slot.base.version {
                 return Err(ConnectorError::InvalidManifest(format!(
                     "manifest version {} does not advance past {}",
                     candidate.version, slot.base.version
                 )));
             }
-            (
-                slot.base.clone(),
-                slot.instance.clone(),
-                slot.harness_version.clone(),
-            )
+            (slot.instance.clone(), slot.harness_version.clone())
         };
-        let harness_version = match harness_version {
-            Some(v) => Some(v),
-            None => previous_instance
-                .probe()
-                .await
-                .ok()
-                .and_then(|r| r.harness_version),
-        };
+        // Re-probe the installed harness so attestations are checked against the live version.
+        let harness_version = previous_instance
+            .probe()
+            .await
+            .ok()
+            .and_then(|r| r.harness_version)
+            .or(cached_version);
         manifest::check_attestations(
             &candidate,
             &bundle.attestations,
@@ -861,32 +971,49 @@ impl ConnectorHost {
             self.env.platform.os,
         )?;
 
-        // Swap in.
-        let new_instance = {
-            let mut slots = write(&self.slots);
-            let Some(slot) = slots.iter_mut().find(|s| s.id == candidate.id) else {
+        // Build a detached candidate instance under current step-down policy before publishing.
+        let os = self.env.platform.os;
+        let detached_instance = {
+            let slots = read(&self.slots);
+            let Some(slot) = slots.iter().find(|s| s.id == candidate.id) else {
                 return Err(ConnectorError::InvalidManifest(
                     "connector vanished".to_string(),
                 ));
             };
-            slot.base = candidate.clone();
-            let effective = slot.effective_manifest(self.env.platform.os);
-            let inst = match self.instantiate(slot, effective) {
+            let mut effective = candidate.clone();
+            effective.rungs.retain(|r| {
+                !slot.step_down.disabled_rungs.contains(&r.id)
+                    && (r.supported_oses.is_empty() || r.supported_oses.contains(&os))
+            });
+            match self.instantiate(slot, effective) {
                 Ok(i) => i,
                 Err(e) => {
-                    slot.base = previous_base;
                     return Ok(ManifestOutcome::RolledBack {
                         reason: format!("create failed: {e}"),
                     });
                 }
-            };
-            slot.instance = inst.clone();
-            inst
+            }
         };
-        // Post-apply probe; roll back automatically on failure.
-        let probe = new_instance.probe().await;
+
+        // Probe the detached candidate BEFORE making it visible to live discovery/dispatch.
+        let probe = detached_instance.probe().await;
         let healthy = matches!(&probe, Ok(r) if r.available);
         if healthy {
+            let probed_ver = probe.ok().and_then(|r| r.harness_version).or(harness_version);
+            {
+                let mut slots = write(&self.slots);
+                let Some(slot) = slots.iter_mut().find(|s| s.id == candidate.id) else {
+                    return Err(ConnectorError::InvalidManifest(
+                        "connector vanished".to_string(),
+                    ));
+                };
+                slot.base = candidate.clone();
+                slot.instance = detached_instance;
+                if probed_ver.is_some() {
+                    slot.harness_version = probed_ver;
+                }
+            }
+            self.refresh().await;
             Ok(ManifestOutcome::Applied {
                 version: candidate.version,
             })
@@ -902,11 +1029,6 @@ impl ConnectorHost {
                 ),
                 Err(e) => format!("post-apply probe failed: {e}"),
             };
-            let mut slots = write(&self.slots);
-            if let Some(slot) = slots.iter_mut().find(|s| s.id == candidate.id) {
-                slot.base = previous_base;
-                slot.instance = previous_instance;
-            }
             Ok(ManifestOutcome::RolledBack { reason })
         }
     }
@@ -974,10 +1096,12 @@ impl ConnectorHost {
             staged_program.clone(),
             trust.exe_fingerprint,
         )?);
+        let single_writer = manifest_single_writer(&m);
         slots.push(Slot {
             id: m.id.clone(),
             doors: manifest::door_ceiling(&m),
             ceiling: instance.capability_ceiling(),
+            single_writer,
             origin: Origin::Plugin {
                 trust,
                 staged_program,
@@ -1019,10 +1143,12 @@ impl ConnectorHost {
                 m.id
             )));
         }
+        let single_writer = manifest_single_writer(&m);
         slots.push(Slot {
             id: m.id.clone(),
             doors: manifest::door_ceiling(&m),
             ceiling,
+            single_writer,
             origin: Origin::Factory(factory),
             base: m,
             instance,
@@ -1041,16 +1167,11 @@ impl ConnectorHost {
         // Step 0 — Single-Writer Orchestrator (Paseo, T3 Code): owns ALL writes; live MCP
         // listener is suppressed. Dispatch strictly to `[host]`.
         if ep.single_writer {
-            return ring_from_step2(&self.slots, ep, doorbell, mode).await;
+            return ring_from_step2(&self.slots, &self.mcp, ep, doorbell, mode).await;
         }
 
         // Step 1 — Live MCP Listener (Rung 0: `mcp-live-listen` / `mcp-live-channel`).
-        let listener_allowed = match self.listeners.parked_kind(&ep.id) {
-            Some(kind) => self.mcp_rung_enabled(kind),
-            // If `Waking`, allow coalescing when built-in `mcp` connector is not disabled.
-            None => !self.is_disabled(MCP_CONNECTOR_ID) && self.listeners.is_active(&ep.id),
-        };
-        if listener_allowed {
+        if self.listener_wake_allowed(ep) {
             // Check enclosing host guard ONLY for `SessionState::Blocked` (active permission
             // prompt). Do NOT refuse on `HumanDrafting` because MCP delivery never writes PTY stdin.
             if let Some(guard) = &ep.guard
@@ -1065,32 +1186,39 @@ impl ConnectorHost {
                 };
             }
             let slots_ref = Arc::clone(&self.slots);
+            let mcp_ref = Arc::clone(&self.mcp);
             let graph_ref = Arc::clone(&self.graph);
+            let listeners_ref = Arc::clone(&self.listeners);
             let ring_locks_ref = Arc::clone(&self.ring_locks);
-            let on_grace_expire = move |ep_id: EndpointId, retained_bell: Cleared<Doorbell>| {
-                tokio::spawn(async move {
-                    let ep_lock = {
-                        let mut locks = lock(&ring_locks_ref);
-                        Arc::clone(
-                            locks
-                                .entry(ep_id.clone())
-                                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-                        )
-                    };
-                    let _guard = ep_lock.lock().await;
-                    let current = read(&graph_ref).get(&ep_id).cloned();
-                    if let Some(ep) = current {
-                        let _ =
-                            ring_from_step2(&slots_ref, &ep, &retained_bell, RingMode::IdleOrQueue)
-                                .await;
-                    }
-                });
-            };
+            let on_grace_expire =
+                move |ep_id: EndpointId,
+                      retained_bell: Cleared<Doorbell>,
+                      retained_mode: RingMode| {
+                    tokio::spawn(async move {
+                        let ep_lock = acquire_weak_ring_lock(&ring_locks_ref, &ep_id);
+                        let _guard = ep_lock.lock().await;
+                        if listeners_ref.is_active(&ep_id) {
+                            return;
+                        }
+                        let current = read(&graph_ref).get(&ep_id).cloned();
+                        if let Some(ep) = current {
+                            let _ = ring_from_step2(
+                                &slots_ref,
+                                &mcp_ref,
+                                &ep,
+                                &retained_bell,
+                                retained_mode,
+                            )
+                            .await;
+                        }
+                    });
+                };
             match self
                 .listeners
                 .offer(
                     &ep.id,
                     doorbell.clone(),
+                    mode,
                     self.listener_accept_timeout,
                     self.change_emitter(),
                     on_grace_expire,
@@ -1105,8 +1233,22 @@ impl ConnectorHost {
         }
 
         // Steps 2–5 — Enclosing host guard -> Native agent door -> Host door -> Honest pull floor.
-        ring_from_step2(&self.slots, ep, doorbell, mode).await
+        ring_from_step2(&self.slots, &self.mcp, ep, doorbell, mode).await
     }
+}
+
+fn acquire_weak_ring_lock(
+    locks: &Mutex<BTreeMap<EndpointId, Weak<tokio::sync::Mutex<()>>>>,
+    endpoint: &EndpointId,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = lock(locks);
+    if let Some(existing) = map.get(endpoint).and_then(Weak::upgrade) {
+        return existing;
+    }
+    map.retain(|_, w| w.strong_count() > 0);
+    let created = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(endpoint.clone(), Arc::downgrade(&created));
+    created
 }
 
 fn slot_instance(slots: &RwLock<Vec<Slot>>, id: &str) -> Option<Arc<dyn Connector>> {
@@ -1118,6 +1260,7 @@ fn slot_instance(slots: &RwLock<Vec<Slot>>, id: &str) -> Option<Arc<dyn Connecto
 
 async fn ring_from_step2(
     slots: &RwLock<Vec<Slot>>,
+    mcp: &McpSessionConnector,
     ep: &GraphEndpoint,
     doorbell: &Cleared<Doorbell>,
     mode: RingMode,
@@ -1187,10 +1330,18 @@ async fn ring_from_step2(
             }
         }
     }
-    // Step 5 — Honest MCP pull floor: the agent reads `inbox` on its next turn.
-    match (mode, last_refusal) {
-        (RingMode::IdleOnly, Some(refused)) => refused,
-        _ => DeliveryOutcome::Queued,
+    // Step 5 — Honest MCP pull floor: the agent reads `inbox` on its next turn (when enabled).
+    let pull_enabled = !read(slots)
+        .iter()
+        .any(|s| s.id == MCP_CONNECTOR_ID && s.step_down.disable_connector)
+        && mcp.pull_enabled();
+    match (mode, last_refusal, pull_enabled) {
+        (RingMode::IdleOnly, Some(refused), _) => refused,
+        (_, _, true) => DeliveryOutcome::Queued,
+        (_, Some(refused), false) => refused,
+        (_, None, false) => DeliveryOutcome::Refused {
+            state: SessionState::Unknown,
+        },
     }
 }
 
@@ -1285,23 +1436,36 @@ impl Endpoints for ConnectorHost {
                     .ok_or_else(|| ConnectorError::SessionNotFound(endpoint.0.clone()))?
             }
         };
+        let os = self.env.platform.os;
+        let mut last_err: Option<ConnectorError> = None;
         for member in &ep.note_order {
-            let Some(inst) = self.instance(&member.connector_id) else {
+            let (inst, has_cap) = {
+                let slots = read(&self.slots);
+                match slots
+                    .iter()
+                    .find(|s| s.id == member.connector_id && !s.step_down.disable_connector)
+                {
+                    Some(slot) => (
+                        Some(slot.instance.clone()),
+                        slot.has_effective_capability(os, Capability::NoteNoWake),
+                    ),
+                    None => (None, false),
+                }
+            };
+            let Some(inst) = inst else {
                 continue;
             };
-            if !inst
-                .manifest()
-                .max_capabilities
-                .contains(&Capability::NoteNoWake)
-            {
+            if !has_cap {
                 continue;
             }
-            if let Ok(outcome) = inst.note(&member.native_id, note.clone()).await {
-                return Ok(outcome);
+            match inst.note(&member.native_id, note.clone()).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(e) => last_err = Some(e),
             }
         }
-        // Inbox digest floor (never wakes).
-        Ok(DeliveryOutcome::Queued)
+        Err(last_err.unwrap_or_else(|| {
+            ConnectorError::Unavailable("no connector supports NoteNoWake".to_string())
+        }))
     }
 
     async fn context(
@@ -1320,12 +1484,29 @@ impl Endpoints for ConnectorHost {
                     .ok_or_else(|| ConnectorError::SessionNotFound(endpoint.0.clone()))?
             }
         };
+        let os = self.env.platform.os;
         let mut last =
             ConnectorError::Unavailable("no connector exposes read-only context".to_string());
         for member in &ep.context_order {
-            let Some(inst) = self.instance(&member.connector_id) else {
+            let (inst, has_cap) = {
+                let slots = read(&self.slots);
+                match slots
+                    .iter()
+                    .find(|s| s.id == member.connector_id && !s.step_down.disable_connector)
+                {
+                    Some(slot) => (
+                        Some(slot.instance.clone()),
+                        slot.has_effective_capability(os, Capability::ReadContext),
+                    ),
+                    None => (None, false),
+                }
+            };
+            let Some(inst) = inst else {
                 continue;
             };
+            if !has_cap {
+                continue;
+            }
             match inst.context(&member.native_id, max_bytes).await {
                 Ok(ctx) => return Ok(ctx),
                 Err(e) => last = e,
@@ -1407,8 +1588,8 @@ impl Endpoints for ConnectorHost {
             }
         };
         match ep {
-            Some(ep) if ep.single_writer || ep.native_can_wake => WakePath::Native,
-            Some(ep) if self.listeners.is_active(&ep.id) => WakePath::Listening,
+            Some(ep) if ep.native_can_wake => WakePath::Native,
+            Some(ep) if self.listener_wake_allowed(&ep) => WakePath::Listening,
             _ => WakePath::NextTurn,
         }
     }

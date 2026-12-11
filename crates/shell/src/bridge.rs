@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agentchat_ipc_contract::ViewDispatchParams;
@@ -27,6 +28,14 @@ use tokio_util::codec::{BytesCodec, FramedRead};
 use tokio_util::sync::CancellationToken;
 
 use crate::ShellError;
+
+/// Latest snapshot per screen plus a monotonically increasing connection generation so SSE
+/// clients still receive fresh snapshots if the daemon restarts and resets `rev` to `1`.
+#[derive(Clone, Debug, Default)]
+pub struct BridgeFeed {
+    pub generation: u64,
+    pub screens: Snapshots,
+}
 
 /// Latest snapshot per screen.
 pub type Snapshots = BTreeMap<String, ViewSnapshot>;
@@ -68,7 +77,8 @@ pub fn screen_of(snapshot: &ViewSnapshot) -> Screen {
 struct BridgeState {
     token: Arc<String>,
     hosts: Arc<[String; 2]>,
-    snapshots: watch::Receiver<Snapshots>,
+    snapshots: watch::Receiver<BridgeFeed>,
+    online: Arc<AtomicBool>,
     intents: mpsc::Sender<ViewIntent>,
     shutdown: CancellationToken,
 }
@@ -169,7 +179,7 @@ async fn snapshot(
     if let Err(code) = authorize(&state, &headers) {
         return code.into_response();
     }
-    let found = state.snapshots.borrow().get(&screen).cloned();
+    let found = state.snapshots.borrow().screens.get(&screen).cloned();
     match found {
         Some(s) => axum::Json(s).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -183,6 +193,9 @@ async fn dispatch(
 ) -> Response {
     if let Err(code) = authorize(&state, &headers) {
         return code.into_response();
+    }
+    if !state.online.load(Ordering::Acquire) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let Ok(params) = serde_json::from_slice::<ViewDispatchParams>(&body) else {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
@@ -201,13 +214,14 @@ async fn events(State(state): State<BridgeState>, headers: HeaderMap) -> Respons
     let mut updates = state.snapshots.clone();
     let shutdown = state.shutdown.clone();
     tokio::spawn(async move {
-        let mut sent: BTreeMap<String, u64> = BTreeMap::new();
+        let mut sent: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         let mut keepalive = tokio::time::interval(KEEPALIVE);
         keepalive.tick().await;
         loop {
             let current = updates.borrow_and_update().clone();
-            for (screen, snap) in &current {
-                if sent.get(screen) == Some(&snap.rev) {
+            let generation = current.generation;
+            for (screen, snap) in &current.screens {
+                if sent.get(screen) == Some(&(generation, snap.rev)) {
                     continue;
                 }
                 let Ok(json) = serde_json::to_string(snap) else {
@@ -217,7 +231,7 @@ async fn events(State(state): State<BridgeState>, headers: HeaderMap) -> Respons
                 if tx.write_all(frame.as_bytes()).await.is_err() {
                     return;
                 }
-                sent.insert(screen.clone(), snap.rev);
+                sent.insert(screen.clone(), (generation, snap.rev));
             }
             tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -243,7 +257,8 @@ async fn events(State(state): State<BridgeState>, headers: HeaderMap) -> Respons
 /// The loopback listener cannot be bound.
 pub async fn start_bridge(
     token: &[u8; 32],
-    snapshots: watch::Receiver<Snapshots>,
+    snapshots: watch::Receiver<BridgeFeed>,
+    online: Arc<AtomicBool>,
     intents: mpsc::Sender<ViewIntent>,
     shutdown: CancellationToken,
 ) -> Result<(BridgeInfo, tokio::task::JoinHandle<()>), ShellError> {
@@ -259,6 +274,7 @@ pub async fn start_bridge(
         token: Arc::new(token_hex.clone()),
         hosts: Arc::new([format!("127.0.0.1:{port}"), format!("localhost:{port}")]),
         snapshots,
+        online,
         intents,
         shutdown: shutdown.clone(),
     };

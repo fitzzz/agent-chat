@@ -29,6 +29,10 @@ pub const META_SHARED_PARENT_STARTED_AT_MS: &str = "shared_parent_started_at_ms"
 /// Metadata key carrying a native thread identifier (used to disambiguate multiple sessions
 /// sharing one kernel-attested `shared_parent_process`).
 pub const META_THREAD_ID: &str = "thread_id";
+/// Metadata key a host connector sets when `DetectedSession.process` is a shared daemon PID
+/// (such as `paseo.pid`) rather than a per-session process. Ancestry alone cannot bind an
+/// agent to one row of a shared-daemon host; an exact verified marker is required.
+pub const META_SHARED_DAEMON_PID: &str = "shared_daemon_pid";
 
 /// One session reported by one connector, plus the static facts the graph needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,27 +257,64 @@ fn match_host(
             }
         }
     }
-    // 2. Host reports this exact pid as its foreground program.
-    if let Some(index) = hosts
+    // 2. Host reports this exact pid as its foreground program (must be unique).
+    let fg_matches: Vec<usize> = hosts
         .iter()
-        .position(|h| meta_u64(&h.session, META_FOREGROUND_PID) == Some(u64::from(process.pid.0)))
-    {
-        return Some(HostMatch { index, distance: 0 });
+        .enumerate()
+        .filter(|(_, h)| meta_u64(&h.session, META_FOREGROUND_PID) == Some(u64::from(process.pid.0)))
+        .map(|(i, _)| i)
+        .collect();
+    if fg_matches.len() == 1 {
+        return Some(HostMatch {
+            index: fg_matches[0],
+            distance: 0,
+        });
     }
     // 3. Process-tree ancestry walk (closest enclosing host wins, PID reuse checked).
+    //    Shared daemon anchors (e.g. `paseo.pid`) or multiple hosts sharing the same PID
+    //    cannot disambiguate rows by ancestry alone — require Step 1's verified marker.
     for (depth, ancestor) in ancestry.iter().enumerate().skip(1) {
-        if let Some(index) = hosts.iter().position(|h| {
-            h.session.process.is_some_and(|hp| {
-                hp.pid == ancestor.pid && hp.started_at_ms == ancestor.started_at_ms
+        let matched: Vec<usize> = hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| {
+                h.session.process.is_some_and(|hp| {
+                    hp.pid == ancestor.pid && hp.started_at_ms == ancestor.started_at_ms
+                })
             })
-        }) {
+            .map(|(i, _)| i)
+            .collect();
+        if matched.len() == 1 && !meta_bool(&hosts[matched[0]].session, META_SHARED_DAEMON_PID) {
             return Some(HostMatch {
-                index,
+                index: matched[0],
                 distance: depth,
             });
         }
     }
     None
+}
+
+/// Returns `true` if `agent` descends from a `single_writer` host process that could not be
+/// unambiguously matched to a specific host row (e.g. a Paseo child with a missing/stale
+/// `PASEO_AGENT_ID` marker). Native writes on such an agent must be suppressed so it cannot
+/// bypass the enclosing single-writer orchestrator.
+fn has_unresolved_single_writer_ancestor(
+    agent: &Candidate,
+    hosts: &[&Candidate],
+    inspector: &dyn ProcessInspector,
+) -> bool {
+    let Some(process) = agent.session.process else {
+        return false;
+    };
+    let ancestry = inspector.ancestry(process.pid);
+    ancestry.iter().skip(1).any(|ancestor| {
+        hosts.iter().any(|h| {
+            h.single_writer
+                && h.session.process.is_some_and(|hp| {
+                    hp.pid == ancestor.pid && hp.started_at_ms == ancestor.started_at_ms
+                })
+        })
+    })
 }
 
 impl SessionGraph {
@@ -410,7 +451,15 @@ impl SessionGraph {
             if let Some(hi) = agent_host.get(&ai) {
                 merged_hosts.insert(*hi);
             }
-            let ep = merge(host, Some(agent), *has_mcp, *shared_parent);
+            let ambiguous_single_writer =
+                host.is_none() && has_unresolved_single_writer_ancestor(agent, &hosts, inspector);
+            let ep = merge(
+                host,
+                Some(agent),
+                *has_mcp,
+                *shared_parent,
+                ambiguous_single_writer,
+            );
             if let Some(h) = host
                 && let Some(fg) = pid_anchor(&h.session, META_FOREGROUND_PID)
             {
@@ -420,7 +469,7 @@ impl SessionGraph {
         }
         for (hi, host) in hosts.iter().enumerate() {
             if !merged_hosts.contains(&hi) {
-                let ep = merge(Some(host), None, false, None);
+                let ep = merge(Some(host), None, false, None, false);
                 if let Some(fg) = pid_anchor(&host.session, META_FOREGROUND_PID) {
                     host_foreground.insert(ep.id.clone(), fg);
                 }
@@ -513,57 +562,103 @@ impl SessionGraph {
                 .values()
                 .filter(|ep| ep.shared_parent_process == Some(anchor))
                 .collect();
-            if !matching_shared.is_empty() {
-                if let Some(hint) = session_hint
-                    && let Some(exact) = matching_shared
-                        .iter()
-                        .find(|ep| ep.agent.as_ref().is_some_and(|a| a.native_id.0 == hint))
-                {
-                    return Some(exact.id.clone());
-                }
-                if let Some(dir) = cwd {
-                    let mut by_cwd: Vec<&GraphEndpoint> = matching_shared
-                        .iter()
-                        .copied()
-                        .filter(|ep| cwd_matches(ep.cwd.as_deref(), Some(dir)))
-                        .collect();
-                    if !by_cwd.is_empty() {
-                        // Prefer a wakeable (attached) endpoint over a detached one in the same cwd.
-                        by_cwd.sort_by_key(|ep| !ep.native_can_wake);
-                        return Some(by_cwd[0].id.clone());
-                    }
-                }
-                if matching_shared.len() == 1 && matching_shared[0].native_can_wake {
-                    return Some(matching_shared[0].id.clone());
-                }
-            }
-
             let matching_agents: Vec<&GraphEndpoint> = self
                 .endpoints
                 .values()
                 .filter(|ep| ep.agent_process == Some(anchor))
                 .collect();
-            if matching_agents.len() == 1 {
-                return Some(matching_agents[0].id.clone());
-            }
-            if matching_agents.len() > 1 {
-                if let Some(hint) = session_hint
-                    && let Some(exact) = matching_agents.iter().find(|ep| {
+
+            if !matching_shared.is_empty() {
+                if let Some(hint) = session_hint {
+                    // Explicit thread hint is mandatory within a kernel-attested shared parent:
+                    // match exact native thread first, then exact thread-specific MCP anchor,
+                    // and fail closed (None) if unresolved — never substitute another thread.
+                    if let Some(exact) = matching_shared
+                        .iter()
+                        .find(|ep| ep.agent.as_ref().is_some_and(|a| a.native_id.0 == hint))
+                    {
+                        return Some(exact.id.clone());
+                    }
+                    if let Some(exact_mcp) = matching_agents.iter().find(|ep| {
                         ep.agent.as_ref().is_some_and(|a| {
                             a.native_id.0 == hint || a.native_id.0.ends_with(&format!("-th-{hint}"))
                         })
-                    })
-                {
-                    return Some(exact.id.clone());
+                    }) {
+                        return Some(exact_mcp.id.clone());
+                    }
+                    return None;
                 }
-                if let Some(dir) = cwd
-                    && let Some(exact) = matching_agents
+                // Unhinted call under a shared parent: require a unique verified match.
+                if let Some(dir) = cwd {
+                    let by_cwd: Vec<&GraphEndpoint> = matching_shared
                         .iter()
-                        .find(|ep| cwd_matches(ep.cwd.as_deref(), Some(dir)))
-                {
-                    return Some(exact.id.clone());
+                        .copied()
+                        .filter(|ep| cwd_matches(ep.cwd.as_deref(), Some(dir)))
+                        .collect();
+                    if by_cwd.len() == 1 {
+                        return Some(by_cwd[0].id.clone());
+                    }
+                    if by_cwd.len() > 1 {
+                        let wakeable: Vec<&GraphEndpoint> =
+                            by_cwd.into_iter().filter(|ep| ep.native_can_wake).collect();
+                        if wakeable.len() == 1 {
+                            return Some(wakeable[0].id.clone());
+                        }
+                        return None;
+                    }
+                    // Explicit cwd matched no shared native thread: check unique cwd MCP anchor,
+                    // otherwise refuse instead of substituting a different-cwd thread.
+                    let mcp_by_cwd: Vec<&GraphEndpoint> = matching_agents
+                        .iter()
+                        .copied()
+                        .filter(|ep| cwd_matches(ep.cwd.as_deref(), Some(dir)))
+                        .collect();
+                    if mcp_by_cwd.len() == 1 {
+                        return Some(mcp_by_cwd[0].id.clone());
+                    }
+                    return None;
                 }
-                return Some(matching_agents[0].id.clone());
+                if matching_shared.len() == 1 && matching_shared[0].native_can_wake {
+                    return Some(matching_shared[0].id.clone());
+                }
+                return None;
+            }
+
+            if matching_agents.len() == 1 {
+                let only = matching_agents[0];
+                if let Some(hint) = session_hint
+                    && let Some(a) = &only.agent
+                    && a.native_id.0.contains("-th-")
+                    && !a.native_id.0.ends_with(&format!("-th-{hint}"))
+                    && a.native_id.0 != hint
+                {
+                    return None;
+                }
+                return Some(only.id.clone());
+            }
+            if matching_agents.len() > 1 {
+                if let Some(hint) = session_hint {
+                    return matching_agents
+                        .iter()
+                        .find(|ep| {
+                            ep.agent.as_ref().is_some_and(|a| {
+                                a.native_id.0 == hint
+                                    || a.native_id.0.ends_with(&format!("-th-{hint}"))
+                            })
+                        })
+                        .map(|ep| ep.id.clone());
+                }
+                if let Some(dir) = cwd {
+                    let by_cwd: Vec<&GraphEndpoint> = matching_agents
+                        .iter()
+                        .copied()
+                        .filter(|ep| cwd_matches(ep.cwd.as_deref(), Some(dir)))
+                        .collect();
+                    if by_cwd.len() == 1 {
+                        return Some(by_cwd[0].id.clone());
+                    }
+                }
+                return None;
             }
             if let Some(ep) = self
                 .endpoints
@@ -629,6 +724,7 @@ fn merge(
     agent: Option<&&Candidate>,
     has_mcp: bool,
     shared_parent_process: Option<ProcessRef>,
+    ambiguous_single_writer: bool,
 ) -> GraphEndpoint {
     let agent = agent.copied();
     let anchor = host.or(agent);
@@ -648,12 +744,21 @@ fn merge(
     // passive native rung in `ladder`.
     let agent_is_native = agent.is_some_and(|a| a.connector_id != MCP_CONNECTOR_ID);
     let agent_wake_allowed = agent.is_some_and(|a| {
-        if !agent_is_native || meta_bool(&a.session, META_WAKE_SUPPRESSED) {
+        if !agent_is_native
+            || ambiguous_single_writer
+            || meta_bool(&a.session, META_WAKE_SUPPRESSED)
+        {
             false
         } else {
             a.can_wake
         }
     });
+    if ambiguous_single_writer {
+        suppressed.push(
+            "ambiguous single-writer host ancestry; native writes suppressed until marker resolves"
+                .to_string(),
+        );
+    }
     if let Some(a) = agent
         && meta_bool(&a.session, META_WAKE_SUPPRESSED)
     {

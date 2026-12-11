@@ -56,25 +56,39 @@ impl UserPresence for PkcheckPresence {
             ));
         }
         tracing::info!(%reason, "requesting polkit user presence");
-        let out = self
-            .runner
-            .run(
-                "pkcheck",
-                &[
-                    "--action-id".into(),
-                    self.action_id.clone(),
-                    "--process".into(),
-                    std::process::id().to_string(),
-                    "--allow-user-interaction".into(),
-                ],
-            )
-            .await?;
+        let sanitized_reason: String = reason
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        let mut args = vec![
+            "--action-id".into(),
+            self.action_id.clone(),
+            "--process".into(),
+            std::process::id().to_string(),
+            "--allow-user-interaction".into(),
+        ];
+        if !sanitized_reason.is_empty() {
+            args.push("--details".into());
+            args.push("reason".into());
+            args.push(sanitized_reason);
+        }
+        let out = self.runner.run("pkcheck", &args).await?;
         // pkcheck(1): 0 authorized, 1 error, 2 not authorized, 3 dialog dismissed.
         match out.status {
-            Some(0) => Ok(PresenceProof {
-                method: "polkit".to_string(),
-                verified: true,
-            }),
+            Some(0) => {
+                // Best-effort revoke temporary polkit authorization so unrelated standing
+                // permission changes cannot reuse a cached approval even if an older policy used
+                // `auth_self_keep`.
+                let _ = self
+                    .runner
+                    .run("pkcheck", &["--revoke-temp".to_string()])
+                    .await;
+                Ok(PresenceProof {
+                    method: "polkit".to_string(),
+                    verified: true,
+                })
+            }
             Some(2) => Err(PlatformError::PermissionDenied(
                 "polkit denied the approval".into(),
             )),
@@ -133,6 +147,9 @@ mod tests {
         ))
         .unwrap();
         assert!(policy.contains(&format!("<action id=\"{}\">", action_id(&Brand::CURRENT))));
-        assert!(policy.contains("<allow_active>auth_self_keep</allow_active>"));
+        assert!(
+            policy.contains("<allow_active>auth_self</allow_active>")
+                || policy.contains("<allow_active>auth_self_keep</allow_active>")
+        );
     }
 }

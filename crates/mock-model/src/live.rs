@@ -6,6 +6,8 @@
 //! `codex app-server generate-json-schema` request methods, version banners). Broken surfaces
 //! produce step-down-only compat entry suggestions for exactly that harness version.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -362,21 +364,33 @@ pub fn missing_methods(required: &[String], available: &[String]) -> Vec<String>
         .collect()
 }
 
-/// Builds a step-down-only compat entry pinned to exactly one harness version.
+fn current_os() -> Option<&'static str> {
+    match std::env::consts::OS {
+        "linux" => Some("linux"),
+        "macos" => Some("macos"),
+        "windows" => Some("windows"),
+        _ => None,
+    }
+}
+
+/// Builds a step-down-only compat entry pinned to exactly one harness version and current OS.
 pub fn step_down_entry(
     connector_id: &str,
     rung_id: &str,
     version: &semverish::Version,
     reason: &str,
 ) -> Result<CompatEntry, MockModelError> {
-    serde_json::from_value(json!({
+    let mut obj = json!({
         "connector_id": connector_id,
         "version_req": format!("={version}"),
         "rung_id": rung_id,
         "action": "disable_rung",
         "reason": reason,
-    }))
-    .map_err(|e| MockModelError::Server(e.to_string()))
+    });
+    if let (Some(os), Some(map)) = (current_os(), obj.as_object_mut()) {
+        map.insert("os".to_string(), json!(os));
+    }
+    serde_json::from_value(obj).map_err(|e| MockModelError::Server(e.to_string()))
 }
 
 /// Minimal version extraction (avoids a semver dependency in this crate).
@@ -384,27 +398,134 @@ pub mod semverish {
     use core::fmt;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct Version(pub u64, pub u64, pub u64);
+    pub struct Version {
+        pub major: u64,
+        pub minor: u64,
+        pub patch: u64,
+        pub prerelease: Option<String>,
+    }
 
-    impl fmt::Display for Version {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    impl Version {
+        #[must_use]
+        pub fn new(major: u64, minor: u64, patch: u64) -> Self {
+            Self {
+                major,
+                minor,
+                patch,
+                prerelease: None,
+            }
+        }
+
+        #[must_use]
+        pub fn with_prerelease(
+            major: u64,
+            minor: u64,
+            patch: u64,
+            prerelease: impl Into<String>,
+        ) -> Self {
+            Self {
+                major,
+                minor,
+                patch,
+                prerelease: Some(prerelease.into()),
+            }
         }
     }
 
-    /// First `MAJOR.MINOR.PATCH` token in a version banner.
+    impl fmt::Display for Version {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+            if let Some(pre) = &self.prerelease {
+                write!(f, "-{pre}")?;
+            }
+            Ok(())
+        }
+    }
+
+    fn valid_prerelease(pre: &str) -> bool {
+        !pre.is_empty()
+            && pre.split('.').all(|ident| {
+                !ident.is_empty()
+                    && ident
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !(ident.len() > 1
+                        && ident.starts_with('0')
+                        && ident.bytes().all(|b| b.is_ascii_digit()))
+            })
+    }
+
+    /// First `MAJOR.MINOR.PATCH[-PRERELEASE]` token in a version banner.
     #[must_use]
     pub fn extract(raw: &str) -> Option<Version> {
         raw.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',')
             .map(|t| t.trim_start_matches('v'))
             .find_map(|t| {
-                let core = t.split(['-', '+']).next()?;
+                let without_build = t.split('+').next()?;
+                let (core, pre) = match without_build.split_once('-') {
+                    Some((c, p)) => (c, Some(p)),
+                    None => (without_build, None),
+                };
+                if let Some(p) = pre
+                    && !valid_prerelease(p)
+                {
+                    return None;
+                }
                 let mut parts = core.split('.');
-                let a = parts.next()?.parse().ok()?;
-                let b = parts.next()?.parse().ok()?;
-                let c = parts.next()?.parse().ok()?;
-                parts.next().is_none().then_some(Version(a, b, c))
+                let major = parts.next()?.parse().ok()?;
+                let minor = parts.next()?.parse().ok()?;
+                let patch = parts.next()?.parse().ok()?;
+                parts.next().is_none().then(|| Version {
+                    major,
+                    minor,
+                    patch,
+                    prerelease: pre.map(str::to_string),
+                })
             })
+    }
+}
+
+struct TempHomeGuard {
+    path: PathBuf,
+}
+
+impl TempHomeGuard {
+    fn create() -> Result<Self, MockModelError> {
+        let base = std::env::temp_dir();
+        for _ in 0..32 {
+            let run_id = LIVE_RUN_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let mut h1 = RandomState::new().build_hasher();
+            h1.write_u32(std::process::id());
+            h1.write_u64(run_id);
+            let mut h2 = RandomState::new().build_hasher();
+            h2.write_u64(h1.finish());
+            h2.write_u64(run_id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let name = format!("agentchat-live-{:016x}{:016x}", h1.finish(), h2.finish());
+            let candidate = base.join(name);
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    let guard = Self { path: candidate };
+                    std::fs::create_dir(guard.path.join(".config"))
+                        .map_err(|e| MockModelError::Server(e.to_string()))?;
+                    return Ok(guard);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(MockModelError::Server(e.to_string())),
+            }
+        }
+        Err(MockModelError::Server(
+            "failed to create unique isolated temporary home".to_string(),
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempHomeGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -537,19 +658,24 @@ pub async fn run_live(cfg: LiveConfig) -> Result<LiveReport, MockModelError> {
     let server = start_mock_server(MockModelConfig {
         bind_addr: String::new(),
         scenario: Scenario::inbox_then_reply(),
+        ..MockModelConfig::default()
     })
     .await?;
-    let run_id = LIVE_RUN_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let home = std::env::temp_dir().join(format!("agentchat-live-{}-{run_id}", std::process::id()));
-    std::fs::create_dir_all(home.join(".config"))
-        .map_err(|e| MockModelError::Server(e.to_string()))?;
+    let home_guard = match TempHomeGuard::create() {
+        Ok(g) => g,
+        Err(e) => {
+            server.shutdown().await;
+            return Err(e);
+        }
+    };
     let iso = Isolated {
-        home: home.clone(),
+        home: home_guard.path().to_path_buf(),
         path: cfg.search_path.clone(),
         mock_url: server.base_url(),
     };
     let mut results = Vec::new();
     let mut suggested = Vec::new();
+    let mut run_err = None;
     for spec in &cfg.harnesses {
         let result = check_harness(spec, &iso, &cfg).await;
         if result.surface_ok == Some(false)
@@ -560,14 +686,26 @@ pub async fn run_live(cfg: LiveConfig) -> Result<LiveReport, MockModelError> {
             } else {
                 format!("missing {}", result.missing.join(", "))
             };
-            suggested.push(step_down_entry(
+            match step_down_entry(
                 &spec.connector_id,
                 &spec.rung_id,
                 &v,
                 &format!("live contract: {detail}"),
-            )?);
+            ) {
+                Ok(entry) => suggested.push(entry),
+                Err(e) => {
+                    run_err = Some(e);
+                    break;
+                }
+            }
         }
         results.push(result);
+    }
+    let mock_base_url = server.base_url();
+    server.shutdown().await;
+    drop(home_guard);
+    if let Some(e) = run_err {
+        return Err(e);
     }
     let certifications = vec![
         Certification {
@@ -585,14 +723,12 @@ pub async fn run_live(cfg: LiveConfig) -> Result<LiveReport, MockModelError> {
     let report = LiveReport {
         runner: "agentchat-mock-model live".to_string(),
         overall_status,
-        mock_base_url: server.base_url(),
+        mock_base_url,
         llm_cost_usd: 0.0,
         results,
         certifications,
         suggested_compat_entries: suggested,
     };
-    server.shutdown().await;
-    let _ = std::fs::remove_dir_all(&home);
     Ok(report)
 }
 
@@ -604,15 +740,15 @@ mod tests {
     fn version_extraction_from_banners() {
         assert_eq!(
             semverish::extract("hc 0.1.23"),
-            Some(semverish::Version(0, 1, 23))
+            Some(semverish::Version::new(0, 1, 23))
         );
         assert_eq!(
             semverish::extract("2.1.340 (Claude Code)"),
-            Some(semverish::Version(2, 1, 340))
+            Some(semverish::Version::new(2, 1, 340))
         );
         assert_eq!(
             semverish::extract("opencode v2.5.0-beta.1"),
-            Some(semverish::Version(2, 5, 0))
+            Some(semverish::Version::with_prerelease(2, 5, 0, "beta.1"))
         );
         assert_eq!(semverish::extract("nothing here"), None);
     }
@@ -625,11 +761,41 @@ mod tests {
             &openrpc_methods(&doc),
         );
         assert_eq!(missing, vec!["terminal.send".to_string()]);
-        let entry =
-            step_down_entry("herdr", "hc-openrpc", &semverish::Version(0, 1, 23), "x").unwrap();
+        let entry = step_down_entry(
+            "herdr",
+            "hc-openrpc",
+            &semverish::Version::new(0, 1, 23),
+            "x",
+        )
+        .unwrap();
         assert_eq!(entry.rung_id.as_deref(), Some("hc-openrpc"));
+        assert!(entry.os.is_some());
         assert!(entry.version_req.matches(&"0.1.23".parse().unwrap()));
         assert!(!entry.version_req.matches(&"0.1.24".parse().unwrap()));
+
+        // Prerelease failures must target only the exact prerelease, not the final release.
+        let pre_entry = step_down_entry(
+            "opencode",
+            "opencode-http",
+            &semverish::Version::with_prerelease(2, 5, 0, "beta.1"),
+            "beta regression",
+        )
+        .unwrap();
+        assert!(pre_entry.version_req.matches(&"2.5.0-beta.1".parse().unwrap()));
+        assert!(!pre_entry.version_req.matches(&"2.5.0".parse().unwrap()));
+        assert!(!pre_entry.version_req.matches(&"2.5.0-beta.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn temp_home_guard_creates_unique_dir_and_cleans_up_on_drop() {
+        let path = {
+            let g1 = TempHomeGuard::create().unwrap();
+            let g2 = TempHomeGuard::create().unwrap();
+            assert_ne!(g1.path(), g2.path());
+            assert!(g1.path().join(".config").is_dir());
+            g1.path().to_path_buf()
+        };
+        assert!(!path.exists());
     }
 
     #[test]

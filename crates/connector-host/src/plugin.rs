@@ -23,6 +23,7 @@ use async_trait::async_trait;
 use futures_util::stream;
 use serde_json::{Value, json};
 
+use crate::manifest::validate_connector_id;
 use crate::spawn::{SAFE_ENV, check_argv, scrub_allowlist};
 
 /// Wire protocol identifier sent in `connector.initialize`.
@@ -88,6 +89,40 @@ pub fn verify_staged_executable(
     Ok(())
 }
 
+fn set_staged_executable_perms(path: &Path, os: Os) -> Result<(), ConnectorError> {
+    match os {
+        Os::Linux | Os::Macos => {
+            let status = std::process::Command::new("chmod")
+                .arg("0500")
+                .arg("--")
+                .arg(path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map_err(|e| {
+                    ConnectorError::Io(format!("lock staged plugin permissions via chmod: {e}"))
+                })?;
+            if !status.success() {
+                return Err(ConnectorError::Io(format!(
+                    "chmod 0500 failed for staged plugin {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Os::Windows => {
+            let mut perms = std::fs::metadata(path)
+                .map_err(|e| ConnectorError::Io(format!("stat staged plugin file: {e}")))?
+                .permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(path, perms)
+                .map_err(|e| ConnectorError::Io(format!("lock staged plugin permissions: {e}")))?;
+            Ok(())
+        }
+    }
+}
+
 /// Verifies `exe_bytes` against `expected_fingerprint` and stages them into an immutable
 /// content-addressed path under `state_dir/plugins/` (which inherits `state_dir`'s owner-private
 /// confinement from the platform crate).
@@ -134,13 +169,9 @@ pub fn stage_verified_executable(
     }
     let staged = canonical_dir.join(name);
     match std::fs::symlink_metadata(&staged) {
-        Ok(meta) => {
+        Ok(_meta) => {
             verify_staged_executable(&staged, expected_fingerprint)?;
-            if !meta.permissions().readonly() {
-                let mut perms = meta.permissions();
-                perms.set_readonly(true);
-                let _ = std::fs::set_permissions(&staged, perms);
-            }
+            set_staged_executable_perms(&staged, os)?;
             return Ok(staged);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -163,12 +194,7 @@ pub fn stage_verified_executable(
         file.sync_all()
             .map_err(|e| ConnectorError::Io(format!("sync staged plugin executable: {e}")))?;
         drop(file);
-        let mut perms = std::fs::metadata(&tmp)
-            .map_err(|e| ConnectorError::Io(format!("stat staged plugin temp file: {e}")))?
-            .permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(&tmp, perms)
-            .map_err(|e| ConnectorError::Io(format!("lock staged plugin permissions: {e}")))?;
+        set_staged_executable_perms(&tmp, os)?;
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -216,6 +242,7 @@ impl ProcessPluginConnector {
         ceiling: BTreeSet<Capability>,
         spawner: Arc<dyn SpawnPort>,
     ) -> Result<Self, ConnectorError> {
+        validate_connector_id(&manifest.id)?;
         let Runtime::Process { command, args } = &manifest.runtime else {
             return Err(ConnectorError::InvalidManifest(
                 "plugin manifest must declare runtime.kind = \"process\"".to_string(),
@@ -247,6 +274,7 @@ impl ProcessPluginConnector {
         program: PathBuf,
         expected_fingerprint: [u8; 32],
     ) -> Result<Self, ConnectorError> {
+        validate_connector_id(&manifest.id)?;
         let Runtime::Process { args, .. } = &manifest.runtime else {
             return Err(ConnectorError::InvalidManifest(
                 "plugin manifest must declare runtime.kind = \"process\"".to_string(),
@@ -390,11 +418,16 @@ impl ProcessPluginConnector {
     }
 
     fn require(&self, cap: Capability) -> Result<(), ConnectorError> {
-        if self.capability_ceiling().contains(&cap) {
+        let active_rung = self
+            .manifest
+            .rungs
+            .iter()
+            .any(|r| r.capabilities.contains(&cap));
+        if self.capability_ceiling().contains(&cap) && active_rung {
             Ok(())
         } else {
             Err(ConnectorError::CeilingExceeded(format!(
-                "plugin `{}` lacks {cap:?}",
+                "plugin `{}` lacks active rung for {cap:?}",
                 self.manifest.id
             )))
         }

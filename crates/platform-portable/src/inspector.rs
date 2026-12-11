@@ -107,13 +107,20 @@ impl ProcessInspector for SysinfoInspector {
             return Vec::new();
         }
         let target = sysinfo::Pid::from_u32(pid.0);
-        self.with_system(|s| {
-            Self::refresh(s, Some(&[target]), true);
-            s.process(target)
-                .map(|p| filter_environ(p.environ().iter().map(|e| e.to_string_lossy()), allowlist))
-                .unwrap_or_default()
-        })
-        .unwrap_or_default()
+        // Use an ephemeral System instance so full process environments (which may contain
+        // unrelated secrets) are never retained in the long-lived inspector cache.
+        let Ok(mut ephemeral) = System::new() else {
+            return Vec::new();
+        };
+        ephemeral.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[target]),
+            true,
+            ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+        );
+        ephemeral
+            .process(target)
+            .map(|p| filter_environ(p.environ().iter().map(|e| e.to_string_lossy()), allowlist))
+            .unwrap_or_default()
     }
 }
 

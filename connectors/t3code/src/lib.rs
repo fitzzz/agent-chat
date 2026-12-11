@@ -17,8 +17,8 @@ use std::sync::Arc;
 use agentchat_connector_api::{
     BoxStream, Capability, Connector, ConnectorEnv, ConnectorError, ConnectorEvent,
     ConnectorFactory, ConnectorManifest, ConnectorRole, ContextExcerpt, DeliveryOutcome,
-    DetectedSession, IntegrationPlan, NativeSessionId, ProbeReport, RingMode, RingOptions,
-    RungProbe, SessionContext, SessionState,
+    DetectedSession, IntegrationPlan, NativeSessionId, ProbeReport, ProcessRef, RingMode,
+    RingOptions, RungProbe, SessionContext, SessionState,
 };
 use agentchat_policy::{Cleared, Doorbell, QuietNote};
 use async_trait::async_trait;
@@ -55,6 +55,7 @@ pub fn map_status(raw: Option<&str>) -> SessionState {
 pub struct T3CodeConnector {
     manifest: ConnectorManifest,
     door: Arc<dyn Door>,
+    env: Option<ConnectorEnv>,
 }
 
 impl core::fmt::Debug for T3CodeConnector {
@@ -75,8 +76,51 @@ fn map_err(e: DoorError) -> ConnectorError {
 }
 
 impl T3CodeConnector {
+    #[cfg(test)]
     fn with_door(manifest: ConnectorManifest, door: Arc<dyn Door>) -> Self {
-        Self { manifest, door }
+        Self {
+            manifest,
+            door,
+            env: None,
+        }
+    }
+
+    fn with_door_and_env(
+        manifest: ConnectorManifest,
+        door: Arc<dyn Door>,
+        env: ConnectorEnv,
+    ) -> Self {
+        Self {
+            manifest,
+            door,
+            env: Some(env),
+        }
+    }
+
+    fn host_daemon_process(&self) -> Option<ProcessRef> {
+        let env = self.env.as_ref()?;
+        let matches: Vec<ProcessRef> = env
+            .processes
+            .list_processes()
+            .into_iter()
+            .filter(|p| {
+                let name = p
+                    .name
+                    .trim()
+                    .trim_end_matches(".exe")
+                    .to_ascii_lowercase();
+                matches!(name.as_str(), "t3code" | "t3-code")
+            })
+            .map(|p| ProcessRef {
+                pid: p.pid,
+                started_at_ms: p.started_at_ms,
+            })
+            .collect();
+        if matches.len() == 1 {
+            Some(matches[0])
+        } else {
+            None
+        }
     }
 
     fn require_rung(&self) -> Result<(), ConnectorError> {
@@ -208,6 +252,7 @@ impl Connector for T3CodeConnector {
     async fn discover(&self) -> Result<Vec<DetectedSession>, ConnectorError> {
         self.require_rung()?;
         let mut out = Vec::new();
+        let fallback_host_proc = self.host_daemon_process();
         for t in self.threads().await? {
             let id = t
                 .get("id")
@@ -217,8 +262,30 @@ impl Connector for T3CodeConnector {
                 .get("worktreePath")
                 .and_then(Value::as_str)
                 .map(PathBuf::from);
+            let explicit_proc = self.env.as_ref().and_then(|env| {
+                let raw_pid = t
+                    .get("pid")
+                    .or_else(|| t.get("foregroundPid"))
+                    .and_then(Value::as_u64)?;
+                let pid = serde_json::from_value(json!(raw_pid)).ok()?;
+                let info = env.processes.info(pid)?;
+                Some(ProcessRef {
+                    pid: info.pid,
+                    started_at_ms: info.started_at_ms,
+                })
+            });
+            let (process, used_shared_daemon) = match explicit_proc {
+                Some(p) => (Some(p), false),
+                None => (fallback_host_proc, fallback_host_proc.is_some()),
+            };
             let mut metadata = Map::new();
             metadata.insert("single_writer".to_string(), json!(true));
+            if used_shared_daemon {
+                metadata.insert("shared_daemon_pid".to_string(), json!(true));
+            }
+            if let Some(fg) = t.get("foregroundPid").and_then(Value::as_u64) {
+                metadata.insert("foreground_pid".to_string(), json!(fg));
+            }
             if let Some(p) = t.get("projectId").and_then(Value::as_str) {
                 metadata.insert("project_id".to_string(), json!(p));
             }
@@ -232,7 +299,7 @@ impl Connector for T3CodeConnector {
                 connector_id: CONNECTOR_ID.to_string(),
                 role: ConnectorRole::Host,
                 state: Self::thread_state(&t),
-                process: None,
+                process,
                 cwd: worktree.clone(),
                 repo_root: worktree,
                 harness_version: None,
@@ -391,9 +458,10 @@ impl ConnectorFactory for Factory {
                 .and_then(Value::as_u64)
                 .unwrap_or(5_000),
         };
-        Ok(Arc::new(T3CodeConnector::with_door(
+        Ok(Arc::new(T3CodeConnector::with_door_and_env(
             manifest,
             Arc::new(door),
+            env,
         )))
     }
 }
@@ -520,7 +588,21 @@ mod tests {
                 s1.read_exact(&mut b).await.unwrap();
                 head.push(b[0]);
             }
-            s1.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
+            let req1 = String::from_utf8(head.clone()).unwrap();
+            let k1 = req1
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:"))
+                .unwrap()
+                .trim();
+            let accept1 = crate::door::ws_accept_for(k1);
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept1}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
             let mut req_buf = [0u8; 512];
             let _ = s1.read(&mut req_buf).await.unwrap();
             let snap = json!({
@@ -542,7 +624,21 @@ mod tests {
                 s2.read_exact(&mut b).await.unwrap();
                 head.push(b[0]);
             }
-            s2.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
+            let req2 = String::from_utf8(head).unwrap();
+            let k2 = req2
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:"))
+                .unwrap()
+                .trim();
+            let accept2 = crate::door::ws_accept_for(k2);
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept2}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
             let _ = s2.read(&mut req_buf).await;
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         });

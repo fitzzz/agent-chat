@@ -46,11 +46,17 @@ enum Command {
 
 async fn conformance(brand: Brand, desktop: bool) -> Result<String, String> {
     let platform = platform_select::select_daemon_platform(&brand).map_err(|e| e.to_string())?;
-    let probe = platform
-        .paths
-        .runtime_dir()
-        .join(format!("conformance-{}.sock", std::process::id()));
-    let exp = Expectations::headless(probe.to_string_lossy().into_owned());
+    let probe = if platform.caps.os == agentchat_platform_api::Os::Windows {
+        format!("agentchat-conformance-{}", std::process::id())
+    } else {
+        platform
+            .paths
+            .runtime_dir()
+            .join(format!("conformance-{}.sock", std::process::id()))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let exp = Expectations::headless(probe);
     daemon_platform_conforms(&platform, &exp).await?;
     let mut report = format!(
         "daemon conformance OK: {:?}, sandbox {:?}",

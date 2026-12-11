@@ -17,7 +17,11 @@ async fn windows_platform_conforms_headless() {
     let platform = HeadlessPlatform::from_parts(agentchat_platform_windows::capabilities(), paths);
     assert!(platform.caps().requires_daemon_claude_hold);
     assert!(!platform.caps().supports_codex_control_socket);
-    let exp = Expectations::headless(root.path().join("w.sock").to_string_lossy().into_owned());
+    #[cfg(windows)]
+    let probe_endpoint = format!("agentchat-windows-conformance-{}", std::process::id());
+    #[cfg(not(windows))]
+    let probe_endpoint = root.path().join("w.sock").to_string_lossy().into_owned();
+    let exp = Expectations::headless(probe_endpoint);
     daemon_platform_conforms(&platform.daemon(), &exp)
         .await
         .unwrap();

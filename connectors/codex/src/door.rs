@@ -48,6 +48,9 @@ const QUEUE_CLI_ENV_ALLOWLIST: [&str; 15] = [
 pub(crate) enum DoorError {
     Rejected { code: i64, message: String },
     Timeout,
+    /// Transport loss or malformed acknowledgement after the request frame was sent (delivery is
+    /// ambiguous; callers must return `DeliveryOutcome::Uncertain` and never double-ring).
+    Uncertain(String),
     Unreachable(String),
     Drift(String),
 }
@@ -55,6 +58,19 @@ pub(crate) enum DoorError {
 #[async_trait]
 pub(crate) trait Door: Send + Sync {
     async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError>;
+
+    async fn call_endpoint(
+        &self,
+        _endpoint: &ControlEndpoint,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, DoorError> {
+        self.call(method, params).await
+    }
+
+    fn candidate_endpoints(&self) -> Vec<ControlEndpoint> {
+        Vec::new()
+    }
 }
 
 /// Parsed `ws://<loopback>:<port>/<path>` URL for authenticated local Codex app-server endpoints.
@@ -98,9 +114,13 @@ pub(crate) enum ControlEndpoint {
 /// Resolves the control endpoint at call time (sessions and daemons come and go).
 pub(crate) type Resolver = std::sync::Arc<dyn Fn() -> Option<ControlEndpoint> + Send + Sync>;
 
+/// Enumerates all distinct active Codex control endpoints across candidate homes.
+pub(crate) type MultiResolver = std::sync::Arc<dyn Fn() -> Vec<ControlEndpoint> + Send + Sync>;
+
 pub(crate) struct ControlSocketDoor {
     pub(crate) env: ConnectorEnv,
     pub(crate) endpoint: Resolver,
+    pub(crate) endpoints: MultiResolver,
     pub(crate) timeout_ms: u64,
     pub(crate) client_version: String,
 }
@@ -201,6 +221,132 @@ pub(crate) async fn read_frame<S: AsyncRead + Unpin>(
     Ok((fin, opcode, payload))
 }
 
+const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+fn sha1_digest(input: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(input.len() + 72);
+    msg.extend_from_slice(input);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub(crate) fn ws_accept_for(key: &str) -> String {
+    let mut combined = String::with_capacity(key.len() + WS_ACCEPT_GUID.len());
+    combined.push_str(key);
+    combined.push_str(WS_ACCEPT_GUID);
+    base64(&sha1_digest(combined.as_bytes()))
+}
+
+fn validate_ws_handshake(head: &[u8], expected_key: &str) -> Result<(), DoorError> {
+    let text = std::str::from_utf8(head)
+        .map_err(|_| DoorError::Drift("non-UTF-8 websocket upgrade response".to_string()))?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or_default();
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or_default();
+    let code = parts.next().unwrap_or_default();
+    if version != "HTTP/1.1" || code != "101" {
+        return Err(if code == "401" || code == "403" {
+            DoorError::Rejected {
+                code: code.parse().unwrap_or(401),
+                message: status_line.to_string(),
+            }
+        } else {
+            DoorError::Unreachable(format!("codex websocket upgrade refused: {status_line}"))
+        });
+    }
+    let mut has_upgrade_ws = false;
+    let mut has_conn_upgrade = false;
+    let mut accept_val: Option<&str> = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(DoorError::Drift(
+                "malformed websocket upgrade header".to_string(),
+            ));
+        };
+        let name_lower = name.trim().to_ascii_lowercase();
+        let val_trim = val.trim();
+        match name_lower.as_str() {
+            "upgrade" => {
+                if val_trim.eq_ignore_ascii_case("websocket") {
+                    has_upgrade_ws = true;
+                }
+            }
+            "connection" => {
+                if val_trim
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+                {
+                    has_conn_upgrade = true;
+                }
+            }
+            "sec-websocket-accept" => {
+                accept_val = Some(val_trim);
+            }
+            _ => {}
+        }
+    }
+    if !has_upgrade_ws || !has_conn_upgrade {
+        return Err(DoorError::Drift(
+            "codex websocket upgrade missing Upgrade/Connection headers".to_string(),
+        ));
+    }
+    let expected_accept = ws_accept_for(expected_key);
+    if accept_val != Some(expected_accept.as_str()) {
+        return Err(DoorError::Drift(
+            "codex websocket upgrade Sec-WebSocket-Accept mismatch".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn ws_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     host: &str,
@@ -240,18 +386,7 @@ async fn ws_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
             .map_err(|e| DoorError::Unreachable(e.to_string()))?;
         head.push(byte[0]);
     }
-    let status = String::from_utf8_lossy(&head);
-    if !status.starts_with("HTTP/1.1 101") {
-        let line = status.lines().next().unwrap_or_default().to_string();
-        return Err(if line.contains(" 401") || line.contains(" 403") {
-            DoorError::Rejected {
-                code: 401,
-                message: line,
-            }
-        } else {
-            DoorError::Unreachable(format!("codex websocket upgrade refused: {line}"))
-        });
-    }
+    validate_ws_handshake(&head, &key)?;
     Ok(())
 }
 
@@ -387,11 +522,13 @@ async fn run_ws_rpc<S: AsyncRead + AsyncWrite + Unpin>(
     read_ws_response(stream, 2).await
 }
 
-#[async_trait]
-impl Door for ControlSocketDoor {
-    async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
-        let endpoint = (self.endpoint)()
-            .ok_or_else(|| DoorError::Unreachable("no codex control endpoint".to_string()))?;
+impl ControlSocketDoor {
+    async fn call_on(
+        &self,
+        endpoint: ControlEndpoint,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, DoorError> {
         let mut request_sent = false;
         let exchange = async {
             match endpoint {
@@ -443,13 +580,42 @@ impl Door for ControlSocketDoor {
             }
         };
         match tokio::time::timeout(Duration::from_millis(self.timeout_ms), exchange).await {
-            Ok(result) => result,
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err @ DoorError::Rejected { .. })) => Err(err),
+            // Once the RPC request frame has begun writing, any transport loss or malformed reply
+            // leaves delivery ambiguous — surface Uncertain so ConnectorHost never double-rings.
+            Ok(Err(DoorError::Drift(m) | DoorError::Unreachable(m))) if request_sent => {
+                Err(DoorError::Uncertain(m))
+            }
+            Ok(Err(other)) => Err(other),
             Err(_) if request_sent => Err(DoorError::Timeout),
             Err(_) => Err(DoorError::Unreachable(format!(
                 "codex control websocket connect/initialize timed out after {} ms",
                 self.timeout_ms
             ))),
         }
+    }
+}
+
+#[async_trait]
+impl Door for ControlSocketDoor {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+        let endpoint = (self.endpoint)()
+            .ok_or_else(|| DoorError::Unreachable("no codex control endpoint".to_string()))?;
+        self.call_on(endpoint, method, params).await
+    }
+
+    async fn call_endpoint(
+        &self,
+        endpoint: &ControlEndpoint,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, DoorError> {
+        self.call_on(endpoint.clone(), method, params).await
+    }
+
+    fn candidate_endpoints(&self) -> Vec<ControlEndpoint> {
+        (self.endpoints)()
     }
 }
 
@@ -587,5 +753,23 @@ mod tests {
         assert_eq!(f, vec![0x81, 0x82, 1, 2, 3, 4, b'h' ^ 1, b'i' ^ 2]);
         let long = encode_masked_frame(0x81, &[0u8; 300], [0; 4]);
         assert_eq!(&long[..4], &[0x81, 0x80 | 126, 1, 44]);
+    }
+
+    #[test]
+    fn ws_handshake_validates_status_headers_and_accept() {
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        assert_eq!(ws_accept_for(key), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert!(validate_ws_handshake(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            key,
+        ).is_ok());
+        assert!(validate_ws_handshake(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            key,
+        ).is_err());
+        assert!(validate_ws_handshake(
+            b"HTTP/1.1 1010 Bogus\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            key,
+        ).is_err());
     }
 }

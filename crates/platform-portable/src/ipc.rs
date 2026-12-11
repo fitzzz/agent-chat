@@ -32,6 +32,19 @@ fn is_path_like(endpoint: &str) -> bool {
     endpoint.contains('/') || endpoint.contains('\\')
 }
 
+/// Returns `true` for OS device-namespace endpoints (e.g. named pipes) that do not live in a
+/// regular filesystem directory and must never undergo directory creation, unlink, or chmod.
+fn is_device_namespace(endpoint: &str) -> bool {
+    endpoint.starts_with(r"\\.\")
+        || endpoint.starts_with(r"\\?\")
+        || endpoint.starts_with("//./")
+        || endpoint.starts_with("//?/")
+}
+
+fn is_fs_socket_path(endpoint: &str) -> bool {
+    is_path_like(endpoint) && !is_device_namespace(endpoint)
+}
+
 fn to_name(endpoint: &str) -> io::Result<Name<'static>> {
     if is_path_like(endpoint) {
         endpoint
@@ -172,10 +185,8 @@ async fn bind_with_hooks(
     harden_socket: Option<&PathHook>,
     expected_user_override: Option<&str>,
 ) -> Result<Box<dyn IpcListener>, PlatformError> {
-    if let Some(parent) = Path::new(endpoint)
-        .parent()
-        .filter(|_| is_path_like(endpoint))
-    {
+    let fs_socket = is_fs_socket_path(endpoint);
+    if fs_socket && let Some(parent) = Path::new(endpoint).parent() {
         if let Some(hook) = prepare_dir {
             hook(parent)?;
         } else {
@@ -186,7 +197,17 @@ async fn bind_with_hooks(
     }
     let listener = match listen(endpoint) {
         Ok(l) => l,
-        Err(e) if e.kind() == io::ErrorKind::AddrInUse && is_path_like(endpoint) => {
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse && fs_socket => {
+            // Never unlink regular files, directories, or symlinks — only a stale socket node.
+            let meta = tokio::fs::symlink_metadata(endpoint)
+                .await
+                .map_err(|err| io_err("inspect existing endpoint", &err))?;
+            let ft = meta.file_type();
+            if ft.is_symlink() || ft.is_file() || ft.is_dir() {
+                return Err(PlatformError::PermissionDenied(format!(
+                    "refusing to unlink non-socket path at {endpoint}"
+                )));
+            }
             // Only reclaim a stale socket file after proving nobody answers on it.
             if Stream::connect(to_name(endpoint).map_err(|e| io_err("endpoint", &e))?)
                 .await
@@ -203,9 +224,7 @@ async fn bind_with_hooks(
         }
         Err(e) => return Err(io_err("bind", &e)),
     };
-    if is_path_like(endpoint)
-        && let Some(hook) = harden_socket
-    {
+    if fs_socket && let Some(hook) = harden_socket {
         hook(Path::new(endpoint))?;
     }
     let expected_user_id = expected_user_override
@@ -372,5 +391,16 @@ mod tests {
         let endpoint = dir.path().join("none.sock").to_string_lossy().into_owned();
         let err = PortableIpc.connect(&endpoint).await.err().unwrap();
         assert!(matches!(err, PlatformError::NotFound(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn bind_refuses_to_unlink_regular_file_at_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("important.dat");
+        std::fs::write(&victim, b"keep-me").unwrap();
+        let endpoint = victim.to_string_lossy().into_owned();
+        let err = PortableIpc.bind(&endpoint).await.err().unwrap();
+        assert!(matches!(err, PlatformError::PermissionDenied(_)), "{err:?}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep-me");
     }
 }

@@ -52,10 +52,27 @@ impl Default for Scenario {
     }
 }
 
+/// Maximum number of recent requests retained in memory by [`MockServerHandle`].
+pub const MAX_RECORDED_REQUESTS: usize = 128;
+
+/// Default valid `TaskId` placeholder used by [`Scenario::inbox_then_reply`] when no live
+/// `tk_...` ticket is present in the incoming conversation history.
+pub const DEFAULT_MOCK_TICKET: &str = "tk_00000000000000000000000000";
+
 impl Scenario {
     /// The canonical Tier-2 "true live idle wake" script: read the inbox, then reply.
+    ///
+    /// When served against a harness conversation whose prior `inbox` tool result contains a
+    /// real `tk_...` ticket, the mock substitutes that ticket into the `reply` arguments and
+    /// adapts tool names to the harness's advertised `tools` list.
     #[must_use]
     pub fn inbox_then_reply() -> Self {
+        Self::inbox_then_reply_for(DEFAULT_MOCK_TICKET)
+    }
+
+    /// Like [`Self::inbox_then_reply`], pre-populated with a specific validated `ticket`.
+    #[must_use]
+    pub fn inbox_then_reply_for(ticket: &str) -> Self {
         Self {
             name: "inbox_then_reply".to_string(),
             turns: vec![
@@ -65,7 +82,10 @@ impl Scenario {
                 },
                 ScriptedTurn::ToolUse {
                     name: "agentchat_reply".to_string(),
-                    input: json!({ "text": "Acknowledged by MockModel." }),
+                    input: json!({
+                        "ticket": ticket,
+                        "text": "Acknowledged by MockModel.",
+                    }),
                 },
                 ScriptedTurn::Text {
                     text: "Done.".to_string(),
@@ -89,12 +109,125 @@ pub struct RecordedRequest {
 struct Inner {
     queue: VecDeque<ScriptedTurn>,
     fallback: ScriptedTurn,
-    requests: Vec<RecordedRequest>,
+    requests: VecDeque<RecordedRequest>,
     counter: u64,
 }
 
 #[derive(Clone, Debug)]
 struct AppState(Arc<Mutex<Inner>>);
+
+fn is_crockford_base32(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'A'..=b'H' | b'J'..=b'K' | b'M'..=b'N' | b'P'..=b'T' | b'V'..=b'Z')
+}
+
+/// Finds the last `tk_<26 Crockford base32>` ticket identifier in a string.
+fn find_last_ticket_in_str(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut found: Option<String> = None;
+    let mut i = 0;
+    while i + 29 <= bytes.len() {
+        if &bytes[i..i + 3] == b"tk_" {
+            let tail = &bytes[i + 3..i + 29];
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let next_ok = i + 29 == bytes.len() || !bytes[i + 29].is_ascii_alphanumeric();
+            if prev_ok && next_ok && tail.iter().all(|&b| is_crockford_base32(b)) {
+                found = Some(s[i..i + 29].to_string());
+                i += 29;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Walks a request JSON payload (`messages` / `input`) and extracts the last `tk_...` ticket.
+fn extract_latest_ticket(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => find_last_ticket_in_str(s),
+        Value::Array(items) => {
+            let mut found = None;
+            for item in items {
+                if let Some(t) = extract_latest_ticket(item) {
+                    found = Some(t);
+                }
+            }
+            found
+        }
+        Value::Object(map) => {
+            let mut found = None;
+            for (k, v) in map {
+                if k == "tools" {
+                    continue;
+                }
+                if let Some(t) = extract_latest_ticket(v) {
+                    found = Some(t);
+                }
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
+/// Adapts a scripted tool name (e.g. `agentchat_inbox` / `agentchat_reply`) to the exact
+/// tool name advertised in `req["tools"]` when the harness uses another naming convention
+/// (such as bare `inbox`/`reply` or `mcp__agentchat__reply`).
+fn resolve_advertised_tool_name(scripted: &str, req: &Value) -> String {
+    let Some(tools) = req.get("tools").and_then(Value::as_array) else {
+        return scripted.to_string();
+    };
+    let advertised: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| {
+            t.get("name")
+                .and_then(Value::as_str)
+                .or_else(|| t.pointer("/function/name").and_then(Value::as_str))
+        })
+        .collect();
+    if advertised.contains(&scripted) {
+        return scripted.to_string();
+    }
+    let suffix = scripted
+        .strip_prefix("agentchat_")
+        .or_else(|| scripted.rsplit("__").next())
+        .unwrap_or(scripted);
+    if let Some(exact) = advertised.iter().find(|&&n| n == suffix) {
+        return (*exact).to_string();
+    }
+    if let Some(prefixed) = advertised.iter().find(|&&n| {
+        n.ends_with(&format!("_{suffix}"))
+            || n.ends_with(&format!("__{suffix}"))
+            || n.ends_with(&format!(".{suffix}"))
+    }) {
+        return (*prefixed).to_string();
+    }
+    scripted.to_string()
+}
+
+fn adapt_turn_for_request(turn: ScriptedTurn, req: &Value) -> ScriptedTurn {
+    match turn {
+        ScriptedTurn::Text { text } => ScriptedTurn::Text { text },
+        ScriptedTurn::ToolUse { name, mut input } => {
+            let resolved_name = resolve_advertised_tool_name(&name, req);
+            let is_reply = resolved_name == "reply"
+                || resolved_name.ends_with("_reply")
+                || resolved_name.ends_with("__reply")
+                || name == "reply"
+                || name.ends_with("_reply");
+            if is_reply
+                && let Some(obj) = input.as_object_mut()
+                && let Some(ticket) = extract_latest_ticket(req)
+            {
+                obj.insert("ticket".to_string(), Value::String(ticket));
+            }
+            ScriptedTurn::ToolUse {
+                name: resolved_name,
+                input,
+            }
+        }
+    }
+}
 
 impl AppState {
     fn next(&self, api: &str, body: &Value) -> (ScriptedTurn, u64) {
@@ -103,7 +236,10 @@ impl AppState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.counter += 1;
-        inner.requests.push(RecordedRequest {
+        if inner.requests.len() >= MAX_RECORDED_REQUESTS {
+            inner.requests.pop_front();
+        }
+        inner.requests.push_back(RecordedRequest {
             api: api.to_string(),
             model: body
                 .get("model")
@@ -112,10 +248,11 @@ impl AppState {
             stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
             body: body.clone(),
         });
-        let turn = inner
+        let raw_turn = inner
             .queue
             .pop_front()
             .unwrap_or_else(|| inner.fallback.clone());
+        let turn = adapt_turn_for_request(raw_turn, body);
         (turn, inner.counter)
     }
 }
@@ -126,6 +263,9 @@ pub struct MockModelConfig {
     /// Bind address; empty means `127.0.0.1:0`. Non-loopback addresses are refused.
     pub bind_addr: String,
     pub scenario: Scenario,
+    /// When `true`, exposes `GET /__mock/requests` on the loopback server. Disabled by default
+    /// so recorded prompts are only accessible in-process via [`MockServerHandle::requests`].
+    pub expose_requests_endpoint: bool,
 }
 
 /// A running mock server.
@@ -151,10 +291,12 @@ impl MockServerHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .requests
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 
-    /// Replaces the remaining scripted turns.
+    /// Replaces the remaining scripted turns and clears prior recorded request history.
     pub fn load(&self, scenario: Scenario) {
         let mut inner = self
             .state
@@ -163,6 +305,7 @@ impl MockServerHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.queue = scenario.turns.into();
         inner.fallback = scenario.fallback;
+        inner.requests.clear();
     }
 
     pub async fn shutdown(mut self) {
@@ -191,10 +334,10 @@ pub async fn start_mock_server(cfg: MockModelConfig) -> Result<MockServerHandle,
     let state = AppState(Arc::new(Mutex::new(Inner {
         queue: cfg.scenario.turns.into(),
         fallback: cfg.scenario.fallback,
-        requests: Vec::new(),
+        requests: VecDeque::new(),
         counter: 0,
     })));
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/v1/messages", post(anthropic_messages))
         .route("/messages", post(anthropic_messages))
         .route("/v1/responses", post(openai_responses))
@@ -202,9 +345,11 @@ pub async fn start_mock_server(cfg: MockModelConfig) -> Result<MockServerHandle,
         .route("/v1/chat/completions", post(openai_chat))
         .route("/chat/completions", post(openai_chat))
         .route("/v1/models", get(models))
-        .route("/models", get(models))
-        .route("/__mock/requests", get(recorded))
-        .with_state(state.clone());
+        .route("/models", get(models));
+    if cfg.expose_requests_endpoint {
+        app = app.route("/__mock/requests", get(recorded));
+    }
+    let app = app.with_state(state.clone());
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| MockModelError::Server(e.to_string()))?;
