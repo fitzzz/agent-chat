@@ -157,8 +157,8 @@ func TestFirstRunJourneyAgainstTheCLI(t *testing.T) {
 	if m.step != stepSafety {
 		t.Fatal("expected the Safety step")
 	}
-	press(m, "down", "space") // workspace-only reads on
-	if !m.safety[safetyReads] || f.called("settings workspace-only-reads") {
+	press(m, "down", "space") // turn off external reads (workspace-only reads on)
+	if m.safety[safetyReads] || f.called("settings workspace-only-reads") {
 		t.Fatal("a switch must change on screen only, with nothing written before Apply")
 	}
 	if got := f.mutating(); len(got) != 1 {
@@ -252,7 +252,7 @@ func TestReRunStartsFromWhatIsConnected(t *testing.T) {
 			t.Errorf("a later run should pre-select what is connected: %s=%v", c.ID, m.selected[c.ID])
 		}
 	}
-	if !m.safety[safetyOwn] || m.safety[safetyReads] {
+	if !m.safety[safetyOwn] || !m.safety[safetyReads] {
 		t.Fatalf("the switches should show the live settings: %v", m.safety)
 	}
 	press(m, "enter", "enter", "enter", "enter") // straight through to Apply

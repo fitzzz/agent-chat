@@ -148,7 +148,7 @@ func (m *model) startApply() {
 			a.rows = append(a.rows, applyRow{key: "own", label: safetyTitles[safetyOwn], detail: stateWord(m.safety[safetyOwn])})
 		}
 		if m.safety[safetyReads] != m.safetyBase[safetyReads] {
-			a.steps = append(a.steps, applyStep{kindReads, cmdline("settings", "workspace-only-reads", onOff(m.safety[safetyReads]))})
+			a.steps = append(a.steps, applyStep{kindReads, cmdline("settings", "workspace-only-reads", onOff(!m.safety[safetyReads]))})
 			a.rows = append(a.rows, applyRow{key: "reads", label: safetyTitles[safetyReads], detail: stateWord(m.safety[safetyReads])})
 		}
 	}
@@ -193,10 +193,10 @@ func (m *model) runStep() tea.Cmd {
 	case kindReads:
 		m.mutated = true
 		a.row("reads").state = rowRunning
-		on := m.safety[safetyReads]
+		restrict := !m.safety[safetyReads]
 		return m.call(func(ctx context.Context) tea.Msg {
-			v, err := be.SetWorkspaceOnlyReads(ctx, on)
-			return applyMsg{run: run, kind: kindReads, err: err, value: v}
+			v, err := be.SetWorkspaceOnlyReads(ctx, restrict)
+			return applyMsg{run: run, kind: kindReads, err: err, value: !v}
 		})
 	default:
 		a.row("service").state = rowRunning

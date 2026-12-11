@@ -53,7 +53,7 @@ const (
 // today. Their values come from `agentchat settings show --json`.
 var safetyTitles = [2]string{
 	"Allow actions from my other computers",
-	"Restrict peer reads to active workspace",
+	"Allow peers to read outside the working directory",
 }
 
 const (
@@ -764,7 +764,9 @@ func (m *model) onSettings(msg settingsMsg) {
 		return
 	}
 	m.settingsKnown, m.settingsErr = true, ""
-	m.safetyBase = [2]bool{msg.v.AllowOwnComputerActions, msg.v.RestrictReadsWorkspace}
+	// Positive UI polarity: safetyReads ON means external reads are allowed
+	// (RestrictReadsWorkspace == false).
+	m.safetyBase = [2]bool{msg.v.AllowOwnComputerActions, !msg.v.RestrictReadsWorkspace}
 	// The person's own switches win once they have reached the Safety page.
 	if m.step < stepSafety {
 		m.safety = m.safetyBase

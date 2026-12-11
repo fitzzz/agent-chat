@@ -226,8 +226,8 @@ func (m *model) viewChoice(choice, bw int) []string {
 		}
 		if open > 0.5 {
 			m.urlInput.SetWidth(max(8, inner-5))
-			bar := lipgloss.NewStyle().Foreground(th.violet).Background(th.surface).Render("▌")
-			field := bar + m.urlInput.View()
+			pad := lipgloss.NewStyle().Background(th.surface).Render(" ")
+			field := pad + m.urlInput.View()
 			rows = append(rows, shiftLine("  "+field, int(math.Round(m.shake.pos)), inner))
 		}
 	}
@@ -371,7 +371,7 @@ func (m *model) viewTools(cw, bodyH int) block {
 
 func (m *model) viewSafety(cw, bodyH int) block {
 	th := m.th
-	bw := min(cw, 54)
+	bw := min(cw, 64)
 	out := []string{center(th.title.Render("Safety"), bw), ""}
 
 	if !m.settingsKnown {
@@ -415,7 +415,7 @@ func (m *model) viewSafety(cw, bodyH int) block {
 func (m *model) viewApply(cw, bodyH int) block {
 	th := m.th
 	a := &m.apply
-	bw := min(cw, 52)
+	bw := min(cw, 62)
 	title := "Setting up " + brandName
 	switch {
 	case a.phase == applyDone && a.notes == 0:

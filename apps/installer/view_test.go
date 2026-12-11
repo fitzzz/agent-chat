@@ -355,8 +355,8 @@ func TestSafetyShowsOnlyTheTwoRealSettings(t *testing.T) {
 		if !strings.Contains(text[1], "Allow actions from my other computers") || !strings.Contains(text[1], "Off") || !strings.Contains(text[1], "●━━━") {
 			t.Errorf("%v: first row should read Off from the CLI: %q", sz, text[1])
 		}
-		if !strings.Contains(text[2], "Restrict peer reads to active workspace") || !strings.Contains(text[2], "On") || !strings.Contains(text[2], "━━━●") {
-			t.Errorf("%v: second row should read On from the CLI: %q", sz, text[2])
+		if !strings.Contains(text[2], "Allow peers to read outside the working directory") || !strings.Contains(text[2], "Off") || !strings.Contains(text[2], "●━━━") {
+			t.Errorf("%v: second row should read Off when workspace-only reads is true on the CLI: %q", sz, text[2])
 		}
 	}
 }
