@@ -765,6 +765,11 @@ svg {
   color: var(--muted);
 }
 
+/* The harness + host row is quieter than the session title: regular weight, muted grey. */
+.shared-map .runs-in {
+  font-weight: 400;
+}
+
 .map-row {
   grid-column: 2 / 7;
   display: grid;
@@ -971,18 +976,23 @@ svg {
   align-items: center;
   gap: 4px;
   white-space: nowrap;
-  color: #404040;
+  color: var(--muted);
 }
 
+/* Optical centering: flex centers the 14px mark on the 16px line box, but ALL CAPS Geist Mono
+   ink sits higher than that box's middle. Measured at 4x, every mark's ink center sat 0.50 to
+   0.63px below the cap-height center, so lift it by half a pixel. */
 .runs-in-part > svg {
   flex: none;
   display: block;
   color: var(--ink);
+  transform: translateY(-0.5px);
 }
 
 .runs-in-sep {
   margin-right: 2px;
   color: var(--dim);
+  opacity: 0.8;
 }
 
 .more-peers {
