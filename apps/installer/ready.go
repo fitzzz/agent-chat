@@ -224,7 +224,7 @@ func (m *model) viewTracker(stage int) string {
 const (
 	demoAsk          = "Share this session on " + brandName
 	demoLink         = "agentchat.app/s/k7f2"
-	demoShared       = "Share this: " + demoLink
+	demoShared       = "Send this link: " + demoLink
 	demoConnected    = "Connected over " + brandName
 	demoColleagueAsk = "Share our onboarding flow research summary and designs."
 	demoYourRepo     = "crm-platform"

@@ -157,7 +157,7 @@ func TestDemoScriptIsTheRealWorkflow(t *testing.T) {
 	if s.stage != 0 || s.rightOpen {
 		t.Fatalf("step 1 is yours alone: %+v", s)
 	}
-	if got := text(s.left); got != "Share this session on Agent Chat | Share this: agentchat.app/s/k7f2" {
+	if got := text(s.left); got != "Share this session on Agent Chat | Send this link: agentchat.app/s/k7f2" {
 		t.Fatalf("step 1 script: %q", got)
 	}
 	// Step 2: send it to a colleague.
