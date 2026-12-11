@@ -1,6 +1,6 @@
 #!/bin/sh
 # Agent Chat installer for Linux and macOS, served by this server with its URL pre-filled.
-# Usage: curl -fsSL __SERVER_URL__/install.sh | sh
+# Usage: curl -fsSL __SERVER_URL__/install/unix | sh
 set -eu
 
 SERVER="__SERVER_URL__"
@@ -110,7 +110,7 @@ done
 cat > "${BIN_DIR}/agentchat-update.new" <<EOF
 #!/bin/sh
 set -eu
-exec sh -c 'curl -fsSL "${SERVER}/install.sh" | sh'
+exec sh -c 'curl -fsSL "${SERVER}/install/unix" | sh'
 EOF
 chmod 0755 "${BIN_DIR}/agentchat-update.new"
 mv -f "${BIN_DIR}/agentchat-update.new" "${BIN_DIR}/agentchat-update"
