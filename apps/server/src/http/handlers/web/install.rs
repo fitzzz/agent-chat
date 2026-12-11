@@ -16,11 +16,34 @@ fn is_script_safe(value: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@%+=,".contains(&b))
 }
 
-/// Fills the installer template, refusing values that could break out of the script's quoting.
+/// Whether `url` is a secure HTTPS URL or an explicit loopback HTTP URL (for local tests).
+fn is_secure_or_loopback_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with("https://") {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        return authority == "127.0.0.1"
+            || authority.starts_with("127.0.0.1:")
+            || authority == "localhost"
+            || authority.starts_with("localhost:")
+            || authority == "[::1]"
+            || authority.starts_with("[::1]:");
+    }
+    false
+}
+
+/// Fills the installer template with all working-brand tokens, refusing values that could break
+/// out of the script's quoting or pull releases over non-loopback cleartext HTTP.
 ///
 /// # Errors
 ///
-/// `500` when `APP_URL` or `AGENTCHAT_RELEASES_URL` contains characters unsafe in a script.
+/// `500` when `APP_URL` or `AGENTCHAT_RELEASES_URL` contains characters unsafe in a script or an
+/// insecure remote release URL.
 pub fn render(template: &str, server: &str, releases: &str) -> laravel::Result<String> {
     if !is_script_safe(server) || !is_script_safe(releases) {
         return Err(laravel::abort_with(
@@ -28,11 +51,26 @@ pub fn render(template: &str, server: &str, releases: &str) -> laravel::Result<S
             "APP_URL / AGENTCHAT_RELEASES_URL contain unsafe characters",
         ));
     }
+    if !is_secure_or_loopback_url(releases) {
+        return Err(laravel::abort_with(
+            500,
+            "AGENTCHAT_RELEASES_URL must use https://",
+        ));
+    }
     let brand = Brand::CURRENT;
+    let installer_bin = format!("{}-install", brand.slug);
+    let updater_bin = format!("{}-update", brand.slug);
     Ok(template
         .replace("__SERVER_URL__", server)
         .replace("__RELEASES_URL__", releases.trim_end_matches('/'))
+        .replace("__DISPLAY_NAME__", brand.display_name)
         .replace("__CLI_BIN__", brand.bin_cli)
+        .replace("__DAEMON_BIN__", brand.bin_daemon)
+        .replace("__MCP_BIN__", brand.bin_mcp)
+        .replace("__TRAY_BIN__", brand.bin_tray)
+        .replace("__INSTALLER_BIN__", &installer_bin)
+        .replace("__UPDATER_BIN__", &updater_bin)
+        .replace("__URL_SCHEME__", brand.url_scheme)
         .replace("__SLUG__", brand.slug)
         .replace("__ENV_SERVER__", &brand.env_var("SERVER")))
 }
@@ -87,5 +125,7 @@ mod tests {
         assert!(!ps1.contains("__"));
         assert!(render(INSTALL_SH, "https://x\"; rm -rf ~; \"", "").is_err());
         assert!(render(INSTALL_SH, "https://x$(id)", "").is_err());
+        assert!(render(INSTALL_SH, "https://chat.example.com", "http://evil.example/releases").is_err());
+        assert!(render(INSTALL_SH, "https://chat.example.com", "http://127.0.0.1:9999/releases").is_ok());
     }
 }

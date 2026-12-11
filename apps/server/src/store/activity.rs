@@ -149,7 +149,8 @@ fn accumulate_counts(rows: &[SessionActivityEventRow]) -> HashMap<i64, SessionAc
     out
 }
 
-/// Batched answered and held counts per session in one query (zero N+1).
+/// Batched answered and held counts per session in one query (zero N+1), restricted to events
+/// reported by the session's own owning device so peers cannot distort the owner's hold counters.
 pub async fn counts_for_sessions(
     session_ids: &[i64],
 ) -> laravel::Result<HashMap<i64, SessionActivityCounts>> {
@@ -157,10 +158,12 @@ pub async fn counts_for_sessions(
         return Ok(HashMap::new());
     }
     let rows = db::query!(
-        "SELECT shared_session_id, kind FROM activity \
-         WHERE shared_session_id IN ({...session_ids}) \
-           AND kind IN ('auto_answered', 'owner_approved', 'owner_declined', 'held_for_owner', 'request_received') \
-         ORDER BY shared_session_id ASC, at ASC, id ASC"
+        "SELECT a.shared_session_id, a.kind FROM activity a \
+         JOIN shared_sessions s ON s.id = a.shared_session_id \
+         WHERE a.shared_session_id IN ({...session_ids}) \
+           AND a.device_id = s.device_id \
+           AND a.kind IN ('auto_answered', 'owner_approved', 'owner_declined', 'held_for_owner', 'request_received') \
+         ORDER BY a.shared_session_id ASC, a.at ASC, a.id ASC"
     )
     .select_as::<SessionActivityEventRow>()
     .await?;
@@ -238,20 +241,28 @@ fn accumulate_traffic(
             _ => {}
         }
     }
+    let mut owners_by_grantee: HashMap<i64, std::collections::HashSet<i64>> = HashMap::new();
+    for pairing in pairings {
+        if pairing.owner_session_id != pairing.grantee_session_id {
+            owners_by_grantee
+                .entry(pairing.grantee_session_id)
+                .or_default()
+                .insert(pairing.owner_session_id);
+        }
+    }
     let mut out: HashMap<i64, TrafficCounts> = HashMap::new();
     for session in sessions {
         let mut total = by_scope
             .get(&(session.id, session.device_id))
             .copied()
             .unwrap_or_default();
-        for pairing in pairings
-            .iter()
-            .filter(|p| p.grantee_session_id == session.id && p.owner_session_id != session.id)
-        {
-            if let Some(legacy) = by_scope.get(&(pairing.owner_session_id, session.device_id)) {
-                total.sent = total.sent.saturating_add(legacy.sent);
-                total.received = total.received.saturating_add(legacy.received);
-                total.answered = total.answered.saturating_add(legacy.answered);
+        if let Some(owner_sessions) = owners_by_grantee.get(&session.id) {
+            for &owner_session_id in owner_sessions {
+                if let Some(legacy) = by_scope.get(&(owner_session_id, session.device_id)) {
+                    total.sent = total.sent.saturating_add(legacy.sent);
+                    total.received = total.received.saturating_add(legacy.received);
+                    total.answered = total.answered.saturating_add(legacy.answered);
+                }
             }
         }
         out.insert(session.id, total);
@@ -275,7 +286,7 @@ pub async fn session_traffic_counts(user_id: i64) -> laravel::Result<HashMap<i64
     }
     let session_ids: Vec<i64> = sessions.iter().map(|s| s.id).collect();
     let pairings = db::query!(
-        "SELECT gs.id AS grantee_session_id, g.shared_session_id AS owner_session_id \
+        "SELECT DISTINCT gs.id AS grantee_session_id, g.shared_session_id AS owner_session_id \
          FROM grants g JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
          WHERE gs.id IN ({...session_ids})"
     )
@@ -427,5 +438,33 @@ mod tests {
         assert_eq!((counts[&2].sent, counts[&2].received), (0, 5));
         let empty = accumulate_traffic(&sessions[..1], &[], &[]);
         assert_eq!(empty[&1], TrafficCounts::default());
+    }
+
+    #[test]
+    fn duplicate_pairings_never_double_count_legacy_traffic() {
+        let sessions = [
+            TrafficScopeRow {
+                id: 1,
+                device_id: 10,
+            },
+            TrafficScopeRow {
+                id: 2,
+                device_id: 20,
+            },
+        ];
+        // Two separate grants between the same owner and grantee sessions.
+        let pairings = [
+            PairingRow {
+                grantee_session_id: 2,
+                owner_session_id: 1,
+            },
+            PairingRow {
+                grantee_session_id: 2,
+                owner_session_id: 1,
+            },
+        ];
+        let rows = [traffic(1, 20, "request_sent", 1)];
+        let counts = accumulate_traffic(&sessions, &pairings, &rows);
+        assert_eq!(counts[&2].sent, 1);
     }
 }

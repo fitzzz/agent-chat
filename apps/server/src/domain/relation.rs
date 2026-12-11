@@ -84,8 +84,11 @@ pub fn check_relation(
         return Ok(Direction::GranteeToOwner);
     }
     if owner_to_grantee {
-        // Owners may still deliver replies and `GrantRevoked`/receipt notices to a muted,
-        // stopped, or revoked grantee; an expired grant closes both directions.
+        // Revoked and expired grants close both directions; already-queued closing notices
+        // committed before revocation remain deliverable from the mailbox.
+        if grant.revoked {
+            return Err(ReasonCode::NotAuthorized);
+        }
         if grant.expired {
             return Err(ReasonCode::Expired);
         }
@@ -247,11 +250,11 @@ mod tests {
                 Err(ReasonCode::NotAuthorized),
             ),
             (
-                "revoked grant, owner side still delivers GrantRevoked notice",
+                "revoked grant, owner side is also denied",
                 owner,
                 grantee,
                 Some(GrantFacts { revoked: true, ..g }),
-                Ok(Direction::OwnerToGrantee),
+                Err(ReasonCode::NotAuthorized),
             ),
             (
                 "revoked and expired grant, owner side",
@@ -262,7 +265,7 @@ mod tests {
                     expired: true,
                     ..g
                 }),
-                Err(ReasonCode::Expired),
+                Err(ReasonCode::NotAuthorized),
             ),
             (
                 "expired grant",

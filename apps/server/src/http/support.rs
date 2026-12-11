@@ -12,49 +12,92 @@ use crate::store::users::UserRow;
 /// This instance's public origin (`APP_URL` without a trailing slash).
 #[must_use]
 pub fn server_url() -> String {
-    laravel::config().app.url.trim_end_matches('/').to_owned()
+    let raw = &laravel::config().app.url;
+    crate::domain::validate_server_origin(raw)
+        .unwrap_or_else(|_| raw.trim_end_matches('/').to_owned())
 }
 
-/// OS-specific install commands with the server URL pre-filled.
+fn sh_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn ps_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "''"))
+}
+
+/// OS-specific install commands with the server URL pre-filled and shell-quoted.
 #[must_use]
 pub fn install_commands(origin: &str) -> Vec<InstallCommand> {
     let brand = Brand::CURRENT;
     let env = brand.env_var("SERVER");
+    let unix_url = sh_quote(&format!("{origin}/install/unix"));
+    let unix_origin = sh_quote(origin);
+    let ps_origin = ps_quote(origin);
+    let ps_url = ps_quote(&format!("{origin}/install.ps1"));
     vec![
         InstallCommand {
             os: "linux".into(),
             label: "Linux".into(),
-            command: format!("curl -fsSL {origin}/install/unix | sh -s -- --server {origin}"),
+            command: format!("curl -fsSL {unix_url} | sh -s -- --server {unix_origin}"),
         },
         InstallCommand {
             os: "macos".into(),
             label: "macOS".into(),
-            command: format!("curl -fsSL {origin}/install/unix | sh -s -- --server {origin}"),
+            command: format!("curl -fsSL {unix_url} | sh -s -- --server {unix_origin}"),
         },
         InstallCommand {
             os: "windows".into(),
             label: "Windows (PowerShell)".into(),
-            command: format!("$env:{env}='{origin}'; irm {origin}/install.ps1 | iex"),
+            command: format!("$env:{env}={ps_origin}; irm {ps_url} | iex"),
         },
     ]
 }
 
 /// A participant's directory entry: public identity, active devices, online flag. Never email.
 pub async fn directory_entry(user: &UserRow) -> laravel::Result<DirectoryParticipant> {
-    let now = now_ms();
-    let rows = devices::for_user(user.id, false).await?;
-    let online = rows.iter().any(|device| device.is_online(now));
-    let mut records = Vec::with_capacity(rows.len());
-    for row in &rows {
-        records.push(row.record()?);
+    let mut entries = directory_entries(std::slice::from_ref(user)).await?;
+    entries
+        .pop()
+        .ok_or_else(|| laravel::abort_with(500, "directory entry vanished"))
+}
+
+/// Batched directory entries for a slice of participants in constant queries per chunk (zero N+1),
+/// preserving input order and omitting revoked devices and LAN presence fields.
+pub async fn directory_entries(users: &[UserRow]) -> laravel::Result<Vec<DirectoryParticipant>> {
+    if users.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(DirectoryParticipant {
-        id: user.participant()?,
-        handle: user.handle.clone(),
-        display_name: user.name.clone(),
-        online,
-        devices: records,
-    })
+    let now = now_ms();
+    let mut devices_by_user: std::collections::HashMap<i64, Vec<devices::DeviceRow>> =
+        std::collections::HashMap::with_capacity(users.len());
+    let mut user_ids: Vec<i64> = users.iter().map(|u| u.id).collect();
+    user_ids.sort_unstable();
+    user_ids.dedup();
+    for chunk in user_ids.chunks(500) {
+        for device in devices::for_users_active(chunk).await? {
+            devices_by_user
+                .entry(device.user_id)
+                .or_default()
+                .push(device);
+        }
+    }
+    let mut out = Vec::with_capacity(users.len());
+    for user in users {
+        let rows = devices_by_user.get(&user.id).map_or(&[][..], Vec::as_slice);
+        let online = rows.iter().any(|device| device.is_online(now));
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            records.push(row.record()?);
+        }
+        out.push(DirectoryParticipant {
+            id: user.participant()?,
+            handle: user.handle.clone(),
+            display_name: user.name.clone(),
+            online,
+            devices: records,
+        });
+    }
+    Ok(out)
 }
 
 /// Tells every active device of a participant that `what` changed.

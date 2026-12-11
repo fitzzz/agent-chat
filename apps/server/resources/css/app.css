@@ -648,6 +648,8 @@ svg {
 
 .map-canvas {
   width: 100%;
+  container-type: inline-size;
+  container-name: shared-map;
 }
 
 /* Tracks: owner | left wire | your card | middle wire | their card | right wire + bracket |
@@ -656,9 +658,9 @@ svg {
 .map-grid {
   display: grid;
   grid-template-columns:
-    max-content minmax(var(--map-wire-min), 0.5fr) minmax(var(--map-card-min), var(--map-card-max))
+    minmax(72px, 128px) minmax(var(--map-wire-min), 0.5fr) minmax(var(--map-card-min), var(--map-card-max))
     minmax(var(--map-mid-min), 2fr) minmax(var(--map-card-min), var(--map-card-max))
-    minmax(var(--map-wire-min), 0.5fr) minmax(var(--map-peer-min), max-content);
+    minmax(var(--map-wire-min), 0.5fr) minmax(var(--map-peer-min), 196px);
   align-items: center;
 }
 
@@ -722,7 +724,10 @@ svg {
 }
 
 /* The computer name is one unbroken token; a long one wraps at its hyphens, never mid-word. */
-.owner-node-text > .owner-device {
+.owner-node-text > .owner-device,
+.owner-node .node-name,
+.peer-node .node-name,
+.peer-node .node-sub {
   max-width: 100%;
   overflow-wrap: anywhere;
 }
@@ -2001,6 +2006,79 @@ svg {
   .settings-band {
     grid-template-columns: 1fr;
     gap: 14px;
+  }
+}
+
+/* Switch to the stacked layout based on actual map container width so tablet viewports with the
+   sidebar open never overflow horizontally. */
+@container shared-map (max-width: 720px) {
+  .map-col-head {
+    display: none;
+  }
+
+  .map-grid {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+
+  .owner-node {
+    flex-direction: row;
+    justify-content: center;
+    padding-right: 0;
+    min-width: 0;
+    max-width: none;
+  }
+
+  .owner-node > svg {
+    width: 32px;
+    height: 32px;
+  }
+
+  .wire-left,
+  .wire-right,
+  .owner-node::after,
+  .peer-node::before {
+    display: none;
+  }
+
+  .map-group {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+  }
+
+  .peer-node {
+    padding-left: 0;
+    justify-content: flex-start;
+  }
+
+  .map-row {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--subtle);
+  }
+
+  .map-row .session-card {
+    margin: 0;
+    width: 100%;
+    background: var(--surface);
+  }
+
+  .wire-mid {
+    padding: 2px 0;
+  }
+
+  .wire-mid::before {
+    display: none;
   }
 }
 

@@ -6,7 +6,8 @@ export type SharedProps = {
   user: { handle: string; name: string } | null;
   insecure_http_warning: boolean;
   server_url?: string;
-  flash?: { status?: string };
+  flash?: { status?: string } | null;
+  linking_device_id?: string | null;
 };
 
 // Dial 1, "Questions go to". `live_read_only` is the default for new accounts.
@@ -50,7 +51,7 @@ export const ACTION_POLICY_LABELS: Record<ActionPolicy, string> = {
 
 export const ACTION_POLICY_DESCRIPTIONS: Record<ActionPolicy, string> = {
   ask_before_actions:
-    'Any file edit or command someone asks for pauses once for your Allow or Decline.',
+    'Explicitly locks this session to read-only for automatic answers and pauses any requested file edit or command for your Allow or Decline.',
   allow_own_computers:
     'Your own linked computers can edit files and run commands here without asking. Everyone else still asks.',
   allow_everyone_here:
@@ -85,9 +86,11 @@ export function activityStatus(kind: ActivityEventKind): {
     case 'blocked_by_policy':
     case 'owner_declined':
       return { tone: 'blocked', label: 'Blocked' };
-    case 'auto_answered':
-    case 'owner_approved':
     case 'redacted_outbound':
+      return { tone: 'answered', label: 'Redacted' };
+    case 'owner_approved':
+      return { tone: 'answered', label: 'Approved' };
+    case 'auto_answered':
     case 'request_received':
       return { tone: 'answered', label: 'Answered' };
     case 'request_sent':
@@ -104,9 +107,9 @@ export function activitySummary(kind: ActivityEventKind, outcome: string): strin
     case 'owner_declined':
       return 'You declined this request';
     case 'owner_approved':
-      return 'Answered after your approval';
+      return 'Approved on your computer';
     case 'redacted_outbound':
-      return 'Answered after redacting private values';
+      return 'Redacted private values before sending';
     case 'auto_answered':
       return outcome === 'answered'
         ? 'Answered automatically from shared session'

@@ -1,6 +1,6 @@
 //! The ciphertext mailbox: source of truth for every relayed envelope.
 
-use agentchat_protocol::SealedEnvelope;
+use agentchat_protocol::{ReasonCode, SealedEnvelope};
 use agentchat_server_contract::{MailboxEnvelopeItem, MailboxPage};
 use laravel::db;
 
@@ -9,6 +9,8 @@ use crate::domain::limits::{
     MAILBOX_PAGE_LIMIT,
 };
 use crate::domain::now_ms;
+use crate::domain::relation::{Party, check_relation};
+use crate::store::{devices, shares};
 
 #[derive(Clone, Debug, db::FromRow)]
 pub struct MailboxRow {
@@ -28,6 +30,8 @@ pub enum Inserted {
     Conflict,
     /// Per-recipient or per-grant mailbox quota would be exceeded.
     QuotaExceeded,
+    /// Authorization or expiry changed before the insert committed.
+    Denied(ReasonCode),
 }
 
 #[derive(Debug)]
@@ -36,7 +40,7 @@ pub struct NewItem<'a> {
     pub to_device_id: i64,
     pub from_device_id: i64,
     pub grant_id: i64,
-    pub sealed: &'a SealedEnvelope,
+    pub sealed_json: &'a str,
     pub size_bytes: i64,
     pub expires_at: i64,
 }
@@ -49,26 +53,36 @@ async fn find_by_envelope_id(envelope_id: &str) -> laravel::Result<Option<Mailbo
     .await
 }
 
-/// Inserts an envelope, idempotently by envelope id, while atomically enforcing per-recipient and
-/// per-grant active mailbox quotas. Idempotent retries of an already-stored envelope consume zero
-/// additional quota.
+/// Fast-path idempotency lookup so retries of already-accepted envelopes bypass rate limits and
+/// quotas without consuming additional budget.
+pub async fn find_existing(
+    envelope_id: &str,
+    from_device_id: i64,
+) -> laravel::Result<Option<Inserted>> {
+    Ok(find_by_envelope_id(envelope_id).await?.map(|existing| {
+        if existing.from_device_id == from_device_id {
+            Inserted::Duplicate(existing.id)
+        } else {
+            Inserted::Conflict
+        }
+    }))
+}
+
+/// Inserts an envelope, idempotently by envelope id, while atomically re-verifying sender,
+/// recipient, grant, and session authorization AND enforcing per-recipient and per-grant active
+/// mailbox quotas under consistently ordered locks.
 pub async fn insert(item: NewItem<'_>) -> laravel::Result<Inserted> {
     let envelope_id = item.envelope_id;
     let to = item.to_device_id;
     let from = item.from_device_id;
     let grant = item.grant_id;
-    let sealed = serde_json::to_string(item.sealed)?;
+    let sealed = item.sealed_json;
     let size = item.size_bytes.max(0);
     let expires_at = item.expires_at;
-    let now = now_ms();
 
     // Fast-path idempotency check: duplicate retries bypass quota completely.
-    if let Some(existing) = find_by_envelope_id(envelope_id).await? {
-        return Ok(if existing.from_device_id == from {
-            Inserted::Duplicate(existing.id)
-        } else {
-            Inserted::Conflict
-        });
+    if let Some(existing) = find_existing(envelope_id, from).await? {
+        return Ok(existing);
     }
 
     let max_rows = MAILBOX_MAX_ROWS_PER_RECIPIENT;
@@ -76,11 +90,17 @@ pub async fn insert(item: NewItem<'_>) -> laravel::Result<Inserted> {
     let max_grant_bytes = MAILBOX_MAX_BYTES_PER_GRANT;
 
     let result = db::transaction(async |_tx| {
-        // Serialize concurrent quota checks for the recipient device and grant across SQLite and
-        // PostgreSQL (no-op UPDATE acquires row/write locks portably without dialect-specific SQL).
-        db::query!("UPDATE devices SET last_seen_at = last_seen_at WHERE id = {to}")
+        // Lock devices in ascending primary-key order (preventing bidirectional deadlocks), then
+        // lock the grant row, across SQLite and PostgreSQL without dialect-specific SQL.
+        let (first_dev, second_dev) = if from <= to { (from, to) } else { (to, from) };
+        db::query!("UPDATE devices SET last_seen_at = last_seen_at WHERE id = {first_dev}")
             .update()
             .await?;
+        if second_dev != first_dev {
+            db::query!("UPDATE devices SET last_seen_at = last_seen_at WHERE id = {second_dev}")
+                .update()
+                .await?;
+        }
         db::query!("UPDATE grants SET muted = muted WHERE id = {grant}")
             .update()
             .await?;
@@ -91,6 +111,35 @@ pub async fn insert(item: NewItem<'_>) -> laravel::Result<Inserted> {
             } else {
                 Inserted::Conflict
             });
+        }
+
+        // Re-read authoritative sender, recipient, and grant state under the locks so a concurrent
+        // revocation, mute, or session stop cannot be raced by an in-flight submission.
+        let now = now_ms();
+        if expires_at <= now {
+            return Ok(Inserted::Denied(ReasonCode::Expired));
+        }
+        let Some(sender_dev) = devices::find(from).await? else {
+            return Ok(Inserted::Denied(ReasonCode::NotAuthorized));
+        };
+        let Some(recipient_dev) = devices::find(to).await? else {
+            return Ok(Inserted::Denied(ReasonCode::NotAuthorized));
+        };
+        let grant_row = shares::find_grant(grant).await?;
+        if let Err(code) = check_relation(
+            Party {
+                device: sender_dev.id,
+                user: sender_dev.user_id,
+                device_revoked: sender_dev.revoked_at.is_some(),
+            },
+            Party {
+                device: recipient_dev.id,
+                user: recipient_dev.user_id,
+                device_revoked: recipient_dev.revoked_at.is_some(),
+            },
+            grant_row.as_ref().map(|g| g.facts(now)),
+        ) {
+            return Ok(Inserted::Denied(code));
         }
 
         let inserted_id = db::query!(

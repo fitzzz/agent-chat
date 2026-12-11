@@ -18,6 +18,8 @@ pub fn configure() -> ApplicationBuilder {
             ("APP_URL", "https://chat.test"),
             ("AGENTCHAT_ALLOW_INSECURE_HTTP", "true"),
             ("AGENTCHAT_HUB", "local"),
+            ("AGENTCHAT_RELEASES_URL", ""),
+            ("AGENTCHAT_TRUSTED_PROXIES", ""),
             ("BCRYPT_ROUNDS", "4"),
             ("BROADCAST_CONNECTION", "discard"),
             ("CACHE_STORE", "memory"),

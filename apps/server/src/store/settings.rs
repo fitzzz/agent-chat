@@ -118,13 +118,35 @@ pub async fn find_by_public_id(public_id: &str) -> laravel::Result<Option<Settin
     .await
 }
 
-/// Pending requests addressed to one device.
+/// Locks a participant's row portably inside a transaction to serialize account-wide setting
+/// mutations across SQLite and PostgreSQL.
+pub async fn lock_user(user_id: i64) -> laravel::Result<()> {
+    db::query!("UPDATE users SET created_at = created_at WHERE id = {user_id}")
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// Locks a shared session's row portably inside a transaction to serialize per-session setting
+/// mutations, stops, and ACKs across SQLite and PostgreSQL.
+pub async fn lock_session(session_id: i64) -> laravel::Result<()> {
+    db::query!("UPDATE shared_sessions SET created_at = created_at WHERE id = {session_id}")
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// Pending requests addressed to one device (excluding requests targeting stopped sessions).
 pub async fn pending_for_device(device_id: i64) -> laravel::Result<Vec<SettingRequestRow>> {
     let pending = enum_str(SettingRequestStatus::Pending);
     db::query!(
-        "SELECT id, public_id, user_id, device_id, shared_session_id, kind, payload_json, status, \
-         created_at, decided_at FROM setting_requests WHERE device_id = {device_id} \
-         AND status = {pending} ORDER BY id"
+        "SELECT sr.id, sr.public_id, sr.user_id, sr.device_id, sr.shared_session_id, sr.kind, \
+         sr.payload_json, sr.status, sr.created_at, sr.decided_at \
+         FROM setting_requests sr \
+         LEFT JOIN shared_sessions s ON s.id = sr.shared_session_id \
+         WHERE sr.device_id = {device_id} AND sr.status = {pending} \
+           AND (sr.shared_session_id IS NULL OR s.stopped_at IS NULL) \
+         ORDER BY sr.id"
     )
     .select_as()
     .await
@@ -189,13 +211,14 @@ pub async fn pending_account_request(
     .await
 }
 
-/// Pending requests waiting for this participant's local confirmation. Account-wide requests are
-/// fanned out to every device but count once.
+/// Pending requests waiting for this participant's local confirmation (excluding stopped sessions).
+/// Account-wide requests are fanned out to every device but count once.
 pub async fn count_pending_for_user(user_id: i64) -> laravel::Result<i64> {
     let pending = enum_str(SettingRequestStatus::Pending);
     let per_session = db::query!(
-        "SELECT COUNT(*) FROM setting_requests WHERE user_id = {user_id} AND status = {pending} \
-         AND shared_session_id IS NOT NULL"
+        "SELECT COUNT(*) FROM setting_requests sr \
+         JOIN shared_sessions s ON s.id = sr.shared_session_id \
+         WHERE sr.user_id = {user_id} AND sr.status = {pending} AND s.stopped_at IS NULL"
     )
     .scalar::<i64>()
     .await?
@@ -236,6 +259,23 @@ pub async fn expire_pending_for_session(shared_session_id: i64) -> laravel::Resu
     db::query!(
         "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
          WHERE shared_session_id = {shared_session_id} AND status = {pending}"
+    )
+    .update()
+    .await?;
+    Ok(())
+}
+
+/// Supersedes pending widening requests for a batch of stopped/retired sessions.
+pub async fn expire_pending_for_sessions(shared_session_ids: &[i64]) -> laravel::Result<()> {
+    if shared_session_ids.is_empty() {
+        return Ok(());
+    }
+    let pending = enum_str(SettingRequestStatus::Pending);
+    let expired = enum_str(SettingRequestStatus::Expired);
+    let now = now_ms();
+    db::query!(
+        "UPDATE setting_requests SET status = {expired}, decided_at = {now} \
+         WHERE shared_session_id IN ({...shared_session_ids}) AND status = {pending}"
     )
     .update()
     .await?;

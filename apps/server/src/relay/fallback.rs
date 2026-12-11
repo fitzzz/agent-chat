@@ -15,13 +15,18 @@ use laravel::http::NoContent;
 use laravel::http::sse::{Event, EventStream};
 use laravel::prelude::*;
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 
 use super::hub::{Hub, Signal};
+use super::session::RECONCILE_INTERVAL;
 use super::submit::submit;
 use crate::domain::limits::{LONG_POLL_MAX_S, SSE_MAX_STREAM_S};
 use crate::http::extract::{ApiJson, QueryParams};
 use crate::http::guards::DeviceUser;
 use crate::store::{devices, mailbox};
+
+/// Maximum time a backlog-only (`max_s=0`) SSE send may stall on a slow consumer.
+const SSE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `POST /api/v1/mailbox`
 pub async fn post(
@@ -57,8 +62,9 @@ async fn wait_for_mail(
     let wait = async {
         loop {
             match events.recv().await {
+                Ok(event) if matches!(event.signal, Signal::Resync) => return WaitOutcome::Mail,
                 Ok(event) if event.device == device => match event.signal {
-                    Signal::Mailbox { .. } => return WaitOutcome::Mail,
+                    Signal::Mailbox { .. } | Signal::Resync => return WaitOutcome::Mail,
                     Signal::Revoked => return WaitOutcome::Revoked,
                     Signal::Changed { .. } => {}
                 },
@@ -89,17 +95,20 @@ pub async fn long_poll(
     let after = query.u64("after")?.unwrap_or(0);
     let wait = query.u64("wait")?.unwrap_or(0).min(LONG_POLL_MAX_S);
     let device = me.device_pk();
-    // Subscribe before the first read so an insert between read and wait still wakes us.
+    // Subscribe before revalidating and reading so neither revocation nor new mail is missed.
     let mut events = hub.subscribe();
+    if is_revoked(device).await? {
+        return Err(laravel::abort_with(401, "device revoked"));
+    }
     let page = mailbox::page(device, after).await?;
     if !page.items.is_empty() || wait == 0 {
         return Ok(Json(page));
     }
-    if wait_for_mail(&mut events, device, Duration::from_secs(wait)).await == WaitOutcome::Revoked
-        || is_revoked(device).await?
-    {
+    let outcome = wait_for_mail(&mut events, device, Duration::from_secs(wait)).await;
+    if is_revoked(device).await? {
         return Err(laravel::abort_with(401, "device revoked"));
     }
+    let _ = outcome;
     Ok(Json(mailbox::page(device, after).await?))
 }
 
@@ -121,61 +130,121 @@ pub async fn stream(
     let hub: Arc<Hub> = hub.into();
 
     let stream = EventStream::channel(async move |sender| {
-        let _connection = hub.connect(device);
+        // Subscribe BEFORE revalidating so a revocation in the startup gap is never missed.
         let mut events = hub.subscribe();
+        if is_revoked(device).await? {
+            return Ok(());
+        }
+        let _connection = hub.connect(device);
+        let deadline = if max_s > 0 {
+            Some(Instant::now() + Duration::from_secs(max_s))
+        } else {
+            None
+        };
 
-        let drain = async |mut cursor: u64| -> laravel::Result<u64> {
+        let send_bounded = async |event: Event| -> laravel::Result<bool> {
+            let timeout = match deadline {
+                Some(limit) => {
+                    let Some(rem) = limit.checked_duration_since(Instant::now()) else {
+                        return Ok(false);
+                    };
+                    rem.min(SSE_STALL_TIMEOUT)
+                }
+                None => SSE_STALL_TIMEOUT,
+            };
+            match tokio::time::timeout(timeout, sender.send(event)).await {
+                Ok(Ok(())) => Ok(true),
+                Ok(Err(_)) | Err(_) => Ok(false),
+            }
+        };
+
+        let drain = async |mut cursor: u64| -> laravel::Result<Option<u64>> {
             loop {
+                if is_revoked(device).await? {
+                    return Ok(None);
+                }
+                if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                    return Ok(None);
+                }
                 let page = mailbox::page(device, cursor).await?;
                 for item in page.items {
-                    sender
-                        .send(Event::new(
-                            "deliver",
-                            Json(MailboxEvent::Deliver {
-                                cursor: item.cursor,
-                                envelope: item.envelope,
-                            }),
-                        ))
-                        .await?;
+                    if !send_bounded(Event::new(
+                        "deliver",
+                        Json(MailboxEvent::Deliver {
+                            cursor: item.cursor,
+                            envelope: item.envelope,
+                        }),
+                    ))
+                    .await?
+                    {
+                        return Ok(None);
+                    }
                 }
                 cursor = cursor.max(page.head);
                 if !page.has_more {
-                    return Ok(cursor);
+                    return Ok(Some(cursor));
                 }
             }
         };
 
-        let mut cursor = drain(after).await?;
-        sender
-            .send(Event::new(
-                "available",
-                Json(MailboxEvent::Available { head: cursor }),
-            ))
-            .await?;
+        let Some(mut cursor) = drain(after).await? else {
+            return Ok(());
+        };
+        if !send_bounded(Event::new(
+            "available",
+            Json(MailboxEvent::Available { head: cursor }),
+        ))
+        .await?
+        {
+            return Ok(());
+        }
 
-        let deadline = tokio::time::sleep(Duration::from_secs(max_s));
-        tokio::pin!(deadline);
+        // `max_s=0` explicitly requests backlog-only delivery and closes cleanly after `available`.
+        let Some(deadline_instant) = deadline else {
+            return Ok(());
+        };
+
+        let sleep = tokio::time::sleep_until(deadline_instant);
+        tokio::pin!(sleep);
+        let mut reconcile = tokio::time::interval(RECONCILE_INTERVAL);
+        reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        reconcile.tick().await;
+
         loop {
             tokio::select! {
-                () = &mut deadline => break,
+                () = &mut sleep => break,
+                _ = reconcile.tick() => {
+                    let Some(next) = drain(cursor).await? else { break };
+                    cursor = next;
+                }
                 event = events.recv() => match event {
+                    Ok(event) if matches!(event.signal, Signal::Resync) => {
+                        let Some(next) = drain(cursor).await? else { break };
+                        cursor = next;
+                    }
                     Ok(event) if event.device == device => match event.signal {
-                        Signal::Mailbox { .. } => {
-                            cursor = drain(cursor).await?;
+                        Signal::Mailbox { .. } | Signal::Resync => {
+                            let Some(next) = drain(cursor).await? else { break };
+                            cursor = next;
                         }
                         Signal::Changed { what } => {
-                            sender
-                                .send(Event::new("changed", Json(MailboxEvent::Changed { what })))
-                                .await?;
+                            if is_revoked(device).await? {
+                                break;
+                            }
+                            if !send_bounded(Event::new("changed", Json(MailboxEvent::Changed { what }))).await? {
+                                break;
+                            }
                         }
-                        Signal::Revoked => break,
+                        Signal::Revoked => {
+                            if is_revoked(device).await? {
+                                break;
+                            }
+                        }
                     },
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if is_revoked(device).await? {
-                            break;
-                        }
-                        cursor = drain(cursor).await?;
+                        let Some(next) = drain(cursor).await? else { break };
+                        cursor = next;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },

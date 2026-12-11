@@ -547,3 +547,66 @@ async fn link_rejects_non_loopback_and_malformed_callbacks_against_open_redirect
         .unwrap();
     assert_eq!(pending.status, app::store::logins::PENDING);
 }
+
+#[laravel::test]
+async fn activity_enforces_participant_scope_and_at_prefixed_friend_routes_work(app: Application) {
+    let alice_user = user("alice").await;
+    let stranger_user = app::store::users::create(
+        "stranger",
+        "Secret Stranger Name",
+        "stranger@example.com",
+        support::PASSWORD,
+    )
+    .await
+    .unwrap();
+    let alice = enroll(&app, &alice_user, "alice-box", 91).await;
+
+    // Unrelated participant id is rejected with the exact same 422 as an unknown id (SV-21).
+    app.post("/api/v1/activity")
+        .token(&alice.token)
+        .json(json!({
+            "kind": "request_sent",
+            "peer": stranger_user.public_id,
+            "outcome": "sent",
+            "redactions": 0,
+            "duration_ms": 0,
+            "at": support::now_ms(),
+        }))
+        .await
+        .assert_unprocessable();
+
+    // Even if a fabricated row existed in the DB, /activity never discloses unrelated display names.
+    let now = i64::try_from(support::now_ms()).unwrap();
+    let alice_uid = alice_user.id;
+    let alice_dpk = alice.device_pk;
+    let stranger_uid = stranger_user.id;
+    laravel::db::query!(
+        "INSERT INTO activity (user_id, device_id, kind, peer_user_id, outcome, redactions, duration_ms, at) \
+         VALUES ({alice_uid}, {alice_dpk}, 'request_sent', {stranger_uid}, 'sent', 0, 0, {now})"
+    )
+    .insert()
+    .await
+    .unwrap();
+    let page = app.get("/activity").acting_as(&alice_user).await;
+    page.assert_ok();
+    assert!(
+        !page.text().contains("Secret Stranger Name"),
+        "activity page leaked unrelated participant display name"
+    );
+
+    // `@`-prefixed friend routes work cleanly (supporting legacy handles safely, SV-26).
+    let bob_user = user("bob.dev").await;
+    app.post("/friends/request")
+        .acting_as(&alice_user)
+        .form([("handle", "bob.dev")])
+        .await
+        .assert_redirect();
+    app.post("/friends/@alice/accept")
+        .acting_as(&bob_user)
+        .await
+        .assert_redirect();
+    app.post("/friends/@bob.dev/remove")
+        .acting_as(&alice_user)
+        .await
+        .assert_redirect();
+}

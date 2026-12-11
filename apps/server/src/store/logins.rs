@@ -75,6 +75,15 @@ pub async fn start(
     ))
 }
 
+pub async fn find(id: i64) -> laravel::Result<Option<LoginRow>> {
+    db::query!(
+        "SELECT id, bundle_json, device_name, os, user_id, status, device_id, last_polled_at, \
+         expires_at, created_at FROM device_logins WHERE id = {id}"
+    )
+    .select_one_as()
+    .await
+}
+
 pub async fn find_by_device_code(device_code: &str) -> laravel::Result<Option<LoginRow>> {
     let hash = secrets::sha256_hex(device_code);
     db::query!(
@@ -118,12 +127,14 @@ pub async fn decide(id: i64, user_id: i64, approve: bool) -> laravel::Result<boo
     Ok(changed == 1)
 }
 
-/// Atomically claims an approved login for token minting; only one poll can win.
+/// Atomically claims an approved, unexpired login for token minting; only one poll can win.
 pub async fn claim_approved(id: i64) -> laravel::Result<bool> {
     let approved = APPROVED;
     let consumed = CONSUMED;
+    let now = now_ms();
     let changed = db::query!(
-        "UPDATE device_logins SET status = {consumed} WHERE id = {id} AND status = {approved}"
+        "UPDATE device_logins SET status = {consumed} WHERE id = {id} AND status = {approved} \
+         AND expires_at > {now}"
     )
     .update()
     .await?;

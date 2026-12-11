@@ -79,9 +79,15 @@ pub fn new_setting_request_id() -> laravel::Result<String> {
 /// Trims a human label and rejects empty, control-character, or oversized values.
 #[must_use]
 pub fn clean_label(raw: &str) -> Option<String> {
+    clean_label_max(raw, limits::MAX_LABEL_CHARS)
+}
+
+/// Trims a human label and rejects empty, control-character, or values exceeding `max_chars`.
+#[must_use]
+pub fn clean_label_max(raw: &str, max_chars: usize) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
-        || trimmed.chars().count() > limits::MAX_LABEL_CHARS
+        || trimmed.chars().count() > max_chars
         || trimmed.chars().any(char::is_control)
     {
         return None;
@@ -89,14 +95,98 @@ pub fn clean_label(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// Validates a normalized handle (`1..=64` ASCII chars in `a-z`, `0-9`, `.`, `-`, `_`).
+/// Validates a normalized handle (`1..=64` ASCII chars in `a-z`, `0-9`, `.`, `-`, `_`),
+/// rejecting reserved dot path segments `.` and `..`.
 #[must_use]
 pub fn is_valid_handle(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= 64
+        && raw != "."
+        && raw != ".."
         && raw.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_' || b == b'.'
         })
+}
+
+/// Validates a password against the shared character floor and bcrypt UTF-8 byte ceiling.
+///
+/// # Errors
+///
+/// Returns a user-facing validation message when the password is too short or exceeds 72 bytes.
+pub fn validate_password(raw: &str) -> Result<(), &'static str> {
+    if raw.chars().count() < limits::MIN_PASSWORD_LEN {
+        return Err("Password must be at least 12 characters.");
+    }
+    if raw.len() > limits::MAX_PASSWORD_BYTES {
+        return Err("Password must be 72 bytes or fewer.");
+    }
+    Ok(())
+}
+
+/// Validates that `APP_URL` is a root-only HTTP(S) origin with no path prefix, query, fragment,
+/// or userinfo, returning the normalized origin without a trailing slash.
+///
+/// # Errors
+///
+/// Returns a description of why the URL cannot be used as a root-only server origin.
+pub fn validate_server_origin(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err("APP_URL must start with http:// or https://");
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("APP_URL must use http or https");
+    }
+    if rest.is_empty()
+        || rest.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '@' | '?' | '#' | '\\')
+        })
+    {
+        return Err("APP_URL contains invalid characters, userinfo, query, or fragment");
+    }
+    let rest_no_trailing = rest.strip_suffix('/').unwrap_or(rest);
+    if rest_no_trailing.contains('/') {
+        return Err("APP_URL must be a root origin without a path prefix");
+    }
+    if rest_no_trailing.is_empty() {
+        return Err("APP_URL must include a host");
+    }
+    let (host, port) = if let Some(after_open) = rest_no_trailing.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("APP_URL has an unclosed IPv6 host");
+        };
+        if ipv6.is_empty() {
+            return Err("APP_URL has an empty IPv6 host");
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err("APP_URL has an invalid host suffix");
+        };
+        (format!("[{ipv6}]"), port)
+    } else if let Some((h, p)) = rest_no_trailing.rsplit_once(':') {
+        if h.is_empty() {
+            return Err("APP_URL must include a host");
+        }
+        (h.to_ascii_lowercase(), Some(p))
+    } else {
+        (rest_no_trailing.to_ascii_lowercase(), None)
+    };
+    if let Some(p) = port {
+        let parsed: u16 = p.parse().map_err(|_| "APP_URL has an invalid port")?;
+        if parsed == 0 {
+            return Err("APP_URL port must be non-zero");
+        }
+        let is_default = (scheme == "https" && parsed == 443) || (scheme == "http" && parsed == 80);
+        if is_default {
+            return Ok(format!("{scheme}://{host}"));
+        }
+        return Ok(format!("{scheme}://{host}:{parsed}"));
+    }
+    Ok(format!("{scheme}://{host}"))
 }
 
 /// Validates a normalized email address (`local@domain.tld`, no whitespace or control chars).
@@ -139,6 +229,8 @@ mod tests {
     fn handle_and_email_validation_rules() {
         assert!(is_valid_handle("alice_1.dev-2"));
         assert!(!is_valid_handle(""));
+        assert!(!is_valid_handle("."));
+        assert!(!is_valid_handle(".."));
         assert!(!is_valid_handle("Alice"));
         assert!(!is_valid_handle("bad handle"));
         assert!(!is_valid_handle(&"a".repeat(65)));
@@ -151,5 +243,33 @@ mod tests {
         assert!(!is_valid_email("alice@example."));
         assert!(!is_valid_email("alice@a@b.com"));
         assert!(!is_valid_email("alice @example.com"));
+    }
+
+    #[test]
+    fn password_and_server_origin_validation() {
+        assert!(validate_password(&"a".repeat(12)).is_ok());
+        assert!(validate_password(&"a".repeat(72)).is_ok());
+        assert!(validate_password(&"a".repeat(11)).is_err());
+        assert!(validate_password(&"a".repeat(73)).is_err());
+        // 19 4-byte emoji = 76 bytes (> 72), even though only 19 characters.
+        assert!(validate_password(&"\u{1F600}".repeat(19)).is_err());
+        assert!(validate_password(&"\u{1F600}".repeat(18)).is_ok());
+
+        assert_eq!(
+            validate_server_origin("https://Chat.Example.com/"),
+            Ok("https://chat.example.com".to_owned())
+        );
+        assert_eq!(
+            validate_server_origin("https://chat.example.com:443"),
+            Ok("https://chat.example.com".to_owned())
+        );
+        assert_eq!(
+            validate_server_origin("http://127.0.0.1:8080/"),
+            Ok("http://127.0.0.1:8080".to_owned())
+        );
+        assert!(validate_server_origin("https://chat.example.com/team").is_err());
+        assert!(validate_server_origin("https://chat.example.com?x=1").is_err());
+        assert!(validate_server_origin("https://user@chat.example.com").is_err());
+        assert!(validate_server_origin("ftp://chat.example.com").is_err());
     }
 }

@@ -353,3 +353,122 @@ async fn redeem_rolls_back_consumed_redemption_when_grant_insert_fails(app: Appl
     )
     .await;
 }
+
+#[laravel::test]
+async fn rejected_duplicate_share_leaves_session_unchanged_and_enforces_64_char_labels(
+    app: Application,
+) {
+    let alice_user = user("alice").await;
+    let alice = enroll(&app, &alice_user, "laptop", 51).await;
+    let original = create_share(&app, &alice, ShareOptions::default(), 52).await;
+
+    // Stop the session first so we can verify a failed share creation does NOT reactivate or
+    // overwrite its title/mode (SV-09).
+    app.delete(format!("/api/v1/sessions/{}", original.session))
+        .token(&alice.token)
+        .await
+        .assert_no_content();
+    let stopped_before = app::store::shares::find_session_by_public_id(original.session.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stopped_before.stopped_at.is_some());
+
+    let (mut dup, _) = share_request(
+        &alice,
+        &ShareOptions {
+            session: Some(original.session.clone()),
+            ..ShareOptions::default()
+        },
+        53,
+    );
+    dup["id"] = json!(original.id);
+    dup["title"] = json!("Hijacked Title");
+    dup["answering_mode"] = json!("live_read_only");
+    app.post("/api/v1/shares")
+        .token(&alice.token)
+        .json(dup)
+        .await
+        .assert_status(409);
+
+    let stopped_after = app::store::shares::find_session_by_public_id(original.session.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped_after.stopped_at, stopped_before.stopped_at);
+    assert_eq!(stopped_after.title, stopped_before.title);
+    assert_eq!(stopped_after.answering_mode, stopped_before.answering_mode);
+
+    // 64-character runs_in / harness pass; 65-character values fail with 422 before mutating DB (SV-12).
+    let (mut ok64, _) = share_request(&alice, &ShareOptions::default(), 54);
+    ok64["runs_in"] = json!("a".repeat(64));
+    ok64["public_meta"]["harness"] = json!("é".repeat(64));
+    app.post("/api/v1/shares")
+        .token(&alice.token)
+        .json(ok64)
+        .await
+        .assert_created();
+
+    let (mut too_long_runs, _) = share_request(&alice, &ShareOptions::default(), 55);
+    too_long_runs["runs_in"] = json!("a".repeat(65));
+    app.post("/api/v1/shares")
+        .token(&alice.token)
+        .json(too_long_runs)
+        .await
+        .assert_unprocessable();
+
+    let (mut too_long_harness, _) = share_request(&alice, &ShareOptions::default(), 56);
+    too_long_harness["public_meta"]["harness"] = json!("é".repeat(65));
+    app.post("/api/v1/shares")
+        .token(&alice.token)
+        .json(too_long_harness)
+        .await
+        .assert_unprocessable();
+}
+
+#[laravel::test]
+async fn single_use_share_binds_to_first_redeeming_device_and_revocation_retry_cleans_children(
+    app: Application,
+) {
+    let alice_user = user("alice").await;
+    let bob_user = user("bob").await;
+    let alice = enroll(&app, &alice_user, "alice-laptop", 60).await;
+    let bob1 = enroll(&app, &bob_user, "bob-laptop", 61).await;
+    let bob2 = enroll(&app, &bob_user, "bob-desktop", 62).await;
+
+    let share = create_share(
+        &app,
+        &alice,
+        ShareOptions {
+            grantee: Some(&bob1.participant),
+            max_redemptions: 1,
+            ..ShareOptions::default()
+        },
+        63,
+    )
+    .await;
+
+    let g1 = redeem(&app, &bob1, &share).await;
+    // Same device retry is idempotent.
+    assert_eq!(redeem(&app, &bob1, &share).await, g1);
+    // Second device of the same grantee gets explicit 410 on a single-use share (SV-65).
+    app.post(format!("/api/v1/shares/{}/redeem", share.id))
+        .token(&bob2.token)
+        .json(json!({ "redeem_token": B64(share.derived.redeem_token.to_vec()) }))
+        .await
+        .assert_status(410);
+
+    // Simulate a partial device revocation (only devices.revoked_at set) and verify retry cleans up children (SV-07).
+    assert!(app::store::devices::revoke(alice.device_pk, alice_user.id).await.unwrap());
+    app.post(format!("/devices/{}/revoke", alice.id))
+        .acting_as(&alice_user)
+        .await
+        .assert_redirect();
+    app.assert_database_missing("grants", json!({ "public_id": g1.as_str(), "revoked_at": null }))
+        .await;
+    app.assert_database_missing(
+        "shares",
+        json!({ "public_id": share.id.as_str(), "revoked_at": null }),
+    )
+    .await;
+}

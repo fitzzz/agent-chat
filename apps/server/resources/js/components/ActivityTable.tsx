@@ -157,11 +157,21 @@ export function ActivityTable({
                   ? 'Paused for your review in the system tray on your computer. Approval controls stay in your local tray.'
                   : selected.kind === 'blocked_by_policy'
                     ? 'Stopped automatically by the safety guard on your computer before any reply left.'
-                    : selected.kind === 'request_sent'
-                      ? 'Your agent asked the peer on the other end of this session.'
-                      : selected.answering_mode
-                      ? `Handled using ${MODE_LABELS[selected.answering_mode]} in ${selected.duration_ms} ms.`
-                      : `Completed in ${selected.duration_ms} ms.`}
+                    : selected.kind === 'owner_declined'
+                      ? 'You declined this request on your computer; no reply was sent.'
+                      : selected.kind === 'owner_approved'
+                        ? 'You approved this request on your computer.'
+                        : selected.kind === 'redacted_outbound'
+                          ? 'Sensitive values were redacted locally before outbound content was sent.'
+                          : selected.kind === 'request_sent'
+                            ? 'Your agent asked the peer on the other end of this session.'
+                            : selected.answering_mode
+                              ? selected.duration_ms > 0
+                                ? `Handled using ${MODE_LABELS[selected.answering_mode]} in ${selected.duration_ms} ms.`
+                                : `Handled using ${MODE_LABELS[selected.answering_mode]}.`
+                              : selected.duration_ms > 0
+                                ? `Completed in ${selected.duration_ms} ms.`
+                                : 'Completed on your computer.'}
               </p>
             </section>
 
@@ -176,7 +186,11 @@ export function ActivityTable({
                 <span>
                   {selected.redactions > 0
                     ? `${selected.redactions} private value${selected.redactions === 1 ? '' : 's'} automatically redacted before sending.`
-                    : 'No secrets or private paths were detected in the outbound response.'}
+                    : selected.kind === 'auto_answered' ||
+                        selected.kind === 'request_received' ||
+                        selected.kind === 'redacted_outbound'
+                      ? 'No redactions were reported for this event.'
+                      : 'No outbound reply was sent for this event.'}
                 </span>
               </div>
             </section>

@@ -1,7 +1,11 @@
-import { useForm } from '@inertiajs/react';
+import { router, useForm } from '@inertiajs/react';
 import { Layout } from '../components/Layout';
 import { formatOsLabel } from '../shared';
 import type { LinkDevicePage } from '../types/contracts';
+
+function normalizeCode(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+}
 
 export default function LinkDevice(props: LinkDevicePage) {
   const hasCallback = Boolean(props.callback_url && props.callback_state);
@@ -12,10 +16,22 @@ export default function LinkDevice(props: LinkDevicePage) {
     callback: props.callback_url ?? '',
     state: props.callback_state ?? '',
   });
+  const previewCode = normalizeCode(props.prefilled_code ?? '');
+  const currentCode = normalizeCode(form.data.code);
+  const previewMatchesCurrent =
+    Boolean(props.device_name) && previewCode.length > 0 && currentCode === previewCode;
+
+  const lookupCode = () => {
+    if (!currentCode) return;
+    router.get('/link', { code: form.data.code }, { preserveState: false });
+  };
+
   const decide = (decision: 'approve' | 'deny') => {
+    if (!previewMatchesCurrent) return;
     form.transform((data) => ({ ...data, decision }));
     form.post('/link');
   };
+
   return (
     <Layout
       title="Link a device"
@@ -27,7 +43,7 @@ export default function LinkDevice(props: LinkDevicePage) {
       contextLabel="Local client"
     >
       <div className="link-device-card">
-        {props.device_name ? (
+        {previewMatchesCurrent && props.device_name ? (
           <>
             <p>
               <strong>{props.device_name}</strong> ({props.os ? formatOsLabel(props.os) : 'Unknown OS'}) wants to sign in as you.
@@ -42,7 +58,11 @@ export default function LinkDevice(props: LinkDevicePage) {
             )}
           </>
         ) : (
-          <p className="muted">Enter the 8-character code displayed on your computer.</p>
+          <p className="muted">
+            {props.prefilled_code && !props.device_name
+              ? 'No active device sign-in matched that code. Check the code on your computer and try again.'
+              : 'Enter the 8-character code displayed on your computer, then look up the device to verify its safety number before approving.'}
+          </p>
         )}
 
         {!showDirectApprove && (
@@ -60,22 +80,35 @@ export default function LinkDevice(props: LinkDevicePage) {
         {form.errors.code && <p className="error-text">{form.errors.code}</p>}
 
         <div className="btn-row">
-          <button
-            type="button"
-            className="btn"
-            disabled={form.processing}
-            onClick={() => decide('approve')}
-          >
-            Approve device
-          </button>
-          <button
-            type="button"
-            className="btn secondary"
-            disabled={form.processing}
-            onClick={() => decide('deny')}
-          >
-            Decline
-          </button>
+          {previewMatchesCurrent ? (
+            <>
+              <button
+                type="button"
+                className="btn"
+                disabled={form.processing}
+                onClick={() => decide('approve')}
+              >
+                Approve device
+              </button>
+              <button
+                type="button"
+                className="btn secondary"
+                disabled={form.processing}
+                onClick={() => decide('deny')}
+              >
+                Decline
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn"
+              disabled={form.processing || currentCode.length < 8}
+              onClick={lookupCode}
+            >
+              Look up device
+            </button>
+          )}
         </div>
       </div>
     </Layout>

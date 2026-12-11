@@ -300,3 +300,109 @@ async fn ungranted_directory_responses_strip_lan_candidates_and_transport_key(ap
     .assert_ok()
     .assert_json_count(0);
 }
+
+#[laravel::test]
+async fn unicode_search_and_presence_expiry_and_batched_queries(app: Application) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Non-ASCII uppercase display/device names match case-insensitively on SQLite (SV-64).
+    let alice_user = user("alice").await;
+    let elodie_user = app::store::users::create(
+        "elodie",
+        "Élodie",
+        "elodie@example.com",
+        support::PASSWORD,
+    )
+    .await
+    .unwrap();
+    let alice = enroll(&app, &alice_user, "alice-laptop", 21).await;
+    let elodie = enroll(&app, &elodie_user, "Écran-Pro", 22).await;
+    befriend(alice_user.id, elodie_user.id).await;
+
+    app.get("/api/v1/directory?q=%C3%A9lodie")
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1)
+        .assert_json_path("0.handle", "elodie");
+    app.get("/api/v1/directory?q=%C3%A9cran")
+        .token(&alice.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1)
+        .assert_json_path("0.handle", "elodie");
+
+    // 2. Stale LAN presence expires even while normal API traffic refreshes last_seen_at (SV-53).
+    let share = support::create_share(&app, &alice, support::ShareOptions::default(), 23).await;
+    let _grant = support::redeem(&app, &elodie, &share).await;
+    app.put("/api/v1/presence")
+        .token(&alice.token)
+        .json(json!({
+            "transport_key": agentchat_protocol::B64(vec![0x11; 32]),
+            "direct_candidates": ["192.168.1.50:7777"],
+        }))
+        .await
+        .assert_no_content();
+    app.get("/api/v1/presence")
+        .token(&elodie.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1);
+
+    // Advance past PRESENCE_WINDOW_MS (90s), refresh Alice's last_seen_at via /api/v1/me,
+    // and assert stale presence is no longer returned.
+    app.travel(120.seconds());
+    app.get("/api/v1/me").token(&alice.token).await.assert_ok();
+    app.get("/api/v1/presence")
+        .token(&elodie.token)
+        .await
+        .assert_ok()
+        .assert_json_count(0);
+
+    // 3. Directory, friends, people, and devices run in constant query count (zero N+1) (SV-50).
+    let count_queries = async |path: &str, token: Option<&str>| -> usize {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        laravel::db::listen(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        if let Some(tok) = token {
+            app.get(path).token(tok).await.assert_ok();
+        } else {
+            app.get(path).acting_as(&alice_user).await.assert_ok();
+        }
+        count.load(Ordering::Relaxed)
+    };
+    let dir_small = count_queries("/api/v1/directory", Some(&alice.token)).await;
+    let friends_small = count_queries("/api/v1/friends", Some(&alice.token)).await;
+    let people_small = count_queries("/people", None).await;
+    let devices_small = count_queries("/devices", None).await;
+
+    for i in 0..12 {
+        let u = user(&format!("peer{i}")).await;
+        let _d = enroll(&app, &u, &format!("peer-box-{i}"), 30 + u8::try_from(i).unwrap()).await;
+        befriend(alice_user.id, u.id).await;
+    }
+    let dir_large = count_queries("/api/v1/directory", Some(&alice.token)).await;
+    let friends_large = count_queries("/api/v1/friends", Some(&alice.token)).await;
+    let people_large = count_queries("/people", None).await;
+    let devices_large = count_queries("/devices", None).await;
+
+    assert!(
+        dir_large <= dir_small + 2,
+        "directory query count grew with participants: {dir_small} -> {dir_large}"
+    );
+    assert!(
+        friends_large <= friends_small + 2,
+        "friends query count grew with participants: {friends_small} -> {friends_large}"
+    );
+    assert!(
+        people_large <= people_small + 2,
+        "people query count grew with participants: {people_small} -> {people_large}"
+    );
+    assert!(
+        devices_large <= devices_small + 2,
+        "devices query count grew with participants: {devices_small} -> {devices_large}"
+    );
+}

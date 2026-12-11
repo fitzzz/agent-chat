@@ -24,20 +24,22 @@ use crate::config::ServerSettings;
 use crate::domain::callback::{ValidatedCallback, validate_loopback_callback};
 use crate::domain::limits::{
     LINK_ATTEMPTS_PER_MINUTE_PER_IP, LINK_ATTEMPTS_PER_MINUTE_PER_USER,
-    LOGIN_ATTEMPTS_PER_MINUTE_PER_ACCOUNT, LOGIN_ATTEMPTS_PER_MINUTE_PER_IP, MAX_PASSWORD_LEN,
-    MIN_PASSWORD_LEN, REGISTER_ATTEMPTS_PER_MINUTE_PER_IP,
+    LOGIN_ATTEMPTS_PER_MINUTE_PER_ACCOUNT, LOGIN_ATTEMPTS_PER_MINUTE_PER_IP,
+    REGISTER_ATTEMPTS_PER_MINUTE_PER_IP,
 };
 use crate::domain::secrets::normalize_user_code;
 use crate::domain::settings::{
     ModeChange, ROLE_GRANTEE, classify_mode_change, parse_mode, parse_policy_choice,
 };
-use crate::domain::{clean_label, is_valid_email, is_valid_handle, now_ms, to_ts};
+use crate::domain::{clean_label, is_valid_email, is_valid_handle, now_ms, to_ts, validate_password};
 use crate::http::handlers::api::friends::{
     check_friend_request_throttle, load_friends_overview, normalize_handle_input,
 };
 use crate::http::handlers::api::policy;
 use crate::http::handlers::api::sync::{WidenModePayload, managed_sessions, notify_stopped};
-use crate::http::support::{directory_entry, install_commands, notify_device, server_url};
+use crate::http::support::{
+    directory_entries, install_commands, notify_device, notify_user, server_url,
+};
 use crate::relay::hub::{Hub, HubEvent, Signal};
 use crate::store::friends::FriendRequestOutcome;
 use crate::store::settings::MODE_KINDS;
@@ -69,10 +71,34 @@ fn normalize_tool_key(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace([' ', '_'], "-")
 }
 
+/// Splits composite `"<harness> in <host>"` labels (e.g. `"Codex in Herdr"`) into their
+/// normalized tool keys, mirroring `SharedSessionsMap.tsx::parseRunsIn`.
+fn tool_keys_from_runs_in(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lower.find(" in ") {
+        let harness = trimmed[..pos].trim();
+        let host = trimmed[pos + 4..].trim();
+        let mut keys = Vec::with_capacity(3);
+        if !harness.is_empty() {
+            keys.push(normalize_tool_key(harness));
+        }
+        if !host.is_empty() {
+            keys.push(normalize_tool_key(host));
+        }
+        keys.push(normalize_tool_key(trimmed));
+        return keys;
+    }
+    vec![normalize_tool_key(trimmed)]
+}
+
 fn connector_catalog(active_sessions: &[SessionRow]) -> Vec<ConnectorInfoDto> {
     let active: HashSet<String> = active_sessions
         .iter()
-        .map(|s| normalize_tool_key(&s.runs_in))
+        .flat_map(|s| tool_keys_from_runs_in(&s.runs_in))
         .collect();
     CONNECTOR_CATALOG
         .iter()
@@ -147,12 +173,13 @@ async fn session_web_data(
         let active_ids: Vec<i64> = active.iter().map(|s| s.id).collect();
         let peers_by_session = shares::session_peers(active).await?;
         let counts_by_session = activity::counts_for_sessions(&active_ids).await?;
-        let pending_ids: HashSet<&str> = managed
+        let pending_counts: HashMap<&str, u32> = managed
             .iter()
-            .filter(|s| {
-                s.pending_widening_request.is_some() || s.pending_action_policy_request.is_some()
+            .map(|s| {
+                let count = u32::from(s.pending_widening_request.is_some())
+                    + u32::from(s.pending_action_policy_request.is_some());
+                (s.id.as_str(), count)
             })
-            .map(|s| s.id.as_str())
             .collect();
 
         for session in active {
@@ -165,7 +192,10 @@ async fn session_web_data(
                 .get(&session.id)
                 .copied()
                 .unwrap_or_default();
-            let extra_pending = u32::from(pending_ids.contains(session.public_id.as_str()));
+            let extra_pending = pending_counts
+                .get(session.public_id.as_str())
+                .copied()
+                .unwrap_or(0);
             out.insert(
                 session.public_id.clone(),
                 SessionWebMetaDto {
@@ -389,7 +419,8 @@ pub struct LoginForm {
     pub password: Password,
 }
 
-/// `POST /login` (5 failed attempts/min per canonical account identity + 20/min per source IP).
+/// `POST /login` (5 attempts/min per canonical account identity + 20/min per source IP,
+/// reserved atomically before password verification to bound concurrent bcrypt checks).
 pub async fn login(
     auth: Auth<UserRow>,
     form: ValidRequest<LoginForm>,
@@ -397,7 +428,7 @@ pub async fn login(
     let ip = form.request().ip();
     let ip_limit = Limit::per_minute(LOGIN_ATTEMPTS_PER_MINUTE_PER_IP);
     let ip_key = format!("login:ip:{ip}");
-    rate_limit::check(&ip_key, ip_limit).await??;
+    rate_limit::attempt(&ip_key, ip_limit).await??;
 
     let normalized = form.email.trim().to_lowercase();
     let identity = match users::find_for_login(&normalized).await? {
@@ -406,13 +437,9 @@ pub async fn login(
     };
     let account_limit = Limit::per_minute(LOGIN_ATTEMPTS_PER_MINUTE_PER_ACCOUNT);
     let account_key = format!("login:account:{identity}");
-    rate_limit::check(&account_key, account_limit).await??;
+    rate_limit::attempt(&account_key, account_limit).await??;
 
-    if let Err(error) = auth.attempt(&normalized, &form.password).await {
-        rate_limit::hit(&account_key, account_limit).await?;
-        rate_limit::hit(&ip_key, ip_limit).await?;
-        return Err(error);
-    }
+    auth.attempt(&normalized, &form.password).await?;
     rate_limit::clear(&account_key).await?;
     Ok(Redirect::intended(dashboard, ()))
 }
@@ -468,16 +495,8 @@ pub async fn register(
     if !is_valid_email(&email) {
         laravel::validation::invalid!(email => "Enter a valid email address.");
     }
-    let password_len = form.password.as_str().chars().count();
-    if password_len < MIN_PASSWORD_LEN {
-        laravel::validation::invalid!(
-            password => "Password must be at least 12 characters."
-        );
-    }
-    if password_len > MAX_PASSWORD_LEN {
-        laravel::validation::invalid!(
-            password => "Password must be 128 characters or fewer."
-        );
+    if let Err(msg) = validate_password(form.password.as_str()) {
+        laravel::validation::invalid!(password => msg);
     }
     if form.password.as_str() != form.password_confirmation.as_str() {
         laravel::validation::invalid!(
@@ -566,14 +585,12 @@ pub async fn people(Authenticated(user): Authenticated<UserRow>) -> laravel::Res
     visible_users.sort_by(|a, b| a.handle.cmp(&b.handle));
 
     let accepted_set: HashSet<i64> = accepted_friend_ids.into_iter().collect();
-    let mut friend_ids = Vec::new();
-    let mut participants = Vec::with_capacity(visible_users.len());
-    for entry_user in &visible_users {
-        if accepted_set.contains(&entry_user.id) {
-            friend_ids.push(entry_user.public_id.clone());
-        }
-        participants.push(directory_entry(entry_user).await?);
-    }
+    let friend_ids: Vec<String> = visible_users
+        .iter()
+        .filter(|entry_user| accepted_set.contains(&entry_user.id))
+        .map(|entry_user| entry_user.public_id.clone())
+        .collect();
+    let participants = directory_entries(&visible_users).await?;
 
     let active: Vec<_> = shares::sessions_for_user(user.id)
         .await?
@@ -739,7 +756,8 @@ pub enum ModeOutcome {
     Requested,
 }
 
-/// Applies a dashboard answering-mode change for a session owned by `user_id`.
+/// Applies a dashboard answering-mode change for a session owned by `user_id`, serialized
+/// atomically under the session row lock and publishing notifications only after commit.
 ///
 /// # Errors
 ///
@@ -750,43 +768,60 @@ pub async fn change_mode(
     session_public_id: &str,
     requested: AnsweringMode,
 ) -> laravel::Result<ModeOutcome> {
-    let session = shares::find_session_by_public_id(session_public_id)
+    let session_ref = shares::find_session_by_public_id(session_public_id)
         .await?
         .ok_or_else(|| laravel::abort(404))?;
-    let device = devices::find(session.device_id)
+    let device = devices::find(session_ref.device_id)
         .await?
         .filter(|device| device.user_id == user_id)
         .ok_or_else(|| laravel::abort(404))?;
-    if session.stopped_at.is_some() {
-        return Err(laravel::abort_with(409, "that session is no longer shared"));
-    }
-    let current = session.mode()?;
-    match classify_mode_change(current, requested) {
-        ModeChange::Unchanged => Ok(ModeOutcome::Unchanged),
-        ModeChange::Tighten => {
-            shares::set_session_mode(session.id, requested).await?;
-            settings::expire_pending_for_session_kinds(session.id, &MODE_KINDS).await?;
-            notify_device(hub, device.id, "sessions").await;
-            Ok(ModeOutcome::Tightened)
+    let session_pk = session_ref.id;
+    let device_pk = device.id;
+
+    let outcome = laravel::db::transaction(async |_tx| {
+        settings::lock_session(session_pk).await?;
+        let session = shares::find_session(session_pk)
+            .await?
+            .ok_or_else(|| laravel::abort(404))?;
+        if session.stopped_at.is_some() {
+            return Err(laravel::abort_with(409, "that session is no longer shared"));
         }
-        ModeChange::Widen => {
-            let payload = serde_json::to_value(WidenModePayload {
-                session: session.session_id()?,
-                from: current,
-                to: requested,
-            })?;
-            settings::queue(
-                user_id,
-                device.id,
-                Some(session.id),
-                SettingRequestKind::WidenAnsweringMode,
-                &payload,
-            )
-            .await?;
-            notify_device(hub, device.id, "setting_requests").await;
-            Ok(ModeOutcome::Requested)
+        let current = session.mode()?;
+        match classify_mode_change(current, requested) {
+            ModeChange::Unchanged => Ok(ModeOutcome::Unchanged),
+            ModeChange::Tighten => {
+                if !shares::set_session_mode(session.id, requested).await? {
+                    return Err(laravel::abort_with(409, "that session is no longer shared"));
+                }
+                settings::expire_pending_for_session_kinds(session.id, &MODE_KINDS).await?;
+                Ok(ModeOutcome::Tightened)
+            }
+            ModeChange::Widen => {
+                let payload = serde_json::to_value(WidenModePayload {
+                    session: session.session_id()?,
+                    from: current,
+                    to: requested,
+                })?;
+                settings::queue(
+                    user_id,
+                    device_pk,
+                    Some(session.id),
+                    SettingRequestKind::WidenAnsweringMode,
+                    &payload,
+                )
+                .await?;
+                Ok(ModeOutcome::Requested)
+            }
         }
+    })
+    .await?;
+
+    match outcome {
+        ModeOutcome::Tightened => notify_device(hub, device_pk, "sessions").await,
+        ModeOutcome::Requested => notify_device(hub, device_pk, "setting_requests").await,
+        ModeOutcome::Unchanged => {}
     }
+    Ok(outcome)
 }
 
 /// `POST /sessions/{id}/mode`: tighten freely, widen only via a local confirmation (Law L8).
@@ -865,8 +900,8 @@ pub async fn stop_session(
         .ok_or_else(|| laravel::abort(404))?;
     let is_grantee = session.role() == ROLE_GRANTEE;
     let stopped = shares::stop_session(session.id).await?;
-    settings::expire_pending_for_session(session.id).await?;
     notify_device(&hub, device.id, "sessions").await;
+    notify_device(&hub, device.id, "grants").await;
     notify_stopped(&hub, &stopped).await?;
     let status = if is_grantee {
         "Session disconnected."
@@ -879,6 +914,13 @@ pub async fn stop_session(
 /// `GET /activity`
 pub async fn activity_page(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
     let events = activity::recent(user.id, 100).await?;
+    let mut allowed_user_ids: HashSet<i64> = friends::visible_peer_ids(user.id)
+        .await?
+        .into_iter()
+        .collect();
+    allowed_user_ids.extend(shares::historical_grant_peer_ids(user.id).await?);
+    allowed_user_ids.insert(user.id);
+
     let mut referenced_peer_ids: Vec<String> = events
         .iter()
         .filter_map(|event| event.peer.as_ref().map(|p| p.as_str().to_owned()))
@@ -887,7 +929,9 @@ pub async fn activity_page(Authenticated(user): Authenticated<UserRow>) -> larav
     referenced_peer_ids.dedup();
     let mut peer_names = BTreeMap::new();
     for (public_id, participant) in users::find_many_by_public_ids(&referenced_peer_ids).await? {
-        peer_names.insert(public_id, participant.name);
+        if allowed_user_ids.contains(&participant.id) {
+            peer_names.insert(public_id, participant.name);
+        }
     }
     let mut session_titles = BTreeMap::new();
     for session in shares::sessions_for_user(user.id).await? {
@@ -915,10 +959,7 @@ pub async fn devices_page(Authenticated(user): Authenticated<UserRow>) -> larave
         .into_values()
         .collect();
     peer_users.sort_by(|a, b| a.handle.cmp(&b.handle));
-    let mut peers = Vec::with_capacity(peer_users.len());
-    for entry_user in &peer_users {
-        peers.push(directory_entry(entry_user).await?);
-    }
+    let peers = directory_entries(&peer_users).await?;
     let active_sessions: Vec<_> = shares::sessions_for_user(user.id)
         .await?
         .into_iter()
@@ -946,9 +987,11 @@ pub async fn revoke_device(
         .await?
         .filter(|device| device.user_id == user.id)
         .ok_or_else(|| laravel::abort(404))?;
-    if devices::revoke(device.id, user.id).await? {
-        let stopped = shares::stop_all_for_device(device.id).await?;
-        settings::expire_pending_for_device(device.id).await?;
+    let (newly_revoked, stopped) = devices::revoke_with_cleanup(device.id, user.id).await?;
+    let had_children = !stopped.grantees.is_empty()
+        || !stopped.paired_owner_devices.is_empty()
+        || !stopped.retired_grantee_devices.is_empty();
+    if newly_revoked || had_children {
         hub.notify(HubEvent {
             device: device.id,
             signal: Signal::Revoked,
@@ -1092,6 +1135,9 @@ pub async fn link_decide(
         let status = if approve { "approved" } else { "denied" };
         return Ok(inertia::location(cb.redirect_url(status))?.into_response());
     }
+    if approve && let Ok(session) = form.request().session() {
+        session.put("linking_login_id", login.id);
+    }
     let (target, status) = if approve {
         (
             "/devices?linking=1",
@@ -1169,9 +1215,11 @@ pub struct UpdateSettingsForm {
     pub start_at_login: Option<bool>,
 }
 
-/// `POST /settings`: persists the signed-in user's portal settings across reloads.
+/// `POST /settings`: persists the signed-in user's portal settings across reloads and notifies
+/// active devices so connected daemons can refresh `GET /api/v1/settings`.
 pub async fn update_settings(
     Authenticated(user): Authenticated<UserRow>,
+    hub: Inject<Hub>,
     Valid(form): Valid<UpdateSettingsForm>,
 ) -> laravel::Result<Redirect> {
     let mut current = users::get_settings(user.id).await?;
@@ -1199,6 +1247,7 @@ pub async fn update_settings(
         },
     )
     .await?;
+    notify_user(&hub, user.id, policy::SETTINGS_CHANGED).await?;
     Ok(Redirect::back().with("status", "Settings saved."))
 }
 
@@ -1221,25 +1270,16 @@ pub async fn update_password(
 ) -> laravel::Result<Redirect> {
     let limit = Limit::per_minute(LOGIN_ATTEMPTS_PER_MINUTE_PER_ACCOUNT);
     let key = format!("password-change:user:{}", user.id);
-    rate_limit::check(&key, limit).await??;
+    rate_limit::attempt(&key, limit).await??;
 
     if !laravel::hash::check(form.current_password.as_str(), user.password.as_str()).await {
-        rate_limit::hit(&key, limit).await?;
         laravel::validation::invalid!(
             current_password => "Current password is incorrect."
         );
     }
 
-    let password_len = form.new_password.as_str().chars().count();
-    if password_len < MIN_PASSWORD_LEN {
-        laravel::validation::invalid!(
-            new_password => "Password must be at least 12 characters."
-        );
-    }
-    if password_len > MAX_PASSWORD_LEN {
-        laravel::validation::invalid!(
-            new_password => "Password must be 128 characters or fewer."
-        );
+    if let Err(msg) = validate_password(form.new_password.as_str()) {
+        laravel::validation::invalid!(new_password => msg);
     }
     if form.new_password.as_str() != form.new_password_confirmation.as_str() {
         laravel::validation::invalid!(

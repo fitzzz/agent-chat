@@ -833,3 +833,120 @@ async fn stopped_sessions_move_to_inactive_with_zero_n_plus_1_and_reappear_when_
         .has_count("sessions", 2)
         .has_count("inactive_sessions", 4);
 }
+
+#[laravel::test]
+async fn flash_status_password_bounds_composite_connectors_and_linking_correlation(
+    app: Application,
+) {
+    let alice = user("alice").await;
+    let alice_dev = enroll(&app, &alice, "alice-box", 70).await;
+
+    // 1. Redirect flash status is shared into Inertia props once and clears on next visit (SV-25).
+    let saved = app
+        .post("/settings")
+        .acting_as(&alice)
+        .from("/settings")
+        .json(json!({ "default_answering_mode": "ask_me_first" }))
+        .await;
+    saved
+        .assert_redirect()
+        .assert_session_has("status", "Settings saved.");
+    let followed = app
+        .get("/settings")
+        .acting_as(&alice)
+        .with_cookies_from(&saved)
+        .await;
+    followed
+        .assert_ok()
+        .assert_inertia()
+        .equals("flash.status", "Settings saved.");
+    // Next visit in the same session clears the one-shot flash status.
+    app.get("/settings")
+        .acting_as(&alice)
+        .with_cookies_from(&followed)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("flash", serde_json::Value::Null);
+
+    // 2. Password ceiling enforces bcrypt's 72-byte limit including multibyte UTF-8 (SV-27).
+    let ok_72 = "a".repeat(72);
+    let too_long_73 = "a".repeat(73);
+    let too_long_utf8 = "\u{1F600}".repeat(19); // 19 chars, 76 bytes
+    for bad in [&too_long_73, &too_long_utf8] {
+        app.post("/settings/password")
+            .acting_as(&alice)
+            .from("/settings")
+            .form([
+                ("current_password", PASSWORD),
+                ("new_password", bad.as_str()),
+                ("new_password_confirmation", bad.as_str()),
+            ])
+            .await
+            .assert_redirect_back_with_errors(&["new_password"]);
+    }
+    app.post("/settings/password")
+        .acting_as(&alice)
+        .from("/settings")
+        .form([
+            ("current_password", PASSWORD),
+            ("new_password", ok_72.as_str()),
+            ("new_password_confirmation", ok_72.as_str()),
+        ])
+        .await
+        .assert_redirect()
+        .assert_session_has("status", "Password updated.");
+
+    // 3. users::create enforces valid email and dispatches login by identifier syntax (SV-67).
+    assert!(app::store::users::create("bob", "Bob", "alice", PASSWORD).await.is_err());
+    assert!(app::store::users::create("bob", "Bob", "", PASSWORD).await.is_err());
+    assert!(app::store::users::create(".", "Dot", "dot@example.com", PASSWORD).await.is_err());
+    assert!(app::store::users::create("..", "DotDot", "dotdot@example.com", PASSWORD).await.is_err());
+
+    // 4. Connector catalog matches composite `"Codex in Herdr"` labels (SV-49).
+    let (mut body, _) = support::share_request(&alice_dev, &ShareOptions::default(), 71);
+    body["runs_in"] = json!("Codex in Herdr");
+    app.post("/api/v1/shares")
+        .token(&alice_dev.token)
+        .json(body)
+        .await
+        .assert_created();
+    let devices_page = app.get("/devices").acting_as(&alice).await;
+    devices_page.assert_ok().assert_inertia().satisfies(
+        "connectors",
+        |connectors: Vec<serde_json::Value>| {
+            connectors.iter().any(|c| c["id"] == "codex" && c["enabled"] == true)
+                && connectors.iter().any(|c| c["id"] == "herdr" && c["enabled"] == true)
+        },
+    );
+
+    // 5. Manual link approval correlates a device even if it finished minting BEFORE /devices loads (SV-48).
+    let keys = support::device_keys(&mut support::rng(72));
+    let start = app
+        .post("/api/v1/device-login")
+        .json(support::login_request("fast-box", &keys.public_keys()))
+        .await
+        .json();
+    let user_code = start["user_code"].as_str().unwrap().to_owned();
+    let device_code = start["device_code"].as_str().unwrap().to_owned();
+    let approved = app
+        .post("/link")
+        .acting_as(&alice)
+        .form([("code", user_code.as_str()), ("decision", "approve")])
+        .await;
+    approved.assert_redirect_to("/devices?linking=1");
+    // Device finishes polling BEFORE browser fetches /devices?linking=1!
+    let poll = app
+        .post("/api/v1/device-login/token")
+        .json(json!({ "device_code": device_code }))
+        .await
+        .json();
+    let minted_id = poll["device"].as_str().unwrap().to_owned();
+    app.get("/devices?linking=1")
+        .acting_as(&alice)
+        .with_cookies_from(&approved)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("linking_device_id", minted_id.as_str());
+}

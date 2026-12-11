@@ -1,46 +1,72 @@
-import { Link, router } from '@inertiajs/react';
+import { Link, router, usePage } from '@inertiajs/react';
 import { useEffect, useRef, useState } from 'react';
 import { Layout } from '../components/Layout';
 import { ArrowRightIcon, CheckIcon, TerminalComputerIcon } from '../components/Icons';
+import type { SharedProps } from '../shared';
 import { formatOsLabel, formatRelativeTime, isOnlineTimestamp } from '../shared';
 import type { DevicesPage } from '../types/contracts';
 
 export default function Devices(props: DevicesPage) {
+  const { props: shared } = usePage<SharedProps>();
+  const linkedDeviceId = shared.linking_device_id ?? null;
   const activeDevices = props.devices.filter((d) => !d.revoked);
   const firstOnline = activeDevices.find((d) => isOnlineTimestamp(d.last_seen_at));
-  const initialId = firstOnline?.id ?? activeDevices[0]?.id ?? props.devices[0]?.id ?? null;
+  const initialId =
+    (linkedDeviceId && props.devices.some((d) => d.id === linkedDeviceId) ? linkedDeviceId : null) ??
+    firstOnline?.id ??
+    activeDevices[0]?.id ??
+    props.devices[0]?.id ??
+    null;
   const [selectedId, setSelectedId] = useState<string | null>(initialId);
 
   const initialLinking =
-    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('linking') === '1';
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('linking') === '1' &&
+    !linkedDeviceId;
   const [linking, setLinking] = useState(initialLinking);
   const initialActiveIdsRef = useRef<Set<string>>(new Set(activeDevices.map((d) => d.id)));
   const pollAttemptsRef = useRef(0);
 
+  const clearLinkingUrl = () => {
+    if (typeof window !== 'undefined' && window.location.search.includes('linking=')) {
+      window.history.replaceState(window.history.state, '', '/devices');
+    }
+  };
+
+  useEffect(() => {
+    if (linkedDeviceId && props.devices.some((d) => d.id === linkedDeviceId)) {
+      setSelectedId(linkedDeviceId);
+      setLinking(false);
+      clearLinkingUrl();
+    }
+  }, [linkedDeviceId, props.devices]);
+
   useEffect(() => {
     if (!linking) return;
+    if (linkedDeviceId && props.devices.some((d) => d.id === linkedDeviceId)) {
+      setSelectedId(linkedDeviceId);
+      setLinking(false);
+      clearLinkingUrl();
+      return;
+    }
     const newlyLinked = activeDevices.find((d) => !initialActiveIdsRef.current.has(d.id));
     if (newlyLinked) {
       setSelectedId(newlyLinked.id);
       setLinking(false);
-      if (typeof window !== 'undefined') {
-        window.history.replaceState({}, '', '/devices');
-      }
+      clearLinkingUrl();
       return;
     }
     if (pollAttemptsRef.current >= 15) {
       setLinking(false);
-      if (typeof window !== 'undefined') {
-        window.history.replaceState({}, '', '/devices');
-      }
+      clearLinkingUrl();
       return;
     }
     const timer = window.setTimeout(() => {
       pollAttemptsRef.current += 1;
-      router.reload({ only: ['devices'] });
+      router.reload({ only: ['devices', 'linking_device_id'] });
     }, 1500);
     return () => window.clearTimeout(timer);
-  }, [linking, props.devices]);
+  }, [linking, linkedDeviceId, props.devices]);
 
   const selectedDevice =
     props.devices.find((d) => d.id === selectedId) ?? firstOnline ?? activeDevices[0] ?? props.devices[0] ?? null;
@@ -175,7 +201,7 @@ export default function Devices(props: DevicesPage) {
           <div className="section-bar">
             <h2 className="section-heading">Connectors</h2>
             <span className="muted tabular">
-              {enabledCount} of {connectors.length} enabled
+              {enabledCount} of {connectors.length} active across shared sessions
             </span>
           </div>
           <div className="connectors-grid">

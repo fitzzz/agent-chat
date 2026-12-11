@@ -3,19 +3,21 @@
 use laravel::console::{Console, command};
 use laravel::schedule::{self, Schedule};
 
-use crate::domain::now_ms;
-use crate::store::{logins, mailbox};
+use crate::domain::{now_ms, validate_password};
+use crate::store::{logins, mailbox, shares};
 
 #[schedule::tasks]
 fn schedule(schedule: &mut Schedule) {
     schedule.command("mailbox:prune").hourly();
 }
 
-/// Deletes mailbox rows past their TTL (<= 72 h) and stale device-login attempts.
+/// Deletes mailbox rows past their TTL (<= 72 h), stale device-login attempts, and retires
+/// orphaned grantee-only sessions whose paired grants have all expired.
 pub async fn prune() -> laravel::Result<(u64, u64)> {
     let now = now_ms();
     let envelopes = mailbox::prune_expired(now).await?;
     let logins = logins::prune(now).await?;
+    let _ = shares::prune_orphaned_grantee_sessions(now).await?;
     Ok((envelopes, logins))
 }
 
@@ -51,11 +53,8 @@ pub async fn create_user(
             .await
             .map_err(|error| laravel::abort_with(422, error.to_string()))?,
     };
-    if password.chars().count() < 12 {
-        return Err(laravel::abort_with(
-            422,
-            "passwords need at least 12 characters",
-        ));
+    if let Err(msg) = validate_password(&password) {
+        return Err(laravel::abort_with(422, msg));
     }
     let user = crate::store::users::create(&handle, &name, &email, &password).await?;
     console.success(format!("Created {} ({}).", user.handle, user.public_id));

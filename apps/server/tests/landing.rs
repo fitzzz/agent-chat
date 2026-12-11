@@ -189,7 +189,7 @@ async fn the_landing_page_is_zero_knowledge_and_locked_down(app: Application) {
     assert_eq!(props["server_url"], "https://chat.test");
     assert_eq!(
         props["install_commands"][0]["command"],
-        "curl -fsSL https://chat.test/install/unix | sh -s -- --server https://chat.test"
+        "curl -fsSL 'https://chat.test/install/unix' | sh -s -- --server 'https://chat.test'"
     );
 
     app.get("/s-assets/landing.js")
@@ -222,19 +222,25 @@ async fn unknown_revoked_and_expired_links_are_404_with_the_same_headers(app: Ap
 #[laravel::test]
 async fn install_scripts_have_the_server_url_prefilled(app: Application) {
     for path in ["/install/unix", "/install.sh"] {
-        app.get(path)
-            .await
-            .assert_ok()
+        let resp = app.get(path).await;
+        resp.assert_ok()
             .assert_see("SERVER=\"https://chat.test\"")
             .assert_see("CLI=\"agentchat\"")
-            .assert_see("setup --server \"$SERVER\"")
+            .assert_see("DAEMON=\"agentchatd\"")
+            .assert_see("URL_SCHEME=\"agentchat\"")
+            .assert_see("Exec=${EXEC_CLI} open-url %u")
             .assert_header("content-type", "text/x-shellscript; charset=utf-8");
+        assert!(
+            !resp.text().contains("%h/.local/bin"),
+            "desktop entry must not contain systemd %h specifier"
+        );
     }
-    app.get("/install.ps1")
-        .await
-        .assert_ok()
+    let ps1 = app.get("/install.ps1").await;
+    ps1.assert_ok()
         .assert_see("'https://chat.test'")
         .assert_see("PROCESSOR_ARCHITECTURE")
+        .assert_see("Get-FileHash -Algorithm SHA256")
+        .assert_see("[string[]]$Parts = @(")
         .assert_see("setup --server $Server");
 
     let cmds = app::http::support::install_commands("https://chat.test");
@@ -246,52 +252,197 @@ async fn install_scripts_have_the_server_url_prefilled(app: Application) {
     );
 }
 
+#[cfg(unix)]
+fn build_tar_gz(dest: &std::path::Path, entries: &[(&str, &str)]) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::process::Command;
+
+    let stage = tempfile::tempdir().unwrap();
+    for (rel, content) in entries {
+        let full = stage.path().join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&full, content).unwrap();
+    }
+    let mut tar = Command::new("tar");
+    tar.arg("-czf").arg(dest).arg("-C").arg(stage.path());
+    for (rel, _) in entries {
+        tar.arg(rel);
+    }
+    assert!(tar.status().unwrap().success(), "tar create failed");
+    let bytes = std::fs::read(dest).unwrap();
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[cfg(unix)]
 #[laravel::test]
-async fn piped_install_script_prints_setup_next_step_without_crashing(app: Application) {
+async fn piped_install_script_validates_archives_and_runs_isolated(app: Application) {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
-    let script = app.get("/install.sh").await.assert_ok().text().to_owned();
-    let dir = tempfile::tempdir().unwrap();
-    let stub = dir.path().join("agentchat");
-    // If `install.sh` mistakenly tries to `exec agentchat setup` on piped stdin, fail loudly.
-    std::fs::write(
-        &stub,
-        "#!/bin/sh\necho 'must not run setup on piped stdin' >&2\nexit 99\n",
+    let run_script = |script: &str,
+                      args: &[&str],
+                      home: &std::path::Path,
+                      stub_bin: &std::path::Path| {
+        let mut child = Command::new("sh")
+            .args(args)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    stub_bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Err(err) = child.stdin.take().unwrap().write_all(script.as_bytes())
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("failed writing script to sh stdin: {err}");
+        }
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. Default test server has no AGENTCHAT_RELEASES_URL: script must fail cleanly without touching HOME.
+    let no_rel_script = app.get("/install.sh").await.assert_ok().text().to_owned();
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home with spaces");
+    std::fs::create_dir_all(&home).unwrap();
+    let stub_bin = root.path().join("stubs");
+    std::fs::create_dir_all(&stub_bin).unwrap();
+    let out = run_script(
+        &no_rel_script,
+        &["-s", "--", "--server", "https://chat.test"],
+        &home,
+        &stub_bin,
+    );
+    assert!(!out.status.success(), "missing releases URL must exit nonzero");
+    assert!(!home.join(".local/bin").exists());
+
+    // 2. Reject unsafe --server overrides before any work.
+    let rendered = app::http::handlers::web::install::render(
+        include_str!("../resources/install/install.sh"),
+        "https://chat.test",
+        "https://releases.test",
     )
     .unwrap();
-    let chmod = Command::new("chmod").arg("+x").arg(&stub).status().unwrap();
-    assert!(chmod.success());
+    for bad in [
+        "https://chat.test;touch /tmp/pwn",
+        "https://chat.test'$(id)",
+        "http://evil.example",
+    ] {
+        let out = run_script(&rendered, &["-s", "--", "--server", bad], &home, &stub_bin);
+        assert_eq!(out.status.code(), Some(2), "must reject bad server {bad}");
+    }
 
-    let path_env = format!(
-        "{}:{}",
-        dir.path().display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut child = Command::new("sh")
-        .args(["-s", "--", "--server", "https://chat.test"])
-        .env("PATH", path_env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    // 3. Isolated local fixture server via fake `curl` (no network, no real systemctl/xdg-mime).
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let archive_name = format!("agentchat-{os}-{arch}.tar.gz");
+    let fixtures = root.path().join("fixtures");
+    std::fs::create_dir_all(&fixtures).unwrap();
+
+    // Fake curl reads files from $FIXTURES_DIR/<basename> and logs nothing outside temp.
+    let curl_stub = stub_bin.join("curl");
+    std::fs::write(
+        &curl_stub,
+        format!(
+            "#!/bin/sh\nset -eu\nout=\"\"\nurl=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    -*) shift ;;\n    *) url=\"$1\"; shift ;;\n  esac\ndone\nbase=\"${{url##*/}}\"\nsrc=\"{}/$base\"\n[ -f \"$src\" ] || exit 22\nif [ -n \"$out\" ]; then cp \"$src\" \"$out\"; else cat \"$src\"; fi\n",
+            fixtures.display()
+        ),
+    )
+    .unwrap();
+    assert!(Command::new("chmod").arg("+x").arg(&curl_stub).status().unwrap().success());
+
+    // Fake systemctl & xdg-mime so host services are never touched.
+    let service_log = root.path().join("service.log");
+    for tool in ["systemctl", "xdg-mime"] {
+        let p = stub_bin.join(tool);
+        std::fs::write(
+            &p,
+            format!("#!/bin/sh\necho \"{tool} $*\" >> \"{}\"\n", service_log.display()),
+        )
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(script.as_bytes())
+        assert!(Command::new("chmod").arg("+x").arg(&p).status().unwrap().success());
+    }
+
+    // 3a. Archive missing a required binary must fail BEFORE installing anything or touching services.
+    let partial_sum = build_tar_gz(
+        &fixtures.join(&archive_name),
+        &[("agentchat/agentchat", "#!/bin/sh\necho cli\n")],
+    );
+    std::fs::write(
+        fixtures.join("SHA256SUMS"),
+        format!("{partial_sum}  {archive_name}\n"),
+    )
+    .unwrap();
+    let partial_out = run_script(
+        &rendered,
+        &["-s", "--", "--server", "https://custom.example"],
+        &home,
+        &stub_bin,
+    );
+    assert!(!partial_out.status.success(), "missing required binaries must fail");
+    assert!(!home.join(".local/bin/agentchat").exists());
+    assert!(!service_log.exists());
+
+    // 3b. Valid nested archive installs all binaries, writes quoted updater & desktop entry without %h,
+    //     and prints next-step command preserving custom --server.
+    let valid_sum = build_tar_gz(
+        &fixtures.join(&archive_name),
+        &[
+            ("agentchat/agentchat", "#!/bin/sh\necho cli\n"),
+            ("agentchat/agentchatd", "#!/bin/sh\necho daemon\n"),
+            ("agentchat/agentchat-mcp", "#!/bin/sh\necho mcp\n"),
+            (
+                "agentchat/agentchat-install",
+                "#!/bin/sh\necho 'must not run interactive setup on piped stdin' >&2\nexit 99\n",
+            ),
+        ],
+    );
+    std::fs::write(
+        fixtures.join("SHA256SUMS"),
+        format!("{valid_sum}  {archive_name}\n"),
+    )
+    .unwrap();
+    let ok_out = run_script(
+        &rendered,
+        &["-s", "--", "--server", "https://custom.example"],
+        &home,
+        &stub_bin,
+    );
+    let stdout = String::from_utf8_lossy(&ok_out.stdout);
+    let stderr = String::from_utf8_lossy(&ok_out.stderr);
+    assert!(
+        ok_out.status.success(),
+        "nested install failed: status={:?}, stdout={stdout}, stderr={stderr}",
+        ok_out.status
+    );
+    assert!(home.join(".local/bin/agentchat").exists());
+    assert!(home.join(".local/bin/agentchatd").exists());
+    assert!(home.join(".local/bin/agentchat-mcp").exists());
+    assert!(home.join(".local/bin/agentchat-install").exists());
+    assert!(
+        stdout.contains("--server 'https://custom.example'"),
+        "expected custom --server in next-step stdout, got: {stdout}"
+    );
+    let updater = std::fs::read_to_string(home.join(".local/bin/agentchat-update")).unwrap();
+    assert!(updater.contains("SERVER='https://custom.example'"));
+    assert!(!updater.contains("sh -c"));
+    if os == "linux" {
+        let desktop = std::fs::read_to_string(
+            home.join(".local/share/applications/agentchat-url-handler.desktop"),
+        )
         .unwrap();
-    let output = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "piped install.sh failed: status={:?}, stdout={stdout}, stderr={stderr}",
-        output.status
-    );
-    assert!(
-        stdout.contains("agentchat setup --server https://chat.test"),
-        "expected next-step command in stdout, got: {stdout}"
-    );
+        assert!(!desktop.contains("%h"));
+        assert!(desktop.contains("home with spaces/.local/bin/agentchat\" open-url %u"));
+    }
 }

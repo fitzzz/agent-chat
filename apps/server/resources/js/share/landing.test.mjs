@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import {
+  agentPrompt,
   b64urlDecode,
   b64urlEncode,
   describeMode,
@@ -75,11 +76,34 @@ test('the JSON vector decodes to a ShareDescriptor', async () => {
   assert.equal(describeMode('ask_me_first'), 'Asks the owner before every answer');
 });
 
-test('fragments must be version 1 with a 32-byte key', () => {
-  assert.equal(parseFragment('#v=2&k=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI'), null);
+test('fragments must be version 1 with a 32-byte canonical key and no duplicates', () => {
+  const validKey = 'QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI';
+  assert.ok(parseFragment(`#v=1&k=${validKey}`));
+  assert.equal(parseFragment(`#v=2&k=${validKey}`), null);
+  assert.equal(parseFragment(`#v=1&k=${validKey}&v=2`), null);
+  assert.equal(parseFragment(`#v=1&k=${validKey}&k=${validKey}`), null);
+  assert.equal(parseFragment(`#v=1&k=${validKey}&extra=1`), null);
+  assert.equal(parseFragment(`#v=%31&k=${validKey}`), null);
+  // Non-canonical trailing padding bits on the 43rd base64url character (0x42 => 'I', flipping bit 0 => 'J').
+  assert.equal(parseFragment('#v=1&k=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJ'), null);
   assert.equal(parseFragment('#v=1&k=QkJC'), null);
   assert.equal(parseFragment('#v=1&k=!!'), null);
   assert.equal(parseFragment(''), null);
+});
+
+test('agent prompt contains only fixed local instruction and canonical link (no sender prose)', () => {
+  const secret = new Uint8Array(32).fill(0x42);
+  const prompt = agentPrompt(
+    'Agent Chat',
+    'agentchat',
+    'https://chat.example.com',
+    'sh_01HF7YAT00144GJ289144GJ289',
+    secret,
+  );
+  assert.equal(
+    prompt,
+    'Join this shared Agent Chat session using the agentchat tools: https://chat.example.com/s/sh_01HF7YAT00144GJ289144GJ289#v=1&k=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI',
+  );
 });
 
 test('the handoff keeps the secret in the fragment, never the query', () => {
