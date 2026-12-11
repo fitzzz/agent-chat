@@ -1,0 +1,61 @@
+{
+  "$defs": {
+    "ListenerKind": {
+      "oneOf": [
+        {
+          "const": "tool_result",
+          "description": "Tool call held open by harness (SEP-2663 Task or client-backgrounded `listen`).",
+          "type": "string"
+        },
+        {
+          "const": "channel",
+          "description": "Harness push channel (`notifications/claude/channel`). Daemon returns ZERO items (L6).",
+          "type": "string"
+        },
+        {
+          "const": "hook_rewake",
+          "description": "Harness background hook process. Daemon returns ZERO items (L6).",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskId": {
+      "description": "Asynchronous ticket identifier (`tk_<ULID>`, A2A Task.id).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "IPC params for `mcp.wait` — ZERO caller-session args (Law L9).",
+  "properties": {
+    "include_notes": {
+      "default": false,
+      "type": "boolean"
+    },
+    "kind": {
+      "$ref": "#/$defs/ListenerKind"
+    },
+    "max_wait_s": {
+      "description": "Requested wait seconds; clamped by daemon to `Limits::listen_max_s`.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "ticket": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional outbound ticket owned by the calling PID-bound endpoint."
+    }
+  },
+  "required": [
+    "kind",
+    "max_wait_s"
+  ],
+  "title": "WaitParams",
+  "type": "object"
+}

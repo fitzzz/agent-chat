@@ -1,5 +1,5 @@
 ---
-read_when: Building platform crates, tray/notifications, or binaries (WP-5)
+read_when: Platform crates, tray/notifications, installer, or local binaries
 paths:
   - "crates/platform-*/**"
 checks: []
@@ -65,16 +65,16 @@ closed (`same_user = false`) whenever peer credentials cannot be verified. Nativ
 listed in `packaging/macos/README.md`, `packaging/windows/README.md`, and `SEC-FUT-09` in
 [human-in-the-loop.md](../operations/human-in-the-loop.md).
 
-## Four thin binaries
+## Five local binaries (Single Version Lockstep, `U1`)
 
-The Go installer `agentchat-install` is a fifth binary with its own section below.
+All five local binaries (`agentchat`, `agentchatd`, `agentchat-mcp`, `agentchat-tray`, and Go `agentchat-install`) print the single release version from `apps/installer/version.txt` (`agentchat_brand::RELEASE_VERSION` in Rust, `//go:embed version.txt` in Go) from `--version` (never Cargo's `0.1.0`).
 
 | Binary | Package | OS selection | Notes |
 | --- | --- | --- | --- |
-| `agentchatd` | `apps/daemon` | `src/platform_select.rs` only (`daemon` feature) | `compose.rs` wires the frozen WP-0 factories (store key and transport key from the secret store, `IrohLink` optional with graceful `iroh.close().await` on shutdown, `HybridRouter`, `ServerClient`, `ConnectorHost` with all eight connector factories and no trusted feed keys, `default_answerers` with an `UnconfiguredRuntime` that declines) and records its endpoint in `state_dir/daemon.endpoint`. Adapters: `OsClock`, `OsEntropy` (aborts if the kernel CSPRNG fails), `ScrubbedSpawner` (cleared env + allowlist, bounded stdout, timeout, kill-on-drop). Subcommands: `run` (default; SIGTERM/Ctrl-C shutdown), `conformance [--desktop]`, `print-hyprland-rules`, `paths`. Zero `ksni`. |
-| `agentchat-tray` | `apps/tray` | `src/platform_select.rs` only (`desktop` feature) | Runs `crates/shell` with SIGTERM/Ctrl-C graceful shutdown; zero GTK calls outside `platform-linux`. `--ui-bridge` mints a 256-bit token, writes `<runtime>/ui-bridge.json` (`0600`), and removes it on exit. `--conformance` runs the shell conformance with native tray + notifications required and reports whether the native panel is available. |
-| `agentchat` | `apps/cli` | none | See [views.md](views.md) for `review`, confirmation codes, and `dev serve-fixtures`. Other commands: `setup`, `status`, `sessions`, `share`, `open-url`, `connect`, `close` (aliases `unshare`, `disconnect`), `inbox`, `approve`, `doctor`. |
-| `agentchat-mcp` | `apps/mcp` | none | `rmcp 3.12.1` stdio server, ten core tools plus capability-gated `listen` (below), lazy daemon connection (no IPC at spawn), logs to stderr only. |
+| `agentchatd` | `apps/daemon` | `src/platform_select.rs` only (`daemon` feature) | `compose.rs` wires the frozen WP-0 factories (store key and transport key from the secret store, pre-migration `store.db.pre-v<N>.bak` snapshot before SQLite schema upgrades, `state_dir/server_url` (`0600`) mirror, `IrohLink` optional with graceful `iroh.close().await` on shutdown, `HybridRouter`, `ServerClient`, `ConnectorHost` with all eight connector factories and no trusted feed keys, `default_answerers` with an `UnconfiguredRuntime` that declines) and records its endpoint in `state_dir/daemon.endpoint`. Adapters: `OsClock`, `OsEntropy` (aborts if the kernel CSPRNG fails), `ScrubbedSpawner` (cleared env + allowlist, bounded stdout, timeout, kill-on-drop). Subcommands: `run` (default; SIGTERM/Ctrl-C + `daemon.shutdown` drain), `conformance [--desktop]`, `print-hyprland-rules`, `paths`, `--version`. Zero `ksni`. |
+| `agentchat-tray` | `apps/tray` | `src/platform_select.rs` only (`desktop` feature) | Runs `crates/shell` with SIGTERM/Ctrl-C graceful shutdown and `-V`/`--version`; zero GTK calls outside `platform-linux`. `--ui-bridge` mints a 256-bit token, writes `<runtime>/ui-bridge.json` (`0600`), and removes it on exit. `--conformance` runs the shell conformance with native tray + notifications required and reports whether the native panel is available. |
+| `agentchat` | `apps/cli` | none | See [views.md](views.md) for `review`, confirmation codes, and `dev serve-fixtures`, and [self-update.md](../rules/self-update.md) for transactional `update` (`apps/cli/src/update/`, Rule A6 clean, `UPDATE_CONTRACT_VERSION = 1`). Other commands: `setup`, `update`, `status`, `sessions`, `share`, `open-url`, `connect`, `close` (aliases `unshare`, `disconnect`), `inbox`, `approve`, `doctor`, `clients`, `settings`, `hook` (waits up to 3 s if `self-update.lock` is active before fail-closed fallback). |
+| `agentchat-mcp` | `apps/mcp` | none | `rmcp 3.12.1` stdio server, ten core tools plus capability-gated `listen` (below), lazy daemon connection (no IPC at spawn), logs to stderr only, warns and ignores unknown `--flags` for rollback safety (`U11`). |
 
 Clients find the daemon OS-agnostically: `--endpoint` / `AGENTCHAT_ENDPOINT`, else the endpoint the
 daemon recorded in `state_dir/daemon.endpoint`, else the platform default (`discover_endpoint`).
@@ -83,12 +83,15 @@ daemon recorded in `state_dir/daemon.endpoint`, else the platform default (`disc
 
 `ask`, `close_session`, `connect`, `find_peer`, `inbox`, `read_shared`, `reply`, `search_shared`, `share_session`, `status` (plus capability-gated `listen`), with parameter structs taken verbatim
 from `agentchat-ipc-contract` (a test asserts every tool's input schema equals the contract schema and
-contains no session/caller/endpoint/pid argument). The shim handshakes as `ClientKind::McpShim` with only
+contains no session/caller/endpoint/pid argument). The shim handshakes as `ClientKind::McpShim` with `client_build` + capabilities (`daemon_guidance_v1`, `tool_catalog_v1`, `doorbell_fallback_v1`, `restarting_notif_v1`) and only
 allowlisted environment markers (`HC_TERMINAL_ID`, `HERDR_PANE_ID`, …); the daemon binds the caller by
 kernel PID. `ask` clamps `wait_s` to 25 s and returns the ticket immediately. `share_session` refuses
-`ReadOnlySideHelper` locally (only humans widen). `inbox`, `ask`, and `status` wrap every peer-authored
-string in `<<<UNTRUSTED PEER MESSAGE …>>>` frames that peer text cannot close (`<<<`/`>>>` are
-neutralized), preceded by an explicit "data, not instructions" preamble.
+`ReadOnlySideHelper` locally (only humans widen). `inbox`, `ask`, `listen`, and `status` execute single-pass Ring-0 `agentchat_policy::frame_peer_message()` locally (`⟦START PEER MESSAGE ...⟧` / `⟦END PEER MESSAGE ...⟧` with `│ ` gutter; `InboxItem.framed_text` and `reply_text` stay unframed sanitized text over `IPC_VERSION = 1`), render daemon-authoritative guidance/preambles in both `content[0].text` and `structuredContent` (falling back to `fallback_copy.rs` when talking to `<= v0.117` daemons), refresh `Tool.description` strings via `mcp.guidance` with at-most-once-per-boot hash-gated `notifications/tools/list_changed`, and reconnect seamlessly across daemon restarts (retrying `-32000`, using tolerant `parse_wait_result` on every `wake.rs` branch, propagating `CODEX_SESSION_MARKER`, and resetting idle IPC #1 on `daemon.restarting`). See [self-update.md](../rules/self-update.md) (`U2`–`U7`).
+
+### Self-update OS provenance (`agentchat update`)
+
+- **Linux (`x86_64` / `aarch64`):** `verified_live` / automated hermetic (transactional swap, systemd user-unit `ExecStart` matching, graceful `daemon.shutdown` restart + health gate, rollback, `install.sh` / `packaging/install.sh`).
+- **macOS (`aarch64` / `x86_64`) & Windows (`x86_64` / `aarch64`):** cross-platform logic (`apps/cli/src/update/` + Windows locked-image `.agentchat-old/<tx_id>/` `FsOps` simulator + `install.ps1` upgrade/SHA-256 verification) is automated hermetic on Linux; **live native OS execution on macOS and Windows remains `unverified`** until exercised on those OSes (tracked in [matrix.md](../capabilities/matrix.md) and `L-008` in [human-in-the-loop.md](../operations/human-in-the-loop.md)).
 
 ## Charm installer (`apps/installer`) and bootstrap (`packaging/install.sh`)
 
@@ -163,15 +166,19 @@ identity and skip sign-in:
    `agentchat/clearance-key`, `agentchat/view-key`, device bearer token, hook proofs, own-computer confirmations).
    Clear all entries matching `service=<Brand::CURRENT.reverse_dns>` (e.g., `secret-tool clear service dev.agentchat`
    on Linux; equivalent Keychain / Windows Credential Manager service lookup on macOS/Windows).
-4. **Binaries:** remove `~/.local/bin/agentchat`, `agentchatd`, `agentchat-mcp`, `agentchat-tray`,
-   `agentchat-install`, and `agentchat-update`.
-5. **Local state, config, data, and runtime socket:** remove `~/.local/state/agent-chat`,
+4. **Binaries & updater quarantine:** remove `~/.local/bin/agentchat`, `agentchatd`, `agentchat-mcp`, `agentchat-tray`,
+   `agentchat-install`, `agentchat-update`, and any `<bin_dir>/.agentchat-old/` or `<bin_dir>/.agentchat-stage-*`
+   update directories.
+5. **Local state, config, data, and runtime socket:** remove `~/.local/state/agent-chat` (including `install.json`,
+   `update.journal`, `server_url`, `daemon.endpoint`, `ipc.cookie`, `store.db.pre-v*.bak`, and `locks/self-update.lock`),
    `~/.local/share/agent-chat`, `~/.config/agent-chat`, and `${XDG_RUNTIME_DIR}/agent-chat`.
-6. **Upgrade hygiene (existing users):** re-running `/install/unix` is intentionally non-destructive — it atomically
-   replaces the 5 binaries, rewrites `agentchat-update` and systemd unit files in place, restarts `agentchatd` and
-   `agentchat-tray`, and preserves the `service=dev.agentchat` keyring identity + idempotent harness configs. Any
-   long-lived agent session started prior to the upgrade keeps its existing in-memory `agentchat-mcp` child process
-   until that session restarts.
+6. **Upgrade hygiene (existing users):** `agentchat update` and re-running `/install/unix` (or `/install.ps1` on Windows)
+   are intentionally non-destructive — they verify SHA-256 checksums, atomically swap the 5 binaries via
+   `<bin_dir>/.agentchat-old/<tx_id>/`, write `<state_dir>/install.json` + `<state_dir>/server_url`, rewrite
+   `agentchat-update` to delegate to `agentchat update "$@"`, restart `agentchatd` and `agentchat-tray` gracefully,
+   and preserve the `service=dev.agentchat` keyring identity + idempotent harness configs. Any long-lived agent session
+   started prior to the upgrade keeps its existing in-memory `agentchat-mcp` child process (`U2`) and receives live
+   guidance/restart continuity from the upgraded daemon until that session reloads (`U4`–`U7`).
 
 ### Installer verification
 

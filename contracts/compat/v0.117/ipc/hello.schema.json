@@ -1,0 +1,85 @@
+{
+  "$defs": {
+    "ClientKind": {
+      "description": "Caller identity class attested by local IPC handshake + OS peer credentials (Law L9).",
+      "enum": [
+        "mcp_shim",
+        "cli",
+        "shell",
+        "view",
+        "popup",
+        "hook"
+      ],
+      "type": "string"
+    },
+    "ShimContext": {
+      "description": "Allowlisted environment markers captured by `agentchat-mcp` for `SessionGraph` binding.",
+      "properties": {
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "markers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "client": {
+      "$ref": "#/$defs/ClientKind"
+    },
+    "cookie": {
+      "type": "string"
+    },
+    "ipc_version": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "popup_token": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "shim": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ShimContext"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tty": {
+      "default": false,
+      "type": "boolean"
+    },
+    "view_contract": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "client",
+    "ipc_version",
+    "cookie"
+  ],
+  "title": "HelloParams",
+  "type": "object"
+}

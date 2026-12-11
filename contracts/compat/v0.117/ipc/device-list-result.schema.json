@@ -1,0 +1,76 @@
+{
+  "$defs": {
+    "DeviceId": {
+      "description": "Device identifier (`dv_<ULID>`).",
+      "type": "string"
+    },
+    "OwnDeviceSummary": {
+      "description": "Summary of another device under this account and its local own-computer confirmation state.",
+      "properties": {
+        "confirmed": {
+          "type": "boolean"
+        },
+        "device": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "os": {
+          "type": "string"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "revoked": {
+          "type": "boolean"
+        },
+        "safety_number": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "device",
+        "name",
+        "os",
+        "pinned",
+        "confirmed",
+        "online",
+        "revoked"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Result of `device.list`.",
+  "properties": {
+    "devices": {
+      "items": {
+        "$ref": "#/$defs/OwnDeviceSummary"
+      },
+      "type": "array"
+    },
+    "this_device": {
+      "$ref": "#/$defs/DeviceId"
+    },
+    "this_device_name": {
+      "type": "string"
+    },
+    "this_safety_number": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "this_device",
+    "this_device_name",
+    "this_safety_number"
+  ],
+  "title": "DeviceListResult",
+  "type": "object"
+}

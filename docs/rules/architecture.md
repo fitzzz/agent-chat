@@ -1,5 +1,5 @@
 ---
-read_when: Designing modules, dependencies, or checking Laws L1-L12
+read_when: Module boundaries, Laws L1-L12, or Invariants I1-I3/U1-U12
 paths: []
 checks:
   - "tools/check-boundaries.mjs"
@@ -23,11 +23,15 @@ The monorepo architecture is locked in [PLAN.md](../architecture/PLAN.md) (39 Ca
 11. **L11 — Schema-Driven Contract Freshness:** Committed schemas and TypeScript definitions in `contracts/` and `apps/server/resources/js/types/contracts.d.ts` are generated from Rust types and checked by `mise run contracts:check`.
 12. **L12 — Autonomous Agent-Managed Repository:** Never hand-edit `AGENTS.md` or `.ai/rules/index.md`; zero `CLAUDE.md` or nested `AGENTS.md` anywhere; update governing docs in the same commit as code.
 
-## Live Wakeup Invariants (I1–I2)
+## Live Wakeup Invariants (I1–I3)
 
 - **I1 — No Hidden Turns:** Never spawn a hidden second agent process (`session/resume`, `session/load`, `session/fork`, `thread/resume`, `--conversation`, `--resume`, `--continue`) against a user's live open conversation. Enforced statically by `cargo xtask arch-check` across `connectors/**` and `crates/connector-host/**` (narrow allowlist solely for Codex ephemeral read-only `thread/fork` in `connectors/codex/`).
-- **I3 — Confined Live Turns (AUTO-LIVE-001):** A peer request reaches a live session without an owner click ONLY through `Route::AutoLiveReadOnly` / `Route::AutoLiveAct`, which require verified proof-of-hook confinement (`GuardStatus::Enforced`) and fail closed to a hold otherwise. The confined turn starts at content release, never at doorbell time; every tool call goes through `policy::confine::evaluate_tool` (structured read allowlists, zero shell regexes in `ReadOnly`, immutable self-protection fences in every capability), and `agentchat hook` fails closed under a live `0600` confine marker when the daemon is unreachable.
 - **I2 — Unified Live Door:** Live cross-client MCP wakeup (`McpSessionConnector` `id = "mcp"`, `mcp.wait` / `mcp.ack` on dedicated IPC #2) is integrated directly into `ConnectorHost`'s single 6-step delivery ladder alongside native agent and host doors, with per-endpoint serialization and truthful `WakePath` reporting.
+- **I3 — Confined Live Turns (AUTO-LIVE-001):** A peer request reaches a live session without an owner click ONLY through `Route::AutoLiveReadOnly` / `Route::AutoLiveAct`, which require verified proof-of-hook confinement (`GuardStatus::Enforced`) and fail closed to a hold otherwise. The confined turn starts at content release, never at doorbell time; every tool call goes through `policy::confine::evaluate_tool` (structured read allowlists, zero shell regexes in `ReadOnly`, immutable self-protection fences in every capability), and `agentchat hook` fails closed under a live `0600` confine marker when the daemon is unreachable.
+
+## Self-Update & Rolling Compatibility Invariants (U1–U12)
+
+Self-update and mixed-version `agentchatd` / `agentchat-mcp` / `agentchat` rolling upgrades are governed by **Invariants U1–U12** in [self-update.md](self-update.md) (enforced statically by `mise run compat:check` and path traps in [self-update-compat.md](../../.ai/rules/self-update-compat.md)): single-version lockstep (`U1`), never killing or `exec`-replacing harness-owned `agentchat-mcp` (`U2`), additive-only `IPC_VERSION = 1` with zero `deny_unknown_fields` and capability-gated response enums (`U3`), daemon-authoritative Ring-0 static `&'static str` guidance with single-pass local `frame_peer_message()` (`U4`), description-only prompt-cache-safe tool refresh (`U5`), cookie-grace + ticket-recovery restart continuity (`U6`), mechanical `SHIM_EPOCH` 3-tier restart classification (`U7`), confinement/origin/SSRF supply-chain fences (`U8`), transactional `.agentchat-old/<tx_id>/` swap + health-gate rollback (`U9`), forward-only SQLite with pre-migration snapshot (`U10`), permanent legacy bootstrap/config-embedded interfaces (`U11`), and atomic CDN publish order + dev-test isolation (`U12`).
 
 ## Five-Ring Dependency DAG
 

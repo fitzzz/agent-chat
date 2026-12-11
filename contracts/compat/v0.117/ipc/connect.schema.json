@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`connect` MCP tool / `mcp.connect`: opens a share link AND pairs this session back so both\nsides can start conversations over one grant. ZERO caller-session args (Law L9).",
+  "properties": {
+    "url": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "url"
+  ],
+  "title": "ConnectParams",
+  "type": "object"
+}

@@ -1,5 +1,5 @@
 ---
-read_when: Prioritizing work or updating OS capability status
+read_when: Prioritizing work or OS capability verification status
 paths: []
 checks: []
 ---
@@ -19,6 +19,8 @@ Sections and items are ordered by descending importance. Scores run `1–10` (`R
 | Normalized thread/transcript history read across harnesses | 8 | Ramp 1 | Implemented | Implemented | Planned | Automated (Hermetic) |
 | Upstream harness provider daily/nightly + on-demand schema sync | 8 | Ramp 1 | Implemented | Implemented | Planned | Automated (Hermetic) |
 | Additional popular coding harnesses (Antigravity, Cursor, OpenCode, Zed, Gemini CLI, etc.) | 7 | Ramp 1 | Implemented | Implemented | Implemented | Automated (Hermetic) |
+| Transactional cross-platform self-update (`agentchat update`, `--rollback`, `/install/manifest`, SHA-256 + allowlisted pure-Rust extraction, `.agentchat-old/<tx_id>/` quarantine) | 9 | Ramp 1 | Implemented | Implemented (unverified live) | Implemented (unverified live) | Automated (Hermetic; Windows locked-image simulated; macOS/Windows native `unverified`) |
+| Live daemon-authoritative MCP guidance & restart continuity (10 s cookie grace, ticket recovery, `mcp.guidance`, `SHIM_EPOCH` 3-tier restart states, `v0.117` compat gate) | 9 | Ramp 1 | Implemented | Implemented | Implemented | Automated (Hermetic + `mise run compat:check`) |
 
 ## 2. Security, Privacy & Cross-Agent Policy Enforcement
 

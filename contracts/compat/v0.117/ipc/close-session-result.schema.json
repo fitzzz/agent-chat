@@ -1,0 +1,63 @@
+{
+  "$defs": {
+    "ClosedSessionSummary": {
+      "description": "One shared session or peer connection closed by `mcp.close_session`.",
+      "properties": {
+        "peer_display": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "description": "`owner` (stopped sharing your session) or `guest` (disconnected from a peer's session).",
+          "type": "string"
+        },
+        "session": {
+          "$ref": "#/$defs/SharedSessionId"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session",
+        "title",
+        "role"
+      ],
+      "type": "object"
+    },
+    "SharedSessionId": {
+      "description": "Explicitly shared session identifier (`ss_<ULID>`).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Result of `mcp.close_session` / `close_session` MCP tool.",
+  "properties": {
+    "closed_sessions": {
+      "items": {
+        "$ref": "#/$defs/ClosedSessionSummary"
+      },
+      "type": "array"
+    },
+    "has_active_interest": {
+      "default": false,
+      "type": "boolean"
+    },
+    "notified_peers": {
+      "default": 0,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "summary": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "summary"
+  ],
+  "title": "CloseSessionResult",
+  "type": "object"
+}

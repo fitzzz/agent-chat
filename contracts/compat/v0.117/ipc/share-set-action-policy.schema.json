@@ -1,0 +1,50 @@
+{
+  "$defs": {
+    "ActionPolicy": {
+      "description": "`Ord` == privilege order (Law L8: remote widening requires local confirmation).\n\nOrthogonal to [`AnsweringMode`]: governs whether file edits and commands attempted during a\npeer-triggered live turn need a one-click owner decision.",
+      "oneOf": [
+        {
+          "const": "ask_before_actions",
+          "description": "Strict default (OFF account-wide): every action asks the owner once.",
+          "type": "string"
+        },
+        {
+          "const": "allow_own_computers",
+          "description": "Auto-allow workspace actions only from this participant's own, locally verified devices.",
+          "type": "string"
+        },
+        {
+          "const": "allow_everyone_here",
+          "description": "Per-session override: auto-allow workspace actions for anyone connected to the session.",
+          "type": "string"
+        }
+      ]
+    },
+    "SharedSessionId": {
+      "description": "Explicitly shared session identifier (`ss_<ULID>`).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`share.set_action_policy` (local human surfaces only). `None` = inherit account default.",
+  "properties": {
+    "policy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ActionPolicy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "session": {
+      "$ref": "#/$defs/SharedSessionId"
+    }
+  },
+  "required": [
+    "session"
+  ],
+  "title": "ShareSetActionPolicyParams",
+  "type": "object"
+}
