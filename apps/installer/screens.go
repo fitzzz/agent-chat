@@ -103,7 +103,7 @@ func (m *model) viewWelcome(cw, bodyH int) block {
 	}
 	out = append(out, center(tag, cw), "", "")
 	out = append(out, center(m.viewWelcomeCTA(), cw))
-	return block{out, cw}
+	return block{lines: out, w: cw}
 }
 
 // viewWelcomeCTA types the call to action in, one character at a time, then
@@ -173,7 +173,7 @@ func (m *model) viewSignIn(cw, bodyH int) block {
 		for len(out) < signInRows-1 {
 			out = append(out, "")
 		}
-		return block{append(out, last), bw}
+		return block{lines: append(out, last), w: bw}
 
 	case signConnecting:
 		out = []string{
@@ -218,12 +218,8 @@ func (m *model) viewSignIn(cw, bodyH int) block {
 		for _, l := range m.viewSignGreeting(bw) {
 			out = append(out, center(l, bw))
 		}
-		out = append(out,
-			"",
-			center(m.viewWire(bw), bw),
-			"",
-			center(m.cta("Press enter to continue"), bw),
-		)
+		// The track has done its job: the greeting and the vortex breathe.
+		out = append(out, "", center(m.cta("Press enter to continue"), bw))
 	}
 
 	// Every other phase sits in the middle of the same fixed-height page.
@@ -236,7 +232,7 @@ func (m *model) viewSignIn(cw, bodyH int) block {
 	for len(page) < signInRows {
 		page = append(page, "")
 	}
-	return block{page, bw}
+	return block{lines: page, w: bw}
 }
 
 // viewChoice draws one sign-in choice as a card. The two are peers: same
@@ -417,7 +413,7 @@ func (m *model) viewTools(cw, bodyH int) block {
 		if m.clientsErr != "" {
 			body = center(th.warn.Render(clip(m.clientsErr, bw)), bw)
 		}
-		return block{append(head, body), bw}
+		return block{lines: append(head, body), w: bw}
 	}
 
 	det, more := m.detected(), m.others()
@@ -473,7 +469,7 @@ func (m *model) viewTools(cw, bodyH int) block {
 	for _, l := range list {
 		out = append(out, pad+padTo(l, lw))
 	}
-	return block{out, bw}
+	return block{lines: out, w: bw}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -490,7 +486,7 @@ func (m *model) viewSafety(cw, bodyH int) block {
 		if m.settingsErr != "" {
 			body = center(th.warn.Render(clip("Could not read your settings. Press r to try again.", bw)), bw)
 		}
-		return block{append(out, body), bw}
+		return block{lines: append(out, body), w: bw}
 	}
 
 	for i, title := range safetyTitles {
@@ -516,7 +512,7 @@ func (m *model) viewSafety(cw, bodyH int) block {
 			out = append(out, "")
 		}
 	}
-	return block{out, bw}
+	return block{lines: out, w: bw}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -540,13 +536,6 @@ func (m *model) viewApply(cw, bodyH int) block {
 
 	pct := int(math.Round(math.Max(0, math.Min(1, m.progress.pos)) * 100))
 	out = append(out, meter(th, bw-5, m.progress.pos)+" "+th.strong.Render(fmt.Sprintf("%3d%%", pct)), "")
-
-	// One quiet line shows the real command behind the current step.
-	cmd := ""
-	if len(a.steps) > 0 {
-		cmd = a.steps[min(a.idx, len(a.steps)-1)].cmd
-	}
-	out = append(out, th.dim.Render("$ ")+th.code.Render(clip(cmd, bw-2)), "")
 
 	// The list shrinks to fit a short window: wrapped warning text first, then
 	// harness rows fold into one line, then fixes.
@@ -642,7 +631,7 @@ func (m *model) viewApply(cw, bodyH int) block {
 		}
 		last = center(m.cta("Press enter to try again"), bw)
 	}
-	return block{append(out, "", last), bw}
+	return block{lines: append(out, "", last), w: bw}
 }
 
 // foldHarnessRows replaces the per-harness rows with a single summary line,

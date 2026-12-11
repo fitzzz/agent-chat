@@ -235,7 +235,10 @@ func TestWordmarkIsCrispAndFits(t *testing.T) {
 	}
 }
 
-func TestSignInTrackChevronsFaceInward(t *testing.T) {
+func TestSignInTrackShowsOnlyWhileSigningIn(t *testing.T) {
+	// The track is hidden until sign-in starts (the chevrons, facing in, are
+	// checked while waiting in TestEscWhileWaitingStopsSignIn) and put away
+	// again once signed in, so the greeting and the vortex breathe.
 	d := newDemoBackend()
 	d.pace = 0
 	m := newTestModel(t, d, 120, 38, options{})
@@ -245,23 +248,13 @@ func TestSignInTrackChevronsFaceInward(t *testing.T) {
 	}
 	press(m, "enter")
 	frames(m, 90)
-	s := screen(m)
-	if !strings.Contains(s, "This PC › ") || !strings.Contains(s, " ‹ Agent Chat") {
-		t.Fatalf("the chevrons should sit inside, facing the line:\n%s", s)
+	if m.signPhase != signDone {
+		t.Fatalf("the demo should have signed in, phase %d", m.signPhase)
 	}
-	for _, l := range strings.Split(s, "\n") {
-		if strings.Contains(l, "This PC") {
-			l = strings.TrimSpace(l)
-			if strings.HasPrefix(l, "‹") || strings.HasPrefix(l, "◖") || strings.HasSuffix(l, "›") || strings.HasSuffix(l, "◗") {
-				t.Fatalf("no outer chevrons around the track: %q", l)
-			}
-			if !strings.Contains(l, "━") {
-				t.Fatalf("signed in, the line should be filled: %q", l)
-			}
-		}
+	if s := screen(m); strings.Contains(s, "This PC") || !strings.Contains(s, "Press enter to continue") {
+		t.Fatalf("signed in, the track is put away:\n%s", s)
 	}
 }
-
 func TestSignedInTypesSingularityGreeting(t *testing.T) {
 	f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = false, false, "" })
 	m := newTestModel(t, f.be, 120, 38, options{})
@@ -405,30 +398,44 @@ func TestSafetyShowsOnlyTheTwoRealSettings(t *testing.T) {
 	}
 }
 
-func TestApplyStopsAtFullAndWaits(t *testing.T) {
+func TestApplyMovesOnOnlyWhenClean(t *testing.T) {
+	// A clean finish rests a moment at 100%, then moves on to Go Live by
+	// itself; enter must do nothing while it runs, and there is no command
+	// preview line any more.
 	f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer })
 	m := newTestModel(t, f.be, 80, 24, options{})
 	press(m, "enter", "enter", "enter", "enter")
-	// While it runs, the quiet line shows the real command.
-	sawPlan, sawApply := false, false
 	for i := 0; i < 4000 && m.apply.phase == applyRunning; i++ {
 		frames(m, 1)
-		s := screen(m)
-		sawPlan = sawPlan || strings.Contains(s, "$ agentchat clients plan --enable")
-		sawApply = sawApply || strings.Contains(s, "$ agentchat clients apply --plan-stdin --yes")
+		if s := screen(m); strings.Contains(s, "$ agentchat") {
+			t.Fatalf("the command preview line is gone:\n%s", s)
+		}
 		if m.apply.phase == applyRunning && (press(m, "enter") || m.step != stepApply) {
 			t.Fatal("enter must do nothing while Apply is running")
 		}
 	}
-	if !sawPlan || !sawApply {
-		t.Fatalf("the command preview should show the real commands (plan=%v apply=%v)", sawPlan, sawApply)
+	for i := 0; i < 600 && !m.progress.settled(); i++ {
+		frames(m, 1)
 	}
-	frames(m, 900)
-	if m.step != stepApply {
-		t.Fatal("Apply must not move on by itself")
+	if s := screen(m); m.step != stepApply || !strings.Contains(s, "100%") || !strings.Contains(s, "Setup complete") {
+		t.Fatalf("a clean finish should first rest at 100%%:\n%s", s)
 	}
-	if s := screen(m); !strings.Contains(s, "100%") || !strings.Contains(s, "Press enter to continue") {
-		t.Fatalf("at rest the page should read 100%% and wait:\n%s", s)
+	frames(m, applyAutoFrames+2)
+	if m.step != stepReady {
+		t.Fatal("a clean finish should move on to Go Live by itself")
+	}
+
+	// With a note, it waits for enter.
+	g := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.DoctorFail = true
+	})
+	w := newTestModel(t, g.be, 80, 24, options{})
+	press(w, "enter", "enter", "enter", "enter")
+	finishApply(t, w)
+	frames(w, 900)
+	if w.step != stepApply || !strings.Contains(screen(w), "Press enter to continue") {
+		t.Fatal("with a note, Apply must wait for enter")
 	}
 }
 

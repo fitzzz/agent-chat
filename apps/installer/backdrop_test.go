@@ -202,34 +202,40 @@ func TestBackdropNeverTouchesThePage(t *testing.T) {
 					where := fmt.Sprintf("%s %s %dx%d %s", style, halo, sz[0], sz[1], name)
 					checkFrame(t, m, where)
 					with, without := cells(screen(m)), cells(pageScreen(m))
-					// Each row's text span, for the feathered margin.
-					span := make([][2]int, len(without))
+					// Each row's text: one span on the page's rows (boxes are
+					// solid), runs of words on the header and the key bar.
+					edgeRow := func(y int) bool { return y < 2 || y >= m.height-2 }
+					spans := make([][][2]int, len(without))
 					for y, row := range without {
-						span[y] = [2]int{-1, -1}
-						if y < 2 || y >= m.height-2 {
-							continue // the header and the key bar keep no margin
-						}
+						last := -100
 						for x, c := range row {
-							if c != " " && c != "" {
-								if span[y][0] < 0 {
-									span[y][0] = x
-								}
-								span[y][1] = x
+							if c == " " || c == "" {
+								continue
 							}
+							n := len(spans[y])
+							switch {
+							case n > 0 && (!edgeRow(y) || x-last <= 3):
+								spans[y][n-1][1] = x
+							default:
+								spans[y] = append(spans[y], [2]int{x, x})
+							}
+							last = x
 						}
 					}
 					near := func(x, y int) bool {
 						for dy := -1; dy <= 1; dy++ {
 							yy := y + dy
-							if yy < 0 || yy >= len(span) || span[yy][0] < 0 {
+							if yy < 0 || yy >= len(spans) {
 								continue
 							}
 							pad := 2
 							if dy != 0 {
 								pad = 0
 							}
-							if x >= span[yy][0]-pad && x <= span[yy][1]+pad {
-								return true
+							for _, sp := range spans[yy] {
+								if x >= sp[0]-pad && x <= sp[1]+pad {
+									return true
+								}
 							}
 						}
 						return false
@@ -241,13 +247,12 @@ func TestBackdropNeverTouchesThePage(t *testing.T) {
 							if a == b {
 								continue
 							}
-							edge := y < 2 || y >= m.height-2
 							inner := image.Pt(x, y).In(m.knock.Inset(1))
 							onFrame := image.Pt(x, y).In(m.knock) && !inner
 							switch {
-							case edge || b != " ":
+							case b != " ":
 								t.Fatalf("%s: the backdrop changed the page at (%d,%d): %q became %q", where, x, y, b, a)
-							case halo == haloFeathered && near(x, y):
+							case near(x, y) && !(halo == haloFramed && onFrame):
 								t.Fatalf("%s: the backdrop is in the page's margin at (%d,%d): %q", where, x, y, a)
 							case halo == haloFramed && inner:
 								t.Fatalf("%s: the backdrop is inside the clearing at (%d,%d): %q", where, x, y, a)
@@ -368,14 +373,14 @@ func TestMatrixGlyphsAreOneCellWide(t *testing.T) {
 	}
 }
 
-// Auto plays the wave until Go Live, then the rain, which opens with a
+// Auto plays the loom on Tools and the rain on Go Live, which opens with a
 // cascade; r there sends another and the key bar offers it as a pulse.
 func TestAutoBackdropRainsOnGoLive(t *testing.T) {
 	f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer })
 	m := newTestModel(t, f.be, 120, 38, options{})
 	press(m, "enter", "enter")
-	if m.activeStyle() != styleWave {
-		t.Fatalf("auto should play the wave on Tools, got %s", m.activeStyle())
+	if m.activeStyle() != styleLoom {
+		t.Fatalf("auto should play the loom on Tools, got %s", m.activeStyle())
 	}
 	m = readyModel(t, 120, 38, options{})
 	if m.activeStyle() != styleMatrix {
@@ -523,5 +528,104 @@ func TestSingularityOnSignIn(t *testing.T) {
 	out := disk.paintBackdrop(lines, image.Rectangle{})
 	if !strings.ContainsAny(strings.Join(out, ""), "@%#") {
 		t.Fatal("the disk should have bright filaments near the horizon")
+	}
+}
+
+// The loom follows the Tools switches: a harness that is off (or not on this
+// PC) never sends or receives a packet and is drawn hollow; switching one on
+// wakes it with a pulse and joins it to the traffic.
+func TestLoomFollowsTheToolsSwitches(t *testing.T) {
+	f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer })
+	m := newTestModel(t, f.be, 160, 48, options{backdrop: styleLoom})
+	press(m, "enter", "enter") // Tools
+	frames(m, 30)
+	idx := func(id string) int {
+		for i, x := range loomIDs {
+			if x == id {
+				return i
+			}
+		}
+		t.Fatalf("no node for %s", id)
+		return -1
+	}
+	zed, agy := idx("zed"), idx("agy")
+	if m.bursts.active[zed] {
+		t.Fatal("zed is not on this PC: it should be dormant")
+	}
+	traffic := func(node int) bool {
+		var out []loomFlight
+		for k := 0; k < 400; k++ {
+			out = loomFlights(float64(k)*0.05+m.wavePhase, 0, m.bursts, out)
+			for _, fl := range out {
+				if fl.from == node || fl.to == node {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if traffic(zed) {
+		t.Fatal("a dormant harness must never relay")
+	}
+	if !m.bursts.active[agy] || !traffic(agy) {
+		t.Fatal("a switched-on harness should relay")
+	}
+	press(m, "space") // Antigravity is first: switch it off
+	if m.selected["agy"] || m.bursts.active[agy] || traffic(agy) {
+		t.Fatal("switching Antigravity off should stop its traffic")
+	}
+	_ = m.View()
+	hollow := 0
+	for _, c := range m.bd.layer.cells {
+		if c.r == '○' {
+			hollow++
+		}
+	}
+	if hollow < 1 {
+		t.Fatal("dormant harnesses should be drawn as hollow rings")
+	}
+	frames(m, 20)
+	press(m, "space") // and on again
+	if !m.bursts.active[agy] || m.bursts.wake[agy] == 0 {
+		t.Fatal("switching it on should wake it with a pulse")
+	}
+}
+
+// The backdrop runs full-bleed: rain falls past the header and the key bar
+// to the very top and bottom rows, keeping only their text clear. Changing
+// the picture dissolves from one to the other over xfadeFrames.
+func TestBackdropIsFullBleedAndDissolves(t *testing.T) {
+	m := readyModel(t, 120, 38, options{})
+	frames(m, 120)
+	rows := strings.Split(screen(m), "\n")
+	kana := func(s string) bool {
+		return strings.ContainsFunc(s, func(r rune) bool { return r >= 0xFF71 && r <= 0xFF9D })
+	}
+	if !kana(rows[0]+rows[1]) || !kana(rows[len(rows)-1]+rows[len(rows)-2]) {
+		t.Fatalf("the rain should reach the header and key bar rows:\n%s\n%s", rows[0], rows[len(rows)-1])
+	}
+	if !strings.Contains(rows[0], "Agent Chat Setup") || !strings.Contains(rows[len(rows)-1], "copy prompt") {
+		t.Fatal("the header and key bar text stay intact")
+	}
+	press(m, "v") // auto to wave: a dissolve
+	if m.xfade != 0 || m.from != styleMatrix || m.shown != styleWave {
+		t.Fatalf("v should start a dissolve from matrix to wave: %v %s %s", m.xfade, m.from, m.shown)
+	}
+	if !m.needsFrames() {
+		t.Fatal("the dissolve runs on the frame loop")
+	}
+	frames(m, xfadeFrames/2)
+	if m.xfade <= 0 || m.xfade >= 1 {
+		t.Fatal("half way through the dissolve")
+	}
+	checkFrame(t, m, "mid dissolve")
+	frames(m, xfadeFrames)
+	if m.xfade != 1 {
+		t.Fatal("the dissolve should finish")
+	}
+	still := readyModel(t, 120, 38, options{noMotion: true})
+	press(still, "v")
+	if still.xfade != 1 || still.shown != styleWave {
+		t.Fatal("with motion off the picture switches at once")
 	}
 }

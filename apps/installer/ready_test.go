@@ -20,6 +20,9 @@ func readyModel(t *testing.T, w, h int, o options) *model {
 	if m.step != stepReady {
 		t.Fatalf("expected Ready, got step %d", m.step)
 	}
+	for i := 0; i < 300 && (m.nsSlide.pos > 0.01 || !m.nsSlide.settled()); i++ {
+		frames(m, 1) // let Next Step slide into place
+	}
 	return m
 }
 
@@ -36,7 +39,7 @@ func TestReadyLeadsWithTheHeadlineAndOneNextStep(t *testing.T) {
 		for i := 0; i < demoLoop+50; i += 7 {
 			frames(m, 7)
 			s := screen(m)
-			if n := strings.Count(s, nextStepLabel); n != 1 {
+			if n := strings.Count(s, nextStepLabel); n != 1 && m.nsSlide.pos < 0.5 {
 				t.Fatalf("%v t=%d: %q appears %d times, want exactly 1:\n%s", sz, m.demoT, nextStepLabel, n, s)
 			}
 		}
@@ -154,7 +157,10 @@ func TestDemoScriptIsTheRealWorkflow(t *testing.T) {
 		return strings.Join(out, " | ")
 	}
 	// Step 1: ask for a link.
-	s := demoScene(demoReplyAt)
+	if streaming := demoScene(demoReplyAt + 6); !strings.HasPrefix(demoShared, text(streaming.left[1:])) || text(streaming.left[1:]) == demoShared {
+		t.Fatalf("the reply should stream in, a word at a time: %q", text(streaming.left[1:]))
+	}
+	s := demoScene(demoReplyAt + len(demoShared)*demoStreamNum/demoStreamDen + 1)
 	if s.stage != 0 || s.rightOpen {
 		t.Fatalf("step 1 is yours alone: %+v", s)
 	}
@@ -258,39 +264,102 @@ func TestDemoIsPacedForReading(t *testing.T) {
 	}
 }
 
-func TestConnectorsLightUpWhenAMessageCrosses(t *testing.T) {
+func TestBridgeCarriesEachMessage(t *testing.T) {
+	// Connected, a braided braille bridge spans the gap between the two
+	// terminals; a message rides it as a comet, and the terminal it lands in
+	// flashes its border.
 	m := readyModel(t, 120, 38, options{})
-	at(m, demoMsg1At-5)
-	calm := m.View().Content
-	if strings.Contains(screen(m), "━") && strings.Count(screen(m), "◆") != 2 {
-		t.Fatal("at rest the link is ◆───◆ and nothing glows")
-	}
-	if n := strings.Count(screen(m), "◆"); n != 2 {
-		t.Fatalf("the transfer connector should rest as two diamonds, saw %d", n)
-	}
-	at(m, demoMsg1At+demoHop/2)
-	s := screen(m)
-	lit := m.View().Content
-	if lit == calm {
-		t.Fatal("nothing changed while the message crossed")
-	}
-	// The spark is in the gap between the terminals.
-	sparkRow := ""
-	for _, l := range strings.Split(s, "\n") {
-		if strings.Contains(l, "│◆") || strings.Contains(l, "◆│") || (strings.Contains(l, "━") && strings.Contains(l, "│") && strings.Contains(l, "●")) {
-			sparkRow = l
+	m.backdrop = backdropOff // the bridge itself, not the rain behind it
+	bridge := func() string {
+		var out []string
+		for _, l := range strings.Split(screen(m), "\n") {
+			if strings.ContainsFunc(l, func(r rune) bool { return r > 0x2800 && r <= 0x28FF }) {
+				out = append(out, l)
+			}
 		}
+		return strings.Join(out, "\n")
 	}
-	if !strings.Contains(sparkRow, "━") {
-		t.Errorf("the transfer connector should carry a bright trail:\n%s", s)
+	at(m, demoMsg1At-5)
+	if n := len(strings.Split(bridge(), "\n")); bridge() == "" || n != 3 {
+		t.Fatalf("connected, the bridge should be three rows of braille, got %d:\n%s", n, screen(m))
 	}
-	// Once it has landed, the transfer connector goes quiet again.
-	at(m, demoMsg1At+demoHop+40)
-	if n := strings.Count(screen(m), "◆"); n != 2 {
-		t.Errorf("the transfer connector should return to two diamonds once landed, saw %d", n)
+	calm := m.View().Content
+	at(m, demoMsg1At+demoHop/2)
+	if m.View().Content == calm || bridge() == "" {
+		t.Fatal("a crossing message should light the bridge")
+	}
+	at(m, demoMsg1At+demoHop+2)
+	sc := demoScene(m.demoT)
+	if sc.packet != 0 {
+		t.Fatal("the packet should have landed")
+	}
+	for _, l := range strings.Split(screen(m), "\n") {
+		if strings.Contains(l, "◆") || strings.Contains(l, "═") {
+			t.Fatalf("the old connector is gone: %q", l)
+		}
 	}
 }
 
+func TestDemoFadesOutAndRestsBeforeLooping(t *testing.T) {
+	// After the hold, everything in the demo fades out together to the
+	// background, the area stays empty for a second, then your terminal
+	// fades in again and the demo restarts.
+	m := readyModel(t, 120, 38, options{})
+	m.backdrop = backdropOff
+	at(m, demoFadeAt-1)
+	if !strings.Contains(screen(m), "Your Agent") || !strings.Contains(screen(m), "Colleague's Agent") {
+		t.Fatal("before the fade both terminals are there")
+	}
+	if !m.needsFrames() {
+		t.Fatal("the fade runs on the 60 fps frame loop")
+	}
+	at(m, demoFadeAt+demoFadeFrames/2)
+	if sc := demoScene(m.demoT); sc.fade <= 0 || sc.fade >= 1 {
+		t.Fatalf("half way through the fade, got %.2f", sc.fade)
+	}
+	at(m, demoFadeAt+demoFadeFrames+5)
+	if s := screen(m); strings.Contains(s, "Your Agent") || strings.Contains(s, "Colleague's Agent") {
+		t.Fatalf("the demo area should be empty for a second:\n%s", s)
+	}
+	for m.demoT != demoShowAt {
+		frames(m, 1)
+	}
+	if got := demoLoop - (demoFadeAt + demoFadeFrames); got != demoGoneFrames || demoGoneFrames != fps {
+		t.Fatalf("the empty pause should be one second, got %d frames", got)
+	}
+	frames(m, demoShowFrames+2)
+	if !strings.Contains(screen(m), "Your Agent") {
+		t.Fatal("your terminal should fade back in and the demo restart")
+	}
+}
+
+func TestGoLiveEntersCalmly(t *testing.T) {
+	// The headline first; Next Step slides up from below; your terminal
+	// waits half a second, then fades in before it starts typing.
+	f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer })
+	m := newTestModel(t, f.be, 120, 38, options{})
+	m.backdrop = backdropOff
+	press(m, "enter", "enter", "enter", "enter")
+	finishApply(t, m)
+	press(m, "enter")
+	s := screen(m)
+	if !strings.Contains(s, "Agent Chat is ready on this PC") || strings.Contains(s, nextStepLabel) || strings.Contains(s, "Your Agent") {
+		t.Fatalf("on arrival only the headline shows:\n%s", s)
+	}
+	frames(m, 25)
+	if strings.Contains(screen(m), "Your Agent") {
+		t.Fatal("your terminal waits half a second")
+	}
+	for i := 0; i < 300 && (m.nsSlide.pos > 0.01 || !m.nsSlide.settled()); i++ {
+		frames(m, 1)
+	}
+	if !strings.Contains(screen(m), nextStepLabel) || !strings.Contains(screen(m), "Your Agent") {
+		t.Fatal("Next Step should have slid in and your terminal faded in")
+	}
+	if demoTypeAt < demoShowAt+demoShowFrames {
+		t.Fatal("typing starts only once your terminal has faded in")
+	}
+}
 func TestReducedMotionShowsTheFinishedExchange(t *testing.T) {
 	m := readyModel(t, 120, 38, options{noMotion: true})
 	a := m.View().Content

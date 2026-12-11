@@ -48,26 +48,26 @@ func singPlace(w, rows, top int, knock image.Rectangle) singGeo {
 	// The ring reaches about 1.3 radii up and down, and a row is two columns.
 	if fit := room / 1.3; room >= 6 && fit >= 3 {
 		g.r = math.Min(base, fit)
-		g.cy = room/2 - 0.5
+		g.cy = float64(top) + room/2 - 0.5
 	}
 	return g
 }
 
 // singularity draws the black hole for a moment into the layer's cells. t is
 // the ribbon clock, flare the last sign-in burst on it.
-func (l *loomLayer) singularity(w, h int, t float64, flare loomBurst, g singGeo, bg rgb, dark bool, strength float64) {
+func (l *loomLayer) singularity(w, h int, mo waveMoment, flare loomBurst, g singGeo, bg rgb, dark bool, strength float64) {
 	l.reset(w, h)
 	if w < 4 || h < 4 || g.r <= 0 {
 		return
 	}
 	cx, cy, R := g.cx, g.cy, g.r
-	phase := t * 0.6
-	spin := 1.0
-	flash, age := 0.0, -1.0
+	t := mo.t
+	// The original multiplies its clock by the spin spring; here the swirl
+	// phase is integrated from it, so winding up speeds the disk smoothly.
+	phase, spin := mo.spin, 1.0
+	flash, age := math.Min(1, mo.flash), -1.0
 	if flare.on {
 		age = t - flare.t
-		flash = math.Max(0, 1-age*1.5)
-		spin = 1.2
 	}
 	star := rgb{0xEC, 0xEA, 0xF6}
 	if !dark {
@@ -118,6 +118,22 @@ func (l *loomLayer) singularity(w, h int, t float64, flare loomBurst, g singGeo,
 			}
 		}
 	}
+	// Motes spiralling in, faster as the hole spins up.
+	for _, p := range mo.motes {
+		x, y := cx+p.r*R*math.Cos(p.a), cy+p.r*R*math.Sin(p.a)/5.2
+		if math.Sin(p.a) < 0 && math.Hypot(x-cx, (y-cy)*2) < R {
+			continue // behind the hole
+		}
+		xi, yi := int(x), int(y)
+		if xi < 0 || xi >= w || yi < 0 || yi >= h {
+			continue
+		}
+		ch := '*'
+		if p.r > 3 {
+			ch = '·'
+		}
+		l.cells[yi*w+xi] = loomCell{r: ch, col: bg.mix(p.col, strength), ink: 1, node: -1, exact: true}
+	}
 	// The welcome burst: motes flying outward from the ring.
 	if age >= 0 {
 		for k := 0; k < 140; k++ {
@@ -142,11 +158,77 @@ func (l *loomLayer) singularity(w, h int, t float64, flare loomBurst, g singGeo,
 	}
 }
 
-// flareWave greets a fresh sign-in: the ring flashes and motes fly outward.
+// vmote is a mote spiralling into the hole: its radius (in hole radii),
+// angle and colour.
+type vmote struct {
+	r, a float64
+	col  rgb
+}
+
+// flareWave greets a fresh sign-in, the original's "singularity" moment: the
+// spin winds up to full, the ring flashes, motes burst outward and more are
+// pulled in.
 func (m *model) flareWave() {
 	if m.noMotion || m.backdrop == backdropOff {
 		return
 	}
 	m.bursts.flare = loomBurst{t: m.wavePhase, on: true}
 	m.swell.vel += 2.4
+	m.flash = 1
+	m.holeSpin.target, m.spinHot = 5, 3*fps
+	for i := 0; i < 26; i++ {
+		m.spawnMote(uint32(m.frame*31 + i))
+	}
+}
+
+// spawnMote drops a mote in at the edge of the disk.
+func (m *model) spawnMote(seed uint32) {
+	h := hash32(seed*0x9e3779b9 + 0x7f4a7c15)
+	m.inMotes = append(m.inMotes, vmote{
+		r:   5 + 3*float64(h&0xff)/255,
+		a:   2 * math.Pi * float64((h>>8)&0xffff) / 65535,
+		col: ramp(float64(h>>24)/255, rgb{0x22, 0xE3, 0xD3}, rgb{0xEC, 0xEA, 0xF6}, rgb{0xF7, 0xF3, 0x6B}),
+	})
+}
+
+// advanceSingularity moves the spin, the flash and the motes one frame, as
+// the original does: calm before sign-in, winding up while the browser does
+// its part, the full spin once signed in, then settling to a lively turn.
+func (m *model) advanceSingularity() {
+	const dt = 1.0 / fps
+	target := 1.0
+	switch {
+	case m.step != stepSignIn:
+	case m.signPhase == signConnecting || m.signPhase == signLoading:
+		m.spinUp++
+		target = 1.8 + 1.2*smooth(0, 8*fps, float64(m.spinUp))
+	case m.signPhase == signDone && m.spinHot > 0:
+		m.spinHot--
+		target = 5
+	case m.signPhase == signDone:
+		target = 2.4
+	}
+	if m.signPhase != signConnecting && m.signPhase != signLoading {
+		m.spinUp = 0
+	}
+	m.holeSpin.target = target
+	m.flash = math.Max(0, m.flash-dt*1.5)
+	if m.step == stepSignIn && m.activeStyle() == styleSingularity && m.holeSpin.pos > 1.4 &&
+		float64(hash32(uint32(m.frame)*0x85ebca6b)&0xff)/255 < (m.holeSpin.pos-1)*0.06 {
+		m.spawnMote(uint32(m.frame))
+	}
+	live := m.inMotes[:0]
+	for _, p := range m.inMotes {
+		p.a += dt * m.holeSpin.pos * 3 / math.Max(0.6, p.r)
+		p.r -= dt * (0.5 + 1.6/math.Max(0.5, p.r))
+		if p.r < 1 {
+			m.flash = math.Min(1, m.flash+0.12)
+			continue
+		}
+		live = append(live, p)
+	}
+	if len(live) > 400 {
+		live = live[len(live)-400:]
+	}
+	m.inMotes = live
 }

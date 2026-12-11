@@ -121,6 +121,17 @@ type model struct {
 	halo      haloMode
 	style     backdropStyle // the picture behind the pages (v switches)
 	bursts    loomBursts    // the last packet bursts and rain cascade
+	shown     backdropStyle // the picture on screen
+	from      backdropStyle // the picture dissolving away
+	xfade     float64       // how far the dissolve has got, 1 when done
+	bdOld     backdrop      // the outgoing picture's cache
+	holeSpin  spring        // the singularity's spin
+	spinPhase float64       // and the swirl it has turned through
+	spinUp    int           // frames spent winding up while signing in
+	spinHot   int           // frames left at full spin after signing in
+	flash     float64       // the photon ring's flash
+	inMotes   []vmote       // motes spiralling into the hole
+	nsSlide   spring        // Go Live's Next Step sliding up into place, in rows
 	celebrate spring        // Go Live's celebration, faded in and out
 	shock     spring        // the shockwave's radius, 0 to 1
 	waveWait  bool          // a slow ribbon tick is on its way
@@ -223,7 +234,10 @@ func newModel(be Backend, o options) *model {
 	m.swell = newSpring(5.5, 0.5) // a swell that rolls through and dies away
 	m.glide = newSpring(3.2, 1.0) // an unhurried glide, settled in about two seconds
 	m.celebrate = newSpring(2.4, 1.0)
-	m.shock = newSpring(3.4, 1.0) // fast out of the page, easing as it spreads
+	m.shock = newSpring(3.4, 1.0)  // fast out of the page, easing as it spreads
+	m.holeSpin = newSpring(2, 0.8) // the original's spin spring
+	m.holeSpin.set(1)
+	m.nsSlide = newSpring(5, 0.85)
 	m.letters = bouncyLetters(letterCount(brandWordmark))
 
 	m.selected = map[string]bool{}
@@ -241,6 +255,7 @@ func newModel(be Backend, o options) *model {
 
 	m.help = help.New()
 	m.applyTheme()
+	m.shown, m.from, m.xfade = m.activeStyle(), m.activeStyle(), 1
 	m.startIntro()
 	return m
 }
@@ -588,6 +603,8 @@ func (m *model) handle(msg tea.Msg) tea.Cmd {
 		}
 	}
 
+	m.syncStyle()
+	m.syncLoom()
 	if len(m.pending) > 0 {
 		cmd = tea.Batch(append(m.pending, cmd)...)
 		m.pending = nil
@@ -623,7 +640,7 @@ func (m *model) needsFrames() bool {
 			return true
 		}
 	case stepApply:
-		if m.apply.phase == applyRunning {
+		if m.apply.phase == applyRunning || (m.apply.phase == applyDone && m.apply.notes == 0 && !m.noMotion) {
 			return true
 		}
 	case stepReady:
@@ -631,7 +648,7 @@ func (m *model) needsFrames() bool {
 			return true // the demo loops
 		}
 	}
-	if m.hintFrame > 0 || len(m.pops) > 0 || m.copiedFor > 0 {
+	if m.hintFrame > 0 || len(m.pops) > 0 || m.copiedFor > 0 || m.xfade < 1 {
 		return true
 	}
 	for _, s := range m.allSprings() {
@@ -644,7 +661,7 @@ func (m *model) needsFrames() bool {
 
 func (m *model) allSprings() []*spring {
 	out := []*spring{&m.tabX, &m.tabW, &m.shake, &m.progress, &m.selfOpen, &m.wireOpen, &m.wire, &m.wireFill,
-		&m.termPop, &m.chip, &m.packet, &m.copied, &m.whirl, &m.ctaArrow, &m.swell, &m.glide, &m.celebrate, &m.shock}
+		&m.termPop, &m.chip, &m.packet, &m.copied, &m.whirl, &m.ctaArrow, &m.swell, &m.glide, &m.celebrate, &m.shock, &m.holeSpin, &m.nsSlide}
 	for i := range m.letters {
 		out = append(out, &m.letters[i])
 	}
@@ -664,6 +681,12 @@ func (m *model) advance() {
 	m.frame++
 	m.stepFrame++
 	m.advanceWave(1)
+	if m.xfade < 1 {
+		m.xfade = min(1, m.xfade+1.0/xfadeFrames)
+	}
+	if !m.noMotion {
+		m.advanceSingularity()
+	}
 
 	switch m.step {
 	case stepWelcome:
@@ -689,6 +712,13 @@ func (m *model) advance() {
 		}
 	case stepApply:
 		m.advanceApply()
+		// A clean finish moves on by itself once the full bar has had a
+		// moment to register; any note keeps the page until enter.
+		if a := &m.apply; a.phase == applyDone && a.notes == 0 && m.progress.settled() {
+			if a.settled++; a.settled >= applyAutoFrames && !m.noMotion {
+				m.goTo(stepReady)
+			}
+		}
 	case stepReady:
 		m.advanceDemo()
 	}

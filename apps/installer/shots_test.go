@@ -75,7 +75,9 @@ func TestShots(t *testing.T) {
 	frames(m, 200)
 	save("welcome")
 	press(m, "enter")
-	frames(m, 10)
+	frames(m, 18)
+	save("xfade")
+	frames(m, 40)
 	save("signin")
 	press(m, "down")
 	frames(m, 30)
@@ -128,8 +130,10 @@ func TestShots(t *testing.T) {
 	finishApply(t, m)
 	save("apply-done")
 	press(m, "enter")
-	for _, at := range []int{30, demoSendAt - 30, demoReplyAt + 20, demoOpenAt + 10, demoChipAt + 22, demoPasteAt + 3,
-		demoLinkedAt + 20, demoMsg1At + 22, demoMsg2At + 18, demoMsg3At + 26, demoRest - 60, demoFadeAt + 14} {
+	frames(m, 6)
+	save("golive-enter")
+	for _, at := range []int{40, demoSendAt - 30, demoReplyAt + 20, demoOpenAt + 10, demoChipAt + 22, demoPasteAt + 3,
+		demoLinkedAt + 20, demoMsg1At + 22, demoMsg2At + 18, demoMsg2At + 70, demoMsg3At + 26, demoRest - 60, demoFadeAt + 14} {
 		for m.demoT < at {
 			frames(m, 1)
 		}

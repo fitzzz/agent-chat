@@ -236,6 +236,8 @@ func cellHash(x, y int) float64 {
 type waveMoment struct {
 	t, swell, glide, celebrate, shock float64
 	secs                              float64 // the real clock, for the ported shaders
+	spin, flash                       float64 // the singularity's swirl phase and ring flash
+	motes                             []vmote // and the motes spiralling into it
 }
 
 // portStrength is how far the ported shaders (rain, black hole) go from the
@@ -336,7 +338,7 @@ func (bd *backdrop) fit(w, rows, tick int, mo waveMoment, style backdropStyle, b
 	case styleMatrix:
 		bd.layer.rain(w, rows, mo.secs, mo.t, ambient, b.party, bg, th.dark, portStrength(level))
 	case styleSingularity:
-		bd.layer.singularity(w, rows, mo.t, b.flare, geo, bg, th.dark, portStrength(level))
+		bd.layer.singularity(w, rows, mo, b.flare, geo, bg, th.dark, portStrength(level))
 	default:
 		waveField(bd.val, bd.hue, w, rows, mo)
 	}
@@ -403,10 +405,11 @@ func (bd *backdrop) scan(lines []string, w int) {
 	}
 }
 
-// feather measures, for every cell, how far it is from the page: from the
-// span each line of text covers (so boxes count as solid), in tenths of a
-// column with a row worth two columns. Only rows from top to bottom count:
-// the header and the key bar keep no margin, so a picture can reach them.
+// feather measures, for every cell, how far it is from the text on screen,
+// in tenths of a column with a row worth two columns. On the page's rows
+// (top to bottom) it is the span each line covers, so boxes count as solid;
+// on the header and the key bar it is only their own runs of text (words a
+// short gap apart run together), so a picture flows past them.
 func (bd *backdrop) feather(w, h, top, bottom int) {
 	const far = math.MaxUint16
 	d := bd.dist
@@ -414,8 +417,17 @@ func (bd *backdrop) feather(w, h, top, bottom int) {
 		row := bd.blank[y*w : (y+1)*w]
 		x0, x1 := -1, -1
 		if y < top || y >= bottom {
+			last := -100
 			for x := 0; x < w; x++ {
 				d[y*w+x] = far
+				if !row[x] {
+					if x-last <= 3 {
+						for k := max(0, last+1); k < x; k++ {
+							d[y*w+k] = 0
+						}
+					}
+					d[y*w+x], last = 0, x
+				}
 			}
 			continue
 		}
@@ -487,7 +499,7 @@ func waveGlyph(v float64) (byte, int, bool) {
 
 // backdropRows is the band the ribbons fill: everything between the header
 // and the key bar.
-func (m *model) backdropRows() (top, rows int) { return 2, m.height - 4 }
+func (m *model) backdropRows() (top, rows int) { return 0, m.height }
 
 // clearing is the padded rectangle around a page, in screen cells, for the
 // framed style. It spans every row of the page's block (Welcome keeps
@@ -514,8 +526,93 @@ func clearing(lines []string, left, top int) image.Rectangle {
 // already give it structure, so it keeps a plain clearing.
 func (m *model) framed() bool { return m.halo == haloFramed && m.step != stepReady }
 
-// paintBackdrop draws the ribbons behind a finished frame (every line exactly
-// m.width cells). knock is the framed style's clearing.
+// picCell is one cell of a picture, ready to draw.
+type picCell struct {
+	r      rune
+	fg, bk rgb
+	flags  uint8 // rowBg, rowBold
+}
+
+// picture fits a style for this frame into b and returns how to read any
+// blank cell of it, already given way to the page (att is how much a cell
+// may show).
+func (m *model) picture(b *backdrop, style backdropStyle, tick int, mo waveMoment, bg rgb, geo singGeo,
+	around image.Rectangle, blank []bool, att func(style backdropStyle, x, y int) float64) func(x, y int) (picCell, bool) {
+	w, h := m.width, m.height
+	ambient := 1.0
+	if style == styleMatrix && m.style == styleAuto {
+		ambient = m.celebrate.pos // auto mode: the rain fades in on Go Live
+	}
+	b.fit(w, h, tick, mo, style, m.bursts, ambient, m.th, geo, around, bg, m.backdrop)
+	b.palette(m.th, m.backdrop, bg)
+	reach := waveReach(m.backdrop, m.th.dark)
+
+	if style == styleWave {
+		return func(x, y int) (picCell, bool) {
+			i := y*w + x
+			v := float64(b.val[i])
+			if v == 0 {
+				return picCell{}, false
+			}
+			if v *= att(style, x, y); v == 0 {
+				return picCell{}, false
+			}
+			ch, k, ok := waveGlyph(v)
+			if !ok {
+				return picCell{}, false
+			}
+			return picCell{r: rune(ch), fg: b.tones[b.hue[i]][k]}, true
+		}
+	}
+
+	// A harness and its label show whole or not at all.
+	var nodeAtt [loomN]float64
+	if style == styleLoom {
+		for i := range nodeAtt {
+			nodeAtt[i] = 1
+		}
+		for i, c := range b.layer.cells {
+			if c.node >= 0 {
+				// A label is crisp or absent: only the hard margin hides it.
+				a := 0.0
+				if blank[i] && att(style, i%w, i/w) > 0 {
+					a = 1
+				}
+				nodeAtt[c.node] = math.Min(nodeAtt[c.node], a)
+			}
+		}
+	}
+	return func(x, y int) (picCell, bool) {
+		c := b.layer.cells[y*w+x]
+		if c.ink <= 0 || c.r == ' ' {
+			return picCell{}, false
+		}
+		a := att(style, x, y)
+		if c.node >= 0 {
+			a = nodeAtt[c.node]
+		}
+		v := float64(c.ink) * a
+		if v < 0.06 {
+			return picCell{}, false
+		}
+		if c.exact {
+			pc := picCell{r: c.r, fg: bg.mix(c.col, a)}
+			if c.hasBg {
+				pc.bk, pc.flags = bg.mix(c.bg, a), rowBg
+			}
+			if c.bold {
+				pc.flags |= rowBold
+			}
+			return pc, true
+		}
+		return picCell{r: c.r, fg: bg.mix(c.col, math.Min(1, (0.3+0.7*reach)*(0.22+0.78*v)))}, true
+	}
+}
+
+// paintBackdrop draws the backdrop behind a finished frame (every line
+// exactly m.width cells), across the whole window. knock is the framed
+// style's clearing. While the style changes, the old picture dissolves into
+// the new one from the middle of the window outward.
 func (m *model) paintBackdrop(lines []string, knock image.Rectangle) []string {
 	if m.backdrop == backdropOff {
 		return lines
@@ -524,69 +621,44 @@ func (m *model) paintBackdrop(lines []string, knock image.Rectangle) []string {
 	if rows < 1 || len(lines) < top+rows {
 		return lines
 	}
-	w, bd := m.width, &m.bd
+	w, h, bd := m.width, m.height, &m.bd
 	tick, mo := m.waveClock()
-	style := m.activeStyle()
-	ambient := 1.0
-	if style == styleMatrix && m.style == styleAuto {
-		ambient = m.celebrate.pos // auto mode: the rain fades in on Go Live
-	}
 	bg := m.bgColor()
-	bd.fit(w, rows, tick, mo, style, m.bursts, ambient, m.th, singPlace(w, rows, top, knock), knock.Sub(image.Pt(0, top)), bg, m.backdrop)
-	bd.palette(m.th, m.backdrop, bg)
 	bd.scan(lines, w)
+	bd.feather(w, h, 2, h-2) // the header and the key bar are 2 rows each
 	feathered := m.halo == haloFeathered
-	soft := float64(haloSoft)
-	if style == styleMatrix || style == styleSingularity {
-		soft = haloPortSoft // the ported shaders stay crisp right up to the margin
-	}
-	if feathered {
-		bd.feather(w, len(lines), top, top+rows)
-	}
-	// att is how much of the picture a blank cell may show: 0 near the page.
-	att := func(x, y int) float64 {
-		if feathered {
-			d := int(bd.dist[y*w+x])
-			if d < haloHard {
+	// att is how much of a picture a blank cell may show: 0 near the page.
+	att := func(style backdropStyle, x, y int) float64 {
+		d := float64(bd.dist[y*w+x])
+		if d < haloHard {
+			return 0 // a clean margin around all text
+		}
+		if !feathered {
+			if image.Pt(x, y).In(knock) {
 				return 0
 			}
-			return smooth(haloHard, soft, float64(d))
+			return 1
 		}
-		if image.Pt(x, y).In(knock) {
-			return 0
+		soft := float64(haloSoft)
+		if style == styleMatrix || style == styleSingularity {
+			soft = haloPortSoft // the ported shaders stay crisp right up to the margin
 		}
-		return 1
+		return smooth(haloHard, soft, d)
 	}
-	layered := style != styleWave
-	reach := waveReach(m.backdrop, m.th.dark)
-	// A harness and its label show whole or not at all.
-	var nodeAtt [loomN]float64
-	if style == styleLoom {
-		for i := range nodeAtt {
-			nodeAtt[i] = 1
-		}
-		for y := top; y < top+rows; y++ {
-			for x := 0; x < w; x++ {
-				c := bd.layer.cells[(y-top)*w+x]
-				if c.node < 0 {
-					continue
-				}
-				a := att(x, y)
-				if !bd.blank[y*w+x] {
-					a = 0
-				}
-				nodeAtt[c.node] = math.Min(nodeAtt[c.node], a)
-			}
-		}
+	geo, around := singPlace(w, h, 2, knock), knock.Sub(image.Pt(0, top))
+	cur := m.picture(bd, m.activeStyle(), tick, mo, bg, geo, around, bd.blank, att)
+	var old func(x, y int) (picCell, bool)
+	ease := 1.0
+	if m.xfade < 1 && m.from != m.activeStyle() {
+		old = m.picture(&m.bdOld, m.from, tick, mo, bg, geo, around, bd.blank, att)
+		ease = m.xfade * m.xfade * (3 - 2*m.xfade)
 	}
 
 	// The framed style's hairline: the clearing's own edges, where they fall
-	// inside the band and the window (an edge cut off by the window is not
-	// drawn along the window's side).
-	band := image.Rect(0, top, w, top+rows)
+	// inside the window (an edge cut off by the window is not drawn).
 	frame := m.framed() && knock.Dx() >= 4 && knock.Dy() >= 3
 	frameAt := func(x, y int) rune {
-		if !frame || !image.Pt(x, y).In(knock) || !image.Pt(x, y).In(band) {
+		if !frame || !image.Pt(x, y).In(knock) || y < 2 || y >= h-2 {
 			return 0
 		}
 		l, r, t, b := x == knock.Min.X, x == knock.Max.X-1, y == knock.Min.Y, y == knock.Max.Y-1
@@ -607,67 +679,46 @@ func (m *model) paintBackdrop(lines []string, knock image.Rectangle) []string {
 		return 0
 	}
 
+	if len(bd.rowR) != w {
+		bd.rowR, bd.rowC = make([]rune, w), make([]rgb, w)
+		bd.rowB, bd.rowF = make([]rgb, w), make([]uint8, w)
+	}
+	cx, cy := float64(w)/2, float64(h)/2
 	for y := top; y < top+rows; y++ {
 		blank := bd.blank[y*w : (y+1)*w]
-		by := y - top
-		// What goes in each blank cell: a frame piece, the picture or nothing.
-		draw := func(x int) (rune, rgb, bool) {
-			if s := frameAt(x, y); s != 0 {
-				return s, bd.frame, true
-			}
-			i := by*w + x
-			if layered {
-				c := bd.layer.cells[i]
-				if c.ink <= 0 || c.r == ' ' {
-					return 0, rgb{}, false
-				}
-				a := att(x, y)
-				if c.node >= 0 {
-					a = nodeAtt[c.node]
-				}
-				v := float64(c.ink) * a
-				if v < 0.06 {
-					return 0, rgb{}, false
-				}
-				if c.exact {
-					if c.hasBg {
-						bd.rowB[x], bd.rowF[x] = bg.mix(c.bg, a), rowBg
-					}
-					if c.bold {
-						bd.rowF[x] |= rowBold
-					}
-					return c.r, bg.mix(c.col, a), true
-				}
-				return c.r, bg.mix(c.col, math.Min(1, (0.3+0.7*reach)*(0.22+0.78*v))), true
-			}
-			v := float64(bd.val[i])
-			if v == 0 {
-				return 0, rgb{}, false
-			}
-			if v *= att(x, y); v == 0 {
-				return 0, rgb{}, false
-			}
-			ch, k, ok := waveGlyph(v)
-			if !ok {
-				return 0, rgb{}, false
-			}
-			return rune(ch), bd.tones[bd.hue[i]][k], true
-		}
-
-		// Decide every cell first; only cells that get a glyph are rewritten,
-		// so a styled blank (a filled pill, a field) keeps its own look.
-		if len(bd.rowR) != w {
-			bd.rowR, bd.rowC = make([]rune, w), make([]rgb, w)
-			bd.rowB, bd.rowF = make([]rgb, w), make([]uint8, w)
-		}
 		hit := false
 		for x := 0; x < w; x++ {
 			bd.rowR[x], bd.rowF[x] = 0, 0
-			if blank[x] {
-				if r, col, ok := draw(x); ok {
-					bd.rowR[x], bd.rowC[x], hit = r, col, true
+			if !blank[x] {
+				continue
+			}
+			if s := frameAt(x, y); s != 0 {
+				bd.rowR[x], bd.rowC[x], hit = s, bd.frame, true
+				continue
+			}
+			c, ok := cur(x, y)
+			alpha := 1.0
+			if old != nil {
+				// An organic wipe: each cell turns over at its own moment, the
+				// middle of the window first, with a little noise.
+				rn := math.Hypot((float64(x)-cx)/cx, (float64(y)-cy)/cy) / math.Sqrt2
+				thr := 0.1 + 0.7*(0.75*rn+0.25*cellHash(x, y))
+				wNew := smooth(thr-0.1, thr+0.1, ease)
+				o, okOld := old(x, y)
+				switch {
+				case ok && (!okOld || wNew >= 0.5):
+					alpha = wNew
+				case okOld:
+					c, ok, alpha = o, true, 1-wNew
 				}
 			}
+			if !ok || alpha < 0.08 {
+				continue
+			}
+			if alpha < 1 {
+				c.fg, c.bk = bg.mix(c.fg, alpha), bg.mix(c.bk, alpha)
+			}
+			bd.rowR[x], bd.rowC[x], bd.rowB[x], bd.rowF[x], hit = c.r, c.fg, c.bk, c.flags, true
 		}
 		if !hit {
 			continue
@@ -692,6 +743,41 @@ func (m *model) paintBackdrop(lines []string, knock image.Rectangle) []string {
 	}
 	return lines
 }
+
+// syncLoom keeps the loom's harnesses in step with the Tools switches: on,
+// they relay; off (or not on this PC), they sit dormant. A harness switched
+// on gets a wake-up pulse.
+func (m *model) syncLoom() {
+	var mask [loomN]bool
+	for i, id := range loomIDs {
+		mask[i] = !m.clientsKnown || m.selected[id]
+	}
+	for i := range mask {
+		if mask[i] && !m.bursts.active[i] && m.clientsKnown && !m.noMotion && m.width > 0 {
+			m.bursts.wake[i] = m.wavePhase
+		}
+	}
+	m.bursts.active = mask
+}
+
+// syncStyle notices the picture changing (a step in auto mode, or v) and
+// starts the dissolve from the old one; with motion off it just switches.
+func (m *model) syncStyle() {
+	a := m.activeStyle()
+	if a == m.shown {
+		return
+	}
+	if m.noMotion || m.backdrop == backdropOff || m.width == 0 {
+		m.shown, m.from, m.xfade = a, a, 1
+		return
+	}
+	// The outgoing picture keeps its cache; the incoming one gets the other.
+	m.from, m.shown, m.xfade = m.shown, a, 0
+	m.bd, m.bdOld = m.bdOld, m.bd
+}
+
+// xfadeFrames is how long the dissolve between two pictures takes.
+const xfadeFrames = 45 // 0.75 s
 
 // bgColor is the terminal's own background when it told us, or a stand-in
 // for the theme.
@@ -734,9 +820,9 @@ func (m *model) waveAlive() bool {
 // waveClock is the clock step and moment the ribbons are drawn at.
 func (m *model) waveClock() (tick int, mo waveMoment) {
 	mo = waveMoment{t: m.wavePhase, swell: m.swell.pos, glide: m.glide.pos, celebrate: m.celebrate.pos, shock: m.shock.pos,
-		secs: float64(m.waveT) / fps}
+		secs: float64(m.waveT) / fps, spin: m.spinPhase, flash: m.flash, motes: m.inMotes}
 	if m.noMotion {
-		mo.t, mo.secs = waveRestT, waveRestT
+		mo.t, mo.secs, mo.spin = waveRestT, waveRestT, waveRestT*0.6
 		return -1, mo
 	}
 	return m.waveT / waveStep, mo
@@ -747,6 +833,7 @@ func (m *model) waveClock() (tick int, mo waveMoment) {
 func (m *model) advanceWave(n int) {
 	m.waveT += n
 	m.wavePhase += float64(n) / fps * (1 + 0.6*m.celebrate.pos)
+	m.spinPhase += float64(n) / fps * 0.6 * m.holeSpin.pos // the disk turns as fast as it spins
 }
 
 type waveTickMsg time.Time
