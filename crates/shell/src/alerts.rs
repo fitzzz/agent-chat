@@ -94,6 +94,27 @@ impl AlertTracker {
         changes
     }
 
+    /// Reverts tracking for a notification whose `show` failed so the next snapshot retries it.
+    pub fn mark_show_failed(&mut self, key: &str) {
+        self.cards.remove(key);
+    }
+
+    /// Restores tracking for a notification whose `dismiss` failed so the next snapshot retries it.
+    pub fn mark_dismiss_failed(&mut self, key: String, card: ApprovalCard) {
+        self.cards.entry(key).or_insert(card);
+    }
+
+    /// Snapshot of currently tracked cards (used to revert failed dismissals).
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&ApprovalCard> {
+        self.cards.get(key)
+    }
+
+    /// Keys currently tracked by the alert tracker.
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.cards.keys()
+    }
+
     /// Withdraws every tracked hold notification (the panel took over, or the daemon went away).
     pub fn clear(&mut self) -> Vec<String> {
         std::mem::take(&mut self.cards).into_keys().collect()

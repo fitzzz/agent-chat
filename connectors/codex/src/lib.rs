@@ -20,9 +20,9 @@
 
 mod door;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentchat_connector_api::{
@@ -37,7 +37,8 @@ use futures_util::stream;
 use serde_json::{Map, Value, json};
 
 use crate::door::{
-    ControlEndpoint, ControlSocketDoor, Door, DoorError, QueueCliDoor, Resolver, WsUrl,
+    ControlEndpoint, ControlSocketDoor, Door, DoorError, MultiResolver, QueueCliDoor, Resolver,
+    WsUrl,
 };
 
 pub const CONNECTOR_ID: &str = "codex";
@@ -114,6 +115,11 @@ pub struct CodexConnector {
     door: Arc<dyn Door>,
     queue_cli: Arc<dyn Door>,
     endpoint_probe: Resolver,
+    /// Maps each discovered thread ID to the exact `ControlEndpoint` that owned it (CM-41).
+    thread_endpoints: Mutex<BTreeMap<String, ControlEndpoint>>,
+    /// Maps normalized cwd -> count of non-ephemeral loaded threads seen during last discovery
+    /// so `ring_doorbell` refuses ambiguous same-cwd detached threads (CM-05).
+    loaded_threads_per_cwd: Mutex<BTreeMap<PathBuf, usize>>,
 }
 
 impl core::fmt::Debug for CodexConnector {
@@ -127,7 +133,7 @@ fn map_err(e: DoorError) -> ConnectorError {
         DoorError::Rejected { code, message } => {
             ConnectorError::Unavailable(format!("app-server error {code}: {message}"))
         }
-        DoorError::Timeout => ConnectorError::Timeout,
+        DoorError::Timeout | DoorError::Uncertain(_) => ConnectorError::Timeout,
         DoorError::Unreachable(m) => ConnectorError::Unavailable(m),
         DoorError::Drift(m) => ConnectorError::Drift(m),
     }
@@ -317,13 +323,21 @@ fn read_attested_hook_thread(state_dir: &Path, process: ProcessRef) -> Option<St
     is_valid_thread_token(tid).then(|| tid.to_string())
 }
 
-/// If `<codex_home>/thread-writer-locks/` holds exactly ONE non-hidden `<uuid>.lock` file,
-/// returns that `<uuid>`. Only used when there is a single standalone Codex process for that home.
+/// If `<codex_home>/thread-writer-locks/` holds exactly ONE regular, actively locked
+/// `<uuid>.lock` file (verified by non-blocking lock probe returning `WouldBlock` so stale
+/// leftover files from exited processes are rejected), returns that `<uuid>`.
 fn unique_writer_lock_thread(codex_home: &Path) -> Option<String> {
     let dir = codex_home.join("thread-writer-locks");
     let entries = std::fs::read_dir(dir).ok()?;
     let mut found = Vec::new();
     for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str.starts_with('.') {
@@ -332,11 +346,26 @@ fn unique_writer_lock_thread(codex_home: &Path) -> Option<String> {
         let Some(stem) = name_str.strip_suffix(".lock") else {
             continue;
         };
-        if is_valid_thread_token(stem) {
-            found.push(stem.to_string());
-            if found.len() > 1 {
-                return None;
+        if !is_valid_thread_token(stem) {
+            continue;
+        }
+        // Only treat the lock file as live proof if an OS file lock is actively held on it;
+        // an unlocked leftover file is stale and must be ignored (CM-42).
+        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else {
+            continue;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                continue;
             }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                found.push(stem.to_string());
+                if found.len() > 1 {
+                    return None;
+                }
+            }
+            Err(std::fs::TryLockError::Error(_)) => continue,
         }
     }
     (found.len() == 1).then(|| found.remove(0))
@@ -377,6 +406,8 @@ impl CodexConnector {
             door,
             queue_cli,
             endpoint_probe,
+            thread_endpoints: Mutex::new(BTreeMap::new()),
+            loaded_threads_per_cwd: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -427,6 +458,25 @@ impl CodexConnector {
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, ConnectorError> {
         self.door.call(method, params).await.map_err(map_err)
+    }
+
+    async fn call_for_thread(
+        &self,
+        thread_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, DoorError> {
+        let bound = self
+            .thread_endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(thread_id)
+            .cloned();
+        if let Some(ep) = bound {
+            self.door.call_endpoint(&ep, method, params).await
+        } else {
+            self.door.call(method, params).await
+        }
     }
 
     fn list_codex_procs_and_servers(&self) -> (usize, Vec<CodexProcess>, Vec<ProcessRef>) {
@@ -509,6 +559,11 @@ impl CodexConnector {
             }
         }
         for p in &standalone {
+            // Never fall back to a writer-lock filename when a conflicting attested hook mapping
+            // already binds this process to a different thread (CM-42).
+            if read_attested_hook_thread(&self.env.state_dir, p.process).is_some() {
+                continue;
+            }
             let home = process_codex_home(&self.env, p.process);
             let same_home_count = standalone
                 .iter()
@@ -529,11 +584,13 @@ impl CodexConnector {
 
     async fn read_thread(&self, id: &str, include_turns: bool) -> Result<Value, ConnectorError> {
         let r = self
-            .call(
+            .call_for_thread(
+                id,
                 "thread/read",
                 json!({ "threadId": id, "includeTurns": include_turns }),
             )
-            .await?;
+            .await
+            .map_err(map_err)?;
         let thread = r.get("thread").cloned().ok_or_else(|| {
             ConnectorError::Drift("thread/read result lacks `thread`".to_string())
         })?;
@@ -541,6 +598,78 @@ impl CodexConnector {
             return Err(ConnectorError::Drift("thread without `id`".to_string()));
         }
         Ok(thread)
+    }
+
+    async fn read_thread_on(
+        &self,
+        endpoint: Option<&ControlEndpoint>,
+        id: &str,
+        include_turns: bool,
+    ) -> Result<Value, ConnectorError> {
+        let params = json!({ "threadId": id, "includeTurns": include_turns });
+        let r = match endpoint {
+            Some(ep) => self
+                .door
+                .call_endpoint(ep, "thread/read", params)
+                .await
+                .map_err(map_err)?,
+            None => self.call("thread/read", params).await?,
+        };
+        let thread = r.get("thread").cloned().ok_or_else(|| {
+            ConnectorError::Drift("thread/read result lacks `thread`".to_string())
+        })?;
+        if thread.get("id").and_then(Value::as_str).is_none() {
+            return Err(ConnectorError::Drift("thread without `id`".to_string()));
+        }
+        Ok(thread)
+    }
+
+    async fn list_loaded_thread_ids(
+        &self,
+        endpoint: Option<&ControlEndpoint>,
+    ) -> Result<Vec<String>, ConnectorError> {
+        const MAX_PAGES: usize = 50;
+        const MAX_THREADS: usize = 500;
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+        let mut out: Vec<String> = Vec::new();
+        for _ in 0..MAX_PAGES {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let r = match endpoint {
+                Some(ep) => self
+                    .door
+                    .call_endpoint(ep, "thread/loaded/list", params)
+                    .await
+                    .map_err(map_err)?,
+                None => self.call("thread/loaded/list", params).await?,
+            };
+            let ids = r.get("data").and_then(Value::as_array).ok_or_else(|| {
+                ConnectorError::Drift("thread/loaded/list lacks `data`".to_string())
+            })?;
+            for id in ids.iter().filter_map(Value::as_str) {
+                if seen_ids.insert(id.to_string()) {
+                    out.push(id.to_string());
+                    if out.len() >= MAX_THREADS {
+                        return Ok(out);
+                    }
+                }
+            }
+            let next = r
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty());
+            match next {
+                Some(c) if seen_cursors.insert(c.to_string()) => {
+                    cursor = Some(c.to_string());
+                }
+                _ => break,
+            }
+        }
+        Ok(out)
     }
 
     async fn ring_queue_cli(
@@ -625,23 +754,44 @@ impl CodexConnector {
             }
             _ => {}
         }
-        // Invariant I1 (No Hidden Turns): when OS process telemetry is present, require at least
-        // one live non-`--no-daemon` Codex TUI matching the thread's cwd before waking. This
-        // closes the ~60 s post-TUI-exit daemon window where a loaded thread would otherwise run
-        // headless with no terminal open.
+        // Invariant I1 (No Hidden Turns): when OS process telemetry is present, require positive
+        // live TUI attachment evidence for this thread: either an attested hook mapping for this
+        // exact thread, OR a matching `thread_cwd` whose live non-`--no-daemon` TUI count is at
+        // least the number of loaded non-ephemeral threads in that cwd (rejecting ambiguous
+        // surviving-TUI guesses after one of two same-cwd windows closes, CM-05).
         let (total_procs, client_procs, _) = self.list_codex_procs_and_servers();
         if total_procs > 0 {
-            let thread_cwd = thread.get("cwd").and_then(Value::as_str).map(PathBuf::from);
-            let live_tui = client_procs.into_iter().any(|p| {
+            let attested = client_procs.iter().any(|p| {
                 !p.no_daemon
-                    && (thread_cwd.is_none()
-                        || paths_match(p.cwd.as_deref(), thread_cwd.as_deref())
-                        || p.remote_ws)
+                    && read_attested_hook_thread(&self.env.state_dir, p.process).as_deref()
+                        == Some(session.0.as_str())
             });
-            if !live_tui {
-                return Ok(DeliveryOutcome::Refused {
-                    state: SessionState::Unknown,
-                });
+            if !attested {
+                let Some(thread_cwd) = thread.get("cwd").and_then(Value::as_str).map(PathBuf::from)
+                else {
+                    return Ok(DeliveryOutcome::Refused {
+                        state: SessionState::Unknown,
+                    });
+                };
+                let matching_tuis = client_procs
+                    .iter()
+                    .filter(|p| {
+                        !p.no_daemon && paths_match(p.cwd.as_deref(), Some(thread_cwd.as_path()))
+                    })
+                    .count();
+                let canon_cwd = canonical_or_raw(&thread_cwd);
+                let loaded_in_cwd = self
+                    .loaded_threads_per_cwd
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&canon_cwd)
+                    .copied()
+                    .unwrap_or(1);
+                if matching_tuis == 0 || loaded_in_cwd > matching_tuis {
+                    return Ok(DeliveryOutcome::Refused {
+                        state: SessionState::Unknown,
+                    });
+                }
             }
         }
 
@@ -652,14 +802,17 @@ impl CodexConnector {
             "threadId": session.0,
             "input": [{ "type": "text", "text": doorbell.render(), "text_elements": [] }],
         });
-        match self.door.call("turn/start", start_params).await {
+        match self
+            .call_for_thread(&session.0, "turn/start", start_params)
+            .await
+        {
             Ok(r) => Ok(match r.pointer("/turn/id").and_then(Value::as_str) {
                 Some(id) => DeliveryOutcome::Delivered {
                     native_turn: Some(id.to_string()),
                 },
                 None => DeliveryOutcome::Uncertain,
             }),
-            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+            Err(DoorError::Timeout | DoorError::Uncertain(_)) => Ok(DeliveryOutcome::Uncertain),
             Err(e) => Err(map_err(e)),
         }
     }
@@ -678,9 +831,12 @@ impl CodexConnector {
                 "content": [{ "type": "input_text", "text": note.render() }],
             }],
         });
-        match self.door.call("thread/inject_items", params).await {
+        match self
+            .call_for_thread(&session.0, "thread/inject_items", params)
+            .await
+        {
             Ok(_) => Ok(DeliveryOutcome::Queued),
-            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+            Err(DoorError::Timeout | DoorError::Uncertain(_)) => Ok(DeliveryOutcome::Uncertain),
             Err(e) => Err(map_err(e)),
         }
     }
@@ -692,11 +848,13 @@ impl CodexConnector {
     ) -> Result<NativeSessionId, ConnectorError> {
         self.require_socket(session)?;
         let r = self
-            .call(
+            .call_for_thread(
+                &session.0,
                 "thread/fork",
                 json!({ "threadId": session.0, "ephemeral": true, "excludeTurns": true }),
             )
-            .await?;
+            .await
+            .map_err(map_err)?;
         r.pointer("/thread/id")
             .and_then(Value::as_str)
             .map(|id| NativeSessionId(id.to_string()))
@@ -803,118 +961,173 @@ impl Connector for CodexConnector {
         let all_no_daemon = !procs.is_empty() && procs.iter().all(|p| p.no_daemon);
 
         if self.socket_rung() && !all_no_daemon {
-            match self.call("thread/loaded/list", json!({})).await {
-                Ok(r) => {
-                    let ids = r.get("data").and_then(Value::as_array).ok_or_else(|| {
-                        ConnectorError::Drift("thread/loaded/list lacks `data`".to_string())
-                    })?;
-                    // Read threads first, drop internal `ephemeral: true` auxiliary threads
-                    // (e.g. title generation), and sort by `updatedAt` desc so active threads bind
-                    // to live TUI processes ahead of stale backgrounded threads.
-                    let mut threads: Vec<(usize, String, Value)> = Vec::new();
-                    for (idx, id) in ids.iter().filter_map(Value::as_str).enumerate() {
-                        let thread = self.read_thread(id, false).await?;
-                        if thread.get("ephemeral").and_then(Value::as_bool) == Some(true) {
-                            continue;
-                        }
-                        threads.push((idx, id.to_string(), thread));
-                    }
-                    threads.sort_by(|(ia, _, ta), (ib, _, tb)| {
-                        let ua = ta.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
-                        let ub = tb.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
-                        ub.cmp(&ua).then_with(|| ia.cmp(ib))
-                    });
-
-                    for (_, id, thread) in threads {
-                        let cwd = thread.get("cwd").and_then(Value::as_str).map(PathBuf::from);
-                        let matched_proc = procs
-                            .iter()
-                            .find(|p| {
-                                !p.no_daemon
-                                    && paths_match(p.cwd.as_deref(), cwd.as_deref())
-                                    && !matched.contains(&p.process.pid.0)
-                            })
-                            .or_else(|| {
-                                procs.iter().find(|p| {
-                                    !p.no_daemon
-                                        && p.remote_ws
-                                        && !matched.contains(&p.process.pid.0)
-                                })
-                            });
-                        let process = matched_proc.map(|p| p.process);
-                        if let Some(p) = process {
-                            matched.insert(p.pid.0);
-                        }
-                        let mut metadata = Map::new();
-                        metadata.insert("thread_id".to_string(), json!(id));
-
-                        // Match this thread's `codex app-server` parent (which spawns `agentchat-mcp`
-                        // and hooks in daemon mode) so `SessionGraph` merges them onto one endpoint.
-                        let tui_home = process.and_then(|p| process_codex_home(&self.env, p));
-                        if let Some(ref home) = tui_home {
-                            metadata.insert(
-                                "codex_home".to_string(),
-                                json!(home.to_string_lossy().into_owned()),
-                            );
-                        }
-                        let shared_parent = app_servers
-                            .iter()
-                            .copied()
-                            .find(|srv| {
-                                let srv_home = process_codex_home(&self.env, *srv);
-                                match (tui_home.as_deref(), srv_home.as_deref()) {
-                                    (Some(a), Some(b)) => paths_match(Some(a), Some(b)),
-                                    _ => app_servers.len() == 1,
+            let candidates = self.door.candidate_endpoints();
+            let endpoints_to_query: Vec<Option<ControlEndpoint>> = if candidates.is_empty() {
+                vec![None]
+            } else {
+                candidates.into_iter().map(Some).collect()
+            };
+            let mut threads: Vec<(usize, String, Value, Option<ControlEndpoint>)> = Vec::new();
+            let mut new_thread_endpoints: BTreeMap<String, ControlEndpoint> = BTreeMap::new();
+            let mut seq_idx = 0usize;
+            for ep in &endpoints_to_query {
+                match self.list_loaded_thread_ids(ep.as_ref()).await {
+                    Ok(ids) => {
+                        for id in ids {
+                            match self.read_thread_on(ep.as_ref(), &id, false).await {
+                                Ok(thread) => {
+                                    if thread.get("ephemeral").and_then(Value::as_bool)
+                                        == Some(true)
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(bound_ep) = ep {
+                                        new_thread_endpoints.insert(id.clone(), bound_ep.clone());
+                                    }
+                                    threads.push((seq_idx, id, thread, ep.clone()));
+                                    seq_idx += 1;
                                 }
-                            })
-                            .or_else(|| (app_servers.len() == 1).then(|| app_servers[0]));
-                        if let Some(srv) = shared_parent {
-                            metadata.insert(META_SHARED_PARENT_PID.to_string(), json!(srv.pid.0));
-                            metadata.insert(
-                                META_SHARED_PARENT_STARTED_AT_MS.to_string(),
-                                json!(srv.started_at_ms),
-                            );
+                                Err(ConnectorError::Drift(m)) => {
+                                    return Err(ConnectorError::Drift(m));
+                                }
+                                Err(_) => {
+                                    // Thread vanished between list and read; skip without hiding
+                                    // remaining healthy sessions (CM-85).
+                                    continue;
+                                }
+                            }
                         }
+                    }
+                    Err(ConnectorError::Drift(m)) => return Err(ConnectorError::Drift(m)),
+                    Err(_) => {}
+                }
+            }
+            if !new_thread_endpoints.is_empty() {
+                *self
+                    .thread_endpoints
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = new_thread_endpoints;
+            }
+            // Count non-ephemeral loaded threads per canonical cwd so we never guess which
+            // thread owns a surviving TUI after another same-cwd TUI closes (CM-05).
+            let mut loaded_per_cwd: BTreeMap<PathBuf, usize> = BTreeMap::new();
+            for (_, _, thread, _) in &threads {
+                if let Some(c) = thread.get("cwd").and_then(Value::as_str) {
+                    *loaded_per_cwd
+                        .entry(canonical_or_raw(Path::new(c)))
+                        .or_insert(0) += 1;
+                }
+            }
+            *self
+                .loaded_threads_per_cwd
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = loaded_per_cwd.clone();
 
-                        // Invariant I1: if real OS processes exist and no live TUI process matched
-                        // this loaded thread, mark it detached so we never wake a headless thread.
-                        if process.is_none() && total_procs > 0 {
-                            metadata.insert("wake_suppressed".to_string(), json!(true));
-                            metadata.insert("detached".to_string(), json!(true));
+            threads.sort_by(|(ia, _, ta, _), (ib, _, tb, _)| {
+                let ua = ta.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+                let ub = tb.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+                ub.cmp(&ua).then_with(|| ia.cmp(ib))
+            });
+
+            for (_, id, thread, _ep) in threads {
+                let cwd = thread.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+                // 1. Prefer an exact attested hook mapping `(pid, started_at_ms) -> thread_id`.
+                let attested_proc = procs.iter().find(|p| {
+                    !p.no_daemon
+                        && !matched.contains(&p.process.pid.0)
+                        && read_attested_hook_thread(&self.env.state_dir, p.process).as_deref()
+                            == Some(id.as_str())
+                });
+                // 2. Otherwise match a live TUI in the same cwd ONLY when that cwd is not
+                //    over-subscribed (loaded threads <= live TUIs in cwd, preventing detached
+                //    threads from stealing a surviving sibling TUI's process).
+                let matched_proc = attested_proc.or_else(|| {
+                    let dir = cwd.as_deref()?;
+                    let canon = canonical_or_raw(dir);
+                    let loaded_count = loaded_per_cwd.get(&canon).copied().unwrap_or(0);
+                    let live_in_cwd = procs
+                        .iter()
+                        .filter(|p| !p.no_daemon && paths_match(p.cwd.as_deref(), Some(dir)))
+                        .count();
+                    if loaded_count > live_in_cwd {
+                        return None;
+                    }
+                    procs.iter().find(|p| {
+                        !p.no_daemon
+                            && paths_match(p.cwd.as_deref(), Some(dir))
+                            && !matched.contains(&p.process.pid.0)
+                    })
+                });
+                let process = matched_proc.map(|p| p.process);
+                if let Some(p) = process {
+                    matched.insert(p.pid.0);
+                }
+                let mut metadata = Map::new();
+                metadata.insert("thread_id".to_string(), json!(id));
+
+                // Match this thread's `codex app-server` parent (which spawns `agentchat-mcp`
+                // and hooks in daemon mode) so `SessionGraph` merges them onto one endpoint.
+                let tui_home = process.and_then(|p| process_codex_home(&self.env, p));
+                if let Some(ref home) = tui_home {
+                    metadata.insert(
+                        "codex_home".to_string(),
+                        json!(home.to_string_lossy().into_owned()),
+                    );
+                }
+                let shared_parent = app_servers
+                    .iter()
+                    .copied()
+                    .find(|srv| {
+                        let srv_home = process_codex_home(&self.env, *srv);
+                        match (tui_home.as_deref(), srv_home.as_deref()) {
+                            (Some(a), Some(b)) => paths_match(Some(a), Some(b)),
+                            _ => app_servers.len() == 1,
                         }
+                    })
+                    .or_else(|| (app_servers.len() == 1).then(|| app_servers[0]));
+                if let Some(srv) = shared_parent {
+                    metadata.insert(META_SHARED_PARENT_PID.to_string(), json!(srv.pid.0));
+                    metadata.insert(
+                        META_SHARED_PARENT_STARTED_AT_MS.to_string(),
+                        json!(srv.started_at_ms),
+                    );
+                }
 
-                        out.push(DetectedSession {
-                            native_id: NativeSessionId(id.clone()),
-                            title: thread
-                                .get("name")
+                // Invariant I1: if real OS processes exist and no live TUI process matched
+                // this loaded thread, mark it detached so we never wake a headless thread.
+                if process.is_none() && total_procs > 0 {
+                    metadata.insert("wake_suppressed".to_string(), json!(true));
+                    metadata.insert("detached".to_string(), json!(true));
+                }
+
+                out.push(DetectedSession {
+                    native_id: NativeSessionId(id.clone()),
+                    title: thread
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            thread
+                                .get("preview")
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
-                                .or_else(|| {
-                                    thread
-                                        .get("preview")
-                                        .and_then(Value::as_str)
-                                        .filter(|s| !s.is_empty())
-                                })
-                                .unwrap_or(&id)
-                                .to_string(),
-                            connector_id: CONNECTOR_ID.to_string(),
-                            role: ConnectorRole::Agent,
-                            state: thread
-                                .get("status")
-                                .map_or(SessionState::Unknown, map_status),
-                            process,
-                            cwd,
-                            repo_root: None,
-                            harness_version: thread
-                                .get("cliVersion")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            metadata,
-                        });
-                    }
-                }
-                Err(ConnectorError::Drift(m)) => return Err(ConnectorError::Drift(m)),
-                Err(_) => {}
+                        })
+                        .unwrap_or(&id)
+                        .to_string(),
+                    connector_id: CONNECTOR_ID.to_string(),
+                    role: ConnectorRole::Agent,
+                    state: thread
+                        .get("status")
+                        .map_or(SessionState::Unknown, map_status),
+                    process,
+                    cwd,
+                    repo_root: None,
+                    harness_version: thread
+                        .get("cliVersion")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    metadata,
+                });
             }
         }
 
@@ -1228,6 +1441,127 @@ fn resolver(env: &ConnectorEnv, manifest: &ConnectorManifest) -> Resolver {
     })
 }
 
+fn multi_resolver(env: &ConnectorEnv, manifest: &ConnectorManifest) -> MultiResolver {
+    let explicit = manifest
+        .params
+        .get("control_socket")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let explicit_token_file = manifest
+        .params
+        .get("ws_token_file")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let socket_name = manifest
+        .params
+        .get("socket_name")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_SOCKET_NAME)
+        .to_string();
+    let legacy_socket_name = manifest
+        .params
+        .get("legacy_socket_name")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_LEGACY_SOCKET_NAME)
+        .to_string();
+    let env_clone = env.clone();
+    Arc::new(move || {
+        let mut out = Vec::new();
+        let mut push_ep = |ep: ControlEndpoint| {
+            if !out.contains(&ep) {
+                out.push(ep);
+            }
+        };
+        if let Some(e) = &explicit {
+            if e.starts_with("ws://") {
+                if let Ok(url) = WsUrl::parse(e) {
+                    let bearer = explicit_token_file.as_deref().and_then(read_bearer_file);
+                    push_ep(ControlEndpoint::LoopbackWs { url, bearer });
+                }
+                return out;
+            }
+            let p = Path::new(e);
+            let resolved = if p.exists() {
+                canonical_or_raw(p).to_string_lossy().into_owned()
+            } else {
+                e.clone()
+            };
+            push_ep(ControlEndpoint::LocalSocket(resolved));
+            return out;
+        }
+        if let Some(ws) = load_ws_descriptor(&env_clone) {
+            push_ep(ws);
+        }
+        if !env_clone.platform.supports_codex_control_socket {
+            return out;
+        }
+        if let Some(dir) = explicit_env_codex_home() {
+            push_ep(ControlEndpoint::LocalSocket(resolve_socket_in_dir(
+                &dir,
+                &socket_name,
+                &legacy_socket_name,
+            )));
+            return out;
+        }
+        let all = env_clone.processes.list_processes();
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |dir: PathBuf| {
+            if !candidates
+                .iter()
+                .any(|existing| paths_match(Some(existing), Some(&dir)))
+            {
+                candidates.push(dir);
+            }
+        };
+        for p in all
+            .iter()
+            .filter(|p| is_codex_app_server_process(&p.name, &p.cmdline))
+        {
+            if let Some(dir) = process_codex_home(
+                &env_clone,
+                ProcessRef {
+                    pid: p.pid,
+                    started_at_ms: p.started_at_ms,
+                },
+            ) {
+                push_unique(dir);
+            }
+        }
+        for p in all.iter().filter(|p| {
+            is_codex_client_process(&p.name, &p.cmdline)
+                && !p.cmdline.iter().any(|a| a == "--no-daemon")
+        }) {
+            if let Some(dir) = process_codex_home(
+                &env_clone,
+                ProcessRef {
+                    pid: p.pid,
+                    started_at_ms: p.started_at_ms,
+                },
+            ) {
+                push_unique(dir);
+            }
+        }
+        if let Some(dir) = env_codex_home() {
+            push_unique(dir);
+        }
+        for dir in &candidates {
+            if let Some(existing) = existing_socket_in_dir(dir, &socket_name, &legacy_socket_name) {
+                push_ep(ControlEndpoint::LocalSocket(existing));
+            }
+        }
+        if out.is_empty()
+            && let Some(first) = candidates.into_iter().next()
+        {
+            out.push(ControlEndpoint::LocalSocket(resolve_socket_in_dir(
+                &first,
+                &socket_name,
+                &legacy_socket_name,
+            )));
+        }
+        out
+    })
+}
+
 #[derive(Debug)]
 struct Factory;
 
@@ -1243,8 +1577,10 @@ impl ConnectorFactory for Factory {
     ) -> Result<Arc<dyn Connector>, ConnectorError> {
         validate(&manifest)?;
         let endpoint = resolver(&env, &manifest);
+        let endpoints = multi_resolver(&env, &manifest);
         let door = ControlSocketDoor {
             endpoint: Arc::clone(&endpoint),
+            endpoints,
             env: env.clone(),
             timeout_ms: manifest
                 .params
@@ -1456,8 +1792,17 @@ mod tests {
             assert!(req.starts_with("GET / HTTP/1.1\r\n"), "{req}");
             assert!(req.contains("Upgrade: websocket\r\n"));
             assert!(!req.contains("Origin:"), "must omit browser Origin header");
+            let client_key = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:"))
+                .unwrap()
+                .trim();
+            let accept = crate::door::ws_accept_for(client_key);
+            let upgrade_resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
             conn.stream
-                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                .write_all(upgrade_resp.as_bytes())
                 .await
                 .unwrap();
 
@@ -1527,6 +1872,7 @@ mod tests {
         let door = ControlSocketDoor {
             env,
             endpoint: Arc::new(|| Some(ControlEndpoint::LocalSocket("codex.sock".to_string()))),
+            endpoints: Arc::new(|| vec![ControlEndpoint::LocalSocket("codex.sock".to_string())]),
             timeout_ms: 2_000,
             client_version: "0.2.0".to_string(),
         };
@@ -1554,9 +1900,16 @@ mod tests {
             let (mut s, _) = listener.accept().await.unwrap();
             let req = read_http_upgrade(&mut s).await;
             assert!(req.contains("Authorization: Bearer cap-token-123\r\n"));
-            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
-                .await
-                .unwrap();
+            let client_key = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:"))
+                .unwrap()
+                .trim();
+            let accept = crate::door::ws_accept_for(client_key);
+            let upgrade_resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            s.write_all(upgrade_resp.as_bytes()).await.unwrap();
             let (_, _, init_bytes) = read_frame(&mut s).await.unwrap();
             let init: Value = serde_json::from_slice(&init_bytes).unwrap();
             assert_eq!(init["method"], "initialize");
@@ -1580,6 +1933,12 @@ mod tests {
                     url: WsUrl::parse(&format!("ws://127.0.0.1:{port}")).unwrap(),
                     bearer: Some("cap-token-123".to_string()),
                 })
+            }),
+            endpoints: Arc::new(move || {
+                vec![ControlEndpoint::LoopbackWs {
+                    url: WsUrl::parse(&format!("ws://127.0.0.1:{port}")).unwrap(),
+                    bearer: Some("cap-token-123".to_string()),
+                }]
             }),
             timeout_ms: 2_000,
             client_version: "0.2.0".to_string(),

@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt as _, ReadHalf, WriteHalf};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::ShellError;
 
@@ -156,14 +156,20 @@ pub fn read_cookie(state_dir: &Path) -> Result<String, ShellError> {
     Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+struct WriteRequest {
+    frame: String,
+    done: oneshot::Sender<Result<(), String>>,
+}
+
 /// A connected, handshaken daemon session.
 pub struct DaemonClient {
-    writer: tokio::sync::Mutex<WriteHalf<Box<dyn IpcStream>>>,
+    writer_tx: mpsc::Sender<WriteRequest>,
     pending: Pending,
     next_id: AtomicU64,
     notifications: Arc<NotificationQueue>,
     request_timeout: Duration,
     reader: tokio::task::JoinHandle<()>,
+    writer: tokio::task::JoinHandle<()>,
 }
 
 impl std::fmt::Debug for DaemonClient {
@@ -177,11 +183,35 @@ impl std::fmt::Debug for DaemonClient {
 impl Drop for DaemonClient {
     fn drop(&mut self) {
         self.reader.abort();
+        self.writer.abort();
+    }
+}
+
+async fn write_loop(
+    mut write: WriteHalf<Box<dyn IpcStream>>,
+    mut rx: mpsc::Receiver<WriteRequest>,
+) {
+    while let Some(req) = rx.recv().await {
+        let res = async {
+            write
+                .write_all(req.frame.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            write.flush().await.map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        .await;
+        let failed = res.is_err();
+        let _ = req.done.send(res);
+        if failed {
+            // Close the stream on any write failure so subsequent callers never reuse a half-written frame.
+            break;
+        }
     }
 }
 
 impl DaemonClient {
-    /// Connects and starts the reader task (no handshake yet).
+    /// Connects and starts the reader and writer tasks (no handshake yet).
     ///
     /// # Errors
     /// The daemon endpoint is unreachable.
@@ -193,18 +223,21 @@ impl DaemonClient {
         let (read, write) = tokio::io::split(stream);
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let notifications = Arc::new(NotificationQueue::new());
+        let (writer_tx, writer_rx) = mpsc::channel(64);
         let reader = tokio::spawn(read_loop(
             read,
             Arc::clone(&pending),
             Arc::clone(&notifications),
         ));
+        let writer = tokio::spawn(write_loop(write, writer_rx));
         Ok(Self {
-            writer: tokio::sync::Mutex::new(write),
+            writer_tx,
             pending,
             next_id: AtomicU64::new(1),
             notifications,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             reader,
+            writer,
         })
     }
 
@@ -275,15 +308,18 @@ impl DaemonClient {
             id,
         };
         let response = tokio::time::timeout(self.request_timeout, async {
-            {
-                let mut w = self.writer.lock().await;
-                w.write_all(line.as_bytes())
-                    .await
-                    .map_err(|e| ShellError::Ipc(format!("send {method}: {e}")))?;
-                w.flush()
-                    .await
-                    .map_err(|e| ShellError::Ipc(e.to_string()))?;
-            }
+            let (write_tx, write_rx) = oneshot::channel();
+            self.writer_tx
+                .send(WriteRequest {
+                    frame: line,
+                    done: write_tx,
+                })
+                .await
+                .map_err(|_| ShellError::Ipc(format!("daemon writer closed during {method}")))?;
+            write_rx
+                .await
+                .map_err(|_| ShellError::Ipc(format!("daemon writer stopped during {method}")))?
+                .map_err(|e| ShellError::Ipc(format!("send {method}: {e}")))?;
             rx.await.map_err(|_| {
                 ShellError::Ipc(format!("daemon closed the connection during {method}"))
             })

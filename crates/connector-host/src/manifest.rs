@@ -33,6 +33,27 @@ pub enum ManifestOutcome {
     RolledBack { reason: String },
 }
 
+/// Validates that a connector ID is a single portable path-safe identifier (no separators,
+/// parent traversal, drive letters, or control characters).
+pub fn validate_connector_id(id: &str) -> Result<(), ConnectorError> {
+    if id.is_empty() || id.len() > 64 {
+        return Err(ConnectorError::InvalidManifest(
+            "connector id must be 1..=64 ASCII identifier characters".to_string(),
+        ));
+    }
+    let bytes = id.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        return Err(ConnectorError::InvalidManifest(format!(
+            "invalid connector id `{id}`: must start with ASCII alphanumeric and contain only [A-Za-z0-9_-]"
+        )));
+    }
+    Ok(())
+}
+
 /// Parses a `connector.toml` document into a manifest and checks its schema version.
 pub fn parse_manifest(src: &str) -> Result<ConnectorManifest, ConnectorError> {
     let manifest: ConnectorManifest =
@@ -43,6 +64,7 @@ pub fn parse_manifest(src: &str) -> Result<ConnectorManifest, ConnectorError> {
             manifest.schema
         )));
     }
+    validate_connector_id(&manifest.id)?;
     Ok(manifest)
 }
 

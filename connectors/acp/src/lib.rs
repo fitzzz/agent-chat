@@ -60,6 +60,7 @@ pub struct AgentDescriptor {
 
 struct Owned {
     agent: String,
+    remote_session_id: String,
     cwd: PathBuf,
     state: SessionState,
     door: Arc<dyn Door>,
@@ -69,6 +70,7 @@ pub struct AcpConnector {
     manifest: ConnectorManifest,
     env: ConnectorEnv,
     owned: Mutex<BTreeMap<String, Owned>>,
+    next_local_seq: std::sync::atomic::AtomicU64,
 }
 
 impl core::fmt::Debug for AcpConnector {
@@ -98,6 +100,7 @@ impl AcpConnector {
             manifest,
             env,
             owned: Mutex::new(BTreeMap::new()),
+            next_local_seq: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -167,13 +170,26 @@ impl AcpConnector {
     fn door_of(
         &self,
         session: &NativeSessionId,
-    ) -> Result<(Arc<dyn Door>, SessionState), ConnectorError> {
-        self.lock()
-            .get(&session.0)
-            .map(|o| (o.door.clone(), o.door.live_state().unwrap_or(o.state)))
-            .ok_or_else(|| {
-                ConnectorError::SessionNotFound(format!("{} is not spawn-owned", session.0))
-            })
+    ) -> Result<(Arc<dyn Door>, String, SessionState), ConnectorError> {
+        let mut map = self.lock();
+        if let Some(o) = map.get(&session.0) {
+            if o.door.is_closed() {
+                map.remove(&session.0);
+                return Err(ConnectorError::SessionNotFound(format!(
+                    "{} has exited",
+                    session.0
+                )));
+            }
+            return Ok((
+                o.door.clone(),
+                o.remote_session_id.clone(),
+                o.door.live_state().unwrap_or(o.state),
+            ));
+        }
+        Err(ConnectorError::SessionNotFound(format!(
+            "{} is not spawn-owned",
+            session.0
+        )))
     }
 
     fn set_state(&self, session: &NativeSessionId, state: SessionState) {
@@ -182,20 +198,53 @@ impl AcpConnector {
         }
     }
 
-    /// Refuses to double-spawn over a live TUI of the same agent in the same directory.
+    /// Refuses to double-spawn over a live TUI of the same agent in the same directory
+    /// (canonicalizing paths so symlinks match and normalizing executable names / wrappers across
+    /// Unix and Windows, CM-82).
     fn live_tui_in(&self, command: &str, cwd: &Path) -> bool {
-        let base = Path::new(command)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        self.env
-            .processes
-            .list_processes()
-            .iter()
-            .any(|p| p.name == base && p.cwd.as_deref() == Some(cwd))
+        fn norm_exe(raw: &str) -> String {
+            let base = raw
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(raw)
+                .trim()
+                .to_ascii_lowercase();
+            for suffix in [".exe", ".cmd", ".bat"] {
+                if let Some(stripped) = base.strip_suffix(suffix) {
+                    return stripped.to_string();
+                }
+            }
+            base
+        }
+        let target_exe = norm_exe(command);
+        let target_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        self.env.processes.list_processes().iter().any(|p| {
+            let Some(pcwd) = p.cwd.as_deref() else {
+                return false;
+            };
+            let proc_cwd = std::fs::canonicalize(pcwd).unwrap_or_else(|_| pcwd.to_path_buf());
+            if proc_cwd != target_cwd {
+                return false;
+            }
+            if norm_exe(&p.name) == target_exe {
+                return true;
+            }
+            if p.exe
+                .as_ref()
+                .and_then(|e| e.to_str())
+                .is_some_and(|s| norm_exe(s) == target_exe)
+            {
+                return true;
+            }
+            p.cmdline
+                .iter()
+                .take(4)
+                .any(|arg| norm_exe(arg) == target_exe)
+        })
     }
 
-    /// Registers an owned session over an already-initialized door.
+    /// Registers an owned session over an already-initialized door, allocating a unique host-local
+    /// handle if a distinct child returns an already-occupied remote `sessionId` (CM-81).
     async fn adopt(
         &self,
         agent: &str,
@@ -223,21 +272,32 @@ impl AcpConnector {
             )
             .await
             .map_err(map_err)?;
-        let sid = created
+        let remote_sid = created
             .get("sessionId")
             .and_then(Value::as_str)
             .ok_or_else(|| ConnectorError::Drift("session/new result lacks sessionId".to_string()))?
             .to_string();
-        self.lock().insert(
-            sid.clone(),
+        let mut map = self.lock();
+        map.retain(|_, o| !o.door.is_closed());
+        let local_id = if map.contains_key(&remote_sid) {
+            let seq = self
+                .next_local_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            format!("{remote_sid}#{seq}")
+        } else {
+            remote_sid.clone()
+        };
+        map.insert(
+            local_id.clone(),
             Owned {
                 agent: agent.to_string(),
+                remote_session_id: remote_sid,
                 cwd: cwd.to_path_buf(),
                 state: SessionState::Idle,
                 door,
             },
         );
-        Ok(NativeSessionId(sid))
+        Ok(NativeSessionId(local_id))
     }
 
     /// Spawns a NEW owned ACP session for `agent` in `cwd`.
@@ -279,17 +339,14 @@ impl AcpConnector {
         _options: RingOptions,
     ) -> Result<DeliveryOutcome, ConnectorError> {
         self.require_rung()?;
-        let (door, state) = self.door_of(session)?;
+        let (door, remote_sid, state) = self.door_of(session)?;
         if state != SessionState::Idle {
             // ACP v1 (`agent-client-protocol 5.7.0`) has no `session/steer` RPC: `session/prompt`
             // is strictly single-in-flight per session and `session/cancel` would abort the active
             // turn, so busy/blocked/drafting sessions cannot be prompted concurrently.
             return Ok(DeliveryOutcome::Refused { state });
         }
-        let req = PromptRequest::new(
-            session.0.clone(),
-            vec![ContentBlock::from(doorbell.render())],
-        );
+        let req = PromptRequest::new(remote_sid, vec![ContentBlock::from(doorbell.render())]);
         self.set_state(session, SessionState::Busy);
         let params = serde_json::to_value(&req).map_err(json_err)?;
         match door.call(AGENT_METHOD_NAMES.session_prompt, params).await {
@@ -366,8 +423,9 @@ impl Connector for AcpConnector {
     }
 
     async fn discover(&self) -> Result<Vec<DetectedSession>, ConnectorError> {
-        let sessions: Vec<DetectedSession> = self
-            .lock()
+        let mut map = self.lock();
+        map.retain(|_, o| !o.door.is_closed());
+        let sessions: Vec<DetectedSession> = map
             .iter()
             .map(|(id, o)| {
                 let mut metadata = Map::new();
@@ -391,7 +449,7 @@ impl Connector for AcpConnector {
     }
 
     async fn state(&self, session: &NativeSessionId) -> Result<SessionState, ConnectorError> {
-        let (_, st) = self.door_of(session)?;
+        let (_, _, st) = self.door_of(session)?;
         Ok(st)
     }
 
@@ -549,10 +607,12 @@ mod tests {
             .cloned()
             .unwrap_or_default()
         {
+            let sid = s["id"].as_str().unwrap().to_string();
             c.lock().insert(
-                s["id"].as_str().unwrap().to_string(),
+                sid.clone(),
                 Owned {
                     agent: s["agent"].as_str().unwrap().to_string(),
+                    remote_session_id: sid,
                     cwd: PathBuf::from(s["cwd"].as_str().unwrap()),
                     state: serde_json::from_value(s.get("state").cloned().unwrap_or(json!("idle")))
                         .unwrap(),
@@ -821,6 +881,7 @@ mod tests {
             2_000,
         ));
 
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let fake_agent = tokio::spawn(async move {
             let mut lines = BufReader::new(client_to_agent_r).lines();
             let mut w = agent_to_client_w;
@@ -877,7 +938,7 @@ mod tests {
             assert_eq!(r1["result"]["outcome"]["outcome"], "cancelled");
             assert_eq!(r2["id"], "fs-1");
             assert_eq!(r2["error"]["code"], -32601);
-            // Finish the prompt turn so the connector returns to Idle.
+            // Finish the prompt turn so the connector returns to Idle while the child stays alive.
             w.write_all(
                 format!(
                     "{}\n",
@@ -888,6 +949,8 @@ mod tests {
             .await
             .unwrap();
             w.flush().await.unwrap();
+            let _ = shutdown_rx.await;
+            drop(w);
         });
 
         let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
@@ -905,9 +968,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome, DeliveryOutcome::Delivered { native_turn: None });
-        fake_agent.await.unwrap();
-        // Give the reader task a turn to process the final response line.
-        for _ in 0..20 {
+        // Give the reader task a turn to process the final response line while agent stays alive.
+        for _ in 0..40 {
             if Connector::state(&c, &sid).await.unwrap() == SessionState::Idle {
                 break;
             }
@@ -919,5 +981,20 @@ mod tests {
             SessionState::Idle,
             "spawn-owned ACP session must return to Idle once the prompt response arrives"
         );
+        // Once the child exits (stdout EOF), discover drops it and state returns SessionNotFound (CM-80).
+        let _ = shutdown_tx.send(());
+        fake_agent.await.unwrap();
+        for _ in 0..40 {
+            if Connector::discover(&c).await.unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(Connector::discover(&c).await.unwrap().is_empty());
+        assert!(matches!(
+            Connector::state(&c, &sid).await,
+            Err(ConnectorError::SessionNotFound(_))
+        ));
     }
 }

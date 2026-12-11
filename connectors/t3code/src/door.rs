@@ -148,6 +148,131 @@ impl core::fmt::Debug for WsDoor {
     }
 }
 
+const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// RFC 3174 SHA-1 used exclusively for RFC 6455 `Sec-WebSocket-Accept` handshake validation.
+fn sha1_digest(input: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(input.len() + 72);
+    msg.extend_from_slice(input);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub(crate) fn ws_accept_for(key: &str) -> String {
+    let mut combined = String::with_capacity(key.len() + WS_ACCEPT_GUID.len());
+    combined.push_str(key);
+    combined.push_str(WS_ACCEPT_GUID);
+    base64(&sha1_digest(combined.as_bytes()))
+}
+
+fn validate_ws_handshake(head: &[u8], expected_key: &str) -> Result<(), DoorError> {
+    let text = std::str::from_utf8(head)
+        .map_err(|_| DoorError::Drift("non-UTF-8 WebSocket upgrade response".to_string()))?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or_default();
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or_default();
+    let code = parts.next().unwrap_or_default();
+    if version != "HTTP/1.1" || code != "101" {
+        return Err(if code == "401" || code == "403" {
+            DoorError::Rejected {
+                code: code.parse().unwrap_or(401),
+                message: status_line.to_string(),
+            }
+        } else {
+            DoorError::Unreachable(format!("upgrade refused: {status_line}"))
+        });
+    }
+    let mut has_upgrade_ws = false;
+    let mut has_conn_upgrade = false;
+    let mut accept_val: Option<&str> = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(DoorError::Drift("malformed upgrade header".to_string()));
+        };
+        let name_lower = name.trim().to_ascii_lowercase();
+        let val_trim = val.trim();
+        match name_lower.as_str() {
+            "upgrade" => {
+                if val_trim.eq_ignore_ascii_case("websocket") {
+                    has_upgrade_ws = true;
+                }
+            }
+            "connection" => {
+                if val_trim
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+                {
+                    has_conn_upgrade = true;
+                }
+            }
+            "sec-websocket-accept" => {
+                accept_val = Some(val_trim);
+            }
+            _ => {}
+        }
+    }
+    if !has_upgrade_ws || !has_conn_upgrade {
+        return Err(DoorError::Drift(
+            "WebSocket upgrade missing Upgrade/Connection headers".to_string(),
+        ));
+    }
+    let expected_accept = ws_accept_for(expected_key);
+    if accept_val != Some(expected_accept.as_str()) {
+        return Err(DoorError::Drift(
+            "WebSocket upgrade Sec-WebSocket-Accept mismatch".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl WsDoor {
     async fn connect(&self) -> Result<TcpStream, DoorError> {
         let host = if self.url.host == "[::1]" {
@@ -184,18 +309,7 @@ impl WsDoor {
                 .map_err(|e| DoorError::Unreachable(e.to_string()))?;
             head.push(byte[0]);
         }
-        let status = String::from_utf8_lossy(&head);
-        if !status.starts_with("HTTP/1.1 101") {
-            let line = status.lines().next().unwrap_or_default().to_string();
-            return Err(if line.contains(" 401") || line.contains(" 403") {
-                DoorError::Rejected {
-                    code: 401,
-                    message: line,
-                }
-            } else {
-                DoorError::Unreachable(format!("upgrade refused: {line}"))
-            });
-        }
+        validate_ws_handshake(&head, &key)?;
         Ok(stream)
     }
 }
@@ -239,8 +353,12 @@ impl Door for WsDoor {
                             DoorError::Drift(format!("non-JSON WebSocket text frame: {e}"))
                         })?;
                         text.clear();
-                        if msg.get("id").and_then(Value::as_u64) != Some(1) {
-                            continue; // pushes / server requests are never answered
+                        // Skip server pushes and inbound server->client requests (method-bearing)
+                        // regardless of ID; never answer foreign approval requests.
+                        if msg.get("method").is_some()
+                            || msg.get("id").and_then(Value::as_u64) != Some(1)
+                        {
+                            continue;
                         }
                         if let Some(err) = msg.get("error") {
                             return Err(DoorError::Rejected {
@@ -326,7 +444,16 @@ mod tests {
             }
             let req = String::from_utf8(head).unwrap();
             assert!(req.contains("Authorization: Bearer t3-local"));
-            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
+            let client_key = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:"))
+                .unwrap()
+                .trim();
+            let accept = ws_accept_for(client_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
             let (fin, op, payload) = read_frame(&mut s).await.unwrap();
             assert!(fin);
             assert_eq!(op, 1);
@@ -334,6 +461,8 @@ mod tests {
             assert_eq!(msg["method"], "orchestration.getSnapshot");
             for body in [
                 json!({"type": "push", "channel": "orchestration.domainEvent"}),
+                // Inbound server->client request reusing id: 1 must be ignored (CM-47).
+                json!({"id": 1, "method": "approval.request", "params": {"tool": "bash"}}),
                 json!({"id": 1, "result": {"threads": []}}),
             ] {
                 let bytes = body.to_string().into_bytes();
@@ -394,7 +523,17 @@ mod tests {
             }
             // Consume part of the single end-to-end deadline during handshake.
             tokio::time::sleep(Duration::from_millis(70)).await;
-            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
+            let req = String::from_utf8(head).unwrap();
+            let client_key = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:"))
+                .unwrap()
+                .trim();
+            let accept = ws_accept_for(client_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
             let _ = read_frame(&mut s).await;
             // Exceed the remaining end-to-end deadline after receiving the request.
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -414,5 +553,31 @@ mod tests {
             "post-send timeout must return DoorError::Timeout (mapped to Uncertain)"
         );
         server.abort();
+    }
+
+    #[test]
+    fn ws_handshake_rejects_missing_or_wrong_accept_and_bad_headers() {
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        assert_eq!(ws_accept_for(key), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert!(validate_ws_handshake(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            key,
+        ).is_ok());
+        assert!(validate_ws_handshake(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            key,
+        ).is_err());
+        assert!(validate_ws_handshake(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong==\r\n\r\n",
+            key,
+        ).is_err());
+        assert!(validate_ws_handshake(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            key,
+        ).is_err());
+        assert!(validate_ws_handshake(
+            b"HTTP/1.1 1010 Weird\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            key,
+        ).is_err());
     }
 }

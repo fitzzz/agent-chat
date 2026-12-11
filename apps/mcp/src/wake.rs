@@ -21,7 +21,9 @@ use serde_json::json;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::daemon::{DaemonError, DaemonTarget, DedicatedConnection};
+use crate::daemon::{
+    ACK_TIMEOUT, CONNECT_TIMEOUT, DaemonError, DaemonTarget, DedicatedConnection,
+};
 
 /// Spec backoff schedule on daemon disconnect/restart (milliseconds).
 pub const DEFAULT_BACKOFF_MS: &[u64] = &[250, 500, 1_000, 2_000, 5_000];
@@ -61,7 +63,9 @@ impl WaitOutcome {
     /// Confirm delivery of a `WaitResult::Ready` on the exact IPC #2 connection that leased it.
     pub async fn ack(mut self, delivery: DeliveryId) {
         if let Some(mut conn) = self.conn.take()
-            && let Err(e) = conn.call("mcp.ack", &AckParams { delivery }).await
+            && let Err(e) = conn
+                .call_with_timeout("mcp.ack", &AckParams { delivery }, ACK_TIMEOUT)
+                .await
         {
             tracing::debug!(error = %e, "mcp.ack failed on wake connection");
         }
@@ -142,6 +146,17 @@ impl WakeClient {
         }
     }
 
+    /// Returns a cloned [`WakeClient`] pinned to an immutable per-call target with the given
+    /// optional Codex runtime thread hint applied.
+    #[must_use]
+    pub fn for_codex_session(&self, codex_session_id: Option<&str>) -> Self {
+        Self {
+            target: self.target.with_codex_session_hint(codex_session_id),
+            backoff_ms: self.backoff_ms,
+            progress_interval_s: self.progress_interval_s,
+        }
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn with_backoff_ms(mut self, backoff_ms: &'static [u64]) -> Self {
@@ -156,6 +171,33 @@ impl WakeClient {
         tokio::select! {
             () = cancel.cancelled() => false,
             () = tokio::time::sleep(delay) => true,
+        }
+    }
+
+    async fn sleep_backoff_until(
+        &self,
+        attempt: usize,
+        cancel: &CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> SleepBackoffOutcome {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return SleepBackoffOutcome::DeadlineElapsed;
+        }
+        let idx = attempt.min(self.backoff_ms.len().saturating_sub(1));
+        let base = self.backoff_ms.get(idx).copied().unwrap_or(250);
+        let delay = jittered_delay(base, attempt);
+        let remaining = deadline.saturating_duration_since(now);
+        if delay >= remaining {
+            tokio::select! {
+                () = cancel.cancelled() => SleepBackoffOutcome::Cancelled,
+                () = tokio::time::sleep_until(deadline) => SleepBackoffOutcome::DeadlineElapsed,
+            }
+        } else {
+            tokio::select! {
+                () = cancel.cancelled() => SleepBackoffOutcome::Cancelled,
+                () = tokio::time::sleep(delay) => SleepBackoffOutcome::Ready,
+            }
         }
     }
 
@@ -184,7 +226,7 @@ impl WakeClient {
                     }
                     res = &mut wait_fut => {
                         let val = res.map_err(WaitLoopError::Daemon)?;
-                        let parsed: WaitResult = serde_json::from_value(val)
+                        let parsed = parse_wait_result(val)
                             .map_err(|e| WaitLoopError::Daemon(DaemonError::Protocol(e.to_string())))?;
                         return Ok(parsed);
                     }
@@ -215,7 +257,8 @@ impl WakeClient {
     }
 
     /// Runs `mcp.wait` on a dedicated IPC #2 connection, transparently reconnecting with jittered
-    /// exponential backoff if `agentchatd` restarts mid-wait.
+    /// exponential backoff if `agentchatd` restarts mid-wait, bounded by one overall monotonic
+    /// deadline derived from `params.max_wait_s`.
     ///
     /// # Errors
     /// - [`WaitLoopError::Cancelled`] when `cancel` is triggered (connection is dropped immediately
@@ -227,43 +270,104 @@ impl WakeClient {
         cancel: CancellationToken,
         progress: Option<ProgressKeepalive>,
     ) -> Result<WaitOutcome, WaitLoopError> {
+        let total_window = Duration::from_secs(u64::from(params.max_wait_s.max(1)));
+        let deadline = tokio::time::Instant::now() + total_window;
+        let mut expected_endpoint: Option<String> = None;
         let mut attempt: usize = 0;
         loop {
             if cancel.is_cancelled() {
                 return Err(WaitLoopError::Cancelled);
             }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(WaitOutcome {
+                    result: WaitResult::Timeout,
+                    conn: None,
+                });
+            }
+            let open_timeout = remaining.min(CONNECT_TIMEOUT);
             let open_res = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(WaitLoopError::Cancelled),
-                res = DedicatedConnection::open(&self.target) => res,
+                res = DedicatedConnection::open_with_timeout(&self.target, open_timeout) => res,
             };
             let mut conn = match open_res {
-                Ok(c) => {
-                    attempt = 0;
-                    c
-                }
+                Ok(c) => c,
                 Err(err @ (DaemonError::Unsupported(_) | DaemonError::Rejected { .. })) => {
                     return Err(WaitLoopError::Daemon(err));
                 }
                 Err(e) => {
                     tracing::debug!(attempt, error = %e, "wake IPC #2 connect failed; backing off");
-                    if !self.sleep_backoff(attempt, &cancel).await {
-                        return Err(WaitLoopError::Cancelled);
+                    match self.sleep_backoff_until(attempt, &cancel, deadline).await {
+                        SleepBackoffOutcome::Ready => {
+                            attempt = attempt.saturating_add(1);
+                            continue;
+                        }
+                        SleepBackoffOutcome::Cancelled => return Err(WaitLoopError::Cancelled),
+                        SleepBackoffOutcome::DeadlineElapsed => {
+                            return Ok(WaitOutcome {
+                                result: WaitResult::Timeout,
+                                conn: None,
+                            });
+                        }
                     }
-                    attempt = attempt.saturating_add(1);
-                    continue;
                 }
             };
 
-            match Self::wait_once(
-                &mut conn,
-                &params,
-                &cancel,
-                progress.as_ref(),
-                self.progress_interval_s,
-            )
-            .await
-            {
+            let Some(bound) = conn.bound_endpoint().map(ToString::to_string) else {
+                return Err(WaitLoopError::Daemon(DaemonError::Rejected {
+                    code: -32001,
+                    message: "wake connection is not bound to an active agent endpoint".into(),
+                }));
+            };
+            if let Some(expected) = &expected_endpoint {
+                if expected != &bound {
+                    return Err(WaitLoopError::Daemon(DaemonError::Rejected {
+                        code: -32001,
+                        message: format!(
+                            "wake reconnect bound to a different endpoint ({bound} != {expected})"
+                        ),
+                    }));
+                }
+            } else {
+                expected_endpoint = Some(bound);
+            }
+
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(WaitOutcome {
+                    result: WaitResult::Timeout,
+                    conn: None,
+                });
+            }
+            let mut attempt_params = params.clone();
+            let rem_secs = remaining
+                .as_secs()
+                .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+            attempt_params.max_wait_s = u32::try_from(rem_secs)
+                .unwrap_or(u32::MAX)
+                .clamp(1, params.max_wait_s.max(1));
+
+            let wait_res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(WaitLoopError::Cancelled),
+                () = tokio::time::sleep_until(deadline) => Ok(WaitResult::Timeout),
+                res = Self::wait_once(
+                    &mut conn,
+                    &attempt_params,
+                    &cancel,
+                    progress.as_ref(),
+                    self.progress_interval_s,
+                ) => res,
+            };
+
+            match wait_res {
+                Ok(WaitResult::Timeout) => {
+                    return Ok(WaitOutcome {
+                        result: WaitResult::Timeout,
+                        conn: None,
+                    });
+                }
                 Ok(result) => {
                     return Ok(WaitOutcome {
                         result,
@@ -284,14 +388,28 @@ impl WakeClient {
                 Err(WaitLoopError::Daemon(e)) => {
                     drop(conn);
                     tracing::debug!(attempt, error = %e, "wake IPC #2 dropped mid-wait; reconnecting");
-                    if !self.sleep_backoff(attempt, &cancel).await {
-                        return Err(WaitLoopError::Cancelled);
+                    match self.sleep_backoff_until(attempt, &cancel, deadline).await {
+                        SleepBackoffOutcome::Ready => {
+                            attempt = attempt.saturating_add(1);
+                        }
+                        SleepBackoffOutcome::Cancelled => return Err(WaitLoopError::Cancelled),
+                        SleepBackoffOutcome::DeadlineElapsed => {
+                            return Ok(WaitOutcome {
+                                result: WaitResult::Timeout,
+                                conn: None,
+                            });
+                        }
                     }
-                    attempt = attempt.saturating_add(1);
                 }
             }
         }
     }
+}
+
+enum SleepBackoffOutcome {
+    Ready,
+    Cancelled,
+    DeadlineElapsed,
 }
 
 /// Optional opt-in Claude Code Channel pump (`--claude-channel`).
@@ -375,7 +493,10 @@ pub fn spawn_channel_pump(
                     if !send_ok {
                         break;
                     }
-                    if let Err(e) = c.call("mcp.ack", &AckParams { delivery }).await {
+                    if let Err(e) = c
+                        .call_with_timeout("mcp.ack", &AckParams { delivery }, ACK_TIMEOUT)
+                        .await
+                    {
                         tracing::debug!(error = %e, "claude channel mcp.ack failed");
                         conn = None;
                     }
@@ -417,11 +538,41 @@ pub fn spawn_channel_pump(
 
 #[cfg(test)]
 mod tests {
-    use agentchat_ipc_contract::WaitResult;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use agentchat_ipc_contract::{ListenerKind, ShimContext, WaitParams, WaitResult};
+    use agentchat_platform_api::LocalIpc as _;
+    use agentchat_platform_portable::PortableIpc;
     use agentchat_policy::DoorbellKind;
     use serde_json::json;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::sync::CancellationToken;
 
-    use super::parse_wait_result;
+    use super::{WakeClient, WaitLoopError, parse_wait_result};
+    use crate::daemon::{CODEX_SESSION_MARKER, DaemonError, DaemonTarget};
+
+    fn temp_target(label: &str) -> (std::path::PathBuf, DaemonTarget) {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "agentchat-mcp-wake-{label}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let endpoint = dir.join("d.sock").to_string_lossy().into_owned();
+        let cookie_path = dir.join("ipc.cookie");
+        std::fs::write(&cookie_path, [0x11_u8; 32]).unwrap();
+        let target = DaemonTarget {
+            ipc: Arc::new(PortableIpc),
+            endpoint,
+            endpoint_file: None,
+            cookie_path,
+            shim: ShimContext::default(),
+        };
+        (dir, target)
+    }
 
     #[test]
     fn unknown_future_doorbell_kind_falls_back_to_note_available() {
@@ -450,5 +601,133 @@ mod tests {
             }
             other => panic!("expected Ready, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn wait_loop_respects_overall_deadline_when_daemon_unavailable_or_dropping() {
+        let (dir, target) = temp_target("deadline-down");
+        // Missing socket: wait_loop must return Timeout at the overall deadline, not retry forever.
+        let wake = WakeClient::new(target.clone()).with_backoff_ms(&[20]);
+        let params = WaitParams {
+            ticket: None,
+            kind: ListenerKind::ToolResult,
+            max_wait_s: 1,
+            include_notes: false,
+        };
+        let started = tokio::time::Instant::now();
+        let outcome = wake
+            .wait_loop(params.clone(), CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert!(matches!(outcome.result, WaitResult::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        // Repeated hello + immediate drop must also honor overall deadline and reject endpoint change.
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let server = tokio::spawn(async move {
+            let mut n = 0usize;
+            while let Ok(conn) = listener.accept().await {
+                n += 1;
+                let (r, mut w) = tokio::io::split(conn.stream);
+                let mut lines = BufReader::new(r).lines();
+                let Some(hello_raw) = lines.next_line().await.ok().flatten() else {
+                    continue;
+                };
+                let hello: serde_json::Value = serde_json::from_str(&hello_raw).unwrap();
+                let ep = if n == 1 { "ep_a" } else { "ep_b" };
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": hello["id"],
+                    "result": { "ipc_version": 1, "view_contract": 1, "bound_endpoint": ep }
+                });
+                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                let _ = w.flush().await;
+                // Read mcp.wait then drop to force reconnect on connection 1.
+                let _ = lines.next_line().await;
+                if n >= 2 {
+                    break;
+                }
+            }
+        });
+        let err = wake
+            .wait_loop(params, CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, WaitLoopError::Daemon(DaemonError::Rejected { .. })),
+            "expected endpoint mismatch rejection, got {err:?}"
+        );
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn for_codex_session_pins_thread_hint_across_wait_reconnect() {
+        let (dir, target) = temp_target("codex-wait");
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for attempt in 0..2 {
+                let conn = listener.accept().await.unwrap();
+                let (r, mut w) = tokio::io::split(conn.stream);
+                let mut lines = BufReader::new(r).lines();
+                let hello: serde_json::Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                seen.push(
+                    hello["params"]["shim"]["markers"][CODEX_SESSION_MARKER]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                );
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": hello["id"],
+                    "result": { "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_codex_a" }
+                });
+                w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                w.flush().await.unwrap();
+                let wait_req: serde_json::Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                if attempt == 0 {
+                    // Drop to force reconnect.
+                    drop((lines, w));
+                } else {
+                    let wait_resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": wait_req["id"],
+                        "result": { "outcome": "idle" }
+                    });
+                    w.write_all(format!("{wait_resp}\n").as_bytes()).await.unwrap();
+                    w.flush().await.unwrap();
+                }
+            }
+            seen
+        });
+
+        let base = WakeClient::new(target).with_backoff_ms(&[10]);
+        let pinned = base.for_codex_session(Some("01a26122-aaaa-7000-8000-000000000001"));
+        let outcome = pinned
+            .wait_loop(
+                WaitParams {
+                    ticket: None,
+                    kind: ListenerKind::ToolResult,
+                    max_wait_s: 5,
+                    include_notes: false,
+                },
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome.result, WaitResult::Idle));
+        let seen = server.await.unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                "01a26122-aaaa-7000-8000-000000000001",
+                "01a26122-aaaa-7000-8000-000000000001"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

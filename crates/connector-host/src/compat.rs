@@ -145,10 +145,10 @@ pub fn step_down_for(
             continue;
         }
         let wildcard = entry.version_req.comparators.is_empty();
-        let in_range = match &version {
-            Some(v) => entry.version_req.matches(v),
-            None => wildcard,
-        };
+        let in_range = wildcard
+            || version
+                .as_ref()
+                .is_some_and(|v| entry.version_req.matches(v));
         if !in_range {
             continue;
         }
@@ -312,6 +312,13 @@ mod tests {
             reason: "named pipe protocol differs".to_string(),
         }];
         assert!(step_down_for(&entries, "codex", None, Os::Windows).disable_connector);
+        assert!(step_down_for(&entries, "codex", Some("1.2.3"), Os::Windows).disable_connector);
+        assert!(
+            step_down_for(&entries, "codex", Some("1.2.3-beta.1"), Os::Windows).disable_connector
+        );
         assert!(!step_down_for(&entries, "codex", None, Os::Linux).disable_connector);
+        assert!(
+            !step_down_for(&entries, "codex", Some("1.2.3-beta.1"), Os::Linux).disable_connector
+        );
     }
 }

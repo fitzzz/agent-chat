@@ -58,6 +58,9 @@ fn decision_for_choice(
         copy::CHOICE_PASS_TO_SESSION | copy::CHOICE_LET_SESSION_ACT => {
             Some((OwnerDecision::ApproveLive, None))
         }
+        copy::CHOICE_ALLOW_ONCE => Some((OwnerDecision::AllowActionOnce, None)),
+        copy::CHOICE_ALLOW => Some((OwnerDecision::AllowActionForTurn, None)),
+        copy::CHOICE_ALLOW_SESSION => Some((OwnerDecision::AllowActionForSession, None)),
         copy::CHOICE_DECLINE => Some((OwnerDecision::Decline, None)),
         _ => None,
     }
@@ -80,6 +83,7 @@ pub struct ReviewState {
     empty_message: String,
     card: usize,
     choice: usize,
+    scroll: u16,
     confirm: Option<Confirm>,
     status: Option<String>,
 }
@@ -119,9 +123,18 @@ impl ReviewState {
         self.cards = view.waiting;
         self.empty_message = view.empty_message;
         self.card = selected
-            .and_then(|h| self.cards.iter().position(|c| c.hold.to_string() == h))
+            .as_ref()
+            .and_then(|h| self.cards.iter().position(|c| c.hold.to_string() == *h))
             .unwrap_or(0)
             .min(self.cards.len().saturating_sub(1));
+        if self
+            .current()
+            .map(|c| c.hold.to_string())
+            .as_deref()
+            != selected.as_deref()
+        {
+            self.scroll = 0;
+        }
         let choices = self.current().map_or(0, |c| c.choices.len());
         self.choice = self.choice.min(choices.saturating_sub(1));
         if let Some(confirm) = self.confirm.take() {
@@ -208,12 +221,20 @@ impl ReviewState {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.card = self.card.saturating_sub(1);
                 self.choice = 0;
+                self.scroll = 0;
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 if self.card + 1 < self.cards.len() {
                     self.card += 1;
                     self.choice = 0;
+                    self.scroll = 0;
                 }
+            }
+            KeyCode::PageUp | KeyCode::Char('u') => {
+                self.scroll = self.scroll.saturating_sub(5);
+            }
+            KeyCode::PageDown | KeyCode::Char('d') => {
+                self.scroll = self.scroll.saturating_add(5);
             }
             KeyCode::Left | KeyCode::Char('h') => self.choice = self.choice.saturating_sub(1),
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
@@ -258,6 +279,17 @@ impl ReviewState {
 
     pub fn render(&self, frame: &mut Frame<'_>) {
         let area = frame.area();
+        if area.width < 40 || area.height < 10 {
+            frame.render_widget(
+                Paragraph::new(
+                    "Terminal is too small to review requests safely.\nResize to at least 40x10 (or press q to quit).",
+                )
+                .wrap(Wrap { trim: false })
+                .block(Block::default().borders(Borders::ALL).title(" Agent Chat ")),
+                area,
+            );
+            return;
+        }
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(5), Constraint::Length(3)])
@@ -296,13 +328,18 @@ impl ReviewState {
                 &mut list_state,
             );
             if let Some(card) = self.current() {
-                frame.render_widget(self.detail(card), cols[1]);
+                let detail_rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(3), Constraint::Length(4)])
+                    .split(cols[1]);
+                frame.render_widget(self.detail_body(card), detail_rows[0]);
+                frame.render_widget(self.detail_actions(card), detail_rows[1]);
             }
         }
         frame.render_widget(self.footer(), rows[1]);
     }
 
-    fn detail(&self, card: &ApprovalCard) -> Paragraph<'static> {
+    fn detail_body(&self, card: &ApprovalCard) -> Paragraph<'static> {
         let mut lines = vec![
             Line::from(Span::styled(
                 copy::notification_title(&card.from_display, card.intent),
@@ -312,6 +349,19 @@ impl ReviewState {
             Line::from(copy::hold_reason_text(card.why_held).to_string()),
             Line::from(""),
         ];
+        if let Some(action) = &card.action_request {
+            lines.push(Line::from(Span::styled(
+                format!("Requested action ({}): {}", action.verb, action.summary),
+                Style::default().add_modifier(Modifier::BOLD),
+            )));
+            if let Some(target) = &action.target {
+                lines.push(Line::from(format!("  Target: {target}")));
+            }
+            if let Some(cmd) = &action.command_preview {
+                lines.push(Line::from(format!("  Command: {cmd}")));
+            }
+            lines.push(Line::from(""));
+        }
         if !card.risk_chips.is_empty() {
             let chips: Vec<Span<'static>> = card
                 .risk_chips
@@ -336,7 +386,13 @@ impl ReviewState {
             lines.push(Line::from("Draft reply:"));
             lines.extend(draft.lines().map(|l| Line::from(format!("  {l}"))));
         }
-        lines.push(Line::from(""));
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((self.scroll, 0))
+            .block(Block::default().borders(Borders::ALL).title(" Details "))
+    }
+
+    fn detail_actions(&self, card: &ApprovalCard) -> Paragraph<'static> {
         let buttons: Vec<Span<'static>> = card
             .choices
             .iter()
@@ -354,10 +410,9 @@ impl ReviewState {
             })
             .flat_map(|s| [s, Span::raw(" ")])
             .collect();
-        lines.push(Line::from(buttons));
-        Paragraph::new(lines)
+        Paragraph::new(Line::from(buttons))
             .wrap(Wrap { trim: false })
-            .block(Block::default().borders(Borders::ALL))
+            .block(Block::default().borders(Borders::ALL).title(" Actions "))
     }
 
     fn footer(&self) -> Paragraph<'static> {
@@ -366,8 +421,10 @@ impl ReviewState {
                 "Type {} then Enter to confirm \"{}\" (Esc cancels): {}",
                 c.code, c.label, c.typed
             ),
-            (None, Some(s)) => format!("{s}   ↑↓ request  ←→ choice  Enter choose  q quit"),
-            (None, None) => "↑↓ request  ←→ choice  Enter choose  q quit".to_string(),
+            (None, Some(s)) => {
+                format!("{s}   ↑↓ request  ←→ choice  PgUp/PgDn scroll  Enter choose  q quit")
+            }
+            (None, None) => "↑↓ request  ←→ choice  PgUp/PgDn scroll  Enter choose  q quit".to_string(),
         };
         Paragraph::new(text).block(Block::default().borders(Borders::ALL))
     }
@@ -579,5 +636,100 @@ mod tests {
         let mut state = ReviewState::new(Some(second.clone()), ReviewMode::Tty);
         state.apply(view, Some(&second));
         assert!(screen(&state).contains("asking your agent to do something"));
+    }
+
+    #[test]
+    fn action_hold_renders_action_request_and_maps_all_allow_decisions_in_tty() {
+        let mut view = with_confirm_codes(approvals("approvals-risky-action"), &["777888"]);
+        let card = &mut view.waiting[0];
+        card.action_request = Some(agentchat_viewmodel::ActionRequestView {
+            verb: "run".into(),
+            summary: "Run cargo test".into(),
+            target: Some("Cargo.toml".into()),
+            command_preview: Some("cargo test --workspace".into()),
+            wait_deadline_ms: None,
+        });
+        card.choices = vec![
+            agentchat_viewmodel::ActionButton {
+                label: copy::CHOICE_ALLOW_ONCE.into(),
+                style: ActionStyle::Primary,
+                token: ActionToken("t1".into()),
+            },
+            agentchat_viewmodel::ActionButton {
+                label: copy::CHOICE_ALLOW.into(),
+                style: ActionStyle::Secondary,
+                token: ActionToken("t2".into()),
+            },
+            agentchat_viewmodel::ActionButton {
+                label: copy::CHOICE_ALLOW_SESSION.into(),
+                style: ActionStyle::Subtle,
+                token: ActionToken("t3".into()),
+            },
+        ];
+        let hold = card.hold.clone();
+        let mut state = ReviewState::new(None, ReviewMode::Tty);
+        state.apply(view, None);
+        let rendered = screen(&state);
+        assert!(rendered.contains("Requested action (run): Run cargo test"));
+        assert!(rendered.contains("Target: Cargo.toml"));
+        assert!(rendered.contains("Command: cargo test --workspace"));
+
+        for (idx, expected) in [
+            (0, OwnerDecision::AllowActionOnce),
+            (1, OwnerDecision::AllowActionForTurn),
+            (2, OwnerDecision::AllowActionForSession),
+        ] {
+            for _ in 0..3 {
+                state.key(key(KeyCode::Left));
+            }
+            for _ in 0..idx {
+                state.key(key(KeyCode::Right));
+            }
+            assert_eq!(state.key(key(KeyCode::Enter)), Action::None);
+            for c in "777888".chars() {
+                state.key(key(KeyCode::Char(c)));
+            }
+            match state.key(key(KeyCode::Enter)) {
+                Action::Decide { params, .. } => {
+                    assert_eq!(params.hold, hold);
+                    assert_eq!(params.decision, expected);
+                    assert_eq!(params.confirm_code.as_deref(), Some("777888"));
+                }
+                other => panic!("expected Action::Decide for {expected:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn long_message_keeps_actions_visible_and_supports_scrolling_and_small_terminals() {
+        let mut view = approvals("approvals-risky-action");
+        view.waiting[0].text = (0..60)
+            .map(|i| format!("message line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut state = ReviewState::new(None, ReviewMode::Tty);
+        state.apply(view, None);
+        let initial = screen(&state);
+        assert!(initial.contains("[ Decline ]"), "actions must stay pinned");
+        assert!(initial.contains("message line 00"));
+        assert!(!initial.contains("message line 55"));
+
+        for _ in 0..12 {
+            state.key(key(KeyCode::PageDown));
+        }
+        let scrolled = screen(&state);
+        assert!(scrolled.contains("[ Decline ]"));
+        assert!(scrolled.contains("message line 55"));
+
+        let mut tiny = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        tiny.draw(|f| state.render(f)).unwrap();
+        let tiny_buf = tiny
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(tiny_buf.contains("too small"));
     }
 }

@@ -4,9 +4,9 @@
 //! (Law L9): the daemon binds the calling session from the kernel-verified PID of this process.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use agentchat_ipc_contract::{
     AskParams, AskResult, CloseParams, CloseSessionParams, CloseSessionResult, ConnectParams,
@@ -90,11 +90,18 @@ fn is_valid_codex_thread_id(raw: &str) -> bool {
 /// (`threadId` or `x-codex-turn-metadata.thread_id`) so a single shared `agentchat-mcp` child
 /// under `codex app-server` binds each tool call to its exact Codex thread (Law L9: never read
 /// from model-supplied tool arguments).
-pub(crate) fn extract_codex_thread_meta(meta: &MetaObject) -> Option<String> {
-    if let Some(tid) = meta.0.get("threadId").and_then(Value::as_str)
-        && is_valid_codex_thread_id(tid.trim())
-    {
-        return Some(tid.trim().to_string());
+///
+/// Returns `Ok(None)` when no Codex thread metadata key is present, `Ok(Some(tid))` when valid,
+/// and `Err(...)` when a thread metadata key is present but malformed (fail closed).
+pub(crate) fn extract_codex_thread_meta(meta: &MetaObject) -> Result<Option<String>, String> {
+    if let Some(raw) = meta.0.get("threadId") {
+        let Some(tid) = raw.as_str().map(str::trim) else {
+            return Err("malformed `_meta.threadId`: expected string".into());
+        };
+        if is_valid_codex_thread_id(tid) {
+            return Ok(Some(tid.to_string()));
+        }
+        return Err("malformed `_meta.threadId`: invalid thread identifier".into());
     }
     if let Some(turn_meta) = meta.0.get("x-codex-turn-metadata") {
         let parsed: Option<Value> = match turn_meta {
@@ -102,17 +109,24 @@ pub(crate) fn extract_codex_thread_meta(meta: &MetaObject) -> Option<String> {
             Value::Object(_) => Some(turn_meta.clone()),
             _ => None,
         };
-        if let Some(obj) = parsed
-            && let Some(tid) = obj
-                .get("thread_id")
-                .or_else(|| obj.get("threadId"))
-                .and_then(Value::as_str)
-            && is_valid_codex_thread_id(tid.trim())
-        {
-            return Some(tid.trim().to_string());
+        let Some(obj) = parsed.filter(Value::is_object) else {
+            return Err("malformed `_meta.x-codex-turn-metadata`: expected JSON object".into());
+        };
+        if let Some(raw_tid) = obj.get("thread_id").or_else(|| obj.get("threadId")) {
+            let Some(tid) = raw_tid.as_str().map(str::trim) else {
+                return Err("malformed `_meta.x-codex-turn-metadata.thread_id`: expected string".into());
+            };
+            if is_valid_codex_thread_id(tid) {
+                return Ok(Some(tid.to_string()));
+            }
+            return Err(
+                "malformed `_meta.x-codex-turn-metadata.thread_id`: invalid thread identifier"
+                    .into(),
+            );
         }
+        return Ok(None);
     }
-    None
+    Ok(None)
 }
 
 fn enum_name<T: Serialize>(v: &T) -> String {
@@ -338,6 +352,14 @@ fn always_load_meta() -> MetaObject {
 
 fn read_only_annotations() -> ToolAnnotations {
     ToolAnnotations::new().read_only(true).open_world(false)
+}
+
+fn consuming_annotations() -> ToolAnnotations {
+    ToolAnnotations::new()
+        .read_only(false)
+        .destructive(false)
+        .idempotent(false)
+        .open_world(false)
 }
 
 fn decode_args<T: DeserializeOwned>(args: Option<JsonObject>) -> Result<T, ErrorData> {
@@ -592,11 +614,16 @@ fn format_listen_non_ready(result: &WaitResult) -> CallToolResult {
     }
 }
 
-struct ListenSlotGuard(Arc<AtomicBool>);
+struct ListenSlotGuard {
+    slots: Arc<StdMutex<HashSet<Option<String>>>>,
+    key: Option<String>,
+}
 
 impl Drop for ListenSlotGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if let Ok(mut set) = self.slots.lock() {
+            set.remove(&self.key);
+        }
     }
 }
 
@@ -614,7 +641,8 @@ pub struct AgentChatMcp {
     wake: WakeClient,
     opts: CliOptions,
     tasks: TaskManager,
-    listening: Arc<AtomicBool>,
+    task_owners: Arc<StdMutex<HashMap<String, Option<String>>>>,
+    listening: Arc<StdMutex<HashSet<Option<String>>>>,
     pump_started: Arc<AtomicBool>,
     activity_notify: Arc<Notify>,
     pump_lifecycle: Arc<PumpLifecycle>,
@@ -643,11 +671,45 @@ impl AgentChatMcp {
             wake,
             opts,
             tasks: TaskManager::new(),
-            listening: Arc::new(AtomicBool::new(false)),
+            task_owners: Arc::new(StdMutex::new(HashMap::new())),
+            listening: Arc::new(StdMutex::new(HashSet::new())),
             pump_started: Arc::new(AtomicBool::new(false)),
             activity_notify: Arc::new(Notify::new()),
             pump_lifecycle: Arc::new(PumpLifecycle(CancellationToken::new())),
         }
+    }
+
+    fn record_task_owner(&self, task_id: &str, owner: Option<String>) {
+        if let Ok(mut map) = self.task_owners.lock() {
+            // Prune entries whose tasks have already expired from the TaskManager.
+            map.retain(|id, _| self.tasks.get_task(id).is_ok());
+            map.insert(task_id.to_string(), owner);
+        }
+    }
+
+    fn verify_task_owner(
+        &self,
+        task_id: &str,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        let caller = extract_codex_thread_meta(&context.meta)
+            .map_err(|msg| ErrorData::invalid_params(msg, None))?;
+        let Ok(map) = self.task_owners.lock() else {
+            return Err(ErrorData::internal_error("task ownership state poisoned", None));
+        };
+        let Some(owner) = map.get(task_id) else {
+            return Err(ErrorData::invalid_params(
+                format!("unknown task: {task_id}"),
+                None,
+            ));
+        };
+        if owner != &caller {
+            return Err(ErrorData::invalid_params(
+                format!("unknown task: {task_id}"),
+                None,
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -716,12 +778,12 @@ impl AgentChatMcp {
             .with_annotations(read_only_annotations()),
             Tool::new(
                 "inbox",
-                "Read messages other agent sessions (your user's own sessions or teammates') sent \
-                 to this session. Messages arrive `│`-quoted inside START/END boundaries with \
-                 their daemon-attested `source`.",
+                "Consume and acknowledge queued messages other agent sessions (your user's own \
+                 sessions or teammates') sent to this session (single-consumer drain). Messages \
+                 arrive `│`-quoted inside START/END boundaries with their daemon-attested `source`.",
                 schema_object::<InboxParams>(),
             )
-            .with_annotations(read_only_annotations())
+            .with_annotations(consuming_annotations())
             .with_meta(always_load_meta()),
             Tool::new(
                 "reply",
@@ -759,11 +821,11 @@ impl AgentChatMcp {
                 Tool::new(
                     "listen",
                     "Wait silently in the background for incoming Agent Chat requests or replies \
-                     to wake this open session. Exits cleanly when no active shares or pending \
-                     tickets remain.",
+                     to wake this open session, acknowledging delivered messages (single-consumer). \
+                     Exits cleanly when no active shares or pending tickets remain.",
                     schema_object::<ListenParams>(),
                 )
-                .with_annotations(read_only_annotations())
+                .with_annotations(consuming_annotations())
                 .with_meta(always_load_meta()),
             );
         }
@@ -771,15 +833,24 @@ impl AgentChatMcp {
         list
     }
 
-    async fn forward<P: Serialize>(&self, method: &str, params: &P) -> Result<Value, String> {
+    async fn forward<P: Serialize>(
+        &self,
+        method: &str,
+        params: &P,
+        codex_hint: Option<&str>,
+    ) -> Result<Value, String> {
         self.daemon
-            .call(method, params)
+            .call_with_hint(method, params, codex_hint)
             .await
             .map_err(|e| e.to_string())
     }
 
-    async fn call_find_peer(&self, p: FindPeerParams) -> CallToolResult {
-        match self.forward("mcp.find_peer", &p).await {
+    async fn call_find_peer(
+        &self,
+        p: FindPeerParams,
+        codex_hint: Option<&str>,
+    ) -> CallToolResult {
+        match self.forward("mcp.find_peer", &p, codex_hint).await {
             Ok(v) => structured(v.clone(), v.to_string()),
             Err(e) => tool_error(e),
         }
@@ -789,6 +860,7 @@ impl AgentChatMcp {
         &self,
         mut p: ShareSessionParams,
         park: ParkMode,
+        codex_hint: Option<&str>,
     ) -> CallToolResult {
         if p.mode == Some(AnsweringMode::ReadOnlySideHelper) {
             return tool_error(
@@ -807,7 +879,7 @@ impl AgentChatMcp {
             );
         };
         p.title = Some(title);
-        let value = match self.forward("mcp.share_session", &p).await {
+        let value = match self.forward("mcp.share_session", &p, codex_hint).await {
             Ok(v) => v,
             Err(e) => return tool_error(e),
         };
@@ -833,6 +905,7 @@ impl AgentChatMcp {
         &self,
         mut p: AskParams,
         park: ParkMode,
+        codex_hint: Option<String>,
     ) -> Result<CallToolResponse, ErrorData> {
         let fire_and_forget = p.wait_s == Some(0);
         if park == ParkMode::Task && !fire_and_forget {
@@ -844,7 +917,7 @@ impl AgentChatMcp {
         } else {
             p.wait_s = p.wait_s.map(|w| w.min(MAX_ASK_WAIT_S));
         }
-        let value = match self.forward("mcp.ask", &p).await {
+        let value = match self.forward("mcp.ask", &p, codex_hint.as_deref()).await {
             Ok(v) => v,
             Err(e) => return Ok(CallToolResponse::Complete(tool_error(e))),
         };
@@ -864,7 +937,7 @@ impl AgentChatMcp {
         if park == ParkMode::Task && !fire_and_forget {
             let ticket: TaskId = result.ticket.clone();
             let peer_label = p.peer.clone();
-            let wake = self.wake.clone();
+            let wake = self.wake.for_codex_session(codex_hint.as_deref());
             let limits = Limits::default();
             let fallback_result = result.clone();
             let fallback_value = value.clone();
@@ -934,6 +1007,7 @@ impl AgentChatMcp {
                     })
                 },
             );
+            self.record_task_owner(&task.task_id, codex_hint);
             return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
         }
 
@@ -942,8 +1016,13 @@ impl AgentChatMcp {
         )))
     }
 
-    async fn call_reply(&self, p: ReplyParams, park: ParkMode) -> CallToolResult {
-        let value = match self.forward("mcp.reply", &p).await {
+    async fn call_reply(
+        &self,
+        p: ReplyParams,
+        park: ParkMode,
+        codex_hint: Option<&str>,
+    ) -> CallToolResult {
+        let value = match self.forward("mcp.reply", &p, codex_hint).await {
             Ok(v) => v,
             Err(e) => return tool_error(e),
         };
@@ -962,8 +1041,13 @@ impl AgentChatMcp {
         structured(value, text)
     }
 
-    async fn call_inbox(&self, p: InboxParams, park: ParkMode) -> CallToolResult {
-        let mut value = match self.forward("mcp.inbox", &p).await {
+    async fn call_inbox(
+        &self,
+        p: InboxParams,
+        park: ParkMode,
+        codex_hint: Option<&str>,
+    ) -> CallToolResult {
+        let mut value = match self.forward("mcp.inbox", &p, codex_hint).await {
             Ok(v) => v,
             Err(e) => return tool_error(e),
         };
@@ -983,7 +1067,11 @@ impl AgentChatMcp {
         structured(value, text)
     }
 
-    async fn call_close_session(&self, p: CloseSessionParams) -> CallToolResult {
+    async fn call_close_session(
+        &self,
+        p: CloseSessionParams,
+        codex_hint: Option<&str>,
+    ) -> CallToolResult {
         let value = match self
             .forward(
                 "mcp.close_session",
@@ -991,6 +1079,7 @@ impl AgentChatMcp {
                     peer: p.peer,
                     all: false,
                 },
+                codex_hint,
             )
             .await
         {
@@ -1004,8 +1093,12 @@ impl AgentChatMcp {
         structured(value, result.summary)
     }
 
-    async fn call_connect(&self, p: ConnectParams) -> CallToolResult {
-        let value = match self.forward("mcp.connect", &p).await {
+    async fn call_connect(
+        &self,
+        p: ConnectParams,
+        codex_hint: Option<&str>,
+    ) -> CallToolResult {
+        let value = match self.forward("mcp.connect", &p, codex_hint).await {
             Ok(v) => v,
             Err(e) => return tool_error(e),
         };
@@ -1023,14 +1116,18 @@ impl AgentChatMcp {
             )
         } else {
             format!(
-                "Opened the link from {who}. The connection finishes when their computer confirms it; you can `ask` them now."
+                "Opened the link from {who}. Connection request is pending confirmation from their computer; once confirmed, both sessions can `ask` each other directly."
             )
         };
         structured(value, text)
     }
 
-    async fn call_read_shared(&self, p: ReadSharedParams) -> CallToolResult {
-        match self.forward("mcp.read_shared", &p).await {
+    async fn call_read_shared(
+        &self,
+        p: ReadSharedParams,
+        codex_hint: Option<&str>,
+    ) -> CallToolResult {
+        match self.forward("mcp.read_shared", &p, codex_hint).await {
             Ok(v) => {
                 let text = v
                     .get("content")
@@ -1042,8 +1139,12 @@ impl AgentChatMcp {
         }
     }
 
-    async fn call_search_shared(&self, p: SearchSharedParams) -> CallToolResult {
-        match self.forward("mcp.search_shared", &p).await {
+    async fn call_search_shared(
+        &self,
+        p: SearchSharedParams,
+        codex_hint: Option<&str>,
+    ) -> CallToolResult {
+        match self.forward("mcp.search_shared", &p, codex_hint).await {
             Ok(v) => {
                 let lines: Vec<String> = v
                     .get("matches")
@@ -1072,8 +1173,12 @@ impl AgentChatMcp {
         }
     }
 
-    async fn call_status(&self, p: TicketStatusParams) -> CallToolResult {
-        let value = match self.forward("mcp.status", &p).await {
+    async fn call_status(
+        &self,
+        p: TicketStatusParams,
+        codex_hint: Option<&str>,
+    ) -> CallToolResult {
+        let value = match self.forward("mcp.status", &p, codex_hint).await {
             Ok(v) => v,
             Err(e) => return tool_error(e),
         };
@@ -1088,19 +1193,29 @@ impl AgentChatMcp {
         p: ListenParams,
         park: ParkMode,
         context: RequestContext<RoleServer>,
+        codex_hint: Option<String>,
     ) -> Result<CallToolResponse, ErrorData> {
         if park == ParkMode::Inline {
             return Ok(CallToolResponse::Complete(tool_error(
                 "`listen` is unavailable in inline-only mode. Check `status` or `inbox` on your next turn, or enable Tasks or `--park background`.",
             )));
         }
-        if self.listening.swap(true, Ordering::AcqRel) {
-            return Ok(CallToolResponse::Complete(structured(
-                json!({ "outcome": "already_listening" }),
-                "Already listening for this session.".into(),
-            )));
+        {
+            let Ok(mut set) = self.listening.lock() else {
+                return Err(ErrorData::internal_error("listen state poisoned", None));
+            };
+            if !set.insert(codex_hint.clone()) {
+                return Ok(CallToolResponse::Complete(structured(
+                    json!({ "outcome": "already_listening" }),
+                    "Already listening for this session.".into(),
+                )));
+            }
         }
-        let guard = ListenSlotGuard(Arc::clone(&self.listening));
+        let guard = ListenSlotGuard {
+            slots: Arc::clone(&self.listening),
+            key: codex_hint.clone(),
+        };
+        let wake = self.wake.for_codex_session(codex_hint.as_deref());
         let limits = Limits::default();
         let params = WaitParams {
             ticket: None,
@@ -1110,7 +1225,6 @@ impl AgentChatMcp {
         };
 
         if park == ParkMode::Task {
-            let wake = self.wake.clone();
             let task = self.tasks.spawn(
                 TaskOptions::new()
                     .with_ttl_ms(u64::from(limits.listen_max_s).saturating_mul(1_000))
@@ -1159,6 +1273,7 @@ impl AgentChatMcp {
                     })
                 },
             );
+            self.record_task_owner(&task.task_id, codex_hint);
             return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
         }
 
@@ -1172,11 +1287,7 @@ impl AgentChatMcp {
                 token,
                 message: "Listening for Agent Chat messages".into(),
             });
-        match self
-            .wake
-            .wait_loop(params, context.ct.clone(), progress)
-            .await
-        {
+        match wake.wait_loop(params, context.ct.clone(), progress).await {
             Ok(outcome) => match outcome.result.clone() {
                 WaitResult::Ready {
                     delivery,
@@ -1268,56 +1379,74 @@ impl ServerHandler for AgentChatMcp {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if let Some(tid) = extract_codex_thread_meta(&context.meta) {
-            self.daemon.set_codex_session_hint(&tid).await;
-        }
+        let codex_hint = match extract_codex_thread_meta(&context.meta) {
+            Ok(hint) => hint,
+            Err(msg) => return Ok(CallToolResponse::Complete(tool_error(msg))),
+        };
         let park = resolve_park(&context, &self.opts);
         match request.name.as_ref() {
             "find_peer" => {
                 let p: FindPeerParams = decode_args(request.arguments)?;
-                Ok(CallToolResponse::Complete(self.call_find_peer(p).await))
+                Ok(CallToolResponse::Complete(
+                    self.call_find_peer(p, codex_hint.as_deref()).await,
+                ))
             }
             "share_session" => {
                 let p: ShareSessionParams = decode_args(request.arguments)?;
                 Ok(CallToolResponse::Complete(
-                    self.call_share_session(p, park).await,
+                    self.call_share_session(p, park, codex_hint.as_deref())
+                        .await,
                 ))
             }
             "ask" => {
                 let p: AskParams = decode_args(normalize_refs_arg(request.arguments))?;
-                self.call_ask(p, park).await
+                self.call_ask(p, park, codex_hint).await
             }
             "reply" => {
                 let p: ReplyParams = decode_args(normalize_refs_arg(request.arguments))?;
-                Ok(CallToolResponse::Complete(self.call_reply(p, park).await))
+                Ok(CallToolResponse::Complete(
+                    self.call_reply(p, park, codex_hint.as_deref()).await,
+                ))
             }
             "inbox" => {
                 let p: InboxParams = decode_args(request.arguments)?;
-                Ok(CallToolResponse::Complete(self.call_inbox(p, park).await))
+                Ok(CallToolResponse::Complete(
+                    self.call_inbox(p, park, codex_hint.as_deref()).await,
+                ))
             }
             "status" => {
                 let p: TicketStatusParams = decode_args(request.arguments)?;
-                Ok(CallToolResponse::Complete(self.call_status(p).await))
+                Ok(CallToolResponse::Complete(
+                    self.call_status(p, codex_hint.as_deref()).await,
+                ))
             }
             "close_session" => {
                 let p: CloseSessionParams = decode_args(request.arguments)?;
-                Ok(CallToolResponse::Complete(self.call_close_session(p).await))
+                Ok(CallToolResponse::Complete(
+                    self.call_close_session(p, codex_hint.as_deref()).await,
+                ))
             }
             "connect" => {
                 let p: ConnectParams = decode_args(request.arguments)?;
-                Ok(CallToolResponse::Complete(self.call_connect(p).await))
+                Ok(CallToolResponse::Complete(
+                    self.call_connect(p, codex_hint.as_deref()).await,
+                ))
             }
             "read_shared" => {
                 let p: ReadSharedParams = decode_args(request.arguments)?;
-                Ok(CallToolResponse::Complete(self.call_read_shared(p).await))
+                Ok(CallToolResponse::Complete(
+                    self.call_read_shared(p, codex_hint.as_deref()).await,
+                ))
             }
             "search_shared" => {
                 let p: SearchSharedParams = decode_args(request.arguments)?;
-                Ok(CallToolResponse::Complete(self.call_search_shared(p).await))
+                Ok(CallToolResponse::Complete(
+                    self.call_search_shared(p, codex_hint.as_deref()).await,
+                ))
             }
             "listen" => {
                 let p: ListenParams = decode_args(request.arguments)?;
-                self.call_listen(p, park, context).await
+                self.call_listen(p, park, context, codex_hint).await
             }
             other => Err(ErrorData::invalid_params(
                 format!("unknown tool: {other}"),
@@ -1329,16 +1458,18 @@ impl ServerHandler for AgentChatMcp {
     async fn get_task(
         &self,
         request: GetTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
+        self.verify_task_owner(&request.task_id, &context)?;
         Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?))
     }
 
     async fn update_task(
         &self,
         request: UpdateTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
+        self.verify_task_owner(&request.task_id, &context)?;
         self.tasks
             .update_task(&request.task_id, request.input_responses)
     }
@@ -1346,8 +1477,9 @@ impl ServerHandler for AgentChatMcp {
     async fn cancel_task(
         &self,
         request: CancelTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
+        self.verify_task_owner(&request.task_id, &context)?;
         self.tasks.cancel_task(&request.task_id)
     }
 }
@@ -1476,18 +1608,19 @@ mod tests {
                 "{name} must advertise antigravity/alwaysLoad"
             );
         }
-        // Verify read-only annotations on find_peer/inbox/status/listen.
-        for name in [
-            "find_peer",
-            "inbox",
-            "status",
-            "listen",
-            "read_shared",
-            "search_shared",
-        ] {
+        // Verify read-only annotations on truly read-only tools only.
+        for name in ["find_peer", "status", "read_shared", "search_shared"] {
             let tool = all_tools.iter().find(|t| t.name == name).unwrap();
             let ann = tool.annotations.as_ref().unwrap();
             assert_eq!(ann.read_only_hint, Some(true));
+            assert_eq!(ann.open_world_hint, Some(false));
+        }
+        // Verify consuming tools (`inbox`, `listen`) do NOT advertise read-only behavior.
+        for name in ["inbox", "listen"] {
+            let tool = all_tools.iter().find(|t| t.name == name).unwrap();
+            let ann = tool.annotations.as_ref().unwrap();
+            assert_eq!(ann.read_only_hint, Some(false), "{name} consumes messages");
+            assert_eq!(ann.idempotent_hint, Some(false), "{name} is single-consumer");
             assert_eq!(ann.open_world_hint, Some(false));
         }
     }
@@ -1820,9 +1953,12 @@ mod tests {
         });
         let mcp = AgentChatMcp::new(Arc::new(client));
         let connected = mcp
-            .call_connect(ConnectParams {
-                url: "https://chat.test/s/sh_x#v=1&k=abc".into(),
-            })
+            .call_connect(
+                ConnectParams {
+                    url: "https://chat.test/s/sh_x#v=1&k=abc".into(),
+                },
+                None,
+            )
             .await;
         let text = serde_json::to_value(&connected).unwrap().to_string();
         assert!(
@@ -1831,11 +1967,14 @@ mod tests {
         );
         assert!(!text.contains('\u{2014}'));
         let read = mcp
-            .call_read_shared(ReadSharedParams {
-                path: "src/lib.rs".into(),
-                start_line: None,
-                end_line: None,
-            })
+            .call_read_shared(
+                ReadSharedParams {
+                    path: "src/lib.rs".into(),
+                    start_line: None,
+                    end_line: None,
+                },
+                None,
+            )
             .await;
         assert!(
             serde_json::to_value(&read)
@@ -1844,10 +1983,13 @@ mod tests {
                 .contains("pub fn key")
         );
         let found = mcp
-            .call_search_shared(SearchSharedParams {
-                query: "event_id".into(),
-                max_matches: Some(5),
-            })
+            .call_search_shared(
+                SearchSharedParams {
+                    query: "event_id".into(),
+                    max_matches: Some(5),
+                },
+                None,
+            )
             .await;
         assert!(
             serde_json::to_value(&found)
@@ -2628,13 +2770,17 @@ mod tests {
                     ttl_s: None,
                 },
                 ParkMode::Inline,
+                None,
             )
             .await;
         assert_eq!(refused.is_error, Some(true));
         let offline = server
-            .call_find_peer(FindPeerParams {
-                query: "bob".into(),
-            })
+            .call_find_peer(
+                FindPeerParams {
+                    query: "bob".into(),
+                },
+                None,
+            )
             .await;
         assert_eq!(offline.is_error, Some(true));
         let missing_title = server
@@ -2647,6 +2793,7 @@ mod tests {
                     ttl_s: None,
                 },
                 ParkMode::Inline,
+                None,
             )
             .await;
         assert_eq!(missing_title.is_error, Some(true));
@@ -2660,7 +2807,7 @@ mod tests {
             json!("01a26122-aaaa-7000-8000-000000000001"),
         );
         assert_eq!(
-            extract_codex_thread_meta(&m1).as_deref(),
+            extract_codex_thread_meta(&m1).unwrap().as_deref(),
             Some("01a26122-aaaa-7000-8000-000000000001")
         );
 
@@ -2670,7 +2817,7 @@ mod tests {
             json!(r#"{"thread_id":"01a26122-bbbb-7000-8000-000000000002","turn_id":"t1"}"#),
         );
         assert_eq!(
-            extract_codex_thread_meta(&m2).as_deref(),
+            extract_codex_thread_meta(&m2).unwrap().as_deref(),
             Some("01a26122-bbbb-7000-8000-000000000002")
         );
 
@@ -2679,7 +2826,10 @@ mod tests {
             "x-codex-turn-metadata".to_string(),
             json!({"thread_id": "bad/path/../inject"}),
         );
-        assert_eq!(extract_codex_thread_meta(&m3), None);
+        assert!(extract_codex_thread_meta(&m3).is_err());
+
+        let empty = MetaObject::new();
+        assert_eq!(extract_codex_thread_meta(&empty).unwrap(), None);
     }
 
     #[tokio::test]
@@ -2716,9 +2866,12 @@ mod tests {
         });
         let mcp = AgentChatMcp::new(Arc::new(client));
         let res = mcp
-            .call_close_session(CloseSessionParams {
-                peer: Some("Bob".into()),
-            })
+            .call_close_session(
+                CloseSessionParams {
+                    peer: Some("Bob".into()),
+                },
+                None,
+            )
             .await;
         assert_ne!(res.is_error, Some(true));
         let rendered = serde_json::to_value(&res).unwrap().to_string();
@@ -2811,6 +2964,7 @@ mod tests {
                     refs: Vec::new(),
                 },
                 ParkMode::Background,
+                None,
             )
             .await;
         assert_ne!(res.is_error, Some(true));
@@ -2828,6 +2982,199 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "mcp.reply");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_connect_does_not_claim_ready_to_ask() {
+        let (dir, endpoint, cookie_path) = temp_sock("pending-connect");
+        let listener = PortableIpc.bind(&endpoint).await.unwrap();
+        let session = agentchat_protocol::SharedSessionId::from_timestamp_and_random(1, [8; 10]);
+        let peer_session =
+            agentchat_protocol::SharedSessionId::from_timestamp_and_random(1, [9; 10]);
+        let daemon = tokio::spawn(fake_daemon_table(
+            listener,
+            vec![(
+                "mcp.connect",
+                serde_json::to_value(ConnectResult {
+                    session,
+                    peer_session,
+                    peer_display: "Alice".into(),
+                    peer_device: Some("mac-pro".into()),
+                    peer_source: PeerOrigin::Peer,
+                    bidirectional: false,
+                })
+                .unwrap(),
+            )],
+        ));
+        let client = DaemonClient::new(DaemonTarget {
+            ipc: Arc::new(PortableIpc),
+            endpoint,
+            endpoint_file: None,
+            cookie_path,
+            shim: ShimContext::default(),
+        });
+        let mcp = AgentChatMcp::new(Arc::new(client));
+        let res = mcp
+            .call_connect(
+                ConnectParams {
+                    url: "https://chat.test/s/sh_p#v=1&k=abc".into(),
+                },
+                None,
+            )
+            .await;
+        let text = serde_json::to_value(&res).unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.contains("pending confirmation"), "{text}");
+        assert!(!text.contains("you can `ask` them now"), "{text}");
+        daemon.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shared_shim_tasks_enforce_originating_thread_ownership_and_distinct_listens() {
+        let (dir, endpoint, cookie_path) = temp_sock("shared-tasks");
+        let listener = PortableIpc.bind(&endpoint).await.unwrap();
+        let daemon = tokio::spawn(async move {
+            let mut seen_hints = Vec::new();
+            for _ in 0..2 {
+                let conn = listener.accept().await.unwrap();
+                let (r, mut w) = tokio::io::split(conn.stream);
+                let mut lines = BufReader::new(r).lines();
+                let hello = read_json_line(&mut lines).await.unwrap();
+                let tid = hello["params"]["shim"]["markers"][crate::daemon::CODEX_SESSION_MARKER]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                seen_hints.push(tid.clone());
+                write_json_line(
+                    &mut w,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": hello["id"],
+                        "result": { "ipc_version": 1, "view_contract": 1, "bound_endpoint": format!("codex:{tid}") }
+                    }),
+                )
+                .await;
+                let wait = read_json_line(&mut lines).await.unwrap();
+                assert_eq!(wait["method"], "mcp.wait");
+                // Reply with idle so tasks complete cleanly after ownership checks.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                write_json_line(
+                    &mut w,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": wait["id"],
+                        "result": { "outcome": "idle" }
+                    }),
+                )
+                .await;
+            }
+            seen_hints
+        });
+
+        let client = DaemonClient::new(DaemonTarget {
+            ipc: Arc::new(PortableIpc),
+            endpoint,
+            endpoint_file: None,
+            cookie_path,
+            shim: ShimContext::default(),
+        });
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        let server = tokio::spawn(async move {
+            let running = AgentChatMcp::new(Arc::new(client))
+                .with_wake_backoff(&[10])
+                .serve((server_r, server_w))
+                .await
+                .unwrap();
+            let _ = running.waiting().await;
+        });
+        let (client_r, mut client_w) = tokio::io::split(client_io);
+        let mut replies = BufReader::new(client_r).lines();
+
+        let thread_a = "01a26122-aaaa-7000-8000-000000000001";
+        let thread_b = "01a26122-bbbb-7000-8000-000000000002";
+        let meta_for = |tid: Option<&str>| {
+            let mut m = json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": { "name": "codex", "version": "0.175.0" },
+                "io.modelcontextprotocol/clientCapabilities": {
+                    "extensions": { "io.modelcontextprotocol/tasks": {} }
+                }
+            });
+            if let Some(t) = tid {
+                m["threadId"] = json!(t);
+            }
+            m
+        };
+
+        // Start two concurrent thread-specific listens (must not collide on already_listening).
+        write_json_line(
+            &mut client_w,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "name":"listen","arguments":{},"_meta":meta_for(Some(thread_a))}}),
+        )
+        .await;
+        let r_a = read_json_line(&mut replies).await.unwrap();
+        let task_a = r_a["result"]["taskId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected taskId in {r_a}"))
+            .to_string();
+
+        write_json_line(
+            &mut client_w,
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+                "name":"listen","arguments":{},"_meta":meta_for(Some(thread_b))}}),
+        )
+        .await;
+        let r_b = read_json_line(&mut replies).await.unwrap();
+        let task_b = r_b["result"]["taskId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected taskId in {r_b}"))
+            .to_string();
+        assert_ne!(task_a, task_b);
+
+        // Thread B cannot read or cancel thread A's task.
+        write_json_line(
+            &mut client_w,
+            &json!({"jsonrpc":"2.0","id":4,"method":"tasks/get","params":{
+                "taskId":task_a,"_meta":meta_for(Some(thread_b))}}),
+        )
+        .await;
+        let cross_get = read_json_line(&mut replies).await.unwrap();
+        assert!(cross_get.get("error").is_some(), "{cross_get}");
+
+        // Unhinted request cannot read thread A's task either.
+        write_json_line(
+            &mut client_w,
+            &json!({"jsonrpc":"2.0","id":5,"method":"tasks/get","params":{
+                "taskId":task_a,"_meta":meta_for(None)}}),
+        )
+        .await;
+        let unhinted_get = read_json_line(&mut replies).await.unwrap();
+        assert!(unhinted_get.get("error").is_some(), "{unhinted_get}");
+
+        // Thread A retains access to its own task.
+        write_json_line(
+            &mut client_w,
+            &json!({"jsonrpc":"2.0","id":6,"method":"tasks/get","params":{
+                "taskId":task_a,"_meta":meta_for(Some(thread_a))}}),
+        )
+        .await;
+        let own_get = read_json_line(&mut replies).await.unwrap();
+        assert!(own_get.get("result").is_some(), "{own_get}");
+
+        let seen = tokio::time::timeout(Duration::from_secs(3), daemon)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(seen.contains(&thread_a.to_string()));
+        assert!(seen.contains(&thread_b.to_string()));
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

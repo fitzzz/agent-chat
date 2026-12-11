@@ -33,8 +33,9 @@ use crate::clients::{
 use crate::confirm::{extract_confirm_code, matches};
 use crate::hookwire::{HookEvent, malformed_stdin_denies, marker_denies, verified_output};
 use crate::ipc::{
-    Target, connect, connect_hook_for, connect_or_start, connect_or_start_with_json_tty,
-    require_interactive_tty, require_tty, take_popup_token,
+    HOOK_TOTAL_DEADLINE, Target, connect, connect_hook_for, connect_or_start,
+    connect_or_start_with_json_tty, connect_with_json_tty, read_validated_popup_token,
+    require_interactive_tty, require_tty,
 };
 use crate::links::share_url;
 use crate::review::{Action, ReviewMode, ReviewState};
@@ -128,7 +129,7 @@ async fn decide(client: &DaemonClient, params: &ApprovalDecideParams) -> Result<
 
 pub async fn status(target: &Target, json_out: bool) -> Result<(), CliError> {
     if json_out {
-        match connect(target, None).await {
+        match connect_with_json_tty(target, None, true).await {
             Ok(mut client) => {
                 let s: DaemonStatusResult = client
                     .request("daemon.status", &json!({}))
@@ -219,7 +220,7 @@ pub async fn sessions(target: &Target) -> Result<(), CliError> {
     for row in view.sessions {
         let sharing = row.shared.as_ref().map_or_else(
             || "not shared".to_string(),
-            |s| format!("shared · {}", copy::mode_label(s.mode)),
+            |s| format!("shared ({}) · {}", s.session, copy::mode_label(s.mode)),
         );
         let wakes = if row.wakes_by_itself {
             ""
@@ -267,7 +268,7 @@ pub async fn share(
         )
         .await
         .map_err(daemon)?;
-    println!("Shared ({}).", copy::mode_label(result.mode));
+    println!("Shared {} ({}).", result.session, copy::mode_label(result.mode));
     println!("Send this link to your teammate:\n  {}", result.share_url);
     if !result.wakes_by_itself {
         println!("This session can't be woken automatically; answers arrive when you're back.");
@@ -333,20 +334,49 @@ pub async fn open_link(target: &Target, raw: &str, notify_desktop: bool) -> Resu
     .await;
     match outcome {
         Ok(res) => {
-            let msg = match (
-                res.get("title").and_then(Value::as_str),
-                res.get("owner_display").and_then(Value::as_str),
-            ) {
-                (Some(title), Some(owner)) => format!(
-                    "Joined \"{title}\" from {owner}. Your local agents can message it now."
-                ),
-                _ => "Share link accepted. Your local agents can message it now.".to_string(),
-            };
-            println!("{msg}");
-            if notify_desktop {
-                send_desktop_toast("Session connected", &msg, false);
+            let state = res.get("state").and_then(Value::as_str);
+            let title = res.get("title").and_then(Value::as_str);
+            let owner = res.get("owner_display").and_then(Value::as_str);
+            match state {
+                Some("pending") => {
+                    let msg = match (title, owner) {
+                        (Some(title), Some(owner)) => format!(
+                            "Connection request sent for \"{title}\" from {owner}. Waiting for the owner to approve before your local agents can message it."
+                        ),
+                        _ => "Connection request sent. Waiting for the owner to approve before your local agents can message it.".to_string(),
+                    };
+                    println!("{msg}");
+                    if notify_desktop {
+                        send_desktop_toast("Connection requested", &msg, false);
+                    }
+                    Ok(())
+                }
+                Some("rejected" | "expired") => {
+                    let reason = res
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("the share link was rejected or expired");
+                    let err = CliError::Daemon(format!("could not connect to share link: {reason}"));
+                    if notify_desktop {
+                        send_desktop_toast("Could not open share link", &err.to_string(), true);
+                    }
+                    Err(err)
+                }
+                _ => {
+                    let msg = match (title, owner) {
+                        (Some(title), Some(owner)) => format!(
+                            "Joined \"{title}\" from {owner}. Your local agents can message it now."
+                        ),
+                        _ => "Share link accepted. Your local agents can message it now.".to_string(),
+                    };
+                    println!("{msg}");
+                    if notify_desktop {
+                        send_desktop_toast("Session connected", &msg, false);
+                    }
+                    Ok(())
+                }
             }
-            Ok(())
         }
         Err(err) => {
             if notify_desktop {
@@ -397,9 +427,12 @@ pub fn parse_decision(raw: &str) -> Result<OwnerDecision, CliError> {
         "side-helper" => Ok(OwnerDecision::ApproveSideHelper),
         "shared-files" => Ok(OwnerDecision::ApproveSharedFiles),
         "send-reply" => Ok(OwnerDecision::SendEditedReply),
+        "allow-once" => Ok(OwnerDecision::AllowActionOnce),
+        "allow-turn" => Ok(OwnerDecision::AllowActionForTurn),
+        "allow-session" => Ok(OwnerDecision::AllowActionForSession),
         "decline" => Ok(OwnerDecision::Decline),
         other => Err(CliError::Usage(format!(
-            "unknown decision {other:?} (use live, side-helper, shared-files, send-reply, or decline)"
+            "unknown decision {other:?} (use live, side-helper, shared-files, send-reply, allow-once, allow-turn, allow-session, or decline)"
         ))),
     }
 }
@@ -1292,16 +1325,34 @@ pub async fn hook(target: &Target, harness: String, event: String) -> Result<(),
             return Err(err);
         }
     };
-    let result = match connect_hook_for(target, &harness, &payload).await {
-        Ok(client) => {
-            hook_with_client(
-                &client,
-                harness.clone(),
-                event.clone(),
-                payload.clone(),
-                &mut out,
-            )
-            .await
+    let deadline = tokio::time::Instant::now() + HOOK_TOTAL_DEADLINE;
+    let parsed_event = HookEvent::parse(&event);
+    let result = match connect_hook_for(target, &harness, &payload, deadline).await {
+        Ok((client, bound_endpoint)) => {
+            if verified.is_some()
+                && parsed_event == HookEvent::PreToolUse
+                && bound_endpoint.is_none()
+            {
+                Err(CliError::Daemon(
+                    "hook connection is not bound to an active session endpoint".into(),
+                ))
+            } else {
+                match tokio::time::timeout_at(
+                    deadline,
+                    hook_with_client(
+                        &client,
+                        harness.clone(),
+                        event.clone(),
+                        payload.clone(),
+                        &mut out,
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(CliError::Daemon("hook request exceeded deadline".into())),
+                }
+            }
         }
         Err(e) => Err(e),
     };
@@ -1534,12 +1585,27 @@ fn resolve_own_device<'a>(
     if trimmed.is_empty() {
         return Err(CliError::Usage("device name or ID cannot be empty".into()));
     }
-    if let Some(d) = list
+    if let Some(d) = list.devices.iter().find(|d| d.device.as_str() == trimmed) {
+        return Ok(d);
+    }
+    let exact_names: Vec<&OwnDeviceSummary> = list
         .devices
         .iter()
-        .find(|d| d.device.as_str() == trimmed || d.name.eq_ignore_ascii_case(trimmed))
-    {
-        return Ok(d);
+        .filter(|d| d.name.eq_ignore_ascii_case(trimmed))
+        .collect();
+    match exact_names.as_slice() {
+        [only] => return Ok(only),
+        [] => {}
+        many => {
+            let names: Vec<String> = many
+                .iter()
+                .map(|d| format!("{} ({})", d.name, d.device))
+                .collect();
+            return Err(CliError::Usage(format!(
+                "multiple computers share the name `{trimmed}`; specify a device ID: {}",
+                names.join(", ")
+            )));
+        }
     }
     let lower = trimmed.to_lowercase();
     let matches: Vec<&OwnDeviceSummary> = list
@@ -2021,13 +2087,20 @@ pub async fn review(
     title: Option<&str>,
 ) -> Result<(), CliError> {
     require_tty("agentchat review")?;
-    let popup = take_popup_token(token_file);
+    let validated_popup = read_validated_popup_token(target, token_file)?;
+    let (popup, popup_path) = match validated_popup {
+        Some((token, path)) => (Some(token), Some(path)),
+        None => (None, None),
+    };
     let mode = if popup.is_some() {
         ReviewMode::Popup
     } else {
         ReviewMode::Tty
     };
     let mut client = connect(target, popup).await?;
+    if let Some(path) = popup_path {
+        let _ = std::fs::remove_file(path);
+    }
     let first = first_snapshot(&mut client, Screen::Approvals).await?;
     let mut state = ReviewState::new(focus.clone(), mode);
     if let ScreenState::Approvals(view) = first.state {
@@ -3300,5 +3373,55 @@ mod tests {
         drop(client);
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_decision_supports_all_action_approval_variants() {
+        assert_eq!(parse_decision("allow-once").unwrap(), OwnerDecision::AllowActionOnce);
+        assert_eq!(
+            parse_decision("allow-turn").unwrap(),
+            OwnerDecision::AllowActionForTurn
+        );
+        assert_eq!(
+            parse_decision("allow-session").unwrap(),
+            OwnerDecision::AllowActionForSession
+        );
+    }
+
+    #[test]
+    fn resolve_own_device_rejects_duplicate_exact_names_and_prefers_exact_id() {
+        let list = DeviceListResult {
+            this_device: "dv_01ARZ3NDEKTSV4RRFFQ69G5FA0".parse().unwrap(),
+            this_device_name: "local".into(),
+            this_safety_number: "000000 000000 000000".into(),
+            devices: vec![
+                OwnDeviceSummary {
+                    device: "dv_01ARZ3NDEKTSV4RRFFQ69G5FA1".parse().unwrap(),
+                    name: "Workstation".into(),
+                    os: "linux".into(),
+                    safety_number: None,
+                    pinned: true,
+                    confirmed: true,
+                    online: true,
+                    revoked: false,
+                },
+                OwnDeviceSummary {
+                    device: "dv_01ARZ3NDEKTSV4RRFFQ69G5FA2".parse().unwrap(),
+                    name: "workstation".into(),
+                    os: "macos".into(),
+                    safety_number: None,
+                    pinned: false,
+                    confirmed: false,
+                    online: false,
+                    revoked: false,
+                },
+            ],
+        };
+        let err = resolve_own_device(&list, "Workstation").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("dv_01ARZ3NDEKTSV4RRFFQ69G5FA1"));
+        assert!(msg.contains("dv_01ARZ3NDEKTSV4RRFFQ69G5FA2"));
+        let exact = resolve_own_device(&list, "dv_01ARZ3NDEKTSV4RRFFQ69G5FA2").unwrap();
+        assert_eq!(exact.device.as_str(), "dv_01ARZ3NDEKTSV4RRFFQ69G5FA2");
     }
 }

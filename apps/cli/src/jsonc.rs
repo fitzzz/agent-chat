@@ -48,7 +48,10 @@ impl Default for TextMeta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigFormat {
     Json,
+    /// JSON with `//` and `/* */` comments AND trailing commas.
     Jsonc,
+    /// JSON with `//` and `/* */` comments, rejecting trailing commas (e.g. Gemini CLI `0.64.0`).
+    JsoncNoTrailingComma,
     Toml,
 }
 
@@ -92,6 +95,7 @@ pub enum ConfigDocState {
 pub enum JsoncError {
     Syntax(String),
     WrongContainer { key: String, found: String },
+    DuplicateKey { key: String },
     InvalidSpan,
 }
 
@@ -102,9 +106,51 @@ impl fmt::Display for JsoncError {
             Self::WrongContainer { key, found } => {
                 write!(f, "expected JSON object for `{key}`, found {found}")
             }
+            Self::DuplicateKey { key } => {
+                write!(
+                    f,
+                    "duplicate JSON key `{key}` makes this file ambiguous; remove the duplicate manually"
+                )
+            }
             Self::InvalidSpan => f.write_str("invalid byte span for surgical replacement"),
         }
     }
+}
+
+fn line_col_at(body: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(body.len());
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for b in body.as_bytes().iter().take(clamped) {
+        if *b == b'\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// Sanitizes a `toml_edit::TomlError` into line/column only so secret values on offending lines
+/// are never interpolated into diagnostics, logs, or JSON output.
+#[must_use]
+pub fn sanitize_toml_error(body: &str, err: &toml_edit::TomlError) -> String {
+    match err.span() {
+        Some(span) => {
+            let (line, col) = line_col_at(body, span.start);
+            format!("invalid TOML syntax at line {line}, column {col}")
+        }
+        None => "invalid TOML syntax".to_string(),
+    }
+}
+
+fn sanitize_serde_json_error(err: &serde_json::Error) -> String {
+    format!(
+        "invalid JSON syntax at line {}, column {}",
+        err.line(),
+        err.column()
+    )
 }
 
 impl std::error::Error for JsoncError {}
@@ -365,26 +411,28 @@ pub fn read_config_doc(path: &Path, format: ConfigFormat) -> ConfigDocState {
                 found: json_kind_name(&other).to_string(),
             },
             Err(e) => ConfigDocState::InvalidSyntax {
-                error: e.to_string(),
+                error: sanitize_serde_json_error(&e),
             },
         },
-        ConfigFormat::Jsonc => match parse_jsonc_value(&body) {
-            Ok(Value::Object(map)) => ConfigDocState::ParsedJson {
-                value: map,
-                raw,
-                meta,
-            },
-            Ok(other) => ConfigDocState::WrongRoot {
-                found: json_kind_name(&other).to_string(),
-            },
-            Err(e) => ConfigDocState::InvalidSyntax {
-                error: e.to_string(),
-            },
-        },
+        ConfigFormat::Jsonc | ConfigFormat::JsoncNoTrailingComma => {
+            match parse_jsonc_value_with_options(&body, format == ConfigFormat::Jsonc) {
+                Ok(Value::Object(map)) => ConfigDocState::ParsedJson {
+                    value: map,
+                    raw,
+                    meta,
+                },
+                Ok(other) => ConfigDocState::WrongRoot {
+                    found: json_kind_name(&other).to_string(),
+                },
+                Err(e) => ConfigDocState::InvalidSyntax {
+                    error: e.to_string(),
+                },
+            }
+        }
         ConfigFormat::Toml => match body.parse::<toml_edit::DocumentMut>() {
             Ok(doc) => ConfigDocState::ParsedToml { doc, raw, meta },
             Err(e) => ConfigDocState::InvalidSyntax {
-                error: e.to_string(),
+                error: sanitize_toml_error(&body, &e),
             },
         },
     }
@@ -528,8 +576,12 @@ fn tokenize_jsonc(body: &str) -> Result<Vec<Token>, JsoncError> {
                     ));
                 }
                 let raw_str = &body[start..i];
-                let decoded: String = serde_json::from_str(raw_str)
-                    .map_err(|e| JsoncError::Syntax(format!("invalid string literal: {e}")))?;
+                let decoded: String = serde_json::from_str(raw_str).map_err(|_| {
+                    let (line, col) = line_col_at(body, start);
+                    JsoncError::Syntax(format!(
+                        "invalid string literal at line {line}, column {col}"
+                    ))
+                })?;
                 tokens.push(Token {
                     kind: TokenKind::String(decoded),
                     span: Span { start, end: i },
@@ -546,9 +598,10 @@ fn tokenize_jsonc(body: &str) -> Result<Vec<Token>, JsoncError> {
                     i += 1;
                 }
                 let lit = &body[start..i];
-                // Validate primitive token using serde_json immediately so syntax errors surface accurately.
-                let _: Value = serde_json::from_str(lit).map_err(|e| {
-                    JsoncError::Syntax(format!("invalid token `{lit}` at byte offset {start}: {e}"))
+                // Validate primitive token using serde_json immediately without echoing raw lexemes.
+                let _: Value = serde_json::from_str(lit).map_err(|_| {
+                    let (line, col) = line_col_at(body, start);
+                    JsoncError::Syntax(format!("invalid token at line {line}, column {col}"))
                 })?;
                 tokens.push(Token {
                     kind: TokenKind::Primitive,
@@ -561,12 +614,15 @@ fn tokenize_jsonc(body: &str) -> Result<Vec<Token>, JsoncError> {
     Ok(tokens)
 }
 
-/// Parses a JSONC string (stripping optional UTF-8 BOM, `//` and `/* */` comments, and valid
-/// trailing commas) into a `serde_json::Value` while preserving object key order.
+/// Parses a JSONC string (stripping optional UTF-8 BOM, `//` and `/* */` comments, and optionally
+/// valid trailing commas) into a `serde_json::Value` while preserving object key order.
 ///
 /// # Errors
-/// Returns `JsoncError::Syntax` on malformed JSONC.
-pub fn parse_jsonc_value(raw: &str) -> Result<Value, JsoncError> {
+/// Returns `JsoncError::Syntax` on malformed JSONC or disallowed trailing commas.
+pub fn parse_jsonc_value_with_options(
+    raw: &str,
+    allow_trailing_commas: bool,
+) -> Result<Value, JsoncError> {
     let body = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let tokens = tokenize_jsonc(body)?;
     if tokens.is_empty() {
@@ -587,12 +643,27 @@ pub fn parse_jsonc_value(raw: &str) -> Result<Value, JsoncError> {
                 .get(idx + 1)
                 .is_some_and(|n| matches!(n.kind, TokenKind::RBrace | TokenKind::RBracket));
             if prev_is_value && next_is_close {
-                continue;
+                if allow_trailing_commas {
+                    continue;
+                }
+                let (line, col) = line_col_at(body, tok.span.start);
+                return Err(JsoncError::Syntax(format!(
+                    "trailing comma not allowed at line {line}, column {col}"
+                )));
             }
         }
         clean.push_str(&body[tok.span.start..tok.span.end]);
     }
-    serde_json::from_str::<Value>(&clean).map_err(|e| JsoncError::Syntax(e.to_string()))
+    serde_json::from_str::<Value>(&clean).map_err(|e| JsoncError::Syntax(sanitize_serde_json_error(&e)))
+}
+
+/// Parses a JSONC string (stripping optional UTF-8 BOM, `//` and `/* */` comments, and valid
+/// trailing commas) into a `serde_json::Value` while preserving object key order.
+///
+/// # Errors
+/// Returns `JsoncError::Syntax` on malformed JSONC.
+pub fn parse_jsonc_value(raw: &str) -> Result<Value, JsoncError> {
+    parse_jsonc_value_with_options(raw, true)
 }
 
 #[derive(Clone, Debug)]
@@ -1016,15 +1087,59 @@ fn verify_patched(patched: &str, format: ConfigFormat) -> Result<(), JsoncError>
     match format {
         ConfigFormat::Json => {
             let _: Value = serde_json::from_str(body).map_err(|e| {
-                JsoncError::Syntax(format!("post-patch JSON validation failed: {e}"))
+                JsoncError::Syntax(format!(
+                    "post-patch JSON validation failed ({})",
+                    sanitize_serde_json_error(&e)
+                ))
             })?;
         }
         ConfigFormat::Jsonc => {
             let _ = parse_jsonc_value(body)?;
         }
+        ConfigFormat::JsoncNoTrailingComma => {
+            let _ = parse_jsonc_value_with_options(body, false)?;
+        }
         ConfigFormat::Toml => {}
     }
     Ok(())
+}
+
+/// Checks whether any object along `path` contains duplicate occurrences of that path's key.
+///
+/// # Errors
+/// Fails on invalid syntax or wrong intermediate container.
+pub fn find_duplicate_key_along_path(
+    raw: &str,
+    path: &[&str],
+    format: ConfigFormat,
+) -> Result<Option<String>, JsoncError> {
+    let body = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    if body.trim().is_empty() || path.is_empty() {
+        return Ok(None);
+    }
+    let root = parse_root_object_span(body, format)?;
+    let mut cur_obj = &root;
+    for (idx, seg) in path.iter().enumerate() {
+        let count = cur_obj.entries.iter().filter(|e| e.key == *seg).count();
+        if count > 1 {
+            return Ok(Some((*seg).to_string()));
+        }
+        let Some(entry) = cur_obj.entries.iter().find(|e| e.key == *seg) else {
+            return Ok(None);
+        };
+        if idx + 1 < path.len() {
+            match &entry.value {
+                NodeSpan::Object(child) => cur_obj = child,
+                other => {
+                    return Err(JsoncError::WrongContainer {
+                        key: (*seg).to_string(),
+                        found: other.kind_name().to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Surgically inserts or updates `path` (for example `&["mcpServers", "agent-chat"]`) in `raw`
@@ -1063,6 +1178,12 @@ pub fn surgical_upsert_object_entry(
     let mut insert_val = value.clone();
 
     for (idx, seg) in path[..path.len() - 1].iter().enumerate() {
+        let matches = cur_obj.entries.iter().filter(|e| e.key == *seg).count();
+        if matches > 1 {
+            return Err(JsoncError::DuplicateKey {
+                key: (*seg).to_string(),
+            });
+        }
         if let Some(entry) = cur_obj.entries.iter().rev().find(|e| e.key == *seg) {
             match &entry.value {
                 NodeSpan::Object(child) => cur_obj = child,
@@ -1078,6 +1199,12 @@ pub fn surgical_upsert_object_entry(
             insert_val = build_nested_object(&path[idx + 1..], value.clone());
             break;
         }
+    }
+
+    if cur_obj.entries.iter().filter(|e| e.key == insert_key).count() > 1 {
+        return Err(JsoncError::DuplicateKey {
+            key: insert_key.to_string(),
+        });
     }
 
     // Case A: key already exists in `cur_obj` -> replace only its value span!
@@ -1234,6 +1361,27 @@ pub fn surgical_remove_object_entry(
     if path.is_empty() {
         return Err(JsoncError::InvalidSpan);
     }
+    let mut current = raw.to_string();
+    let mut removed_any = false;
+    loop {
+        match surgical_remove_object_entry_once(&current, path, format)? {
+            Some(next) => {
+                current = next;
+                removed_any = true;
+            }
+            None => return Ok(removed_any.then_some(current)),
+        }
+    }
+}
+
+fn surgical_remove_object_entry_once(
+    raw: &str,
+    path: &[&str],
+    format: ConfigFormat,
+) -> Result<Option<String>, JsoncError> {
+    if path.is_empty() {
+        return Err(JsoncError::InvalidSpan);
+    }
     let (has_bom, body) = match raw.strip_prefix('\u{FEFF}') {
         Some(rest) => (true, rest),
         None => (false, raw),
@@ -1245,6 +1393,12 @@ pub fn surgical_remove_object_entry(
     let root = parse_root_object_span(body, format)?;
     let mut cur_obj = &root;
     for seg in &path[..path.len() - 1] {
+        let matches = cur_obj.entries.iter().filter(|e| e.key == *seg).count();
+        if matches > 1 {
+            return Err(JsoncError::DuplicateKey {
+                key: (*seg).to_string(),
+            });
+        }
         let Some(entry) = cur_obj.entries.iter().rev().find(|e| e.key == *seg) else {
             return Ok(None);
         };
@@ -1492,5 +1646,82 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jsonc_no_trailing_comma_accepts_comments_and_rejects_trailing_commas() {
+        let with_comment = "{\n  // gemini comment\n  \"a\": 1\n}\n";
+        assert!(parse_jsonc_value_with_options(with_comment, false).is_ok());
+
+        let with_trailing = "{\n  // gemini comment\n  \"a\": 1,\n}\n";
+        assert!(parse_jsonc_value_with_options(with_trailing, false).is_err());
+        assert!(
+            surgical_upsert_object_entry(
+                with_trailing,
+                &["mcpServers", "agent-chat"],
+                &json!({"command": "x"}),
+                ConfigFormat::JsoncNoTrailingComma
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_errors_never_echo_secret_lexemes_or_toml_lines() {
+        let secret = "sk_live_SUPER_SECRET_TOKEN_987654321";
+        let bad_jsonc = format!("{{\n  \"api_key\": {secret}\n}}");
+        let err = parse_jsonc_value(&bad_jsonc).unwrap_err().to_string();
+        assert!(!err.contains(secret), "JSONC error leaked secret: {err}");
+        assert!(err.contains("line 2"));
+
+        let bad_toml = format!("api_key = {secret} =\n");
+        let toml_err = bad_toml.parse::<toml_edit::DocumentMut>().unwrap_err();
+        let sanitized = sanitize_toml_error(&bad_toml, &toml_err);
+        assert!(
+            !sanitized.contains(secret),
+            "TOML error leaked secret: {sanitized}"
+        );
+    }
+
+    #[test]
+    fn duplicate_keys_reject_upsert_and_remove_all_owned_occurrences() {
+        let dup_leaf = r#"{
+  "mcpServers": {
+    "agent-chat": { "command": "old-1" },
+    "other": { "command": "keep" },
+    "agent-chat": { "command": "old-2" }
+  }
+}"#;
+        let err = surgical_upsert_object_entry(
+            dup_leaf,
+            &["mcpServers", "agent-chat"],
+            &json!({"command": "new"}),
+            ConfigFormat::Json,
+        )
+        .unwrap_err();
+        assert!(matches!(err, JsoncError::DuplicateKey { .. }));
+
+        let removed = surgical_remove_object_entry(
+            dup_leaf,
+            &["mcpServers", "agent-chat"],
+            ConfigFormat::Json,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!removed.contains("agent-chat"));
+        assert!(removed.contains("\"other\""));
+
+        let dup_parent = r#"{
+  "mcpServers": { "agent-chat": { "command": "a" } },
+  "mcpServers": { "agent-chat": { "command": "b" } }
+}"#;
+        assert!(matches!(
+            surgical_remove_object_entry(
+                dup_parent,
+                &["mcpServers", "agent-chat"],
+                ConfigFormat::Json
+            ),
+            Err(JsoncError::DuplicateKey { .. })
+        ));
     }
 }

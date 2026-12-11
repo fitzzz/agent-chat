@@ -13,9 +13,67 @@ use async_trait::async_trait;
 use crate::command::CommandRunner;
 use crate::files::write_user_file;
 
+/// Escapes an executable path for a `systemd` `ExecStart=` line (rejecting control characters,
+/// doubling `%` specifiers, and quoting paths containing whitespace or special characters).
+///
+/// # Errors
+/// Returns `PermissionDenied` if `exec` is empty or contains control characters (including newlines).
+pub fn escape_systemd_exec(exec: &str) -> Result<String, PlatformError> {
+    if exec.is_empty() || exec.chars().any(char::is_control) {
+        return Err(PlatformError::PermissionDenied(
+            "systemd executable path cannot be empty or contain control characters".to_string(),
+        ));
+    }
+    let doubled_pct = exec.replace('%', "%%");
+    let needs_quote = doubled_pct.chars().any(|c| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ';' | '$' | '`' | '&' | '|' | '<' | '>')
+    });
+    if !needs_quote {
+        return Ok(doubled_pct);
+    }
+    let escaped = doubled_pct.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("\"{escaped}\""))
+}
+
+/// Escapes an executable path for a Freedesktop `.desktop` `Exec=` key (rejecting control
+/// characters, doubling `%` field codes, and quoting per the Desktop Entry Specification).
+///
+/// # Errors
+/// Returns `PermissionDenied` if `exec` is empty or contains control characters (including newlines).
+pub fn escape_desktop_exec(exec: &str) -> Result<String, PlatformError> {
+    if exec.is_empty() || exec.chars().any(char::is_control) {
+        return Err(PlatformError::PermissionDenied(
+            "desktop executable path cannot be empty or contain control characters".to_string(),
+        ));
+    }
+    let doubled_pct = exec.replace('%', "%%");
+    let needs_quote = doubled_pct.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '\\' | '`' | '$' | '>' | '<' | '~' | '|' | '&' | ';' | '*' | '?' | '#'
+                    | '(' | ')'
+            )
+    });
+    if !needs_quote {
+        return Ok(doubled_pct);
+    }
+    let mut escaped = String::with_capacity(doubled_pct.len() + 8);
+    escaped.push('"');
+    for ch in doubled_pct.chars() {
+        if matches!(ch, '"' | '`' | '$' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('"');
+    Ok(escaped)
+}
+
 /// `systemd --user` unit for the headless daemon (`default.target`, survives logout with linger).
 #[must_use]
 pub fn daemon_unit(brand: &Brand, exec: &str) -> String {
+    let safe_exec = escape_systemd_exec(exec).unwrap_or_else(|_| exec.to_string());
     format!(
         "[Unit]\n\
          Description={name} daemon\n\
@@ -25,7 +83,7 @@ pub fn daemon_unit(brand: &Brand, exec: &str) -> String {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={exec}\n\
+         ExecStart={safe_exec}\n\
          Restart=on-failure\n\
          RestartSec=2\n\
          NoNewPrivileges=yes\n\
@@ -39,6 +97,7 @@ pub fn daemon_unit(brand: &Brand, exec: &str) -> String {
 /// `systemd --user` unit for the tray (`graphical-session.target`).
 #[must_use]
 pub fn tray_unit(brand: &Brand, exec: &str) -> String {
+    let safe_exec = escape_systemd_exec(exec).unwrap_or_else(|_| exec.to_string());
     format!(
         "[Unit]\n\
          Description={name} tray\n\
@@ -48,7 +107,7 @@ pub fn tray_unit(brand: &Brand, exec: &str) -> String {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={exec}\n\
+         ExecStart={safe_exec}\n\
          Restart=on-failure\n\
          RestartSec=2\n\
          \n\
@@ -62,12 +121,13 @@ pub fn tray_unit(brand: &Brand, exec: &str) -> String {
 /// `.desktop` entry registering `x-scheme-handler/<scheme>` (`Exec=<cli> open-url %u`).
 #[must_use]
 pub fn url_handler_entry(brand: &Brand, scheme: &str, cli_exec: &str) -> String {
+    let safe_exec = escape_desktop_exec(cli_exec).unwrap_or_else(|_| cli_exec.to_string());
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name={name}\n\
          Comment=Open {name} share links\n\
-         Exec={cli_exec} open-url %u\n\
+         Exec={safe_exec} open-url %u\n\
          Icon={slug}-idle-symbolic\n\
          Terminal=false\n\
          NoDisplay=true\n\
@@ -190,14 +250,16 @@ impl Lifecycle for SystemdLifecycle {
         }
         let [daemon, tray] = self.units();
         if enabled {
+            let daemon_exec = escape_systemd_exec(&self.exec(self.brand.bin_daemon))?;
+            let tray_exec = escape_systemd_exec(&self.exec(self.brand.bin_tray))?;
             let dir = self.unit_dir();
             write_user_file(
                 &dir.join(&daemon),
-                daemon_unit(&self.brand, &self.exec(self.brand.bin_daemon)).as_bytes(),
+                daemon_unit(&self.brand, &daemon_exec).as_bytes(),
             )?;
             write_user_file(
                 &dir.join(&tray),
-                tray_unit(&self.brand, &self.exec(self.brand.bin_tray)).as_bytes(),
+                tray_unit(&self.brand, &tray_exec).as_bytes(),
             )?;
             self.systemctl(&["daemon-reload"]).await?;
             self.systemctl(&["enable", "--now", &daemon, &tray]).await?;
@@ -215,7 +277,9 @@ impl Lifecycle for SystemdLifecycle {
             )));
         }
         let file = self.desktop_file();
-        let entry = url_handler_entry(&self.brand, scheme, &self.exec(self.brand.bin_cli));
+        let raw_cli = self.exec(self.brand.bin_cli);
+        let _ = escape_desktop_exec(&raw_cli)?;
+        let entry = url_handler_entry(&self.brand, scheme, &raw_cli);
         write_user_file(&file, entry.as_bytes())?;
         if self.runner.find("xdg-mime").is_some() {
             let name = file
@@ -380,5 +444,22 @@ mod tests {
         );
         assert!(lc.set_autostart(true).await.is_err());
         assert!(!lc.survives_logout().await);
+    }
+
+    #[test]
+    fn exec_escaping_handles_spaces_percents_quotes_and_rejects_control_chars() {
+        assert_eq!(escape_systemd_exec("/usr/bin/agentchatd").unwrap(), "/usr/bin/agentchatd");
+        assert_eq!(
+            escape_systemd_exec("/opt/My Dir/100%/agentchatd").unwrap(),
+            "\"/opt/My Dir/100%%/agentchatd\""
+        );
+        assert_eq!(
+            escape_desktop_exec("/opt/My Dir/100%/$bin/agentchat").unwrap(),
+            "\"/opt/My Dir/100%%/\\$bin/agentchat\""
+        );
+        assert!(escape_systemd_exec("/tmp/bad\nExecStart=/bin/sh").is_err());
+        assert!(escape_desktop_exec("/tmp/bad\nExec=/bin/sh").is_err());
+        let entry = url_handler_entry(&Brand::CURRENT, "agentchat", "/opt/My Dir/agentchat");
+        assert!(entry.contains("Exec=\"/opt/My Dir/agentchat\" open-url %u"));
     }
 }

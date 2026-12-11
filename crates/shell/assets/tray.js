@@ -25,6 +25,8 @@ function takeToken() {
 const authToken = takeToken();
 let currentTray = null;
 let openReplyHold = null;
+const replyDrafts = new Map();
+let countdownTimer = null;
 
 function authHeaders(extra = {}) {
   const headers = { ...extra };
@@ -33,11 +35,46 @@ function authHeaders(extra = {}) {
 }
 
 async function dispatchIntent(intent) {
-  await fetch('/v1/dispatch', {
-    method: 'POST',
-    headers: authHeaders({ 'content-type': 'application/json' }),
-    body: JSON.stringify({ intent }),
-  });
+  try {
+    const res = await fetch('/v1/dispatch', {
+      method: 'POST',
+      headers: authHeaders({ 'content-type': 'application/json' }),
+      body: JSON.stringify({ intent }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function updateCountdowns() {
+  const bars = document.querySelectorAll('.req-countdown[data-deadline-ms]');
+  let active = 0;
+  const now = Date.now();
+  for (const bar of bars) {
+    const deadline = Number(bar.dataset.deadlineMs || 0);
+    const left = Math.max(0, deadline - now);
+    if (left <= 0) {
+      bar.hidden = true;
+    } else {
+      bar.hidden = false;
+      const fill = bar.firstElementChild;
+      if (fill) {
+        fill.style.width = `${Math.min(100, (left / 25000) * 100)}%`;
+      }
+      active += 1;
+    }
+  }
+  if (active === 0 && countdownTimer !== null) {
+    window.clearInterval(countdownTimer);
+    countdownTimer = null;
+  }
+}
+
+function ensureCountdownTimer() {
+  if (countdownTimer === null) {
+    countdownTimer = window.setInterval(updateCountdowns, 250);
+  }
 }
 
 function findChoice(card, predicate) {
@@ -106,12 +143,40 @@ function renderWaiting(view) {
   const countEl = document.getElementById('tray-count');
   const waiting = view.waiting || [];
 
+  // Preserve in-progress reply text, focus, and cursor selection across snapshot re-renders.
+  let savedSelection = null;
+  const activeEl = document.activeElement;
+  if (
+    openReplyHold &&
+    activeEl &&
+    activeEl.classList &&
+    activeEl.classList.contains('reply-input')
+  ) {
+    replyDrafts.set(openReplyHold, activeEl.value);
+    savedSelection = {
+      hold: openReplyHold,
+      start: activeEl.selectionStart,
+      end: activeEl.selectionEnd,
+    };
+  }
+  const liveHolds = new Set(waiting.map((c) => c.hold));
+  for (const hold of Array.from(replyDrafts.keys())) {
+    if (!liveHolds.has(hold)) {
+      replyDrafts.delete(hold);
+    }
+  }
+  if (openReplyHold && !liveHolds.has(openReplyHold)) {
+    openReplyHold = null;
+  }
+
   countEl.textContent =
-    waiting.length > 0
-      ? `${waiting.length} waiting`
-      : view.paused
-        ? 'Paused'
-        : 'All clear';
+    view.tone === 'offline'
+      ? 'Offline'
+      : waiting.length > 0
+        ? `${waiting.length} waiting`
+        : view.paused
+          ? 'Paused'
+          : 'All clear';
 
   waitingEl.replaceChildren();
   if (waiting.length === 0) {
@@ -119,9 +184,11 @@ function renderWaiting(view) {
     empty.className = 'tray-empty';
     empty.textContent = view.headline || 'Nothing needs you right now.';
     waitingEl.append(empty);
+    updateCountdowns();
     return;
   }
 
+  let hasLiveCountdown = false;
   for (const card of waiting) {
     const article = document.createElement('article');
     article.className = 'req-card';
@@ -155,14 +222,17 @@ function renderWaiting(view) {
         article.append(summary);
       }
       if (action.wait_deadline_ms) {
-        const left = Math.max(0, Number(action.wait_deadline_ms) - Date.now());
+        const deadlineMs = Number(action.wait_deadline_ms);
+        const left = Math.max(0, deadlineMs - Date.now());
         if (left > 0) {
           const bar = document.createElement('div');
           bar.className = 'req-countdown';
+          bar.dataset.deadlineMs = String(deadlineMs);
           const fill = document.createElement('span');
           fill.style.width = `${Math.min(100, (left / 25000) * 100)}%`;
           bar.append(fill);
           article.append(bar);
+          hasLiveCountdown = true;
         }
       }
     }
@@ -200,7 +270,11 @@ function renderWaiting(view) {
     const severe = isSevereCard(card);
     const actionChoices = card.action_request
       ? (card.choices || []).filter(
-          (c) => c.style !== 'danger' && c.style !== 'subtle' && c.label !== 'Reply',
+          (c) =>
+            c.style !== 'danger' &&
+            c.label !== 'Reply' &&
+            c.label !== 'Decline' &&
+            c.label !== 'Mute this sender',
         )
       : [];
     for (const choice of actionChoices) {
@@ -245,7 +319,7 @@ function renderWaiting(view) {
       actions.append(reviewBtn);
     }
 
-    if (card.intent === 'ask') {
+    if (card.intent === 'ask' && !card.action_request) {
       const replyBtn = document.createElement('button');
       replyBtn.type = 'button';
       replyBtn.className = 'tray-btn';
@@ -271,13 +345,16 @@ function renderWaiting(view) {
 
     article.append(actions);
 
-    if (openReplyHold === card.hold) {
+    if (openReplyHold === card.hold && !card.action_request) {
       const replyBox = document.createElement('div');
       replyBox.className = 'reply-box';
       const input = document.createElement('textarea');
       input.className = 'reply-input';
       input.placeholder = 'Write a short answer for your teammate...';
-      input.value = card.draft || '';
+      input.value = replyDrafts.has(card.hold) ? replyDrafts.get(card.hold) : card.draft || '';
+      input.addEventListener('input', () => {
+        replyDrafts.set(card.hold, input.value);
+      });
 
       const row = document.createElement('div');
       row.className = 'reply-actions';
@@ -286,6 +363,7 @@ function renderWaiting(view) {
       cancelBtn.className = 'tray-btn';
       cancelBtn.textContent = 'Cancel';
       cancelBtn.addEventListener('click', () => {
+        replyDrafts.delete(card.hold);
         openReplyHold = null;
         if (currentTray) renderWaiting(currentTray);
       });
@@ -293,23 +371,47 @@ function renderWaiting(view) {
       sendBtn.type = 'button';
       sendBtn.className = 'tray-btn primary';
       sendBtn.textContent = 'Send reply';
-      sendBtn.addEventListener('click', () => {
+      sendBtn.addEventListener('click', async () => {
         const text = input.value.trim();
         if (!text) return;
-        openReplyHold = null;
-        void dispatchIntent({
+        sendBtn.disabled = true;
+        const ok = await dispatchIntent({
           intent: 'decide',
           hold: card.hold,
           decision: 'send_edited_reply',
           edited_reply: text,
         });
+        if (ok) {
+          replyDrafts.delete(card.hold);
+          openReplyHold = null;
+          if (currentTray) renderWaiting(currentTray);
+        } else {
+          sendBtn.disabled = false;
+        }
       });
       row.append(cancelBtn, sendBtn);
       replyBox.append(input, row);
       article.append(replyBox);
+
+      if (savedSelection && savedSelection.hold === card.hold) {
+        window.queueMicrotask(() => {
+          input.focus();
+          if (
+            typeof savedSelection.start === 'number' &&
+            typeof savedSelection.end === 'number'
+          ) {
+            input.setSelectionRange(savedSelection.start, savedSelection.end);
+          }
+        });
+      }
     }
 
     waitingEl.append(article);
+  }
+  if (hasLiveCountdown) {
+    ensureCountdownTimer();
+  } else {
+    updateCountdowns();
   }
 }
 
@@ -446,14 +548,14 @@ function renderTray(snapshot) {
 function renderBlockedCount(snapshot) {
   if (!snapshot || snapshot.screen !== 'activity') return;
   const items = snapshot.state.items || [];
-  const blocked = items.filter((i) => /block/i.test(i.summary || '')).length;
+  const redacted = items.reduce((sum, i) => sum + Math.max(0, Number(i.redactions || 0)), 0);
   const row = document.getElementById('tray-blocked-row');
   const label = document.getElementById('tray-blocked-label');
-  if (blocked > 0) {
+  if (redacted > 0) {
     label.textContent =
-      blocked === 1
-        ? '1 unsafe request blocked today'
-        : `${blocked} unsafe requests blocked today`;
+      redacted === 1
+        ? '1 sensitive item redacted in recent activity'
+        : `${redacted} sensitive items redacted in recent activity`;
     row.hidden = false;
   } else {
     row.hidden = true;

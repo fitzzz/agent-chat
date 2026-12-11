@@ -120,6 +120,8 @@ struct HttpDoor {
     client: Option<reqwest::Client>,
 }
 
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 impl HttpDoor {
     #[allow(
         deprecated,
@@ -129,6 +131,7 @@ impl HttpDoor {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(timeout_ms))
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
             .ok();
@@ -161,7 +164,7 @@ impl Door for HttpDoor {
                 .json(params.get("body").unwrap_or(&Value::Null)),
             other => return Err(DoorError::Unreachable(format!("verb `{other}`"))),
         };
-        let resp = req.send().await.map_err(|e| {
+        let mut resp = req.send().await.map_err(|e| {
             if e.is_timeout() {
                 DoorError::Timeout
             } else {
@@ -169,13 +172,28 @@ impl Door for HttpDoor {
             }
         })?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| {
+        if status.is_redirection() {
+            return Err(DoorError::Drift(format!(
+                "refusing HTTP redirect ({}) outside loopback boundary",
+                status.as_u16()
+            )));
+        }
+        let mut raw = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
             if e.is_timeout() {
                 DoorError::Timeout
             } else {
                 DoorError::Drift(e.to_string())
             }
-        })?;
+        })? {
+            if raw.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                return Err(DoorError::Drift(
+                    "HTTP response exceeded size limit".to_string(),
+                ));
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&raw);
         if !status.is_success() {
             return Err(DoorError::Rejected {
                 code: i64::from(status.as_u16()),
@@ -268,13 +286,20 @@ fn parse_v2_active_statuses(val: Value) -> Result<Map<String, Value>, ConnectorE
     match val {
         Value::Array(arr) => normalize_list(&arr),
         Value::Object(obj) => {
-            if obj.len() == 1
-                && let Some(arr) = obj
-                    .get("sessions")
-                    .or_else(|| obj.get("active"))
-                    .and_then(Value::as_array)
-            {
+            if let Some(wrapped) = obj.get("sessions").or_else(|| obj.get("active")) {
+                let Some(arr) = wrapped.as_array() else {
+                    return Err(ConnectorError::Drift(
+                        "/api/session/active wrapper field is not an array".to_string(),
+                    ));
+                };
                 return normalize_list(arr);
+            }
+            // ID-indexed map: every entry must be a status object; reject metadata/wrapper shapes
+            // so a blocked session is never misread as absent (`Idle`).
+            if obj.values().any(|v| !v.is_object()) {
+                return Err(ConnectorError::Drift(
+                    "/api/session/active map contains non-object entry".to_string(),
+                ));
             }
             Ok(obj)
         }

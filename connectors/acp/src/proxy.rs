@@ -3,7 +3,7 @@
 //! tracks sessions and turn state, and — when a session is idle — produces ONE doorbell
 //! `session/prompt` line to inject toward the agent, whose response it then swallows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use agent_client_protocol::v1::schema::{AGENT_METHOD_NAMES, ContentBlock, PromptRequest};
 use agentchat_connector_api::SessionState;
@@ -15,7 +15,7 @@ const INJECT_PREFIX: &str = "agentchat-doorbell-";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TapState {
-    prompting: bool,
+    active_prompts: usize,
     pending_permissions: u32,
 }
 
@@ -24,6 +24,7 @@ struct TapState {
 pub struct ProxyTap {
     sessions: BTreeMap<String, TapState>,
     new_requests: Vec<String>,
+    client_requests: BTreeSet<String>,
     prompt_requests: BTreeMap<String, String>,
     permission_requests: BTreeMap<String, String>,
     injected: BTreeMap<String, String>,
@@ -47,12 +48,15 @@ impl ProxyTap {
         };
         let method = msg.get("method").and_then(Value::as_str);
         match (method, id_key(&msg)) {
-            (Some(m), Some(id)) if m == AGENT_METHOD_NAMES.session_new => {
-                self.new_requests.push(id)
-            }
-            (Some(m), Some(id)) if m == AGENT_METHOD_NAMES.session_prompt => {
-                if let Some(sid) = msg.pointer("/params/sessionId").and_then(Value::as_str) {
-                    self.sessions.entry(sid.to_string()).or_default().prompting = true;
+            (Some(m), Some(id)) => {
+                self.client_requests.insert(id.clone());
+                if m == AGENT_METHOD_NAMES.session_new {
+                    self.new_requests.push(id);
+                } else if m == AGENT_METHOD_NAMES.session_prompt
+                    && let Some(sid) = msg.pointer("/params/sessionId").and_then(Value::as_str)
+                {
+                    let st = self.sessions.entry(sid.to_string()).or_default();
+                    st.active_prompts = st.active_prompts.saturating_add(1);
                     self.prompt_requests.insert(id, sid.to_string());
                 }
             }
@@ -87,20 +91,24 @@ impl ProxyTap {
                 true
             }
             (None, Some(id)) => {
-                if let Some(pos) = self.new_requests.iter().position(|r| r == &id) {
-                    self.new_requests.remove(pos);
-                    if let Some(sid) = msg.pointer("/result/sessionId").and_then(Value::as_str) {
-                        self.sessions.entry(sid.to_string()).or_default();
+                if self.client_requests.remove(&id) {
+                    if let Some(pos) = self.new_requests.iter().position(|r| r == &id) {
+                        self.new_requests.remove(pos);
+                        if let Some(sid) = msg.pointer("/result/sessionId").and_then(Value::as_str)
+                        {
+                            self.sessions.entry(sid.to_string()).or_default();
+                        }
                     }
-                }
-                if let Some(sid) = self.prompt_requests.remove(&id)
-                    && let Some(st) = self.sessions.get_mut(&sid)
-                {
-                    st.prompting = false;
+                    if let Some(sid) = self.prompt_requests.remove(&id)
+                        && let Some(st) = self.sessions.get_mut(&sid)
+                    {
+                        st.active_prompts = st.active_prompts.saturating_sub(1);
+                    }
+                    return true;
                 }
                 if let Some(sid) = self.injected.remove(&id) {
                     if let Some(st) = self.sessions.get_mut(&sid) {
-                        st.prompting = false;
+                        st.active_prompts = st.active_prompts.saturating_sub(1);
                     }
                     return false;
                 }
@@ -120,7 +128,7 @@ impl ProxyTap {
         self.sessions.get(session).map(|st| {
             if st.pending_permissions > 0 {
                 SessionState::Blocked
-            } else if st.prompting {
+            } else if st.active_prompts > 0 {
                 SessionState::Busy
             } else {
                 SessionState::Idle
@@ -129,12 +137,21 @@ impl ProxyTap {
     }
 
     /// Builds the doorbell prompt line to inject toward the agent — only for an idle session.
+    /// Ensures the injected request ID is strictly disjoint from any in-flight editor request ID.
     pub fn doorbell_line(&mut self, session: &str, doorbell: &Doorbell) -> Option<String> {
         if self.state(session) != Some(SessionState::Idle) {
             return None;
         }
-        self.counter += 1;
-        let id = format!("{INJECT_PREFIX}{}", self.counter);
+        let (id, key) = loop {
+            self.counter = self.counter.wrapping_add(1);
+            let candidate = format!("{INJECT_PREFIX}{}", self.counter);
+            let candidate_key = Value::String(candidate.clone()).to_string();
+            if !self.client_requests.contains(&candidate_key)
+                && !self.injected.contains_key(&candidate_key)
+            {
+                break (candidate, candidate_key);
+            }
+        };
         let req = PromptRequest::new(
             session.to_string(),
             vec![ContentBlock::from(doorbell.render())],
@@ -146,10 +163,9 @@ impl ProxyTap {
             "params": serde_json::to_value(req).ok()?,
         })
         .to_string();
-        self.injected
-            .insert(Value::String(id).to_string(), session.to_string());
+        self.injected.insert(key, session.to_string());
         if let Some(st) = self.sessions.get_mut(session) {
-            st.prompting = true;
+            st.active_prompts = st.active_prompts.saturating_add(1);
         }
         Some(line)
     }

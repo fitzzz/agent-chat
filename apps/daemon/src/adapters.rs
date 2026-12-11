@@ -1,17 +1,15 @@
 //! Small concrete adapters only the composition root needs: wall clock, OS entropy, the scrubbed
 //! process spawner for connectors, and the "no side-helper model configured" worker runtime.
 
-use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
 
 use agentchat_connector_api::{ConnectorError, SpawnOutput, SpawnPort, SpawnRequest};
+use agentchat_connector_host::spawn::ScrubbedSpawner as HostScrubbedSpawner;
 use agentchat_ports::{
     AnswerError, Clock, Entropy, RepoReader, WorkerJob, WorkerOutput, WorkerRuntime,
 };
 use agentchat_protocol::Timestamp;
 use async_trait::async_trait;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::platform_select;
 
@@ -58,104 +56,21 @@ pub const BASE_ENV: &[&str] = &[
     "TMP",
 ];
 
-/// Connector `SpawnPort`: no shell, cleared environment (allowlist only), optional stdin,
-/// bounded output, hard timeout, killed on drop.
+/// Connector `SpawnPort`: delegates to `agentchat_connector_host::spawn::ScrubbedSpawner`
+/// (enforcing `--force` argv refusal, secret-name scrubbing on both `env_allowlist` and `extra_env`,
+/// bounded output, and hard timeouts) while extending the allowlist with non-secret `BASE_ENV`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScrubbedSpawner;
 
-/// Largest stderr excerpt kept from a spawned helper.
-pub const STDERR_CAP: usize = 64 * 1024;
-
-/// Reads `reader` to EOF, keeping at most `cap` bytes.
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>, cap: usize) -> Vec<u8> {
-    let Some(mut reader) = reader else {
-        return Vec::new();
-    };
-    let mut kept = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let room = cap.saturating_sub(kept.len());
-                kept.extend_from_slice(&buf[..n.min(room)]);
-            }
-        }
-    }
-    kept
-}
-
 #[async_trait]
 impl SpawnPort for ScrubbedSpawner {
-    async fn run(&self, request: SpawnRequest) -> Result<SpawnOutput, ConnectorError> {
-        let mut cmd = tokio::process::Command::new(&request.program);
-        cmd.args(&request.args)
-            .env_clear()
-            .stdin(if request.stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for name in BASE_ENV
-            .iter()
-            .copied()
-            .chain(request.env_allowlist.iter().map(String::as_str))
-        {
-            if let Ok(value) = std::env::var(name) {
-                cmd.env(name, value);
+    async fn run(&self, mut request: SpawnRequest) -> Result<SpawnOutput, ConnectorError> {
+        for base in BASE_ENV {
+            if !request.env_allowlist.iter().any(|n| n == base) {
+                request.env_allowlist.push((*base).to_string());
             }
         }
-        for (k, v) in &request.extra_env {
-            cmd.env(k, v);
-        }
-        if let Some(cwd) = &request.cwd {
-            cmd.current_dir(cwd);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| ConnectorError::Io(format!("spawn {}: {e}", request.program.display())))?;
-        let stdin_pipe = child.stdin.take();
-        let stdin_input = request.stdin;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let max = request.max_stdout_bytes;
-        let collect = async {
-            let write_stdin = async move {
-                if let (Some(input), Some(mut stdin)) = (stdin_input, stdin_pipe) {
-                    let _ = stdin.write_all(&input).await;
-                    let _ = stdin.shutdown().await;
-                }
-            };
-            // Write stdin and drain both output pipes concurrently inside the timeout so large
-            // inputs or stalled children can never deadlock or bypass `timeout_ms`.
-            let ((), out, err) = tokio::join!(
-                write_stdin,
-                read_capped(stdout, max),
-                read_capped(stderr, STDERR_CAP)
-            );
-            let status = child.wait().await;
-            (out, err, status)
-        };
-        match tokio::time::timeout(Duration::from_millis(request.timeout_ms), collect).await {
-            Ok((out, err, status)) => {
-                let status = status.map_err(|e| ConnectorError::Io(e.to_string()))?;
-                Ok(SpawnOutput {
-                    exit_code: status.code().unwrap_or(-1),
-                    stdout: out,
-                    stderr: err,
-                    timed_out: false,
-                })
-            }
-            Err(_) => Ok(SpawnOutput {
-                exit_code: -1,
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-                timed_out: true,
-            }),
-        }
+        HostScrubbedSpawner.run(request).await
     }
 }
 
@@ -188,6 +103,7 @@ impl WorkerRuntime for UnconfiguredRuntime {
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Write as _};
+    use std::time::Duration;
 
     use super::*;
 
@@ -285,6 +201,11 @@ mod tests {
             echoed_text.contains("STDIN:hello:END"),
             "stdin was not delivered: {echoed_text}"
         );
+
+        // CM-54: daemon ScrubbedSpawner must refuse `--force` and scrub secret-named env vars.
+        let mut forced = child_request("env_and_flood");
+        forced.args.push("--force".into());
+        assert!(ScrubbedSpawner.run(forced).await.is_err());
     }
 
     #[tokio::test]

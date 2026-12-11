@@ -10,7 +10,8 @@
 //! JSON). Codex rejects `permissionDecision: "allow"` / `"ask"` and `updatedInput`, so allow is
 //! the empty object and every deny carries a non-empty reason.
 
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
 
 use agentchat_policy::confine::{
     ConfineCapability, ConfinePhase, ConfineScope, ConfineVerdict, HarnessKind, ReadScope,
@@ -19,6 +20,9 @@ use agentchat_policy::confine::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+/// Maximum bytes read from a single confine marker file (64 KiB).
+const MAX_MARKER_BYTES: u64 = 64 * 1024;
 
 /// Deny reason when a live peer turn is active but the daemon is unreachable.
 pub const DAEMON_UNREACHABLE_REASON: &str =
@@ -177,24 +181,54 @@ fn hook_cwd(payload: &Value) -> Option<PathBuf> {
     payload
         .get("cwd")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
 }
 
-/// Lexical workspace check used only when the daemon is down (no `RepoReader` available).
-fn lexically_inside(raw: &str, roots: &[PathBuf]) -> bool {
-    if is_self_protected_path(raw) || raw.contains("..") || raw.starts_with('~') {
-        return false;
+/// Resolves an absolute path by canonicalizing it directly when it exists, or canonicalizing its
+/// nearest existing ancestor and appending normalized tail components (rejecting `..` or dangling
+/// symlinks in the tail).
+fn resolve_canonical_abs(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
     }
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        roots.iter().any(|r| under(p, r))
-    } else {
-        true
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut cur = path;
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cur) {
+            // A symlink whose target failed to canonicalize is dangling or a loop: fail closed.
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            let mut resolved = std::fs::canonicalize(cur).ok()?;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Some(resolved);
+        }
+        let parent = cur.parent()?;
+        if parent == cur {
+            return None;
+        }
+        let name = cur.file_name()?;
+        // Reject parent-dir traversals in non-existent tails.
+        let mut comp_iter = Path::new(name).components();
+        match (comp_iter.next(), comp_iter.next()) {
+            (Some(Component::Normal(s)), None) => tail.push(s.to_os_string()),
+            _ => return None,
+        }
+        cur = parent;
     }
 }
 
-fn canonical_or_raw(raw: &str) -> Option<String> {
+/// Resolves a raw tool path against `cwd`, rejecting shell expansions, NUL bytes, unresolved
+/// relative paths, parent-dir escapes, and symlink escapes.
+fn resolve_tool_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.contains('\0')
@@ -205,28 +239,145 @@ fn canonical_or_raw(raw: &str) -> Option<String> {
         return None;
     }
     let p = Path::new(trimmed);
-    match p.canonicalize() {
-        Ok(c) => Some(c.to_string_lossy().into_owned()),
-        Err(_) => (!trimmed.contains("..")).then(|| trimmed.to_string()),
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        let base = cwd?;
+        base.join(p)
+    };
+    // Reject any `..` components if canonicalize cannot resolve the existing target.
+    if std::fs::canonicalize(&candidate).is_ok() {
+        return std::fs::canonicalize(&candidate).ok();
     }
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    resolve_canonical_abs(&candidate)
 }
 
-fn offline_read_allowed(raw: &str, roots: &[PathBuf], restrict_to_workspace: bool) -> bool {
-    if let Some(canon) = canonical_or_raw(raw)
-        && is_harness_spill_read_path(&canon)
-    {
+fn canonical_roots(marker: &MarkerFile) -> Vec<PathBuf> {
+    [marker.repo_root.as_deref(), marker.cwd.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| resolve_canonical_abs(Path::new(raw)))
+        .collect()
+}
+
+/// Offline workspace check used only when the daemon is down (no `RepoReader` available).
+fn resolved_inside(raw: &str, cwd: Option<&Path>, roots: &[PathBuf]) -> bool {
+    if is_self_protected_path(raw) {
+        return false;
+    }
+    let Some(resolved) = resolve_tool_path(raw, cwd) else {
+        return false;
+    };
+    let resolved_str = resolved.to_string_lossy();
+    if is_self_protected_path(&resolved_str) {
+        return false;
+    }
+    roots.iter().any(|r| under(&resolved, r))
+}
+
+fn offline_read_allowed(
+    raw: &str,
+    cwd: Option<&Path>,
+    roots: &[PathBuf],
+    restrict_to_workspace: bool,
+) -> bool {
+    let Some(resolved) = resolve_tool_path(raw, cwd) else {
+        return false;
+    };
+    let resolved_str = resolved.to_string_lossy();
+    if is_harness_spill_read_path(&resolved_str) {
         return true;
     }
-    if lexically_inside(raw, roots) {
+    if !is_self_protected_path(raw)
+        && !is_self_protected_path(&resolved_str)
+        && roots.iter().any(|r| under(&resolved, r))
+    {
         return true;
     }
     if restrict_to_workspace {
         return false;
     }
-    let Some(canon) = canonical_or_raw(raw) else {
-        return false;
+    !is_self_protected_path(raw)
+        && !is_self_protected_path(&resolved_str)
+        && !is_external_read_protected_path(raw)
+        && !is_external_read_protected_path(&resolved_str)
+}
+
+enum MarkerReadOutcome {
+    Parsed(MarkerFile),
+    Vanished,
+    CorruptOrUnreadable,
+}
+
+fn read_marker_file(path: &Path) -> MarkerReadOutcome {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return MarkerReadOutcome::Vanished,
+        Err(_) => return MarkerReadOutcome::CorruptOrUnreadable,
     };
-    !is_external_read_protected_path(raw) && !is_external_read_protected_path(&canon)
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > MAX_MARKER_BYTES
+    {
+        return MarkerReadOutcome::CorruptOrUnreadable;
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return MarkerReadOutcome::Vanished,
+        Err(_) => return MarkerReadOutcome::CorruptOrUnreadable,
+    };
+    let mut raw = Vec::new();
+    if file
+        .take(MAX_MARKER_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return MarkerReadOutcome::CorruptOrUnreadable;
+    }
+    if raw.len() as u64 > MAX_MARKER_BYTES {
+        return MarkerReadOutcome::CorruptOrUnreadable;
+    }
+    match serde_json::from_slice::<MarkerFile>(&raw) {
+        Ok(marker) => MarkerReadOutcome::Parsed(marker),
+        Err(_) => MarkerReadOutcome::CorruptOrUnreadable,
+    }
+}
+
+enum DirScan {
+    Missing,
+    Entries(Vec<PathBuf>),
+    Unreadable,
+}
+
+fn list_marker_json_files(dir: &Path) -> DirScan {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DirScan::Missing,
+        Err(_) => return DirScan::Unreadable,
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return DirScan::Unreadable;
+    }
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DirScan::Missing,
+        Err(_) => return DirScan::Unreadable,
+    };
+    let mut out = Vec::new();
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            return DirScan::Unreadable;
+        };
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            out.push(path);
+        }
+    }
+    DirScan::Entries(out)
 }
 
 /// Fail-closed check against `<runtime>/confine/*.json` markers when `agentchatd` is
@@ -240,31 +391,27 @@ pub fn marker_denies(
     payload: &Value,
     now_ms: u64,
 ) -> Option<&'static str> {
-    let cwd = hook_cwd(payload);
+    let raw_cwd = hook_cwd(payload);
+    let cwd = raw_cwd
+        .as_deref()
+        .and_then(resolve_canonical_abs)
+        .or(raw_cwd);
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
+        let paths = match list_marker_json_files(dir) {
+            DirScan::Missing => continue,
+            DirScan::Unreadable => return Some(DAEMON_UNREACHABLE_REASON),
+            DirScan::Entries(p) => p,
         };
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(raw) = std::fs::read(&path) else {
-                continue;
-            };
-            let Ok(marker) = serde_json::from_slice::<MarkerFile>(&raw) else {
-                // Unreadable marker: fail closed for anything but plain reads.
-                return Some(DAEMON_UNREACHABLE_REASON);
+        for path in paths {
+            let marker = match read_marker_file(&path) {
+                MarkerReadOutcome::Parsed(m) => m,
+                MarkerReadOutcome::Vanished => continue,
+                MarkerReadOutcome::CorruptOrUnreadable => return Some(DAEMON_UNREACHABLE_REASON),
             };
             if marker.expires_at <= now_ms {
                 continue;
             }
-            let roots: Vec<PathBuf> = [marker.repo_root.as_deref(), marker.cwd.as_deref()]
-                .into_iter()
-                .flatten()
-                .map(PathBuf::from)
-                .collect();
+            let roots = canonical_roots(&marker);
             let covers = roots.is_empty()
                 || cwd
                     .as_ref()
@@ -272,6 +419,11 @@ pub fn marker_denies(
             if !covers {
                 continue;
             }
+            let effective_roots: Vec<PathBuf> = if roots.is_empty() {
+                cwd.iter().cloned().collect()
+            } else {
+                roots
+            };
             let read_scope = if marker.restrict_reads_to_workspace {
                 ReadScope::WorkspaceOnly
             } else {
@@ -283,11 +435,11 @@ pub fn marker_denies(
             let path_ok = if is_read {
                 tool_paths(tool_input)
                     .iter()
-                    .all(|p| offline_read_allowed(p, &roots, restrict_reads))
+                    .all(|p| offline_read_allowed(p, cwd.as_deref(), &effective_roots, restrict_reads))
             } else {
                 tool_paths(tool_input)
                     .iter()
-                    .all(|p| lexically_inside(p, &roots))
+                    .all(|p| resolved_inside(p, cwd.as_deref(), &effective_roots))
             };
             let verdict = evaluate_tool_with_scope(
                 ConfineScope {
@@ -318,31 +470,26 @@ pub fn malformed_stdin_denies(
     cwd: Option<&Path>,
     now_ms: u64,
 ) -> Option<&'static str> {
+    let resolved_cwd = cwd.and_then(resolve_canonical_abs);
+    let effective_cwd = resolved_cwd.as_deref().or(cwd);
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
+        let paths = match list_marker_json_files(dir) {
+            DirScan::Missing => continue,
+            DirScan::Unreadable => return Some(MALFORMED_PAYLOAD_REASON),
+            DirScan::Entries(p) => p,
         };
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(raw) = std::fs::read(&path) else {
-                continue;
-            };
-            let Ok(marker) = serde_json::from_slice::<MarkerFile>(&raw) else {
-                return Some(MALFORMED_PAYLOAD_REASON);
+        for path in paths {
+            let marker = match read_marker_file(&path) {
+                MarkerReadOutcome::Parsed(m) => m,
+                MarkerReadOutcome::Vanished => continue,
+                MarkerReadOutcome::CorruptOrUnreadable => return Some(MALFORMED_PAYLOAD_REASON),
             };
             if marker.expires_at <= now_ms {
                 continue;
             }
-            let roots: Vec<PathBuf> = [marker.repo_root.as_deref(), marker.cwd.as_deref()]
-                .into_iter()
-                .flatten()
-                .map(PathBuf::from)
-                .collect();
+            let roots = canonical_roots(&marker);
             let covers = roots.is_empty()
-                || cwd.is_none_or(|c| roots.iter().any(|r| under(c, r) || under(r, c)));
+                || effective_cwd.is_none_or(|c| roots.iter().any(|r| under(c, r) || under(r, c)));
             if covers {
                 return Some(MALFORMED_PAYLOAD_REASON);
             }
@@ -537,5 +684,82 @@ mod tests {
             Some(DAEMON_UNREACHABLE_REASON)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_markers_block_symlink_escapes_and_oversized_or_non_regular_markers() {
+        let base = std::env::temp_dir().join(format!(
+            "agentchat-hookwire-sec-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let marker_dir = base.join("confine");
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&marker_dir).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+        std::fs::write(
+            marker_dir.join("turn.json"),
+            json!({
+                "endpoint": "ep",
+                "harness": "claude",
+                "phase": "answering",
+                "capability": "workspace_actions",
+                "restrict_reads_to_workspace": true,
+                "repo_root": repo.to_string_lossy(),
+                "cwd": repo.to_string_lossy(),
+                "expires_at": 5_000
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, repo.join("escape")).unwrap();
+            let inside_payload = json!({"cwd": repo.to_string_lossy()});
+            // Relative path through symlink to existing outside file -> blocked for Read and Write.
+            assert_eq!(
+                marker_denies(
+                    std::slice::from_ref(&marker_dir),
+                    "Read",
+                    &json!({"file_path": "escape/secret.txt"}),
+                    &inside_payload,
+                    1_000
+                ),
+                Some(DAEMON_UNREACHABLE_REASON)
+            );
+            assert_eq!(
+                marker_denies(
+                    std::slice::from_ref(&marker_dir),
+                    "Write",
+                    &json!({"file_path": "escape/new_file.txt"}),
+                    &inside_payload,
+                    1_000
+                ),
+                Some(DAEMON_UNREACHABLE_REASON)
+            );
+        }
+
+        // Oversized marker (> 64 KiB) fails closed.
+        std::fs::write(marker_dir.join("huge.json"), vec![b' '; 70 * 1024]).unwrap();
+        assert_eq!(
+            marker_denies(
+                std::slice::from_ref(&marker_dir),
+                "Read",
+                &json!({"file_path": "inside.txt"}),
+                &json!({"cwd": repo.to_string_lossy()}),
+                1_000
+            ),
+            Some(DAEMON_UNREACHABLE_REASON)
+        );
+        assert_eq!(
+            malformed_stdin_denies(std::slice::from_ref(&marker_dir), Some(&repo), 1_000),
+            Some(MALFORMED_PAYLOAD_REASON)
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

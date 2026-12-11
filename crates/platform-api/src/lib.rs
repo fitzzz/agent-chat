@@ -424,9 +424,15 @@ impl fmt::Debug for ShellPlatform {
 
 #[cfg(feature = "conformance")]
 pub mod conformance {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
+
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+    const CONFORMANCE_IPC_TIMEOUT: Duration = Duration::from_secs(10);
 
     #[derive(Clone, Debug)]
     pub struct Expectations {
@@ -469,28 +475,31 @@ pub mod conformance {
             ));
         }
 
-        // SecretStore round-trip
-        let key = "agentchat_conformance_probe";
+        // SecretStore round-trip with unique per-run key and guaranteed cleanup on every path.
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let key = format!("agentchat_conformance_probe_{}_{seq}", std::process::id());
         platform
             .secrets
-            .put(key, b"conformance-secret-value")
+            .put(&key, b"conformance-secret-value")
             .await
             .map_err(|e| format!("secrets.put failed: {e}"))?;
-        let got = platform
+        let get_res = platform
             .secrets
-            .get(key)
+            .get(&key)
             .await
-            .map_err(|e| format!("secrets.get failed: {e}"))?;
+            .map_err(|e| format!("secrets.get failed: {e}"));
+        let del_res = platform
+            .secrets
+            .delete(&key)
+            .await
+            .map_err(|e| format!("secrets.delete failed: {e}"));
+        let got = get_res?;
+        del_res?;
         if got.as_deref().map(Vec::as_slice) != Some(b"conformance-secret-value".as_slice()) {
             return Err("secrets.get did not return stored value".to_string());
         }
-        platform
-            .secrets
-            .delete(key)
-            .await
-            .map_err(|e| format!("secrets.delete failed: {e}"))?;
 
-        // LocalIpc bind/connect/echo round-trip
+        // LocalIpc bind/connect/echo round-trip (bounded timeout + fail-fast try_join!).
         let listener = platform
             .ipc
             .bind(&exp.ipc_endpoint)
@@ -547,9 +556,11 @@ pub mod conformance {
                 .map_err(|e| format!("server flush failed: {e}"))?;
             Ok::<(), String>(())
         };
-        let (s_res, c_res) = tokio::join!(server_fut, client_fut);
-        s_res?;
-        c_res?;
+        tokio::time::timeout(CONFORMANCE_IPC_TIMEOUT, async {
+            tokio::try_join!(server_fut, client_fut)
+        })
+        .await
+        .map_err(|_| "IPC conformance round-trip timed out".to_string())??;
 
         Ok(())
     }

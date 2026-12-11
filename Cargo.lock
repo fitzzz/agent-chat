@@ -741,6 +741,7 @@ dependencies = [
  "agentchat-policy",
  "agentchat-ports",
  "agentchat-protocol",
+ "agentchat-scanner",
  "agentchat-server-contract",
  "async-trait",
  "futures-core",

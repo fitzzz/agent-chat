@@ -42,6 +42,8 @@ pub const DB_FILE: &str = "agentchat.db";
 /// Mirrors `agentchat_platform_portable::ENDPOINT_FILE`: where OS-agnostic clients look up the
 /// endpoint this daemon listens on.
 pub const ENDPOINT_FILE: &str = "daemon.endpoint";
+/// Single-instance lock file under `state_dir` preventing concurrent daemon startup races.
+pub const LOCK_FILE: &str = "daemon.lock";
 
 /// Explicit allowlist of environment variable names whose exact values are fingerprinted by the
 /// Outbound DLP Scanner (never calls `std::env::vars()`).
@@ -354,12 +356,73 @@ pub async fn build_worker_runtime(
     }
 }
 
+/// Normalizes a server URL to `(scheme, host, effective_port, trimmed_path)` so credentials
+/// enrolled against one server origin are never silently replayed against a different `--server`
+/// override.
+fn normalize_server_identity(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lc = scheme.to_ascii_lowercase();
+    if scheme_lc != "http" && scheme_lc != "https" {
+        return None;
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{}", p.trim_end_matches('/'))),
+        None => (rest, String::new()),
+    };
+    let authority_lc = authority.to_ascii_lowercase();
+    let normalized_authority = match scheme_lc.as_str() {
+        "https" => authority_lc
+            .strip_suffix(":443")
+            .unwrap_or(&authority_lc)
+            .to_string(),
+        "http" => authority_lc
+            .strip_suffix(":80")
+            .unwrap_or(&authority_lc)
+            .to_string(),
+        _ => authority_lc,
+    };
+    Some(format!("{scheme_lc}://{normalized_authority}{path}"))
+}
+
+fn acquire_instance_lock(state_dir: &Path) -> Result<std::fs::File, String> {
+    platform_select::ensure_private_dir(state_dir)
+        .map_err(|e| format!("create {}: {e}", state_dir.display()))?;
+    let lock_path = state_dir.join(LOCK_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(format!(
+            "refusing symlinked or non-regular lock file {}",
+            lock_path.display()
+        ));
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "another agentchatd instance is already running for {}",
+            state_dir.display()
+        )),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(format!("lock {}: {e}", lock_path.display()))
+        }
+    }
+}
+
 /// Composed daemon parts plus resolved configuration defaults (saved server URL, local secrets).
 pub struct ComposedDaemon {
     pub parts: DaemonParts,
     pub direct_link: Option<Arc<IrohLink>>,
     pub configured_server_url: Option<String>,
     pub local_secrets: Vec<NamedSecret>,
+    _instance_lock: std::fs::File,
 }
 
 /// Builds every daemon part from the selected platform, loading saved server URL, bearer token,
@@ -375,8 +438,7 @@ pub async fn compose(
     let clock: Arc<dyn Clock> = Arc::new(OsClock);
     let entropy: Arc<dyn Entropy> = Arc::new(OsEntropy);
     let state_dir = platform.paths.state_dir();
-    platform_select::ensure_private_dir(&state_dir)
-        .map_err(|e| format!("create {}: {e}", state_dir.display()))?;
+    let instance_lock = acquire_instance_lock(&state_dir)?;
     let data_dir = platform.paths.data_dir();
     platform_select::ensure_private_dir(&data_dir)
         .map_err(|e| format!("create {}: {e}", data_dir.display()))?;
@@ -391,10 +453,8 @@ pub async fn compose(
     .await?;
     let audit_key = agentchat_crypto::DeviceSecret::from_bytes(device_secret).derive_audit_key();
     let db_path = data_dir.join(DB_FILE);
-    if !db_path.exists() {
-        platform_select::write_private_file(&db_path, &[])
-            .map_err(|e| format!("create {}: {e}", db_path.display()))?;
-    }
+    platform_select::create_private_file_if_missing(&db_path)
+        .map_err(|e| format!("create {}: {e}", db_path.display()))?;
     let store = SqliteStore::open_with_audit_key(&db_path, store_key, *audit_key)
         .map_err(|e| format!("open store: {e}"))?;
     platform_select::restrict_private_file(&db_path)
@@ -409,12 +469,19 @@ pub async fn compose(
         .and_then(|raw| String::from_utf8(raw.to_vec()).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let configured_server_url = server_url
+    let explicit_server_url = server_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or(saved_server_url);
+        .map(str::to_string);
+    let server_origin_changed = match (&explicit_server_url, &saved_server_url) {
+        (Some(explicit), Some(saved)) => {
+            normalize_server_identity(explicit) != normalize_server_identity(saved)
+        }
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let configured_server_url = explicit_server_url.or(saved_server_url);
 
     let saved_device_id = LocalIdentity::load_enrolled_device(platform.secrets.as_ref())
         .await
@@ -441,14 +508,24 @@ pub async fn compose(
         .clone()
         .unwrap_or_else(|| UNCONFIGURED_SERVER_URL.to_string());
     let effective_insecure_http = allow_insecure_http || is_loopback_http(&base_url);
+    let attach_device_id = if server_origin_changed {
+        tracing::warn!(
+            "explicit --server differs from saved server URL; detaching saved credentials to avoid cross-origin replay"
+        );
+        None
+    } else {
+        saved_device_id.clone()
+    };
     let server = ServerClient::new(ServerClientConfig {
         base_url,
-        device_id: saved_device_id.clone(),
+        device_id: attach_device_id.clone(),
         bearer_token: None,
         allow_insecure_http: effective_insecure_http,
     })
     .map_err(|e| format!("server client: {e}"))?;
-    if let (Some(device), Some(token)) = (saved_device_id, saved_bearer) {
+    if !server_origin_changed
+        && let (Some(device), Some(token)) = (saved_device_id, saved_bearer)
+    {
         server.set_credentials_str(device, token);
     }
     server.set_relay_prover(Arc::new(DeviceSecret::from_bytes(device_secret)));
@@ -507,6 +584,7 @@ pub async fn compose(
         direct_link,
         configured_server_url,
         local_secrets,
+        _instance_lock: instance_lock,
     })
 }
 
@@ -565,6 +643,7 @@ pub async fn run(
         ..DaemonConfig::default()
     };
     let direct_link = composed.direct_link;
+    let _instance_lock = composed._instance_lock;
     let res = Daemon::run(composed.parts, cfg, shutdown)
         .await
         .map_err(|e| e.to_string());
@@ -661,6 +740,26 @@ mod tests {
         assert!(!is_loopback_http("http://localhost.evil.example"));
         assert!(!is_loopback_http("http://127.0.0.1.evil.example"));
         assert!(!is_loopback_http("https://localhost:8080"));
+    }
+
+    #[test]
+    fn normalize_server_identity_and_instance_lock_prevent_cross_origin_and_double_start() {
+        assert_eq!(
+            normalize_server_identity("HTTPS://Chat.Example.COM:443/"),
+            normalize_server_identity("https://chat.example.com")
+        );
+        assert_ne!(
+            normalize_server_identity("https://chat.example.com"),
+            normalize_server_identity("https://attacker.example.com")
+        );
+        let dir = std::env::temp_dir().join(format!("agentchatd-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lock1 = acquire_instance_lock(&dir).unwrap();
+        let err = acquire_instance_lock(&dir).unwrap_err();
+        assert!(err.contains("already running"), "{err}");
+        drop(lock1);
+        let _lock2 = acquire_instance_lock(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Live-on-metal standalone Codex verification driven by an external isolated PTY harness

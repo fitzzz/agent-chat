@@ -7,7 +7,10 @@
 //! launch flags before allowing `ListenerKind::Channel`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agentchat_connector_api::{
@@ -160,9 +163,19 @@ pub(crate) fn valid_codex_session_id(raw: &str) -> Option<&str> {
     .then_some(trimmed)
 }
 
+static CODEX_HOOK_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static CODEX_HOOK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_codex_hook_caller(proc: &ProcessInfo) -> bool {
+    is_own_binary(proc)
+        && proc.cmdline.iter().any(|a| a == "hook")
+        && proc.cmdline.iter().any(|a| a.eq_ignore_ascii_case("codex"))
+}
+
 /// Persists a kernel-attested `(pid, started_at_ms) -> thread_id` mapping for standalone
 /// `--no-daemon` or Windows Codex hooks whose direct ancestor IS the live Codex TUI process.
-/// Never writes anything when the caller is not kernel-attested under a live Codex TUI.
+/// Only actual `agentchat hook codex` invocations under a live Codex TUI may write or update it;
+/// updates are serialized and use exclusive private temporary files to prevent races.
 pub(crate) fn record_codex_hook_session(
     state_dir: &Path,
     inspector: &dyn ProcessInspector,
@@ -177,9 +190,15 @@ pub(crate) fn record_codex_hook_session(
         return false;
     };
     let ancestry = inspector.ancestry(peer_pid);
+    if !ancestry.first().is_some_and(is_codex_hook_caller) {
+        return false;
+    }
     let Some(tui) = ancestry.iter().find(|p| is_codex_client_tui(p)) else {
         return false;
     };
+    let _write_guard = CODEX_HOOK_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = state_dir.join("codex").join("sessions");
     if std::fs::create_dir_all(&dir).is_err() {
         return false;
@@ -192,16 +211,35 @@ pub(crate) fn record_codex_hook_session(
         "cwd": shim.cwd.as_deref().or_else(|| tui.cwd.as_deref().and_then(Path::to_str)),
     })
     .to_string();
-    if std::fs::read_to_string(&target).ok().as_deref() == Some(payload.as_str()) {
-        return false;
+    if let Ok(existing) = std::fs::read_to_string(&target) {
+        if existing == payload {
+            return false;
+        }
+        // Reject conflicting thread IDs for an already-attested live TUI process.
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&existing)
+            && let Some(prev_tid) = val.get("thread_id").and_then(serde_json::Value::as_str)
+            && prev_tid != tid
+        {
+            return false;
+        }
     }
+    let seq = CODEX_HOOK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(
-        ".{}-{}-{}.tmp",
+        ".{}-{}-{}-{seq}.tmp",
         tui.pid.0,
         tui.started_at_ms,
         std::process::id()
     ));
-    if std::fs::write(&tmp, payload.as_bytes()).is_err() {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    let write_ok = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(payload.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if write_ok.is_err() {
+        let _ = std::fs::remove_file(&tmp);
         return false;
     }
     if std::fs::rename(&tmp, &target).is_err() {
@@ -537,6 +575,9 @@ pub(crate) struct McpSessionConnector {
     processes: Arc<dyn ProcessInspector>,
     listeners: Arc<Listeners>,
     anchors: Mutex<BTreeMap<NativeSessionId, McpAnchor>>,
+    pull_enabled: AtomicBool,
+    live_listen_enabled: AtomicBool,
+    live_channel_enabled: AtomicBool,
 }
 
 impl core::fmt::Debug for McpSessionConnector {
@@ -553,12 +594,37 @@ impl McpSessionConnector {
         processes: Arc<dyn ProcessInspector>,
         listeners: Arc<Listeners>,
     ) -> Self {
+        let pull_enabled = manifest.rungs.iter().any(|r| r.id == RUNG_PULL);
+        let live_listen_enabled = manifest.rungs.iter().any(|r| r.id == RUNG_LIVE_LISTEN);
+        let live_channel_enabled = manifest.rungs.iter().any(|r| r.id == RUNG_LIVE_CHANNEL);
         Self {
             manifest,
             processes,
             listeners,
             anchors: Mutex::new(BTreeMap::new()),
+            pull_enabled: AtomicBool::new(pull_enabled),
+            live_listen_enabled: AtomicBool::new(live_listen_enabled),
+            live_channel_enabled: AtomicBool::new(live_channel_enabled),
         }
+    }
+
+    pub(crate) fn sync_effective_rungs(&self, effective: &ConnectorManifest) {
+        self.pull_enabled.store(
+            effective.rungs.iter().any(|r| r.id == RUNG_PULL),
+            Ordering::Release,
+        );
+        self.live_listen_enabled.store(
+            effective.rungs.iter().any(|r| r.id == RUNG_LIVE_LISTEN),
+            Ordering::Release,
+        );
+        self.live_channel_enabled.store(
+            effective.rungs.iter().any(|r| r.id == RUNG_LIVE_CHANNEL),
+            Ordering::Release,
+        );
+    }
+
+    pub(crate) fn pull_enabled(&self) -> bool {
+        self.pull_enabled.load(Ordering::Acquire)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<NativeSessionId, McpAnchor>> {
@@ -630,8 +696,21 @@ impl Connector for McpSessionConnector {
             self.listeners.is_active(&ep)
         });
 
+        let pull_enabled = self.pull_enabled();
+        let any_live_enabled = self.live_listen_enabled.load(Ordering::Acquire)
+            || self.live_channel_enabled.load(Ordering::Acquire);
         let sessions = guard
             .values()
+            .filter(|anchor| {
+                if pull_enabled {
+                    return true;
+                }
+                if !any_live_enabled {
+                    return false;
+                }
+                let ep = endpoint_id(MCP_CONNECTOR_ID, &anchor.native_id.0);
+                self.listeners.is_active(&ep)
+            })
             .map(|anchor| {
                 let mut metadata = Map::new();
                 metadata.insert(META_AGENT_DISPLAY.to_string(), json!(anchor.runs_in));
@@ -669,6 +748,11 @@ impl Connector for McpSessionConnector {
         _doorbell: Cleared<Doorbell>,
         _options: RingOptions,
     ) -> Result<DeliveryOutcome, ConnectorError> {
+        if !self.pull_enabled() {
+            return Err(ConnectorError::Unavailable(
+                "mcp-pull rung disabled by compat feed".to_string(),
+            ));
+        }
         // Live MCP delivery happens at Step 1 of `ConnectorHost::ring`; this connector's
         // fallback is the honest pull floor.
         Ok(DeliveryOutcome::Queued)
@@ -679,6 +763,11 @@ impl Connector for McpSessionConnector {
         _session: &NativeSessionId,
         _note: Cleared<QuietNote>,
     ) -> Result<DeliveryOutcome, ConnectorError> {
+        if !self.pull_enabled() {
+            return Err(ConnectorError::Unavailable(
+                "mcp-pull rung disabled by compat feed".to_string(),
+            ));
+        }
         Ok(DeliveryOutcome::Queued)
     }
 

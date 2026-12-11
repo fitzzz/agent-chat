@@ -9,9 +9,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, Permissions};
 use std::io::{BufRead, Read as _, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -26,8 +26,9 @@ use sha2::{Digest as _, Sha256};
 
 use crate::CliError;
 use crate::jsonc::{
-    ConfigDocState, ConfigFormat, SymlinkInspect, TextMeta, inspect_symlink_chain, read_config_doc,
-    surgical_remove_object_entry, surgical_upsert_object_entry, with_bom,
+    ConfigDocState, ConfigFormat, SymlinkInspect, TextMeta, find_duplicate_key_along_path,
+    inspect_symlink_chain, read_config_doc, surgical_remove_object_entry,
+    surgical_upsert_object_entry, with_bom,
 };
 
 /// JSON contract version for the Charm Go installer and machine-readable CLI subcommands.
@@ -47,6 +48,8 @@ const MAX_BACKUPS: usize = 20;
 
 /// Subprocess probe timeout for shim-safe binary version checks.
 const BINARY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum bytes read from each stdout/stderr pipe during binary version probes (64 KiB).
+const MAX_PROBE_OUTPUT_BYTES: u64 = 64 * 1024;
 
 /// Hook events Agent Chat installs for `agy` (`~/.gemini/config/hooks.json`).
 pub const AGY_HOOK_EVENTS: [&str; 4] = ["SessionStart", "PreInvocation", "PreToolUse", "Stop"];
@@ -287,14 +290,24 @@ impl ClientContext {
         })
     }
 
+    fn anchor_path(&self, raw: &Path) -> PathBuf {
+        let joined = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            self.cwd.join(raw)
+        };
+        normalize_abs_path(&joined)
+    }
+
     #[must_use]
     pub fn agy_config_dir(&self) -> PathBuf {
         let base = self
             .agy_gemini_dir
-            .clone()
+            .as_deref()
+            .map(|p| self.anchor_path(p))
             .unwrap_or_else(|| self.home.join(".gemini"));
         let rel = self.agy_config_rel_dir.as_deref().unwrap_or("config");
-        base.join(rel)
+        normalize_abs_path(&base.join(rel))
     }
 
     #[must_use]
@@ -330,7 +343,7 @@ impl ClientContext {
         if workspace {
             self.cwd.join(".mcp.json")
         } else if let Some(dir) = &self.claude_config_dir {
-            dir.join(".claude.json")
+            self.anchor_path(dir).join(".claude.json")
         } else {
             self.home.join(".claude.json")
         }
@@ -346,7 +359,7 @@ impl ClientContext {
         if workspace {
             self.cwd.join(".claude").join("settings.local.json")
         } else if let Some(dir) = &self.claude_config_dir {
-            dir.join("settings.json")
+            self.anchor_path(dir).join("settings.json")
         } else {
             self.home.join(".claude").join("settings.json")
         }
@@ -355,7 +368,8 @@ impl ClientContext {
     #[must_use]
     pub fn codex_home_dir(&self) -> PathBuf {
         self.codex_home
-            .clone()
+            .as_deref()
+            .map(|p| self.anchor_path(p))
             .unwrap_or_else(|| self.home.join(".codex"))
     }
 
@@ -385,7 +399,7 @@ impl ClientContext {
     #[must_use]
     pub fn opencode_dir(&self) -> PathBuf {
         if let Some(dir) = &self.opencode_config_dir {
-            return dir.clone();
+            return self.anchor_path(dir);
         }
         match self.os {
             Os::Windows => self.home.join(".config").join("opencode"),
@@ -414,7 +428,7 @@ impl ClientContext {
             return self.cwd.join("opencode.json");
         }
         if let Some(explicit) = &self.opencode_config {
-            return explicit.clone();
+            return self.anchor_path(explicit);
         }
         let dir = self.opencode_dir();
         for name in ["opencode.jsonc", "opencode.json", "config.json"] {
@@ -429,7 +443,8 @@ impl ClientContext {
     #[must_use]
     pub fn cursor_dir(&self) -> PathBuf {
         self.cursor_config_dir
-            .clone()
+            .as_deref()
+            .map(|p| self.anchor_path(p))
             .unwrap_or_else(|| self.home.join(".cursor"))
     }
 
@@ -473,16 +488,52 @@ impl ClientContext {
         if workspace {
             return self.cwd.join(".gemini").join("settings.json");
         }
-        let base = self
-            .gemini_cli_home
-            .clone()
-            .unwrap_or_else(|| self.home.join(".gemini"));
-        if self.gemini_cli_home.is_some() {
-            base.join(".gemini").join("settings.json")
+        if let Some(home) = &self.gemini_cli_home {
+            self.anchor_path(home).join(".gemini").join("settings.json")
         } else {
-            base.join("settings.json")
+            self.home.join(".gemini").join("settings.json")
         }
     }
+}
+
+/// Lexically normalizes `.` and `..` segments and canonicalizes the nearest existing ancestor
+/// directory so plan/lock/ledger/backup path keys are stable and absolute.
+fn normalize_abs_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(comp);
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut cur = normalized.as_path();
+    let mut tail = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.exists()
+            && let Ok(mut base) = std::fs::canonicalize(parent)
+        {
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return base;
+        }
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    normalized
 }
 
 fn path_present(path: &Path) -> bool {
@@ -540,25 +591,53 @@ fn run_command_with_timeout(
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    let start = std::time::Instant::now();
-    loop {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stdout_pipe {
+            let _ = p.take(MAX_PROBE_OUTPUT_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stderr_pipe {
+            let _ = p.take(MAX_PROBE_OUTPUT_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => break Some(status),
             Ok(None) => {
-                if start.elapsed() >= timeout {
+                if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    break None;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(left.min(Duration::from_millis(20)));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break None;
             }
         }
-    }
+    };
+    let Some(status) = status else {
+        // Child has been killed & reaped; let reader threads finish draining/closing without blocking caller indefinitely.
+        return None;
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Probes an executable at `path` with `--version` using closed stdin and a 2-second timeout while
@@ -1012,6 +1091,18 @@ impl InstallLedger {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct LedgerDelta {
+    #[serde(default)]
+    harness: String,
+    #[serde(default)]
+    was_created_file: bool,
+    #[serde(default)]
+    was_configured_harness: bool,
+    #[serde(default)]
+    prev_containers: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BackupManifestEntry {
     index: usize,
@@ -1025,6 +1116,8 @@ struct BackupManifestEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after_sha256: Option<String>,
     action: EditAction,
+    #[serde(default)]
+    ledger_before: LedgerDelta,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1138,22 +1231,163 @@ fn check_write_blocked(real_path: &Path, exists: bool) -> Option<String> {
     None
 }
 
+/// Allowlist-projects an arbitrary JSON subtree into a secret-safe structural summary for
+/// [`StructuralDelta`], `PlannedEdit::Debug`, `--json` plans, and `render_diff`. Never copies
+/// arbitrary `env`, `headers`, `Authorization`, tokens, custom args, or raw user hook commands.
+fn redact_delta_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                match k.as_str() {
+                    "type" | "source" | "statusMessage" | "matcher" => {
+                        if let Some(s) = v.as_str() {
+                            out.insert(k.clone(), Value::String(s.to_string()));
+                        }
+                    }
+                    "enabled" | "disabled" | "eager" => {
+                        if let Some(b) = v.as_bool() {
+                            out.insert(k.clone(), Value::Bool(b));
+                        }
+                    }
+                    "timeout" | "timeoutSeconds" => {
+                        if v.is_number() {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    "command" => match v {
+                        Value::String(s) => {
+                            if let Some(bin) = extract_hook_command_binary(s) {
+                                out.insert(k.clone(), Value::String(bin));
+                            }
+                        }
+                        Value::Array(arr) => {
+                            if let Some(first) = arr.first().and_then(Value::as_str) {
+                                out.insert(k.clone(), json!([first]));
+                            }
+                        }
+                        Value::Object(cmd_obj) => {
+                            let mut safe_cmd = Map::new();
+                            if let Some(p) = cmd_obj.get("path").and_then(Value::as_str) {
+                                safe_cmd.insert("path".to_string(), Value::String(p.to_string()));
+                            }
+                            if let Some(args) = cmd_obj.get("args").and_then(Value::as_array) {
+                                safe_cmd.insert("args".to_string(), redact_safe_args(args));
+                            }
+                            out.insert(k.clone(), Value::Object(safe_cmd));
+                        }
+                        _ => {}
+                    },
+                    "args" => {
+                        if let Some(arr) = v.as_array() {
+                            out.insert(k.clone(), redact_safe_args(arr));
+                        }
+                    }
+                    "tools" => {
+                        if let Some(tools_obj) = v.as_object() {
+                            let mut safe_tools = Map::new();
+                            for (tk, tv) in tools_obj {
+                                if let Some(tobj) = tv.as_object() {
+                                    let mut safe_t = Map::new();
+                                    if let Some(e) = tobj.get("eager").and_then(Value::as_bool) {
+                                        safe_t.insert("eager".to_string(), Value::Bool(e));
+                                    }
+                                    if let Some(bg) =
+                                        tobj.get("background").and_then(Value::as_str)
+                                    {
+                                        safe_t.insert(
+                                            "background".to_string(),
+                                            Value::String(bg.to_string()),
+                                        );
+                                    }
+                                    safe_tools.insert(tk.clone(), Value::Object(safe_t));
+                                }
+                            }
+                            out.insert(k.clone(), Value::Object(safe_tools));
+                        }
+                    }
+                    "hooks" => {
+                        if let Some(arr) = v.as_array() {
+                            out.insert(
+                                k.clone(),
+                                Value::Array(arr.iter().map(redact_delta_value).collect()),
+                            );
+                        }
+                    }
+                    // Agy owner-keyed hook maps: preserve event names and redacted handler summaries.
+                    "SessionStart" | "PreInvocation" | "PreToolUse" | "Stop"
+                    | "UserPromptSubmit" => {
+                        if let Some(arr) = v.as_array() {
+                            out.insert(
+                                k.clone(),
+                                Value::Array(arr.iter().map(redact_delta_value).collect()),
+                            );
+                        }
+                    }
+                    // Explicitly omit `env`, `headers`, and all unknown keys so secrets never leak.
+                    _ => {}
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_delta_value).collect()),
+        Value::Bool(_) | Value::Number(_) | Value::Null => val.clone(),
+        Value::String(_) => Value::String("<redacted>".to_string()),
+    }
+}
+
+fn redact_safe_args(args: &[Value]) -> Value {
+    const SAFE_FLAGS: &[&str] = &["--park", "background", "--claude-channel"];
+    let safe: Vec<Value> = args
+        .iter()
+        .map(|a| match a.as_str() {
+            Some(s) if SAFE_FLAGS.contains(&s) => Value::String(s.to_string()),
+            _ => Value::String("<redacted>".to_string()),
+        })
+        .collect();
+    Value::Array(safe)
+}
+
+/// Normalizes a display path by resolving `.` / `..` and canonicalizing existing ancestor
+/// directories WITHOUT dereferencing a symlink at the final path component.
+fn normalize_display_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(comp);
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    if let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name()) {
+        return normalize_abs_path(parent).join(name);
+    }
+    normalized
+}
+
 fn resolve_write_target(path: &Path) -> Result<ResolvedTarget, CliError> {
+    let normalized_display = normalize_display_path(path);
     match inspect_symlink_chain(path) {
         SymlinkInspect::Missing => {
-            let blocked_reason = check_write_blocked(path, false);
+            let real_path = normalize_abs_path(path);
+            let blocked_reason = check_write_blocked(&real_path, false);
             Ok(ResolvedTarget {
-                display_path: path.to_path_buf(),
-                real_path: path.to_path_buf(),
+                display_path: normalized_display,
+                real_path,
                 symlink_target: None,
                 blocked_reason,
             })
         }
         SymlinkInspect::Direct(p) => {
-            let blocked_reason = check_write_blocked(&p, true);
+            let real_path = normalize_abs_path(&p);
+            let blocked_reason = check_write_blocked(&real_path, true);
             Ok(ResolvedTarget {
-                display_path: path.to_path_buf(),
-                real_path: p,
+                display_path: normalized_display,
+                real_path,
                 symlink_target: None,
                 blocked_reason,
             })
@@ -1162,9 +1396,10 @@ fn resolve_write_target(path: &Path) -> Result<ResolvedTarget, CliError> {
             link_path,
             real_target,
         } => {
+            let real_target = normalize_abs_path(&real_target);
             let blocked_reason = check_write_blocked(&real_target, true);
             Ok(ResolvedTarget {
-                display_path: link_path,
+                display_path: normalize_display_path(&link_path),
                 real_path: real_target.clone(),
                 symlink_target: Some(real_target),
                 blocked_reason,
@@ -1225,13 +1460,120 @@ pub fn quote_hook_bin(cli_bin: &str, os: Os) -> Result<String, CliError> {
     }
 }
 
+/// Splits a hook command line into shell words, rejecting unquoted shell chaining or redirection
+/// operators so user shell commands containing "agentchat hook ..." as arguments or chained calls
+/// are never misidentified as Agent Chat-owned hooks.
+fn split_hook_command_words(cmd: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c.is_control() {
+            return None;
+        }
+        match c {
+            ' ' | '\t' => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                let mut closed = false;
+                for sc in chars.by_ref() {
+                    if sc == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    cur.push(sc);
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                in_word = true;
+                let mut closed = false;
+                while let Some(dc) = chars.next() {
+                    if dc == '\\' {
+                        let next = chars.next()?;
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            cur.push(next);
+                        } else {
+                            cur.push('\\');
+                            cur.push(next);
+                        }
+                        continue;
+                    }
+                    if dc == '"' {
+                        closed = true;
+                        break;
+                    }
+                    cur.push(dc);
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            ';' | '|' | '&' | '>' | '<' | '`' | '(' | ')' => return None,
+            '$' if chars.peek() == Some(&'(') => return None,
+            '\\' => {
+                in_word = true;
+                let next = chars.next()?;
+                cur.push(next);
+            }
+            other => {
+                in_word = true;
+                cur.push(other);
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    (!words.is_empty()).then_some(words)
+}
+
+fn is_known_cli_binary_name(bin: &str) -> bool {
+    let base = Path::new(bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .or_else(|| bin.rsplit(['/', '\\']).next())
+        .unwrap_or(bin);
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    stem.eq_ignore_ascii_case(Brand::CURRENT.bin_cli)
+        || stem.eq_ignore_ascii_case("agentchat")
+        || stem.eq_ignore_ascii_case("agent-chat")
+}
+
 fn is_agentchat_hook_command(cmd: &str, harness: &str) -> bool {
-    let needle = format!("hook {harness}");
-    if !cmd.contains(&needle) {
+    let Some(words) = split_hook_command_words(cmd) else {
+        return false;
+    };
+    if words.len() != 4 {
         return false;
     }
-    let bin = Brand::CURRENT.bin_cli;
-    cmd.contains(bin) || cmd.contains("agentchat") || cmd.contains("agent-chat")
+    is_known_cli_binary_name(&words[0])
+        && words[1] == "hook"
+        && words[2].eq_ignore_ascii_case(harness)
+        && !words[3].is_empty()
+        && words[3]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn is_wildcard_pretool_matcher(group: &Value) -> bool {
+    group
+        .get("matcher")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some("*")
 }
 
 fn is_agentchat_hook_entry(val: &Value, harness: &str) -> bool {
@@ -1424,7 +1766,7 @@ fn plan_json_server_edit(
                         deltas.push(StructuralDelta {
                             op: DeltaOp::Remove,
                             key_path: key_path.join("."),
-                            before: Some(prev_val.clone()),
+                            before: Some(redact_delta_value(prev_val)),
                             after: None,
                         });
                         current_raw = patched;
@@ -1508,6 +1850,14 @@ fn plan_json_server_edit(
     apply_disabled_preservation_json(existing.as_ref(), &mut entry, &mut warnings);
 
     let source_raw = before.as_deref().unwrap_or("");
+    if let Some(dup) = find_duplicate_key_along_path(source_raw, &full_path, format)
+        .map_err(|e| CliError::Usage(format!("cannot inspect {}: {e}", path.display())))?
+    {
+        return Err(CliError::Usage(format!(
+            "cannot update {}: duplicate JSON key `{dup}` makes this file ambiguous",
+            path.display()
+        )));
+    }
     let after = surgical_upsert_object_entry(source_raw, &full_path, &entry, format)
         .map_err(|e| CliError::Usage(format!("cannot update {}: {e}", path.display())))?;
 
@@ -1522,8 +1872,8 @@ fn plan_json_server_edit(
             DeltaOp::Add
         },
         key_path: full_path.join("."),
-        before: existing,
-        after: Some(entry.clone()),
+        before: existing.as_ref().map(redact_delta_value),
+        after: Some(redact_delta_value(&entry)),
     };
     let snippet = manual_json_snippet(&full_path, &entry);
     Ok(build_planned_edit(
@@ -1604,7 +1954,7 @@ fn plan_opencode_edit(
                     deltas.push(StructuralDelta {
                         op: DeltaOp::Remove,
                         key_path: kp.join("."),
-                        before: Some(prev),
+                        before: Some(redact_delta_value(&prev)),
                         after: None,
                     });
                     current_raw = patched;
@@ -1847,8 +2197,7 @@ fn upsert_hook_file(
 
         let mut remaining_root = root.clone();
         if current_hooks.is_empty() {
-            let only_hooks_in_file = root.len() == 1 && root.contains_key("hooks");
-            if (ledger.container_created_by_us(&target.real_path, "hooks") || only_hooks_in_file)
+            if ledger.container_created_by_us(&target.real_path, "hooks")
                 && let Ok(Some(patched)) =
                     surgical_remove_object_entry(&current_raw, &["hooks"], ConfigFormat::Json)
             {
@@ -1958,36 +2307,56 @@ fn upsert_hook_file(
                 }
                 continue;
             }
-            if let Some(group_obj) = updated_list[group_idx].as_object_mut()
-                && let Some(inner) = group_obj.get_mut("hooks").and_then(Value::as_array_mut)
-            {
-                let mut inner_idx = 0usize;
-                let mut touched_group = false;
-                while inner_idx < inner.len() {
-                    let is_ours = inner[inner_idx]
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(|c| is_agentchat_hook_command(c, harness));
-                    if is_ours {
-                        touched_group = true;
-                        if !found_in_place {
-                            prev_spec = Some(inner[inner_idx].clone());
-                            inner[inner_idx] = hook_spec.clone();
-                            found_in_place = true;
-                            inner_idx += 1;
+            if let Some(group_obj) = updated_list[group_idx].as_object_mut() {
+                let matcher_is_wildcard = group_obj
+                    .get("matcher")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some("*");
+                if let Some(inner) = group_obj.get_mut("hooks").and_then(Value::as_array_mut) {
+                    let has_sibling_hooks = inner.iter().any(|h| {
+                        !h.get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(|c| is_agentchat_hook_command(c, harness))
+                    });
+                    let narrow_shared_pretool =
+                        *event == "PreToolUse" && !matcher_is_wildcard && has_sibling_hooks;
+
+                    let mut inner_idx = 0usize;
+                    let mut touched_group = false;
+                    while inner_idx < inner.len() {
+                        let is_ours = inner[inner_idx]
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(|c| is_agentchat_hook_command(c, harness));
+                        if is_ours {
+                            touched_group = true;
+                            if narrow_shared_pretool {
+                                // Never broaden a sibling user hook's narrow PreToolUse matcher;
+                                // extract our hook so it gets its own `"matcher": "*"` group.
+                                if prev_spec.is_none() {
+                                    prev_spec = Some(inner[inner_idx].clone());
+                                }
+                                inner.remove(inner_idx);
+                            } else if !found_in_place {
+                                prev_spec = Some(inner[inner_idx].clone());
+                                inner[inner_idx] = hook_spec.clone();
+                                found_in_place = true;
+                                inner_idx += 1;
+                            } else {
+                                inner.remove(inner_idx);
+                            }
                         } else {
-                            inner.remove(inner_idx);
+                            inner_idx += 1;
                         }
-                    } else {
-                        inner_idx += 1;
                     }
-                }
-                if touched_group && inner.is_empty() {
-                    updated_list.remove(group_idx);
-                    continue;
-                }
-                if touched_group && *event == "PreToolUse" && !group_obj.contains_key("matcher") {
-                    group_obj.insert("matcher".to_string(), json!("*"));
+                    if touched_group && inner.is_empty() {
+                        updated_list.remove(group_idx);
+                        continue;
+                    }
+                    if touched_group && *event == "PreToolUse" && !narrow_shared_pretool {
+                        group_obj.insert("matcher".to_string(), json!("*"));
+                    }
                 }
             }
             group_idx += 1;
@@ -2015,8 +2384,8 @@ fn upsert_hook_file(
                 DeltaOp::Add
             },
             key_path: format!("hooks.{event}"),
-            before: prev_spec,
-            after: Some(hook_spec),
+            before: prev_spec.as_ref().map(redact_delta_value),
+            after: Some(redact_delta_value(&hook_spec)),
         });
     }
 
@@ -2155,7 +2524,7 @@ fn upsert_agy_hook_file(
                 deltas.push(StructuralDelta {
                     op: DeltaOp::Remove,
                     key_path: candidate.to_string(),
-                    before: Some(prev),
+                    before: Some(redact_delta_value(&prev)),
                     after: None,
                 });
                 current_raw = patched;
@@ -2211,8 +2580,8 @@ fn upsert_agy_hook_file(
                 DeltaOp::Add
             },
             key_path: owner.to_string(),
-            before: existing,
-            after: Some(desired.clone()),
+            before: existing.as_ref().map(redact_delta_value),
+            after: Some(redact_delta_value(&desired)),
         });
     }
 
@@ -2312,7 +2681,8 @@ fn plan_codex_toml_edit(
             return Ok(None);
         }
         let mut removed_containers = Vec::new();
-        if servers_tbl.is_empty() {
+        if servers_tbl.is_empty() && ledger.container_created_by_us(&target.real_path, "mcp_servers")
+        {
             doc.remove("mcp_servers");
             removed_containers.push("mcp_servers".to_string());
         }
@@ -2499,6 +2869,7 @@ pub fn plan_edits(
     for target in targets {
         plan_single_harness_edits(ctx, target, opts, &ledger, &mut edits)?;
     }
+    validate_unique_edit_targets(&edits)?;
     Ok(edits)
 }
 
@@ -2697,7 +3068,7 @@ fn plan_single_harness_edits(
                 ctx.gemini_mcp_path_for(opts.workspace),
                 &["mcpServers"],
                 entry,
-                ConfigFormat::Jsonc,
+                ConfigFormat::JsoncNoTrailingComma,
                 opts.remove,
                 Vec::new(),
                 ledger,
@@ -2771,10 +3142,77 @@ pub fn render_diff(edit: &PlannedEdit, out: &mut dyn Write) -> Result<(), CliErr
     Ok(())
 }
 
+fn ensure_non_symlink_dir(dir: &Path) -> Result<(), CliError> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CliError::Usage(format!(
+            "refusing to use symlinked state directory {}",
+            dir.display()
+        )));
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| CliError::Io(format!("create dir {}: {e}", dir.display())))
+}
+
+fn validate_unique_edit_targets(edits: &[PlannedEdit]) -> Result<(), CliError> {
+    let mut seen: BTreeMap<&Path, &str> = BTreeMap::new();
+    for edit in edits {
+        if let Some(prev_harness) = seen.insert(edit.real_path.as_path(), edit.harness.as_str()) {
+            return Err(CliError::Usage(format!(
+                "conflicting planned edits target the same file {} (harnesses `{prev_harness}` and `{}`)",
+                edit.real_path.display(),
+                edit.harness
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn write_exclusive_backup_file(
+    path: &Path,
+    bytes: &[u8],
+    orig_perms: Option<&Permissions>,
+) -> Result<(), CliError> {
+    let io = |ctx: &str, e: std::io::Error| CliError::Io(format!("{ctx} {}: {e}", path.display()));
+    let write_res = (|| -> Result<(), CliError> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| io("create backup", e))?;
+        if let Some(perms) = orig_perms {
+            std::fs::set_permissions(path, perms.clone())
+                .map_err(|e| io("preserve backup permissions on", e))?;
+        }
+        file.write_all(bytes).map_err(|e| io("write backup", e))?;
+        file.sync_all().map_err(|e| io("sync backup", e))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn write_atomic_preserving_perms(
     real_target: &Path,
     bytes: &[u8],
     existed: bool,
+) -> Result<(), CliError> {
+    let existing_perms = if existed {
+        std::fs::metadata(real_target).ok().map(|m| m.permissions())
+    } else {
+        None
+    };
+    write_atomic_with_perms(real_target, bytes, existing_perms)
+}
+
+fn write_atomic_with_perms(
+    real_target: &Path,
+    bytes: &[u8],
+    perms_to_apply: Option<Permissions>,
 ) -> Result<(), CliError> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let io = |ctx: &str, p: &Path, e: std::io::Error| {
@@ -2788,12 +3226,6 @@ fn write_atomic_preserving_perms(
         ))
     })?;
     std::fs::create_dir_all(parent).map_err(|e| io("create dir", parent, e))?;
-
-    let existing_perms = if existed {
-        std::fs::metadata(real_target).ok().map(|m| m.permissions())
-    } else {
-        None
-    };
 
     let rnd = random_32().map_err(|e| CliError::Io(format!("entropy: {e}")))?;
     let nonce = to_hex(&rnd[..8]);
@@ -2813,12 +3245,12 @@ fn write_atomic_preserving_perms(
             .create_new(true)
             .open(&tmp_path)
             .map_err(|e| io("create temp", &tmp_path, e))?;
-        file.write_all(bytes)
-            .map_err(|e| io("write temp", &tmp_path, e))?;
-        if let Some(perms) = existing_perms {
+        if let Some(perms) = perms_to_apply {
             std::fs::set_permissions(&tmp_path, perms)
                 .map_err(|e| io("preserve permissions on", &tmp_path, e))?;
         }
+        file.write_all(bytes)
+            .map_err(|e| io("write temp", &tmp_path, e))?;
         file.sync_all().map_err(|e| io("sync temp", &tmp_path, e))?;
         Ok(())
     })();
@@ -2836,12 +3268,11 @@ fn write_atomic_preserving_perms(
 
 fn acquire_path_locks(state_dir: &Path, real_paths: &[PathBuf]) -> Result<Vec<File>, CliError> {
     let locks_dir = state_dir.join("locks");
-    std::fs::create_dir_all(&locks_dir)
-        .map_err(|e| CliError::Io(format!("create lock dir {}: {e}", locks_dir.display())))?;
+    ensure_non_symlink_dir(&locks_dir)?;
 
     let mut unique: Vec<String> = real_paths
         .iter()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| normalize_abs_path(p).to_string_lossy().into_owned())
         .collect();
     unique.sort();
     unique.dedup();
@@ -2849,6 +3280,14 @@ fn acquire_path_locks(state_dir: &Path, real_paths: &[PathBuf]) -> Result<Vec<Fi
     let mut handles = Vec::with_capacity(unique.len());
     for key in unique {
         let lock_path = locks_dir.join(format!("{}.lock", sha256_hex(key.as_bytes())));
+        if let Ok(meta) = std::fs::symlink_metadata(&lock_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CliError::Usage(format!(
+                "refusing symlinked lock file {}",
+                lock_path.display()
+            )));
+        }
         let file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -2893,6 +3332,15 @@ pub fn apply_edits_with_state(
     state_dir: &Path,
     edits: &[PlannedEdit],
 ) -> Result<ApplyResult, CliError> {
+    if edits.is_empty() {
+        return Ok(ApplyResult {
+            contract_version: CLIENTS_CONTRACT_VERSION,
+            tx_id: String::new(),
+            backup_dir: String::new(),
+            updated_paths: Vec::new(),
+            removed_paths: Vec::new(),
+        });
+    }
     if let Some(blocked) = edits.iter().find(|e| e.blocked.is_some()) {
         let reason = blocked
             .blocked
@@ -2903,16 +3351,49 @@ pub fn apply_edits_with_state(
             blocked.path.display()
         )));
     }
+    validate_unique_edit_targets(edits)?;
 
-    let real_paths: Vec<PathBuf> = edits.iter().map(|e| e.real_path.clone()).collect();
-    let _locks = acquire_path_locks(state_dir, &real_paths)?;
+    let mut lock_paths: Vec<PathBuf> = edits.iter().map(|e| e.real_path.clone()).collect();
+    lock_paths.push(InstallLedger::path(state_dir));
+    let _locks = acquire_path_locks(state_dir, &lock_paths)?;
 
-    // Phase 1: Compare-and-swap check for every target before mutating any file.
+    apply_edits_locked(state_dir, edits)
+}
+
+fn apply_edits_locked(state_dir: &Path, edits: &[PlannedEdit]) -> Result<ApplyResult, CliError> {
+    if edits.is_empty() {
+        return Ok(ApplyResult {
+            contract_version: CLIENTS_CONTRACT_VERSION,
+            tx_id: String::new(),
+            backup_dir: String::new(),
+            updated_paths: Vec::new(),
+            removed_paths: Vec::new(),
+        });
+    }
+    if let Some(blocked) = edits.iter().find(|e| e.blocked.is_some()) {
+        let reason = blocked
+            .blocked
+            .as_ref()
+            .map_or("target is read-only", |b| b.reason.as_str());
+        return Err(CliError::Usage(format!(
+            "cannot apply edit to {}: {reason}",
+            blocked.path.display()
+        )));
+    }
+    validate_unique_edit_targets(edits)?;
+
+    // Phase 1: Compare-and-swap check + original permission capture before mutating any file.
     let mut disk_originals: Vec<Option<Vec<u8>>> = Vec::with_capacity(edits.len());
+    let mut disk_perms: Vec<Option<Permissions>> = Vec::with_capacity(edits.len());
     for edit in edits {
-        let current_bytes = match std::fs::read(&edit.real_path) {
-            Ok(b) => Some(b),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        let (current_bytes, current_perms) = match std::fs::read(&edit.real_path) {
+            Ok(b) => {
+                let perms = std::fs::metadata(&edit.real_path)
+                    .ok()
+                    .map(|m| m.permissions());
+                (Some(b), perms)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
             Err(e) => {
                 return Err(CliError::Io(format!(
                     "read {} for conflict check: {e}",
@@ -2928,30 +3409,44 @@ pub fn apply_edits_with_state(
             )));
         }
         disk_originals.push(current_bytes);
+        disk_perms.push(current_perms);
     }
+
+    // Snapshot pre-apply ledger state under the ledger lock before committing.
+    let prev_ledger = InstallLedger::load(state_dir);
 
     // Phase 2: Write backups and manifest under `<state_dir>/backups/<tx_id>/`.
     let rnd = random_32().map_err(|e| CliError::Io(format!("entropy: {e}")))?;
     let nonce = to_hex(&rnd[..6]);
     let tx_id = format!("tx-{:016}-{nonce}", now_epoch_ms());
     let backups_root = state_dir.join("backups");
+    ensure_non_symlink_dir(&backups_root)?;
     let backup_dir = backups_root.join(&tx_id);
-    std::fs::create_dir_all(&backup_dir)
-        .map_err(|e| CliError::Io(format!("create backup dir {}: {e}", backup_dir.display())))?;
+    ensure_non_symlink_dir(&backup_dir)?;
 
     let mut manifest_entries = Vec::with_capacity(edits.len());
-    for (idx, (edit, orig)) in edits.iter().zip(disk_originals.iter()).enumerate() {
+    for (idx, (edit, (orig, orig_perms))) in edits
+        .iter()
+        .zip(disk_originals.iter().zip(disk_perms.iter()))
+        .enumerate()
+    {
         let backup_file = if let Some(bytes) = orig {
             let fname = format!("file-{idx}.orig");
-            std::fs::write(backup_dir.join(&fname), bytes).map_err(|e| {
-                CliError::Io(format!(
-                    "write backup {}: {e}",
-                    backup_dir.join(&fname).display()
-                ))
-            })?;
+            write_exclusive_backup_file(&backup_dir.join(&fname), bytes, orig_perms.as_ref())?;
             Some(fname)
         } else {
             None
+        };
+        let path_key = InstallLedger::path_key(&edit.real_path);
+        let ledger_before = LedgerDelta {
+            harness: edit.harness.clone(),
+            was_created_file: prev_ledger.created_files.contains(&path_key),
+            was_configured_harness: prev_ledger.configured_harnesses.contains(&edit.harness),
+            prev_containers: prev_ledger
+                .created_containers
+                .get(&path_key)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default(),
         };
         manifest_entries.push(BackupManifestEntry {
             index: idx,
@@ -2962,6 +3457,7 @@ pub fn apply_edits_with_state(
             before_sha256: edit.before_sha256.clone(),
             after_sha256: edit.after_sha256.clone(),
             action: edit.action,
+            ledger_before,
         });
     }
     let manifest = BackupManifest {
@@ -2990,10 +3486,10 @@ pub fn apply_edits_with_state(
                     Ok(())
                 }
             }
-            EditAction::Create | EditAction::Update => write_atomic_preserving_perms(
+            EditAction::Create | EditAction::Update => write_atomic_with_perms(
                 &edit.real_path,
                 edit.after.as_bytes(),
-                disk_originals[idx].is_some(),
+                disk_perms[idx].clone(),
             ),
             EditAction::Blocked => Err(CliError::Usage(format!(
                 "blocked edit for {}",
@@ -3010,28 +3506,45 @@ pub fn apply_edits_with_state(
                 }
             }
             Err(err) => {
-                // Transactional rollback in reverse order.
+                // Transactional rollback in reverse order, capturing any compensation failure.
+                let mut rollback_failures = Vec::new();
                 for rev_idx in applied.into_iter().rev() {
                     let prev_edit = &edits[rev_idx];
                     if let Some(orig_bytes) = &disk_originals[rev_idx] {
-                        let _ = write_atomic_preserving_perms(
+                        if let Err(rb_err) = write_atomic_with_perms(
                             &prev_edit.real_path,
                             orig_bytes,
-                            prev_edit.real_path.exists(),
-                        );
-                    } else {
-                        let _ = std::fs::remove_file(&prev_edit.real_path);
+                            disk_perms[rev_idx].clone(),
+                        ) {
+                            rollback_failures.push(format!(
+                                "{}: {rb_err}",
+                                prev_edit.real_path.display()
+                            ));
+                        }
+                    } else if let Err(rb_err) = std::fs::remove_file(&prev_edit.real_path)
+                        && rb_err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        rollback_failures.push(format!(
+                            "{}: {rb_err}",
+                            prev_edit.real_path.display()
+                        ));
                     }
                 }
+                if rollback_failures.is_empty() {
+                    return Err(CliError::Io(format!(
+                        "{err} (rolled back earlier edits in transaction {tx_id})"
+                    )));
+                }
                 return Err(CliError::Io(format!(
-                    "{err} (rolled back earlier edits in transaction {tx_id})"
+                    "{err}; INCOMPLETE rollback in transaction {tx_id} — manual recovery may be required (`agentchat clients rollback {tx_id}`): {}",
+                    rollback_failures.join("; ")
                 )));
             }
         }
     }
 
-    // Phase 4: Update install ledger.
-    let mut ledger = InstallLedger::load(state_dir);
+    // Phase 4: Update install ledger under the already-held ledger lock and propagate errors.
+    let mut ledger = prev_ledger;
     for edit in edits {
         let key = InstallLedger::path_key(&edit.real_path);
         match edit.action {
@@ -3072,7 +3585,7 @@ pub fn apply_edits_with_state(
             }
         }
     }
-    let _ = ledger.save(state_dir);
+    ledger.save(state_dir)?;
 
     Ok(ApplyResult {
         contract_version: CLIENTS_CONTRACT_VERSION,
@@ -3083,10 +3596,13 @@ pub fn apply_edits_with_state(
     })
 }
 
-/// Restores all files modified in backup transaction `tx_id`.
+/// Restores all files modified in backup transaction `tx_id` after verifying under locks that
+/// every target still matches its recorded post-apply state (or is already restored) and
+/// preloading all backup files.
 ///
 /// # Errors
-/// Fails on invalid `tx_id`, missing manifest, or filesystem errors.
+/// Fails on invalid `tx_id`, missing/corrupt manifest or backup, post-apply human drift on any
+/// target, or filesystem errors.
 pub fn rollback_transaction(state_dir: &Path, tx_id: &str) -> Result<RollbackResult, CliError> {
     if tx_id.is_empty()
         || !tx_id
@@ -3106,17 +3622,59 @@ pub fn rollback_transaction(state_dir: &Path, tx_id: &str) -> Result<RollbackRes
     let manifest: BackupManifest = serde_json::from_str(&raw)
         .map_err(|e| CliError::Io(format!("invalid backup manifest: {e}")))?;
 
-    let real_paths: Vec<PathBuf> = manifest
-        .entries
-        .iter()
-        .map(|e| PathBuf::from(&e.real_path))
-        .collect();
-    let _locks = acquire_path_locks(state_dir, &real_paths)?;
+    let mut lock_paths: Vec<PathBuf> = Vec::with_capacity(manifest.entries.len() + 1);
+    for entry in &manifest.entries {
+        let rp = PathBuf::from(&entry.real_path);
+        if !rp.is_absolute() {
+            return Err(CliError::Usage(format!(
+                "refusing rollback for non-absolute historical path `{}` in transaction `{tx_id}`",
+                entry.real_path
+            )));
+        }
+        lock_paths.push(rp);
+    }
+    lock_paths.push(InstallLedger::path(state_dir));
+    let _locks = acquire_path_locks(state_dir, &lock_paths)?;
 
-    let mut restored_paths = Vec::new();
-    let mut deleted_paths = Vec::new();
+    enum RollbackStep<'a> {
+        SkipAlreadyRestored,
+        Restore {
+            entry: &'a BackupManifestEntry,
+            bytes: Vec<u8>,
+            perms: Option<Permissions>,
+        },
+        Delete {
+            entry: &'a BackupManifestEntry,
+        },
+    }
+
+    // Phase 1: Preflight EVERY target for drift and preload all backups before mutating anything.
+    let mut plan: Vec<RollbackStep<'_>> = Vec::with_capacity(manifest.entries.len());
     for entry in manifest.entries.iter().rev() {
         let real_path = PathBuf::from(&entry.real_path);
+        let current_bytes = match std::fs::read(&real_path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(CliError::Io(format!(
+                    "read {} for rollback preflight: {e}",
+                    real_path.display()
+                )));
+            }
+        };
+        let current_sha = current_bytes.as_deref().map(sha256_hex);
+
+        if current_sha == entry.before_sha256 {
+            plan.push(RollbackStep::SkipAlreadyRestored);
+            continue;
+        }
+        if current_sha != entry.after_sha256 {
+            return Err(CliError::Usage(format!(
+                "refusing rollback of `{tx_id}`: {} was modified after the transaction (no files were changed)",
+                entry.path
+            )));
+        }
+
         if entry.existed_before {
             let Some(backup_name) = &entry.backup_file else {
                 return Err(CliError::Io(format!(
@@ -3124,16 +3682,90 @@ pub fn rollback_transaction(state_dir: &Path, tx_id: &str) -> Result<RollbackRes
                     entry.index
                 )));
             };
-            let orig_bytes = std::fs::read(backup_dir.join(backup_name))
+            let backup_file_path = backup_dir.join(backup_name);
+            let orig_bytes = std::fs::read(&backup_file_path)
                 .map_err(|e| CliError::Io(format!("read backup {backup_name} for {tx_id}: {e}")))?;
-            write_atomic_preserving_perms(&real_path, &orig_bytes, real_path.exists())?;
-            restored_paths.push(entry.path.clone());
-        } else if real_path.exists() {
-            std::fs::remove_file(&real_path)
-                .map_err(|e| CliError::Io(format!("remove {}: {e}", real_path.display())))?;
-            deleted_paths.push(entry.path.clone());
+            if entry
+                .before_sha256
+                .as_deref()
+                .is_some_and(|expected| sha256_hex(&orig_bytes) != expected)
+            {
+                return Err(CliError::Io(format!(
+                    "backup {backup_name} for `{tx_id}` failed integrity check"
+                )));
+            }
+            // Prefer current file permissions if file still exists, else restore backup file's
+            // preserved permissions (handles `EditAction::Delete` rollback without losing 0600!).
+            let perms = std::fs::metadata(&real_path)
+                .or_else(|_| std::fs::metadata(&backup_file_path))
+                .ok()
+                .map(|m| m.permissions());
+            plan.push(RollbackStep::Restore {
+                entry,
+                bytes: orig_bytes,
+                perms,
+            });
+        } else {
+            plan.push(RollbackStep::Delete { entry });
         }
     }
+
+    // Phase 2: Execute verified restores/deletes.
+    let mut restored_paths = Vec::new();
+    let mut deleted_paths = Vec::new();
+    for step in plan {
+        match step {
+            RollbackStep::SkipAlreadyRestored => {}
+            RollbackStep::Restore {
+                entry,
+                bytes,
+                perms,
+            } => {
+                let real_path = PathBuf::from(&entry.real_path);
+                write_atomic_with_perms(&real_path, &bytes, perms)?;
+                restored_paths.push(entry.path.clone());
+            }
+            RollbackStep::Delete { entry } => {
+                let real_path = PathBuf::from(&entry.real_path);
+                if real_path.exists() {
+                    std::fs::remove_file(&real_path)
+                        .map_err(|e| CliError::Io(format!("remove {}: {e}", real_path.display())))?;
+                    deleted_paths.push(entry.path.clone());
+                }
+            }
+        }
+    }
+
+    // Phase 3: Restore ledger ownership metadata for the rolled-back targets.
+    let mut ledger = InstallLedger::load(state_dir);
+    for entry in manifest.entries.iter().rev() {
+        let key = InstallLedger::path_key(Path::new(&entry.real_path));
+        if entry.ledger_before.was_created_file {
+            ledger.created_files.insert(key.clone());
+        } else {
+            ledger.created_files.remove(&key);
+        }
+        if entry.ledger_before.prev_containers.is_empty() {
+            ledger.created_containers.remove(&key);
+        } else {
+            ledger.created_containers.insert(
+                key,
+                entry.ledger_before.prev_containers.iter().cloned().collect(),
+            );
+        }
+        if !entry.ledger_before.harness.is_empty() {
+            if entry.ledger_before.was_configured_harness {
+                ledger
+                    .configured_harnesses
+                    .insert(entry.ledger_before.harness.clone());
+            } else {
+                ledger
+                    .configured_harnesses
+                    .remove(&entry.ledger_before.harness);
+            }
+        }
+    }
+    ledger.save(state_dir)?;
 
     Ok(RollbackResult {
         contract_version: CLIENTS_CONTRACT_VERSION,
@@ -3442,9 +4074,17 @@ pub fn list_clients(ctx: &ClientContext, workspace: bool) -> ClientListDocument 
             }
             ClientHarness::Gemini => {
                 let mcp = ctx.gemini_mcp_path_for(workspace);
-                files.push(inspect_file_status("mcp", &mcp, ConfigFormat::Jsonc));
+                files.push(inspect_file_status(
+                    "mcp",
+                    &mcp,
+                    ConfigFormat::JsoncNoTrailingComma,
+                ));
                 (
-                    is_json_mcp_configured(&mcp, ConfigFormat::Jsonc, &[&["mcpServers"]]),
+                    is_json_mcp_configured(
+                        &mcp,
+                        ConfigFormat::JsoncNoTrailingComma,
+                        &[&["mcpServers"]],
+                    ),
                     false,
                 )
             }
@@ -3520,6 +4160,7 @@ pub fn plan_clients_delta(
         };
         plan_single_harness_edits(ctx, *h, &opts, &ledger, &mut edits)?;
     }
+    validate_unique_edit_targets(&edits)?;
 
     let doc = ClientPlanDocument {
         contract_version: CLIENTS_CONTRACT_VERSION,
@@ -3557,7 +4198,22 @@ pub fn apply_plan_document(
         ));
     }
 
-    let (_, mut fresh_edits) = plan_clients_delta(
+    let mut expected_by_real: BTreeMap<PathBuf, &PlannedEditSummary> = BTreeMap::new();
+    let mut lock_paths: Vec<PathBuf> = Vec::with_capacity(plan.edits.len() + 1);
+    for edit in &plan.edits {
+        let normalized = normalize_abs_path(Path::new(&edit.real_path));
+        if expected_by_real.insert(normalized.clone(), edit).is_some() {
+            return Err(CliError::Usage(format!(
+                "invalid plan: duplicate target {} in reviewed plan",
+                edit.real_path
+            )));
+        }
+        lock_paths.push(normalized);
+    }
+    lock_paths.push(InstallLedger::path(&ctx.state_dir));
+    let _locks = acquire_path_locks(&ctx.state_dir, &lock_paths)?;
+
+    let (_, fresh_edits) = plan_clients_delta(
         ctx,
         &plan.enable,
         &plan.disable,
@@ -3565,31 +4221,33 @@ pub fn apply_plan_document(
         plan.claude_channel,
     )?;
 
-    // Enforce CAS against the exact `before_sha256` recorded in the reviewed plan.
-    let expected_by_real: BTreeMap<&str, Option<&str>> = plan
-        .edits
-        .iter()
-        .map(|e| (e.real_path.as_str(), e.before_sha256.as_deref()))
-        .collect();
-
-    if fresh_edits.len() != plan.edits.len() {
+    if fresh_edits.len() != expected_by_real.len() {
         return Err(CliError::Usage(
             "stale plan: files on disk changed since planning (re-run `agentchat clients plan`)"
                 .to_string(),
         ));
     }
-    for edit in &mut fresh_edits {
-        let key = edit.real_path.to_string_lossy();
-        let Some(expected_sha) = expected_by_real.get(key.as_ref()) else {
+    for edit in &fresh_edits {
+        let normalized = normalize_abs_path(&edit.real_path);
+        let Some(expected) = expected_by_real.get(&normalized) else {
             return Err(CliError::Usage(format!(
                 "stale plan: unexpected target {} not present in reviewed plan",
                 edit.path.display()
             )));
         };
-        edit.before_sha256 = expected_sha.map(ToString::to_string);
+        if edit.harness != expected.harness
+            || edit.action != expected.action
+            || edit.before_sha256 != expected.before_sha256
+            || edit.after_sha256 != expected.after_sha256
+        {
+            return Err(CliError::Usage(format!(
+                "stale plan: intended edit for {} changed since review (re-run `agentchat clients plan`)",
+                edit.path.display()
+            )));
+        }
     }
 
-    apply_edits_with_state(&ctx.state_dir, &fresh_edits)
+    apply_edits_locked(&ctx.state_dir, &fresh_edits)
 }
 
 /// Reads and parses a [`ClientPlanDocument`] from `reader`.
@@ -3602,8 +4260,13 @@ pub fn read_plan_document(reader: &mut dyn std::io::Read) -> Result<ClientPlanDo
         .take(2 * 1024 * 1024)
         .read_to_string(&mut buf)
         .map_err(|e| CliError::Io(e.to_string()))?;
-    serde_json::from_str(&buf)
-        .map_err(|e| CliError::Usage(format!("invalid plan JSON on stdin: {e}")))
+    serde_json::from_str(&buf).map_err(|e| {
+        CliError::Usage(format!(
+            "invalid plan JSON on stdin at line {}, column {}",
+            e.line(),
+            e.column()
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3927,6 +4590,28 @@ fn check_agy_hooks(
                 ));
                 return;
             }
+            let pretool_wildcard = set
+                .get("PreToolUse")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().any(|group| {
+                        is_wildcard_pretool_matcher(group)
+                            && is_agentchat_hook_entry(group, "agy")
+                    })
+                });
+            if !pretool_wildcard {
+                checks.push(CoherenceCheck::fail(
+                    "agy",
+                    "agy_pretool_matcher_narrow",
+                    Some(path),
+                    format!(
+                        "agy hooks {}: PreToolUse matcher must be `*` so live confinement covers all tools (run `agentchat setup --client agy`)",
+                        path.display()
+                    ),
+                    Some("agentchat setup --client agy".to_string()),
+                ));
+                return;
+            }
             if ctx.verify_binaries {
                 for ev in AGY_HOOK_EVENTS {
                     if let Some(arr) = set.get(ev).and_then(Value::as_array) {
@@ -3991,6 +4676,7 @@ fn check_standard_hooks_file(
         return;
     };
     let mut found_events = BTreeSet::new();
+    let mut pretool_wildcard = false;
     let mut hook_bins = BTreeSet::new();
     for (ev, entry_val) in hooks {
         let Some(arr) = entry_val.as_array() else {
@@ -3999,6 +4685,9 @@ fn check_standard_hooks_file(
         for group in arr {
             if is_agentchat_hook_entry(group, harness) {
                 found_events.insert(ev.as_str());
+                if ev == "PreToolUse" && is_wildcard_pretool_matcher(group) {
+                    pretool_wildcard = true;
+                }
                 if let Some(cmd) = group.get("command").and_then(Value::as_str)
                     && is_agentchat_hook_command(cmd, harness)
                     && let Some(bin) = extract_hook_command_binary(cmd)
@@ -4050,7 +4739,18 @@ fn check_standard_hooks_file(
     for bin in &hook_bins {
         let _ = check_configured_binary(ctx, harness, path, bin, "hooks", checks);
     }
-    if STANDARD_HOOK_EVENTS
+    if found_events.contains("PreToolUse") && !pretool_wildcard {
+        checks.push(CoherenceCheck::fail(
+            harness,
+            "pretool_matcher_narrow",
+            Some(path),
+            format!(
+                "{harness} hooks {}: PreToolUse matcher must be `*` so live confinement covers all tools (run `agentchat setup --client {harness}`)",
+                path.display()
+            ),
+            Some(format!("agentchat setup --client {harness}")),
+        ));
+    } else if STANDARD_HOOK_EVENTS
         .iter()
         .all(|ev| found_events.contains(ev))
     {
@@ -4214,9 +4914,10 @@ fn check_simple_mcp_jsonc(
     harness: &str,
     path: &Path,
     container: &str,
+    format: ConfigFormat,
     checks: &mut Vec<CoherenceCheck>,
 ) {
-    let state = read_config_doc(path, ConfigFormat::Jsonc);
+    let state = read_config_doc(path, format);
     if !check_doc_read_errors(harness, path, &state, checks) {
         return;
     }
@@ -4308,6 +5009,7 @@ pub fn check_client_configs(ctx: &ClientContext) -> Vec<CoherenceCheck> {
         "cursor",
         &ctx.cursor_mcp_path_for(false),
         "mcpServers",
+        ConfigFormat::Jsonc,
         &mut checks,
     );
     check_simple_mcp_jsonc(
@@ -4315,6 +5017,7 @@ pub fn check_client_configs(ctx: &ClientContext) -> Vec<CoherenceCheck> {
         "cursor",
         &ctx.cursor_mcp_path_for(true),
         "mcpServers",
+        ConfigFormat::Jsonc,
         &mut checks,
     );
 
@@ -4324,6 +5027,7 @@ pub fn check_client_configs(ctx: &ClientContext) -> Vec<CoherenceCheck> {
         "zed",
         &ctx.zed_settings_path_for(false),
         "context_servers",
+        ConfigFormat::Jsonc,
         &mut checks,
     );
     check_simple_mcp_jsonc(
@@ -4331,15 +5035,17 @@ pub fn check_client_configs(ctx: &ClientContext) -> Vec<CoherenceCheck> {
         "zed",
         &ctx.zed_settings_path_for(true),
         "context_servers",
+        ConfigFormat::Jsonc,
         &mut checks,
     );
 
-    // 7. Gemini CLI
+    // 7. Gemini CLI (accepts comments, rejects trailing commas in 0.64.0)
     check_simple_mcp_jsonc(
         ctx,
         "gemini",
         &ctx.gemini_mcp_path_for(false),
         "mcpServers",
+        ConfigFormat::JsoncNoTrailingComma,
         &mut checks,
     );
     check_simple_mcp_jsonc(
@@ -4347,6 +5053,7 @@ pub fn check_client_configs(ctx: &ClientContext) -> Vec<CoherenceCheck> {
         "gemini",
         &ctx.gemini_mcp_path_for(true),
         "mcpServers",
+        ConfigFormat::JsoncNoTrailingComma,
         &mut checks,
     );
 
@@ -5268,5 +5975,162 @@ mod tests {
             modern["follow_ups"]["requires_session_restart"].as_bool(),
             Some(true)
         );
+    }
+
+    #[test]
+    fn narrow_pretool_matcher_is_flagged_by_doctor_and_repaired_without_broadening_sibling() {
+        let (root, ctx) = temp_ctx("narrow-matcher");
+        let hooks_path = ctx.claude_hooks_path_for(false);
+        std::fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hooks_path,
+            serde_json::to_string_pretty(&json!({
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [
+                                { "type": "command", "command": "user-bash-guard" },
+                                { "type": "command", "command": "/opt/bin/agentchat hook claude PreToolUse", "timeout": 35 }
+                            ]
+                        }
+                    ],
+                    "SessionStart": [{ "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook claude SessionStart", "timeout": 35 }] }],
+                    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook claude UserPromptSubmit", "timeout": 35 }] }],
+                    "Stop": [{ "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook claude Stop", "timeout": 35 }] }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let checks = check_client_configs(&ctx);
+        assert!(
+            checks.iter().any(|c| c.code == "pretool_matcher_narrow" && !c.ok),
+            "expected pretool_matcher_narrow failure: {checks:?}"
+        );
+
+        let edits = plan_edits(&ctx, ClientHarness::Claude, &ClientSetupOptions::default()).unwrap();
+        let hook_edit = edits
+            .iter()
+            .find(|e| e.path.ends_with("settings.json"))
+            .unwrap();
+        let after: Value = serde_json::from_str(&hook_edit.after).unwrap();
+        let groups = after["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["matcher"], "Bash");
+        assert_eq!(groups[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(groups[0]["hooks"][0]["command"], "user-bash-guard");
+        assert_eq!(groups[1]["matcher"], "*");
+        assert_eq!(groups[1]["hooks"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn owned_entry_secrets_redacted_in_deltas_and_chained_hook_commands_ignored() {
+        let (root, ctx) = temp_ctx("owned-secret-redaction");
+        let secret = "sk_owned_SECRET_TOKEN_123456";
+        let claude_mcp = ctx.claude_mcp_path_for(false);
+        std::fs::write(
+            &claude_mcp,
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "agent-chat": {
+                        "command": "/old/agentchat-mcp",
+                        "args": ["--secret-flag", secret],
+                        "env": { "AGENTCHAT_IPC_COOKIE": secret },
+                        "headers": { "Authorization": format!("Bearer {secret}") }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (plan_doc, edits) =
+            plan_clients_delta(&ctx, &["claude".to_string()], &[], false, false).unwrap();
+        let plan_json = serde_json::to_string_pretty(&plan_doc).unwrap();
+        assert!(!plan_json.contains(secret), "owned secret leaked in plan: {plan_json}");
+        for e in &edits {
+            let dbg = format!("{e:?}");
+            assert!(!dbg.contains(secret), "owned secret leaked in Debug: {dbg}");
+        }
+
+        // CM-18: structured hook parser rejects chained commands and non-agentchat wrappers.
+        assert!(is_agentchat_hook_command("/opt/bin/agentchat hook claude PreToolUse", "claude"));
+        assert!(is_agentchat_hook_command("'/opt/my dir/agentchat' hook codex Stop", "codex"));
+        assert!(!is_agentchat_hook_command("echo 'agentchat hook claude PreToolUse'", "claude"));
+        assert!(!is_agentchat_hook_command(
+            "/opt/bin/agentchat hook claude PreToolUse && rm -rf /tmp/x",
+            "claude"
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_refuses_human_drift_and_empty_apply_creates_no_backup_and_plan_checks_after_hash() {
+        let (root, mut ctx) = temp_ctx("rollback-drift-cas");
+        // CM-23: empty apply creates no backups.
+        let empty = apply_edits_with_state(&ctx.state_dir, &[]).unwrap();
+        assert!(empty.tx_id.is_empty());
+        assert!(!ctx.state_dir.join("backups").exists());
+
+        // CM-15: plan with changed binary (after_sha256 drift) is refused by apply_plan_document.
+        let (plan_doc, _) =
+            plan_clients_delta(&ctx, &["claude".to_string()], &[], false, false).unwrap();
+        ctx.mcp_bin = "/different/bin/agentchat-mcp".to_string();
+        assert!(apply_plan_document(&ctx, &plan_doc).is_err());
+
+        // Apply valid plan, then simulate post-apply human drift -> rollback refuses without touching files.
+        let (plan_doc2, _) =
+            plan_clients_delta(&ctx, &["claude".to_string()], &[], false, false).unwrap();
+        let applied = apply_plan_document(&ctx, &plan_doc2).unwrap();
+        let claude_mcp = ctx.claude_mcp_path_for(false);
+        std::fs::write(&claude_mcp, "{\n  \"human\": \"edit\"\n}\n").unwrap();
+        let err = rollback_transaction(&ctx.state_dir, &applied.tx_id).unwrap_err();
+        assert!(err.to_string().contains("modified after the transaction"));
+        assert!(std::fs::read_to_string(&claude_mcp).unwrap().contains("human"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_owned_empty_containers_are_not_pruned_on_remove_and_gemini_rejects_trailing_commas() {
+        let (root, ctx) = temp_ctx("preserve-containers-gemini");
+        // User already created [mcp_servers] before Agent Chat was installed (not in ledger).
+        let codex_toml = ctx.codex_mcp_path_for(false);
+        std::fs::create_dir_all(codex_toml.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_toml,
+            "# keep my header\n[mcp_servers]\n[mcp_servers.agent-chat]\ncommand = \"/opt/bin/agentchat-mcp\"\n",
+        )
+        .unwrap();
+        let remove_opts = ClientSetupOptions {
+            remove: true,
+            ..ClientSetupOptions::default()
+        };
+        let edits = plan_edits(&ctx, ClientHarness::Codex, &remove_opts).unwrap();
+        let toml_edit = edits.iter().find(|e| e.path.ends_with("config.toml")).unwrap();
+        assert!(
+            toml_edit.after.contains("[mcp_servers]"),
+            "user-owned [mcp_servers] table was pruned: {}",
+            toml_edit.after
+        );
+
+        // CM-61: Gemini rejects trailing commas in both plan and doctor.
+        let gemini_path = ctx.gemini_mcp_path_for(false);
+        std::fs::create_dir_all(gemini_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &gemini_path,
+            "{\n  // comment ok\n  \"mcpServers\": {},\n}\n",
+        )
+        .unwrap();
+        assert!(plan_edits(&ctx, ClientHarness::Gemini, &ClientSetupOptions::default()).is_err());
+        let checks = check_client_configs(&ctx);
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.harness == "gemini" && c.code == "invalid_syntax" && !c.ok)
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

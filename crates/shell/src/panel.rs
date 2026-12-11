@@ -43,6 +43,16 @@ impl DecisionRouter {
     pub fn is_shown(&self, hold: &HoldId) -> bool {
         self.shown.contains(hold)
     }
+
+    /// Reverts a failed `ShowDecision` so the next snapshot retries showing it.
+    pub fn mark_show_failed(&mut self, hold: &HoldId) {
+        self.shown.remove(hold);
+    }
+
+    /// Reverts a failed `HideDecision` so the next snapshot retries hiding it.
+    pub fn mark_hide_failed(&mut self, hold: HoldId) {
+        self.shown.insert(hold);
+    }
 }
 
 /// What the panel shows while the daemon is unreachable: nothing actionable, calm offline copy.

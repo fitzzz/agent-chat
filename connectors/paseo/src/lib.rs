@@ -399,9 +399,9 @@ impl Connector for PaseoConnector {
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ConnectorError::Drift("paseo agent without `id`".to_string()))?;
-            let process = agent
-                .get("pid")
-                .and_then(Value::as_u64)
+            let explicit_pid = agent.get("pid").and_then(Value::as_u64);
+            let used_fallback_daemon_pid = explicit_pid.is_none() && fallback_daemon_pid.is_some();
+            let process = explicit_pid
                 .or(fallback_daemon_pid)
                 .and_then(|p| serde_json::from_value(json!(p)).ok())
                 .and_then(|pid| self.env.processes.info(pid))
@@ -411,6 +411,9 @@ impl Connector for PaseoConnector {
                 });
             let mut metadata = Map::new();
             metadata.insert("single_writer".to_string(), json!(true));
+            if used_fallback_daemon_pid && process.is_some() {
+                metadata.insert("shared_daemon_pid".to_string(), json!(true));
+            }
             if let Some(provider) = agent.get("provider").and_then(Value::as_str) {
                 metadata.insert("provider".to_string(), json!(provider));
             }

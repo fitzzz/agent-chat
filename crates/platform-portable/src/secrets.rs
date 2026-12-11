@@ -6,6 +6,8 @@
 //! permissions while keeping `platform-portable` free of OS conditionals (Rule A6).
 
 use std::fmt;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +16,7 @@ use agentchat_platform_api::{PlatformError, SecretStore, SecretStoreStatus};
 use async_trait::async_trait;
 use zeroize::Zeroizing;
 
-use crate::entropy::to_hex;
+use crate::entropy::{random_32, to_hex};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -83,6 +85,17 @@ impl SecretStore for FileSecretStore {
 
     async fn get(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError> {
         let path = self.path_for(key)?;
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return Err(PlatformError::PermissionDenied(format!(
+                    "secret file {} must be a regular file, not a symlink",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io("inspect secret", &e)),
+        }
         match tokio::fs::read(&path).await {
             Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -95,15 +108,30 @@ impl SecretStore for FileSecretStore {
         if let Some(writer) = &self.writer {
             return writer(&path, value);
         }
+        if let Ok(meta) = std::fs::symlink_metadata(&self.dir)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(PlatformError::PermissionDenied(format!(
+                "secret directory {} must be a real directory, not a symlink",
+                self.dir.display()
+            )));
+        }
         tokio::fs::create_dir_all(&self.dir)
             .await
             .map_err(|e| io("create secret directory", &e))?;
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = to_hex(&random_32()?[..8]);
         let tmp = self
             .dir
-            .join(format!(".secret.tmp.{}.{seq}", std::process::id()));
-        if let Err(e) = tokio::fs::write(&tmp, value).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
+            .join(format!(".secret.tmp.{}.{seq}.{nonce}", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            file.write_all(value)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
             return Err(io("write secret", &e));
         }
         if let Err(e) = tokio::fs::rename(&tmp, &path).await {

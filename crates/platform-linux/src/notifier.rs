@@ -72,10 +72,22 @@ struct Ids {
 
 impl Ids {
     fn insert(&mut self, key: &str, id: u32) {
-        if let Some(old) = self.by_key.insert(key.to_string(), id) {
-            self.by_id.remove(&old);
+        if id == 0 {
+            return;
         }
-        self.by_id.insert(id, key.to_string());
+        if let Some(old_id) = self.by_key.insert(key.to_string(), id)
+            && old_id != id
+        {
+            self.by_id.remove(&old_id);
+        }
+        // Maintain a strict bijection: if the daemon reused `id` previously mapped to another key,
+        // evict the stale reverse entry so dismissing or invoking never hits the wrong hold.
+        if let Some(prev_key) = self.by_id.insert(id, key.to_string())
+            && prev_key != key
+            && self.by_key.get(&prev_key) == Some(&id)
+        {
+            self.by_key.remove(&prev_key);
+        }
     }
 
     fn remove_id(&mut self, id: u32) -> Option<String> {
@@ -84,6 +96,11 @@ impl Ids {
             self.by_key.remove(&key);
         }
         Some(key)
+    }
+
+    fn clear(&mut self) {
+        self.by_key.clear();
+        self.by_id.clear();
     }
 }
 
@@ -231,6 +248,13 @@ impl Notifier for FreedesktopNotifier {
             .receive_notification_closed()
             .await
             .map_err(|e| dbus_err("subscribe NotificationClosed", &e))?;
+        let mut owner_changed = if let Ok(dbus_proxy) =
+            zbus::fdo::DBusProxy::new(proxy.inner().connection()).await
+        {
+            dbus_proxy.receive_name_owner_changed().await.ok()
+        } else {
+            None
+        };
         let ids = Arc::clone(&self.ids);
         let task = tokio::spawn(async move {
             loop {
@@ -249,6 +273,22 @@ impl Notifier for FreedesktopNotifier {
                         let Ok(args) = signal.args() else { continue };
                         let key = ids.lock().ok().and_then(|mut g| g.remove_id(args.id));
                         key.map(|key| NotificationEvent::Closed { key })
+                    }
+                    signal = async {
+                        match owner_changed.as_mut() {
+                            Some(stream) => next_item(stream).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if let Some(sig) = signal
+                            && let Ok(args) = sig.args()
+                            && args.name().as_str() == "org.freedesktop.Notifications"
+                            && let Ok(mut g) = ids.lock()
+                        {
+                            tracing::info!("notification daemon owner changed; clearing stale notification ID map");
+                            g.clear();
+                        }
+                        None
                     }
                 };
                 if let Some(event) = event
@@ -370,6 +410,13 @@ mod tests {
         assert_eq!(ids.remove_id(9).as_deref(), Some("hold-a"));
         assert!(ids.by_key.is_empty());
         assert_eq!(ids.remove_id(77), None);
+
+        // CM-115: reused notification ID must evict the previous key to preserve bijection.
+        ids.insert("hold-old", 1);
+        ids.insert("hold-new", 1);
+        assert_eq!(ids.by_key.get("hold-old"), None);
+        assert_eq!(ids.by_key.get("hold-new"), Some(&1));
+        assert_eq!(ids.by_id.get(&1).map(String::as_str), Some("hold-new"));
     }
 
     #[test]

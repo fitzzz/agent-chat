@@ -162,10 +162,14 @@ fn kind_of(style: ActionStyle) -> ButtonKind {
 }
 
 /// Whether the inline reply box is offered for `card`.
+///
+/// Action escalations (`card.action_request.is_some()`) require an explicit allow/decline decision
+/// on the requested tool action and must never offer an ordinary text-reply box.
 #[must_use]
 pub fn offers_reply(card: &ApprovalCard) -> bool {
-    card.choices.iter().any(|c| is_reply(&c.label))
-        || matches!(card.intent, agentchat_protocol::Intent::Ask)
+    card.action_request.is_none()
+        && (card.choices.iter().any(|c| is_reply(&c.label))
+            || matches!(card.intent, agentchat_protocol::Intent::Ask))
 }
 
 fn sender_line(card: &ApprovalCard) -> String {
@@ -793,6 +797,18 @@ mod tests {
             m.cautions.as_deref(),
             Some("Wants an action, not just an answer")
         );
+
+        // CM-27: Action escalation with Intent::Ask must NOT offer Reply.
+        let mut ask_action = action_card();
+        ask_action.intent = Intent::Ask;
+        assert!(!offers_reply(&ask_action));
+        let ask_action_model = card_model(&ask_action, CardLayout::Inline);
+        assert!(
+            !ask_action_model
+                .buttons
+                .iter()
+                .any(|b| b.action == CardAction::Reply)
+        );
     }
 
     #[test]
@@ -839,6 +855,7 @@ mod tests {
     #[test]
     fn presenter_reply_choice_becomes_the_inline_reply_button() {
         let mut card = action_card();
+        card.action_request = None;
         card.choices
             .insert(2, button("Reply", ActionStyle::Secondary, "t-reply"));
         let m = card_model(&card, CardLayout::Inline);

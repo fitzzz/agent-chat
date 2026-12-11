@@ -358,7 +358,7 @@ async fn hook_strips_utf8_bom_from_stdin_json() {
             serde_json::to_value(HelloResult {
                 ipc_version: IPC_VERSION,
                 view_contract: VIEW_CONTRACT_VERSION,
-                bound_endpoint: None,
+                bound_endpoint: Some("ep-claude-test".into()),
             })
             .unwrap(),
         )
@@ -400,7 +400,7 @@ async fn hook_accepts_empty_stdin_as_empty_json_object() {
             serde_json::to_value(HelloResult {
                 ipc_version: IPC_VERSION,
                 view_contract: VIEW_CONTRACT_VERSION,
-                bound_endpoint: None,
+                bound_endpoint: Some("ep-claude-test".into()),
             })
             .unwrap(),
         )
@@ -420,5 +420,61 @@ async fn hook_accepts_empty_stdin_as_empty_json_object() {
             .unwrap();
     server.await.unwrap();
     assert_eq!(output.status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn unbound_pretool_hook_falls_back_to_live_confine_markers() {
+    let (dir, endpoint) = temp_endpoint("unbound-marker");
+    let confine = std::path::Path::new(&endpoint)
+        .parent()
+        .unwrap()
+        .join("confine");
+    std::fs::create_dir_all(&confine).unwrap();
+    std::fs::write(
+        confine.join("active.json"),
+        json!({
+            "endpoint": "ep", "harness": "claude", "phase": "answering",
+            "capability": "read_only", "repo_root": null, "cwd": null,
+            "ticket": "tk_01ARZ3NDEKTSV4RRFFQ69G5FAV", "expires_at": u64::MAX / 4
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let listener = PortableIpc.bind(&endpoint).await.unwrap();
+    let server = tokio::spawn(async move {
+        let conn = listener.accept().await.unwrap();
+        let (r, mut w) = tokio::io::split(conn.stream);
+        let mut r = BufReader::new(r);
+        let hello = read_request(&mut r).await;
+        write_response(
+            &mut w,
+            hello.id,
+            serde_json::to_value(HelloResult {
+                ipc_version: IPC_VERSION,
+                view_contract: VIEW_CONTRACT_VERSION,
+                bound_endpoint: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    });
+
+    let ep = endpoint.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        spawn_hook(
+            &ep,
+            "claude",
+            "PreToolUse",
+            br#"{"tool_name":"Bash","tool_input":{"command":"rm -rf build"}}"#,
+        )
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["hookSpecificOutput"]["permissionDecision"], "deny");
     let _ = std::fs::remove_dir_all(&dir);
 }

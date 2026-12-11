@@ -66,6 +66,7 @@ async fn anthropic_messages_sse_streams_tool_use_then_text_at_zero_cost() {
     let server = start_mock_server(MockModelConfig {
         bind_addr: String::new(),
         scenario: tool_scenario(),
+        ..MockModelConfig::default()
     })
     .await
     .unwrap();
@@ -141,6 +142,7 @@ async fn openai_responses_streaming_function_call() {
     let server = start_mock_server(MockModelConfig {
         bind_addr: String::new(),
         scenario: tool_scenario(),
+        ..MockModelConfig::default()
     })
     .await
     .unwrap();
@@ -200,6 +202,7 @@ async fn openai_chat_completions_streaming_tool_calls_and_done() {
     let server = start_mock_server(MockModelConfig {
         bind_addr: String::new(),
         scenario: tool_scenario(),
+        ..MockModelConfig::default()
     })
     .await
     .unwrap();
@@ -265,8 +268,76 @@ async fn non_loopback_bind_is_refused() {
     let err = start_mock_server(MockModelConfig {
         bind_addr: "0.0.0.0:0".to_string(),
         scenario: Scenario::default(),
+        ..MockModelConfig::default()
     })
     .await
     .unwrap_err();
     assert!(err.to_string().contains("loopback"));
+}
+
+#[tokio::test]
+async fn inbox_then_reply_propagates_live_ticket_and_adapts_tool_names() {
+    let server = start_mock_server(MockModelConfig {
+        bind_addr: String::new(),
+        scenario: Scenario::inbox_then_reply(),
+        ..MockModelConfig::default()
+    })
+    .await
+    .unwrap();
+    let url = format!("{}/v1/messages", server.base_url());
+    let tools = json!([
+        { "name": "mcp__agentchat__inbox", "input_schema": { "type": "object" } },
+        { "name": "mcp__agentchat__reply", "input_schema": { "type": "object" } },
+    ]);
+    // Turn 1: adapted inbox tool name.
+    let r1: Value = client()
+        .post(&url)
+        .json(&json!({
+            "model": "claude-mock",
+            "messages": [{ "role": "user", "content": "check inbox" }],
+            "tools": tools,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["content"][0]["name"], "mcp__agentchat__inbox");
+
+    // Turn 2: tool result carries a real tk_... ticket; reply must echo that exact ticket.
+    let live_ticket = "tk_01J9Z1Z1Z1Z1Z1Z1Z1Z1Z1Z1Z1";
+    let r2: Value = client()
+        .post(&url)
+        .json(&json!({
+            "model": "claude-mock",
+            "messages": [
+                { "role": "user", "content": format!("inbox returned ticket {live_ticket}") }
+            ],
+            "tools": tools,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["content"][0]["name"], "mcp__agentchat__reply");
+    assert_eq!(r2["content"][0]["input"]["ticket"], live_ticket);
+    assert!(r2["content"][0]["input"]["text"].is_string());
+
+    // By default /__mock/requests is not exposed (CM-113).
+    let rec = client()
+        .get(format!("{}/__mock/requests", server.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rec.status(), 404);
+
+    // Loading a new scenario clears prior recorded requests.
+    assert_eq!(server.requests().len(), 2);
+    server.load(Scenario::default());
+    assert!(server.requests().is_empty());
+
+    server.shutdown().await;
 }

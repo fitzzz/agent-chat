@@ -150,7 +150,7 @@ enum Command {
     /// Decide one request without the review view (interactive confirmation).
     Approve {
         hold: String,
-        /// live | side-helper | shared-files | send-reply | decline
+        /// live | side-helper | shared-files | send-reply | allow-once | allow-turn | allow-session | decline
         #[arg(long)]
         decision: String,
         #[arg(long)]

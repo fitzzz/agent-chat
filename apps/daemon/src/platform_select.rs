@@ -25,20 +25,45 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), PlatformEr
     os::write_private_file(path, contents)
 }
 
-/// Creates `dir` (and parents) with owner-only (`0700` on Unix) permissions.
+/// Creates `dir` (and parents) with owner-only (`0700` on Unix) permissions, refusing symlinks
+/// or directories owned by another user.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), PlatformError> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(PlatformError::PermissionDenied(format!(
+            "{} must be a real directory, not a symlink",
+            dir.display()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::fs::{DirBuilder, Permissions};
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)
             .map_err(|e| PlatformError::Io(format!("create private dir {}: {e}", dir.display())))?;
-        let meta = std::fs::metadata(dir)
-            .map_err(|e| PlatformError::Io(format!("stat {}: {e}", dir.display())))?;
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| PlatformError::Io(format!("lstat {}: {e}", dir.display())))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(PlatformError::PermissionDenied(format!(
+                "{} must be a real directory, not a symlink",
+                dir.display()
+            )));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(uid) = agentchat_platform_linux::files::current_euid()
+            && meta.uid() != uid
+        {
+            return Err(PlatformError::PermissionDenied(format!(
+                "{} is owned by uid {}, not {uid}",
+                dir.display(),
+                meta.uid()
+            )));
+        }
         if meta.permissions().mode() & 0o777 != 0o700 {
             std::fs::set_permissions(dir, Permissions::from_mode(0o700))
                 .map_err(|e| PlatformError::Io(format!("chmod {}: {e}", dir.display())))?;
@@ -52,32 +77,78 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), PlatformError> {
     }
 }
 
-/// Enforces owner-only (`0600` on Unix) permissions on `path` and any SQLite `-wal`/`-shm`
-/// sidecar files alongside it.
-pub fn restrict_private_file(path: &Path) -> Result<(), PlatformError> {
+/// Atomically creates an empty owner-only (`0600` on Unix) file if it does not yet exist,
+/// without ever truncating an existing file or following a symlink.
+pub fn create_private_file_if_missing(path: &Path) -> Result<(), PlatformError> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::fs::Permissions;
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let mut targets = vec![path.to_path_buf()];
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            targets.push(path.with_file_name(format!("{name}-wal")));
-            targets.push(path.with_file_name(format!("{name}-shm")));
-        }
-        for target in targets {
-            if target.exists() {
-                std::fs::set_permissions(&target, Permissions::from_mode(0o600))
-                    .map_err(|e| PlatformError::Io(format!("chmod {}: {e}", target.display())))?;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(_file) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(path)
+                .map_err(|err| PlatformError::Io(format!("lstat {}: {err}", path.display())))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(PlatformError::PermissionDenied(format!(
+                    "{} must be a regular file, not a symlink",
+                    path.display()
+                )));
             }
+            Ok(())
         }
-        Ok(())
+        Err(e) => Err(PlatformError::Io(format!(
+            "create private file {}: {e}",
+            path.display()
+        ))),
     }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
+}
+
+/// Enforces owner-only (`0600` on Unix) permissions on `path` and any SQLite `-wal`/`-shm`
+/// sidecar files alongside it, refusing symlinks and non-regular files.
+pub fn restrict_private_file(path: &Path) -> Result<(), PlatformError> {
+    let mut targets = vec![path.to_path_buf()];
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        targets.push(path.with_file_name(format!("{name}-wal")));
+        targets.push(path.with_file_name(format!("{name}-shm")));
     }
+    for target in targets {
+        let meta = match std::fs::symlink_metadata(&target) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(PlatformError::Io(format!(
+                    "lstat {}: {e}",
+                    target.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(PlatformError::PermissionDenied(format!(
+                "{} must be a regular file, not a symlink",
+                target.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::fs::Permissions;
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .open(&target)
+                .map_err(|e| PlatformError::Io(format!("open {}: {e}", target.display())))?;
+            file.set_permissions(Permissions::from_mode(0o600))
+                .map_err(|e| PlatformError::Io(format!("fchmod {}: {e}", target.display())))?;
+        }
+    }
+    Ok(())
 }
 
 /// Hyprland window rules for review popups (Linux desktops only).
