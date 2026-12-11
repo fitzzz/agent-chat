@@ -105,7 +105,7 @@ func (m *model) viewWelcomeCTA() string {
 		if i < 5 {
 			b.WriteString(th.accent.Bold(true).Render(string(cta[i])))
 		} else {
-			b.WriteString(th.body.Render(string(cta[i])))
+			b.WriteString(th.mute.Render(string(cta[i])))
 		}
 	}
 	switch {
@@ -197,18 +197,19 @@ func (m *model) viewSignIn(cw, bodyH int) block {
 
 	case signDone:
 		tick := lipgloss.NewStyle().Foreground(m.popColor("signin", th.green)).Bold(true).Render("✓")
-		who := ""
-		if m.signAccount != "" {
-			who = th.dim.Render(clip(m.signAccount, bw))
-		}
 		out = []string{
 			center(tick+" "+th.title.Render("Signed in"), bw),
-			center(who, bw),
+			"",
+		}
+		for _, l := range m.viewSignGreeting(bw) {
+			out = append(out, center(l, bw))
+		}
+		out = append(out,
 			"",
 			center(m.viewWire(bw), bw),
 			"",
 			center(m.cta("Press enter to continue"), bw),
-		}
+		)
 	}
 
 	// Every other phase sits in the middle of the same fixed-height page.
@@ -259,6 +260,70 @@ func (m *model) viewChoice(choice, bw int) []string {
 		return gradBox(th, rows, bw)
 	}
 	return box("", rows, bw, th.line)
+}
+
+// signGreeting builds the signed-in welcome line, clipping cleanly for narrow
+// terminals.
+func (m *model) signGreeting(bw int) string {
+	full := "Welcome to the singularity."
+	if who := strings.TrimSpace(m.signAccount); who != "" {
+		full = "Welcome to the singularity, " + who + "."
+	}
+	return clip(full, max(12, bw-10))
+}
+
+const (
+	signGreetDelay = 10 // frames before the greeting starts typing
+	signGreetStep  = 2  // frames per typed rune
+)
+
+func (m *model) signGreetTyped(bw int) int {
+	n := len([]rune(m.signGreeting(bw)))
+	if m.noMotion {
+		return n
+	}
+	return max(0, min(n, (m.signGreetFrame-signGreetDelay)/signGreetStep))
+}
+
+// viewSignGreeting renders the singularity greeting inside a sleek Lip Gloss
+// rainbow-bordered ribbon, typing out one character at a time in the brand
+// gradient while holding a fixed width so nothing shifts as it types.
+func (m *model) viewSignGreeting(bw int) []string {
+	th := m.th
+	runes := []rune(m.signGreeting(bw))
+	n := m.signGreetTyped(bw)
+
+	bg := th.surface
+	lead := lipgloss.NewStyle().Foreground(th.amber).Background(bg).Bold(true).Render("✦")
+	sp := lipgloss.NewStyle().Background(bg).Render(" ")
+
+	var b strings.Builder
+	b.WriteString(sp + lead + sp + sp)
+	for i := 0; i < n; i++ {
+		f := 0.0
+		if len(runes) > 1 {
+			f = float64(i) / float64(len(runes)-1)
+		}
+		st := lipgloss.NewStyle().Bold(true).Foreground(th.brandAt(f)).Background(bg)
+		b.WriteString(st.Render(string(runes[i])))
+	}
+	used := n
+	if !m.noMotion && n < len(runes) && m.signGreetFrame >= signGreetDelay {
+		b.WriteString(lipgloss.NewStyle().Foreground(th.violet).Background(bg).Render("▏"))
+		used++
+	}
+	if rem := len(runes) - used; rem > 0 {
+		b.WriteString(lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", rem)))
+	}
+	b.WriteString(sp + sp)
+
+	// Lip Gloss rounded rainbow-gradient border around the tinted greeting strip.
+	card := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForegroundBlend(th.violet, th.pink, th.coral, th.amber, th.coral, th.pink, th.violet).
+		BorderForegroundBlendOffset(int(m.borderPhase)).
+		Background(bg)
+	return strings.Split(card.Render(b.String()), "\n")
 }
 
 // viewWire draws the line between this PC and Agent Chat. It is not on screen

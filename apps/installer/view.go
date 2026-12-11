@@ -211,11 +211,12 @@ func (m *model) arrow(focused bool) string {
 	return lipgloss.NewStyle().Foreground(m.th.violet).Bold(true).Render("❯") + " "
 }
 
-// cta is the "press enter" line that closes a page.
+// cta is the "press enter" line that closes a page, matching the footer
+// hierarchy: bold white hotkey against muted grey surrounding text.
 func (m *model) cta(text string) string {
 	th := m.th
 	before, after, _ := strings.Cut(text, "enter")
-	return th.gradientText("→", true) + " " + th.body.Render(before) + th.keycap.Render("enter") + th.body.Render(after)
+	return th.gradientText("→", true) + " " + th.mute.Render(before) + th.keycap.Render("enter") + th.mute.Render(after)
 }
 
 // box draws a rounded card with an optional title set into its top edge.

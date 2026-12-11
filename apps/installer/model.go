@@ -114,23 +114,24 @@ type model struct {
 	ctaArrow     spring
 
 	// sign in
-	signPhase   int
-	signChoice  int
-	signRun     int // bumps on every attempt, so late messages are ignored
-	signCancel  context.CancelFunc
-	signStatus  string
-	signURL     string // where to sign in, when no browser could be opened
-	signCode    string
-	signManual  bool // the CLI could not open a browser: show the link
-	signErr     string
-	signServer  string // the server this PC is signed in to
-	signAccount string
-	urlInput    textinput.Model
-	urlErr      string
-	selfOpen    spring // the URL field unfolding under Self-hosted
-	wireOpen    spring // the track unfolding into view
-	wire        spring // the travelling dot
-	wireFill    spring // the line filling in once signed in
+	signPhase      int
+	signChoice     int
+	signRun        int // bumps on every attempt, so late messages are ignored
+	signCancel     context.CancelFunc
+	signStatus     string
+	signURL        string // where to sign in, when no browser could be opened
+	signCode       string
+	signManual     bool // the CLI could not open a browser: show the link
+	signErr        string
+	signServer     string // the server this PC is signed in to
+	signAccount    string
+	signGreetFrame int // types out the signed-in singularity greeting
+	urlInput       textinput.Model
+	urlErr         string
+	selfOpen       spring // the URL field unfolding under Self-hosted
+	wireOpen       spring // the track unfolding into view
+	wire           spring // the travelling dot
+	wireFill       spring // the line filling in once signed in
 
 	// harnesses
 	selected map[string]bool
@@ -571,7 +572,7 @@ func (m *model) needsFrames() bool {
 	case stepWelcome:
 		return true // gentle shimmer keeps the hero alive
 	case stepSignIn:
-		if m.signPhase == signConnecting || m.signPhase == signLoading {
+		if m.signPhase == signConnecting || m.signPhase == signLoading || (m.signPhase == signDone && !m.noMotion) {
 			return true
 		}
 	case stepTools:
@@ -643,6 +644,9 @@ func (m *model) advance() {
 		if m.signPhase == signConnecting && m.stepFrame%34 == 12 {
 			m.wire.target = 1 - m.wire.target
 		}
+		if m.signPhase == signDone {
+			m.signGreetFrame++
+		}
 	case stepApply:
 		m.advanceApply()
 	case stepReady:
@@ -704,6 +708,9 @@ func (m *model) goTo(s step) {
 
 	switch s {
 	case stepSignIn:
+		if m.signPhase == signDone {
+			m.signGreetFrame = 0
+		}
 		m.focusURL()
 	case stepApply:
 		m.startApply()
@@ -741,6 +748,7 @@ func (m *model) onStatus(msg statusMsg) {
 		wants := m.wantServer != "" && strings.TrimRight(m.wantServer, "/") != strings.TrimRight(m.signServer, "/")
 		if !wants {
 			m.signPhase = signDone
+			m.signGreetFrame = 0
 			m.wireOpen.set(1)
 			m.wire.set(0.5)
 			m.wireFill.set(1)
@@ -955,6 +963,7 @@ func (m *model) onSignDone(err error) tea.Cmd {
 		return nil
 	}
 	m.signPhase = signDone
+	m.signGreetFrame = 0
 	m.wireOpen.target = 1
 	m.wire.target = 0.5
 	m.wireFill.target = 1
@@ -1086,6 +1095,7 @@ func (m *model) keySignIn(msg tea.KeyPressMsg, k string) tea.Cmd {
 		case "esc":
 			if m.status.SignedIn() && m.wantServer == "" {
 				m.signPhase = signDone // back out of "switch server"
+				m.signGreetFrame = 0
 				m.focusURL()
 				return nil
 			}

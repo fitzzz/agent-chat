@@ -262,6 +262,41 @@ func TestSignInTrackChevronsFaceInward(t *testing.T) {
 	}
 }
 
+func TestSignedInTypesSingularityGreeting(t *testing.T) {
+	f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = false, false, "" })
+	m := newTestModel(t, f.be, 120, 38, options{})
+	press(m, "enter") // Sign in
+	press(m, "enter") // sign in via fake -> signDone with account "Fitz"
+	if m.signPhase != signDone {
+		t.Fatalf("expected signDone, got phase %d", m.signPhase)
+	}
+	if strings.Contains(screen(m), "Welcome to the singularity") {
+		t.Fatal("the greeting should type in rather than appearing on frame 0")
+	}
+	seen := map[int]bool{}
+	for i := 0; i < 160; i++ {
+		frames(m, 1)
+		seen[m.signGreetTyped(58)] = true
+	}
+	want := "Welcome to the singularity, " + m.signAccount + "."
+	for n := 1; n <= len([]rune(want)); n++ {
+		if !seen[n] {
+			t.Fatalf("singularity greeting skipped length %d: it must type one character at a time", n)
+		}
+	}
+	s := screen(m)
+	if !strings.Contains(s, want) {
+		t.Fatalf("finished signed-in screen should show %q:\n%s", want, s)
+	}
+	// Blank line separates Signed in from the greeting plaque.
+	lines := strings.Split(s, "\n")
+	for i, l := range lines {
+		if strings.Contains(l, "✓ Signed in") && i+1 < len(lines) && strings.TrimSpace(lines[i+1]) != "" {
+			t.Fatalf("expected a blank line below Signed in, got %q", lines[i+1])
+		}
+	}
+}
+
 func TestToolsPageHeadingAndToggles(t *testing.T) {
 	f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer })
 	for _, sz := range [][2]int{{120, 38}, {80, 24}} {

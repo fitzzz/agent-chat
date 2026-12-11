@@ -137,10 +137,11 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 		prompt = append(prompt, pb.String())
 	}
 
-	// Right-aligned Charm keyboard hint (no button chrome, keeping native mouse
-	// text selection intact), with the Copied! badge springing in to its left.
-	hint := th.accent.Render("→") + " " + th.mute.Render("Press ") +
-		th.accent.Bold(true).Render("c") + th.mute.Render(" to copy")
+	// Right-aligned Charm keyboard hint matching the footer hierarchy: bold
+	// white keycap against muted grey copy (no button chrome, keeping native
+	// mouse text selection intact).
+	hint := th.gradientText("→", true) + " " + th.mute.Render("Press ") +
+		th.keycap.Render("c") + th.mute.Render(" to copy")
 	pill := hint
 	if p := m.copied.pos; p > 0.12 {
 		pad := strings.Repeat(" ", max(0, min(3, int(math.Round(p*2)))))
