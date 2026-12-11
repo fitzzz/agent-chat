@@ -35,7 +35,7 @@ func (m *model) viewReady(cw, bodyH int) block {
 		out = append(out, "")
 	}
 	next := m.viewNextStep(W, wide, compact)
-	installed := m.installedNote(W, compact)
+	installed := m.installedNote(W, wide)
 	m.cards = nil
 
 	// Above Next Step: the tracker, breathing room, and the two terminals with
@@ -74,9 +74,23 @@ func (m *model) viewReady(cw, bodyH int) block {
 	return block{out, W}
 }
 
+// nextStepPadX is the horizontal inner padding shared by the Next Step box
+// and the quiet installed-harnesses caption aligned underneath it.
+func nextStepPadX(W int, wide bool) int {
+	switch {
+	case wide:
+		return 3
+	case W < 62:
+		return 1 // keeps the prompt on one line a little longer
+	default:
+		return 2
+	}
+}
+
 // installedNote lists the harnesses connected on this PC in alphabetical order
-// in quiet grey text underneath the Next Step box.
-func (m *model) installedNote(W int, compact bool) []string {
+// in quiet dark text directly beneath the Next Step box, left-aligned with its
+// title and copy and wrapping left-to-right when there are many harnesses.
+func (m *model) installedNote(W int, wide bool) []string {
 	var names []string
 	for _, c := range m.clients {
 		if m.baseline[c.ID] {
@@ -93,12 +107,13 @@ func (m *model) installedNote(W int, compact bool) []string {
 		}
 		return names[i] < names[j]
 	})
+	padX := nextStepPadX(W, wide)
+	indent := 1 + padX
+	inner := max(8, W-2-padX*2)
+	lead := strings.Repeat(" ", indent)
 	var out []string
-	if !compact {
-		out = append(out, "")
-	}
-	for _, line := range wrap("Installed on "+strings.Join(names, ", "), W) {
-		out = append(out, center(m.th.mute.Render(line), W))
+	for _, line := range wrap("Installed on "+strings.Join(names, ", "), inner) {
+		out = append(out, padTo(lead+m.th.dim.Render(line), W))
 	}
 	return out
 }
@@ -132,13 +147,7 @@ const nextStepLabel = "Next Step"
 func (m *model) viewNextStep(W int, wide, compact bool) []string {
 	th := m.th
 	n := lipgloss.NewStyle
-	padX := 2
-	switch {
-	case wide:
-		padX = 3
-	case W < 62:
-		padX = 1 // keeps the prompt on one line a little longer
-	}
+	padX := nextStepPadX(W, wide)
 	inner := W - 2 - padX*2
 
 	guide := th.body.Render("Copy and paste the message below to ") + th.strong.Render("one of your agents:")
@@ -272,7 +281,7 @@ const (
 	demoMsg1At            = demoColleagueTypeAt + len(demoColleagueAsk)*demoColleagueTypeStep + 18 // colleague's agent sends it across
 	demoMsg2At            = demoMsg1At + 160                                                       // your agent answers
 	demoMsg3At            = demoMsg2At + 190                                                       // and the colleague's agent follows up
-	demoFadeAt            = demoMsg3At + 190                                                       // a long pause to read, then everything dims
+	demoFadeAt            = demoMsg3At + demoHop + 240                                             // hold the finished frame for 4s before dimming
 	demoLoop              = demoFadeAt + 40
 	demoHop               = 46 // frames a message takes to cross to the other terminal
 )

@@ -250,8 +250,8 @@ func TestDemoIsPacedForReading(t *testing.T) {
 	if gap := float64(demoMsg3At-demoMsg2At) / fps; gap < 3 {
 		t.Errorf("only %.1fs to read the long reply", gap)
 	}
-	if gap := float64(demoFadeAt-demoMsg3At) / fps; gap < 3 {
-		t.Errorf("only %.1fs on the finished exchange", gap)
+	if gap := float64(demoFadeAt-(demoMsg3At+demoHop)) / fps; gap < 4 {
+		t.Errorf("only %.1fs resting on the finished frame after the last message arrives, want at least 4s", gap)
 	}
 	if hop := float64(demoHop) / fps; hop < 0.6 {
 		t.Errorf("a packet crosses in %.2fs: too fast to follow", hop)
@@ -444,11 +444,26 @@ func TestReadyShowsGuideAndAlphabeticalInstalledHarnesses(t *testing.T) {
 	want := "Installed on Antigravity, Claude Code, Codex"
 	noteRow := row(s, want)
 	boxRow := row(s, nextStepLabel)
+	guideRow := row(s, "Copy and paste the message below")
 	if noteRow < 0 {
 		t.Fatalf("missing alphabetical installed list %q:\n%s", want, s)
 	}
-	if noteRow <= boxRow {
-		t.Fatalf("installed list (row %d) should sit below Next Step box (row %d):\n%s", noteRow, boxRow, s)
+	lines := strings.Split(s, "\n")
+	if noteRow <= boxRow || !strings.Contains(lines[noteRow-1], "╰") {
+		t.Fatalf("installed list (row %d) should sit directly below the Next Step bottom border:\n%s", noteRow, s)
+	}
+	colOf := func(r int, sub string) int {
+		idx := strings.Index(lines[r], sub)
+		if idx < 0 {
+			return -1
+		}
+		return ansi.StringWidth(lines[r][:idx])
+	}
+	noteCol := colOf(noteRow, "Installed on")
+	nextCol := colOf(boxRow, nextStepLabel)
+	guideCol := colOf(guideRow, "Copy and paste")
+	if noteCol != nextCol || noteCol != guideCol {
+		t.Fatalf("left alignment mismatch: Installed=%d, Next Step=%d, Copy=%d:\n%s", noteCol, nextCol, guideCol, s)
 	}
 }
 
