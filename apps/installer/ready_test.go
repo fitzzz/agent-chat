@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // readyModel walks a signed-in PC straight to the Ready page.
@@ -65,7 +66,7 @@ func TestReadyLeadsWithTheHeadlineAndOneNextStep(t *testing.T) {
 		if strings.Contains(s, "Copy Prompt") || strings.Contains(s, "Copy prompt") {
 			t.Errorf("%v: fake Copy Prompt button should be replaced by Press c to copy:\n%s", sz, s)
 		}
-		if !strings.Contains(s, "one of your open agent sessions:") {
+		if !strings.Contains(s, "one of your agents:") {
 			t.Errorf("%v: the prompt instruction should end with a colon:\n%s", sz, s)
 		}
 		if badgeRow := row(s, nextStepLabel); badgeRow < 0 || !strings.Contains(lines[badgeRow], "╭") || !strings.Contains(lines[badgeRow], "╮") {
@@ -111,8 +112,8 @@ func TestPanesAreTerminalsWithTheRightNames(t *testing.T) {
 		m := readyModel(t, sz[0], sz[1], options{})
 		at(m, demoReplyAt)
 		sEarly := screen(m)
-		if !strings.Contains(sEarly, "> Share this session on Agent") {
-			t.Errorf("%v: the prompt line should start with the > glyph:\n%s", sz, sEarly)
+		if !strings.Contains(sEarly, "👤 Share this session on Agent") {
+			t.Errorf("%v: the prompt line should start with the user icon:\n%s", sz, sEarly)
 		}
 		at(m, demoMsg3At+80)
 		s := screen(m)
@@ -128,8 +129,8 @@ func TestPanesAreTerminalsWithTheRightNames(t *testing.T) {
 				t.Errorf("%v: %q must not appear", sz, banned)
 			}
 		}
-		if !strings.Contains(s, "Got the spec.") || !strings.Contains(s, "Great. Sharing") {
-			t.Errorf("%v: agent replies should appear cleanly without noisy bullets:\n%s", sz, s)
+		if !strings.Contains(s, "🤖 Got the spec.") || !strings.Contains(s, "🤖 Great. Sharing") {
+			t.Errorf("%v: agent replies should be prefixed with the robot icon:\n%s", sz, s)
 		}
 		// The old bottom Agent Chat bracket should be gone.
 		if strings.Contains(s, "┬") {
@@ -157,7 +158,7 @@ func TestDemoScriptIsTheRealWorkflow(t *testing.T) {
 	if s.stage != 0 || s.rightOpen {
 		t.Fatalf("step 1 is yours alone: %+v", s)
 	}
-	if got := text(s.left); got != "Share this session on Agent Chat | Share this: agentchat.app/s/k7f2" {
+	if got := text(s.left); got != "Share this session on Agent Chat | Send this link: agentchat.app/s/k7f2" {
 		t.Fatalf("step 1 script: %q", got)
 	}
 	// Step 2: send it to a colleague.
@@ -228,11 +229,11 @@ func TestLinkIsPastedInOneFrameNeverTyped(t *testing.T) {
 	// next frame all of it is.
 	m := readyModel(t, 120, 38, options{})
 	at(m, demoPasteAt-1)
-	if strings.Contains(screen(m), "> agentchat") {
+	if strings.Contains(screen(m), "👤 agentchat") {
 		t.Fatalf("the link is in the colleague's terminal before the paste:\n%s", screen(m))
 	}
 	frames(m, 1)
-	if !strings.Contains(screen(m), "> "+demoLink) {
+	if !strings.Contains(screen(m), "👤 "+demoLink) {
 		t.Fatalf("the link should be fully there one frame later:\n%s", screen(m))
 	}
 }
@@ -249,8 +250,8 @@ func TestDemoIsPacedForReading(t *testing.T) {
 	if gap := float64(demoMsg3At-demoMsg2At) / fps; gap < 3 {
 		t.Errorf("only %.1fs to read the long reply", gap)
 	}
-	if gap := float64(demoFadeAt-demoMsg3At) / fps; gap < 3 {
-		t.Errorf("only %.1fs on the finished exchange", gap)
+	if gap := float64(demoFadeAt-(demoMsg3At+demoHop)) / fps; gap < 4 {
+		t.Errorf("only %.1fs resting on the finished frame after the last message arrives, want at least 4s", gap)
 	}
 	if hop := float64(demoHop) / fps; hop < 0.6 {
 		t.Errorf("a packet crosses in %.2fs: too fast to follow", hop)
@@ -391,6 +392,81 @@ func TestConfettiStaysBehindBoxesAndText(t *testing.T) {
 		if !strings.Contains(screen(m), sharePrompt) {
 			t.Fatalf("frame %d: confetti broke the prompt", i)
 		}
+	}
+}
+
+func TestDemoTerminalGutterAlignment(t *testing.T) {
+	m := readyModel(t, 120, 38, options{noMotion: true})
+	lines := []termLine{
+		{kind: lineUser, text: "USER"},
+		{kind: lineAgent, text: "AGENT"},
+		{kind: lineSpin, text: "SPIN"},
+		{kind: lineOK, text: "OK"},
+	}
+	rows := m.termRows(lines, 40, 12, 0)
+	tokens := []string{"USER", "AGENT", "SPIN", "OK"}
+	for _, tok := range tokens {
+		found := false
+		for _, r := range rows {
+			plain := ansi.Strip(r)
+			if idx := strings.Index(plain, tok); idx >= 0 {
+				if col := ansi.StringWidth(plain[:idx]); col != 3 {
+					t.Fatalf("token %q starts at column %d, want 3 (row %q)", tok, col, plain)
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("token %q not found in rendered rows: %q", tok, rows)
+		}
+	}
+}
+
+func TestReadyShowsGuideAndAlphabeticalInstalledHarnesses(t *testing.T) {
+	f := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.Clients = []fakeClient{
+			{ID: "codex", Name: "Codex", Detected: true, Configured: true},
+			{ID: "agy", Name: "Antigravity", Detected: true, Configured: true},
+			{ID: "claude", Name: "Claude Code", Detected: true, Configured: true},
+			{ID: "zed", Name: "Zed", Detected: false, Configured: false},
+		}
+	})
+	m := newTestModel(t, f.be, 120, 38, options{noMotion: true})
+	press(m, "enter", "enter", "enter", "enter")
+	finishApply(t, m)
+	press(m, "enter")
+	s := screen(m)
+	if !strings.Contains(s, "Copy and paste the message below to one of your agents:") {
+		t.Fatalf("missing updated guide text:\n%s", s)
+	}
+	if !strings.Contains(s, "\"  "+sharePrompt+"  \"") {
+		t.Fatalf("prompt should be flanked by quote marks outside the gradient pill:\n%s", s)
+	}
+	want := "Installed on Antigravity, Claude Code, Codex"
+	noteRow := row(s, want)
+	boxRow := row(s, nextStepLabel)
+	guideRow := row(s, "Copy and paste the message below")
+	if noteRow < 0 {
+		t.Fatalf("missing alphabetical installed list %q:\n%s", want, s)
+	}
+	lines := strings.Split(s, "\n")
+	if noteRow <= boxRow || !strings.Contains(lines[noteRow-1], "╰") {
+		t.Fatalf("installed list (row %d) should sit directly below the Next Step bottom border:\n%s", noteRow, s)
+	}
+	colOf := func(r int, sub string) int {
+		idx := strings.Index(lines[r], sub)
+		if idx < 0 {
+			return -1
+		}
+		return ansi.StringWidth(lines[r][:idx])
+	}
+	noteCol := colOf(noteRow, "Installed on")
+	nextCol := colOf(boxRow, nextStepLabel)
+	guideCol := colOf(guideRow, "Copy and paste")
+	if noteCol != nextCol || noteCol != guideCol {
+		t.Fatalf("left alignment mismatch: Installed=%d, Next Step=%d, Copy=%d:\n%s", noteCol, nextCol, guideCol, s)
 	}
 }
 

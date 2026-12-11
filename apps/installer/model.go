@@ -750,6 +750,9 @@ func (m *model) onStatus(msg statusMsg) {
 	}
 	if m.status.SignedIn() {
 		m.signServer = m.status.ServerURL
+		if who := oneLine(m.status.Account); who != "" {
+			m.signAccount = who
+		}
 		m.signChoice = choiceCloud
 		if !m.isDefaultServer(m.signServer) {
 			m.signChoice = choiceSelf

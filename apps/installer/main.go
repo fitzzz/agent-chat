@@ -104,8 +104,7 @@ func shellRow(th theme, mark, label, value string) string {
 }
 
 func brandLine(th theme) string {
-	return "  " + lipgloss.NewStyle().Foreground(th.violet).Render("◖") +
-		lipgloss.NewStyle().Foreground(th.pink).Render("◗") + " " + th.strong.Render(brandName)
+	return "  🤖 " + th.strong.Render(brandName)
 }
 
 func usage() {
@@ -212,7 +211,7 @@ func receiptLines(m *model) []string {
 	default:
 		p(shellRow(th, th.ok.Render("✓"), "Ready", brandName+" is ready on this PC"))
 		p("")
-		p(shellRow(th, th.gradientText("→", true), "Next step", "Copy and paste this into one of your open agent sessions:"))
+		p(shellRow(th, th.gradientText("→", true), "Next step", "Copy and paste the message below to one of your agents:"))
 		p(shellRow(th, " ", "", th.code.Bold(true).Render(sharePrompt)))
 	}
 	// A harness whose config the CLI would not edit (read-only, Nix): hand

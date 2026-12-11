@@ -38,6 +38,7 @@ type Status struct {
 	Connected        bool   `json:"connected"`
 	ServerURL        string `json:"server_url"`
 	DefaultServerURL string `json:"default_server_url"`
+	Account          string `json:"account,omitempty"`
 }
 
 // SignedIn reports whether this PC already has a working sign-in.

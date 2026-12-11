@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"sort"
 	"strings"
 
 	"charm.land/bubbles/v2/spinner"
@@ -34,6 +35,7 @@ func (m *model) viewReady(cw, bodyH int) block {
 		out = append(out, "")
 	}
 	next := m.viewNextStep(W, wide, compact)
+	installed := m.installedNote(W, wide)
 	m.cards = nil
 
 	// Above Next Step: the tracker, breathing room, and the two terminals with
@@ -45,8 +47,8 @@ func (m *model) viewReady(cw, bodyH int) block {
 	}
 	// Height budget: headline+blanks (len(out)) + tracker (1) + air +
 	// demo box chrome (4: top border, title bar, divider, bottom border) +
-	// afterGap + Next Step (len(next)).
-	rows := min(maxRows, bodyH-len(out)-1-air-4-afterGap-len(next))
+	// afterGap + Next Step (len(next)) + installed note (len(installed)).
+	rows := min(maxRows, bodyH-len(out)-1-air-4-afterGap-len(next)-len(installed))
 	switch {
 	case canDemo && rows >= 4:
 		out = append(out, center(m.viewTracker(demoScene(m.demoT).stage), W))
@@ -61,32 +63,73 @@ func (m *model) viewReady(cw, bodyH int) block {
 		for i := 0; i < afterGap; i++ {
 			out = append(out, "")
 		}
-	case bodyH-len(out)-len(next) >= 2:
+	case bodyH-len(out)-len(next)-len(installed) >= 2:
 		out = append(out, center(th.mute.Render(clip("Your agent replies with a link. Send it to a colleague.", W)), W), "")
 	}
 
 	m.copyRect = image.Rect(0, len(out), W, len(out)+len(next))
 	m.cards = append(m.cards, m.copyRect)
 	out = append(out, next...)
+	out = append(out, installed...)
 	return block{out, W}
+}
+
+// nextStepPadX is the horizontal inner padding shared by the Next Step box
+// and the quiet installed-harnesses caption aligned underneath it.
+func nextStepPadX(W int, wide bool) int {
+	switch {
+	case wide:
+		return 3
+	case W < 62:
+		return 1 // keeps the prompt on one line a little longer
+	default:
+		return 2
+	}
+}
+
+// installedNote lists the harnesses connected on this PC in alphabetical order
+// in quiet dark text directly beneath the Next Step box, left-aligned with its
+// title and copy and wrapping left-to-right when there are many harnesses.
+func (m *model) installedNote(W int, wide bool) []string {
+	var names []string
+	for _, c := range m.clients {
+		if m.baseline[c.ID] {
+			names = append(names, c.Name())
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Slice(names, func(i, j int) bool {
+		li, lj := strings.ToLower(names[i]), strings.ToLower(names[j])
+		if li != lj {
+			return li < lj
+		}
+		return names[i] < names[j]
+	})
+	padX := nextStepPadX(W, wide)
+	indent := 1 + padX
+	inner := max(8, W-2-padX*2)
+	lead := strings.Repeat(" ", indent)
+	var out []string
+	for _, line := range wrap("Installed on "+strings.Join(names, ", "), inner) {
+		out = append(out, padTo(lead+m.th.dim.Render(line), W))
+	}
+	return out
 }
 
 // viewHeadline leads the page. As it arrives, one soft highlight sweeps
 // across it, left to right, and is gone.
 func (m *model) viewHeadline() string {
 	th := m.th
-	const rest = " is ready on this PC"
-	brand := []rune(brandName)
+	runes := []rune(brandName + " is ready on this PC")
 	sweep := -1.0
 	if !m.noMotion && m.stepFrame < 110 {
 		sweep = float64(m.stepFrame)*0.5 - 10
 	}
 	var b strings.Builder
-	for i, r := range []rune(brandName + rest) {
-		c := th.text
-		if i < len(brand) {
-			c = th.brandAt(float64(i) / float64(len(brand)-1))
-		}
+	for i, r := range runes {
+		c := th.brandAt(float64(i) / float64(max(1, len(runes)-1)))
 		if sweep >= 0 {
 			d := (float64(i) - sweep) / 3.5
 			c = mix(c, th.white, 0.8*math.Exp(-d*d))
@@ -104,29 +147,24 @@ const nextStepLabel = "Next Step"
 func (m *model) viewNextStep(W int, wide, compact bool) []string {
 	th := m.th
 	n := lipgloss.NewStyle
-	padX := 2
-	switch {
-	case wide:
-		padX = 3
-	case W < 62:
-		padX = 1 // keeps the prompt on one line a little longer
-	}
+	padX := nextStepPadX(W, wide)
 	inner := W - 2 - padX*2
 
-	guide := th.body.Render("Copy and paste this into ") + th.strong.Render("one of your open agent sessions:")
+	guide := th.body.Render("Copy and paste the message below to ") + th.strong.Render("one of your agents:")
 
-	// Plain gradient text for the top-border title (no pill background).
-	title := th.gradientText(nextStepLabel, true)
+	// Plain bold text for the top-border title (no gradient or pill background).
+	title := th.strong.Render(nextStepLabel)
 
 	// The prompt sits on one line whenever the window allows it, wearing the
-	// brand gradient fill so it is the unmistakable focal point to copy.
+	// brand gradient fill flanked by quiet quote marks outside the gradient.
 	var prompt []string
-	wrapped := wrap(sharePrompt, max(8, inner-2))
+	wrapped := wrap(sharePrompt, max(8, inner-6))
 	lw := 0
 	for _, l := range wrapped {
 		lw = max(lw, ansi.StringWidth(l))
 	}
-	for _, l := range wrapped {
+	quote := th.dim.Render("\"")
+	for idx, l := range wrapped {
 		runes := []rune(" " + padTo(l, lw) + " ")
 		var pb strings.Builder
 		for i, r := range runes {
@@ -134,7 +172,14 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 			bg := m.popColor("copied", th.brandAt(f))
 			pb.WriteString(n().Bold(true).Foreground(th.onAccent).Background(bg).Render(string(r)))
 		}
-		prompt = append(prompt, pb.String())
+		left, right := "  ", ""
+		if idx == 0 {
+			left = quote + " "
+		}
+		if idx == len(wrapped)-1 {
+			right = " " + quote
+		}
+		prompt = append(prompt, left+pb.String()+right)
 	}
 
 	// Right-aligned Charm keyboard hint matching the footer hierarchy: bold
@@ -224,7 +269,7 @@ func (m *model) viewTracker(stage int) string {
 const (
 	demoAsk          = "Share this session on " + brandName
 	demoLink         = "agentchat.app/s/k7f2"
-	demoShared       = "Share this: " + demoLink
+	demoShared       = "Send this link: " + demoLink
 	demoConnected    = "Connected over " + brandName
 	demoColleagueAsk = "Share our onboarding flow research summary and designs."
 	demoYourRepo     = "crm-platform"
@@ -244,7 +289,7 @@ const (
 	demoMsg1At            = demoColleagueTypeAt + len(demoColleagueAsk)*demoColleagueTypeStep + 18 // colleague's agent sends it across
 	demoMsg2At            = demoMsg1At + 160                                                       // your agent answers
 	demoMsg3At            = demoMsg2At + 190                                                       // and the colleague's agent follows up
-	demoFadeAt            = demoMsg3At + 190                                                       // a long pause to read, then everything dims
+	demoFadeAt            = demoMsg3At + demoHop + 240                                             // hold the finished frame for 4s before dimming
 	demoLoop              = demoFadeAt + 40
 	demoHop               = 46 // frames a message takes to cross to the other terminal
 )
@@ -440,19 +485,20 @@ func (m *model) termRows(lines []termLine, w, rows int, fade float64) []string {
 		wrapW := max(8, w)
 		switch l.kind {
 		case lineUser:
-			prefix, cont = tone(th.muted).Render(">")+" ", "  "
-			wrapW = max(8, w-2)
+			prefix, cont = "👤 ", "   "
+			wrapW = max(8, w-3)
 		case lineAgent:
-			prefix, cont = "", ""
+			prefix, cont = "🤖 ", "   "
+			wrapW = max(8, w-3)
 		case lineSpin:
 			f := spinner.MiniDot.Frames
-			prefix, cont = tone(th.muted).Render(f[(m.frame/5)%len(f)])+" ", "  "
+			prefix, cont = " "+tone(th.muted).Render(f[(m.frame/5)%len(f)])+" ", "   "
 			text = tone(th.muted)
-			wrapW = max(8, w-2)
+			wrapW = max(8, w-3)
 		case lineOK:
-			prefix, cont = tone(th.muted).Render("✓")+" ", "  "
+			prefix, cont = " "+tone(th.muted).Render("✓")+" ", "   "
 			text = tone(th.muted)
-			wrapW = max(8, w-2)
+			wrapW = max(8, w-3)
 		}
 		link := tone(th.amber).Underline(true)
 		if l.flash > 0 {

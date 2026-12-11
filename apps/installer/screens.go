@@ -262,14 +262,16 @@ func (m *model) viewChoice(choice, bw int) []string {
 	return box("", rows, bw, th.line)
 }
 
-// signGreeting builds the signed-in welcome line, clipping cleanly for narrow
-// terminals.
-func (m *model) signGreeting(bw int) string {
-	full := "Welcome to the singularity."
+// signGreetingLines builds the two-line signed-in welcome copy, clipping each
+// line cleanly for narrow terminals.
+func (m *model) signGreetingLines(bw int) [2]string {
+	line1 := "Welcome to the singularity."
 	if who := strings.TrimSpace(m.signAccount); who != "" {
-		full = "Welcome to the singularity, " + who + "."
+		line1 = "Welcome to the singularity, " + who + "."
 	}
-	return clip(full, max(12, bw-10))
+	const line2 = "I hope you're enjoying your stay."
+	lim := max(12, bw-10)
+	return [2]string{clip(line1, lim), clip(line2, lim)}
 }
 
 const (
@@ -278,52 +280,68 @@ const (
 )
 
 func (m *model) signGreetTyped(bw int) int {
-	n := len([]rune(m.signGreeting(bw)))
+	ls := m.signGreetingLines(bw)
+	total := len([]rune(ls[0])) + len([]rune(ls[1]))
 	if m.noMotion {
-		return n
+		return total
 	}
-	return max(0, min(n, (m.signGreetFrame-signGreetDelay)/signGreetStep))
+	return max(0, min(total, (m.signGreetFrame-signGreetDelay)/signGreetStep))
 }
 
-// viewSignGreeting renders the singularity greeting inside a sleek Lip Gloss
-// rainbow-bordered ribbon, typing out one character at a time in the brand
-// gradient while holding a fixed width so nothing shifts as it types.
+// viewSignGreeting renders the two-line singularity greeting inside a sleek
+// Lip Gloss rainbow-bordered plaque, typing one character at a time across
+// both lines in the brand gradient while holding a fixed width.
 func (m *model) viewSignGreeting(bw int) []string {
 	th := m.th
-	runes := []rune(m.signGreeting(bw))
+	ls := m.signGreetingLines(bw)
+	r0, r1 := []rune(ls[0]), []rune(ls[1])
+	width := max(len(r0), len(r1))
 	n := m.signGreetTyped(bw)
 
 	bg := th.surface
 	lead := lipgloss.NewStyle().Foreground(th.amber).Background(bg).Bold(true).Render("✦")
 	sp := lipgloss.NewStyle().Background(bg).Render(" ")
 
-	var b strings.Builder
-	b.WriteString(sp + lead + sp + sp)
-	for i := 0; i < n; i++ {
-		f := 0.0
-		if len(runes) > 1 {
-			f = float64(i) / float64(len(runes)-1)
+	renderLine := func(runes []rune, typed int, showCursor, sparkle bool) string {
+		var b strings.Builder
+		if sparkle {
+			b.WriteString(sp + lead + sp + sp)
+		} else {
+			b.WriteString(sp + sp + sp + sp)
 		}
-		st := lipgloss.NewStyle().Bold(true).Foreground(th.brandAt(f)).Background(bg)
-		b.WriteString(st.Render(string(runes[i])))
+		for i := 0; i < typed; i++ {
+			f := 0.0
+			if len(runes) > 1 {
+				f = float64(i) / float64(len(runes)-1)
+			}
+			st := lipgloss.NewStyle().Bold(true).Foreground(th.brandAt(f)).Background(bg)
+			b.WriteString(st.Render(string(runes[i])))
+		}
+		used := typed
+		if showCursor {
+			b.WriteString(lipgloss.NewStyle().Foreground(th.violet).Background(bg).Render("▏"))
+			used++
+		}
+		if rem := width - used; rem > 0 {
+			b.WriteString(lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", rem)))
+		}
+		b.WriteString(sp + sp)
+		return b.String()
 	}
-	used := n
-	if !m.noMotion && n < len(runes) && m.signGreetFrame >= signGreetDelay {
-		b.WriteString(lipgloss.NewStyle().Foreground(th.violet).Background(bg).Render("▏"))
-		used++
-	}
-	if rem := len(runes) - used; rem > 0 {
-		b.WriteString(lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", rem)))
-	}
-	b.WriteString(sp + sp)
 
-	// Lip Gloss rounded rainbow-gradient border around the tinted greeting strip.
+	n0 := min(n, len(r0))
+	n1 := max(0, n-len(r0))
+	typing := !m.noMotion && m.signGreetFrame >= signGreetDelay && n < len(r0)+len(r1)
+	cur0 := typing && n < len(r0)
+	cur1 := typing && n >= len(r0)
+
+	content := renderLine(r0, n0, cur0, true) + "\n" + renderLine(r1, n1, cur1, false)
 	card := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForegroundBlend(th.violet, th.pink, th.coral, th.amber, th.coral, th.pink, th.violet).
 		BorderForegroundBlendOffset(int(m.borderPhase)).
 		Background(bg)
-	return strings.Split(card.Render(b.String()), "\n")
+	return strings.Split(card.Render(content), "\n")
 }
 
 // viewWire draws the line between this PC and Agent Chat. It is not on screen

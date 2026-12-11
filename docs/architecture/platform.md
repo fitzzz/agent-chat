@@ -139,7 +139,7 @@ Welcome and the wave together. `b` (except while typing in the Self-hosted field
 
 ### `packaging/install.sh`
 
-POSIX `sh` bootstrap for `curl ... | sh` on Linux and macOS (`x86_64`, `aarch64`). It prints `◖◗ Agent Chat`,
+POSIX `sh` bootstrap for `curl ... | sh` on Linux and macOS (`x86_64`, `aarch64`). It prints `🤖 Agent Chat`,
 `✓ System`, `✓ Installer`, `✓ Verified sha256 ...`, then `exec`s `agentchat-install </dev/tty`; with no terminal it
 prints the command to run and exits 0. Steps: download `<releases>/agentchat-<os>-<arch>.tar.gz` and
 `<releases>/SHA256SUMS` (`AGENTCHAT_RELEASES_URL` or `--releases`; https or `file://` only), verify the archive's

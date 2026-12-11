@@ -32,7 +32,7 @@ fi
 row()  { printf '  %s✓%s %s%-10s%s %s\n' "$G" "$R" "$M" "$1" "$R" "$2"; }
 warn() { printf '  %s!%s %s%-10s%s %s\n' "$A" "$R" "$M" "$1" "$R" "$2"; }
 
-printf '\n  %s◖%s◗%s %sAgent Chat%s\n\n' "$V" "$P" "$R" "$B" "$R"
+printf '\n  🤖 %sAgent Chat%s\n\n' "$B" "$R"
 
 os="$(uname -s | tr '[:upper:]' '[:lower:]')"
 arch="$(uname -m)"

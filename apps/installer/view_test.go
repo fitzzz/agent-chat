@@ -274,19 +274,21 @@ func TestSignedInTypesSingularityGreeting(t *testing.T) {
 		t.Fatal("the greeting should type in rather than appearing on frame 0")
 	}
 	seen := map[int]bool{}
-	for i := 0; i < 160; i++ {
+	for i := 0; i < 200; i++ {
 		frames(m, 1)
 		seen[m.signGreetTyped(58)] = true
 	}
-	want := "Welcome to the singularity, " + m.signAccount + "."
-	for n := 1; n <= len([]rune(want)); n++ {
+	want1 := "Welcome to the singularity, " + m.signAccount + "."
+	const want2 = "I hope you're enjoying your stay."
+	total := len([]rune(want1)) + len([]rune(want2))
+	for n := 1; n <= total; n++ {
 		if !seen[n] {
 			t.Fatalf("singularity greeting skipped length %d: it must type one character at a time", n)
 		}
 	}
 	s := pageScreen(m)
-	if !strings.Contains(s, want) {
-		t.Fatalf("finished signed-in screen should show %q:\n%s", want, s)
+	if !strings.Contains(s, want1) || !strings.Contains(s, want2) {
+		t.Fatalf("finished signed-in screen should show %q and %q:\n%s", want1, want2, s)
 	}
 	// Blank line separates Signed in from the greeting plaque.
 	lines := strings.Split(s, "\n")
@@ -294,6 +296,13 @@ func TestSignedInTypesSingularityGreeting(t *testing.T) {
 		if strings.Contains(l, "✓ Signed in") && i+1 < len(lines) && strings.TrimSpace(lines[i+1]) != "" {
 			t.Fatalf("expected a blank line below Signed in, got %q", lines[i+1])
 		}
+	}
+	// Re-running when already signed in also populates the account name from status.
+	f2 := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer })
+	m2 := newTestModel(t, f2.be, 120, 38, options{noMotion: true})
+	press(m2, "enter")
+	if s2 := screen(m2); !strings.Contains(s2, "Welcome to the singularity, Fitz.") || !strings.Contains(s2, want2) {
+		t.Fatalf("already-signed-in screen should keep the user's name:\n%s", s2)
 	}
 }
 

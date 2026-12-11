@@ -149,8 +149,7 @@ func (m *model) viewHeader(cw int) []string {
 // A rehearsal says so, so it can never be mistaken for the real thing.
 func (m *model) brandLabel() string {
 	th := m.th
-	s := lipgloss.NewStyle().Foreground(th.violet).Render("◖") +
-		lipgloss.NewStyle().Foreground(th.pink).Render("◗") + " " +
+	s := "🤖 " +
 		th.strong.Render(brandName) + th.dim.Render(" Setup "+versionTag)
 	if m.demo {
 		s += " " + lipgloss.NewStyle().Foreground(th.onAccent).Background(th.amber).Bold(true).Render(" demo ")
