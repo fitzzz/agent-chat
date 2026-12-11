@@ -283,73 +283,90 @@ function InactiveSessionsSection({
       </button>
 
       {open && (
-        <div id="inactive-sessions-list" className="inactive-list">
-          {sessions.map((session) => {
-            const primary =
-              session.peers.find((peer) => !peer.own_device) ?? session.peers[0];
-            const extraPeers = session.peers.length > 1 ? session.peers.length - 1 : 0;
-            const peerTitle = primary ? peerLabel(primary) : null;
-            const peerDeviceSub =
-              primary && !primary.own_device && primary.device_name
-                ? primary.device_name
-                : null;
-            return (
-              <div key={session.id} className="inactive-row">
-                <div className="inactive-col-session">
-                  <span className="inactive-title">{session.title}</span>
-                  <div className="inactive-subrow">
-                    <RunsIn value={session.runs_in} />
-                    {session.device_name && (
-                      <>
-                        {session.runs_in.trim() && (
-                          <span className="inactive-dot" aria-hidden="true">{'\u00B7'}</span>
-                        )}
-                        <span className="inactive-meta-text">On {session.device_name}</span>
-                      </>
-                    )}
-                  </div>
-                </div>
+        <div id="inactive-sessions-list" className="inactive-table-wrap">
+          <table className="inactive-table">
+            <thead>
+              <tr>
+                <th scope="col">Session</th>
+                <th scope="col">Your agent</th>
+                <th scope="col">Connected to</th>
+                <th scope="col" className="inactive-th-right">Activity</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sessions.map((session) => {
+                const primary =
+                  session.peers.find((peer) => !peer.own_device) ?? session.peers[0];
+                const extraPeers = session.peers.length > 1 ? session.peers.length - 1 : 0;
+                const peerTitle = primary ? peerLabel(primary) : null;
+                const peerDeviceSub =
+                  primary && !primary.own_device && primary.device_name
+                    ? primary.device_name
+                    : null;
+                return (
+                  <tr key={session.id}>
+                    <td className="inactive-td-session" data-label="Session">
+                      <span className="inactive-title">{session.title}</span>
+                    </td>
 
-                <div className="inactive-col-peer">
-                  {primary && peerTitle ? (
-                    <>
-                      <span className="inactive-peer-name">
-                        {peerTitle}
-                        {extraPeers > 0 && (
-                          <span className="more-peers tabular">+{extraPeers} more</span>
+                    <td className="inactive-td-agent" data-label="Your agent">
+                      <span className="inactive-inline">
+                        <RunsIn value={session.runs_in} />
+                        {session.device_name && (
+                          <>
+                            {session.runs_in.trim() && (
+                              <span className="inactive-dot" aria-hidden="true">{'\u00B7'}</span>
+                            )}
+                            <span className="inactive-meta-text">{session.device_name}</span>
+                          </>
                         )}
                       </span>
-                      {(peerDeviceSub || primary.session_runs_in) && (
-                        <div className="inactive-subrow">
-                          {primary.session_runs_in && <RunsIn value={primary.session_runs_in} />}
-                          {primary.session_runs_in && peerDeviceSub && (
-                            <span className="inactive-dot" aria-hidden="true">{'\u00B7'}</span>
+                    </td>
+
+                    <td className="inactive-td-peer" data-label="Connected to">
+                      {primary && peerTitle ? (
+                        <span className="inactive-inline">
+                          <span className="inactive-peer-name">{peerTitle}</span>
+                          {extraPeers > 0 && (
+                            <span className="more-peers tabular">+{extraPeers} more</span>
+                          )}
+                          {primary.session_runs_in && (
+                            <>
+                              <span className="inactive-dot" aria-hidden="true">{'\u00B7'}</span>
+                              <RunsIn value={primary.session_runs_in} />
+                            </>
                           )}
                           {peerDeviceSub && (
-                            <span className="inactive-meta-text">{peerDeviceSub}</span>
+                            <>
+                              <span className="inactive-dot" aria-hidden="true">{'\u00B7'}</span>
+                              <span className="inactive-meta-text">{peerDeviceSub}</span>
+                            </>
                           )}
-                        </div>
+                        </span>
+                      ) : (
+                        <span className="inactive-meta-text">No peer joined</span>
                       )}
-                    </>
-                  ) : (
-                    <span className="inactive-meta-text">No peer joined</span>
-                  )}
-                </div>
+                    </td>
 
-                <div className="inactive-col-meta">
-                  <span className="inactive-traffic tabular">
-                    {trafficLabel(session.sent_count, session.received_count)}
-                  </span>
-                  <span
-                    className="inactive-closed tabular"
-                    title={new Date(session.stopped_at).toLocaleString()}
-                  >
-                    Closed {'\u00B7'} {formatRelativeTime(session.stopped_at)}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
+                    <td className="inactive-td-activity" data-label="Activity">
+                      <span
+                        className="inactive-activity tabular"
+                        title={new Date(session.stopped_at).toLocaleString()}
+                      >
+                        <span className="inactive-traffic">
+                          {trafficLabel(session.sent_count, session.received_count)}
+                        </span>
+                        <span className="inactive-dot" aria-hidden="true">{'\u00B7'}</span>
+                        <span className="inactive-closed">
+                          {formatRelativeTime(session.stopped_at)}
+                        </span>
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
       )}
     </section>
