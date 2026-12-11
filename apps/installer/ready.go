@@ -75,18 +75,14 @@ func (m *model) viewReady(cw, bodyH int) block {
 // across it, left to right, and is gone.
 func (m *model) viewHeadline() string {
 	th := m.th
-	const rest = " is ready on this PC"
-	brand := []rune(brandName)
+	runes := []rune(brandName + " is ready on this PC")
 	sweep := -1.0
 	if !m.noMotion && m.stepFrame < 110 {
 		sweep = float64(m.stepFrame)*0.5 - 10
 	}
 	var b strings.Builder
-	for i, r := range []rune(brandName + rest) {
-		c := th.text
-		if i < len(brand) {
-			c = th.brandAt(float64(i) / float64(len(brand)-1))
-		}
+	for i, r := range runes {
+		c := th.brandAt(float64(i) / float64(max(1, len(runes)-1)))
 		if sweep >= 0 {
 			d := (float64(i) - sweep) / 3.5
 			c = mix(c, th.white, 0.8*math.Exp(-d*d))
@@ -115,8 +111,8 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 
 	guide := th.body.Render("Copy and paste this into ") + th.strong.Render("one of your open agent sessions:")
 
-	// Plain gradient text for the top-border title (no pill background).
-	title := th.gradientText(nextStepLabel, true)
+	// Plain bold text for the top-border title (no gradient or pill background).
+	title := th.strong.Render(nextStepLabel)
 
 	// The prompt sits on one line whenever the window allows it, wearing the
 	// brand gradient fill so it is the unmistakable focal point to copy.
@@ -440,20 +436,20 @@ func (m *model) termRows(lines []termLine, w, rows int, fade float64) []string {
 		wrapW := max(8, w)
 		switch l.kind {
 		case lineUser:
-			prefix, cont = tone(th.muted).Render(">")+" ", "  "
-			wrapW = max(8, w-2)
+			prefix, cont = "👤 ", "   "
+			wrapW = max(8, w-3)
 		case lineAgent:
 			prefix, cont = "🤖 ", "   "
 			wrapW = max(8, w-3)
 		case lineSpin:
 			f := spinner.MiniDot.Frames
-			prefix, cont = tone(th.muted).Render(f[(m.frame/5)%len(f)])+" ", "  "
+			prefix, cont = " "+tone(th.muted).Render(f[(m.frame/5)%len(f)])+" ", "   "
 			text = tone(th.muted)
-			wrapW = max(8, w-2)
+			wrapW = max(8, w-3)
 		case lineOK:
-			prefix, cont = tone(th.muted).Render("✓")+" ", "  "
+			prefix, cont = " "+tone(th.muted).Render("✓")+" ", "   "
 			text = tone(th.muted)
-			wrapW = max(8, w-2)
+			wrapW = max(8, w-3)
 		}
 		link := tone(th.amber).Underline(true)
 		if l.flash > 0 {

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // readyModel walks a signed-in PC straight to the Ready page.
@@ -111,8 +112,8 @@ func TestPanesAreTerminalsWithTheRightNames(t *testing.T) {
 		m := readyModel(t, sz[0], sz[1], options{})
 		at(m, demoReplyAt)
 		sEarly := screen(m)
-		if !strings.Contains(sEarly, "> Share this session on Agent") {
-			t.Errorf("%v: the prompt line should start with the > glyph:\n%s", sz, sEarly)
+		if !strings.Contains(sEarly, "👤 Share this session on Agent") {
+			t.Errorf("%v: the prompt line should start with the user icon:\n%s", sz, sEarly)
 		}
 		at(m, demoMsg3At+80)
 		s := screen(m)
@@ -228,11 +229,11 @@ func TestLinkIsPastedInOneFrameNeverTyped(t *testing.T) {
 	// next frame all of it is.
 	m := readyModel(t, 120, 38, options{})
 	at(m, demoPasteAt-1)
-	if strings.Contains(screen(m), "> agentchat") {
+	if strings.Contains(screen(m), "👤 agentchat") {
 		t.Fatalf("the link is in the colleague's terminal before the paste:\n%s", screen(m))
 	}
 	frames(m, 1)
-	if !strings.Contains(screen(m), "> "+demoLink) {
+	if !strings.Contains(screen(m), "👤 "+demoLink) {
 		t.Fatalf("the link should be fully there one frame later:\n%s", screen(m))
 	}
 }
@@ -390,6 +391,34 @@ func TestConfettiStaysBehindBoxesAndText(t *testing.T) {
 		}
 		if !strings.Contains(screen(m), sharePrompt) {
 			t.Fatalf("frame %d: confetti broke the prompt", i)
+		}
+	}
+}
+
+func TestDemoTerminalGutterAlignment(t *testing.T) {
+	m := readyModel(t, 120, 38, options{noMotion: true})
+	lines := []termLine{
+		{kind: lineUser, text: "USER"},
+		{kind: lineAgent, text: "AGENT"},
+		{kind: lineSpin, text: "SPIN"},
+		{kind: lineOK, text: "OK"},
+	}
+	rows := m.termRows(lines, 40, 12, 0)
+	tokens := []string{"USER", "AGENT", "SPIN", "OK"}
+	for _, tok := range tokens {
+		found := false
+		for _, r := range rows {
+			plain := ansi.Strip(r)
+			if idx := strings.Index(plain, tok); idx >= 0 {
+				if col := ansi.StringWidth(plain[:idx]); col != 3 {
+					t.Fatalf("token %q starts at column %d, want 3 (row %q)", tok, col, plain)
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("token %q not found in rendered rows: %q", tok, rows)
 		}
 	}
 }
