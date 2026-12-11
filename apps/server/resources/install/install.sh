@@ -6,7 +6,9 @@ set -eu
 SERVER="__SERVER_URL__"
 RELEASES="__RELEASES_URL__"
 CLI="__CLI_BIN__"
-BIN_DIR="${HOME}/.local/bin"
+BIN_DIR="${AGENTCHAT_BIN_DIR:-${HOME}/.local/bin}"
+CUSTOM_BIN_DIR=0
+SETUP=1
 SYSTEMD_DIR="${HOME}/.config/systemd/user"
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 BINS="agentchat agentchatd agentchat-mcp agentchat-tray agentchat-install"
@@ -15,6 +17,9 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --server) SERVER="$2"; shift 2 ;;
     --server=*) SERVER="${1#--server=}"; shift ;;
+    --bin-dir) BIN_DIR="$2"; CUSTOM_BIN_DIR=1; shift 2 ;;
+    --bin-dir=*) BIN_DIR="${1#--bin-dir=}"; CUSTOM_BIN_DIR=1; shift ;;
+    --no-setup) SETUP=0; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -115,7 +120,7 @@ EOF
 chmod 0755 "${BIN_DIR}/agentchat-update.new"
 mv -f "${BIN_DIR}/agentchat-update.new" "${BIN_DIR}/agentchat-update"
 
-if [ "$os" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
+if [ "$CUSTOM_BIN_DIR" -eq 0 ] && [ "$os" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
   mkdir -p "$SYSTEMD_DIR" "$APP_DIR"
   cat > "${SYSTEMD_DIR}/agentchatd.service" <<'EOF'
 [Unit]
@@ -181,6 +186,12 @@ case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;
   *) PATH="${BIN_DIR}:${PATH}"; export PATH ;;
 esac
+
+if [ "$SETUP" -eq 0 ]; then
+  row "Updated" "${VER:-latest} in ${BIN_DIR}"
+  printf '\n'
+  exit 0
+fi
 
 if [ -x "${BIN_DIR}/agentchat-install" ] && [ -t 1 ] && (exec </dev/tty) 2>/dev/null; then
   cleanup
