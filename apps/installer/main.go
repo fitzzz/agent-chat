@@ -205,7 +205,7 @@ func receiptLines(m *model) []string {
 	default:
 		p(shellRow(th, th.ok.Render("✓"), "Ready", brandName+" is ready on this PC"))
 		p("")
-		p(shellRow(th, th.gradientText("→", true), "Next step", "Paste this into one of your open agent sessions:"))
+		p(shellRow(th, th.gradientText("→", true), "Next step", "Copy and paste this into one of your open agent sessions:"))
 		p(shellRow(th, " ", "", th.code.Bold(true).Render(sharePrompt)))
 	}
 	// A harness whose config the CLI would not edit (read-only, Nix): hand

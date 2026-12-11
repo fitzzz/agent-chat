@@ -42,7 +42,7 @@ func TestShellExitSummaries(t *testing.T) {
 		"",
 		"  ✓ Ready      Agent Chat is ready on this PC",
 		"",
-		"  → Next step  Paste this into one of your open agent sessions:",
+		"  → Next step  Copy and paste this into one of your open agent sessions:",
 		"               " + sharePrompt,
 		"",
 	}

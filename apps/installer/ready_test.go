@@ -59,8 +59,11 @@ func TestReadyLeadsWithTheHeadlineAndOneNextStep(t *testing.T) {
 		if !found {
 			t.Errorf("%v: the prompt must sit on a single line:\n%s", sz, s)
 		}
-		if !strings.Contains(s, "c  Copy prompt") && !strings.Contains(s, "c Copy prompt") {
-			t.Errorf("%v: the copy pill is missing:\n%s", sz, s)
+		if !strings.Contains(s, "Copy prompt") {
+			t.Errorf("%v: the copy button is missing:\n%s", sz, s)
+		}
+		if strings.Contains(s, "c  Copy prompt") || strings.Contains(s, "c Copy prompt") {
+			t.Errorf("%v: the copy button should not carry a leading c keycap:\n%s", sz, s)
 		}
 	}
 }
@@ -353,8 +356,8 @@ func TestCopyKeyClickAndBadge(t *testing.T) {
 	if m.copies != 2 {
 		t.Fatal("a click elsewhere should not copy")
 	}
-	if m.View().MouseMode == tea.MouseModeNone {
-		t.Fatal("the Ready page should take mouse clicks")
+	if m.View().MouseMode != tea.MouseModeNone {
+		t.Fatal("the Ready page must keep MouseMode off so native terminal text highlighting works")
 	}
 }
 

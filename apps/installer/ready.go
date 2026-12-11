@@ -101,7 +101,7 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 	}
 	inner := W - 2 - padX*2
 
-	guide := th.body.Render("Paste this into ") + th.strong.Render("one of your open agent sessions")
+	guide := th.body.Render("Copy and paste this into ") + th.strong.Render("one of your open agent sessions")
 
 	// The one badge: its fill runs through the brand gradient.
 	var badge strings.Builder
@@ -124,13 +124,15 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 		prompt = append(prompt, chip.Render(padTo(l, lw)))
 	}
 
-	// The copy button, and the badge that springs out of it.
-	keycap := n().Bold(true).Foreground(th.onAccent).Background(m.popColor("copied", th.violet)).Padding(0, 1).Render("c")
-	pill := keycap + n().Foreground(th.text).Background(th.surface).Padding(0, 1).Render("Copy prompt")
+	// The copy button (right-aligned, solid violet), with the Copied! badge
+	// springing out to its left so the button stays anchored on the right edge.
+	btn := n().Bold(true).Foreground(th.onAccent).Background(m.popColor("copied", th.violet)).Padding(0, 1).Render("Copy prompt")
+	pill := btn
 	if p := m.copied.pos; p > 0.12 {
 		pad := strings.Repeat(" ", max(0, min(3, int(math.Round(p*2)))))
-		pill += "  " + n().Bold(true).Foreground(th.onAccent).Background(m.popColor("copied", th.pink)).
-			Render(pad+"✓ Copied!"+pad)
+		copied := n().Bold(true).Foreground(th.onAccent).Background(m.popColor("copied", th.pink)).
+			Render(pad + "✓ Copied!" + pad)
+		pill = copied + "  " + btn
 	}
 
 	var body []string
@@ -147,7 +149,8 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 	if !compact {
 		body = append(body, "")
 	}
-	body = append(body, pill)
+	rightGap := max(0, inner-lipgloss.Width(pill))
+	body = append(body, strings.Repeat(" ", rightGap)+pill)
 
 	padY := 0
 	if wide {

@@ -32,15 +32,12 @@ func (m *model) View() tea.View {
 		return v
 	}
 	v.SetContent(strings.Join(m.frameLines(), "\n"))
-	switch m.step {
-	case stepApply:
-		if m.apply.phase == applyRunning {
-			pct := int(math.Max(0, math.Min(1, m.progress.pos)) * 100)
-			v.ProgressBar = tea.NewProgressBar(tea.ProgressBarDefault, pct)
-		}
-	case stepReady:
-		v.MouseMode = tea.MouseModeCellMotion // the Next step box is clickable
+	if m.step == stepApply && m.apply.phase == applyRunning {
+		pct := int(math.Max(0, math.Min(1, m.progress.pos)) * 100)
+		v.ProgressBar = tea.NewProgressBar(tea.ProgressBarDefault, pct)
 	}
+	// Keep MouseMode off on every step (including Ready) so native terminal
+	// mouse drag-to-highlight and manual copy always work.
 	return v
 }
 
