@@ -36,6 +36,10 @@ pub struct DeviceRow {
 /// How long a device counts as online after its last authenticated request or relay frame.
 pub const ONLINE_WINDOW_MS: i64 = 90_000;
 
+/// How long a device's LAN presence advertisement stays fresh after its last `PUT /presence` or
+/// WebSocket `Presence` frame (independent of normal API traffic or pings).
+pub const PRESENCE_WINDOW_MS: i64 = ONLINE_WINDOW_MS;
+
 impl DeviceRow {
     pub fn device_id(&self) -> laravel::Result<DeviceId> {
         DeviceId::parse(&self.public_id).map_err(|_| super::corrupt("device id"))
@@ -69,6 +73,15 @@ impl DeviceRow {
 
     pub fn is_online(&self, now: i64) -> bool {
         self.revoked_at.is_none() && now.saturating_sub(self.last_seen_at) <= ONLINE_WINDOW_MS
+    }
+
+    /// Whether the device has a fresh, non-revoked LAN presence advertisement.
+    #[must_use]
+    pub fn has_fresh_presence(&self, now: i64) -> bool {
+        self.revoked_at.is_none()
+            && self
+                .presence_at
+                .is_some_and(|at| now.saturating_sub(at) <= PRESENCE_WINDOW_MS)
     }
 
     /// Public directory/account view of a device.
@@ -119,6 +132,12 @@ pub fn validate_keys(keys: &DevicePublicKeys) -> laravel::Result<()> {
     }
     if keys.suite != CipherSuite::X25519ChaCha20 {
         return Err(laravel::abort_with(422, "unsupported cipher suite"));
+    }
+    if i64::try_from(keys.kem_not_after.as_millis()).is_err() {
+        return Err(laravel::abort_with(
+            422,
+            "the KEM certificate expiry is out of range",
+        ));
     }
     verify_kem_cert(keys, now_ts())
         .map_err(|_| laravel::abort_with(422, "the KEM certificate is invalid or expired"))
@@ -281,9 +300,16 @@ pub async fn update_presence(
     let transport_key = transport_key.map(B64::encode);
     let candidates = serde_json::to_string(direct_candidates)?;
     let now = now_ms();
+    // Explicit withdrawal (no transport key and no candidates) clears `presence_at` so peers drop
+    // stale routes immediately.
+    let presence_at = if transport_key.is_none() && direct_candidates.is_empty() {
+        None
+    } else {
+        Some(now)
+    };
     db::query!(
         "UPDATE devices SET transport_key = {transport_key}, direct_candidates_json = {candidates}, \
-         presence_at = {now}, last_seen_at = {now} WHERE id = {id}"
+         presence_at = {presence_at}, last_seen_at = {now} WHERE id = {id} AND revoked_at IS NULL"
     )
     .update()
     .await?;
@@ -300,6 +326,30 @@ pub async fn touch(id: i64) -> laravel::Result<()> {
     .update()
     .await?;
     Ok(())
+}
+
+/// Revokes a device owned by `user_id` and atomically tears down all of its sessions, shares,
+/// grants, orphaned grantee pairings, and pending setting requests in one transaction.
+///
+/// Safe to retry: even if `revoked_at` was already set, cleanup still runs idempotently so a
+/// retry after a partial failure can never leave active children behind.
+pub async fn revoke_with_cleanup(
+    id: i64,
+    user_id: i64,
+) -> laravel::Result<(bool, super::shares::StopOutcome)> {
+    let now = now_ms();
+    db::transaction(async |_tx| {
+        let changed = db::query!(
+            "UPDATE devices SET revoked_at = {now} WHERE id = {id} AND user_id = {user_id} \
+             AND revoked_at IS NULL"
+        )
+        .update()
+        .await?;
+        let stopped = super::shares::stop_all_for_device_in_tx(id, now).await?;
+        super::settings::expire_pending_for_device(id).await?;
+        Ok((changed > 0, stopped))
+    })
+    .await
 }
 
 /// Revokes a device owned by `user_id`, killing its bearer token and relay access.

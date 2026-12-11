@@ -493,3 +493,61 @@ async fn ws_pump_does_not_deadlock_under_bidirectional_burst_over_64_frames(app:
     assert_eq!(delivered, 120);
     assert_eq!(pongs, 120);
 }
+
+#[laravel::test]
+async fn live_ws_reconciles_missed_hub_wakeup_and_missed_revocation(app: Application) {
+    let p = pair(&app).await;
+    let hub: Arc<Hub> = laravel::resolve::<Hub>().await.unwrap().into();
+    let (in_tx, in_rx) = mpsc::channel(64);
+    let (out_tx, out_rx) = mpsc::channel(64);
+    let nonce = [0x44u8; 32];
+    let origin = "https://chat.test";
+    laravel::task::spawn(session::run_with_reconcile_interval(
+        in_rx,
+        out_tx,
+        hub,
+        nonce,
+        origin.to_owned(),
+        Duration::from_millis(50),
+    ));
+
+    let mut sess = Session {
+        tx: in_tx,
+        rx: out_rx,
+    };
+    let _challenge = sess.next().await;
+    sess.send(&hello(&p.alice, 0)).await;
+    sess.send(&prove(&p.alice, &nonce, origin)).await;
+    assert!(matches!(sess.next().await, ServerFrame::Ready { .. }));
+
+    // 1. Insert a mailbox row directly WITHOUT notifying the hub (simulates missed Redis/hub event, SV-05).
+    let grant_row = app::store::shares::find_grant_by_public_id(p.grant.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    let (env_id, sealed) = seal(&p.bob, &p.alice, &p.grant, b"missed-wake", 3_600, 99);
+    let sealed_json = serde_json::to_string(&sealed).unwrap();
+    let expires_at = i64::try_from(support::now_ms()).unwrap() + 3_600_000;
+    app::store::mailbox::insert(app::store::mailbox::NewItem {
+        envelope_id: env_id.as_str(),
+        to_device_id: p.alice.device_pk,
+        from_device_id: p.bob.device_pk,
+        grant_id: grant_row.id,
+        sealed_json: &sealed_json,
+        size_bytes: i64::try_from(sealed_json.len()).unwrap(),
+        expires_at,
+    })
+    .await
+    .unwrap();
+
+    // Reconcile tick delivers the envelope without reconnect or another send!
+    let delivered = sess.next().await;
+    assert!(
+        matches!(delivered, ServerFrame::Deliver { .. }),
+        "expected Deliver from reconcile tick, got {delivered:?}"
+    );
+
+    // 2. Revoke the device directly in DB WITHOUT sending Signal::Revoked (simulates missed revocation, SV-06).
+    assert!(app::store::devices::revoke(p.alice.device_pk, p.alice.user_pk).await.unwrap());
+    assert_eq!(sess.closed().await, CLOSE_POLICY);
+}

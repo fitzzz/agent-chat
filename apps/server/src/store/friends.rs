@@ -81,52 +81,51 @@ pub async fn send_request(
     let (low, high) = ordered_pair(requester_id, addressee_id);
     let now = now_ms();
     laravel::db::transaction(async |_tx| {
-        if let Some(existing) = find_pair(requester_id, addressee_id).await? {
+        let pending = PENDING;
+        let accepted = ACCEPTED;
+        // Loop a bounded number of times in case a concurrent cancel deletes a pending row
+        // between our inspection and conditional UPDATE.
+        for _ in 0..4 {
+            // Portable across SQLite and PostgreSQL without aborting a PostgreSQL transaction on
+            // unique-index conflict.
+            let inserted = db::query!(
+                "INSERT INTO friends (user_low_id, user_high_id, requester_id, addressee_id, \
+                 status, created_at, updated_at) \
+                 VALUES ({low}, {high}, {requester_id}, {addressee_id}, {pending}, {now}, {now}) \
+                 ON CONFLICT(user_low_id, user_high_id) DO NOTHING"
+            )
+            .update()
+            .await?;
+            if inserted == 1 {
+                return Ok(FriendRequestOutcome::Sent);
+            }
+            let Some(existing) = find_pair(requester_id, addressee_id).await? else {
+                // Concurrent cancellation deleted the row before we read it; retry insert.
+                continue;
+            };
             if existing.status == ACCEPTED {
                 return Ok(FriendRequestOutcome::AlreadyFriends);
             }
             if existing.requester_id == addressee_id && existing.addressee_id == requester_id {
                 let id = existing.id;
-                let accepted = ACCEPTED;
-                db::query!(
-                    "UPDATE friends SET status = {accepted}, updated_at = {now} WHERE id = {id}"
+                let changed = db::query!(
+                    "UPDATE friends SET status = {accepted}, updated_at = {now} \
+                     WHERE id = {id} AND status = {pending} AND requester_id = {addressee_id}"
                 )
                 .update()
                 .await?;
-                return Ok(FriendRequestOutcome::AcceptedMutual);
+                if changed == 1 {
+                    return Ok(FriendRequestOutcome::AcceptedMutual);
+                }
+                // Concurrent cancel or accept beat us; re-check state.
+                continue;
             }
             return Ok(FriendRequestOutcome::AlreadyPending);
         }
-        let pending = PENDING;
-        let result = db::query!(
-            "INSERT INTO friends (user_low_id, user_high_id, requester_id, addressee_id, \
-             status, created_at, updated_at) \
-             VALUES ({low}, {high}, {requester_id}, {addressee_id}, {pending}, {now}, {now})"
-        )
-        .insert()
-        .await;
-        match result {
-            Ok(_) => Ok(FriendRequestOutcome::Sent),
-            Err(err) if db::is_unique_violation(&err) => {
-                // Concurrent request raced with us; inspect the winning row.
-                match find_pair(requester_id, addressee_id).await? {
-                    Some(row) if row.status == ACCEPTED => Ok(FriendRequestOutcome::AlreadyFriends),
-                    Some(row) if row.requester_id == addressee_id => {
-                        let id = row.id;
-                        let accepted = ACCEPTED;
-                        db::query!(
-                            "UPDATE friends SET status = {accepted}, updated_at = {now} \
-                             WHERE id = {id}"
-                        )
-                        .update()
-                        .await?;
-                        Ok(FriendRequestOutcome::AcceptedMutual)
-                    }
-                    _ => Ok(FriendRequestOutcome::AlreadyPending),
-                }
-            }
-            Err(err) => Err(err),
-        }
+        Err(laravel::abort_with(
+            409,
+            "friend request state changed concurrently; please try again",
+        ))
     })
     .await
 }

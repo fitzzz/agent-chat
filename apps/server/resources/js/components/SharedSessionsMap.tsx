@@ -25,8 +25,14 @@ function pluralSessions(count: number): string {
 }
 
 // The wire label reads the same on both ends of a connected tunnel, relative to the viewer.
-function edgeLabel(sent: number, received: number, activeGrants: number, hasPeers: boolean): string {
-  if (activeGrants === 0 && !hasPeers) return 'Link sent';
+function edgeLabel(
+  sent: number,
+  received: number,
+  activeGrants: number,
+  hasPeers: boolean,
+  grantee: boolean,
+): string {
+  if (activeGrants === 0 && !hasPeers) return grantee ? 'Disconnected' : 'Link sent';
   if (sent > 0 || received > 0) return trafficLabel(sent, received);
   return 'Connected';
 }
@@ -125,6 +131,13 @@ type MapRow = {
 
 type RecipientGroup = { key: string; start: number; rows: MapRow[] };
 
+function pendingSettingsCount(session: ManagedSessionDto): number {
+  return (
+    Number(Boolean(session.pending_widening_request)) +
+    Number(Boolean(session.pending_action_policy_request))
+  );
+}
+
 function buildRows(
   sessions: ManagedSessionDto[],
   sessionMeta: Record<string, SessionWebMetaDto | undefined>,
@@ -140,9 +153,7 @@ function buildRows(
       primary,
       sent: meta?.sent_count ?? 0,
       received: meta?.received_count ?? 0,
-      needsYou:
-        meta?.needs_you_count ??
-        (session.pending_widening_request || session.pending_action_policy_request ? 1 : 0),
+      needsYou: meta?.needs_you_count ?? pendingSettingsCount(session),
       waiting: session.active_grants === 0 && peers.length === 0,
       key: recipientKey(session, primary),
     };
@@ -175,12 +186,23 @@ function recipientText(group: RecipientGroup): { name: string; sub: string; mute
     const n = first.session.active_grants;
     return { name: `${n} ${n === 1 ? 'person' : 'people'}`, sub: 'Joined', muted: false };
   }
+  if (isGrantee(first.session)) {
+    return { name: 'Disconnected', sub: 'No active connection', muted: true };
+  }
   return { name: 'Waiting to join', sub: 'Invite pending', muted: true };
 }
 
 function TheirSession({ row }: { row: MapRow }) {
   const { primary, peers, session } = row;
   if (row.waiting) {
+    if (isGrantee(session)) {
+      return (
+        <>
+          <span className="session-card-title placeholder">Session disconnected</span>
+          <span className="session-card-note">The remote session is no longer connected</span>
+        </>
+      );
+    }
     return (
       <>
         <span className="session-card-title placeholder">Waiting for teammate to join</span>
@@ -222,11 +244,7 @@ export function SharedSessionsMap({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const selectedSession = sessions.find((s) => s.id === selectedId) ?? null;
   const selectedMeta = selectedSession ? sessionMeta[selectedSession.id] : undefined;
-  const selectedPendingSettings = selectedSession
-    ? (selectedSession.pending_widening_request || selectedSession.pending_action_policy_request
-        ? 1
-        : 0)
-    : 0;
+  const selectedPendingSettings = selectedSession ? pendingSettingsCount(selectedSession) : 0;
   const selectedPendingHolds = selectedSession
     ? Math.max(0, (selectedMeta?.needs_you_count ?? 0) - selectedPendingSettings)
     : 0;
@@ -348,7 +366,13 @@ export function SharedSessionsMap({
 
                       <div className={`wire-mid${row.waiting ? ' dashed' : ''}`}>
                         <EdgeLabel
-                          text={edgeLabel(row.sent, row.received, session.active_grants, row.peers.length > 0)}
+                          text={edgeLabel(
+                            row.sent,
+                            row.received,
+                            session.active_grants,
+                            row.peers.length > 0,
+                            isGrantee(session),
+                          )}
                         />
                       </div>
 
@@ -432,9 +456,9 @@ export function SharedSessionsMap({
               <span className="micro">Connected</span>
               {selectedMeta && selectedMeta.peers.length > 0 ? (
                 <div className="peer-conn-list">
-                  {selectedMeta.peers.map((peer) => (
+                  {selectedMeta.peers.map((peer, peerIndex) => (
                     <div
-                      key={`${peer.participant}:${peer.device_name}`}
+                      key={`${peer.participant}:${peer.device_name}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
                       className="peer-conn-row"
                     >
                       <span className="peer-conn-name">
@@ -505,7 +529,7 @@ export function SharedSessionsMap({
             <section className="drawer-section">
               <span className="micro">Actions in this session</span>
               <p className="muted">
-                Edits and commands a peer asks for. Lowering this applies immediately. Raising it asks for one confirmation on {selectedSession.device_name}.
+                Edits and commands a peer asks for. Lowering this or pinning Ask me first applies immediately. Raising it or removing an explicit Ask me first lock asks for one confirmation on {selectedSession.device_name}.
               </p>
               <div className="settings-band-body">
                 {ACTION_POLICY_ORDER.map((policy) => {

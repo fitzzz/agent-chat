@@ -13,6 +13,17 @@ pub struct ServerSettings {
     #[env("AGENTCHAT_HUB", default = "local")]
     pub hub: String,
 
+    /// Deployment-specific Redis hub namespace (prevents pub/sub collisions across deployments
+    /// sharing one Redis service; defaults to a hash derived from `APP_URL` and server key).
+    #[env("AGENTCHAT_HUB_NAMESPACE")]
+    pub hub_namespace: Option<String>,
+
+    /// Comma-separated list of trusted reverse-proxy IP addresses or CIDRs (for self-hosted TLS
+    /// termination, e.g. `127.0.0.1,::1` or `10.0.0.0/8`). Empty trusts no proxies (except Laravel
+    /// Cloud's built-in proxy handling).
+    #[env("AGENTCHAT_TRUSTED_PROXIES")]
+    pub trusted_proxies: Option<String>,
+
     /// Base64url 32-byte seed for the server's Ed25519 signing identity (`ServerInfo`).
     #[env("SERVER_SIGNING_KEY")]
     pub signing_key: Option<String>,

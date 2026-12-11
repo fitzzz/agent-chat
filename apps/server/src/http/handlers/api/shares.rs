@@ -14,8 +14,12 @@ use laravel::http::{Created, NoContent};
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
 
-use crate::domain::limits::{DESCRIPTOR_FETCHES_PER_MINUTE, MAX_SEALED_DESCRIPTOR_BYTES};
-use crate::domain::{clean_label, from_ts, new_grant_id, new_share_id, now_ms, secrets, to_ts};
+use crate::domain::limits::{
+    DESCRIPTOR_FETCHES_PER_MINUTE, MAX_SEALED_DESCRIPTOR_BYTES, MAX_SHORT_LABEL_CHARS,
+};
+use crate::domain::{
+    clean_label, clean_label_max, from_ts, new_grant_id, new_share_id, now_ms, secrets, to_ts,
+};
 use crate::http::extract::ApiJson;
 use crate::http::guards::DeviceUser;
 use crate::http::support::{notify_device, notify_user};
@@ -63,7 +67,7 @@ pub async fn create(
 ) -> laravel::Result<Response> {
     let title = clean_label(&body.title)
         .ok_or_else(|| laravel::abort_with(422, "the session title is empty or too long"))?;
-    let runs_in = clean_label(&body.runs_in)
+    let runs_in = clean_label_max(&body.runs_in, MAX_SHORT_LABEL_CHARS)
         .ok_or_else(|| laravel::abort_with(422, "`runs_in` is empty or too long"))?;
     let sealed_len = body.sealed_descriptor.as_bytes().len();
     if !(12 + 16..=MAX_SEALED_DESCRIPTOR_BYTES).contains(&sealed_len) {
@@ -103,44 +107,61 @@ pub async fn create(
         .public_meta
         .harness
         .as_deref()
-        .map(|h| clean_label(h).ok_or_else(|| laravel::abort_with(422, "invalid harness label")))
+        .map(|h| {
+            clean_label_max(h, MAX_SHORT_LABEL_CHARS)
+                .ok_or_else(|| laravel::abort_with(422, "invalid harness label"))
+        })
         .transpose()?;
 
-    let session = shares::upsert_session(
-        me.device_pk(),
-        &body.shared_session,
-        &title,
-        &runs_in,
-        body.answering_mode,
-        body.public_meta.wakes_by_itself,
-    )
-    .await?;
     let share_id = match client_id {
-        Some(id) => {
-            if shares::find_share_by_public_id(id.as_str())
-                .await?
-                .is_some()
-            {
-                return Err(laravel::abort_with(409, "that share id is already in use"));
-            }
-            id
-        }
+        Some(id) => id,
         None => new_share_id()?,
     };
     let verifier_hex = hex::encode(body.redeem_verifier.as_bytes());
-    let share = shares::insert_share(NewShare {
-        public_id: &share_id,
-        session_id: session.id,
-        owner_device_id: me.device_pk(),
-        grantee_user_id,
-        sealed_descriptor: &body.sealed_descriptor,
-        redeem_verifier_hex: &verifier_hex,
-        max_redemptions,
-        harness: harness.as_deref(),
-        wakes_by_itself: body.public_meta.wakes_by_itself,
-        expires_at,
+    let device_pk = me.device_pk();
+    let shared_session = body.shared_session;
+    let answering_mode = body.answering_mode;
+    let wakes_by_itself = body.public_meta.wakes_by_itself;
+    let sealed_descriptor = body.sealed_descriptor;
+
+    let tx_result = laravel::db::transaction(async |_tx| {
+        if shares::find_share_by_public_id(share_id.as_str())
+            .await?
+            .is_some()
+        {
+            return Err(laravel::abort_with(409, "that share id is already in use"));
+        }
+        let session = shares::upsert_session(
+            device_pk,
+            &shared_session,
+            &title,
+            &runs_in,
+            answering_mode,
+            wakes_by_itself,
+        )
+        .await?;
+        shares::insert_share(NewShare {
+            public_id: &share_id,
+            session_id: session.id,
+            owner_device_id: device_pk,
+            grantee_user_id,
+            sealed_descriptor: &sealed_descriptor,
+            redeem_verifier_hex: &verifier_hex,
+            max_redemptions,
+            harness: harness.as_deref(),
+            wakes_by_itself,
+            expires_at,
+        })
+        .await
     })
-    .await?;
+    .await;
+    let share = match tx_result {
+        Ok(share) => share,
+        Err(err) if laravel::db::is_unique_violation(&err) => {
+            return Err(laravel::abort_with(409, "that share id is already in use"));
+        }
+        Err(err) => return Err(err),
+    };
     Ok(Created(shares::share_record(&share).await?).with_headers(NO_STORE_HEADERS))
 }
 
@@ -191,33 +212,47 @@ pub async fn redeem(
             "this share is for another participant",
         ));
     }
-    if let Some(grant) = shares::active_grant_for_share(share.id, me.user_pk()).await? {
-        return Ok(Json(RedeemShareResponse {
-            share: shares::share_record(&share).await?,
-            grant_id: grant.grant_id()?,
-        }));
-    }
-    let session = shares::find_session(share.shared_session_id)
-        .await?
-        .ok_or_else(|| laravel::abort_with(410, "this share was revoked or has expired"))?;
-    let owner_device = devices::find(share.owner_device_id)
-        .await?
-        .ok_or_else(|| laravel::abort_with(410, "this share was revoked or has expired"))?;
-    if !share.is_usable(now_ms())
-        || session.stopped_at.is_some()
-        || owner_device.revoked_at.is_some()
-    {
-        return Err(laravel::abort_with(
-            410,
-            "this share was revoked or has expired",
-        ));
-    }
     let share_id = share.id;
-    let session_id = share.shared_session_id;
     let grantee_pk = me.user_pk();
+    let device_public = me.device_id()?.to_string();
     let (grant_id, created) = laravel::db::transaction(async |_tx| {
+        // Acquire the share row lock FIRST so concurrent redemptions by the same participant
+        // serialize cleanly before inspecting active grants or consuming a slot.
+        shares::lock_share(share_id).await?;
+        let locked_share = shares::find_share(share_id)
+            .await?
+            .ok_or_else(|| laravel::abort_with(410, "this share was revoked or has expired"))?;
+        let session = shares::find_session(locked_share.shared_session_id)
+            .await?
+            .ok_or_else(|| laravel::abort_with(410, "this share was revoked or has expired"))?;
+        let owner_device = devices::find(locked_share.owner_device_id)
+            .await?
+            .ok_or_else(|| laravel::abort_with(410, "this share was revoked or has expired"))?;
+        if locked_share.revoked_at.is_some()
+            || session.stopped_at.is_some()
+            || owner_device.revoked_at.is_some()
+        {
+            return Err(laravel::abort_with(
+                410,
+                "this share was revoked or has expired",
+            ));
+        }
         if let Some(existing) = shares::active_grant_for_share(share_id, grantee_pk).await? {
-            return Ok((existing.grant_id()?, false));
+            let same_device = existing.grantee_device_id.is_none()
+                || existing.grantee_device_id.as_deref() == Some(device_public.as_str());
+            if same_device || locked_share.max_redemptions > 1 {
+                return Ok((existing.grant_id()?, false));
+            }
+            return Err(laravel::abort_with(
+                410,
+                "this single-use share was already redeemed on another device",
+            ));
+        }
+        if !locked_share.is_usable(now_ms()) {
+            return Err(laravel::abort_with(
+                410,
+                "this share was revoked or has expired",
+            ));
         }
         if !shares::consume_redemption(share_id).await? {
             return Err(laravel::abort_with(
@@ -226,7 +261,14 @@ pub async fn redeem(
             ));
         }
         let grant_id = new_grant_id()?;
-        shares::insert_grant(&grant_id, session_id, Some(share_id), grantee_pk).await?;
+        shares::insert_grant(
+            &grant_id,
+            locked_share.shared_session_id,
+            Some(share_id),
+            grantee_pk,
+            Some(&device_public),
+        )
+        .await?;
         Ok((grant_id, true))
     })
     .await?;
@@ -254,8 +296,14 @@ pub async fn revoke(
     if owner_user_of(&share).await? != me.user_pk() {
         return Err(laravel::abort(404));
     }
-    for grantee in shares::revoke_share(share.id).await? {
-        notify_user(&hub, grantee, "grants").await?;
+    let outcome = shares::revoke_share(share.id).await?;
+    for grantee in &outcome.grantees {
+        notify_user(&hub, *grantee, "grants").await?;
+        notify_user(&hub, *grantee, "sessions").await?;
+    }
+    for retired in &outcome.retired_grantee_devices {
+        notify_device(&hub, *retired, "sessions").await;
+        notify_device(&hub, *retired, "setting_requests").await;
     }
     notify_device(&hub, share.owner_device_id, "grants").await;
     Ok(NoContent)
@@ -277,25 +325,14 @@ pub async fn connect(
         .await?
         .filter(|grant| grant.grantee_user_id == me.user_pk())
         .ok_or_else(|| laravel::abort(404))?;
-    if grant.owner_device_id == me.device_pk() {
-        return Err(laravel::abort_with(
-            422,
-            "the sharing device cannot connect to its own session",
-        ));
-    }
-    if !grant.is_active(now_ms()) || grant.session_stopped_at.is_some() {
-        return Err(laravel::abort_with(
-            410,
-            "this connection was revoked or has expired",
-        ));
-    }
     let title = clean_label(&body.title)
         .ok_or_else(|| laravel::abort_with(422, "the session title is empty or too long"))?;
-    let runs_in = clean_label(&body.runs_in)
+    let runs_in = clean_label_max(&body.runs_in, MAX_SHORT_LABEL_CHARS)
         .ok_or_else(|| laravel::abort_with(422, "`runs_in` is empty or too long"))?;
     let device_public = me.device_id()?.to_string();
-    shares::connect_grant(
-        &grant,
+    let outcome = shares::connect_grant(
+        grant.id,
+        me.user_pk(),
         GranteeSession {
             device_id: me.device_pk(),
             device_public_id: &device_public,
@@ -309,6 +346,10 @@ pub async fn connect(
     .await?;
     notify_device(&hub, grant.owner_device_id, "sessions").await;
     notify_user(&hub, me.user_pk(), "sessions").await?;
+    for retired in outcome.retired_devices {
+        notify_device(&hub, retired, "sessions").await;
+        notify_device(&hub, retired, "setting_requests").await;
+    }
     Ok(NoContent)
 }
 

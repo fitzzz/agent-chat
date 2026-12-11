@@ -1,8 +1,12 @@
-import { Head, Link, useForm } from '@inertiajs/react';
+import { Head, Link, useForm, usePage } from '@inertiajs/react';
 import type { FormEvent } from 'react';
+import { BRAND } from '../brand';
 import { ArrowRightIcon, BrandMark } from '../components/Icons';
+import type { SharedProps } from '../shared';
 
 export default function Register() {
+  const { props } = usePage<SharedProps>();
+  const appName = props.app_name || BRAND.displayName;
   const form = useForm({
     name: '',
     handle: '',
@@ -20,7 +24,7 @@ export default function Register() {
       <form className="auth-card" onSubmit={submit}>
         <div className="cell-person" style={{ gap: 10 }}>
           <BrandMark size={24} />
-          <span style={{ fontSize: 17, fontWeight: 650, letterSpacing: '-0.04em' }}>Agent Chat</span>
+          <span style={{ fontSize: 17, fontWeight: 650, letterSpacing: '-0.04em' }}>{appName}</span>
         </div>
         <div>
           <h1 style={{ fontSize: 22, fontWeight: 650, letterSpacing: '-0.03em' }}>Create an account</h1>
@@ -63,7 +67,7 @@ export default function Register() {
         </label>
         {form.errors.email && <p className="error-text">{form.errors.email}</p>}
         <label className="field-label">
-          <span>Password (12+ characters)</span>
+          <span>Password (12+ characters, up to 72 bytes)</span>
           <input
             className="text-input"
             type="password"

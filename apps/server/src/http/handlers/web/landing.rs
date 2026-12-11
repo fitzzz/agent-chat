@@ -144,11 +144,12 @@ pub async fn show(Params(share): Params<String>) -> laravel::Result<Response> {
          <button id=\"tab-need-app\" class=\"seg-btn\" type=\"button\" role=\"tab\" aria-selected=\"false\">Need the app</button>\n\
          </div>\n\
          <section id=\"installed\" class=\"panel\">\n\
-         <p class=\"panel-copy\">Open this session directly in {product} to pick your local agent, or copy a one-line prompt for any agent you already have open.</p>\n\
+         <p class=\"panel-copy\">Open this invitation in {product} to request access through your local app, or copy a one-line message for any agent you already have open.</p>\n\
          <div class=\"actions\">\n\
          <a id=\"open\" class=\"button\" href=\"#\">Connect a session &rarr;</a>\n\
          <button id=\"copy-prompt\" class=\"button secondary\" type=\"button\">Copy message for your agent</button>\n\
          </div>\n\
+         <p class=\"hint\">The copied message includes this link's private secret key. Paste it only into an agent you trust.</p>\n\
          </section>\n\
          <section id=\"not-installed\" class=\"panel\" hidden>\n\
          <div class=\"step-block\">\n\

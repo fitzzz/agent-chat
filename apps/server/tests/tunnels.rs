@@ -313,10 +313,27 @@ async fn session_action_policy_tightens_immediately_and_widens_on_a_local_ack(ap
     let requests = pending(&app, &alice).await;
     assert_eq!(requests[0]["kind"], "set_session_action_policy");
     assert_eq!(requests[0]["payload"]["session"], share.session.as_str());
-    assert_eq!(requests[0]["payload"]["to"], "allow_everyone_here");
+    assert!(
+        requests[0]["payload"].get("to").is_none(),
+        "canonical payload must not emit duplicate `to` key alongside `action_policy`"
+    );
     assert_eq!(
         requests[0]["payload"]["action_policy"],
         "allow_everyone_here"
+    );
+    // Verify the exact engine serde schema (with `#[serde(alias = "to")]`) parses cleanly!
+    #[derive(serde::Deserialize)]
+    struct EngineSessionActionPolicyPayload {
+        session: SharedSessionId,
+        #[serde(alias = "policy", alias = "to", default)]
+        action_policy: Option<agentchat_protocol::ActionPolicy>,
+    }
+    let engine_parsed: EngineSessionActionPolicyPayload =
+        serde_json::from_value(requests[0]["payload"].clone()).unwrap();
+    assert_eq!(engine_parsed.session, share.session);
+    assert_eq!(
+        engine_parsed.action_policy,
+        Some(agentchat_protocol::ActionPolicy::AllowEveryoneHere)
     );
     assert!(requests[0]["payload"]["from"].is_null());
     assert_eq!(
@@ -373,13 +390,32 @@ async fn session_action_policy_tightens_immediately_and_widens_on_a_local_ack(ap
     );
     assert_eq!(pending(&app, &alice).await, json!([]));
 
-    // "Use account default" while the account default is OFF has the same effect: immediate.
+    // "Use account default" removes an explicit `ask_before_actions` confinement clamp, so even
+    // while the account default is OFF it MUST queue a local confirmation (SV-28).
     app.post(&path)
         .acting_as(&alice_user)
         .form([("action_policy", "default")])
         .await
         .assert_redirect()
-        .assert_session_has("status", "Applied. Your computers pick it up right away.");
+        .assert_session_has(
+            "status",
+            "Sent to your computer. Confirm it there to turn it on.",
+        );
+    assert_eq!(
+        device_sessions(&app, &alice).await[0]["action_policy"],
+        "ask_before_actions"
+    );
+    let default_reqs = pending(&app, &alice).await;
+    assert_eq!(default_reqs.as_array().unwrap().len(), 1);
+    let engine_null_parsed: EngineSessionActionPolicyPayload =
+        serde_json::from_value(default_reqs[0]["payload"].clone()).unwrap();
+    assert_eq!(engine_null_parsed.action_policy, None);
+    let default_req_id = default_reqs[0]["id"].as_str().unwrap().to_owned();
+    app.post(format!("/api/v1/setting-requests/{default_req_id}/ack"))
+        .token(&alice.token)
+        .json(json!({ "accepted": true }))
+        .await
+        .assert_no_content();
     assert!(
         device_sessions(&app, &alice).await[0]
             .get("action_policy")
@@ -724,4 +760,173 @@ async fn revoking_the_grantee_device_disconnects_its_tunnels(app: Application) {
         .await
         .assert_inertia()
         .equals("sessions.0.active_grants", 0);
+}
+
+#[laravel::test]
+async fn two_pending_confirmations_and_repairing_retire_pending_requests(app: Application) {
+    let p = pair(&app).await;
+    let bob_user = app::store::users::find(p.bob.user_pk)
+        .await
+        .unwrap()
+        .unwrap();
+    let s_b = grantee_session_id(81);
+    app.post(format!("/api/v1/grants/{}/connect", p.grant))
+        .token(&p.bob.token)
+        .json(json!({
+            "grantee_shared_session": s_b,
+            "title": "Bob First",
+            "runs_in": "codex",
+            "answering_mode": "ask_me_first",
+            "wakes_by_itself": true,
+        }))
+        .await
+        .assert_no_content();
+
+    // Queue BOTH answering-mode widening AND action-policy widening on Bob's session (SV-58).
+    app.post(format!("/sessions/{s_b}/mode"))
+        .acting_as(&bob_user)
+        .form([("mode", "live_read_only")])
+        .await
+        .assert_redirect();
+    app.post(format!("/sessions/{s_b}/action-policy"))
+        .acting_as(&bob_user)
+        .form([("action_policy", "allow_everyone_here")])
+        .await
+        .assert_redirect();
+
+    let bob_meta = format!("session_meta.{s_b}.needs_you_count");
+    app.get("/")
+        .acting_as(&bob_user)
+        .await
+        .assert_inertia()
+        .equals("pending_setting_requests", 2)
+        .equals(bob_meta.as_str(), 2);
+
+    let reqs = pending(&app, &p.bob).await;
+    assert_eq!(reqs.as_array().unwrap().len(), 2);
+    let old_id_0 = reqs[0]["id"].as_str().unwrap().to_owned();
+    let old_id_1 = reqs[1]["id"].as_str().unwrap().to_owned();
+
+    // Re-pair the grant to a new session: old session retires and BOTH pending requests expire (SV-57).
+    let s_b2 = grantee_session_id(82);
+    connect(&app, &p.bob, &p.grant, &s_b2, "Bob Second")
+        .await
+        .assert_no_content();
+
+    assert_eq!(pending(&app, &p.bob).await, json!([]));
+    app.get("/")
+        .acting_as(&bob_user)
+        .await
+        .assert_inertia()
+        .equals("pending_setting_requests", 0);
+    for old_id in [old_id_0, old_id_1] {
+        app.post(format!("/api/v1/setting-requests/{old_id}/ack"))
+            .token(&p.bob.token)
+            .json(json!({ "accepted": true }))
+            .await
+            .assert_status(409);
+    }
+
+    // Owner revoking the share retires Bob's orphaned grantee session (SV-33).
+    app.delete(format!("/api/v1/shares/{}", p.share.id))
+        .token(&p.alice.token)
+        .await
+        .assert_no_content();
+    assert_eq!(device_sessions(&app, &p.bob).await, json!([]));
+}
+
+#[laravel::test]
+async fn peer_activity_cannot_distort_owners_hold_counters_and_distinct_peers_stay_separate(
+    app: Application,
+) {
+    let p = pair(&app).await;
+    let alice_user = app::store::users::find(p.alice.user_pk)
+        .await
+        .unwrap()
+        .unwrap();
+    let bob_user = app::store::users::find(p.bob.user_pk)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Grantee cannot post owner-side hold/approval events against owner's session (SV-22).
+    app.post("/api/v1/activity")
+        .token(&p.bob.token)
+        .json(json!({
+            "kind": "held_for_owner",
+            "shared_session": p.share.session,
+            "outcome": "held",
+            "redactions": 0,
+            "duration_ms": 0,
+            "at": now_ms(),
+        }))
+        .await
+        .assert_unprocessable();
+
+    // Even if a grantee row existed in DB from an older version, counts_for_sessions ignores it.
+    let owner_session = app::store::shares::find_session_by_public_id(p.share.session.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    let now = i64::try_from(now_ms()).unwrap();
+    let bob_uid = bob_user.id;
+    let bob_dpk = p.bob.device_pk;
+    let owner_sid = owner_session.id;
+    laravel::db::query!(
+        "INSERT INTO activity (user_id, device_id, kind, shared_session_id, outcome, redactions, duration_ms, at) \
+         VALUES ({bob_uid}, {bob_dpk}, 'held_for_owner', {owner_sid}, 'held', 0, 0, {now})"
+    )
+    .insert()
+    .await
+    .unwrap();
+
+    let alice_meta = format!("session_meta.{}", p.share.session);
+    app.get("/")
+        .acting_as(&alice_user)
+        .await
+        .assert_inertia()
+        .equals(format!("{alice_meta}.needs_you_count").as_str(), 0);
+
+    // Distinct peer sessions on the same device and same-named devices do not collapse (SV-24).
+    let bob_same_name = enroll(&app, &bob_user, "bob-laptop", 88).await;
+    let share2 = create_share(
+        &app,
+        &p.alice,
+        ShareOptions {
+            session: Some(p.share.session.clone()),
+            ..ShareOptions::default()
+        },
+        89,
+    )
+    .await;
+    let grant2 = redeem(&app, &bob_same_name, &share2).await;
+    connect(&app, &p.bob, &p.grant, &grantee_session_id(90), "Bob Session 1")
+        .await
+        .assert_no_content();
+    connect(
+        &app,
+        &bob_same_name,
+        &grant2,
+        &grantee_session_id(91),
+        "Bob Session 2",
+    )
+    .await
+    .assert_no_content();
+    app.get("/")
+        .acting_as(&alice_user)
+        .await
+        .assert_inertia()
+        .has_count(format!("{alice_meta}.peers").as_str(), 2);
+
+    // Connect enforces the 64-char PostgreSQL column limit on `runs_in` (SV-12).
+    app.post(format!("/api/v1/grants/{}/connect", p.grant))
+        .token(&p.bob.token)
+        .json(json!({
+            "grantee_shared_session": grantee_session_id(92),
+            "title": "Valid title",
+            "runs_in": "x".repeat(65),
+            "answering_mode": "live_read_only",
+        }))
+        .await
+        .assert_unprocessable();
 }

@@ -89,7 +89,8 @@ async fn relation_truth_table_over_http(app: Application) {
         "accepted"
     );
 
-    // Revoked share => revoked grant => grantee closed, owner can still send GrantRevoked notice.
+    // Revoked share => revoked grant => BOTH directions are rejected for new submissions (SV-29),
+    // while already-queued rows committed before revocation stay in the mailbox for delivery.
     app.delete(format!("/api/v1/shares/{}", p.share.id))
         .token(&p.alice.token)
         .await
@@ -98,11 +99,11 @@ async fn relation_truth_table_over_http(app: Application) {
         &send(&app, &p.bob, &p.alice, &p.grant, 29).await,
         "not_authorized",
     );
-    assert_eq!(
-        send(&app, &p.alice, &p.bob, &p.grant, 30).await["outcome"],
-        "accepted"
+    assert_rejected(
+        &send(&app, &p.alice, &p.bob, &p.grant, 30).await,
+        "not_authorized",
     );
-    app.assert_database_count("mailbox", 4).await;
+    app.assert_database_count("mailbox", 3).await;
 }
 
 #[laravel::test]
@@ -184,11 +185,31 @@ async fn sends_are_rate_limited_per_device(app: Application) {
         &send(&app, &p.bob, &p.alice, &p.grant, 60).await,
         "rate_limited",
     );
-    // Other devices are unaffected.
+    // Retrying an already-stored envelope succeeds even when the device rate limit is exhausted (SV-41).
+    let (retry_id, retry_env) = seal(&p.alice, &p.bob, &p.grant, b"already-accepted", 3_600, 62);
     assert_eq!(
-        send(&app, &p.alice, &p.bob, &p.grant, 61).await["outcome"],
+        post_envelope(&app, &p.alice, &retry_env).await["outcome"],
         "accepted"
     );
+    // Stored `size_bytes` equals the exact canonical serialized JSON byte length (SV-52).
+    let expected_size = i64::try_from(serde_json::to_string(&retry_env).unwrap().len()).unwrap();
+    let retry_id_str = retry_id.as_str();
+    let stored_size: i64 = laravel::db::query!(
+        "SELECT size_bytes FROM mailbox WHERE envelope_id = {retry_id_str}"
+    )
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stored_size, expected_size);
+
+    let alice_key = format!("relay-send:{}", p.alice.device_pk);
+    for _ in 0..600 {
+        laravel::rate_limit::hit(&alice_key, limit).await.unwrap();
+    }
+    let retry_out = post_envelope(&app, &p.alice, &retry_env).await;
+    assert_eq!(retry_out["outcome"], "accepted");
+    assert_eq!(retry_out["id"], retry_id.as_str());
 }
 
 #[laravel::test]
@@ -243,13 +264,14 @@ async fn mailbox_enforces_per_grant_and_per_recipient_quotas_without_penalizing_
     .unwrap();
     let filler_bytes = MAILBOX_MAX_BYTES_PER_GRANT - used;
     let expires_at = i64::try_from(support::now_ms()).unwrap() + 3_600_000;
+    let retry_json = serde_json::to_string(&retry_env).unwrap();
     assert_eq!(
         app::store::mailbox::insert(app::store::mailbox::NewItem {
             envelope_id: "ev_01J0000000000000000GRANT1",
             to_device_id: alice_pk,
             from_device_id: p.bob.device_pk,
             grant_id: bob_grant_pk,
-            sealed: &retry_env,
+            sealed_json: &retry_json,
             size_bytes: filler_bytes,
             expires_at,
         })

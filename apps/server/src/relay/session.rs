@@ -31,6 +31,13 @@ pub const RELAY_HELLO_DOMAIN: &[u8] = b"agentchat/v1/relay-hello";
 /// How long a client has to send `Hello` and `Prove` after the challenge.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Bounded interval for reconciling live WebSocket sessions against the durable `mailbox` table
+/// and authoritative device revocation state even if a pub/sub notification is missed.
+pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Upper bound on sending one frame to a stalled outbound channel before disconnecting.
+pub const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// WebSocket close codes the pump sends (RFC 6455 §7.4).
 pub const CLOSE_POLICY: u16 = 1008;
 pub const CLOSE_PROTOCOL: u16 = 1002;
@@ -64,9 +71,21 @@ const fn abort(code: u16, reason: &'static str) -> Abort {
 }
 
 async fn send(tx: &mpsc::Sender<Outbound>, frame: ServerFrame) -> Result<(), Abort> {
-    tx.send(Outbound::Frame(frame))
+    tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, tx.send(Outbound::Frame(frame)))
         .await
+        .map_err(|_| abort(CLOSE_NORMAL, "slow consumer"))?
         .map_err(|_| abort(CLOSE_NORMAL, "client went away"))
+}
+
+async fn ensure_active(device: i64) -> Result<(), Abort> {
+    let active = devices::find(device)
+        .await
+        .map_err(|_| abort(1011, "device lookup unavailable"))?
+        .is_some_and(|row| row.revoked_at.is_none());
+    if !active {
+        return Err(abort(CLOSE_POLICY, "device revoked"));
+    }
+    Ok(())
 }
 
 async fn next_frame(rx: &mut mpsc::Receiver<String>) -> Result<ClientFrame, Abort> {
@@ -137,6 +156,7 @@ async fn handshake(
 /// Sends every pending row after `cursor` (plus undelivered rows below it); returns the new cursor.
 async fn drain(device: i64, mut cursor: u64, tx: &mpsc::Sender<Outbound>) -> Result<u64, Abort> {
     loop {
+        ensure_active(device).await?;
         let page = mailbox::page(device, cursor)
             .await
             .map_err(|_| abort(1011, "mailbox unavailable"))?;
@@ -163,6 +183,7 @@ async fn on_frame(
     hub: &Hub,
     tx: &mpsc::Sender<Outbound>,
 ) -> Result<(), Abort> {
+    ensure_active(me.device_pk()).await?;
     match frame {
         ClientFrame::Send { envelope } => {
             let outcome = submit(me, &envelope, hub)
@@ -207,6 +228,7 @@ async fn serve(
     nonce: &[u8; 32],
     origin: &str,
     preauth_permit: Option<OwnedSemaphorePermit>,
+    reconcile_interval: Duration,
 ) -> Result<(), Abort> {
     let (me, resume_after) = {
         // Hold the pre-auth permit only across the unauthenticated handshake.
@@ -216,9 +238,11 @@ async fn serve(
             .map_err(|_| abort(CLOSE_POLICY, "handshake timed out"))??
     };
     let device = me.device_pk();
-    let _connection = hub.connect(device);
-    // Subscribe before replaying so a row inserted mid-replay still wakes us.
+    // Subscribe BEFORE revalidating so a revocation or mailbox insert between auth and Ready is
+    // never missed.
     let mut events = hub.subscribe();
+    ensure_active(device).await?;
+    let _connection = hub.connect(device);
 
     let head = mailbox::head(device)
         .await
@@ -226,29 +250,44 @@ async fn serve(
     send(tx, ServerFrame::Ready { head }).await?;
     let mut cursor = drain(device, resume_after, tx).await?;
 
+    let mut reconcile = tokio::time::interval(reconcile_interval);
+    reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    reconcile.tick().await; // consume immediate first tick
+
     loop {
         tokio::select! {
             frame = rx.recv() => {
                 let Some(text) = frame else { return Ok(()) };
                 let frame: ClientFrame = serde_json::from_str(&text)
                     .map_err(|_| abort(CLOSE_PROTOCOL, "malformed frame"))?;
+                let is_ping = matches!(frame, ClientFrame::Ping);
                 on_frame(&me, frame, hub, tx).await?;
+                if is_ping {
+                    // Reconcile pending mail on keepalive ping as well.
+                    cursor = drain(device, cursor, tx).await?;
+                }
+            }
+            _ = reconcile.tick() => {
+                cursor = drain(device, cursor, tx).await?;
             }
             event = events.recv() => match event {
+                Ok(event) if matches!(event.signal, Signal::Resync) => {
+                    cursor = drain(device, cursor, tx).await?;
+                }
                 Ok(event) if event.device == device => match event.signal {
                     Signal::Mailbox { .. } => cursor = drain(device, cursor, tx).await?,
-                    Signal::Changed { what } => send(tx, ServerFrame::Changed { what }).await?,
-                    Signal::Revoked => return Err(abort(CLOSE_POLICY, "device revoked")),
+                    Signal::Changed { what } => {
+                        ensure_active(device).await?;
+                        send(tx, ServerFrame::Changed { what }).await?;
+                    }
+                    Signal::Revoked => {
+                        // Verify revocation against the authoritative database before closing.
+                        ensure_active(device).await?;
+                    }
+                    Signal::Resync => cursor = drain(device, cursor, tx).await?,
                 },
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let revoked = devices::find(device)
-                        .await
-                        .map_err(|_| abort(1011, "device lookup unavailable"))?
-                        .is_none_or(|row| row.revoked_at.is_some());
-                    if revoked {
-                        return Err(abort(CLOSE_POLICY, "device revoked"));
-                    }
                     cursor = drain(device, cursor, tx).await?;
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -268,6 +307,37 @@ pub async fn run(
     run_with_preauth_permit(rx, tx, hub, nonce, origin, None).await;
 }
 
+/// Runs one relay session with a custom reconciliation interval (used by tests to verify missed
+/// hub wakeups and missed revocations without waiting 15 seconds).
+pub async fn run_with_reconcile_interval(
+    mut rx: mpsc::Receiver<String>,
+    tx: mpsc::Sender<Outbound>,
+    hub: Arc<Hub>,
+    nonce: [u8; 32],
+    origin: String,
+    reconcile_interval: Duration,
+) {
+    let (code, reason) = match serve(
+        &mut rx,
+        &tx,
+        &hub,
+        &nonce,
+        &origin,
+        None,
+        reconcile_interval,
+    )
+    .await
+    {
+        Ok(()) => (CLOSE_NORMAL, "bye"),
+        Err(Abort { code, reason }) => (code, reason),
+    };
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        tx.send(Outbound::Close { code, reason }),
+    )
+    .await;
+}
+
 /// Runs one relay session while holding an optional pre-auth concurrency permit until handshake
 /// completes (or fails).
 pub async fn run_with_preauth_permit(
@@ -278,9 +348,23 @@ pub async fn run_with_preauth_permit(
     origin: String,
     preauth_permit: Option<OwnedSemaphorePermit>,
 ) {
-    let (code, reason) = match serve(&mut rx, &tx, &hub, &nonce, &origin, preauth_permit).await {
+    let (code, reason) = match serve(
+        &mut rx,
+        &tx,
+        &hub,
+        &nonce,
+        &origin,
+        preauth_permit,
+        RECONCILE_INTERVAL,
+    )
+    .await
+    {
         Ok(()) => (CLOSE_NORMAL, "bye"),
         Err(Abort { code, reason }) => (code, reason),
     };
-    let _ = tx.send(Outbound::Close { code, reason }).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        tx.send(Outbound::Close { code, reason }),
+    )
+    .await;
 }

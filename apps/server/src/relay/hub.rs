@@ -31,12 +31,42 @@ pub enum Signal {
     Changed { what: String },
     /// The device was revoked: live connections must close.
     Revoked,
+    /// Hub transport resynchronized (e.g. Redis fan-in reconnected): reconcile against the DB.
+    Resync,
 }
 
-/// The Valkey channel every instance subscribes to.
-pub const REDIS_CHANNEL: &str = "agentchat:hub";
+/// Prefix for the Valkey pub/sub channel; suffixed with a deployment-specific namespace.
+pub const REDIS_CHANNEL_PREFIX: &str = "agentchat:hub";
 
 const CAPACITY: usize = 1_024;
+
+/// Wire envelope published on Redis pub/sub carrying deployment namespace and originating
+/// process id so independent deployments never collide and local deliveries are not duplicated.
+#[cfg(any(feature = "redis", test))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WireHubEvent {
+    namespace: String,
+    origin: String,
+    event: HubEvent,
+}
+
+/// Derives a stable, deployment-specific Redis namespace from explicit config or `APP_URL` + key.
+#[must_use]
+pub fn derive_namespace(explicit: Option<&str>, app_url: &str, key_material: &str) -> String {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let cleaned: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(64)
+            .collect();
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    let material = format!("{app_url}\0{key_material}");
+    let digest = crate::domain::secrets::sha256_hex(&material);
+    digest[..16].to_owned()
+}
 
 /// The process-wide hub, registered as a container singleton. Clones share one channel.
 #[derive(Clone, Debug)]
@@ -45,6 +75,12 @@ pub struct Hub {
     connections: Arc<Mutex<HashMap<i64, usize>>>,
     preauth_permits: Arc<Semaphore>,
     remote: bool,
+    namespace: String,
+    #[cfg_attr(
+        not(any(feature = "redis", test)),
+        allow(dead_code, reason = "instance_id is used for redis fan-in deduplication")
+    )]
+    instance_id: String,
 }
 
 impl Default for Hub {
@@ -81,11 +117,16 @@ impl Hub {
     #[must_use]
     pub fn local() -> Self {
         let (local, _) = broadcast::channel(CAPACITY);
+        let instance_id = crate::domain::secrets::random_bytes10()
+            .map(hex::encode)
+            .unwrap_or_else(|_| "local".to_owned());
         Self {
             local,
             connections: Arc::new(Mutex::new(HashMap::new())),
             preauth_permits: Arc::new(Semaphore::new(WS_MAX_PREAUTH_SESSIONS)),
             remote: false,
+            namespace: "local".to_owned(),
+            instance_id,
         }
     }
 
@@ -95,13 +136,33 @@ impl Hub {
         Arc::clone(&self.preauth_permits).try_acquire_owned().ok()
     }
 
-    /// A hub that publishes through Valkey; [`Hub::deliver_local`] receives the fan-in.
+    /// A hub that publishes through Valkey under a deployment-specific namespace;
+    /// [`Hub::deliver_local`] receives local wakes and cross-instance fan-in.
     #[must_use]
-    pub fn remote() -> Self {
+    pub fn remote_with_namespace(namespace: String) -> Self {
         Self {
             remote: true,
+            namespace,
             ..Self::local()
         }
+    }
+
+    /// A hub that publishes through Valkey under the default `"default"` namespace.
+    #[must_use]
+    pub fn remote() -> Self {
+        Self::remote_with_namespace("default".to_owned())
+    }
+
+    /// The namespaced Redis channel this hub publishes and subscribes on.
+    #[must_use]
+    pub fn redis_channel(&self) -> String {
+        format!("{REDIS_CHANNEL_PREFIX}:{}", self.namespace)
+    }
+
+    /// The deployment namespace validated on inbound Redis events.
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.namespace
     }
 
     #[must_use]
@@ -145,27 +206,59 @@ impl Hub {
         let _ = self.local.send(event);
     }
 
+    /// Broadcasts a resync signal to all local live streams (e.g. after Redis resubscription).
+    pub fn resync_local(&self) {
+        self.deliver_local(HubEvent {
+            device: 0,
+            signal: Signal::Resync,
+        });
+    }
+
+    /// Applies an inbound wire event received from Redis fan-in, ignoring foreign namespaces and
+    /// events already delivered locally by this instance.
+    #[cfg(any(feature = "redis", test))]
+    fn handle_wire_event(&self, wire: WireHubEvent) {
+        if wire.namespace != self.namespace {
+            tracing::warn!(
+                expected = %self.namespace,
+                got = %wire.namespace,
+                "ignoring hub event for foreign deployment namespace"
+            );
+            return;
+        }
+        if wire.origin == self.instance_id {
+            return;
+        }
+        self.deliver_local(wire.event);
+    }
+
     /// Publishes an event to every instance's subscribers.
+    ///
+    /// Local delivery always happens immediately (independent of Redis availability); remote
+    /// publication wakes peer instances, and our own fan-in deduplicates by `instance_id`.
     pub async fn notify(&self, event: HubEvent) {
+        self.deliver_local(event.clone());
         if self.remote {
             #[cfg(feature = "redis")]
             {
+                let channel = self.redis_channel();
+                let wire = WireHubEvent {
+                    namespace: self.namespace.clone(),
+                    origin: self.instance_id.clone(),
+                    event,
+                };
                 match laravel::redis::default_connection() {
                     Ok(connection) => {
-                        if let Err(error) = connection.publish(REDIS_CHANNEL, &event).await {
-                            tracing::warn!(%error, "hub publish failed; delivering locally");
-                            self.deliver_local(event);
+                        if let Err(error) = connection.publish(&channel, &wire).await {
+                            tracing::warn!(%error, "hub publish failed; local delivery already sent");
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(%error, "hub has no redis connection; delivering locally");
-                        self.deliver_local(event);
+                        tracing::warn!(%error, "hub has no redis connection; local delivery already sent");
                     }
                 }
-                return;
             }
         }
-        self.deliver_local(event);
     }
 }
 
@@ -205,9 +298,13 @@ pub async fn run_redis_fan_in(hub: Hub) -> laravel::Result<()> {
                 continue;
             }
         };
-        let mut messages = match connection.subscribe(REDIS_CHANNEL).await {
+        let channel = hub.redis_channel();
+        let mut messages = match connection.subscribe(&channel).await {
             Ok(messages) => {
                 backoff = FAN_IN_INITIAL_BACKOFF;
+                // Trigger a coalesced resync for all local streams after (re)subscribing so any
+                // mailbox/revocation events missed during a Redis disconnect are reconciled.
+                hub.resync_local();
                 messages
             }
             Err(error) => {
@@ -222,8 +319,8 @@ pub async fn run_redis_fan_in(hub: Hub) -> laravel::Result<()> {
             }
         };
         while let Some(message) = messages.next().await {
-            match message.json::<HubEvent>() {
-                Ok(event) => hub.deliver_local(event),
+            match message.json::<WireHubEvent>() {
+                Ok(wire) => hub.handle_wire_event(wire),
                 Err(error) => tracing::warn!(%error, "ignoring malformed hub event"),
             }
         }
@@ -281,5 +378,54 @@ mod tests {
             backoff = next_fan_in_backoff(backoff);
             assert_eq!(backoff, std::time::Duration::from_secs(secs));
         }
+    }
+
+    #[tokio::test]
+    async fn hub_isolates_deployment_namespaces_and_deduplicates_self_origin() {
+        let ns_a = derive_namespace(None, "https://a.example.com", "key-a");
+        let ns_b = derive_namespace(None, "https://b.example.com", "key-b");
+        assert_ne!(ns_a, ns_b);
+        assert_eq!(
+            derive_namespace(Some("prod-eu"), "https://a.example.com", "key-a"),
+            "prod-eu"
+        );
+
+        let hub_a = Hub::remote_with_namespace(ns_a.clone());
+        let hub_b = Hub::remote_with_namespace(ns_b.clone());
+        assert_ne!(hub_a.redis_channel(), hub_b.redis_channel());
+
+        let mut rx_a = hub_a.subscribe();
+        // Foreign namespace event must be ignored.
+        hub_a.handle_wire_event(WireHubEvent {
+            namespace: ns_b,
+            origin: "other-replica".to_owned(),
+            event: HubEvent {
+                device: 42,
+                signal: Signal::Revoked,
+            },
+        });
+        // Same-origin echo must be ignored (already delivered locally).
+        hub_a.handle_wire_event(WireHubEvent {
+            namespace: ns_a.clone(),
+            origin: hub_a.instance_id.clone(),
+            event: HubEvent {
+                device: 42,
+                signal: Signal::Changed {
+                    what: "sessions".into(),
+                },
+            },
+        });
+        // Matching namespace from a peer replica is delivered.
+        let peer_event = HubEvent {
+            device: 42,
+            signal: Signal::Mailbox { head: 9 },
+        };
+        hub_a.handle_wire_event(WireHubEvent {
+            namespace: ns_a,
+            origin: "peer-replica".to_owned(),
+            event: peer_event.clone(),
+        });
+        assert_eq!(rx_a.try_recv().unwrap(), peer_event);
+        assert!(rx_a.try_recv().is_err());
     }
 }

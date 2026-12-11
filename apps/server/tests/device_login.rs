@@ -303,3 +303,73 @@ async fn link_device_code_verification_is_rate_limited(app: Application) {
         .await
         .assert_too_many_requests();
 }
+
+#[laravel::test]
+async fn ip_poll_throttle_returns_structured_slow_down_and_expired_certs_never_mint(
+    app: Application,
+) {
+    use agentchat_crypto::{DeviceKeys, DeviceSecret};
+    use agentchat_protocol::{KemKeyId, Timestamp};
+
+    // 1. Per-IP poll throttle returns the same structured RFC 8628 `slow_down` JSON as early polls (SV-46).
+    let ip = [198, 51, 100, 99];
+    let key = "device-login-poll:198.51.100.99";
+    let limit = laravel::rate_limit::Limit::per_minute(
+        app::domain::limits::DEVICE_LOGIN_POLLS_PER_MINUTE,
+    );
+    for _ in 0..app::domain::limits::DEVICE_LOGIN_POLLS_PER_MINUTE {
+        laravel::rate_limit::hit(key, limit).await.unwrap();
+    }
+    app.post("/api/v1/device-login/token")
+        .with_ip(ip)
+        .json(json!({ "device_code": "any-code" }))
+        .await
+        .assert_status(429)
+        .assert_header("cache-control", "no-store")
+        .assert_json_path("error", "slow_down")
+        .assert_json_path("interval_s", 10);
+
+    // 2. KEM certificate expiry > i64::MAX is rejected cleanly with 422 (SV-13).
+    let mut r = rng(88);
+    let now = support::now_ms();
+    let overflow_keys = DeviceKeys::from_secret(
+        &DeviceSecret::from_bytes(support::random32(&mut r)),
+        KemKeyId::from_timestamp_and_random(now, support::random10(&mut r)),
+        Timestamp(u64::MAX),
+        &mut r,
+    );
+    app.post("/api/v1/device-login")
+        .json(login_request("overflow-cert", &overflow_keys.public_keys()))
+        .await
+        .assert_unprocessable();
+
+    // 3. A short-lived KEM cert that expires after approval cannot mint a device (SV-66).
+    let alice = user("alice").await;
+    let short_keys = DeviceKeys::from_secret(
+        &DeviceSecret::from_bytes(support::random32(&mut r)),
+        KemKeyId::from_timestamp_and_random(now, support::random10(&mut r)),
+        Timestamp(now + 30_000),
+        &mut r,
+    );
+    let start = app
+        .post("/api/v1/device-login")
+        .json(login_request("short-cert-box", &short_keys.public_keys()))
+        .await
+        .json();
+    let device_code = start["device_code"].as_str().unwrap().to_owned();
+    let user_code = start["user_code"].as_str().unwrap().to_owned();
+    app.post("/link")
+        .acting_as(&alice)
+        .form([("code", user_code.as_str()), ("decision", "approve")])
+        .await
+        .assert_redirect();
+
+    // Advance 60 seconds: login itself (600s) is not expired, but KEM cert (30s) IS expired!
+    app.travel(60.seconds());
+    app.post("/api/v1/device-login/token")
+        .json(json!({ "device_code": device_code }))
+        .await
+        .assert_ok()
+        .assert_json_path("status", "expired");
+    app.assert_database_empty("devices").await;
+}

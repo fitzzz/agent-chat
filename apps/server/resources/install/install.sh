@@ -1,23 +1,69 @@
 #!/bin/sh
-# Agent Chat installer for Linux and macOS, served by this server with its URL pre-filled.
-# Usage: curl -fsSL __SERVER_URL__/install/unix | sh
+# __DISPLAY_NAME__ installer for Linux and macOS, served by this server with its URL pre-filled.
+# Usage: curl -fsSL '__SERVER_URL__/install/unix' | sh
 set -eu
 
 SERVER="__SERVER_URL__"
 RELEASES="__RELEASES_URL__"
+DISPLAY_NAME="__DISPLAY_NAME__"
 CLI="__CLI_BIN__"
+DAEMON="__DAEMON_BIN__"
+MCP="__MCP_BIN__"
+TRAY="__TRAY_BIN__"
+INSTALLER="__INSTALLER_BIN__"
+UPDATER="__UPDATER_BIN__"
+URL_SCHEME="__URL_SCHEME__"
+SLUG="__SLUG__"
 BIN_DIR="${HOME}/.local/bin"
-SYSTEMD_DIR="${HOME}/.config/systemd/user"
+SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-BINS="agentchat agentchatd agentchat-mcp agentchat-tray agentchat-install"
+REQUIRED_BINS="${CLI} ${DAEMON} ${MCP} ${INSTALLER}"
+OPTIONAL_BINS="${TRAY}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --server) SERVER="$2"; shift 2 ;;
-    --server=*) SERVER="${1#--server=}"; shift ;;
+    --server)
+      [ $# -ge 2 ] || { echo "missing value for --server" >&2; exit 2; }
+      SERVER="$2"
+      shift 2
+      ;;
+    --server=*)
+      SERVER="${1#--server=}"
+      shift
+      ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
+
+validate_url() {
+  url="$1"
+  [ -n "$url" ] || return 1
+  case "$url" in
+    *[!A-Za-z0-9._~:/?#\[\]@%+=,-]*) return 1 ;;
+  esac
+  case "$url" in
+    https://?*) return 0 ;;
+    http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*) return 0 ;;
+    http://localhost|http://localhost:*|http://localhost/*) return 0 ;;
+    http://\[::1\]|http://\[::1\]:*|http://\[::1\]/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+desktop_escape_arg() {
+  # Freedesktop Desktop Entry Exec quoting: escape \, ", $, ` inside double quotes.
+  printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g; s/`/\\`/g')"
+}
+
+if ! validate_url "$SERVER"; then
+  echo "invalid --server URL (must be https:// or loopback http:// with no unsafe characters): $SERVER" >&2
+  exit 2
+fi
+SERVER="${SERVER%/}"
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   ESC=$(printf '\033')
@@ -32,7 +78,7 @@ fi
 row()  { printf '  %s✓%s %s%-10s%s %s\n' "$G" "$R" "$M" "$1" "$R" "$2"; }
 warn() { printf '  %s!%s %s%-10s%s %s\n' "$A" "$R" "$M" "$1" "$R" "$2"; }
 
-printf '\n  🤖 %sAgent Chat%s\n\n' "$B" "$R"
+printf '\n  🤖 %s%s%s\n\n' "$B" "$DISPLAY_NAME" "$R"
 
 os="$(uname -s | tr '[:upper:]' '[:lower:]')"
 arch="$(uname -m)"
@@ -52,8 +98,14 @@ if [ -z "$RELEASES" ]; then
   warn "Installer" "This server publishes no release URL."
   exit 1
 fi
+if ! validate_url "$RELEASES"; then
+  warn "Installer" "Release URL must use https:// (got ${RELEASES})."
+  exit 1
+fi
+RELEASES="${RELEASES%/}"
 
 TMP_DIR="$(mktemp -d)"
+chmod 0700 "$TMP_DIR"
 cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT INT TERM
 
@@ -97,35 +149,92 @@ fi
 SHORT_SUM="$(printf 'sha256 %s...%s' "$(printf '%s' "$GOT_SUM" | cut -c1-8)" "$(printf '%s' "$GOT_SUM" | cut -c57-64)")"
 row "Verified" "$SHORT_SUM"
 
-mkdir -p "${TMP_DIR}/unpack" "$BIN_DIR"
+# Refuse archives with absolute paths, parent-directory traversal, or backslashes before extraction.
+if tar -tzf "${TMP_DIR}/${ARCHIVE}" | grep -E '^/|(^|/)\.\.(/|$)|\\' >/dev/null 2>&1; then
+  warn "Verified" "The archive contains unsafe paths."
+  exit 1
+fi
+
+mkdir -p "${TMP_DIR}/unpack"
+chmod 0700 "${TMP_DIR}/unpack"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}/unpack"
 
-for bin in $BINS; do
-  if [ -f "${TMP_DIR}/unpack/${bin}" ]; then
-    install -m 0755 "${TMP_DIR}/unpack/${bin}" "${BIN_DIR}/${bin}.new"
-    mv -f "${BIN_DIR}/${bin}.new" "${BIN_DIR}/${bin}"
+find_bin() {
+  name="$1"
+  if [ -f "${TMP_DIR}/unpack/${name}" ] && [ ! -L "${TMP_DIR}/unpack/${name}" ]; then
+    printf '%s' "${TMP_DIR}/unpack/${name}"
+    return 0
+  fi
+  found="$(find "${TMP_DIR}/unpack" -maxdepth 2 -type f -name "$name" 2>/dev/null | head -n 1 || true)"
+  if [ -n "$found" ] && [ -f "$found" ] && [ ! -L "$found" ]; then
+    printf '%s' "$found"
+    return 0
+  fi
+  return 1
+}
+
+# Validate every required executable exists and is a regular non-symlink file BEFORE mutating anything.
+for bin in $REQUIRED_BINS; do
+  if ! find_bin "$bin" >/dev/null; then
+    warn "Installer" "Required executable ${bin} is missing from ${ARCHIVE}."
+    exit 1
   fi
 done
 
-cat > "${BIN_DIR}/agentchat-update.new" <<EOF
+mkdir -p "$BIN_DIR"
+for bin in $REQUIRED_BINS $OPTIONAL_BINS; do
+  if src="$(find_bin "$bin")"; then
+    install -m 0755 "$src" "${BIN_DIR}/.${bin}.new.$$"
+    mv -f "${BIN_DIR}/.${bin}.new.$$" "${BIN_DIR}/${bin}"
+  fi
+done
+
+QUOTED_SERVER="$(sh_quote "$SERVER")"
+cat > "${BIN_DIR}/.${UPDATER}.new.$$" <<EOF
 #!/bin/sh
 set -eu
-exec sh -c 'curl -fsSL "${SERVER}/install/unix" | sh'
+SERVER=${QUOTED_SERVER}
+TMP_SCRIPT="\$(mktemp)"
+cleanup() { rm -f "\$TMP_SCRIPT"; }
+trap cleanup EXIT INT TERM
+curl -fsSL "\${SERVER}/install/unix" -o "\$TMP_SCRIPT"
+[ -s "\$TMP_SCRIPT" ]
+exec sh "\$TMP_SCRIPT" --server "\$SERVER" "\$@"
 EOF
-chmod 0755 "${BIN_DIR}/agentchat-update.new"
-mv -f "${BIN_DIR}/agentchat-update.new" "${BIN_DIR}/agentchat-update"
+chmod 0755 "${BIN_DIR}/.${UPDATER}.new.$$"
+mv -f "${BIN_DIR}/.${UPDATER}.new.$$" "${BIN_DIR}/${UPDATER}"
 
-if [ "$os" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
-  mkdir -p "$SYSTEMD_DIR" "$APP_DIR"
-  cat > "${SYSTEMD_DIR}/agentchatd.service" <<'EOF'
+if [ "$os" = "linux" ]; then
+  # Register the freedesktop URL scheme handler independently of systemd availability.
+  mkdir -p "$APP_DIR"
+  EXEC_CLI="$(desktop_escape_arg "${BIN_DIR}/${CLI}")"
+  cat > "${APP_DIR}/${SLUG}-url-handler.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=${DISPLAY_NAME}
+Comment=Open ${DISPLAY_NAME} share links
+Exec=${EXEC_CLI} open-url %u
+Icon=${SLUG}-idle-symbolic
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/${URL_SCHEME};
+Categories=Network;Chat;
+EOF
+  if command -v xdg-mime >/dev/null 2>&1; then
+    xdg-mime default "${SLUG}-url-handler.desktop" "x-scheme-handler/${URL_SCHEME}" >/dev/null 2>&1 || true
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    mkdir -p "$SYSTEMD_DIR"
+    cat > "${SYSTEMD_DIR}/${DAEMON}.service" <<EOF
 [Unit]
-Description=Agent Chat daemon
+Description=${DISPLAY_NAME} daemon
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/agentchatd
+ExecStart=${BIN_DIR}/${DAEMON}
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes
@@ -134,47 +243,33 @@ NoNewPrivileges=yes
 WantedBy=default.target
 EOF
 
-  cat > "${SYSTEMD_DIR}/agentchat-tray.service" <<'EOF'
+    if [ -x "${BIN_DIR}/${TRAY}" ]; then
+      cat > "${SYSTEMD_DIR}/${TRAY}.service" <<EOF
 [Unit]
-Description=Agent Chat tray
+Description=${DISPLAY_NAME} tray
 PartOf=graphical-session.target
-After=graphical-session.target agentchatd.service
-Wants=agentchatd.service
+After=graphical-session.target ${DAEMON}.service
+Wants=${DAEMON}.service
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/agentchat-tray
+ExecStart=${BIN_DIR}/${TRAY}
 Restart=on-failure
 RestartSec=2
 
 [Install]
 WantedBy=graphical-session.target
 EOF
+    fi
 
-  cat > "${APP_DIR}/agentchat-url-handler.desktop" <<'EOF'
-[Desktop Entry]
-Type=Application
-Name=Agent Chat
-Comment=Open Agent Chat share links
-Exec=%h/.local/bin/agentchat open-url %u
-Icon=agentchat-idle-symbolic
-Terminal=false
-NoDisplay=true
-MimeType=x-scheme-handler/agentchat;
-Categories=Network;Chat;
-EOF
-
-  systemctl --user daemon-reload >/dev/null 2>&1 || true
-  systemctl --user enable --now agentchatd.service >/dev/null 2>&1 || true
-  systemctl --user restart agentchatd.service >/dev/null 2>&1 || true
-  if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
-    systemctl --user enable --now agentchat-tray.service >/dev/null 2>&1 || true
-    systemctl --user restart agentchat-tray.service >/dev/null 2>&1 || true
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    systemctl --user enable --now "${DAEMON}.service" >/dev/null 2>&1 || true
+    systemctl --user restart "${DAEMON}.service" >/dev/null 2>&1 || true
+    if [ -x "${BIN_DIR}/${TRAY}" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+      systemctl --user enable --now "${TRAY}.service" >/dev/null 2>&1 || true
+      systemctl --user restart "${TRAY}.service" >/dev/null 2>&1 || true
+    fi
   fi
-  if command -v xdg-mime >/dev/null 2>&1; then
-    xdg-mime default agentchat-url-handler.desktop x-scheme-handler/agentchat >/dev/null 2>&1 || true
-  fi
-  sleep 1
 fi
 
 case ":${PATH}:" in
@@ -182,16 +277,12 @@ case ":${PATH}:" in
   *) PATH="${BIN_DIR}:${PATH}"; export PATH ;;
 esac
 
-if [ -x "${BIN_DIR}/agentchat-install" ] && [ -t 1 ] && (exec </dev/tty) 2>/dev/null; then
+if [ -x "${BIN_DIR}/${INSTALLER}" ] && [ -t 1 ] && (exec </dev/tty) 2>/dev/null; then
   cleanup
   trap - EXIT INT TERM
-  exec "${BIN_DIR}/agentchat-install" --server "$SERVER" </dev/tty
+  exec "${BIN_DIR}/${INSTALLER}" --server "$SERVER" </dev/tty
 fi
 
-if [ -x "${BIN_DIR}/agentchat-install" ]; then
-  printf '\n  %s→%s %s%-10s%s %s\n' "$V" "$R" "$M" "Next step" "$R" "Run this in a terminal window to finish setup:"
-  printf '    %-10s %s\n\n' "" "${BIN_DIR}/agentchat-install"
-else
-  echo "${CLI} is installed. Next, run:"
-  echo "  ${CLI} setup --server ${SERVER}"
-fi
+QUOTED_INSTALLER="$(sh_quote "${BIN_DIR}/${INSTALLER}")"
+printf '\n  %s→%s %s%-10s%s %s\n' "$V" "$R" "$M" "Next step" "$R" "Run this in a terminal window to finish setup:"
+printf '    %-10s %s --server %s\n\n' "" "$QUOTED_INSTALLER" "$QUOTED_SERVER"

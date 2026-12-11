@@ -254,14 +254,16 @@ pub async fn set_allow_own_computer_actions(user_id: i64, allow: bool) -> larave
 }
 
 /// Finds a participant by normalized email or handle (trim + lowercase).
+///
+/// Because valid emails always contain `@` and valid handles never do, the two identifier spaces
+/// are disjoint and dispatched to their exact indexed column.
 pub async fn find_for_login(login: &str) -> laravel::Result<Option<UserRow>> {
     let login = login.trim().to_lowercase();
-    db::query!(
-        "SELECT id, public_id, handle, name, email, password, created_at FROM users \
-         WHERE email = {login} OR handle = {login}"
-    )
-    .select_one_as()
-    .await
+    if login.contains('@') {
+        find_by_email(&login).await
+    } else {
+        find_by_handle(&login).await
+    }
 }
 
 /// Finds a participant by exact normalized handle (trim + lowercase).
@@ -316,41 +318,58 @@ pub async fn find_many_by_public_ids(
 }
 
 /// Scoped search over `allowed_ids` only: matches handle, display name, and active device names
-/// (case-insensitive substring match). Never returns users outside `allowed_ids`.
+/// using consistent Unicode case folding across SQLite and PostgreSQL. Never returns users outside
+/// `allowed_ids`.
 pub async fn search_within(
     allowed_ids: &[i64],
     query: &str,
     limit: i64,
 ) -> laravel::Result<Vec<UserRow>> {
-    if allowed_ids.is_empty() {
+    if allowed_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
-    let needle = format!(
-        "%{}%",
-        query
-            .trim()
-            .to_lowercase()
-            .replace('!', "!!")
-            .replace('%', "!%")
-            .replace('_', "!_")
-    );
-    db::query!(
-        "SELECT id, public_id, handle, name, email, password, created_at FROM users \
-         WHERE id IN ({...allowed_ids}) \
-           AND ( \
-               LOWER(handle) LIKE {needle} ESCAPE '!' \
-               OR LOWER(name) LIKE {needle} ESCAPE '!' \
-               OR EXISTS ( \
-                   SELECT 1 FROM devices d \
-                   WHERE d.user_id = users.id \
-                     AND d.revoked_at IS NULL \
-                     AND LOWER(d.name) LIKE {needle} ESCAPE '!' \
-               ) \
-           ) \
-         ORDER BY handle LIMIT {limit}"
-    )
-    .select_as()
-    .await
+    let max_results = usize::try_from(limit).unwrap_or(usize::MAX);
+    let needle = query.trim().to_lowercase();
+
+    let mut users: Vec<UserRow> = Vec::with_capacity(allowed_ids.len());
+    for chunk in allowed_ids.chunks(500) {
+        let rows = db::query!(
+            "SELECT id, public_id, handle, name, email, password, created_at FROM users \
+             WHERE id IN ({...chunk})"
+        )
+        .select_as::<UserRow>()
+        .await?;
+        users.extend(rows);
+    }
+    users.sort_by(|a, b| a.handle.cmp(&b.handle));
+
+    if needle.is_empty() {
+        users.truncate(max_results);
+        return Ok(users);
+    }
+
+    let mut device_names_by_user: HashMap<i64, Vec<String>> = HashMap::new();
+    for chunk in allowed_ids.chunks(500) {
+        for device in super::devices::for_users_active(chunk).await? {
+            device_names_by_user
+                .entry(device.user_id)
+                .or_default()
+                .push(device.name.to_lowercase());
+        }
+    }
+
+    let matched = users
+        .into_iter()
+        .filter(|user| {
+            user.handle.to_lowercase().contains(&needle)
+                || user.name.to_lowercase().contains(&needle)
+                || device_names_by_user
+                    .get(&user.id)
+                    .is_some_and(|names| names.iter().any(|name| name.contains(&needle)))
+        })
+        .take(max_results)
+        .collect();
+    Ok(matched)
 }
 
 /// Creates a participant with a bcrypt-hashed password.
@@ -362,19 +381,20 @@ pub async fn create(
 ) -> laravel::Result<UserRow> {
     let handle = handle.trim().to_lowercase();
     let email = email.trim().to_lowercase();
-    if handle.is_empty()
-        || handle.len() > 64
-        || !handle.chars().all(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' || c == '.'
-        })
-    {
+    if !crate::domain::is_valid_handle(&handle) {
         return Err(laravel::abort_with(
             422,
-            "handles use a-z, 0-9, '.', '-' and '_'",
+            "handles use a-z, 0-9, '.', '-' and '_' (excluding '.' and '..')",
         ));
+    }
+    if !crate::domain::is_valid_email(&email) {
+        return Err(laravel::abort_with(422, "enter a valid email address"));
     }
     let name = crate::domain::clean_label(name)
         .ok_or_else(|| laravel::abort_with(422, "the display name is empty or too long"))?;
+    if let Err(msg) = crate::domain::validate_password(password) {
+        return Err(laravel::abort_with(422, msg));
+    }
     let public_id = new_participant_id()?.to_string();
     let password = hash::make(password).await?;
     let now = now_ms();

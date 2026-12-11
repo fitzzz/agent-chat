@@ -35,17 +35,58 @@ use crate::store::{devices, settings, shares, users};
 /// The `Changed { what }` signal devices receive when account-wide settings change.
 pub const SETTINGS_CHANGED: &str = "settings";
 
-/// The payload of a `SetSessionActionPolicy` request. `from`/`to` mirror `WidenAnsweringMode`;
-/// `action_policy` mirrors `UpdateSessionActionPolicyRequest` (`None` inherits the account
-/// default). `effective_from`/`effective_to` say what actually governs the session.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+/// The payload of a `SetSessionActionPolicy` request.
+///
+/// Uses a single canonical `action_policy` field (`None` inherits the account default) so the
+/// engine's serde deserializer (`#[serde(alias = "policy", alias = "to", default)]`) never fails
+/// with a duplicate-field error. Legacy queued rows carrying `to` (or matching `to` + `action_policy`)
+/// are still accepted when decoding on the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SessionActionPolicyPayload {
     pub session: SharedSessionId,
     pub from: Option<ActionPolicy>,
-    pub to: Option<ActionPolicy>,
     pub action_policy: Option<ActionPolicy>,
     pub effective_from: ActionPolicy,
     pub effective_to: ActionPolicy,
+}
+
+/// Decodes the requested per-session action policy from a `SetSessionActionPolicy` payload JSON,
+/// accepting canonical (`action_policy` only), legacy (`to` only), and dual-key payloads only when
+/// both keys agree (including explicit `null` for inheritance).
+pub(crate) fn decode_session_action_policy(raw: &str) -> laravel::Result<Option<ActionPolicy>> {
+    let value: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|_| laravel::abort_with(500, "malformed session policy payload"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| laravel::abort_with(500, "malformed session policy payload"))?;
+    let parse_opt = |v: &serde_json::Value| -> laravel::Result<Option<ActionPolicy>> {
+        if v.is_null() {
+            Ok(None)
+        } else {
+            serde_json::from_value::<ActionPolicy>(v.clone())
+                .map(Some)
+                .map_err(|_| laravel::abort_with(500, "malformed session policy payload"))
+        }
+    };
+    match (obj.get("action_policy"), obj.get("to")) {
+        (Some(ap), Some(to)) => {
+            let ap = parse_opt(ap)?;
+            let to = parse_opt(to)?;
+            if ap != to {
+                return Err(laravel::abort_with(
+                    500,
+                    "conflicting action_policy and to fields in payload",
+                ));
+            }
+            Ok(ap)
+        }
+        (Some(ap), None) => parse_opt(ap),
+        (None, Some(to)) => parse_opt(to),
+        (None, None) => Err(laravel::abort_with(
+            500,
+            "missing action_policy in session policy payload",
+        )),
+    }
 }
 
 /// The payload of an `EnableOwnComputerActions` request (mirrors
@@ -98,7 +139,7 @@ async fn owned_session(
 
 /// Applies a dashboard per-session action-policy change for a session owned by `user_id`:
 /// tighten immediately, widen only through a `SetSessionActionPolicy` confirmation on the
-/// session's device.
+/// session's device. Serialized under `users` + `shared_sessions` locks in one transaction.
 ///
 /// # Errors
 ///
@@ -109,57 +150,91 @@ pub async fn change_session_action_policy(
     session_public_id: &str,
     requested: Option<ActionPolicy>,
 ) -> laravel::Result<PolicyOutcome> {
-    let (session, device_pk) = owned_session(user_id, session_public_id).await?;
-    let current = session.action_policy()?;
-    let account = users::get_settings(user_id)
-        .await?
-        .allow_own_computer_actions;
-    match classify_policy_change(current, requested, account) {
-        PolicyChange::Unchanged => Ok(PolicyOutcome::Unchanged),
-        PolicyChange::Apply => {
-            shares::set_session_action_policy(session.id, requested).await?;
-            settings::expire_pending_for_session_kinds(session.id, &ACTION_POLICY_KINDS).await?;
-            notify_device(hub, device_pk, "sessions").await;
-            Ok(PolicyOutcome::Applied)
+    let (session_ref, device_pk) = owned_session(user_id, session_public_id).await?;
+    let session_pk = session_ref.id;
+    let outcome = laravel::db::transaction(async |_tx| {
+        // Lock user then session in consistent order so concurrent account/session updates and
+        // ACKs serialize cleanly.
+        settings::lock_user(user_id).await?;
+        settings::lock_session(session_pk).await?;
+        let session = shares::find_session(session_pk)
+            .await?
+            .ok_or_else(|| laravel::abort(404))?;
+        if session.stopped_at.is_some() {
+            return Err(laravel::abort_with(409, "that session is no longer shared"));
         }
-        PolicyChange::Widen => {
-            let payload = serde_json::to_value(SessionActionPolicyPayload {
-                session: session.session_id()?,
-                from: current,
-                to: requested,
-                action_policy: requested,
-                effective_from: effective_action_policy(current, account),
-                effective_to: effective_action_policy(requested, account),
-            })?;
-            settings::queue(
-                user_id,
-                device_pk,
-                Some(session.id),
-                SettingRequestKind::SetSessionActionPolicy,
-                &payload,
-            )
-            .await?;
-            notify_device(hub, device_pk, "setting_requests").await;
-            Ok(PolicyOutcome::Requested)
+        let current = session.action_policy()?;
+        let account = users::get_settings(user_id)
+            .await?
+            .allow_own_computer_actions;
+        match classify_policy_change(current, requested, account) {
+            PolicyChange::Unchanged => Ok(PolicyOutcome::Unchanged),
+            PolicyChange::Apply => {
+                if !shares::set_session_action_policy(session.id, requested).await? {
+                    return Err(laravel::abort_with(409, "that session is no longer shared"));
+                }
+                settings::expire_pending_for_session_kinds(session.id, &ACTION_POLICY_KINDS)
+                    .await?;
+                Ok(PolicyOutcome::Applied)
+            }
+            PolicyChange::Widen => {
+                let payload = serde_json::to_value(SessionActionPolicyPayload {
+                    session: session.session_id()?,
+                    from: current,
+                    action_policy: requested,
+                    effective_from: effective_action_policy(current, account),
+                    effective_to: effective_action_policy(requested, account),
+                })?;
+                settings::queue(
+                    user_id,
+                    device_pk,
+                    Some(session.id),
+                    SettingRequestKind::SetSessionActionPolicy,
+                    &payload,
+                )
+                .await?;
+                Ok(PolicyOutcome::Requested)
+            }
         }
+    })
+    .await?;
+
+    match outcome {
+        PolicyOutcome::Applied => notify_device(hub, device_pk, "sessions").await,
+        PolicyOutcome::Requested => notify_device(hub, device_pk, "setting_requests").await,
+        PolicyOutcome::Unchanged | PolicyOutcome::Withdrawn => {}
     }
+    Ok(outcome)
 }
 
-/// Writes the account-wide flag, supersedes any pending `EnableOwnComputerActions` request on
-/// every device, and tells every device of the participant.
-async fn apply_account_action_policy(hub: &Hub, user_id: i64, allow: bool) -> laravel::Result<()> {
+/// Writes the account-wide flag and supersedes pending `EnableOwnComputerActions` requests inside
+/// an already-open transaction holding `lock_user(user_id)`.
+pub(crate) async fn apply_account_action_policy_in_tx(
+    user_id: i64,
+    allow: bool,
+) -> laravel::Result<()> {
     users::set_allow_own_computer_actions(user_id, allow).await?;
     settings::expire_pending_account_requests(
         user_id,
         SettingRequestKind::EnableOwnComputerActions,
     )
+    .await
+}
+
+/// Writes the account-wide flag, supersedes any pending `EnableOwnComputerActions` request on
+/// every device atomically, and tells every device of the participant after commit.
+async fn apply_account_action_policy(hub: &Hub, user_id: i64, allow: bool) -> laravel::Result<()> {
+    laravel::db::transaction(async |_tx| {
+        settings::lock_user(user_id).await?;
+        apply_account_action_policy_in_tx(user_id, allow).await
+    })
     .await?;
     notify_user(hub, user_id, SETTINGS_CHANGED).await
 }
 
 /// Applies a dashboard change of "Actions from my other computers": turning it off applies at
-/// once; turning it on queues one `EnableOwnComputerActions` request on every active device of
-/// the participant (whichever computer the human is at confirms it; the others expire).
+/// once; turning it on atomically queues one `EnableOwnComputerActions` request on every active
+/// device of the participant (whichever computer the human is at confirms it; the others expire).
 ///
 /// # Errors
 ///
@@ -169,73 +244,96 @@ pub async fn change_account_action_policy(
     user_id: i64,
     requested: bool,
 ) -> laravel::Result<PolicyOutcome> {
-    let current = users::get_settings(user_id)
-        .await?
-        .allow_own_computer_actions;
-    match classify_account_change(current, requested) {
-        ModeChange::Unchanged => {
-            let kind = SettingRequestKind::EnableOwnComputerActions;
-            if !requested
-                && settings::pending_account_request(user_id, kind)
-                    .await?
-                    .is_some()
-            {
-                // Turning it off while a confirmation is pending withdraws the request.
-                settings::expire_pending_account_requests(user_id, kind).await?;
-                notify_user(hub, user_id, "setting_requests").await?;
-                return Ok(PolicyOutcome::Withdrawn);
+    let (outcome, notify_devices) = laravel::db::transaction(async |_tx| {
+        settings::lock_user(user_id).await?;
+        let current = users::get_settings(user_id)
+            .await?
+            .allow_own_computer_actions;
+        match classify_account_change(current, requested) {
+            ModeChange::Unchanged => {
+                let kind = SettingRequestKind::EnableOwnComputerActions;
+                if !requested
+                    && settings::pending_account_request(user_id, kind)
+                        .await?
+                        .is_some()
+                {
+                    // Turning it off while a confirmation is pending withdraws the request.
+                    settings::expire_pending_account_requests(user_id, kind).await?;
+                    return Ok((PolicyOutcome::Withdrawn, Vec::new()));
+                }
+                Ok((PolicyOutcome::Unchanged, Vec::new()))
             }
-            Ok(PolicyOutcome::Unchanged)
-        }
-        ModeChange::Tighten => {
-            apply_account_action_policy(hub, user_id, false).await?;
-            Ok(PolicyOutcome::Applied)
-        }
-        ModeChange::Widen => {
-            let targets = devices::for_user(user_id, false).await?;
-            if targets.is_empty() {
-                return Err(laravel::abort_with(
-                    409,
-                    "link a computer first: turning this on needs one confirmation there",
-                ));
+            ModeChange::Tighten => {
+                apply_account_action_policy_in_tx(user_id, false).await?;
+                Ok((PolicyOutcome::Applied, Vec::new()))
             }
-            let payload = serde_json::to_value(AccountActionPolicyPayload {
-                allow_own_computer_actions: true,
-            })?;
-            for device in &targets {
-                settings::queue(
+            ModeChange::Widen => {
+                let targets = devices::for_user(user_id, false).await?;
+                if targets.is_empty() {
+                    return Err(laravel::abort_with(
+                        409,
+                        "link a computer first: turning this on needs one confirmation there",
+                    ));
+                }
+                let payload = serde_json::to_value(AccountActionPolicyPayload {
+                    allow_own_computer_actions: true,
+                })?;
+                // Supersede any stale pending copies across all devices before fanning out.
+                settings::expire_pending_account_requests(
                     user_id,
-                    device.id,
-                    None,
                     SettingRequestKind::EnableOwnComputerActions,
-                    &payload,
                 )
                 .await?;
-                notify_device(hub, device.id, "setting_requests").await;
+                let mut device_ids = Vec::with_capacity(targets.len());
+                for device in &targets {
+                    settings::queue(
+                        user_id,
+                        device.id,
+                        None,
+                        SettingRequestKind::EnableOwnComputerActions,
+                        &payload,
+                    )
+                    .await?;
+                    device_ids.push(device.id);
+                }
+                Ok((PolicyOutcome::Requested, device_ids))
             }
-            Ok(PolicyOutcome::Requested)
         }
+    })
+    .await?;
+
+    match outcome {
+        PolicyOutcome::Applied => notify_user(hub, user_id, SETTINGS_CHANGED).await?,
+        PolicyOutcome::Withdrawn => notify_user(hub, user_id, "setting_requests").await?,
+        PolicyOutcome::Requested => {
+            for device_id in notify_devices {
+                notify_device(hub, device_id, "setting_requests").await;
+            }
+        }
+        PolicyOutcome::Unchanged => {}
     }
+    Ok(outcome)
 }
 
-/// Applies an accepted action-policy setting request (called from the ack handler after the
-/// request was atomically decided). Other kinds are ignored here.
-pub async fn apply_accepted(hub: &Hub, row: &SettingRequestRow) -> laravel::Result<()> {
+/// Applies an accepted action-policy setting request inside the caller's atomic ACK transaction.
+/// Returns `Ok(false)` when a target session is no longer active.
+pub(crate) async fn apply_accepted_in_tx(row: &SettingRequestRow) -> laravel::Result<bool> {
     match row.kind()? {
         SettingRequestKind::EnableOwnComputerActions => {
             let payload: AccountActionPolicyPayload = serde_json::from_str(&row.payload_json)
                 .map_err(|_| laravel::abort_with(500, "malformed account policy payload"))?;
-            apply_account_action_policy(hub, row.user_id, payload.allow_own_computer_actions).await
+            apply_account_action_policy_in_tx(row.user_id, payload.allow_own_computer_actions)
+                .await?;
+            Ok(true)
         }
         SettingRequestKind::SetSessionActionPolicy => {
-            let payload: SessionActionPolicyPayload = serde_json::from_str(&row.payload_json)
-                .map_err(|_| laravel::abort_with(500, "malformed session policy payload"))?;
+            let requested = decode_session_action_policy(&row.payload_json)?;
             if let Some(session) = row.shared_session_id {
-                shares::set_session_action_policy(session, payload.to).await?;
+                return shares::set_session_action_policy(session, requested).await;
             }
-            Ok(())
+            Ok(false)
         }
-        SettingRequestKind::WidenAnsweringMode | SettingRequestKind::AllowIntent => Ok(()),
+        SettingRequestKind::WidenAnsweringMode | SettingRequestKind::AllowIntent => Ok(true),
     }
 }
 
@@ -247,16 +345,29 @@ pub async fn set_session_action_policy(
     Params(id): Params<String>,
     ApiJson(body): ApiJson<UpdateSessionActionPolicyRequest>,
 ) -> laravel::Result<NoContent> {
-    let session = shares::find_session_by_public_id(&id)
+    let session_ref = shares::find_session_by_public_id(&id)
         .await?
         .filter(|session| session.device_id == me.device_pk())
         .ok_or_else(|| laravel::abort(404))?;
-    if session.stopped_at.is_some() {
-        return Err(laravel::abort_with(409, "that shared session has stopped"));
-    }
-    shares::set_session_action_policy(session.id, body.action_policy).await?;
-    settings::expire_pending_for_session_kinds(session.id, &ACTION_POLICY_KINDS).await?;
-    notify_device(&hub, me.device_pk(), "sessions").await;
+    let session_pk = session_ref.id;
+    let device_pk = me.device_pk();
+    let requested = body.action_policy;
+    laravel::db::transaction(async |_tx| {
+        settings::lock_session(session_pk).await?;
+        let session = shares::find_session(session_pk)
+            .await?
+            .filter(|s| s.device_id == device_pk)
+            .ok_or_else(|| laravel::abort(404))?;
+        if session.stopped_at.is_some() {
+            return Err(laravel::abort_with(409, "that shared session has stopped"));
+        }
+        if !shares::set_session_action_policy(session.id, requested).await? {
+            return Err(laravel::abort_with(409, "that shared session has stopped"));
+        }
+        settings::expire_pending_for_session_kinds(session.id, &ACTION_POLICY_KINDS).await
+    })
+    .await?;
+    notify_device(&hub, device_pk, "sessions").await;
     Ok(NoContent)
 }
 

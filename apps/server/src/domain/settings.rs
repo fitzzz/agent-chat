@@ -79,7 +79,9 @@ pub enum PolicyChange {
 }
 
 /// Classifies a per-session override change by comparing the *effective* policies before and
-/// after, so resetting to the account default is a widening only if the default is wider.
+/// after, and treating removal of an explicit `AskBeforeActions` confinement clamp (`Some(AskBeforeActions) -> None`)
+/// as a widening even when the account default is OFF (because clearing the override lifts explicit
+/// read-only confinement on automatic Ask turns).
 #[must_use]
 pub fn classify_policy_change(
     current: Option<ActionPolicy>,
@@ -88,6 +90,9 @@ pub fn classify_policy_change(
 ) -> PolicyChange {
     if current == requested {
         return PolicyChange::Unchanged;
+    }
+    if current == Some(ActionPolicy::AskBeforeActions) && requested.is_none() {
+        return PolicyChange::Widen;
     }
     let before = effective_action_policy(current, allow_own_computer_actions);
     let after = effective_action_policy(requested, allow_own_computer_actions);
@@ -261,14 +266,23 @@ mod tests {
                 }
             }
         }
-        // Account default OFF: pinning "Ask me first" has the same effect and applies at once.
+        // Account default OFF: pinning "Ask me first" adds an explicit confinement clamp (Apply),
+        // while clearing that explicit clamp back to default widens and needs local confirmation.
         assert_eq!(
             classify_policy_change(None, Some(ActionPolicy::AskBeforeActions), false),
             Apply
         );
         assert_eq!(
+            classify_policy_change(Some(ActionPolicy::AskBeforeActions), None, false),
+            Widen
+        );
+        assert_eq!(
             classify_policy_change(None, Some(ActionPolicy::AllowOwnComputers), false),
             Widen
+        );
+        assert_eq!(
+            classify_policy_change(Some(ActionPolicy::AllowOwnComputers), None, false),
+            Apply
         );
         // Account default ON: resetting from "Ask me first" to the default is a widening.
         assert_eq!(

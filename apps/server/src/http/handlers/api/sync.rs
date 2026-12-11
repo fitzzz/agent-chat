@@ -4,8 +4,8 @@
 use agentchat_protocol::{AnsweringMode, B64};
 use agentchat_server_contract::web::ManagedSessionDto;
 use agentchat_server_contract::{
-    ActivityEventDto, SettingRequestAckRequest, SettingRequestDto, SettingRequestKind,
-    SignedConnectorFeedDto, UpdateSessionModeRequest,
+    ActivityEventDto, ActivityEventKind, SettingRequestAckRequest, SettingRequestDto,
+    SettingRequestKind, SignedConnectorFeedDto, UpdateSessionModeRequest,
 };
 use laravel::auth::Authenticated;
 use laravel::container::Inject;
@@ -22,7 +22,7 @@ use crate::http::support::{notify_device, notify_user};
 use crate::relay::hub::Hub;
 use crate::store::settings::{ACTION_POLICY_KINDS, MODE_KINDS};
 use crate::store::shares::SessionRow;
-use crate::store::{activity, devices, settings, shares, users};
+use crate::store::{activity, devices, friends, settings, shares, users};
 
 /// The payload of a `WidenAnsweringMode` request.
 #[derive(Debug, Deserialize, serde::Serialize)]
@@ -120,15 +120,28 @@ pub async fn set_session_mode(
     Params(id): Params<String>,
     ApiJson(body): ApiJson<UpdateSessionModeRequest>,
 ) -> laravel::Result<NoContent> {
-    let session = shares::find_session_by_public_id(&id)
+    let session_ref = shares::find_session_by_public_id(&id)
         .await?
         .filter(|session| session.device_id == me.device_pk())
         .ok_or_else(|| laravel::abort(404))?;
-    if session.stopped_at.is_some() {
-        return Err(laravel::abort_with(409, "that shared session has stopped"));
-    }
-    shares::set_session_mode(session.id, body.mode).await?;
-    settings::expire_pending_for_session_kinds(session.id, &MODE_KINDS).await?;
+    let session_pk = session_ref.id;
+    let device_pk = me.device_pk();
+    let mode = body.mode;
+    laravel::db::transaction(async |_tx| {
+        settings::lock_session(session_pk).await?;
+        let session = shares::find_session(session_pk)
+            .await?
+            .filter(|s| s.device_id == device_pk)
+            .ok_or_else(|| laravel::abort(404))?;
+        if session.stopped_at.is_some() {
+            return Err(laravel::abort_with(409, "that shared session has stopped"));
+        }
+        if !shares::set_session_mode(session.id, mode).await? {
+            return Err(laravel::abort_with(409, "that shared session has stopped"));
+        }
+        settings::expire_pending_for_session_kinds(session.id, &MODE_KINDS).await
+    })
+    .await?;
     Ok(NoContent)
 }
 
@@ -143,7 +156,6 @@ pub async fn stop_session(
         .filter(|session| session.device_id == me.device_pk())
         .ok_or_else(|| laravel::abort(404))?;
     let stopped = shares::stop_session(session.id).await?;
-    settings::expire_pending_for_session(session.id).await?;
     notify_stopped(&hub, &stopped).await?;
     Ok(NoContent)
 }
@@ -152,10 +164,15 @@ pub async fn stop_session(
 pub async fn notify_stopped(hub: &Hub, stopped: &shares::StopOutcome) -> laravel::Result<()> {
     for grantee in &stopped.grantees {
         notify_user(hub, *grantee, "grants").await?;
+        notify_user(hub, *grantee, "sessions").await?;
     }
     for owner_device in &stopped.paired_owner_devices {
         notify_device(hub, *owner_device, "grants").await;
         notify_device(hub, *owner_device, "sessions").await;
+    }
+    for retired_device in &stopped.retired_grantee_devices {
+        notify_device(hub, *retired_device, "sessions").await;
+        notify_device(hub, *retired_device, "setting_requests").await;
     }
     Ok(())
 }
@@ -173,46 +190,103 @@ pub async fn setting_requests(
 }
 
 /// `POST /api/v1/setting-requests/{id}/ack`: the local human accepted or declined a widening.
+///
+/// Runs the decision, setting application, and sibling-request expiry in ONE atomic transaction
+/// serialized under the parent user/session lock, notifying peers only after commit.
 pub async fn ack_setting_request(
     Authenticated(me): Authenticated<DeviceUser>,
     hub: Inject<Hub>,
     Params(id): Params<String>,
     ApiJson(body): ApiJson<SettingRequestAckRequest>,
 ) -> laravel::Result<NoContent> {
-    let row = settings::find_by_public_id(&id)
+    let initial = settings::find_by_public_id(&id)
         .await?
         .filter(|row| row.device_id == me.device_pk())
         .ok_or_else(|| laravel::abort(404))?;
-    if !settings::decide(row.id, body.accepted).await? {
-        return Err(laravel::abort_with(
-            409,
-            "this request is no longer pending",
-        ));
-    }
-    if body.accepted {
-        match row.kind()? {
-            SettingRequestKind::WidenAnsweringMode => {
-                let payload: WidenModePayload = serde_json::from_str(&row.payload_json)
-                    .map_err(|_| laravel::abort_with(500, "malformed widening payload"))?;
-                if let Some(session) = row.shared_session_id {
-                    shares::set_session_mode(session, payload.to).await?;
-                }
-            }
-            SettingRequestKind::EnableOwnComputerActions
-            | SettingRequestKind::SetSessionActionPolicy => {
-                policy::apply_accepted(&hub, &row).await?;
-            }
-            SettingRequestKind::AllowIntent => {}
+    let request_public_id = id.clone();
+    let device_pk = me.device_pk();
+    let user_pk = initial.user_id;
+    let session_pk_opt = initial.shared_session_id;
+    let accepted = body.accepted;
+
+    let kind = laravel::db::transaction(async |_tx| {
+        // Lock user (always first) then session (if any) in consistent order.
+        settings::lock_user(user_pk).await?;
+        if let Some(session_pk) = session_pk_opt {
+            settings::lock_session(session_pk).await?;
         }
-    } else if row.kind()? == SettingRequestKind::EnableOwnComputerActions {
-        // One "no" from the human withdraws the account-wide request on every device.
-        settings::expire_pending_account_requests(
-            row.user_id,
-            SettingRequestKind::EnableOwnComputerActions,
-        )
-        .await?;
+        let row = settings::find_by_public_id(&request_public_id)
+            .await?
+            .filter(|r| r.device_id == device_pk)
+            .ok_or_else(|| laravel::abort(404))?;
+        let kind = row.kind()?;
+        if let Some(session_pk) = row.shared_session_id {
+            let active = shares::find_session(session_pk)
+                .await?
+                .is_some_and(|s| s.stopped_at.is_none());
+            if !active {
+                settings::expire_pending_for_session(session_pk).await?;
+                return Err(laravel::abort_with(
+                    409,
+                    "this request is no longer pending",
+                ));
+            }
+        }
+        if !settings::decide(row.id, accepted).await? {
+            return Err(laravel::abort_with(
+                409,
+                "this request is no longer pending",
+            ));
+        }
+        if accepted {
+            match kind {
+                SettingRequestKind::WidenAnsweringMode => {
+                    let payload: WidenModePayload = serde_json::from_str(&row.payload_json)
+                        .map_err(|_| laravel::abort_with(500, "malformed widening payload"))?;
+                    let Some(session_pk) = row.shared_session_id else {
+                        return Err(laravel::abort_with(
+                            409,
+                            "this request is no longer pending",
+                        ));
+                    };
+                    if !shares::set_session_mode(session_pk, payload.to).await? {
+                        return Err(laravel::abort_with(
+                            409,
+                            "this request is no longer pending",
+                        ));
+                    }
+                }
+                SettingRequestKind::EnableOwnComputerActions
+                | SettingRequestKind::SetSessionActionPolicy => {
+                    if !policy::apply_accepted_in_tx(&row).await? {
+                        return Err(laravel::abort_with(
+                            409,
+                            "this request is no longer pending",
+                        ));
+                    }
+                }
+                SettingRequestKind::AllowIntent => {}
+            }
+        } else if kind == SettingRequestKind::EnableOwnComputerActions {
+            // One "no" from the human withdraws the account-wide request on every device.
+            settings::expire_pending_account_requests(
+                row.user_id,
+                SettingRequestKind::EnableOwnComputerActions,
+            )
+            .await?;
+        }
+        Ok(kind)
+    })
+    .await?;
+
+    if kind == SettingRequestKind::EnableOwnComputerActions {
+        if accepted {
+            notify_user(&hub, user_pk, policy::SETTINGS_CHANGED).await?;
+        }
+        notify_user(&hub, user_pk, "setting_requests").await?;
+    } else {
+        notify_device(&hub, device_pk, "setting_requests").await;
     }
-    notify_device(&hub, me.device_pk(), "setting_requests").await;
     Ok(NoContent)
 }
 
@@ -227,16 +301,7 @@ pub async fn post_activity(
             "`outcome` must be a short snake_case token",
         ));
     }
-    let peer = match &event.peer {
-        Some(peer) => Some(
-            users::find_by_public_id(peer.as_str())
-                .await?
-                .ok_or_else(|| laravel::abort_with(422, "unknown peer"))?
-                .id,
-        ),
-        None => None,
-    };
-    let session = match &event.shared_session {
+    let (session, session_owner_user) = match &event.shared_session {
         Some(session) => {
             let row = shares::find_session_by_public_id(session.as_str())
                 .await?
@@ -244,12 +309,40 @@ pub async fn post_activity(
             let owner_user = devices::find(row.device_id)
                 .await?
                 .map(|device| device.user_id);
+            let is_owner_device = row.device_id == me.device_pk();
             let allowed = owner_user == Some(me.user_pk())
                 || shares::user_has_grant_for_session(row.id, me.user_pk()).await?;
             if !allowed {
                 return Err(laravel::abort_with(422, "unknown shared session"));
             }
-            Some(row.id)
+            // A non-owning device (e.g. a grantee on a legacy pre-tunnel daemon) may only record
+            // traffic events against the owner's session, never owner-side approval/hold outcomes.
+            if !is_owner_device
+                && !matches!(
+                    event.kind,
+                    ActivityEventKind::RequestSent | ActivityEventKind::RequestReceived
+                )
+            {
+                return Err(laravel::abort_with(422, "unknown shared session"));
+            }
+            (Some(row.id), owner_user)
+        }
+        None => (None, None),
+    };
+    let peer = match &event.peer {
+        Some(peer) => {
+            let target = users::find_by_public_id(peer.as_str())
+                .await?
+                .ok_or_else(|| laravel::abort_with(422, "unknown peer"))?;
+            let mut permitted = friends::can_see_participant(me.user_pk(), target.id).await?;
+            if !permitted && let Some(sid) = session {
+                permitted = session_owner_user == Some(target.id)
+                    || shares::user_has_grant_for_session(sid, target.id).await?;
+            }
+            if !permitted {
+                return Err(laravel::abort_with(422, "unknown peer"));
+            }
+            Some(target.id)
         }
         None => None,
     };

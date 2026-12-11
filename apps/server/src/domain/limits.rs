@@ -48,8 +48,11 @@ pub const DEVICE_LOGIN_POLLS_PER_MINUTE: u32 = 144;
 /// Device-login starts per client IP per minute (a whole office enrolling at once, not a flood).
 pub const DEVICE_LOGIN_STARTS_PER_MINUTE: u32 = 20;
 
-/// Upper bound on free-form labels (device names, session titles, `runs_in`).
+/// Upper bound on free-form labels (device names, session titles).
 pub const MAX_LABEL_CHARS: usize = 120;
+
+/// Upper bound on short labels stored in 64-character columns (`runs_in`, `harness`).
+pub const MAX_SHORT_LABEL_CHARS: usize = 64;
 
 /// Upper bound on the sealed share descriptor (base64url of nonce + ciphertext + tag).
 pub const MAX_SEALED_DESCRIPTOR_BYTES: usize = 8_192;
@@ -75,11 +78,11 @@ pub const LOGIN_ATTEMPTS_PER_MINUTE_PER_IP: u32 = 20;
 /// Self-service account registration attempts per minute per source IP.
 pub const REGISTER_ATTEMPTS_PER_MINUTE_PER_IP: u32 = 10;
 
-/// Minimum password length for self-service account registration.
+/// Minimum password length (characters) for self-service account registration and updates.
 pub const MIN_PASSWORD_LEN: usize = 12;
 
-/// Maximum password length accepted on registration.
-pub const MAX_PASSWORD_LEN: usize = 128;
+/// Maximum password length (UTF-8 bytes) accepted by bcrypt (`laravel::hash::MAX_PASSWORD_BYTES`).
+pub const MAX_PASSWORD_BYTES: usize = 72;
 
 /// Friend request submissions per minute per authenticated user (prevents handle enumeration).
 pub const FRIEND_REQUESTS_PER_MINUTE_PER_USER: u32 = 20;

@@ -4,6 +4,7 @@
 //! application context: database, cache, config) and the socket pump only shuttles text frames.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use laravel::axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -21,25 +22,31 @@ use crate::domain::secrets::random_bytes32;
 /// Largest client frame: one maximum envelope plus JSON framing headroom.
 pub const MAX_FRAME_BYTES: usize = MAX_ENVELOPE_BYTES + 16_384;
 
-/// Computes the ASCII origin (`scheme://host[:port]`, default ports stripped) for the upgrade
-/// request, matching `url::Url::origin().ascii_serialization()` on the client.
+/// Maximum time to wait for a stalled TCP WebSocket write before closing the socket.
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Computes the canonical ASCII origin (`scheme://host[:port]`, default ports stripped) for the
+/// upgrade request, honoring trusted reverse-proxy `X-Forwarded-Proto` / `X-Forwarded-Host`
+/// headers (already stripped by Laravel for untrusted peers) and matching
+/// `url::Url::origin().ascii_serialization()` on the client.
 fn request_origin(request: &Request) -> laravel::Result<String> {
-    let scheme = if request.is_secure() { "https" } else { "http" };
-    let host_raw = request
-        .header("host")
-        .ok_or_else(|| laravel::abort_with(400, "missing Host header"))?
-        .trim();
-    if host_raw.is_empty()
-        || host_raw
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@'))
+    // Reject requests missing both a trusted forwarded host and a Host header.
+    let raw_host = request
+        .header("x-forwarded-host")
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| request.header("host").map(str::trim).filter(|v| !v.is_empty()))
+        .ok_or_else(|| laravel::abort_with(400, "missing Host header"))?;
+    if raw_host
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@'))
     {
         return Err(laravel::abort_with(400, "invalid Host header"));
     }
-    let lower = host_raw.to_ascii_lowercase();
-    let default_port = if scheme == "https" { ":443" } else { ":80" };
-    let host = lower.strip_suffix(default_port).unwrap_or(&lower);
-    Ok(format!("{scheme}://{host}"))
+    let origin = request.origin();
+    crate::domain::validate_server_origin(&origin)
+        .map_err(|_| laravel::abort_with(400, "invalid Host header"))
 }
 
 pub async fn upgrade(hub: Inject<Hub>, request: Request) -> laravel::Result<Response> {
@@ -145,17 +152,24 @@ pub async fn pump(
                                 .await;
                             return;
                         };
-                        if ws_sink.send(Message::Text(text.into())).await.is_err() {
+                        let sent = tokio::time::timeout(
+                            WS_WRITE_TIMEOUT,
+                            ws_sink.send(Message::Text(text.into())),
+                        )
+                        .await;
+                        if !matches!(sent, Ok(Ok(()))) {
                             return;
                         }
                     }
                     Some(Outbound::Close { code, reason }) => {
-                        let _ = ws_sink
-                            .send(Message::Close(Some(CloseFrame {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            ws_sink.send(Message::Close(Some(CloseFrame {
                                 code,
                                 reason: reason.into(),
-                            })))
-                            .await;
+                            }))),
+                        )
+                        .await;
                         return;
                     }
                     None => return,

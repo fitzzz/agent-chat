@@ -12,7 +12,7 @@ use crate::domain::limits::{
 };
 use crate::domain::{is_valid_handle, to_ts};
 use crate::http::guards::DeviceUser;
-use crate::http::support::directory_entry;
+use crate::http::support::directory_entries;
 use crate::store::friends::FriendRequestOutcome;
 use crate::store::{friends, users};
 
@@ -111,10 +111,7 @@ pub async fn index(
     let users_by_id = users::find_many(&accepted_ids).await?;
     let mut friend_rows: Vec<_> = users_by_id.into_values().collect();
     friend_rows.sort_by(|a, b| a.handle.cmp(&b.handle));
-    let mut friend_entries = Vec::with_capacity(friend_rows.len());
-    for friend in &friend_rows {
-        friend_entries.push(directory_entry(friend).await?);
-    }
+    let friend_entries = directory_entries(&friend_rows).await?;
     Ok(Json(FriendsListResponse {
         friends: friend_entries,
         incoming_requests,

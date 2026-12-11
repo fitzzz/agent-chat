@@ -80,17 +80,21 @@ export default function People(props: PeoplePage) {
     router.post('/friends/request', { handle }, { preserveScroll: true });
   };
 
+  // Prefix handles with `@` so legacy dot-only path segments cannot be normalized away by URL parsing.
+  const friendPath = (handle: string, action: 'accept' | 'decline' | 'remove') =>
+    `/friends/@${encodeURIComponent(handle)}/${action}`;
+
   const acceptFriend = (handle: string) => {
-    router.post(`/friends/${encodeURIComponent(handle)}/accept`, {}, { preserveScroll: true });
+    router.post(friendPath(handle, 'accept'), {}, { preserveScroll: true });
   };
 
   const declineFriend = (handle: string) => {
-    router.post(`/friends/${encodeURIComponent(handle)}/decline`, {}, { preserveScroll: true });
+    router.post(friendPath(handle, 'decline'), {}, { preserveScroll: true });
   };
 
   const removeFriend = (handle: string) => {
     router.post(
-      `/friends/${encodeURIComponent(handle)}/remove`,
+      friendPath(handle, 'remove'),
       {},
       {
         preserveScroll: true,

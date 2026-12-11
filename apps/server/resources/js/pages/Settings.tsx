@@ -161,7 +161,7 @@ export default function Settings(props: SettingsPage) {
             Default answering mode
           </h2>
           <p className="settings-band-desc">
-            How your agent answers in new shared sessions.
+            Saved account preference for new shared sessions when synced by the local app.
           </p>
         </div>
 
@@ -252,7 +252,7 @@ export default function Settings(props: SettingsPage) {
             Notifications and tray
           </h2>
           <p className="settings-band-desc">
-            The tray icon always stays in your bar, so missed requests wait there.
+            Account preferences applied locally by supported desktop clients. The tray icon stays in your bar so missed requests wait there.
           </p>
         </div>
 
@@ -312,7 +312,7 @@ export default function Settings(props: SettingsPage) {
             <p className="error-text">{passwordForm.errors.current_password}</p>
           )}
           <label className="field-label">
-            <span>New password (12+ characters)</span>
+            <span>New password (12+ characters, up to 72 bytes)</span>
             <input
               className="text-input"
               type="password"

@@ -232,6 +232,7 @@ async fn sse_drains_multi_page_backlog(app: Application) {
         .unwrap()
         .unwrap();
     let (_, template) = seal(&p.bob, &p.alice, &p.grant, b"page", 3_600, 96);
+    let template_json = serde_json::to_string(&template).unwrap();
     let expires_at = i64::try_from(support::now_ms()).unwrap() + 3_600_000;
     let total = usize::try_from(app::domain::limits::MAILBOX_PAGE_LIMIT).unwrap() + 5;
     for i in 0..total {
@@ -241,7 +242,7 @@ async fn sse_drains_multi_page_backlog(app: Application) {
             to_device_id: p.alice.device_pk,
             from_device_id: p.bob.device_pk,
             grant_id: grant.id,
-            sealed: &template,
+            sealed_json: &template_json,
             size_bytes: 512,
             expires_at,
         })

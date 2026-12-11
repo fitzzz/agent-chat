@@ -6,14 +6,25 @@ use agentchat_protocol::{EnvelopeHeader, PROTOCOL_VERSION, ReasonCode, SealedEnv
 
 use super::limits::{MAILBOX_TTL_S, MAX_CLOCK_SKEW_S, MAX_ENVELOPE_BYTES};
 
-/// Wire size of an envelope as the relay stores it (its base64url fields).
+/// Serializes the envelope to canonical JSON once and rejects payloads exceeding
+/// `max_envelope_bytes`, matching the direct transport wire boundary and stored `sealed_json`.
+///
+/// # Errors
+///
+/// [`ReasonCode::TooLarge`] when the serialized JSON exceeds `MAX_ENVELOPE_BYTES`, or
+/// [`ReasonCode::PolicyDenied`] if serialization fails.
+pub fn serialize_and_check_size(sealed: &SealedEnvelope) -> Result<String, ReasonCode> {
+    let json = serde_json::to_string(sealed).map_err(|_| ReasonCode::PolicyDenied)?;
+    if json.len() > MAX_ENVELOPE_BYTES {
+        return Err(ReasonCode::TooLarge);
+    }
+    Ok(json)
+}
+
+/// Wire size of an envelope as the relay serializes and stores it (exact JSON byte length).
 #[must_use]
 pub fn wire_size(sealed: &SealedEnvelope) -> usize {
-    let b64 = |len: usize| len.div_ceil(3) * 4;
-    b64(sealed.hdr.as_bytes().len())
-        + b64(sealed.enc.as_bytes().len())
-        + b64(sealed.ct.as_bytes().len())
-        + b64(sealed.sig.as_bytes().len())
+    serde_json::to_string(sealed).map_or(usize::MAX, |json| json.len())
 }
 
 /// Rejects envelopes larger than `max_envelope_bytes`.
@@ -22,11 +33,7 @@ pub fn wire_size(sealed: &SealedEnvelope) -> usize {
 ///
 /// [`ReasonCode::TooLarge`] when the envelope exceeds the limit.
 pub fn check_size(sealed: &SealedEnvelope) -> Result<usize, ReasonCode> {
-    let size = wire_size(sealed);
-    if size > MAX_ENVELOPE_BYTES {
-        return Err(ReasonCode::TooLarge);
-    }
-    Ok(size)
+    serialize_and_check_size(sealed).map(|json| json.len())
 }
 
 /// Checks version, TTL, and clock skew, returning when the mailbox row expires (epoch ms).
@@ -117,18 +124,42 @@ mod tests {
     }
 
     #[test]
-    fn size_limit_counts_base64url_wire_bytes() {
+    fn size_limit_counts_exact_serialized_json_bytes() {
         let small = SealedEnvelope {
             hdr: B64(vec![0; 300]),
             enc: B64(vec![0; 32]),
             ct: B64(vec![0; 1_000]),
             sig: B64(vec![0; 64]),
         };
-        assert!(check_size(&small).is_ok());
-        let big = SealedEnvelope {
-            ct: B64(vec![0; MAX_ENVELOPE_BYTES]),
-            ..small
+        let json = serialize_and_check_size(&small).unwrap();
+        assert_eq!(check_size(&small), Ok(json.len()));
+        assert_eq!(wire_size(&small), json.len());
+
+        // Construct an envelope right at and just above MAX_ENVELOPE_BYTES.
+        let empty = SealedEnvelope {
+            hdr: B64(vec![]),
+            enc: B64(vec![]),
+            ct: B64(vec![]),
+            sig: B64(vec![]),
         };
-        assert_eq!(check_size(&big), Err(ReasonCode::TooLarge));
+        let overhead = serde_json::to_string(&empty).unwrap().len();
+        // Find raw ct lengths whose unpadded base64url length lands exactly at and 1 byte over cap.
+        let max_b64 = MAX_ENVELOPE_BYTES - overhead;
+        // Pick raw bytes so b64url_len(raw) == max_b64 (divisible by 4 => exact multiple of 3 bytes).
+        let exact_raw = (max_b64 / 4) * 3;
+        let mut at_cap = SealedEnvelope {
+            ct: B64(vec![0; exact_raw]),
+            ..empty.clone()
+        };
+        while serde_json::to_string(&at_cap).unwrap().len() + 2 <= MAX_ENVELOPE_BYTES {
+            at_cap.ct.0.push(0);
+        }
+        assert!(serde_json::to_string(&at_cap).unwrap().len() <= MAX_ENVELOPE_BYTES);
+        assert!(serialize_and_check_size(&at_cap).is_ok());
+        let mut over_cap = at_cap;
+        while serde_json::to_string(&over_cap).unwrap().len() <= MAX_ENVELOPE_BYTES {
+            over_cap.ct.0.push(0);
+        }
+        assert_eq!(serialize_and_check_size(&over_cap), Err(ReasonCode::TooLarge));
     }
 }

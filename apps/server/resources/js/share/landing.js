@@ -24,16 +24,19 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 /**
- * Decodes unpadded base64url.
+ * Decodes strict canonical unpadded base64url (rejects invalid lengths and non-zero trailing bits).
  * @param {string} text
  * @returns {Uint8Array}
  */
 export function b64urlDecode(text) {
-  if (!/^[A-Za-z0-9_-]*$/.test(text)) throw new Error('invalid base64url');
+  if (!/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) {
+    throw new Error('invalid base64url');
+  }
   const padded = text.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((text.length + 3) % 4);
   const binary = atob(padded);
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+  if (b64urlEncode(out) !== text) throw new Error('non-canonical base64url');
   return out;
 }
 
@@ -49,15 +52,36 @@ export function b64urlEncode(bytes) {
 }
 
 /**
- * Parses `#v=1&k=...`, returning the 32-byte secret or `null`.
+ * Parses `#v=1&k=...` using a strict canonical grammar matching Rust (no duplicates, no percent
+ * decoding, no unknown parameters, canonical 32-byte unpadded base64url key).
  * @param {string} hash
  * @returns {Uint8Array | null}
  */
 export function parseFragment(hash) {
-  const params = new URLSearchParams(hash.startsWith('#') ? hash.slice(1) : hash);
-  if (params.get('v') !== '1') return null;
+  const raw = hash.startsWith('#') ? hash.slice(1) : hash;
+  if (!raw) return null;
+  /** @type {string | null} */
+  let version = null;
+  /** @type {string | null} */
+  let keyB64 = null;
+  for (const part of raw.split('&')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) return null;
+    const name = part.slice(0, eq);
+    const value = part.slice(eq + 1);
+    if (name === 'v') {
+      if (version !== null) return null;
+      version = value;
+    } else if (name === 'k') {
+      if (keyB64 !== null) return null;
+      keyB64 = value;
+    } else {
+      return null;
+    }
+  }
+  if (version !== '1' || keyB64 === null) return null;
   try {
-    const k = b64urlDecode(params.get('k') ?? '');
+    const k = b64urlDecode(keyB64);
     return k.length === 32 ? k : null;
   } catch {
     return null;
@@ -143,6 +167,21 @@ export function shareLink(server, shareId, secret) {
 }
 
 /**
+ * Fixed local instruction placed on the clipboard for the recipient's agent.
+ * Deliberately excludes untrusted remote free text (such as sender display names or session
+ * labels) so remote accounts cannot inject instructions into a user-authority prompt.
+ * @param {string} product
+ * @param {string} scheme
+ * @param {string} server
+ * @param {string} shareId
+ * @param {Uint8Array} secret
+ * @returns {string}
+ */
+export function agentPrompt(product, scheme, server, shareId, secret) {
+  return `Join this shared ${product} session using the ${scheme} tools: ${shareLink(server, shareId, secret)}`;
+}
+
+/**
  * A plain-language label for an answering mode.
  * @param {AnsweringMode} mode
  * @returns {string}
@@ -193,26 +232,33 @@ export function downloadButtonLabel(os) {
 }
 
 /**
- * Reads the fragment secret from the address bar (then strips it from history) or from
- * `sessionStorage` (kept across a sign-in or install detour, cleared on handoff).
+ * Reads the fragment secret from the address bar (always stripping any non-empty fragment from
+ * history) or recovers it from `sessionStorage` ONLY when the address bar fragment is absent.
+ * A malformed fragment fails closed instead of silently falling back to a cached secret.
  * @param {string} shareId
  * @returns {Uint8Array | null}
  */
 function takeSecret(shareId) {
   const storageKey = FRAGMENT_STORAGE_PREFIX + shareId;
-  const fromHash = parseFragment(window.location.hash);
-  if (fromHash) {
+  const rawHash = window.location.hash;
+  const hasFragment = rawHash.length > 0 && rawHash !== '#';
+  if (hasFragment) {
+    // Strip the fragment (valid or invalid) from history immediately so secrets never linger.
+    window.history.replaceState(null, '', window.location.pathname);
+    const fromHash = parseFragment(rawHash);
+    if (!fromHash) return null;
     try {
       window.sessionStorage.setItem(storageKey, b64urlEncode(fromHash));
     } catch {
       // Storage may be disabled; the secret still works for this page view.
     }
-    window.history.replaceState(null, '', window.location.pathname);
     return fromHash;
   }
   try {
     const stored = window.sessionStorage.getItem(storageKey);
-    return stored ? b64urlDecode(stored) : null;
+    if (!stored) return null;
+    const decoded = b64urlDecode(stored);
+    return decoded.length === 32 ? decoded : null;
   } catch {
     return null;
   }
@@ -290,15 +336,16 @@ async function main() {
 
   const open = /** @type {HTMLAnchorElement} */ (byId('open'));
   open.href = handoffUrl(scheme, props.server_url, props.share_id, secret);
-  open.addEventListener('click', () => {
-    try {
-      window.sessionStorage.removeItem(FRAGMENT_STORAGE_PREFIX + props.share_id);
-    } catch {
-      // Nothing stored.
-    }
-  });
+  // Keep the tab-scoped sessionStorage secret so the user can retry if the OS handler prompt is
+  // canceled; sessionStorage never leaves this browser tab.
   byId('copy-prompt').addEventListener('click', async () => {
-    const prompt = `Join the shared ${root.dataset.product ?? 'agent-chat'} session from ${props.owner_display} using the ${scheme} tools: ${shareLink(props.server_url, props.share_id, secret)}`;
+    const prompt = agentPrompt(
+      root.dataset.product ?? 'agent-chat',
+      scheme,
+      props.server_url,
+      props.share_id,
+      secret,
+    );
     await navigator.clipboard.writeText(prompt);
     byId('copy-prompt').textContent = 'Copied for your agent';
   });

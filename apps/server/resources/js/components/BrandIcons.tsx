@@ -293,7 +293,7 @@ export function brandKey(raw: string): string {
   return raw.trim().toLowerCase().replace(/[\s_]+/g, '-');
 }
 
-const ALIAS_INDEX: Record<string, BrandIconId> = Object.fromEntries(
+const ALIAS_INDEX: Map<string, BrandIconId> = new Map(
   (Object.values(BRAND_ICON_META) as BrandIconMeta[]).flatMap((meta) =>
     [meta.id, meta.label, ...meta.aliases].map((alias) => [brandKey(alias), meta.id] as const),
   ),
@@ -307,16 +307,16 @@ export function resolveBrandIconId(name: string | null | undefined): BrandIconId
   if (!name) return 'generic';
   const key = brandKey(name);
   const firstWord = key.split(/[^a-z0-9]+/).find(Boolean) ?? '';
-  return ALIAS_INDEX[key] ?? ALIAS_INDEX[firstWord] ?? 'generic';
+  return ALIAS_INDEX.get(key) ?? ALIAS_INDEX.get(firstWord) ?? 'generic';
 }
 
 /** The display label for a known machine id (`"claude-code"` reads `"Claude Code"`), else the name. */
 export function brandLabel(name: string): string {
-  const id = ALIAS_INDEX[brandKey(name)];
+  const id = ALIAS_INDEX.get(brandKey(name));
   return id && id !== 'generic' ? BRAND_ICON_META[id].label : name.trim();
 }
 
 export function BrandIcon({ name, ...props }: IconProps & { name: string | null | undefined }) {
-  const Icon = BRAND_ICONS[resolveBrandIconId(name)];
+  const Icon = BRAND_ICONS[resolveBrandIconId(name)] ?? GenericAgentIcon;
   return <Icon {...props} />;
 }
