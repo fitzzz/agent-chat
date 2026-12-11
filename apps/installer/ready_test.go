@@ -128,8 +128,8 @@ func TestPanesAreTerminalsWithTheRightNames(t *testing.T) {
 				t.Errorf("%v: %q must not appear", sz, banned)
 			}
 		}
-		if !strings.Contains(s, "Got the spec.") || !strings.Contains(s, "Great. Sharing") {
-			t.Errorf("%v: agent replies should appear cleanly without noisy bullets:\n%s", sz, s)
+		if !strings.Contains(s, "🤖 Got the spec.") || !strings.Contains(s, "🤖 Great. Sharing") {
+			t.Errorf("%v: agent replies should be prefixed with the robot icon:\n%s", sz, s)
 		}
 		// The old bottom Agent Chat bracket should be gone.
 		if strings.Contains(s, "┬") {

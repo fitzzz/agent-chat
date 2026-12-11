@@ -443,7 +443,8 @@ func (m *model) termRows(lines []termLine, w, rows int, fade float64) []string {
 			prefix, cont = tone(th.muted).Render(">")+" ", "  "
 			wrapW = max(8, w-2)
 		case lineAgent:
-			prefix, cont = "", ""
+			prefix, cont = "🤖 ", "   "
+			wrapW = max(8, w-3)
 		case lineSpin:
 			f := spinner.MiniDot.Frames
 			prefix, cont = tone(th.muted).Render(f[(m.frame/5)%len(f)])+" ", "  "
