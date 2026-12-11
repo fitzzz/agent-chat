@@ -6,7 +6,6 @@ use agentchat_protocol::{ParticipantId, SharedSessionId};
 use agentchat_server_contract::{ActivityEventDto, ActivityEventKind};
 use laravel::db;
 
-use super::{shares, users};
 use crate::domain::settings::{mode_str, parse_mode};
 use crate::domain::{from_ts, to_ts};
 
@@ -14,8 +13,10 @@ use crate::domain::{from_ts, to_ts};
 pub struct ActivityRow {
     pub id: i64,
     pub kind: String,
-    pub peer_user_id: Option<i64>,
-    pub shared_session_id: Option<i64>,
+    /// The peer's public participant id (joined in the same query; `NULL` when absent).
+    pub peer_public_id: Option<String>,
+    /// The session's public `ss_` id (joined in the same query; `NULL` when absent).
+    pub session_public_id: Option<String>,
     pub answering_mode: Option<String>,
     pub outcome: String,
     pub redactions: i64,
@@ -65,12 +66,15 @@ pub async fn record(
     Ok(())
 }
 
-/// The most recent events for a participant, newest first, as wire DTOs.
+/// The most recent events for a participant, newest first, as wire DTOs. Peer and session public
+/// ids are joined in the one query (zero N+1 at any `limit`).
 pub async fn recent(user_id: i64, limit: i64) -> laravel::Result<Vec<ActivityEventDto>> {
     let rows = db::query!(
-        "SELECT id, kind, peer_user_id, shared_session_id, answering_mode, outcome, redactions, \
-         duration_ms, at FROM activity WHERE user_id = {user_id} ORDER BY at DESC, id DESC \
-         LIMIT {limit}"
+        "SELECT a.id, a.kind, pu.public_id AS peer_public_id, s.public_id AS session_public_id, \
+         a.answering_mode, a.outcome, a.redactions, a.duration_ms, a.at FROM activity a \
+         LEFT JOIN users pu ON pu.id = a.peer_user_id \
+         LEFT JOIN shared_sessions s ON s.id = a.shared_session_id \
+         WHERE a.user_id = {user_id} ORDER BY a.at DESC, a.id DESC LIMIT {limit}"
     )
     .select_as::<ActivityRow>()
     .await?;
@@ -79,20 +83,16 @@ pub async fn recent(user_id: i64, limit: i64) -> laravel::Result<Vec<ActivityEve
         let kind: ActivityEventKind =
             serde_json::from_value(serde_json::Value::String(row.kind.clone()))
                 .map_err(|_| super::corrupt("activity kind"))?;
-        let peer: Option<ParticipantId> = match row.peer_user_id {
-            Some(id) => match users::find(id).await? {
-                Some(user) => Some(user.participant()?),
-                None => None,
-            },
-            None => None,
-        };
-        let session: Option<SharedSessionId> = match row.shared_session_id {
-            Some(id) => match shares::find_session(id).await? {
-                Some(session) => Some(session.session_id()?),
-                None => None,
-            },
-            None => None,
-        };
+        let peer = row
+            .peer_public_id
+            .as_deref()
+            .map(|id| ParticipantId::parse(id).map_err(|_| super::corrupt("participant id")))
+            .transpose()?;
+        let session = row
+            .session_public_id
+            .as_deref()
+            .map(|id| SharedSessionId::parse(id).map_err(|_| super::corrupt("shared session id")))
+            .transpose()?;
         events.push(ActivityEventDto {
             kind,
             peer,

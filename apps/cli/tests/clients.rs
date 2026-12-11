@@ -645,14 +645,10 @@ fn unix_agy_1_5_24_compat_and_stale_override_cleanup_preserve_symlink_siblings_a
         .expect("missing agy mcp edit");
     assert_eq!(mcp_edit["fix_command"], "agy update");
     assert!(
-        mcp_edit["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| {
-                let s = w.as_str().unwrap();
-                s.contains("1.5.24") && s.contains("eager/alwaysLoad") && s.contains("hook error")
-            }),
+        mcp_edit["warnings"].as_array().unwrap().iter().any(|w| {
+            let s = w.as_str().unwrap();
+            s.contains("1.5.24") && s.contains("eager/alwaysLoad") && s.contains("hook error")
+        }),
         "missing 1.5.24 warning: {mcp_edit}"
     );
 

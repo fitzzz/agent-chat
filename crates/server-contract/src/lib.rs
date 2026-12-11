@@ -470,6 +470,10 @@ pub mod web {
         pub session_title: Option<String>,
         #[serde(default)]
         pub own_device: bool,
+        /// Where the peer's paired session runs (`"<Harness>"` or `"<Harness> in <Host>"`), when
+        /// paired (ICR MAP-V2-001, additive).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_runs_in: Option<String>,
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]

@@ -735,6 +735,8 @@ pub struct SessionPeerRow {
     pub any_online: bool,
     /// The title of the peer's own session on the other end of the tunnel, when paired.
     pub session_title: Option<String>,
+    /// Where the peer's paired session runs (`runs_in`), when paired.
+    pub session_runs_in: Option<String>,
 }
 
 impl SessionPeerRow {
@@ -754,9 +756,9 @@ impl SessionPeerRow {
 /// Peers on both ends of every active tunnel touching `sessions`, in two queries (zero N+1):
 ///
 /// - **Owner side:** grantees of active grants on the session, with the grantee's connected
-///   device and paired session title when the grantee registered `S_B`.
+///   device and paired session title and `runs_in` when the grantee registered `S_B`.
 /// - **Grantee side:** the owner (and owner device) of every active grant paired to the session
-///   through `grants.grantee_shared_session_id`.
+///   through `grants.grantee_shared_session_id`, with the owner session title and `runs_in`.
 pub async fn session_peers(
     sessions: &[SessionRow],
 ) -> laravel::Result<HashMap<i64, Vec<SessionPeerRow>>> {
@@ -772,7 +774,7 @@ pub async fn session_peers(
          gd.revoked_at AS device_revoked_at, \
          EXISTS(SELECT 1 FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL \
                 AND d.last_seen_at >= {cutoff}) AS any_online, \
-         gs.title AS session_title \
+         gs.title AS session_title, gs.runs_in AS session_runs_in \
          FROM grants g JOIN users u ON u.id = g.grantee_user_id \
          LEFT JOIN devices gd ON gd.public_id = g.grantee_device_id \
          LEFT JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
@@ -789,7 +791,7 @@ pub async fn session_peers(
          od.last_seen_at AS device_last_seen_at, od.revoked_at AS device_revoked_at, \
          EXISTS(SELECT 1 FROM devices d WHERE d.user_id = ou.id AND d.revoked_at IS NULL \
                 AND d.last_seen_at >= {cutoff}) AS any_online, \
-         s.title AS session_title \
+         s.title AS session_title, s.runs_in AS session_runs_in \
          FROM grants g JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
          JOIN shared_sessions s ON s.id = g.shared_session_id \
          JOIN devices od ON od.id = s.device_id JOIN users ou ON ou.id = od.user_id \

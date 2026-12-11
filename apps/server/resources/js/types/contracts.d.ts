@@ -147,7 +147,12 @@ export type UpdateAccountActionPolicyRequest = { allow_own_computer_actions: boo
 
 export type UserSettingsDto = { default_answering_mode: AnsweringMode, allow_own_computer_actions: boolean, notifications_enabled: boolean, tray_count_enabled: boolean, start_at_login: boolean, };
 
-export type SessionPeerDto = { participant: ParticipantId, display_name: string, handle: string, online: boolean, device_name: string, session_title?: string | null, own_device: boolean, };
+export type SessionPeerDto = { participant: ParticipantId, display_name: string, handle: string, online: boolean, device_name: string, session_title?: string | null, own_device: boolean, 
+/**
+ * Where the peer's paired session runs (`"<Harness>"` or `"<Harness> in <Host>"`), when
+ * paired (ICR MAP-V2-001, additive).
+ */
+session_runs_in?: string | null, };
 
 export type SessionWebMetaDto = { peers: Array<SessionPeerDto>, answered_count: number, needs_you_count: number, sent_count: number, received_count: number, };
 

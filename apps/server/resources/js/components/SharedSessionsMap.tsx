@@ -1,5 +1,5 @@
 import { Link, router } from '@inertiajs/react';
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import {
   ACTION_POLICY_DESCRIPTIONS,
   ACTION_POLICY_LABELS,
@@ -17,13 +17,8 @@ import type {
   SessionPeerDto,
   SessionWebMetaDto,
 } from '../types/contracts';
-import {
-  CheckIcon,
-  CloseIcon,
-  LaptopNodeIcon,
-  TerminalComputerIcon,
-  ToolIcon,
-} from './Icons';
+import { BrandIcon, brandLabel } from './BrandIcons';
+import { CheckIcon, CloseIcon, LaptopNodeIcon, TerminalComputerIcon } from './Icons';
 
 function pluralSessions(count: number): string {
   return count === 1 ? '1 shared session' : `${count} shared sessions`;
@@ -48,6 +43,171 @@ function peerLabel(peer: SessionPeerDto): string {
 
 function isGrantee(session: ManagedSessionDto): boolean {
   return session.role === 'grantee';
+}
+
+/** `"Antigravity in Herdr"` reads harness `Antigravity` + host `Herdr`; `"Codex"` has no host. */
+export function parseRunsIn(raw: string | null | undefined): { harness: string; host: string | null } {
+  const text = (raw ?? '').trim();
+  const match = /^(.+?)\s+in\s+(.+)$/i.exec(text);
+  if (match?.[1] && match[2]) return { harness: match[1].trim(), host: match[2].trim() };
+  return { harness: text, host: null };
+}
+
+/** `[harness icon] Harness in [host icon] Host`, each name with its brand mark directly to its left. */
+function RunsIn({ value }: { value: string | null | undefined }) {
+  const { harness, host } = parseRunsIn(value);
+  if (!harness) return null;
+  return (
+    <span className="runs-in">
+      <span className="runs-in-part">
+        <BrandIcon name={harness} size={14} />
+        <span>{brandLabel(harness)}</span>
+      </span>
+      {host && (
+        <span className="runs-in-part">
+          <span className="runs-in-sep">in</span>
+          <BrandIcon name={host} size={14} />
+          <span>{brandLabel(host)}</span>
+        </span>
+      )}
+    </span>
+  );
+}
+
+/** Splits `"a · b"` into unbreakable parts so a narrow column wraps at the dot, never mid-word. */
+function DotParts({ text }: { text: string }) {
+  const parts = text.split(' \u00B7 ');
+  return (
+    <>
+      {parts.map((part, index) => (
+        <Fragment key={`${index}:${part}`}>
+          {index > 0 && ' '}
+          <span className="dot-part">
+            {part}
+            {index < parts.length - 1 && <span className="dot-sep">{'\u00A0\u00B7'}</span>}
+          </span>
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+/** The wire pill; in a narrow middle column (container query) it stacks `sent` over `received`. */
+function EdgeLabel({ text }: { text: string }) {
+  return (
+    <span className="edge-label tabular">
+      <DotParts text={text} />
+    </span>
+  );
+}
+
+function sameTitle(a: string | null | undefined, b: string | null | undefined): boolean {
+  return (a ?? '').trim().toLowerCase() === (b ?? '').trim().toLowerCase();
+}
+
+/** The recipient a row is drawn to (and grouped by): mirrors `dashboard::map_recipient`. */
+function recipientKey(session: ManagedSessionDto, primary: SessionPeerDto | undefined): string {
+  if (!primary) return `session:${session.id}`;
+  if (!primary.own_device) return `participant:${primary.participant}`;
+  return `device:${primary.participant}:${primary.device_name}`;
+}
+
+type MapRow = {
+  session: ManagedSessionDto;
+  peers: SessionPeerDto[];
+  primary: SessionPeerDto | undefined;
+  sent: number;
+  received: number;
+  needsYou: number;
+  waiting: boolean;
+  key: string;
+};
+
+type RecipientGroup = { key: string; start: number; rows: MapRow[] };
+
+function buildRows(
+  sessions: ManagedSessionDto[],
+  sessionMeta: Record<string, SessionWebMetaDto | undefined>,
+): MapRow[] {
+  return sessions.map((session) => {
+    const meta = sessionMeta[session.id];
+    const peers = meta?.peers ?? [];
+    // The server lists teammates first; keep the same rule if an older payload does not.
+    const primary = peers.find((p) => !p.own_device) ?? peers[0];
+    return {
+      session,
+      peers,
+      primary,
+      sent: meta?.sent_count ?? 0,
+      received: meta?.received_count ?? 0,
+      needsYou:
+        meta?.needs_you_count ??
+        (session.pending_widening_request || session.pending_action_policy_request ? 1 : 0),
+      waiting: session.active_grants === 0 && peers.length === 0,
+      key: recipientKey(session, primary),
+    };
+  });
+}
+
+// `order_for_map` keeps every recipient's rows contiguous, so consecutive rows form one group.
+function groupRows(rows: MapRow[]): RecipientGroup[] {
+  const groups: RecipientGroup[] = [];
+  rows.forEach((row, index) => {
+    const last = groups[groups.length - 1];
+    if (last && last.key === row.key) last.rows.push(row);
+    else groups.push({ key: row.key, start: index, rows: [row] });
+  });
+  return groups;
+}
+
+function recipientText(group: RecipientGroup): { name: string; sub: string; muted: boolean } {
+  const first = group.rows[0];
+  if (!first) return { name: '', sub: '', muted: true };
+  const peer = first.primary;
+  if (peer) {
+    const online = group.rows.some((row) => row.primary?.online) ? 'Online' : 'Offline';
+    if (peer.own_device) {
+      return { name: peer.display_name, sub: `${peer.device_name || 'Other computer'} · ${online}`, muted: false };
+    }
+    return { name: peer.display_name, sub: online, muted: false };
+  }
+  if (!first.waiting) {
+    const n = first.session.active_grants;
+    return { name: `${n} ${n === 1 ? 'person' : 'people'}`, sub: 'Joined', muted: false };
+  }
+  return { name: 'Waiting to join', sub: 'Invite pending', muted: true };
+}
+
+function TheirSession({ row }: { row: MapRow }) {
+  const { primary, peers, session } = row;
+  if (row.waiting) {
+    return (
+      <>
+        <span className="session-card-title placeholder">Waiting for teammate to join</span>
+        <span className="session-card-note">Their session appears here once they connect</span>
+      </>
+    );
+  }
+  if (!primary || (!primary.session_title && !primary.session_runs_in)) {
+    return (
+      <>
+        <span className="session-card-title placeholder">Session not paired yet</span>
+        <span className="session-card-note">
+          {primary?.device_name ? `Joined on ${primary.device_name}` : 'Joined, waiting for their agent'}
+        </span>
+      </>
+    );
+  }
+  const showTitle = primary.session_title && !sameTitle(primary.session_title, session.title);
+  return (
+    <>
+      {showTitle && <span className="session-card-title">{primary.session_title}</span>}
+      <RunsIn value={primary.session_runs_in} />
+      {peers.length > 1 && (
+        <span className="more-peers tabular">+{peers.length - 1} more</span>
+      )}
+    </>
+  );
 }
 
 export function SharedSessionsMap({
@@ -113,87 +273,98 @@ export function SharedSessionsMap({
     );
   }
 
+  const rows = buildRows(sessions, sessionMeta);
+  const groups = groupRows(rows);
+
   return (
-    <>
+    <div className="shared-map">
       <div className="sessions-meta-bar">
         <span className="micro tabular">{pluralSessions(sessions.length)}</span>
       </div>
 
       <section className="map-canvas" aria-label="Shared sessions map">
-        {/* One shared grid (rows are subgrids) so every card, wire, and peer node sits on the same
-            column lines, and the left spine is one continuous rail across touching rows. */}
-        <div className={`map-grid${sessions.length > 1 ? ' multi' : ''}`}>
-          <span className="micro map-col-head left" aria-hidden="true">Your agent</span>
-          <span className="micro map-col-head center" aria-hidden="true">Shared session</span>
-          <span className="micro map-col-head right" aria-hidden="true">Connected to</span>
+        {/* One shared grid (rows are column subgrids) so both cards, every wire, and both trunks
+            sit on the same column lines. The left spine is one rail across touching rows, and
+            each recipient's rows merge through one right bracket into one recipient node. */}
+        <div className={`map-grid${rows.length > 1 ? ' multi' : ''}`}>
+          <span className="micro map-col-head col-agent" aria-hidden="true">Your agent</span>
+          <span className="micro map-col-head col-yours" aria-hidden="true">Your session</span>
+          <span className="micro map-col-head col-theirs" aria-hidden="true">Their session</span>
+          <span className="micro map-col-head col-peer" aria-hidden="true">Connected to</span>
 
-          <div className="owner-node" style={{ gridRow: `2 / span ${sessions.length}` }}>
-            <TerminalComputerIcon size={46} />
+          <div className="owner-node" style={{ gridRow: `2 / span ${rows.length}` }}>
+            <TerminalComputerIcon size={44} />
             <span className="node-name">{ownerName}</span>
           </div>
 
-          {sessions.map((session, index) => {
-            const meta = sessionMeta[session.id];
-            const peers = meta?.peers ?? [];
-            const sent = meta?.sent_count ?? 0;
-            const received = meta?.received_count ?? 0;
-            const needsYou =
-              meta?.needs_you_count ??
-              (session.pending_widening_request || session.pending_action_policy_request ? 1 : 0);
-            const waitingForPeer = session.active_grants === 0 && peers.length === 0;
-            const primaryPeer = peers[0];
-            const extraPeers = peers.length > 1 ? ` +${peers.length - 1}` : '';
-            const peerName = primaryPeer
-              ? `${primaryPeer.display_name}${extraPeers}`
-              : session.active_grants > 0
-                ? `${session.active_grants} ${session.active_grants === 1 ? 'person' : 'people'}`
-                : 'Waiting to join';
-            const peerSub = primaryPeer
-              ? primaryPeer.own_device && primaryPeer.device_name
-                ? `${primaryPeer.device_name} · ${onlineLabel(primaryPeer.online)}`
-                : onlineLabel(primaryPeer.online)
-              : session.active_grants > 0
-                ? 'Connected'
-                : 'Invite pending';
-
+          {groups.map((group) => {
+            const recipient = recipientText(group);
+            const span = group.rows.length;
             return (
-              <div
-                key={session.id}
-                className={`map-row${index === 0 ? ' first' : ''}${index === sessions.length - 1 ? ' last' : ''}`}
-                style={{ gridRow: index + 2 }}
-              >
-                <div className="wire-left" aria-hidden="true" />
-
-                <button
-                  type="button"
-                  className={`session-card${selectedId === session.id ? ' selected' : ''}`}
-                  onClick={() => setSelectedId(session.id)}
+              <div key={group.key} className="map-group">
+                <div
+                  className={`peer-node${recipient.muted ? ' waiting' : ''}${span > 1 ? ' bracketed' : ''}`}
+                  style={{ gridRow: `${group.start + 2} / span ${span}` }}
                 >
-                  {needsYou > 0 && (
-                    <span className="pill pill-needs-you corner-needs-you tabular">
-                      {needsYou === 1 ? 'Needs you' : `${needsYou} Needs you`}
-                    </span>
-                  )}
-                  <span className="session-card-title">{session.title}</span>
-                  <span className="session-card-medium">
-                    <ToolIcon size={13} />
-                    <span>{session.runs_in}</span>
-                  </span>
-                </button>
-
-                <div className={`wire-right${waitingForPeer ? ' dashed' : ''}`}>
-                  <span className="edge-label tabular">
-                    {edgeLabel(sent, received, session.active_grants, peers.length > 0)}
-                  </span>
-                </div>
-
-                <div className={`peer-node${waitingForPeer ? ' waiting' : ''}`}>
-                  <LaptopNodeIcon size={38} />
+                  <LaptopNodeIcon size={36} />
                   <span className="peer-node-text">
-                    <span className="node-name" title={peerName}>{peerName}</span>
-                    <span className="node-sub" title={peerSub}>{peerSub}</span>
+                    <span className="node-name" title={recipient.name}>{recipient.name}</span>
+                    <span className="node-sub" title={recipient.sub}>
+                      <DotParts text={recipient.sub} />
+                    </span>
                   </span>
                 </div>
+
+                {group.rows.map((row, offset) => {
+                  const index = group.start + offset;
+                  const { session } = row;
+                  const rowClass = [
+                    'map-row',
+                    index === 0 ? 'first' : '',
+                    index === rows.length - 1 ? 'last' : '',
+                    span > 1 ? 'in-group' : '',
+                    span > 1 && offset === 0 ? 'group-first' : '',
+                    span > 1 && offset === span - 1 ? 'group-last' : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' ');
+                  return (
+                    <div key={session.id} className={rowClass} style={{ gridRow: index + 2 }}>
+                      <div className="wire-left" aria-hidden="true" />
+
+                      <button
+                        type="button"
+                        className={`session-card${selectedId === session.id ? ' selected' : ''}`}
+                        onClick={() => setSelectedId(session.id)}
+                      >
+                        {row.needsYou > 0 && (
+                          <span className="pill pill-needs-you corner-needs-you tabular">
+                            {row.needsYou === 1 ? 'Needs you' : `${row.needsYou} Needs you`}
+                          </span>
+                        )}
+                        <span className="session-card-title">{session.title}</span>
+                        <RunsIn value={session.runs_in} />
+                      </button>
+
+                      <div className={`wire-mid${row.waiting ? ' dashed' : ''}`}>
+                        <EdgeLabel
+                          text={edgeLabel(row.sent, row.received, session.active_grants, row.peers.length > 0)}
+                        />
+                      </div>
+
+                      <button
+                        type="button"
+                        className={`session-card their-card${row.waiting ? ' waiting' : ''}${selectedId === session.id ? ' selected' : ''}`}
+                        aria-label={`${session.title}: their session`}
+                        onClick={() => setSelectedId(session.id)}
+                      >
+                        <TheirSession row={row} />
+                      </button>
+
+                      <div className={`wire-right${row.waiting ? ' dashed' : ''}`} aria-hidden="true" />
+                    </div>
+                  );
+                })}
               </div>
             );
           })}
@@ -228,7 +399,7 @@ export function SharedSessionsMap({
             </div>
 
             <div className="drawer-meta">
-              <span>{selectedSession.runs_in}</span>
+              <RunsIn value={selectedSession.runs_in} />
               <span>On {selectedSession.device_name}</span>
               <span>{selectedSession.wakes_by_itself ? 'Wakes automatically' : 'Manual wake'}</span>
               {selectedMeta && (selectedMeta.sent_count > 0 || selectedMeta.received_count > 0) && (
@@ -271,6 +442,11 @@ export function SharedSessionsMap({
                         {peer.session_title && (
                           <span className="peer-conn-sub">{peer.session_title}</span>
                         )}
+                        {peer.session_runs_in && (
+                          <span className="peer-conn-sub">
+                            <RunsIn value={peer.session_runs_in} />
+                          </span>
+                        )}
                       </span>
                       <span className="online-indicator">
                         <span className={`status-dot${peer.online ? ' online' : ''}`} />
@@ -311,7 +487,7 @@ export function SharedSessionsMap({
                           )}
                         </span>
                         <span className="radio-circle" aria-hidden="true">
-                          {selected && <CheckIcon size={11} />}
+                          {selected && <CheckIcon size={12} />}
                         </span>
                       </span>
                       <span className="radio-card-desc">{MODE_DESCRIPTIONS[mode]}</span>
@@ -350,7 +526,7 @@ export function SharedSessionsMap({
                           )}
                         </span>
                         <span className="radio-circle" aria-hidden="true">
-                          {selected && <CheckIcon size={11} />}
+                          {selected && <CheckIcon size={12} />}
                         </span>
                       </span>
                       <span className="radio-card-desc">{ACTION_POLICY_DESCRIPTIONS[policy]}</span>
@@ -391,6 +567,6 @@ export function SharedSessionsMap({
           </aside>
         </div>
       )}
-    </>
+    </div>
   );
 }

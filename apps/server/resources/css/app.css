@@ -583,9 +583,45 @@ svg {
   border-color: var(--line);
 }
 
-/* --- Shared Sessions Map (T-6 + T-7: tight top spacing, map-only, Opus edge labels, Fable corner Needs you pill) --- */
-/* AUTO-LIVE-001: content-hugged outer tracks so both wires end ~10px from the left and right
-   icon+label endpoints at every width (1 row or many, 1024px to 4K). */
+/* --- Shared Sessions Map v2: mirrored four-column graph ---
+   YOUR AGENT | YOUR SESSION | THEIR SESSION | CONNECTED TO. One grid holds the headers, the owner
+   node, every row (column subgrids), and the recipient nodes, so both cards share one width and
+   every wire, spine, and bracket lands on the same column lines at any title length. Every font
+   size inside .shared-map is an even pixel value. */
+
+.shared-map {
+  --map-wire: var(--line-strong);
+  --map-stem: 12px;
+  --map-peer-gap: 10px;
+  --map-card-min: 176px;
+  --map-card-max: clamp(208px, 18vw, 256px);
+  --map-mid-min: 112px;
+  --map-peer-min: 132px;
+  --map-wire-min: 24px;
+}
+
+/* Laptop widths (sidebar still open): slimmer minimum tracks so all seven fit from 1024px up. */
+@media (max-width: 1200px) {
+  .shared-map {
+    --map-card-min: 144px;
+    --map-mid-min: 100px;
+    --map-peer-min: 176px;
+    --map-wire-min: 16px;
+  }
+
+  .shared-map .session-card {
+    padding: 14px 12px;
+  }
+
+  .shared-map .peer-node {
+    gap: 8px;
+  }
+
+  .shared-map .peer-node > svg {
+    width: 28px;
+    height: 28px;
+  }
+}
 
 .sessions-meta-bar {
   display: flex;
@@ -600,18 +636,20 @@ svg {
   width: 100%;
 }
 
-/* One grid for headers, owner, and every row. Rows are column subgrids, so each card shares one
-   width and every wire / peer node lands on the same x at any title or label length. Rows touch
-   (no row gap; spacing lives in the card margin), so the left spine is one unbroken hairline. */
+/* Tracks: owner | left wire | your card | middle wire | their card | right wire + bracket |
+   recipient. Rows touch (spacing lives in the card margin), so the left spine and every right
+   bracket are unbroken hairlines. */
 .map-grid {
-  --map-wire: var(--line-strong);
-  --map-stem: 12px;
-  --map-peer-gap: 10px;
   display: grid;
   grid-template-columns:
-    max-content minmax(28px, 1fr) minmax(240px, 340px) minmax(140px, 1.3fr)
-    max-content;
+    max-content minmax(var(--map-wire-min), 0.5fr) minmax(var(--map-card-min), var(--map-card-max))
+    minmax(var(--map-mid-min), 2fr) minmax(var(--map-card-min), var(--map-card-max))
+    minmax(var(--map-wire-min), 0.5fr) minmax(var(--map-peer-min), max-content);
   align-items: center;
+}
+
+.map-group {
+  display: contents;
 }
 
 .map-col-head {
@@ -620,22 +658,27 @@ svg {
   white-space: nowrap;
 }
 
-/* Each header sits on its column's own axis: owner center, card center, peer icon edge. */
-.map-col-head.left {
+/* Each header sits on its column's own axis: owner center, card centers, recipient icon edge. */
+.map-col-head.col-agent {
   grid-column: 1;
   text-align: center;
   padding-right: var(--map-stem);
 }
 
-.map-col-head.center {
+.map-col-head.col-yours {
   grid-column: 3;
   text-align: center;
 }
 
-.map-col-head.right {
+.map-col-head.col-theirs {
   grid-column: 5;
+  text-align: center;
+}
+
+.map-col-head.col-peer {
+  grid-column: 7;
   text-align: left;
-  padding-left: var(--map-peer-gap);
+  padding-left: var(--map-stem);
 }
 
 .owner-node {
@@ -650,7 +693,7 @@ svg {
   padding-right: var(--map-stem);
 }
 
-/* Stem from the owner node to the spine (ends exactly at the column line the spine sits on). */
+/* Stem from the owner node to the spine (ends exactly on the column line the spine sits on). */
 .owner-node::after {
   content: "";
   position: absolute;
@@ -661,31 +704,35 @@ svg {
   background: var(--map-wire);
 }
 
-.node-name {
+.shared-map .node-name {
   font-size: 14px;
   font-weight: 600;
+  line-height: 20px;
   color: var(--ink);
 }
 
-.node-sub {
-  font-size: 12.5px;
+.shared-map .node-sub {
+  font-size: 12px;
+  line-height: 16px;
   color: var(--muted);
 }
 
 .map-row {
-  grid-column: 2 / -1;
+  grid-column: 2 / 7;
   display: grid;
   grid-template-columns: subgrid;
-  align-items: center;
+  align-items: stretch;
 }
 
-.wire-left {
+.wire-left,
+.wire-mid,
+.wire-right {
   position: relative;
-  align-self: stretch;
 }
 
-/* Branch from the spine to the card's vertical midpoint (card margins are symmetric). */
-.wire-left::before {
+/* Branch from the spine to the cards' vertical midpoint (card margins are symmetric). */
+.wire-left::before,
+.wire-right::before {
   content: "";
   position: absolute;
   left: 0;
@@ -695,7 +742,7 @@ svg {
   background: var(--map-wire);
 }
 
-/* Spine segment: the full row height, overlapping the next row by 1px so no seam can appear. */
+/* Left spine segment: the full row height, overlapping the next row by 1px so no seam appears. */
 .map-grid.multi .wire-left::after {
   content: "";
   position: absolute;
@@ -714,15 +761,59 @@ svg {
   bottom: 50%;
 }
 
-.wire-right {
-  position: relative;
+/* Right bracket: the exact mirror of the left spine, scoped to one recipient group. */
+.map-row.in-group .wire-right::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: -1px;
+  width: 1px;
+  background: var(--map-wire);
+}
+
+.map-row.group-first .wire-right::after {
+  top: 50%;
+}
+
+.map-row.group-last .wire-right::after {
+  bottom: 50%;
+}
+
+.wire-right.dashed::before {
+  height: 0;
+  background: none;
+  border-top: 1px dashed var(--map-wire);
+}
+
+/* Middle connector between the two cards with the traffic label centered on it. */
+.wire-mid {
   display: flex;
   align-items: center;
   justify-content: center;
   min-height: 24px;
+  container-type: inline-size;
 }
 
-.wire-right::before {
+.dot-part {
+  white-space: nowrap;
+}
+
+/* Narrow middle column: "9 sent" over "5 received" in one rounded pill, no dangling dot. */
+@container (max-width: 136px) {
+  .edge-label {
+    display: grid;
+    justify-items: center;
+    border-radius: 10px;
+    padding: 2px 8px;
+  }
+
+  .edge-label .dot-sep {
+    display: none;
+  }
+}
+
+.wire-mid::before {
   content: "";
   position: absolute;
   left: 0;
@@ -731,33 +822,44 @@ svg {
   border-top: 1px solid var(--map-wire);
 }
 
-.wire-right.dashed::before {
+.wire-mid.dashed::before {
   border-top-style: dashed;
 }
 
 .edge-label {
   position: relative;
   z-index: 1;
+  max-width: calc(100% - 8px);
   background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 999px;
   padding: 2px 10px;
   font-size: 12px;
+  line-height: 16px;
   font-weight: 500;
   color: var(--muted);
   white-space: nowrap;
 }
 
+.wire-mid.dashed .edge-label {
+  border-style: dashed;
+}
+
 .session-card {
   position: relative;
   width: 100%;
-  margin-block: 10px;
+  margin-block: 8px;
   text-align: center;
-  padding: 20px 22px;
+  padding: 16px 18px;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 8px;
   background: var(--bg);
-  display: grid;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
   gap: 6px;
-  justify-items: center;
+  min-width: 0;
   transition: border-color 140ms ease, background 140ms ease;
 }
 
@@ -771,24 +873,78 @@ svg {
   background: var(--subtle);
 }
 
+.session-card.waiting {
+  border-style: dashed;
+  border-color: var(--line-strong);
+  background: var(--bg);
+}
+
 .session-card-title {
-  font-size: 15px;
-  font-weight: 620;
+  max-width: 100%;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  letter-spacing: -0.006em;
   color: var(--ink);
-  line-height: 1.3;
   text-wrap: balance;
   overflow-wrap: anywhere;
 }
 
-.session-card-medium {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
+.session-card-title.placeholder {
+  font-weight: 500;
   color: var(--muted);
 }
 
-/* Fable top-right corner badge slot carrying Opus blue Needs you pill */
+.session-card-note {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dim);
+  text-wrap: balance;
+}
+
+/* Harness + host app row: each 14px mark sits directly left of its 12px name. */
+.runs-in {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  column-gap: 6px;
+  row-gap: 2px;
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+}
+
+.runs-in-part {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  color: #404040;
+}
+
+.runs-in-part > svg {
+  flex: none;
+  display: block;
+  color: var(--ink);
+}
+
+.runs-in-sep {
+  margin-right: 2px;
+  color: var(--dim);
+}
+
+.more-peers {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+
+/* Top-right corner badge carrying the blue Needs you pill. */
 .corner-needs-you {
   position: absolute;
   top: -10px;
@@ -796,16 +952,29 @@ svg {
   box-shadow: 0 0 0 2px var(--bg);
 }
 
-/* Peer nodes share the last column: icons on one vertical axis, names and sublines left-aligned
-   beside them, and every right wire ends the same --map-peer-gap before the icon. */
+/* Recipient nodes span their group's rows in the last column: icons on one vertical axis, text
+   left-aligned beside them, and the stem continues the row wire (1 row) or leaves the bracket at
+   the group's center (2+ rows), mirroring the owner node. */
 .peer-node {
+  grid-column: 7;
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
-  max-width: 280px;
-  padding-left: var(--map-peer-gap);
+  max-width: 240px;
+  padding-left: var(--map-stem);
   text-align: left;
+}
+
+.peer-node::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: calc(var(--map-stem) - 2px);
+  height: 1px;
+  background: var(--map-wire);
 }
 
 .peer-node > svg {
@@ -814,18 +983,79 @@ svg {
 
 .peer-node-text {
   display: grid;
-  gap: 1px;
+  gap: 0;
   min-width: 0;
 }
 
-.peer-node-text > span {
+.peer-node-text > .node-name {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+/* "workstation · Online" wraps at the dot in a narrow column instead of truncating. */
+.peer-node-text > .node-sub {
+  overflow-wrap: anywhere;
+}
+
+.peer-node-text > .node-sub > .dot-part {
+  display: inline-block;
+  max-width: 100%;
+  white-space: normal;
+}
+
 .peer-node.waiting {
   color: var(--muted);
+}
+
+.peer-node.waiting::before {
+  height: 0;
+  background: none;
+  border-top: 1px dashed var(--map-wire);
+}
+
+.peer-node.waiting .node-name {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+/* Even-only typography for the shared components the map and its drawer reuse. */
+.shared-map .micro {
+  font-size: 12px;
+  letter-spacing: 0.04em;
+}
+
+.shared-map .pill {
+  font-size: 10px;
+  line-height: 12px;
+}
+
+.shared-map .pill-you {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.shared-map .muted,
+.shared-map .flash-banner,
+.shared-map .btn,
+.shared-map .peer-conn-row {
+  font-size: 14px;
+}
+
+.shared-map .drawer-meta,
+.shared-map .radio-card-desc,
+.shared-map .peer-conn-sub,
+.shared-map .online-indicator {
+  font-size: 12px;
+}
+
+.shared-map .drawer-meta .runs-in {
+  justify-content: flex-start;
+}
+
+.shared-map .radio-circle {
+  width: 18px;
+  height: 18px;
 }
 
 .empty-state {
@@ -1572,39 +1802,74 @@ svg {
     display: none;
   }
 
+  /* Phones: graceful stacked cards. The owner sits on top, each recipient heads its group, and
+     every row stacks your session, the labelled connector, and their session. */
   .map-grid {
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    gap: 14px;
-  }
-
-  .map-row {
-    grid-template-columns: 1fr;
-    gap: 10px;
-    padding: 14px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-  }
-
-  .wire-left,
-  .owner-node::after {
-    display: none;
+    gap: 12px;
   }
 
   .owner-node {
+    flex-direction: row;
+    justify-content: center;
     padding-right: 0;
-    margin-bottom: 4px;
+    min-width: 0;
+  }
+
+  .owner-node > svg {
+    width: 32px;
+    height: 32px;
+  }
+
+  .wire-left,
+  .wire-right,
+  .owner-node::after,
+  .peer-node::before {
+    display: none;
+  }
+
+  .peer-node {
+    max-width: none;
+    padding: 12px 0 0;
+    margin-top: 4px;
+    border-top: 1px solid var(--line);
+  }
+
+  .peer-node > svg {
+    width: 28px;
+    height: 28px;
+  }
+
+  .map-row {
+    display: grid;
+    grid-template-columns: 1fr;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--subtle);
   }
 
   .session-card {
     margin-block: 0;
   }
 
-  .peer-node {
-    justify-content: center;
-    max-width: none;
-    padding-left: 0;
+  .wire-mid {
+    min-height: 40px;
+  }
+
+  .wire-mid::before {
+    left: 50%;
+    right: auto;
+    top: 0;
+    bottom: 0;
+    border-top: 0;
+    border-left: 1px solid var(--map-wire);
+  }
+
+  .wire-mid.dashed::before {
+    border-left-style: dashed;
   }
 
   .connectors-grid {

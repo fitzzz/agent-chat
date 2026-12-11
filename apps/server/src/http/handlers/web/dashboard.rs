@@ -129,10 +129,14 @@ async fn session_web_meta(
                         device_name: row.device_name.clone().unwrap_or_default(),
                         session_title: row.session_title.clone(),
                         own_device: row.user_id == viewer_user_id,
+                        session_runs_in: row.session_runs_in.clone(),
                     });
                 }
             }
         }
+        // Teammates first (stable, so the query's name order holds within each kind): `peers[0]`
+        // is the primary recipient the map draws and groups by.
+        peers.sort_by_key(|peer| peer.own_device);
         let counts = counts_by_session
             .get(&session.id)
             .copied()
@@ -158,66 +162,77 @@ async fn session_web_meta(
 
 /// Which band of the Shared sessions map a session belongs to: sessions reaching a teammate come
 /// first, then tunnels between your own computers, then links nobody has joined yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum MapGroup {
     Teammate,
     OwnComputers,
     Waiting,
 }
 
-/// Deterministic sort key for one row of the Shared sessions map.
-#[derive(Debug, PartialEq, Eq)]
-struct MapOrderKey {
-    group: MapGroup,
+/// Per-row sort key of the Shared sessions map: busiest wire first, then newest, then title and
+/// id as stable tie-breaks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MapRowKey {
     traffic: u64,
     created_at: i64,
     title: String,
     id: String,
 }
 
-impl MapOrderKey {
-    fn new(session: &ManagedSessionDto, meta: Option<&SessionWebMetaDto>, created_at: i64) -> Self {
-        let peers = meta.map_or(&[][..], |m| m.peers.as_slice());
-        let group = if peers.iter().any(|p| !p.own_device) {
-            MapGroup::Teammate
-        } else if !peers.is_empty() {
-            MapGroup::OwnComputers
-        } else if session.active_grants > 0 {
-            // Redeemed by someone whose device has not paired a session back yet.
-            MapGroup::Teammate
-        } else {
-            MapGroup::Waiting
-        };
-        let traffic = meta.map_or(0, |m| u64::from(m.sent_count) + u64::from(m.received_count));
-        Self {
-            group,
-            traffic,
-            created_at,
-            title: session.title.to_lowercase(),
-            id: session.id.as_str().to_owned(),
-        }
-    }
-}
-
-impl Ord for MapOrderKey {
-    /// Group, then busiest wire first, then newest first, then title and id as stable tie-breaks.
+impl Ord for MapRowKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.group
-            .cmp(&other.group)
-            .then_with(|| other.traffic.cmp(&self.traffic))
+        other
+            .traffic
+            .cmp(&self.traffic)
             .then_with(|| other.created_at.cmp(&self.created_at))
             .then_with(|| self.title.cmp(&other.title))
             .then_with(|| self.id.cmp(&other.id))
     }
 }
 
-impl PartialOrd for MapOrderKey {
+impl PartialOrd for MapRowKey {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-/// Orders the map rows deterministically (see `MapOrderKey`) so repeated loads never reshuffle.
+/// The band and recipient a row belongs to. Rows sharing a recipient are drawn contiguously so the
+/// map's right-side bracket can merge them into one recipient node: a teammate groups by
+/// participant (any of their devices), one of your own computers groups by device, and a waiting
+/// or redeemed-but-unpaired link is a group of its own.
+fn map_recipient(
+    session: &ManagedSessionDto,
+    meta: Option<&SessionWebMetaDto>,
+) -> (MapGroup, String) {
+    let peers = meta.map_or(&[][..], |m| m.peers.as_slice());
+    let primary = peers
+        .iter()
+        .find(|p| !p.own_device)
+        .or_else(|| peers.first());
+    match primary {
+        Some(peer) if !peer.own_device => (
+            MapGroup::Teammate,
+            format!("participant:{}", peer.participant.as_str()),
+        ),
+        Some(peer) => (
+            MapGroup::OwnComputers,
+            format!("device:{}:{}", peer.participant.as_str(), peer.device_name),
+        ),
+        // Redeemed by someone whose device has not paired a session back yet.
+        None if session.active_grants > 0 => (
+            MapGroup::Teammate,
+            format!("session:{}", session.id.as_str()),
+        ),
+        None => (
+            MapGroup::Waiting,
+            format!("session:{}", session.id.as_str()),
+        ),
+    }
+}
+
+/// Orders the map rows deterministically so repeated loads never reshuffle: band (teammates, own
+/// computers, waiting), then recipient groups (each group ranked by its busiest / newest row, so
+/// every recipient's rows stay contiguous), then busiest / newest within the group.
 fn order_for_map(
     sessions: &mut [ManagedSessionDto],
     meta: &BTreeMap<String, SessionWebMetaDto>,
@@ -227,10 +242,41 @@ fn order_for_map(
         .iter()
         .map(|s| (s.public_id.as_str(), s.created_at))
         .collect();
-    sessions.sort_by_cached_key(|s| {
-        let created_at = created.get(s.id.as_str()).copied().unwrap_or_default();
-        MapOrderKey::new(s, meta.get(s.id.as_str()), created_at)
-    });
+    let rows: Vec<(MapGroup, String, MapRowKey)> = sessions
+        .iter()
+        .map(|s| {
+            let session_meta = meta.get(s.id.as_str());
+            let (group, recipient) = map_recipient(s, session_meta);
+            let key = MapRowKey {
+                traffic: session_meta
+                    .map_or(0, |m| u64::from(m.sent_count) + u64::from(m.received_count)),
+                created_at: created.get(s.id.as_str()).copied().unwrap_or_default(),
+                title: s.title.to_lowercase(),
+                id: s.id.as_str().to_owned(),
+            };
+            (group, recipient, key)
+        })
+        .collect();
+    // Each recipient group ranks by its own first row, so a group never splits around another.
+    let mut best: HashMap<(MapGroup, &str), &MapRowKey> = HashMap::new();
+    for (group, recipient, key) in &rows {
+        let slot = best.entry((*group, recipient.as_str())).or_insert(key);
+        if key < *slot {
+            *slot = key;
+        }
+    }
+    let rank = |index: usize| {
+        let (group, recipient, key) = &rows[index];
+        let group_best = best
+            .get(&(*group, recipient.as_str()))
+            .copied()
+            .unwrap_or(key);
+        (*group, group_best, recipient.as_str(), key)
+    };
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by(|&a, &b| rank(a).cmp(&rank(b)));
+    let sorted: Vec<ManagedSessionDto> = order.iter().map(|&i| sessions[i].clone()).collect();
+    sessions.clone_from_slice(&sorted);
 }
 
 /// `GET /login`
@@ -1151,14 +1197,23 @@ mod tests {
     }
 
     fn peer(own_device: bool) -> SessionPeerDto {
+        if own_device {
+            peer_at(3, "Fitz", "office-pc", true)
+        } else {
+            peer_at(3, "Alex Chen", "office-pc", false)
+        }
+    }
+
+    fn peer_at(seed: u8, name: &str, device: &str, own_device: bool) -> SessionPeerDto {
         SessionPeerDto {
-            participant: ParticipantId::from_timestamp_and_random(1_700_000_000_000, [3; 10]),
-            display_name: if own_device { "Fitz" } else { "Alex Chen" }.to_owned(),
-            handle: "peer".to_owned(),
+            participant: ParticipantId::from_timestamp_and_random(1_700_000_000_000, [seed; 10]),
+            display_name: name.to_owned(),
+            handle: name.to_lowercase().replace(' ', "-"),
             online: true,
-            device_name: "office-pc".to_owned(),
+            device_name: device.to_owned(),
             session_title: None,
             own_device,
+            session_runs_in: None,
         }
     }
 
@@ -1231,6 +1286,59 @@ mod tests {
         let ids: Vec<&str> = managed.iter().map(|s| s.id.as_str()).collect();
         let reversed_ids: Vec<&str> = reversed.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, reversed_ids);
+    }
+
+    #[test]
+    fn map_rows_keep_every_recipient_contiguous_for_the_right_bracket() {
+        // Fitz's own computers group per device; a teammate groups per person across devices.
+        let lum_laptop = || peer_at(7, "Alex Chen", "lum-laptop", false);
+        let lum_desk = || peer_at(7, "Alex Chen", "lum-desk", false);
+        let ana = || peer_at(8, "Ana Ruiz", "ana-mac", false);
+        let office = || peer_at(3, "Fitz", "office-pc", true);
+        let ripper = || peer_at(3, "Fitz", "workstation", true);
+        let fixtures = [
+            (session(1, "Lum small", 1), meta(vec![lum_desk()], 1, 0)),
+            (session(2, "Office A", 1), meta(vec![office()], 5, 3)),
+            (session(3, "Ripper busy", 1), meta(vec![ripper()], 20, 0)),
+            (session(4, "Ana chat", 1), meta(vec![ana()], 4, 0)),
+            (session(5, "Office B", 1), meta(vec![office()], 0, 0)),
+            (session(6, "Lum busy", 1), meta(vec![lum_laptop()], 9, 5)),
+            (session(7, "Waiting", 0), meta(Vec::new(), 0, 0)),
+            (session(8, "Office C", 1), meta(vec![office()], 0, 2)),
+            // A teammate beats an own device as the primary recipient whatever the peer order.
+            (session(9, "Mixed", 1), meta(vec![office(), ana()], 0, 0)),
+        ];
+        let mut rows = Vec::new();
+        let mut metas = BTreeMap::new();
+        let mut managed = Vec::new();
+        for ((dto, row), m) in fixtures {
+            metas.insert(dto.id.as_str().to_owned(), m);
+            managed.push(dto);
+            rows.push(row);
+        }
+        let mut reversed = managed.clone();
+        reversed.reverse();
+        order_for_map(&mut managed, &metas, &rows);
+        order_for_map(&mut reversed, &metas, &rows);
+        let titles: Vec<&str> = managed.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                // Teammates: Lum (busiest group, 14) both rows together, then Ana (4, then Mixed).
+                "Lum busy",
+                "Lum small",
+                "Ana chat",
+                "Mixed",
+                // Own computers: threadripper (busiest row 20) before office (8), then office rows.
+                "Ripper busy",
+                "Office A",
+                "Office C",
+                "Office B",
+                "Waiting",
+            ]
+        );
+        let reversed_titles: Vec<&str> = reversed.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, reversed_titles);
     }
 
     #[test]

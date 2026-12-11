@@ -5231,7 +5231,10 @@ mod tests {
         let legacy_raw = std::fs::read_to_string(root.join("legacy-pre-1.5.27.toml")).unwrap();
         let legacy: toml::Value = toml::from_str(&legacy_raw).unwrap();
         assert_eq!(legacy["id"].as_str(), Some("agy-legacy-pre-1.5.27"));
-        assert_eq!(legacy["provenance"]["status"].as_str(), Some("verified_live"));
+        assert_eq!(
+            legacy["provenance"]["status"].as_str(),
+            Some("verified_live")
+        );
         assert_eq!(legacy["applies"]["version_req"].as_str(), Some("<1.5.27"));
         assert_eq!(
             legacy["compat"]["upgrade_command"].as_str(),

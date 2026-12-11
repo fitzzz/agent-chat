@@ -494,3 +494,176 @@ async fn settings_password_change_verifies_current_and_updates(app: Application)
     assert!(!laravel::hash::check(support::PASSWORD, reloaded.password.as_str()).await);
     assert!(laravel::hash::check("brand-new-passphrase-2026", reloaded.password.as_str()).await);
 }
+
+/// Pairs `device`'s own session `S_B` back to `grant` (`POST /api/v1/grants/{grant}/connect`).
+async fn connect_paired(
+    app: &Application,
+    device: &support::TestDevice,
+    grant: &agentchat_protocol::GrantId,
+    seed: u8,
+    title: &str,
+    runs_in: &str,
+) -> agentchat_protocol::SharedSessionId {
+    let session = agentchat_protocol::SharedSessionId::from_timestamp_and_random(
+        support::now_ms(),
+        support::random10(&mut support::rng(seed)),
+    );
+    app.post(format!("/api/v1/grants/{grant}/connect"))
+        .token(&device.token)
+        .json(json!({
+            "grantee_shared_session": session,
+            "title": title,
+            "runs_in": runs_in,
+            "answering_mode": "live_read_only",
+            "wakes_by_itself": true,
+        }))
+        .await
+        .assert_no_content();
+    session
+}
+
+async fn record(
+    app: &Application,
+    device: &support::TestDevice,
+    session: &agentchat_protocol::SharedSessionId,
+    times: usize,
+) {
+    for _ in 0..times {
+        app.post("/api/v1/activity")
+            .token(&device.token)
+            .json(json!({
+                "kind": "request_sent",
+                "shared_session": session,
+                "answering_mode": "live_read_only",
+                "outcome": "answered",
+                "redactions": 0,
+                "duration_ms": 10,
+                "at": support::now_ms(),
+            }))
+            .await
+            .assert_no_content();
+    }
+}
+
+#[laravel::test]
+async fn map_groups_rows_by_recipient_and_carries_paired_session_runs_in(app: Application) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fitz = user("fitz").await;
+    let lum = user("lum").await;
+    let threadripper = enroll(&app, &fitz, "workstation", 1).await;
+    let office = enroll(&app, &fitz, "office-pc", 2).await;
+    let lum_laptop = enroll(&app, &lum, "lum-laptop", 3).await;
+
+    // One tunnel to Lum first, to measure the query count of a one-row map.
+    let lum_one = create_share(&app, &threadripper, ShareOptions::default(), 10).await;
+    let grant = support::redeem(&app, &lum_laptop, &lum_one).await;
+    connect_paired(
+        &app,
+        &lum_laptop,
+        &grant,
+        40,
+        "Nexus (Lum)",
+        "Codex in T3 Code",
+    )
+    .await;
+    record(&app, &threadripper, &lum_one.session, 3).await;
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&count);
+    laravel::db::default_connection().unwrap().listen(move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+    count.store(0, Ordering::Relaxed);
+    app.get("/").acting_as(&fitz).await.assert_ok();
+    let queries_for_one = count.load(Ordering::Relaxed);
+
+    // A busier tunnel to Fitz's office computer is created between Lum's two rows, plus a quiet
+    // second Lum row and a link nobody joined.
+    let office_one = create_share(&app, &threadripper, ShareOptions::default(), 11).await;
+    let grant = support::redeem(&app, &office, &office_one).await;
+    let office_one_b = connect_paired(
+        &app,
+        &office,
+        &grant,
+        41,
+        "Office one",
+        "Antigravity in Herdr",
+    )
+    .await;
+    record(&app, &threadripper, &office_one.session, 5).await;
+
+    let lum_two = create_share(&app, &threadripper, ShareOptions::default(), 12).await;
+    let grant = support::redeem(&app, &lum_laptop, &lum_two).await;
+    connect_paired(
+        &app,
+        &lum_laptop,
+        &grant,
+        42,
+        "Docs (Lum)",
+        "Antigravity in Paseo",
+    )
+    .await;
+
+    let office_two = create_share(&app, &threadripper, ShareOptions::default(), 13).await;
+    let grant = support::redeem(&app, &office, &office_two).await;
+    let office_two_b = connect_paired(&app, &office, &grant, 43, "Office two", "Codex").await;
+    record(&app, &office, &office_two_b, 1).await;
+
+    let waiting = create_share(&app, &threadripper, ShareOptions::default(), 14).await;
+
+    count.store(0, Ordering::Relaxed);
+    let response = app.get("/").acting_as(&fitz).await;
+    let queries_for_many = count.load(Ordering::Relaxed);
+    assert_eq!(
+        queries_for_many, queries_for_one,
+        "the map's paired-session metadata must load in a constant number of queries (no N+1)"
+    );
+
+    let lum_meta = |id: &agentchat_protocol::SharedSessionId| format!("session_meta.{id}");
+    response
+        .assert_inertia()
+        .component("Dashboard")
+        .has_count("sessions", 7)
+        // Teammate band (Lum's rows contiguous), then each own computer's rows, then waiting.
+        .equals("sessions.0.id", lum_one.session.as_str())
+        .equals("sessions.1.id", lum_two.session.as_str())
+        .equals("sessions.2.id", office_one.session.as_str())
+        .equals("sessions.3.id", office_two.session.as_str())
+        .equals("sessions.4.id", office_two_b.as_str())
+        .equals("sessions.5.id", office_one_b.as_str())
+        .equals("sessions.6.id", waiting.session.as_str())
+        // Owner side reads the grantee's paired session title and runs_in.
+        .equals(
+            format!("{}.peers.0.session_title", lum_meta(&lum_one.session)).as_str(),
+            "Nexus (Lum)",
+        )
+        .equals(
+            format!("{}.peers.0.session_runs_in", lum_meta(&lum_one.session)).as_str(),
+            "Codex in T3 Code",
+        )
+        .equals(
+            format!("{}.peers.0.session_runs_in", lum_meta(&lum_two.session)).as_str(),
+            "Antigravity in Paseo",
+        )
+        .equals(
+            format!("{}.peers.0.session_runs_in", lum_meta(&office_one.session)).as_str(),
+            "Antigravity in Herdr",
+        )
+        // Grantee side reads the owner session's title and runs_in.
+        .equals(
+            format!("{}.peers.0.session_title", lum_meta(&office_one_b)).as_str(),
+            "Billing API refactor",
+        )
+        .equals(
+            format!("{}.peers.0.session_runs_in", lum_meta(&office_one_b)).as_str(),
+            "claude-code",
+        )
+        .equals(
+            format!("{}.peers.0.device_name", lum_meta(&office_one_b)).as_str(),
+            "workstation",
+        )
+        // A link nobody joined has no peer (and so no paired session fields).
+        .has_count(format!("{}.peers", lum_meta(&waiting.session)).as_str(), 0);
+}
