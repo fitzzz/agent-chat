@@ -2,7 +2,8 @@
 //! so the React views (typed by the generated `contracts.d.ts`) hold zero business logic and can
 //! be swapped for Round-2 UI winners without touching this module.
 
-use std::collections::{BTreeMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use agentchat_protocol::{AnsweringMode, ParticipantId};
 use agentchat_server_contract::SettingRequestKind;
@@ -155,6 +156,83 @@ async fn session_web_meta(
     Ok(out)
 }
 
+/// Which band of the Shared sessions map a session belongs to: sessions reaching a teammate come
+/// first, then tunnels between your own computers, then links nobody has joined yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MapGroup {
+    Teammate,
+    OwnComputers,
+    Waiting,
+}
+
+/// Deterministic sort key for one row of the Shared sessions map.
+#[derive(Debug, PartialEq, Eq)]
+struct MapOrderKey {
+    group: MapGroup,
+    traffic: u64,
+    created_at: i64,
+    title: String,
+    id: String,
+}
+
+impl MapOrderKey {
+    fn new(session: &ManagedSessionDto, meta: Option<&SessionWebMetaDto>, created_at: i64) -> Self {
+        let peers = meta.map_or(&[][..], |m| m.peers.as_slice());
+        let group = if peers.iter().any(|p| !p.own_device) {
+            MapGroup::Teammate
+        } else if !peers.is_empty() {
+            MapGroup::OwnComputers
+        } else if session.active_grants > 0 {
+            // Redeemed by someone whose device has not paired a session back yet.
+            MapGroup::Teammate
+        } else {
+            MapGroup::Waiting
+        };
+        let traffic = meta.map_or(0, |m| u64::from(m.sent_count) + u64::from(m.received_count));
+        Self {
+            group,
+            traffic,
+            created_at,
+            title: session.title.to_lowercase(),
+            id: session.id.as_str().to_owned(),
+        }
+    }
+}
+
+impl Ord for MapOrderKey {
+    /// Group, then busiest wire first, then newest first, then title and id as stable tie-breaks.
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.group
+            .cmp(&other.group)
+            .then_with(|| other.traffic.cmp(&self.traffic))
+            .then_with(|| other.created_at.cmp(&self.created_at))
+            .then_with(|| self.title.cmp(&other.title))
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for MapOrderKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Orders the map rows deterministically (see `MapOrderKey`) so repeated loads never reshuffle.
+fn order_for_map(
+    sessions: &mut [ManagedSessionDto],
+    meta: &BTreeMap<String, SessionWebMetaDto>,
+    active: &[SessionRow],
+) {
+    let created: HashMap<&str, i64> = active
+        .iter()
+        .map(|s| (s.public_id.as_str(), s.created_at))
+        .collect();
+    sessions.sort_by_cached_key(|s| {
+        let created_at = created.get(s.id.as_str()).copied().unwrap_or_default();
+        MapOrderKey::new(s, meta.get(s.id.as_str()), created_at)
+    });
+}
+
 /// `GET /login`
 #[laravel::auth::page(login)]
 pub async fn show_login() -> Page {
@@ -305,8 +383,9 @@ pub async fn dashboard(Authenticated(user): Authenticated<UserRow>) -> laravel::
         .filter(|s| s.stopped_at.is_none())
         .collect();
     let active_sessions = active.len();
-    let managed = managed_sessions(&active).await?;
+    let mut managed = managed_sessions(&active).await?;
     let session_meta = session_web_meta(user.id, &active, &managed).await?;
+    order_for_map(&mut managed, &session_meta, &active);
     let online_devices = devices::for_user(user.id, false)
         .await?
         .iter()
@@ -487,8 +566,9 @@ pub async fn sessions(Authenticated(user): Authenticated<UserRow>) -> laravel::R
         .into_iter()
         .filter(|session| session.stopped_at.is_none())
         .collect();
-    let out = managed_sessions(&active).await?;
+    let mut out = managed_sessions(&active).await?;
     let session_meta = session_web_meta(user.id, &active, &out).await?;
+    order_for_map(&mut out, &session_meta, &active);
     Ok(inertia::render(
         "Sessions",
         SessionsPage {
@@ -1029,4 +1109,142 @@ pub async fn update_password(
     users::set_password(user.id, form.new_password.as_str()).await?;
     rate_limit::clear(&key).await?;
     Ok(Redirect::back().with("status", "Password updated."))
+}
+
+#[cfg(test)]
+mod tests {
+    use agentchat_protocol::{ActionPolicy, DeviceId, SharedSessionId};
+
+    use super::*;
+
+    fn session(seed: u8, title: &str, active_grants: u32) -> (ManagedSessionDto, SessionRow) {
+        let id = SharedSessionId::from_timestamp_and_random(1_700_000_000_000, [seed; 10]);
+        let dto = ManagedSessionDto {
+            id: id.clone(),
+            device_id: DeviceId::from_timestamp_and_random(1_700_000_000_000, [1; 10]),
+            device_name: "workstation".to_owned(),
+            title: title.to_owned(),
+            runs_in: "Antigravity".to_owned(),
+            answering_mode: AnsweringMode::LiveReadOnly,
+            wakes_by_itself: true,
+            active_grants,
+            pending_widening_request: None,
+            action_policy: None,
+            effective_action_policy: ActionPolicy::AskBeforeActions,
+            role: "owner".to_owned(),
+            pending_action_policy_request: None,
+        };
+        let row = SessionRow {
+            id: i64::from(seed),
+            public_id: id.as_str().to_owned(),
+            device_id: 1,
+            title: title.to_owned(),
+            runs_in: "Antigravity".to_owned(),
+            answering_mode: "live_read_only".to_owned(),
+            wakes_by_itself: true,
+            created_at: i64::from(seed) * 1_000,
+            stopped_at: None,
+            action_policy: None,
+            role: "owner".to_owned(),
+        };
+        (dto, row)
+    }
+
+    fn peer(own_device: bool) -> SessionPeerDto {
+        SessionPeerDto {
+            participant: ParticipantId::from_timestamp_and_random(1_700_000_000_000, [3; 10]),
+            display_name: if own_device { "Fitz" } else { "Alex Chen" }.to_owned(),
+            handle: "peer".to_owned(),
+            online: true,
+            device_name: "office-pc".to_owned(),
+            session_title: None,
+            own_device,
+        }
+    }
+
+    fn meta(peers: Vec<SessionPeerDto>, sent: u32, received: u32) -> SessionWebMetaDto {
+        SessionWebMetaDto {
+            peers,
+            answered_count: 0,
+            needs_you_count: 0,
+            sent_count: sent,
+            received_count: received,
+        }
+    }
+
+    #[test]
+    fn map_rows_group_teammates_then_own_computers_then_waiting_and_sort_deterministically() {
+        let fixtures = [
+            (session(1, "Girl Talk III", 1), meta(vec![peer(true)], 5, 3)),
+            (
+                session(2, "Antigravity session", 1),
+                meta(vec![peer(true)], 2, 4),
+            ),
+            (
+                session(3, "Fitz Company Brain Paseo", 1),
+                meta(vec![peer(true)], 0, 2),
+            ),
+            (
+                session(4, "Antigravity session", 1),
+                meta(vec![peer(true)], 1, 0),
+            ),
+            (
+                session(5, "Paseo to Codex", 1),
+                meta(vec![peer(true)], 0, 0),
+            ),
+            (session(6, "programmer", 1), meta(vec![peer(true)], 0, 0)),
+            (
+                session(7, "Nexus Connect 3.0", 1),
+                meta(vec![peer(false)], 9, 2),
+            ),
+            (session(8, "Not joined yet", 0), meta(Vec::new(), 0, 0)),
+            (session(9, "Busy but unpaired", 1), meta(Vec::new(), 0, 0)),
+        ];
+        let mut rows = Vec::new();
+        let mut metas = BTreeMap::new();
+        let mut managed = Vec::new();
+        for ((dto, row), m) in fixtures {
+            metas.insert(dto.id.as_str().to_owned(), m);
+            managed.push(dto);
+            rows.push(row);
+        }
+        // Any input order yields the same output order.
+        let mut reversed = managed.clone();
+        reversed.reverse();
+        order_for_map(&mut managed, &metas, &rows);
+        order_for_map(&mut reversed, &metas, &rows);
+        let titles: Vec<&str> = managed.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Nexus Connect 3.0",
+                "Busy but unpaired",
+                "Girl Talk III",
+                "Antigravity session",
+                "Fitz Company Brain Paseo",
+                "Antigravity session",
+                "programmer",
+                "Paseo to Codex",
+                "Not joined yet",
+            ]
+        );
+        let ids: Vec<&str> = managed.iter().map(|s| s.id.as_str()).collect();
+        let reversed_ids: Vec<&str> = reversed.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, reversed_ids);
+    }
+
+    #[test]
+    fn map_order_breaks_full_ties_by_title_then_id() {
+        let (a, mut row_a) = session(10, "beta", 1);
+        let (b, mut row_b) = session(11, "Alpha", 1);
+        row_a.created_at = 5;
+        row_b.created_at = 5;
+        let mut metas = BTreeMap::new();
+        metas.insert(a.id.as_str().to_owned(), meta(vec![peer(true)], 1, 1));
+        metas.insert(b.id.as_str().to_owned(), meta(vec![peer(true)], 1, 1));
+        let mut managed = vec![a, b];
+        order_for_map(&mut managed, &metas, &[row_a, row_b]);
+        assert_eq!(managed[0].title, "Alpha");
+        assert_eq!(managed[1].title, "beta");
+    }
 }

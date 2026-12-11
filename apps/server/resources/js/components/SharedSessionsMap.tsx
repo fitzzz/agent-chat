@@ -120,89 +120,83 @@ export function SharedSessionsMap({
       </div>
 
       <section className="map-canvas" aria-label="Shared sessions map">
-        <div className="map-headers" aria-hidden="true">
-          <span className="micro map-col-head left">Your agent</span>
-          <span className="micro map-col-head center">Shared session</span>
-          <span className="micro map-col-head right">Connected to</span>
-        </div>
+        {/* One shared grid (rows are subgrids) so every card, wire, and peer node sits on the same
+            column lines, and the left spine is one continuous rail across touching rows. */}
+        <div className={`map-grid${sessions.length > 1 ? ' multi' : ''}`}>
+          <span className="micro map-col-head left" aria-hidden="true">Your agent</span>
+          <span className="micro map-col-head center" aria-hidden="true">Shared session</span>
+          <span className="micro map-col-head right" aria-hidden="true">Connected to</span>
 
-        <div className="map-stage">
-          <div className="owner-node">
+          <div className="owner-node" style={{ gridRow: `2 / span ${sessions.length}` }}>
             <TerminalComputerIcon size={46} />
             <span className="node-name">{ownerName}</span>
           </div>
 
-          <div className={`map-rows${sessions.length > 1 ? ' multi' : ''}`}>
-            {sessions.map((session) => {
-              const meta = sessionMeta[session.id];
-              const peers = meta?.peers ?? [];
-              const sent = meta?.sent_count ?? 0;
-              const received = meta?.received_count ?? 0;
-              const needsYou =
-                meta?.needs_you_count ??
-                (session.pending_widening_request || session.pending_action_policy_request ? 1 : 0);
-              const waitingForPeer = session.active_grants === 0 && peers.length === 0;
-              const primaryPeer = peers[0];
-              const extraPeers = peers.length > 1 ? ` +${peers.length - 1}` : '';
+          {sessions.map((session, index) => {
+            const meta = sessionMeta[session.id];
+            const peers = meta?.peers ?? [];
+            const sent = meta?.sent_count ?? 0;
+            const received = meta?.received_count ?? 0;
+            const needsYou =
+              meta?.needs_you_count ??
+              (session.pending_widening_request || session.pending_action_policy_request ? 1 : 0);
+            const waitingForPeer = session.active_grants === 0 && peers.length === 0;
+            const primaryPeer = peers[0];
+            const extraPeers = peers.length > 1 ? ` +${peers.length - 1}` : '';
+            const peerName = primaryPeer
+              ? `${primaryPeer.display_name}${extraPeers}`
+              : session.active_grants > 0
+                ? `${session.active_grants} ${session.active_grants === 1 ? 'person' : 'people'}`
+                : 'Waiting to join';
+            const peerSub = primaryPeer
+              ? primaryPeer.own_device && primaryPeer.device_name
+                ? `${primaryPeer.device_name} · ${onlineLabel(primaryPeer.online)}`
+                : onlineLabel(primaryPeer.online)
+              : session.active_grants > 0
+                ? 'Connected'
+                : 'Invite pending';
 
-              return (
-                <div key={session.id} className="map-row">
-                  <div className="wire-left" aria-hidden="true" />
+            return (
+              <div
+                key={session.id}
+                className={`map-row${index === 0 ? ' first' : ''}${index === sessions.length - 1 ? ' last' : ''}`}
+                style={{ gridRow: index + 2 }}
+              >
+                <div className="wire-left" aria-hidden="true" />
 
-                  <button
-                    type="button"
-                    className={`session-card${selectedId === session.id ? ' selected' : ''}`}
-                    onClick={() => setSelectedId(session.id)}
-                  >
-                    {needsYou > 0 && (
-                      <span className="pill pill-needs-you corner-needs-you tabular">
-                        {needsYou === 1 ? 'Needs you' : `${needsYou} Needs you`}
-                      </span>
-                    )}
-                    <span className="session-card-title">{session.title}</span>
-                    <span className="session-card-medium">
-                      <ToolIcon size={13} />
-                      <span>{session.runs_in}</span>
+                <button
+                  type="button"
+                  className={`session-card${selectedId === session.id ? ' selected' : ''}`}
+                  onClick={() => setSelectedId(session.id)}
+                >
+                  {needsYou > 0 && (
+                    <span className="pill pill-needs-you corner-needs-you tabular">
+                      {needsYou === 1 ? 'Needs you' : `${needsYou} Needs you`}
                     </span>
-                  </button>
+                  )}
+                  <span className="session-card-title">{session.title}</span>
+                  <span className="session-card-medium">
+                    <ToolIcon size={13} />
+                    <span>{session.runs_in}</span>
+                  </span>
+                </button>
 
-                  <div className={`wire-right${waitingForPeer ? ' dashed' : ''}`}>
-                    <span className="edge-label tabular">
-                      {edgeLabel(sent, received, session.active_grants, peers.length > 0)}
-                    </span>
-                  </div>
-
-                  <div className={`peer-node${waitingForPeer ? ' waiting' : ''}`}>
-                    <LaptopNodeIcon size={38} />
-                    {primaryPeer ? (
-                      <>
-                        <span className="node-name">
-                          {primaryPeer.display_name}
-                          {extraPeers}
-                        </span>
-                        <span className="node-sub">
-                          {primaryPeer.own_device && primaryPeer.device_name
-                            ? `${primaryPeer.device_name} · ${onlineLabel(primaryPeer.online)}`
-                            : onlineLabel(primaryPeer.online)}
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <span className="node-name">
-                          {session.active_grants > 0
-                            ? `${session.active_grants} ${session.active_grants === 1 ? 'person' : 'people'}`
-                            : 'Waiting to join'}
-                        </span>
-                        <span className="node-sub">
-                          {session.active_grants > 0 ? 'Connected' : 'Invite pending'}
-                        </span>
-                      </>
-                    )}
-                  </div>
+                <div className={`wire-right${waitingForPeer ? ' dashed' : ''}`}>
+                  <span className="edge-label tabular">
+                    {edgeLabel(sent, received, session.active_grants, peers.length > 0)}
+                  </span>
                 </div>
-              );
-            })}
-          </div>
+
+                <div className={`peer-node${waitingForPeer ? ' waiting' : ''}`}>
+                  <LaptopNodeIcon size={38} />
+                  <span className="peer-node-text">
+                    <span className="node-name" title={peerName}>{peerName}</span>
+                    <span className="node-sub" title={peerSub}>{peerSub}</span>
+                  </span>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </section>
 

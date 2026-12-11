@@ -316,12 +316,17 @@ async fn sessions_endpoints_batch_queries_without_n_plus_1(app: Application) {
         .assert_inertia()
         .component("Sessions")
         .has_count("sessions", 6)
-        .equals("sessions.5.device_name", "alice-desktop")
-        .equals("sessions.5.active_grants", 1)
-        .equals(
-            "sessions.5.pending_widening_request.kind",
-            "widen_answering_mode",
-        );
+        // The map orders rows by group, traffic, and recency (not creation order), so locate the
+        // desktop session by device instead of by index.
+        .satisfies("sessions", |sessions: Vec<serde_json::Value>| {
+            let desktop: Vec<_> = sessions
+                .iter()
+                .filter(|s| s["device_name"] == "alice-desktop")
+                .collect();
+            desktop.len() == 1
+                && desktop[0]["active_grants"] == 1
+                && desktop[0]["pending_widening_request"]["kind"] == "widen_answering_mode"
+        });
     let web_queries_for_six = count.load(Ordering::Relaxed);
     assert_eq!(
         web_queries_for_six, web_queries_for_one,
