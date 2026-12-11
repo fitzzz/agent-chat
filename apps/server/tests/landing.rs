@@ -220,6 +220,19 @@ async fn unknown_revoked_and_expired_links_are_404_with_the_same_headers(app: Ap
 }
 
 #[laravel::test]
+async fn install_manifest_returns_json_without_cookies(app: Application) {
+    app.get("/install/manifest")
+        .await
+        .assert_ok()
+        .assert_header("content-type", "application/json; charset=utf-8")
+        .assert_header("cache-control", "no-cache")
+        .assert_header("x-content-type-options", "nosniff")
+        .assert_header_missing("set-cookie")
+        .assert_see("\"contract_version\":1")
+        .assert_see("\"server_url\":\"https://chat.test\"");
+}
+
+#[laravel::test]
 async fn install_scripts_have_the_server_url_prefilled(app: Application) {
     for path in ["/install/unix", "/install.sh"] {
         app.get(path)
@@ -227,7 +240,10 @@ async fn install_scripts_have_the_server_url_prefilled(app: Application) {
             .assert_ok()
             .assert_see("SERVER=\"https://chat.test\"")
             .assert_see("CLI=\"agentchat\"")
-            .assert_see("setup --server \"$SERVER\"")
+            .assert_see("tar -tzf")
+            .assert_see("install.json")
+            .assert_see("update \"\\$@\"")
+            .assert_see("setup --server ${SERVER}")
             .assert_header("content-type", "text/x-shellscript; charset=utf-8");
     }
     app.get("/install.ps1")
@@ -235,6 +251,8 @@ async fn install_scripts_have_the_server_url_prefilled(app: Application) {
         .assert_ok()
         .assert_see("'https://chat.test'")
         .assert_see("PROCESSOR_ARCHITECTURE")
+        .assert_see("SHA256SUMS")
+        .assert_see("Get-FileHash")
         .assert_see("setup --server $Server");
 
     let cmds = app::http::support::install_commands("https://chat.test");
@@ -270,6 +288,7 @@ async fn piped_install_script_prints_setup_next_step_without_crashing(app: Appli
     );
     let mut child = Command::new("sh")
         .args(["-s", "--", "--server", "https://chat.test"])
+        .env("HOME", dir.path())
         .env("PATH", path_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
