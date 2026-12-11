@@ -93,8 +93,8 @@ func TestTrackerSitsAboveTheTerminals(t *testing.T) {
 		if hero < 0 || tracker < 0 || panes < 0 || bridge <= 0 {
 			t.Fatalf("%v: hero=%d tracker=%d panes=%d bridge=%d\n%s", sz, hero, tracker, panes, bridge, s)
 		}
-		if !(hero < tracker && tracker < panes && panes < bridge) {
-			t.Fatalf("%v: order must be hero, tracker, terminals, bracket: %d %d %d %d\n%s", sz, hero, tracker, panes, bridge, s)
+		if !(tracker < panes && panes < bridge && bridge < hero) {
+			t.Fatalf("%v: order must be tracker, terminals, bracket, hero: %d %d %d %d\n%s", sz, tracker, panes, bridge, hero, s)
 		}
 		for _, want := range []string{"1  Ask for a link", "2  Send it to a colleague", "Your agents talk"} {
 			if !strings.Contains(s, want) {
@@ -107,18 +107,20 @@ func TestTrackerSitsAboveTheTerminals(t *testing.T) {
 func TestPanesAreTerminalsWithTheRightNames(t *testing.T) {
 	for _, sz := range [][2]int{{120, 38}, {80, 24}} {
 		m := readyModel(t, sz[0], sz[1], options{})
+		at(m, demoReplyAt)
+		sEarly := screen(m)
+		if !strings.Contains(sEarly, "> Share this session on Agent") {
+			t.Errorf("%v: the prompt line should start with the > glyph:\n%s", sz, sEarly)
+		}
 		at(m, demoMsg3At+80)
 		s := screen(m)
 		if !strings.Contains(s, "● ● ●  Your agent") || !strings.Contains(s, "● ● ●  Colleague's agent") {
 			t.Fatalf("%v: each pane needs window dots and its title:\n%s", sz, s)
 		}
-		for _, banned := range []string{"Your session", "Colleague's session", "HOW IT WORKS", "flaky", "MCP"} {
+		for _, banned := range []string{"Your session", "Colleague's session", "HOW IT WORKS", "flaky"} {
 			if strings.Contains(s, banned) {
 				t.Errorf("%v: %q must not appear", sz, banned)
 			}
-		}
-		if !strings.Contains(s, "> Share this session on Agent") {
-			t.Errorf("%v: the prompt line should start with the > glyph:\n%s", sz, s)
 		}
 		if !strings.Contains(s, "● Got the spec.") || !strings.Contains(s, "● Great. Sharing") {
 			t.Errorf("%v: agent replies should start with the ● bullet:\n%s", sz, s)

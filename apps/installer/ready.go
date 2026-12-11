@@ -14,9 +14,9 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 // 6 · Ready
 //
-// Top to bottom: the headline, the Next step (the hero, with one badge), the
-// three-step tracker, and a looping two-terminal miniature of what happens
-// after you paste the prompt, joined by the line the messages travel on.
+// Top to bottom: the headline, the three-step tracker, the looping
+// two-terminal miniature joined by the line messages travel on, and the Next
+// step container below it.
 // ─────────────────────────────────────────────────────────────────────────────
 
 func (m *model) viewReady(cw, bodyH int) block {
@@ -31,20 +31,22 @@ func (m *model) viewReady(cw, bodyH int) block {
 
 	out := []string{center(m.viewHeadline(), W), ""}
 	next := m.viewNextStep(W, wide, compact)
-	m.copyRect = image.Rect(0, len(out), W, len(out)+len(next))
-	m.cards = []image.Rectangle{m.copyRect}
-	out = append(out, next...)
+	m.cards = nil
 
-	// Below the hero: a blank, the tracker, (a blank when there is room,)
-	// the two terminals with their title bars, and the bracket under them.
+	// Above Next step: the tracker, (a blank when there is room,) the two
+	// terminals with their title bars and header gap, and the bracket under
+	// them, followed by a blank line before the Next step box.
 	maxRows, air := 7, 0
 	if wide {
 		maxRows, air = 8, 1
 	}
-	rows := min(maxRows, bodyH-len(out)-2-air-3-1)
+	// Height budget: headline+blank (len(out)) + tracker (1) + air +
+	// demo box chrome (4: top border, title bar, header blank, bottom border) +
+	// bracket (1) + blank before Next step (1) + Next step (len(next)).
+	rows := min(maxRows, bodyH-len(out)-1-air-4-1-1-len(next))
 	switch {
 	case canDemo && rows >= 4:
-		out = append(out, "", center(m.viewTracker(demoScene(m.demoT).stage), W))
+		out = append(out, center(m.viewTracker(demoScene(m.demoT).stage), W))
 		for i := 0; i < air; i++ {
 			out = append(out, "")
 		}
@@ -53,9 +55,14 @@ func (m *model) viewReady(cw, bodyH int) block {
 			m.cards = append(m.cards, c.Add(image.Pt(0, len(out))))
 		}
 		out = append(out, demo...)
-	case bodyH-len(out) >= 2:
-		out = append(out, "", center(th.mute.Render(clip("Your agent replies with a link. Send it to a colleague.", W)), W))
+		out = append(out, "")
+	case bodyH-len(out)-len(next) >= 2:
+		out = append(out, center(th.mute.Render(clip("Your agent replies with a link. Send it to a colleague.", W)), W), "")
 	}
+
+	m.copyRect = image.Rect(0, len(out), W, len(out)+len(next))
+	m.cards = append(m.cards, m.copyRect)
+	out = append(out, next...)
 	return block{out, W}
 }
 
@@ -281,7 +288,7 @@ func demoScene(t int) scene {
 	case t >= demoReplyAt:
 		s.left = append(s.left, termLine{kind: lineAgent, text: demoShared})
 	case t >= demoSendAt:
-		s.left = append(s.left, termLine{kind: lineSpin, text: "Sharing…"})
+		s.left = append(s.left, termLine{kind: lineSpin, text: "Sharing via MCP…"})
 	}
 
 	// The colleague's agent, in the research workspace.
@@ -300,7 +307,7 @@ func demoScene(t int) scene {
 		s.right = append(s.right, termLine{kind: lineOK, text: demoConnected})
 		s.wire = 2
 	case t >= demoEnterAt:
-		s.right = append(s.right, termLine{kind: lineSpin, text: "Connecting…"})
+		s.right = append(s.right, termLine{kind: lineSpin, text: "Connecting via MCP…"})
 		s.wire = 1
 	}
 
@@ -471,6 +478,7 @@ func (m *model) termBox(title, place string, rows []string, w int, edge, accent 
 
 	out := []string{bs.Render("╭" + strings.Repeat("─", inner) + "╮")}
 	out = append(out, bs.Render("│")+padTo(head, inner)+bs.Render("│"))
+	out = append(out, bs.Render("│")+strings.Repeat(" ", inner)+bs.Render("│"))
 	for _, r := range rows {
 		out = append(out, bs.Render("│")+" "+padTo(r, inner-2)+" "+bs.Render("│"))
 	}
@@ -491,7 +499,7 @@ func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) 
 	th := m.th
 	const gap = 6
 	tw := (W - gap) / 2
-	H := rows + 3 // top edge, title bar, the screen, bottom edge
+	H := rows + 4 // top edge, title bar, header gap, the screen, bottom edge
 	sc := demoScene(m.demoT)
 
 	pop := math.Max(0, math.Min(1, m.termPop.pos))
@@ -532,7 +540,7 @@ func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) 
 
 	// Yours.
 	leftRows := m.termRows(sc.left, tw-4, rows, sc.fade, th.violet)
-	linkRow := len(leftRows) + 1 // the row of the newest line inside the box
+	linkRow := len(leftRows) + 2 // the row of the newest line inside the box
 	for len(leftRows) < rows {
 		leftRows = append(leftRows, "")
 	}
@@ -561,7 +569,7 @@ func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) 
 	}
 
 	// The line through the middle: ◆───◆, with a spark for each message.
-	mid := 2 + rows/2
+	mid := 3 + rows/2
 	if joined {
 		layers = append(layers, lipgloss.NewLayer(m.viewLink(rx-tw, sc, pk)).X(tw).Y(mid).Z(1))
 	}
@@ -570,7 +578,7 @@ func (m *model) viewDemo(W, rows int) (lines []string, cards []image.Rectangle) 
 	if sc.chip && !m.noMotion {
 		p := math.Max(0, math.Min(1, m.chip.pos))
 		x0, y0 := float64(lx+4), float64(linkRow)
-		x1, y1 := float64(rx+4), 2.0
+		x1, y1 := float64(rx+4), 3.0
 		x := x0 + (x1-x0)*p
 		y := y0 + (y1-y0)*p - math.Sin(math.Pi*p)
 		chip := lipgloss.NewStyle().Bold(true).Foreground(th.onAccent).Background(th.amber).Padding(0, 1).Render(demoLink)
