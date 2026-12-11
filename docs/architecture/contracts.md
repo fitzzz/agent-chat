@@ -1,5 +1,5 @@
 ---
-read_when: Proposing ICRs or updating Ring 0/1 contracts and schemas
+read_when: ICRs or Ring 0/1 contracts and schemas
 paths:
   - "contracts/**"
 checks:
@@ -14,7 +14,7 @@ During parallel WP-1..WP-6 execution, these crates are frozen on `main`:
 - **Ring 1 Ports & APIs:** `agentchat-platform-api`, `agentchat-connector-api`, `agentchat-ports`.
 - **Ring 2 Doubles & Tooling:** `agentchat-testkit`, `agentchat-xtask`.
 
-Generated schemas live in `contracts/{wire,ipc,server,view,connector}/` and `apps/server/resources/js/types/contracts.d.ts`, verified by `mise run contracts:check`.
+Generated schemas live in `contracts/{wire,ipc,server,view,connector}/` and `apps/server/resources/js/types/contracts.d.ts`, verified by `mise run contracts:check`. Immutable rolling-compatibility baseline snapshots live in `contracts/compat/v0.117/ipc/` and are checked direction-aware on every build by `mise run compat:check` (`tools/check-compat.mjs`, enforcing Invariant U3: zero `deny_unknown_fields`, additive-only `IPC_VERSION = 1` / `PROTOCOL_VERSION = 1`, no removed properties/enum values, no newly required fields).
 
 ## Applied ICRs
 
@@ -26,6 +26,7 @@ Generated schemas live in `contracts/{wire,ipc,server,view,connector}/` and `app
 - **MAP-V2-001 (additive):** `SessionPeerDto.session_runs_in: Option<String>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`): where the peer's paired session runs, for the Shared sessions map's **Their session** column. Web-only Inertia prop; old payloads deserialize unchanged.
 - **MAP-V3-001 (additive):** `SessionWebMetaDto.device_online: bool` (`#[serde(default)]`): whether the viewer's own device hosting the session is online, so the Shared sessions map groups its left column per own computer with an `ONLINE` / `OFFLINE` status. Loaded with one batched `devices::find_many` per page (zero N+1). Web-only Inertia prop; old payloads deserialize unchanged.
 - **MAP-V4-001 (additive):** `web::InactiveSessionDto` and `#[serde(default)] pub inactive_sessions: Vec<InactiveSessionDto>` on `DashboardPage` and `SessionsPage`: returns the viewer's stopped/closed shared sessions (`stopped_at IS NOT NULL`) with historical peer, device, traffic, and `stopped_at` metadata (batched in constant query count via `shares::inactive_session_peers`, zero N+1) for the collapsed-by-default **Inactive** section below the live Shared sessions map. Web-only Inertia prop; old payloads deserialize unchanged.
+- **[SELF-UPDATE-001](icr/SELF-UPDATE-001.md) (additive):** Single-source `agentchat_brand::{RELEASE_VERSION, SHIM_EPOCH, MIN_RECOMMENDED_SHIM_EPOCH, MIN_REQUIRED_SHIM_EPOCH}`; Ring-0 static `&'static str` guidance catalog (`crates/policy/src/guidance.rs`) + self-update confinement & global-flag hardening (`crates/policy/src/confine.rs`); additive `HelloParams.client_build`, `HelloResult.daemon_build`, `DaemonStatusResult.{daemon_version, boot_id, connected_shims}`, `GuidanceBundle`, `PrepareRestartResult`, `DaemonShutdown{Params,Result}`, `IpcMethod::{McpGuidance, DaemonPrepareRestart, DaemonShutdown}`, and `guidance`/`preamble_*` fields keeping `IPC_VERSION = 1`; plus server `InstallDiscoveryManifest` and `ReleaseManifest` DTOs.
 
 ## Filing an ICR
 

@@ -40,6 +40,13 @@ run = """cargo check --locked --target wasm32-unknown-unknown \
 description = "Verify committed JSON Schemas, TS contracts.d.ts, and ViewModel fixtures match Rust types"
 run = "cargo xtask contracts --check"
 
+[tasks."compat:check"]
+description = "Verify rolling backwards compatibility against frozen v0.117 IPC schemas, zero deny_unknown_fields, IPC/PROTOCOL v1, and version.txt"
+run = [
+  "node tools/check-compat.mjs --self-test",
+  "node tools/check-compat.mjs",
+]
+
 [tasks.lint]
 description = "Run clippy with -D warnings and disallowed OS/time/env types across workspace"
 run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
@@ -72,6 +79,7 @@ run = "if command -v cargo-deny >/dev/null 2>&1; then cargo deny --all-features 
 description = "THE single repository verification gate. Every PR and WP branch MUST pass."
 run = [
   "mise run docs:check",
+  "mise run compat:check",
   "mise run fmt:check",
   "mise run arch:check",
   "mise run arch:wasm",

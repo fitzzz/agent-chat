@@ -1,5 +1,5 @@
 ---
-read_when: Editing harness configs, MCP/hook setup, doctor checks, or schemas
+read_when: Harness configs, MCP/hook setup, reload ladder, doctor, or schemas
 paths:
   - "apps/cli/src/clients.rs"
   - "apps/installer/**"
@@ -10,7 +10,7 @@ checks: []
 
 Canonical living guide for reading, validating, and mutating third-party AI harness configurations, lifecycle hooks, and ACP/host descriptors in Agent Chat. Keep this document updated in the same commit as any change to `apps/cli/src/clients.rs`, `apps/cli/src/hookwire.rs`, `apps/mcp/`, `connectors/*`, or [connectors/upstream-schemas/README.md](../../connectors/upstream-schemas/README.md) (Law L12).
 
-See also [architecture.md](architecture.md) (Laws L1-L12), [boundaries.md](../architecture/boundaries.md) (Rules A1-A14), [connectors.md](../architecture/connectors.md), [connector-gotchas.md](../../.ai/rules/connector-gotchas.md), and [human-in-the-loop.md](../operations/human-in-the-loop.md) (`SEC-FUT-05`, `H-003`).
+See also [architecture.md](architecture.md) (Laws L1-L12), [self-update.md](self-update.md) (Invariants U1-U12, 3-tier session restart states), [boundaries.md](../architecture/boundaries.md) (Rules A1-A14), [connectors.md](../architecture/connectors.md), [connector-gotchas.md](../../.ai/rules/connector-gotchas.md), and [human-in-the-loop.md](../operations/human-in-the-loop.md) (`SEC-FUT-05`, `H-003`, `H-011`).
 
 ## 1. Prime Directive: Radical Honesty About Provenance & Version Sensitivity
 
@@ -56,6 +56,23 @@ Last host verification: **2026-12-11 (Linux x86_64, Omarchy)** (including live `
   1. Run `agy update && agentchat clients apply --enable agy --yes` (upgrades `agy` to `>= 1.5.27` and overwrites any stale/temporary overrides back to the canonical `agent-chat` entry). On Linux systems where `agy` is installed system-wide in `/usr/bin` (e.g. Arch/Omarchy package), bare `agy update` fails with `Error: directory /usr/bin is not fully accessible (readable: true, writable: false)`; update via the OS package manager (`yay -S "$(pacman -Qqo /usr/bin/agy)"`) or `sudo agy update` instead.
   2. In Paseo: **Settings -> Providers -> Antigravity -> Refresh** (confirm the updated `agy` version in **Diagnostic report**).
   3. When no agents are mid-turn, run `paseo daemon restart` (or **Settings -> Host -> Daemon -> Restart daemon**); Paseo reconnects clients automatically and restores Antigravity conversation history via ACP `session/load` when chats reopen.
+
+### 2.2 Per-Harness MCP Reload Ladder (After `agentchat update`)
+
+Under [self-update.md](self-update.md) (`U2`, `U7`), `agentchat update` NEVER kills or `exec`-replaces running `agentchat-mcp` children. Most upgrades (`restart_level = none`) take effect live via the restarted `agentchatd`. When a session is reported as `recommended` or `required` (or after `--apply-clients`), use the least-disruptive verified reload step for that harness:
+
+| Harness / Host | Reload Step to Spawn Fresh `agentchat-mcp` | Provenance |
+| --- | --- | --- |
+| **Antigravity (`agy`) standalone** | Open a fresh session or restart the `agy` process (editing `mcp_config.json` does not hot-reload eager tools into an active process). | `verified_live` (`1.5.24`, Linux) |
+| **Antigravity inside Paseo (`agy acp`)** | Wait until no agents are mid-turn, then run `paseo daemon restart` (or **Settings -> Host -> Daemon -> Restart daemon**); Paseo restores sessions via ACP `session/load`. | `verified_live` (`paseo 0.20.3`, Linux) |
+| **Claude Code (`claude`)** | Run `/mcp` inside the session and reconnect `agent-chat` (or restart the tab if `SHIM_EPOCH` changed startup flags). | `verified_docs` (`2.1.341`, live `/mcp` reconnect reload `unverified` across all OSes) |
+| **Codex (`codex` / `codex app-server`)** | Restart the Codex session; if shared `codex app-server` owns `agentchat-mcp`, restart the Codex app-server / TUI when idle. | `verified_binary` (`0.175.0`, live hot-reload `unverified`) |
+| **OpenCode (`opencode`)** | Restart the `opencode` TUI / `opencode serve` process so it spawns the updated `agentchat-mcp`. | `verified_docs` (`2.5.1`, live MCP hot-reload `unverified`) |
+| **Cursor (`cursor` / `cursor-agent`)** | Toggle `agent-chat` off/on in **Settings -> MCP** (IDE) or start a new `cursor-agent` session (CLI). | `unverified` (GUI IDE absent on host) |
+| **Zed (`zed` / `zeditor`)** | Restart the `agent-chat` context server in Zed's Assistant panel or restart Zed. | `unverified` (not installed on host) |
+| **Gemini CLI (`gemini`)** | Restart the `gemini` CLI session (or run `/mcp refresh` if supported by the installed release). | `unverified` (live reload not exercised) |
+
+Post-update drift checks in `agentchat update` run read-only `clients list --json` + `clients plan --json` (preserving opt-in `--claude-channel` whenever already configured) and mutate harness configs ONLY when `--apply-clients` is explicitly passed, piping `clients plan --json` byte-for-byte into `clients apply --plan-stdin --yes --json` (`U11`).
 
 ## 3. Safe Config Parsing & Mutation Rules (Mandatory Invariants)
 

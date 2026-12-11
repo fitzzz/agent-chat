@@ -1,5 +1,5 @@
 ---
-read_when: Checking locked human requirements and provenance rules
+read_when: Locked human requirements and provenance rules
 paths: []
 checks: []
 ---
@@ -66,6 +66,9 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
 31. **Auto-Close Shared Sessions on Local Session Exit & Collapsed Inactive Section Below the Map (`1a + b`) (Stated by Fitz, 2026-12-11):**
     - When a local agent session closes or exits, detect it deterministically, auto-close its share, and notify connected peers symmetrically.
     - Keep the main **Shared sessions** web map strictly for live active sessions and place closed/stopped sessions in a collapsed-by-default **Inactive** section below the map (automatically returning to the live map if re-shared or resumed).
+32. **Self-Update Governance, Rolling Backwards Compatibility & Live MCP Restart Continuity (Stated by Fitz, 2026-12-11):**
+    - Verbatim direction: *"this is a /autonomously-agent-repo so keep in mind we should maintain rules for the self-update system and assurances for backwards compatability, update processes, how existing older binaries handle it, how to restart mcp, etc etc."*
+    - Requested a 5-model creative council (`Fable 5.2 XHigh`, `Opus 5.5 XHigh`, `Astra 6.3 XHigh`, `Gemini 4 Carbon High`, `Gemini 4 Neon XHigh`), synthesis and ranking into `PLAN.md` by `Gemini 4 Neon XHigh`, parallel implementation by up to 3 `Gemini 4 Neon High` agents, adversarial review by `Fable 5.2 XHigh`, `Astra 6.3 XHigh`, and `Gemini 4 Carbon High`, and final fix pass by `Gemini 4 Neon XHigh`.
 
 ## Agent / Reviewer / Console Operational Decisions
 
@@ -78,6 +81,8 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
   - Unexpected peer device identity key changes pause traffic and prompt for safety-code confirmation (`SEC-FUT-03`).
   - Mode 2 side-helper subprocesses run zero-network and route pre-scanned model inference through the daemon broker (`SEC-FUT-04`).
   - Official public releases and signed connector step-down feeds use offline human-held signing keys (target 2 offline keys, 1-of-2) once public release begins; the private office pilot runs from local builds (`SEC-FUT-05`, `SEC-FUT-06`).
+
+- **Self-Update & Rolling Compatibility Governance Architecture (Agent Operational Decision — Council Synthesis, 2026-12-11 — NOT Fitz's low-level implementation mandate):** Adopted Invariants `U1-U12` ([self-update.md](../rules/self-update.md)), Path Traps `T-U1..T-U14` ([self-update-compat.md](../../.ai/rules/self-update-compat.md)), ICR [SELF-UPDATE-001](../architecture/icr/SELF-UPDATE-001.md) (keeping `IPC_VERSION = 1` and `PROTOCOL_VERSION = 1`), the automated direction-aware compatibility gate `tools/check-compat.mjs` (`mise run compat:check`, `C-006`) against immutable `contracts/compat/v0.117/ipc/`, human-authority gate `H-011` for breaking protocol bumps / forced session restarts / unattended auto-apply, and `tools/docs.mjs` basename + grouped path/check rendering to keep `AGENTS.md` well below its 8,000-byte cap. Keep the working council `PLAN.md` strictly outside Git under `~/.local/share/agent-work/`.
 
 ## Exploratory Ideas
 

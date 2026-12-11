@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Tool parameter struct for MCP `listen` tool — ZERO caller-session args (Law L9).",
+  "properties": {
+    "include_notes": {
+      "default": false,
+      "type": "boolean"
+    }
+  },
+  "title": "ListenParams",
+  "type": "object"
+}
