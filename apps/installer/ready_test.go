@@ -172,9 +172,10 @@ func TestDemoScriptIsTheRealWorkflow(t *testing.T) {
 	if demoScene(demoOpenAt).stage != 1 || demoScene(demoLinkedAt-1).stage != 1 {
 		t.Fatal("the tracker should light step 2 while the link is sent")
 	}
-	// Step 3: the two agents talk, alternating, with a packet for each.
+	// Step 3: colleague asks to share, then the two agents talk, alternating, with a packet for each.
 	s = demoScene(demoRest)
-	if !strings.Contains(text(s.right), "Sending the onboarding flow research summary and prototype files.") ||
+	if !strings.Contains(text(s.right), demoColleagueAsk) ||
+		!strings.Contains(text(s.right), "Sent summary and prototype files.") ||
 		!strings.Contains(text(s.left), "Got the spec. Checked the CRM repo: we can reuse the intake route and add co-owner signing.") ||
 		!strings.Contains(text(s.right), "Great. Sharing the edge-case notes and screen copy next.") {
 		t.Fatalf("step 3 script is wrong:\nleft:  %s\nright: %s", text(s.left), text(s.right))
@@ -206,18 +207,22 @@ func TestLinkIsPastedInOneFrameNeverTyped(t *testing.T) {
 	if after.right[0].flash != 1 {
 		t.Error("a paste should flash")
 	}
-	// No frame ever shows part of the link on the right.
+	// No frame ever shows part of the link on the right (the first user line is the pasted link).
 	for tt := 0; tt < demoLoop; tt++ {
-		for _, l := range demoScene(tt).right {
-			if l.kind == lineUser && l.text != "" && l.text != demoLink {
-				t.Fatalf("t=%d: a partial link %q was shown, so it looked typed", tt, l.text)
-			}
+		rs := demoScene(tt).right
+		if len(rs) > 0 && rs[0].kind == lineUser && rs[0].text != "" && rs[0].text != demoLink {
+			t.Fatalf("t=%d: a partial link %q was shown, so it looked typed", tt, rs[0].text)
 		}
 	}
-	// By contrast, your own ask really is typed, one character at a time.
+	// By contrast, both your ask and the colleague's follow-up prompt are typed char-by-char.
 	a, b := demoScene(demoTypeAt+demoTypeStep*5), demoScene(demoTypeAt+demoTypeStep*6)
 	if len(a.left[0].text) != 5 || len(b.left[0].text) != 6 {
 		t.Fatalf("the ask should type in: %q then %q", a.left[0].text, b.left[0].text)
+	}
+	ca := demoScene(demoColleagueTypeAt + demoColleagueTypeStep*5)
+	cb := demoScene(demoColleagueTypeAt + demoColleagueTypeStep*6)
+	if len(ca.right) < 3 || len(ca.right[2].text) != 5 || len(cb.right[2].text) != 6 {
+		t.Fatalf("the colleague's ask should type in: %+v then %+v", ca.right, cb.right)
 	}
 
 	// On screen, too: one frame it is not in the colleague's terminal, the
@@ -235,8 +240,8 @@ func TestLinkIsPastedInOneFrameNeverTyped(t *testing.T) {
 
 func TestDemoIsPacedForReading(t *testing.T) {
 	secs := float64(demoLoop) / fps
-	if secs < 18 || secs > 22 {
-		t.Fatalf("one loop takes %.1fs, want 18 to 22", secs)
+	if secs < 18 || secs > 25 {
+		t.Fatalf("one loop takes %.1fs, want 18 to 25", secs)
 	}
 	// Every message gets a generous pause before the next thing happens.
 	if gap := float64(demoMsg2At-demoMsg1At) / fps; gap < 2.5 {

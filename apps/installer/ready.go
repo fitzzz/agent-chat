@@ -210,28 +210,31 @@ func (m *model) viewTracker(stage int) string {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const (
-	demoAsk       = "Share this session on " + brandName + " and give me the link"
-	demoLink      = "agentchat.app/s/k7f2"
-	demoShared    = "Shared: " + demoLink
-	demoConnected = "Connected over " + brandName
-	demoYourRepo  = "crm-platform"
-	demoTheirRepo = "feature-research"
+	demoAsk          = "Share this session on " + brandName + " and give me the link"
+	demoLink         = "agentchat.app/s/k7f2"
+	demoShared       = "Shared: " + demoLink
+	demoConnected    = "Connected over " + brandName
+	demoColleagueAsk = "Share our onboarding flow research summary and designs."
+	demoYourRepo     = "crm-platform"
+	demoTheirRepo    = "feature-research"
 
-	demoTypeAt   = 50                                          // you start typing
-	demoTypeStep = 3                                           // frames per character
-	demoSendAt   = demoTypeAt + len(demoAsk)*demoTypeStep + 20 // you press enter
-	demoReplyAt  = demoSendAt + 60                             // your agent answers with the link
-	demoOpenAt   = demoReplyAt + 90                            // step 2: the colleague's terminal opens
-	demoChipAt   = demoOpenAt + 40                             // the link sets off towards it
-	demoPasteAt  = demoChipAt + 50                             // and lands: pasted in one chunk
-	demoEnterAt  = demoPasteAt + 40
-	demoLinkedAt = demoEnterAt + 70  // connected
-	demoMsg1At   = demoLinkedAt + 70 // step 3: the colleague's agent sends its research
-	demoMsg2At   = demoMsg1At + 170  // your agent answers
-	demoMsg3At   = demoMsg2At + 200  // and the colleague's agent follows up
-	demoFadeAt   = demoMsg3At + 200  // a long pause to read, then everything dims
-	demoLoop     = demoFadeAt + 40
-	demoHop      = 46 // frames a message takes to cross to the other terminal
+	demoTypeAt            = 45                                          // you start typing
+	demoTypeStep          = 3                                           // frames per character
+	demoSendAt            = demoTypeAt + len(demoAsk)*demoTypeStep + 18 // you press enter
+	demoReplyAt           = demoSendAt + 55                             // your agent answers with the link
+	demoOpenAt            = demoReplyAt + 80                            // step 2: the colleague's terminal opens
+	demoChipAt            = demoOpenAt + 35                             // the link sets off towards it
+	demoPasteAt           = demoChipAt + 45                             // and lands: pasted in one chunk
+	demoEnterAt           = demoPasteAt + 35
+	demoLinkedAt          = demoEnterAt + 60                                                       // connected
+	demoColleagueTypeAt   = demoLinkedAt + 35                                                      // colleague starts typing
+	demoColleagueTypeStep = 2                                                                      // frames per character
+	demoMsg1At            = demoColleagueTypeAt + len(demoColleagueAsk)*demoColleagueTypeStep + 18 // colleague's agent sends it across
+	demoMsg2At            = demoMsg1At + 160                                                       // your agent answers
+	demoMsg3At            = demoMsg2At + 190                                                       // and the colleague's agent follows up
+	demoFadeAt            = demoMsg3At + 190                                                       // a long pause to read, then everything dims
+	demoLoop              = demoFadeAt + 40
+	demoHop               = 46 // frames a message takes to cross to the other terminal
 )
 
 // demoTalk is the exchange between the two agents.
@@ -240,7 +243,7 @@ var demoTalk = [3]struct {
 	fromRight bool // spoken by the colleague's agent
 	text      string
 }{
-	{demoMsg1At, true, "Sending the onboarding flow research summary and prototype files."},
+	{demoMsg1At, true, "Sent summary and prototype files."},
 	{demoMsg2At, false, "Got the spec. Checked the CRM repo: we can reuse the intake route and add co-owner signing."},
 	{demoMsg3At, true, "Great. Sharing the edge-case notes and screen copy next."},
 }
@@ -309,6 +312,15 @@ func demoScene(t int) scene {
 	case t >= demoEnterAt:
 		s.right = append(s.right, termLine{kind: lineSpin, text: "Connecting via MCP…"})
 		s.wire = 1
+	}
+
+	// After connecting, the colleague asks their agent to share the research.
+	switch {
+	case t >= demoMsg1At:
+		s.right = append(s.right, termLine{kind: lineUser, text: demoColleagueAsk})
+	case t >= demoColleagueTypeAt:
+		typed := min(len(demoColleagueAsk), (t-demoColleagueTypeAt)/demoColleagueTypeStep)
+		s.right = append(s.right, termLine{kind: lineUser, text: demoColleagueAsk[:typed], cursor: true})
 	}
 
 	// The two agents talk. Each line shows where it is said, and a packet
