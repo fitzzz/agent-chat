@@ -23,3 +23,8 @@ Design and build as part of (or right alongside) the first real release:
 ### 3. Surface Opt-In "Workspace-Only Peer Reads" (`1b`) in Web Settings, Tray & Charm Installer *(Stated by Fitz, 2026-12-10)*
 - Daemon IPC (`account.set_read_scope`) and CLI (`agentchat settings workspace-only-reads on|off`) ship first with `1a` as default (`off`).
 - Next: wire the same opt-in toggle into the Web Settings page (`apps/server/resources/js/pages/Settings.tsx` + user settings sync), the Linux tray panel, and the Charm installer's Safety screen so users can toggle strict workspace-only reads from every settings surface.
+
+### 4. First-Class `agentchat uninstall` & Upgrade Migration Hygiene *(Stated by Fitz, 2026-12-11)*
+- Build an official cross-platform uninstaller (`agentchat uninstall`) following the full contract documented in `docs/architecture/platform.md` ("Uninstall & Clean Reset Contract") so nothing lingers across reinstalls or upgrades:
+  - Must strip harness configs via the hardened config engine (preserving symlinks and `0600` perms), stop/remove user services and URL handlers, remove binaries + state/config/data/runtime directories, **and** purge OS keyring credentials stored under `Brand::CURRENT.reverse_dns` (`service=dev.agentchat`, not `agent-chat`/`agentchat`).
+  - Must also handle legacy upgrade leftovers cleanly (e.g., migrating old `agentchat-update` scripts or stale units/configs from older versions).

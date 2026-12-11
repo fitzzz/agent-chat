@@ -140,8 +140,38 @@ SHA-256 before unpacking, refuse absolute or `..` archive paths, install only th
 `--from <dir>` installs prebuilt binaries without a download; `--server <url>` is passed through. The embedded unit
 and desktop texts are kept identical to `packaging/linux/*` by `TestInstallScriptUnitsMatchPackaging`. The checksum
 proves integrity, not authenticity: signed manifests remain `SEC-FUT-06`, and publishing the archives is `L-008`
-in [human-in-the-loop.md](../operations/human-in-the-loop.md). The server-hosted `/install.sh` template
-(`apps/server/resources/install/install.sh`) is unchanged.
+in [human-in-the-loop.md](../operations/human-in-the-loop.md). The server-hosted `/install/unix` script
+(`apps/server/resources/install/install.sh`) now uses the same verified archive + systemd + `agentchat-install` flow
+backed by `AGENTCHAT_RELEASES_URL` (Cloudflare R2 CDN); note that Laravel Cloud's nginx front proxy returns `403` on
+`.sh` paths (`/install.sh`), so `/install/unix` is the canonical public endpoint.
+
+### Uninstall & Clean Reset Contract
+
+When building `agentchat uninstall` (or wiping a test machine to a true first-run state), **every** surface below must
+be cleaned — missing the OS keyring causes a freshly installed `agentchatd` to silently resurrect the old device
+identity and skip sign-in:
+
+1. **Harness configs (first, while `agentchat` is still installed):** run
+   `agentchat clients apply --disable agy,claude,codex,opencode,cursor,zed,gemini --yes` so Agent Chat entries are
+   removed cleanly without breaking dotfile symlinks or `0600` permissions.
+2. **Background services & desktop integration (Linux):** stop and disable `agentchatd.service` and
+   `agentchat-tray.service`, remove `~/.config/systemd/user/agentchat*.service` and
+   `~/.local/share/applications/agentchat-url-handler.desktop`, and run `systemctl --user daemon-reload`.
+3. **OS keyring / SecretStore (CRITICAL):** secrets are stored under `Brand::CURRENT.reverse_dns` (`dev.agentchat` in
+   `brand.toml`), **not** `agent-chat` or `agentchat`. On Linux (`zbus-secret-service-keyring-store`), entries carry
+   Secret Service attribute `service=dev.agentchat` (keys: `agentchat/identity`, `agentchat/device-secret`,
+   `agentchat/clearance-key`, `agentchat/view-key`, device bearer token, hook proofs, own-computer confirmations).
+   Clear all entries matching `service=<Brand::CURRENT.reverse_dns>` (e.g., `secret-tool clear service dev.agentchat`
+   on Linux; equivalent Keychain / Windows Credential Manager service lookup on macOS/Windows).
+4. **Binaries:** remove `~/.local/bin/agentchat`, `agentchatd`, `agentchat-mcp`, `agentchat-tray`,
+   `agentchat-install`, and `agentchat-update`.
+5. **Local state, config, data, and runtime socket:** remove `~/.local/state/agent-chat`,
+   `~/.local/share/agent-chat`, `~/.config/agent-chat`, and `${XDG_RUNTIME_DIR}/agent-chat`.
+6. **Upgrade hygiene (existing users):** re-running `/install/unix` is intentionally non-destructive — it atomically
+   replaces the 5 binaries, rewrites `agentchat-update` and systemd unit files in place, restarts `agentchatd` and
+   `agentchat-tray`, and preserves the `service=dev.agentchat` keyring identity + idempotent harness configs. Any
+   long-lived agent session started prior to the upgrade keeps its existing in-memory `agentchat-mcp` child process
+   until that session restarts.
 
 ### Installer verification
 
