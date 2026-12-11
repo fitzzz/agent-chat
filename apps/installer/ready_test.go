@@ -66,7 +66,7 @@ func TestReadyLeadsWithTheHeadlineAndOneNextStep(t *testing.T) {
 		if strings.Contains(s, "Copy Prompt") || strings.Contains(s, "Copy prompt") {
 			t.Errorf("%v: fake Copy Prompt button should be replaced by Press c to copy:\n%s", sz, s)
 		}
-		if !strings.Contains(s, "one of your open agent sessions:") {
+		if !strings.Contains(s, "one of your agents:") {
 			t.Errorf("%v: the prompt instruction should end with a colon:\n%s", sz, s)
 		}
 		if badgeRow := row(s, nextStepLabel); badgeRow < 0 || !strings.Contains(lines[badgeRow], "╭") || !strings.Contains(lines[badgeRow], "╮") {
@@ -420,6 +420,35 @@ func TestDemoTerminalGutterAlignment(t *testing.T) {
 		if !found {
 			t.Fatalf("token %q not found in rendered rows: %q", tok, rows)
 		}
+	}
+}
+
+func TestReadyShowsGuideAndAlphabeticalInstalledHarnesses(t *testing.T) {
+	f := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.Clients = []fakeClient{
+			{ID: "codex", Name: "Codex", Detected: true, Configured: true},
+			{ID: "agy", Name: "Antigravity", Detected: true, Configured: true},
+			{ID: "claude", Name: "Claude Code", Detected: true, Configured: true},
+			{ID: "zed", Name: "Zed", Detected: false, Configured: false},
+		}
+	})
+	m := newTestModel(t, f.be, 120, 38, options{noMotion: true})
+	press(m, "enter", "enter", "enter", "enter")
+	finishApply(t, m)
+	press(m, "enter")
+	s := screen(m)
+	if !strings.Contains(s, "Copy and paste the message below to one of your agents:") {
+		t.Fatalf("missing updated guide text:\n%s", s)
+	}
+	want := "Installed on Antigravity, Claude Code, Codex"
+	noteRow := row(s, want)
+	boxRow := row(s, nextStepLabel)
+	if noteRow < 0 {
+		t.Fatalf("missing alphabetical installed list %q:\n%s", want, s)
+	}
+	if noteRow <= boxRow {
+		t.Fatalf("installed list (row %d) should sit below Next Step box (row %d):\n%s", noteRow, boxRow, s)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"sort"
 	"strings"
 
 	"charm.land/bubbles/v2/spinner"
@@ -34,6 +35,7 @@ func (m *model) viewReady(cw, bodyH int) block {
 		out = append(out, "")
 	}
 	next := m.viewNextStep(W, wide, compact)
+	installed := m.installedNote(W, compact)
 	m.cards = nil
 
 	// Above Next Step: the tracker, breathing room, and the two terminals with
@@ -45,8 +47,8 @@ func (m *model) viewReady(cw, bodyH int) block {
 	}
 	// Height budget: headline+blanks (len(out)) + tracker (1) + air +
 	// demo box chrome (4: top border, title bar, divider, bottom border) +
-	// afterGap + Next Step (len(next)).
-	rows := min(maxRows, bodyH-len(out)-1-air-4-afterGap-len(next))
+	// afterGap + Next Step (len(next)) + installed note (len(installed)).
+	rows := min(maxRows, bodyH-len(out)-1-air-4-afterGap-len(next)-len(installed))
 	switch {
 	case canDemo && rows >= 4:
 		out = append(out, center(m.viewTracker(demoScene(m.demoT).stage), W))
@@ -61,14 +63,44 @@ func (m *model) viewReady(cw, bodyH int) block {
 		for i := 0; i < afterGap; i++ {
 			out = append(out, "")
 		}
-	case bodyH-len(out)-len(next) >= 2:
+	case bodyH-len(out)-len(next)-len(installed) >= 2:
 		out = append(out, center(th.mute.Render(clip("Your agent replies with a link. Send it to a colleague.", W)), W), "")
 	}
 
 	m.copyRect = image.Rect(0, len(out), W, len(out)+len(next))
 	m.cards = append(m.cards, m.copyRect)
 	out = append(out, next...)
+	out = append(out, installed...)
 	return block{out, W}
+}
+
+// installedNote lists the harnesses connected on this PC in alphabetical order
+// in quiet grey text underneath the Next Step box.
+func (m *model) installedNote(W int, compact bool) []string {
+	var names []string
+	for _, c := range m.clients {
+		if m.baseline[c.ID] {
+			names = append(names, c.Name())
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Slice(names, func(i, j int) bool {
+		li, lj := strings.ToLower(names[i]), strings.ToLower(names[j])
+		if li != lj {
+			return li < lj
+		}
+		return names[i] < names[j]
+	})
+	var out []string
+	if !compact {
+		out = append(out, "")
+	}
+	for _, line := range wrap("Installed on "+strings.Join(names, ", "), W) {
+		out = append(out, center(m.th.mute.Render(line), W))
+	}
+	return out
 }
 
 // viewHeadline leads the page. As it arrives, one soft highlight sweeps
@@ -109,7 +141,7 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 	}
 	inner := W - 2 - padX*2
 
-	guide := th.body.Render("Copy and paste this into ") + th.strong.Render("one of your open agent sessions:")
+	guide := th.body.Render("Copy and paste the message below to ") + th.strong.Render("one of your agents:")
 
 	// Plain bold text for the top-border title (no gradient or pill background).
 	title := th.strong.Render(nextStepLabel)
