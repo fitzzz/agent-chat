@@ -239,7 +239,7 @@ impl Engine {
     }
 
     /// Removes any stale `HoldReason::NoAnswer` holds for `task` once a late `reply` succeeds.
-    pub(crate) async fn resolve_no_answer_holds_for_ticket(&self, task: &TaskId) {
+    pub(crate) async fn resolve_no_answer_holds_for_ticket(&self, task: &TaskId) -> usize {
         let stale: Vec<HoldId> = {
             let mut st = self.state();
             let ids: Vec<HoldId> = st
@@ -255,6 +255,7 @@ impl Engine {
             }
             ids
         };
+        let resolved = stale.len();
         for hold in stale {
             let _ = self.inner.store.hold_take(&hold).await;
             self.persist_hold_draft(&hold, None).await;
@@ -262,6 +263,7 @@ impl Engine {
             self.clear_hold_popup_token(&hold);
             self.inner.views.emit(&DomainEvent::HoldResolved { hold });
         }
+        resolved
     }
 
     /// Restores MAC-verified holds after a restart (tampered records are discarded).

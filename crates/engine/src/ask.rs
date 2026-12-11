@@ -937,7 +937,8 @@ impl Engine {
                     .await;
                 self.set_ticket_state(&ticket.task, TaskState::Completed, None);
                 self.remove_local_task_bridge(&ticket.task).await;
-                self.resolve_no_answer_holds_for_ticket(&ticket.task).await;
+                let resolved_no_answer_holds =
+                    self.resolve_no_answer_holds_for_ticket(&ticket.task).await;
                 if let Some(ep) = &ticket.endpoint {
                     self.cool_confined_turn(ep, &ticket.task).await;
                 }
@@ -954,10 +955,16 @@ impl Engine {
                 } else {
                     "You"
                 };
-                // Content-free counter for the Shared Sessions map (`mcp.reply` previously only
-                // recorded local activity and never reached the server).
+                // Content-free counter for the Shared Sessions map. If this late reply cleared a
+                // stale `HoldReason::NoAnswer` hold, record `OwnerApproved` so the web portal's
+                // `NEEDS YOU` counter clears alongside incrementing `received`.
+                let activity_kind = if resolved_no_answer_holds > 0 {
+                    agentchat_server_contract::ActivityEventKind::OwnerApproved
+                } else {
+                    agentchat_server_contract::ActivityEventKind::RequestReceived
+                };
                 self.record_activity(
-                    agentchat_server_contract::ActivityEventKind::RequestReceived,
+                    activity_kind,
                     format!("{who} answered {peer_display} on {session_title}"),
                     None,
                     redactions,

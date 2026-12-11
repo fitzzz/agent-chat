@@ -114,46 +114,37 @@ pub struct SessionActivityCounts {
 }
 
 #[derive(Debug, db::FromRow)]
-struct SessionActivityCountRow {
+struct SessionActivityEventRow {
     shared_session_id: i64,
     kind: String,
-    cnt: i64,
 }
 
-fn accumulate_counts(rows: &[SessionActivityCountRow]) -> HashMap<i64, SessionActivityCounts> {
-    let mut held_by_session: HashMap<i64, u32> = HashMap::new();
-    let mut resolved_by_session: HashMap<i64, u32> = HashMap::new();
+/// Folds chronologically ordered activity events per session into answered and open-hold counts.
+///
+/// A `request_received` arriving while a hold is open (sent by pre-fix daemons whose late
+/// `mcp.reply` cleared a `HoldReason::NoAnswer` hold locally without posting `owner_approved`)
+/// clears one open hold, while normal `request_received` events before a later hold never reduce
+/// the later hold.
+fn accumulate_counts(rows: &[SessionActivityEventRow]) -> HashMap<i64, SessionActivityCounts> {
     let mut out: HashMap<i64, SessionActivityCounts> = HashMap::new();
     for row in rows {
         let entry = out.entry(row.shared_session_id).or_default();
-        let count = u32::try_from(row.cnt).unwrap_or(u32::MAX);
         match row.kind.as_str() {
             "auto_answered" => {
-                entry.answered = entry.answered.saturating_add(count);
+                entry.answered = entry.answered.saturating_add(1);
             }
             "owner_approved" => {
-                entry.answered = entry.answered.saturating_add(count);
-                let r = resolved_by_session
-                    .entry(row.shared_session_id)
-                    .or_default();
-                *r = r.saturating_add(count);
+                entry.answered = entry.answered.saturating_add(1);
+                entry.needs_you = entry.needs_you.saturating_sub(1);
             }
-            "owner_declined" => {
-                let r = resolved_by_session
-                    .entry(row.shared_session_id)
-                    .or_default();
-                *r = r.saturating_add(count);
+            "owner_declined" | "request_received" => {
+                entry.needs_you = entry.needs_you.saturating_sub(1);
             }
             "held_for_owner" => {
-                let h = held_by_session.entry(row.shared_session_id).or_default();
-                *h = h.saturating_add(count);
+                entry.needs_you = entry.needs_you.saturating_add(1);
             }
             _ => {}
         }
-    }
-    for (sid, held) in held_by_session {
-        let resolved = resolved_by_session.get(&sid).copied().unwrap_or(0);
-        out.entry(sid).or_default().needs_you = held.saturating_sub(resolved);
     }
     out
 }
@@ -166,11 +157,12 @@ pub async fn counts_for_sessions(
         return Ok(HashMap::new());
     }
     let rows = db::query!(
-        "SELECT shared_session_id, kind, COUNT(*) AS cnt FROM activity \
+        "SELECT shared_session_id, kind FROM activity \
          WHERE shared_session_id IN ({...session_ids}) \
-         GROUP BY shared_session_id, kind"
+           AND kind IN ('auto_answered', 'owner_approved', 'owner_declined', 'held_for_owner', 'request_received') \
+         ORDER BY shared_session_id ASC, at ASC, id ASC"
     )
-    .select_as::<SessionActivityCountRow>()
+    .select_as::<SessionActivityEventRow>()
     .await?;
     Ok(accumulate_counts(&rows))
 }
@@ -314,40 +306,42 @@ mod tests {
         assert!(!is_outcome_token(&"a".repeat(33)));
     }
 
+    fn event_row(shared_session_id: i64, kind: &str) -> SessionActivityEventRow {
+        SessionActivityEventRow {
+            shared_session_id,
+            kind: kind.to_string(),
+        }
+    }
+
     #[test]
-    fn needs_you_clears_once_holds_are_approved_or_declined() {
+    fn needs_you_clears_once_holds_are_approved_declined_or_answered_later() {
         let rows = vec![
-            SessionActivityCountRow {
-                shared_session_id: 1,
-                kind: "held_for_owner".to_string(),
-                cnt: 2,
-            },
-            SessionActivityCountRow {
-                shared_session_id: 1,
-                kind: "owner_approved".to_string(),
-                cnt: 2,
-            },
-            SessionActivityCountRow {
-                shared_session_id: 2,
-                kind: "held_for_owner".to_string(),
-                cnt: 3,
-            },
-            SessionActivityCountRow {
-                shared_session_id: 2,
-                kind: "owner_approved".to_string(),
-                cnt: 1,
-            },
-            SessionActivityCountRow {
-                shared_session_id: 2,
-                kind: "owner_declined".to_string(),
-                cnt: 1,
-            },
+            // Session 1: 2 holds cleared by 2 owner_approved
+            event_row(1, "held_for_owner"),
+            event_row(1, "held_for_owner"),
+            event_row(1, "owner_approved"),
+            event_row(1, "owner_approved"),
+            // Session 2: 3 holds, 1 approved + 1 declined -> 1 still needs_you
+            event_row(2, "held_for_owner"),
+            event_row(2, "held_for_owner"),
+            event_row(2, "held_for_owner"),
+            event_row(2, "owner_approved"),
+            event_row(2, "owner_declined"),
+            // Session 3: late mcp.reply (`request_received`) AFTER a NoAnswer hold clears it
+            event_row(3, "held_for_owner"),
+            event_row(3, "request_received"),
+            // Session 4: earlier normal `request_received` must NOT clear a later real hold
+            event_row(4, "request_received"),
+            event_row(4, "request_received"),
+            event_row(4, "held_for_owner"),
         ];
         let counts = accumulate_counts(&rows);
         assert_eq!(counts[&1].answered, 2);
         assert_eq!(counts[&1].needs_you, 0);
         assert_eq!(counts[&2].answered, 1);
         assert_eq!(counts[&2].needs_you, 1);
+        assert_eq!(counts[&3].needs_you, 0);
+        assert_eq!(counts[&4].needs_you, 1);
     }
 
     fn traffic(shared_session_id: i64, device_id: i64, kind: &str, cnt: i64) -> TrafficRow {
