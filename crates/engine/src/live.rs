@@ -45,7 +45,7 @@ use agentchat_protocol::{
 use agentchat_server_contract::{
     UpdateAccountActionPolicyRequest, UpdateSessionActionPolicyRequest,
 };
-use agentchat_viewmodel::{ActionRequestView, ActiveTurnBanner, ApprovalCard, DomainEvent};
+use agentchat_viewmodel::{ActionRequestView, ActiveTurnBanner, ApprovalCard, DomainEvent, RiskChip};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -68,6 +68,9 @@ const HOOK_PROOFS_AAD: &[u8] = b"agentchat/v1/hook-proofs";
 /// Encrypted `SecretStore` key persisting active confined turns across restarts.
 pub const CONFINED_TURNS_SECRET_KEY: &str = "agentchat/confined-turns";
 const CONFINED_TURNS_AAD: &[u8] = b"agentchat/v1/confined-turns";
+/// Encrypted `SecretStore` key persisting parked action-escalation holds across restarts (ES-33).
+pub const ACTION_HOLDS_SECRET_KEY: &str = "agentchat/action-holds";
+const ACTION_HOLDS_AAD: &[u8] = b"agentchat/v1/action-holds";
 /// Hook reason when a parked action escalation timed out (Wait-or-Park).
 pub const ACTION_WAIT_REASON: &str = "Waiting for owner approval in Agent Chat; do not retry until resumed. Do not call `reply` yet; the ticket stays open until resumed.";
 /// Hook reason when the owner declined an action.
@@ -106,8 +109,10 @@ pub struct ConfinedTurn {
     /// `NoAnswer` shadow-hold deadline while `Answering` (renewed by `PreToolUse` heartbeats).
     pub shadow_deadline: Timestamp,
     pub marker_expires_at: Timestamp,
-    /// One-shot owner allowances (`Allow once`) not yet consumed.
-    pub allow_once: u32,
+    /// Action-bound one-shot owner allowances (`Allow once`) not yet consumed (ES-32): each entry
+    /// is the canonical SHA-256 digest of the exact `(tool_name, tool_input)` approved by the owner.
+    #[serde(default)]
+    pub allow_once_digests: Vec<[u8; 32]>,
     /// The Stop hook already asked the agent once to reply before finishing.
     pub stop_nudged: bool,
     /// Origin proof for this turn's request (re-evaluated downgrade-only in `PreToolUse`).
@@ -125,9 +130,57 @@ pub struct ActionHold {
     pub ticket: TaskId,
     pub session: Option<SharedSessionId>,
     pub card: ApprovalCard,
+    /// Canonical SHA-256 digest of the exact `(tool_name, tool_input)` the owner is reviewing (ES-32).
+    pub action_digest: [u8; 32],
+    /// Daemon-generated 6-digit confirm code required for CLI TTY decisions (ES-43).
+    pub confirm_code: String,
     pub waiter: Option<oneshot::Sender<OwnerDecision>>,
     /// The hook stopped waiting; a later Allow wakes the agent with `ActionApproved`.
     pub parked: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedActionHold {
+    endpoint: EndpointId,
+    ticket: TaskId,
+    session: Option<SharedSessionId>,
+    card: ApprovalCard,
+    action_digest: [u8; 32],
+    confirm_code: String,
+}
+
+fn canonicalize_json(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_json(v));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Deterministic SHA-256 digest binding a parked `Allow once` decision to the exact normalized
+/// tool name and full canonical JSON input (ES-32).
+pub(crate) fn compute_action_digest(tool_name: &str, tool_input: &Value) -> [u8; 32] {
+    let normalized_name = tool_name.trim().to_ascii_lowercase();
+    let canonical_input = canonicalize_json(tool_input);
+    let payload = json!({
+        "tool": normalized_name,
+        "input": canonical_input,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let mut material = Vec::with_capacity(32 + bytes.len());
+    material.extend_from_slice(b"agentchat/v1/action-digest\0");
+    material.extend_from_slice(&bytes);
+    agentchat_crypto::audit_chain_next(&[0u8; 32], &material)
 }
 
 /// On-disk confine marker (`0600`), read by `agentchat hook` only when the daemon is down.
@@ -367,11 +420,25 @@ impl Engine {
     /// Records a proof-of-hook heartbeat for `endpoint` from a kernel-attested IPC `peer_pid`,
     /// anchoring it to the live harness process `(pid, started_at_ms)` and persisting it
     /// encrypted in `SecretStore` whenever the anchor is new or changed.
+    ///
+    /// When `require_process_anchor` is true (all production IPC hook events, ES-56), an empty or
+    /// wrapper-only process ancestry never advertises `GuardStatus::Enforced`.
     pub async fn record_hook_heartbeat_for_peer(
         &self,
         endpoint: &EndpointId,
         harness: &str,
         peer_pid: Option<Pid>,
+    ) {
+        self.record_hook_heartbeat_for_peer_inner(endpoint, harness, peer_pid, true)
+            .await;
+    }
+
+    pub(crate) async fn record_hook_heartbeat_for_peer_inner(
+        &self,
+        endpoint: &EndpointId,
+        harness: &str,
+        peer_pid: Option<Pid>,
+        require_process_anchor: bool,
     ) {
         let Some(kind) = HarnessKind::parse(harness) else {
             return;
@@ -379,7 +446,7 @@ impl Engine {
         let process = peer_pid.and_then(|pid| {
             resolve_hook_process(self.inner.platform.processes.as_ref(), pid, kind)
         });
-        self.record_hook_heartbeat_with_process(endpoint, kind, process)
+        self.record_hook_heartbeat_with_process(endpoint, kind, process, require_process_anchor)
             .await;
     }
 
@@ -390,6 +457,7 @@ impl Engine {
         endpoint: &EndpointId,
         harness: HarnessKind,
         process: Option<ProcessRef>,
+        require_process_anchor: bool,
     ) {
         let now = self.now();
         let should_persist = {
@@ -402,6 +470,11 @@ impl Engine {
                         .filter(|p| self.process_is_live(*p))
                 })
             });
+            if require_process_anchor && resolved.is_none() {
+                // Fail closed (ES-56): production hook events without a verified live harness
+                // process anchor must never advertise `GuardStatus::Enforced`.
+                return;
+            }
             let changed = match st.hooks.get(endpoint) {
                 Some(prev) => prev.harness != harness || prev.process != resolved,
                 None => true,
@@ -569,6 +642,27 @@ impl Engine {
             .unwrap_or_else(|| self.account_action_policy())
     }
 
+    /// Returns `true` when changing `session.action_policy` to `next_policy` widens either
+    /// `RequestAction` authorization OR live `Ask` workspace-action capability (for example,
+    /// removing an explicit `Some(AskBeforeActions)` clamp when the account default is OFF).
+    pub(crate) fn is_session_action_policy_widening(
+        &self,
+        session: &SharedSessionRecord,
+        next_policy: Option<ActionPolicy>,
+    ) -> bool {
+        let before_policy = self.effective_action_policy(session);
+        let after_policy = next_policy.unwrap_or_else(|| self.account_action_policy());
+        if after_policy > before_policy {
+            return true;
+        }
+        let before_cap = self.live_ask_capability(session);
+        let mut simulated = session.clone();
+        simulated.action_policy = next_policy;
+        let after_cap = self.live_ask_capability(&simulated);
+        before_cap == ConfineCapability::ReadOnly
+            && after_cap == ConfineCapability::WorkspaceActions
+    }
+
     /// Confinement capability for an automatic live `Ask` turn (`Route::AutoLiveReadOnly`).
     ///
     /// By default, peer-turn workspace tool permissions are delegated to the host harness
@@ -681,7 +775,7 @@ impl Engine {
             st.turns.values().cloned().collect()
         };
         for turn in &active_turns {
-            self.write_marker(turn).await;
+            let _ = self.write_marker(turn).await;
         }
         self.bump();
         Ok(restrict_reads_to_workspace)
@@ -689,8 +783,11 @@ impl Engine {
 
     pub(crate) async fn verify_presence(&self, reason: &str) -> Result<(), EngineError> {
         let presence = &self.inner.platform.presence;
+        // Fail closed for standing widenings (ES-55): unavailable presence never silently succeeds.
         if !presence.available().await {
-            return Ok(());
+            return Err(EngineError::Forbidden(
+                "user presence verification is unavailable on this device".to_string(),
+            ));
         }
         match presence.verify(reason).await {
             Ok(proof) if proof.verified => Ok(()),
@@ -708,6 +805,21 @@ impl Engine {
         allow_own_computer_actions: bool,
         origin: ChangeOrigin,
     ) -> Result<bool, EngineError> {
+        self.set_account_action_policy_inner(
+            caller,
+            allow_own_computer_actions,
+            origin,
+            origin == ChangeOrigin::Local,
+        )
+        .await
+    }
+
+    pub(crate) async fn validate_account_action_policy(
+        &self,
+        caller: &Caller,
+        allow_own_computer_actions: bool,
+        origin: ChangeOrigin,
+    ) -> Result<(), EngineError> {
         if matches!(caller.kind, ClientKind::McpShim | ClientKind::Hook) {
             return Err(EngineError::Forbidden(
                 "agents can never change action policies".to_string(),
@@ -729,6 +841,27 @@ impl Engine {
             self.verify_presence("Allow your other computers to make changes without asking")
                 .await?;
         }
+        Ok(())
+    }
+
+    pub(crate) async fn set_account_action_policy_inner(
+        &self,
+        caller: &Caller,
+        allow_own_computer_actions: bool,
+        origin: ChangeOrigin,
+        sync_to_server: bool,
+    ) -> Result<bool, EngineError> {
+        self.validate_account_action_policy(caller, allow_own_computer_actions, origin)
+            .await?;
+        self.apply_account_action_policy_local(allow_own_computer_actions, sync_to_server)
+            .await
+    }
+
+    pub(crate) async fn apply_account_action_policy_local(
+        &self,
+        allow_own_computer_actions: bool,
+        sync_to_server: bool,
+    ) -> Result<bool, EngineError> {
         self.inner
             .store
             .put_local_setting(
@@ -759,9 +892,11 @@ impl Engine {
                             .iter()
                             .find(|s| &s.id == sid)
                             .is_some_and(|s| s.action_policy.is_none())
-                        && turn.capability != ConfineCapability::ReadOnly
+                        && (turn.capability != ConfineCapability::ReadOnly
+                            || !turn.allow_once_digests.is_empty())
                     {
                         turn.capability = ConfineCapability::ReadOnly;
+                        turn.allow_once_digests.clear();
                         changed.push(turn.clone());
                     }
                 }
@@ -769,7 +904,7 @@ impl Engine {
             };
             if !downgraded.is_empty() {
                 for turn in &downgraded {
-                    self.write_marker(turn).await;
+                    let _ = self.write_marker(turn).await;
                 }
                 self.persist_confined_turns().await;
             }
@@ -779,7 +914,7 @@ impl Engine {
             .emit(&DomainEvent::AccountActionPolicyChanged {
                 allow_own_computer_actions,
             });
-        if origin == ChangeOrigin::Local {
+        if sync_to_server {
             match self
                 .inner
                 .directory
@@ -808,6 +943,26 @@ impl Engine {
         policy: Option<ActionPolicy>,
         origin: ChangeOrigin,
     ) -> Result<ActionPolicy, EngineError> {
+        let (_, after, widening) = self
+            .validate_session_action_policy(caller, session_id, policy, origin)
+            .await?;
+        self.apply_session_action_policy_local(
+            session_id,
+            policy,
+            after,
+            widening,
+            origin == ChangeOrigin::Local,
+        )
+        .await
+    }
+
+    pub(crate) async fn validate_session_action_policy(
+        &self,
+        caller: &Caller,
+        session_id: &SharedSessionId,
+        policy: Option<ActionPolicy>,
+        origin: ChangeOrigin,
+    ) -> Result<(SharedSessionRecord, ActionPolicy, bool), EngineError> {
         if matches!(caller.kind, ClientKind::McpShim | ClientKind::Hook) {
             return Err(EngineError::Forbidden(
                 "agents can never change action policies".to_string(),
@@ -819,9 +974,8 @@ impl Engine {
                 "session is no longer shared".to_string(),
             ));
         }
-        let before = self.effective_action_policy(&session);
         let after = policy.unwrap_or_else(|| self.account_action_policy());
-        let widening = after > before;
+        let widening = self.is_session_action_policy_widening(&session, policy);
         if widening {
             if origin == ChangeOrigin::Web {
                 return Err(EngineError::Forbidden(
@@ -845,11 +999,22 @@ impl Engine {
             self.verify_presence("Let teammates' agents make changes in this session")
                 .await?;
         }
+        Ok((session, after, widening))
+    }
+
+    pub(crate) async fn apply_session_action_policy_local(
+        &self,
+        session_id: &SharedSessionId,
+        policy: Option<ActionPolicy>,
+        after: ActionPolicy,
+        widening: bool,
+        sync_to_server: bool,
+    ) -> Result<ActionPolicy, EngineError> {
         self.inner
             .store
             .set_session_action_policy(session_id, policy)
             .await?;
-        if origin == ChangeOrigin::Local {
+        if sync_to_server {
             match self
                 .inner
                 .directory
@@ -874,10 +1039,13 @@ impl Engine {
                 let mut changed = Vec::new();
                 for turn in st.turns.values_mut() {
                     if turn.session.as_ref() == Some(session_id)
-                        && after == ActionPolicy::AskBeforeActions
-                        && turn.capability != ConfineCapability::ReadOnly
+                        && (after == ActionPolicy::AskBeforeActions
+                            || policy == Some(ActionPolicy::AskBeforeActions))
+                        && (turn.capability != ConfineCapability::ReadOnly
+                            || !turn.allow_once_digests.is_empty())
                     {
                         turn.capability = ConfineCapability::ReadOnly;
+                        turn.allow_once_digests.clear();
                         changed.push(turn.clone());
                     }
                 }
@@ -885,7 +1053,7 @@ impl Engine {
             };
             if !downgraded.is_empty() {
                 for turn in &downgraded {
-                    self.write_marker(turn).await;
+                    let _ = self.write_marker(turn).await;
                 }
                 self.persist_confined_turns().await;
             }
@@ -906,16 +1074,22 @@ impl Engine {
         budget.clamp(1, max.max(1))
     }
 
-    /// Records one request on `thread` (either direction) and returns the turns remaining.
-    pub(crate) fn note_thread_request(
+    /// Atomically checks whether `thread` still has remaining budget and reserves one turn
+    /// BEFORE transmission (ES-09). Returns `Some(inserted_budget)` on success, or `None` if the
+    /// thread budget is already exhausted.
+    pub(crate) fn try_reserve_thread_turn(
         &self,
         thread: &ThreadId,
         budget: Option<u16>,
-    ) -> Option<u16> {
+    ) -> Option<bool> {
         let budget = budget.map(|b| self.clamp_turn_budget(b));
         let mut st = self.state();
-        if let Some(b) = budget {
-            st.thread_budgets.entry(thread.clone()).or_insert(b);
+        let effective_budget = st.thread_budgets.get(thread).copied().or(budget);
+        let used_now = st.thread_turns_used.get(thread).copied().unwrap_or(0);
+        if let Some(b) = effective_budget
+            && used_now >= b
+        {
+            return None;
         }
         while st.thread_turns_used.len() >= MAX_TRACKED_THREADS
             && !st.thread_turns_used.contains_key(thread)
@@ -926,12 +1100,83 @@ impl Engine {
             st.thread_turns_used.remove(&oldest);
             st.thread_budgets.remove(&oldest);
         }
+        let inserted_budget = if let Some(b) = budget
+            && !st.thread_budgets.contains_key(thread)
+        {
+            st.thread_budgets.insert(thread.clone(), b);
+            true
+        } else {
+            false
+        };
         let used = st.thread_turns_used.entry(thread.clone()).or_insert(0);
         *used = used.saturating_add(1);
-        let used = *used;
-        st.thread_budgets
-            .get(thread)
-            .map(|b| b.saturating_sub(used))
+        Some(inserted_budget)
+    }
+
+    /// Rolls back a turn reservation made by `try_reserve_thread_turn` when sending fails or is
+    /// blocked/held before transmission (ES-09).
+    pub(crate) fn rollback_thread_turn(&self, thread: &ThreadId, inserted_budget: bool) {
+        let mut st = self.state();
+        if let Some(used) = st.thread_turns_used.get_mut(thread) {
+            *used = used.saturating_sub(1);
+            if *used == 0 {
+                st.thread_turns_used.remove(thread);
+                if inserted_budget {
+                    st.thread_budgets.remove(thread);
+                }
+            }
+        }
+    }
+
+    /// `true` iff `endpoint` currently has an active tainted lease, confined live turn, or
+    /// in-flight live-turn reservation (ES-34).
+    pub(crate) fn endpoint_has_active_live_turn(&self, endpoint: &EndpointId) -> bool {
+        let now = self.now();
+        let st = self.state();
+        let has_lease = st
+            .leases
+            .get(endpoint)
+            .is_some_and(|l| l.expires_at > now && l.turns_left > 0);
+        has_lease
+            || st.turns.contains_key(endpoint)
+            || st.live_turn_reservations.contains_key(endpoint)
+    }
+
+    /// Records one request on `thread` (either direction) and returns the turns remaining.
+    pub(crate) fn note_thread_request(
+        &self,
+        thread: &ThreadId,
+        budget: Option<u16>,
+    ) -> Option<u16> {
+        let budget = budget.map(|b| self.clamp_turn_budget(b));
+        let remaining = {
+            let mut st = self.state();
+            if let Some(b) = budget {
+                st.thread_budgets.entry(thread.clone()).or_insert(b);
+            }
+            while st.thread_turns_used.len() >= MAX_TRACKED_THREADS
+                && !st.thread_turns_used.contains_key(thread)
+            {
+                let Some(oldest) = st.thread_turns_used.keys().next().cloned() else {
+                    break;
+                };
+                st.thread_turns_used.remove(&oldest);
+                st.thread_budgets.remove(&oldest);
+            }
+            let used = st.thread_turns_used.entry(thread.clone()).or_insert(0);
+            *used = used.saturating_add(1);
+            let used = *used;
+            st.thread_budgets
+                .get(thread)
+                .map(|b| b.saturating_sub(used))
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let engine = self.clone();
+            self.inner.tasks.spawn(async move {
+                engine.persist_rate_state().await;
+            });
+        }
+        remaining
     }
 
     /// Turns remaining on `thread`'s budget (None when no budget applies).
@@ -989,9 +1234,11 @@ impl Engine {
             .join(format!("{}.json", crate::rng::to_hex(&digest)))
     }
 
-    pub(crate) async fn write_marker(&self, turn: &ConfinedTurn) {
+    pub(crate) async fn write_marker(&self, turn: &ConfinedTurn) -> Result<(), EngineError> {
         let Some(writer) = self.inner.cfg.write_private_file.clone() else {
-            return;
+            return Err(EngineError::Unavailable(
+                "private confine marker writer is unavailable".to_string(),
+            ));
         };
         let endpoint = self
             .inner
@@ -1017,13 +1264,13 @@ impl Engine {
             ticket: turn.ticket.clone(),
             expires_at: turn.marker_expires_at,
         };
-        let Ok(bytes) = serde_json::to_vec(&marker) else {
-            return;
-        };
+        let bytes = serde_json::to_vec(&marker)
+            .map_err(|e| EngineError::Internal(format!("encode confine marker: {e}")))?;
         let path = self.marker_path(&turn.endpoint);
-        if let Err(err) = writer(&path, &bytes) {
+        writer(&path, &bytes).map_err(|err| {
             tracing::warn!(target: "agentchat::live", %err, "could not write confine marker");
-        }
+            EngineError::Unavailable(format!("could not write confine marker: {err}"))
+        })
     }
 
     fn remove_marker(&self, endpoint: &EndpointId) {
@@ -1034,24 +1281,70 @@ impl Engine {
         u64::from(self.limits().wake_grace_s).saturating_mul(2)
     }
 
+    /// Persists active confined turns encrypted in `SecretStore`, propagating storage errors so
+    /// admission fails closed (ES-30).
+    pub(crate) async fn persist_confined_turns_strict(&self) -> Result<(), EngineError> {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot: BTreeMap<EndpointId, ConfinedTurn> = self.state().turns.clone();
+        self.put_encrypted_secret(CONFINED_TURNS_SECRET_KEY, CONFINED_TURNS_AAD, &snapshot)
+            .await
+    }
+
     /// Persists active confined turns encrypted in `SecretStore` so a daemon restart mid-turn
     /// keeps confinement enforced when `agentchat hook` reconnects and cleanly manages the
     /// `0600` on-disk marker.
     pub(crate) async fn persist_confined_turns(&self) {
-        let _guard = self.inner.secrets_lock.lock().await;
-        let snapshot: BTreeMap<EndpointId, ConfinedTurn> = self.state().turns.clone();
-        if let Err(err) = self
-            .put_encrypted_secret(CONFINED_TURNS_SECRET_KEY, CONFINED_TURNS_AAD, &snapshot)
-            .await
-        {
+        if let Err(err) = self.persist_confined_turns_strict().await {
             tracing::warn!(target: "agentchat::live", %err, "could not persist confined turns");
         }
     }
 
-    /// Restores still-active, non-expired confined turns on daemon startup (after
-    /// `load_hook_proofs`). Expired turns or turns whose harness process exited have their
-    /// on-disk `0600` confine markers removed; expired orphaned markers under `<runtime>/confine`
-    /// are pruned as well.
+    /// Persists parked action-escalation holds encrypted in `SecretStore` so owner cards and
+    /// premature-reply guards survive daemon restarts (ES-33).
+    pub(crate) async fn persist_action_holds(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot: BTreeMap<HoldId, PersistedActionHold> = {
+            let st = self.state();
+            st.action_holds
+                .iter()
+                .filter(|(_, h)| h.parked)
+                .map(|(id, h)| {
+                    (
+                        id.clone(),
+                        PersistedActionHold {
+                            endpoint: h.endpoint.clone(),
+                            ticket: h.ticket.clone(),
+                            session: h.session.clone(),
+                            card: h.card.clone(),
+                            action_digest: h.action_digest,
+                            confirm_code: h.confirm_code.clone(),
+                        },
+                    )
+                })
+                .collect()
+        };
+        if let Err(err) = self
+            .put_encrypted_secret(ACTION_HOLDS_SECRET_KEY, ACTION_HOLDS_AAD, &snapshot)
+            .await
+        {
+            tracing::warn!(target: "agentchat::live", %err, "could not persist action holds");
+        }
+    }
+
+    async fn load_persisted_action_holds(&self) -> BTreeMap<HoldId, PersistedActionHold> {
+        let _guard = self.inner.secrets_lock.lock().await;
+        self.get_encrypted_secret::<BTreeMap<HoldId, PersistedActionHold>>(
+            ACTION_HOLDS_SECRET_KEY,
+            ACTION_HOLDS_AAD,
+        )
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Restores still-active, non-expired confined turns and any parked action holds on daemon
+    /// startup (after `load_hook_proofs`). Expired turns or turns whose harness process exited
+    /// have their on-disk `0600` confine markers removed and genuinely expired unanswered turns
+    /// escalate as `NoAnswer` (ES-06, ES-31, ES-33).
     pub(crate) async fn load_confined_turns(&self) {
         let loaded = {
             let _guard = self.inner.secrets_lock.lock().await;
@@ -1077,19 +1370,34 @@ impl Engine {
             }
             res
         };
+        let saved_actions = self.load_persisted_action_holds().await;
         let now = self.now();
         let mut restored: Vec<ConfinedTurn> = Vec::new();
+        let mut expired_unanswered: Vec<TaskId> = Vec::new();
         let mut pruned = false;
+        let mut restored_action_cards: Vec<ApprovalCard> = Vec::new();
+        let mut actions_pruned = false;
         if let Some(map) = loaded {
             for (ep, mut turn) in map {
-                let expired = (turn.phase == ConfinePhase::Answering
-                    && turn.shadow_deadline <= now)
-                    || turn.marker_expires_at <= now;
+                let has_parked_action = saved_actions
+                    .values()
+                    .any(|a| a.endpoint == ep && a.ticket == turn.ticket);
+                let shadow_expired = turn.phase == ConfinePhase::Answering
+                    && turn.shadow_deadline <= now
+                    && !has_parked_action;
+                let marker_expired = turn.marker_expires_at <= now && !has_parked_action;
                 let process_alive = self.guard_status(&ep) == GuardStatus::Enforced;
-                if expired || !process_alive {
+                if shadow_expired || marker_expired || !process_alive {
                     self.remove_marker(&ep);
+                    if turn.phase == ConfinePhase::Answering {
+                        expired_unanswered.push(turn.ticket.clone());
+                    }
                     pruned = true;
                     continue;
+                }
+                if has_parked_action && turn.marker_expires_at <= now.saturating_add_secs(30) {
+                    turn.marker_expires_at = now.saturating_add_secs(self.marker_ttl_s());
+                    pruned = true;
                 }
                 if turn.phase == ConfinePhase::Answering {
                     let stored_state = self
@@ -1118,7 +1426,7 @@ impl Engine {
                             };
                             turn.phase = ConfinePhase::Cooling;
                             turn.capability = base_cap;
-                            turn.allow_once = 0;
+                            turn.allow_once_digests.clear();
                             pruned = true;
                         }
                         _ => {
@@ -1144,6 +1452,7 @@ impl Engine {
                                     seq: 1,
                                     created_at: turn.started_at,
                                     waiting: 0,
+                                    content_waiters: 0,
                                     live_approved: true,
                                 });
                         }
@@ -1153,8 +1462,35 @@ impl Engine {
                 restored.push(turn);
             }
         }
+        // Restore parked action holds whose turn survived restart (ES-33).
+        for (hold_id, saved) in saved_actions {
+            let turn_active = self.state().turns.get(&saved.endpoint).is_some_and(|t| {
+                t.ticket == saved.ticket && t.phase == ConfinePhase::Answering
+            });
+            if !turn_active {
+                actions_pruned = true;
+                continue;
+            }
+            restored_action_cards.push(saved.card.clone());
+            self.state().action_holds.insert(
+                hold_id,
+                ActionHold {
+                    endpoint: saved.endpoint,
+                    ticket: saved.ticket,
+                    session: saved.session,
+                    card: saved.card,
+                    action_digest: saved.action_digest,
+                    confirm_code: saved.confirm_code,
+                    waiter: None,
+                    parked: true,
+                },
+            );
+        }
+        for card in restored_action_cards {
+            self.inner.views.emit(&DomainEvent::HoldAdded(card));
+        }
         for turn in &restored {
-            self.write_marker(turn).await;
+            let _ = self.write_marker(turn).await;
             if let Some(session) = turn.session.clone() {
                 let (peer_display, _) = self.peer_display(&turn.peer).await;
                 let device = self.peer_device_label(&turn.peer).await;
@@ -1172,8 +1508,14 @@ impl Engine {
                     })));
             }
         }
+        for tk in expired_unanswered {
+            self.escalate_no_answer(&tk).await;
+        }
         if pruned {
             self.persist_confined_turns().await;
+        }
+        if actions_pruned {
+            self.persist_action_holds().await;
         }
         self.prune_expired_markers(now);
     }
@@ -1202,18 +1544,21 @@ impl Engine {
     }
 
     /// Mints (or advances) the confined turn when live peer content is released to the agent.
+    /// Fails closed if the private confine marker or encrypted turn state cannot be persisted
+    /// (ES-30), and resumes `DeliveryUncertain` inbound tickets to `Working` on content pull (ES-66).
     pub(crate) async fn begin_confined_turns(
         &self,
         endpoint: &EndpointId,
         released: Vec<(TaskId, ConfineCapability)>,
-    ) {
+    ) -> Result<(), EngineError> {
         let mut persisted_any = false;
+        let mut banners: Vec<(SharedSessionId, String, bool, Timestamp)> = Vec::new();
         for (ticket, capability) in released {
             let Some(t) = self
                 .ticket(&ticket)
-                .filter(|t| t.direction == Direction::Inbound)
+                .filter(|t| t.can_resume_inbound())
             else {
-                continue;
+                return Err(EngineError::NotFound(format!("inbound ticket {ticket}")));
             };
             let harness = self
                 .state()
@@ -1234,14 +1579,46 @@ impl Engine {
                 started_at: now,
                 shadow_deadline: now.saturating_add_secs(u64::from(self.limits().wake_grace_s)),
                 marker_expires_at: now.saturating_add_secs(self.marker_ttl_s()),
-                allow_once: 0,
+                allow_once_digests: Vec::new(),
                 stop_nudged: false,
                 origin_evidence: t.origin_evidence.clone(),
                 peer_route_grant: Some(t.grant.clone()),
             };
-            self.state().turns.insert(endpoint.clone(), turn.clone());
+            // Write the private fail-closed marker FIRST (ES-30).
+            self.write_marker(&turn).await?;
+            let prev_turn = {
+                let mut st = self.state();
+                st.live_turn_reservations.remove(endpoint);
+                st.turns.insert(endpoint.clone(), turn.clone())
+            };
+            if let Err(err) = self.persist_confined_turns_strict().await {
+                // Roll back in-memory turn and marker on persistence failure (ES-30).
+                {
+                    let mut st = self.state();
+                    match prev_turn {
+                        Some(old) => {
+                            st.turns.insert(endpoint.clone(), old);
+                        }
+                        None => {
+                            st.turns.remove(endpoint);
+                        }
+                    }
+                }
+                if !self.state().turns.contains_key(endpoint) {
+                    self.remove_marker(endpoint);
+                }
+                return Err(err);
+            }
             persisted_any = true;
-            self.write_marker(&turn).await;
+            if t.state == TaskState::DeliveryUncertain {
+                // Resuming an uncertain-wake ticket on content pull restores `Working` (ES-66).
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(&ticket, TaskState::Working, None, None)
+                    .await;
+                self.set_ticket_state(&ticket, TaskState::Working, None);
+            }
             let (peer_display, _) = self.peer_display(&t.peer).await;
             let device = self.peer_device_label(&t.peer).await;
             let display = match device {
@@ -1249,20 +1626,28 @@ impl Engine {
                 None => peer_display,
             };
             if let Some(session) = t.session.clone() {
-                self.inner
-                    .views
-                    .emit(&DomainEvent::ActiveTurnChanged(Some(ActiveTurnBanner {
-                        session,
-                        peer_display: display,
-                        read_only: capability == ConfineCapability::ReadOnly,
-                        started_at: now,
-                    })));
+                banners.push((
+                    session,
+                    display,
+                    capability == ConfineCapability::ReadOnly,
+                    now,
+                ));
             }
         }
-        if persisted_any {
-            self.persist_confined_turns().await;
+        for (session, peer_display, read_only, started_at) in banners {
+            self.inner
+                .views
+                .emit(&DomainEvent::ActiveTurnChanged(Some(ActiveTurnBanner {
+                    session,
+                    peer_display,
+                    read_only,
+                    started_at,
+                })));
         }
-        self.bump();
+        if persisted_any {
+            self.bump();
+        }
+        Ok(())
     }
 
     /// Human device label for a peer (from paired routes, then the directory).
@@ -1309,14 +1694,14 @@ impl Engine {
                 Some(turn) if &turn.ticket == ticket => {
                     turn.phase = ConfinePhase::Cooling;
                     turn.capability = base_cap;
-                    turn.allow_once = 0;
+                    turn.allow_once_digests.clear();
                     Some(turn.clone())
                 }
                 _ => None,
             }
         };
         if let Some(turn) = updated {
-            self.write_marker(&turn).await;
+            let _ = self.write_marker(&turn).await;
             self.persist_confined_turns().await;
         }
         self.bump();
@@ -1347,6 +1732,9 @@ impl Engine {
             }
             ids
         };
+        if !stale.is_empty() {
+            self.persist_action_holds().await;
+        }
         for hold in stale {
             self.inner.views.emit(&DomainEvent::HoldResolved { hold });
         }
@@ -1361,18 +1749,28 @@ impl Engine {
 
     /// Converts an unanswered auto-live request into an owner hold (`HoldReason::NoAnswer`).
     pub(crate) async fn escalate_no_answer(&self, ticket: &TaskId) {
+        self.escalate_live_with_reason(ticket, HoldReason::NoAnswer)
+            .await;
+    }
+
+    /// Converts an auto-live request into an owner hold with an explicit `HoldReason` (ES-06,
+    /// ES-30, ES-66).
+    pub(crate) async fn escalate_live_with_reason(&self, ticket: &TaskId, reason: HoldReason) {
         let delivery = self.state().live_deliveries.remove(ticket);
+        if delivery.is_some() {
+            self.persist_live_deliveries().await;
+        }
         {
             let mut st = self.state();
             st.inbox
                 .retain(|e| !(e.item.ticket == *ticket && e.live_capability.is_some()));
         }
         self.persist_inbox().await;
-        let still_open = self.ticket(ticket).is_some_and(|t| t.is_open());
+        let still_open = self.ticket(ticket).is_some_and(|t| t.can_resume_inbound());
         if let Some(delivery) = delivery
             && still_open
         {
-            self.escalate_or_hold(None, &delivery, HoldReason::NoAnswer, Vec::new(), None)
+            self.escalate_or_hold(None, &delivery, reason, Vec::new(), None)
                 .await;
         }
     }
@@ -1459,7 +1857,7 @@ impl Engine {
     /// pending/parked `ActionHold` awaiting the human are kept confined until decided.
     pub async fn expire_confined_turns(&self) -> usize {
         let now = self.now();
-        let (expired, refreshed): (Vec<EndpointId>, Vec<ConfinedTurn>) = {
+        let (expired, refreshed): (Vec<(EndpointId, TaskId)>, Vec<ConfinedTurn>) = {
             let mut st = self.state();
             let pending_actions: Vec<(EndpointId, TaskId)> = st
                 .action_holds
@@ -1480,25 +1878,45 @@ impl Engine {
                             refreshed.push(t.clone());
                         }
                     } else {
-                        expired.push(t.endpoint.clone());
+                        expired.push((t.endpoint.clone(), t.ticket.clone()));
                     }
                 } else if t.phase == ConfinePhase::Cooling && t.marker_expires_at <= now {
-                    expired.push(t.endpoint.clone());
+                    expired.push((t.endpoint.clone(), t.ticket.clone()));
                 }
             }
             (expired, refreshed)
         };
         for turn in &refreshed {
-            self.write_marker(turn).await;
+            let _ = self.write_marker(turn).await;
         }
         if !refreshed.is_empty() {
             self.persist_confined_turns().await;
         }
-        for ep in &expired {
-            self.release_confined_turn(ep, ReleaseReason::ShadowExpired)
-                .await;
+        let mut released_count = 0usize;
+        for (ep, tk) in &expired {
+            // Recheck ticket identity and deadline under lock before releasing (ES-57): a late
+            // approval or renewal could have refreshed the turn while we awaited writes.
+            let still_expired = {
+                let st = self.state();
+                let awaiting_action = st
+                    .action_holds
+                    .values()
+                    .any(|h| h.endpoint == *ep && h.ticket == *tk);
+                st.turns.get(ep).is_some_and(|t| {
+                    t.ticket == *tk
+                        && ((t.phase == ConfinePhase::Answering
+                            && t.shadow_deadline <= now
+                            && !awaiting_action)
+                            || (t.phase == ConfinePhase::Cooling && t.marker_expires_at <= now))
+                })
+            };
+            if still_expired {
+                self.release_confined_turn(ep, ReleaseReason::ShadowExpired)
+                    .await;
+                released_count += 1;
+            }
         }
-        expired.len()
+        released_count
     }
 
     /// View intent `StopActiveTurn` (local human only).
@@ -1530,16 +1948,26 @@ impl Engine {
 
     /// AUTO-LIVE-001 hook handling layered before the legacy tainted-lease handler. Returns
     /// `None` when no confined turn governs this event.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal confined hook dispatcher threading peer_pid and process-anchor enforcement"
+    )]
     pub(crate) async fn confined_hook_event(
         &self,
         endpoint: &EndpointId,
         peer_pid: Option<Pid>,
+        require_process_anchor: bool,
         harness: &str,
         event: &str,
         payload: &Value,
     ) -> Option<Value> {
-        self.record_hook_heartbeat_for_peer(endpoint, harness, peer_pid)
-            .await;
+        self.record_hook_heartbeat_for_peer_inner(
+            endpoint,
+            harness,
+            peer_pid,
+            require_process_anchor,
+        )
+        .await;
         let is_pre_tool = matches!(event, "pretooluse" | "pre_tool_use");
         let is_stop = matches!(event, "stop" | "turn_stop" | "turnstop");
         let is_prompt = matches!(event, "userpromptsubmit" | "user_prompt_submit");
@@ -1599,29 +2027,37 @@ impl Engine {
         turn: ConfinedTurn,
         payload: &Value,
     ) -> Value {
-        // Heartbeat renews the shadow timer and keeps the marker fresh.
+        // Heartbeat renews the shadow timer and persists every deadline extension so a restart
+        // never discards a live renewed turn (ES-31).
         let now = self.now();
-        let refresh = {
+        let (updated_turn, marker_renewed) = {
             let mut st = self.state();
             match st.turns.get_mut(endpoint) {
                 Some(t) => {
-                    t.shadow_deadline =
+                    let next_shadow =
                         now.saturating_add_secs(u64::from(self.limits().wake_grace_s));
-                    let renew = t.marker_expires_at
+                    let shadow_moved = next_shadow > t.shadow_deadline;
+                    if shadow_moved {
+                        t.shadow_deadline = next_shadow;
+                    }
+                    let renew_marker = t.marker_expires_at
                         <= now.saturating_add_secs(u64::from(self.limits().wake_grace_s));
-                    if renew {
+                    if renew_marker {
                         t.marker_expires_at = now.saturating_add_secs(self.marker_ttl_s());
                     }
-                    renew.then(|| t.clone())
+                    ((shadow_moved || renew_marker).then(|| t.clone()), renew_marker)
                 }
-                None => None,
+                None => (None, false),
             }
         };
-        if let Some(t) = refresh {
-            self.write_marker(&t).await;
+        if let Some(t) = updated_turn {
+            if marker_renewed {
+                let _ = self.write_marker(&t).await;
+            }
             self.persist_confined_turns().await;
         }
         let (tool_name, tool_input) = extract_hook_tool(payload);
+        let action_digest = compute_action_digest(&tool_name, &tool_input);
         let session = match &turn.session {
             Some(s) => self.session_record(s).await.ok(),
             None => None,
@@ -1678,13 +2114,15 @@ impl Engine {
             ConfineVerdict::HardDeny(reason) => return block(reason),
             ConfineVerdict::NeedsOwnerApproval(preview) => preview,
         };
-        // One-shot allowance from an earlier (parked) "Allow once".
+        // Action-bound one-shot allowance from an earlier (parked) "Allow once" (ES-32):
+        // only consumes an allowance matching THIS exact `(ticket, tool_name, tool_input)` digest.
         let consumed_once = {
             let mut st = self.state();
             if let Some(t) = st.turns.get_mut(endpoint)
-                && t.allow_once > 0
+                && t.ticket == turn.ticket
+                && let Some(pos) = t.allow_once_digests.iter().position(|d| *d == action_digest)
             {
-                t.allow_once -= 1;
+                t.allow_once_digests.remove(pos);
                 true
             } else {
                 false
@@ -1704,7 +2142,7 @@ impl Engine {
             let repo = self.repo_policy_fail_closed(record);
             if authorize_action(self.guard_status(endpoint), policy, own, repo.as_ref()).is_some() {
                 capability = ConfineCapability::WorkspaceActions;
-                self.upgrade_turn(endpoint).await;
+                self.upgrade_turn(endpoint, &turn.ticket).await;
                 return match evaluate_tool_with_scope(
                     ConfineScope {
                         harness: turn.harness,
@@ -1723,19 +2161,28 @@ impl Engine {
                 };
             }
         }
-        self.wait_or_park(endpoint, &turn, preview).await
+        self.wait_or_park(endpoint, &turn, preview, action_digest)
+            .await
     }
 
-    async fn upgrade_turn(&self, endpoint: &EndpointId) {
+    async fn upgrade_turn(&self, endpoint: &EndpointId, ticket: &TaskId) {
+        let now = self.now();
+        let grace = u64::from(self.limits().wake_grace_s);
+        let marker_ttl = self.marker_ttl_s();
         let updated = {
             let mut st = self.state();
-            st.turns.get_mut(endpoint).map(|t| {
-                t.capability = ConfineCapability::WorkspaceActions;
-                t.clone()
-            })
+            st.turns
+                .get_mut(endpoint)
+                .filter(|t| t.ticket == *ticket)
+                .map(|t| {
+                    t.capability = ConfineCapability::WorkspaceActions;
+                    t.shadow_deadline = now.saturating_add_secs(grace);
+                    t.marker_expires_at = now.saturating_add_secs(marker_ttl);
+                    t.clone()
+                })
         };
         if let Some(turn) = updated {
-            self.write_marker(&turn).await;
+            let _ = self.write_marker(&turn).await;
             self.persist_confined_turns().await;
             if let Some(session) = turn.session.clone() {
                 let (peer_display, _) = self.peer_display(&turn.peer).await;
@@ -1756,10 +2203,12 @@ impl Engine {
         endpoint: &EndpointId,
         turn: &ConfinedTurn,
         preview: ActionRequestPreview,
+        action_digest: [u8; 32],
     ) -> Value {
         let hold = self.inner.ids.hold();
         let now = self.now();
         let wait_s = u64::from(self.limits().inbox_wait_max_s);
+        let confirm_code = format!("{:06}", self.inner.ids.u64() % 1_000_000);
         let (from_display, from_verified) = self.peer_display(&turn.peer).await;
         let session_title = match &turn.session {
             Some(s) => self.session_record(s).await.map_or_else(
@@ -1777,7 +2226,10 @@ impl Engine {
             intent,
             why_held: HoldReason::ActionEscalation,
             text: preview.summary.clone(),
-            risk_chips: Vec::new(),
+            risk_chips: vec![RiskChip {
+                label: format!("confirm code {confirm_code}"),
+                severe: false,
+            }],
             draft: None,
             choices: Vec::new(),
             received_at: now,
@@ -1798,6 +2250,8 @@ impl Engine {
                 ticket: turn.ticket.clone(),
                 session: turn.session.clone(),
                 card: card.clone(),
+                action_digest,
+                confirm_code,
                 waiter: Some(tx),
                 parked: false,
             },
@@ -1815,11 +2269,19 @@ impl Engine {
             Ok(Ok(_)) => block(ACTION_DECLINED_REASON),
             Ok(Err(_)) => block(ACTION_DECLINED_REASON),
             Err(_) => {
-                // Park: the card stays waiting in the panel; a later Allow wakes the agent.
-                let mut st = self.state();
-                if let Some(h) = st.action_holds.get_mut(&hold) {
-                    h.parked = true;
-                    h.waiter = None;
+                // Park: durably persist the parked card so it survives restart (ES-33).
+                let parked_now = {
+                    let mut st = self.state();
+                    if let Some(h) = st.action_holds.get_mut(&hold) {
+                        h.parked = true;
+                        h.waiter = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if parked_now {
+                    self.persist_action_holds().await;
                 }
                 block(ACTION_WAIT_REASON)
             }
@@ -1827,52 +2289,67 @@ impl Engine {
     }
 
     /// Owner decision on an action escalation card. Per-request decisions from a desktop
-    /// surface never invoke user presence; "Allow this session" is a standing widening.
+    /// surface never invoke user presence; "Allow this session" is a standing widening that
+    /// routes through `set_session_action_policy` (enforcing repo caps + presence, ES-55).
+    /// CLI callers must supply the daemon-generated confirm code (ES-43).
     pub(crate) async fn decide_action(
         &self,
         caller: &Caller,
         hold: &HoldId,
         decision: OwnerDecision,
+        confirm_code: Option<&str>,
     ) -> Result<DecideOutcome, EngineError> {
         if !caller.is_local_human() {
             return Err(EngineError::Forbidden(
                 "only a local human surface can decide an action".to_string(),
             ));
         }
-        let session = {
+        let (endpoint, ticket, session, expected_code, turn_still_current) = {
             let st = self.state();
             let h = st
                 .action_holds
                 .get(hold)
                 .ok_or_else(|| EngineError::NotFound(format!("hold {hold}")))?;
-            h.session.clone()
+            let current = st
+                .turns
+                .get(&h.endpoint)
+                .is_some_and(|t| t.ticket == h.ticket && t.phase == ConfinePhase::Answering);
+            (
+                h.endpoint.clone(),
+                h.ticket.clone(),
+                h.session.clone(),
+                h.confirm_code.clone(),
+                current,
+            )
         };
-        if decision == OwnerDecision::AllowActionForSession {
-            self.verify_presence("Let this teammate's agent make changes in this session")
-                .await?;
-            if let Some(session) = &session {
+        if caller.kind == ClientKind::Cli && confirm_code != Some(expected_code.as_str()) {
+            return Err(EngineError::Forbidden("confirm code mismatch".to_string()));
+        }
+        if !turn_still_current {
+            if self.state().action_holds.remove(hold).is_some() {
+                self.persist_action_holds().await;
                 self.inner
-                    .store
-                    .set_session_action_policy(session, Some(ActionPolicy::AllowEveryoneHere))
+                    .views
+                    .emit(&DomainEvent::HoldResolved { hold: hold.clone() });
+            }
+            return Err(EngineError::Invalid(
+                "this action approval is no longer active".to_string(),
+            ));
+        }
+        if decision == OwnerDecision::AllowActionForSession {
+            if let Some(session_id) = &session {
+                self.set_session_action_policy(
+                    caller,
+                    session_id,
+                    Some(ActionPolicy::AllowEveryoneHere),
+                    ChangeOrigin::Local,
+                )
+                .await?;
+            } else {
+                self.verify_presence("Let this teammate's agent make changes in this session")
                     .await?;
-                let _ = self
-                    .inner
-                    .directory
-                    .set_session_action_policy(
-                        session,
-                        &UpdateSessionActionPolicyRequest {
-                            action_policy: Some(ActionPolicy::AllowEveryoneHere),
-                        },
-                    )
-                    .await;
             }
         }
-        let Some(mut entry) = self.state().action_holds.remove(hold) else {
-            return Err(EngineError::NotFound(format!("hold {hold}")));
-        };
-        self.inner
-            .views
-            .emit(&DomainEvent::HoldResolved { hold: hold.clone() });
         let allowed = matches!(
             decision,
             OwnerDecision::AllowActionOnce
@@ -1880,19 +2357,53 @@ impl Engine {
                 | OwnerDecision::AllowActionForSession
                 | OwnerDecision::ApproveLive
         );
+        // Renew shadow deadline & marker BEFORE removing the action hold or waking the agent
+        // so a late approval past the original shadow grace never gets immediately expired by
+        // housekeeping (ES-57).
+        if allowed {
+            let now = self.now();
+            let grace = u64::from(self.limits().wake_grace_s);
+            let marker_ttl = self.marker_ttl_s();
+            let renewed = {
+                let mut st = self.state();
+                st.turns
+                    .get_mut(&endpoint)
+                    .filter(|t| t.ticket == ticket)
+                    .map(|t| {
+                        t.shadow_deadline = now.saturating_add_secs(grace);
+                        t.marker_expires_at = now.saturating_add_secs(marker_ttl);
+                        t.clone()
+                    })
+            };
+            if let Some(t) = renewed {
+                let _ = self.write_marker(&t).await;
+                self.persist_confined_turns().await;
+            }
+        }
+        let Some(mut entry) = self.state().action_holds.remove(hold) else {
+            return Err(EngineError::NotFound(format!("hold {hold}")));
+        };
+        if entry.parked {
+            self.persist_action_holds().await;
+        }
+        self.inner
+            .views
+            .emit(&DomainEvent::HoldResolved { hold: hold.clone() });
         if allowed && decision != OwnerDecision::AllowActionOnce {
-            self.upgrade_turn(&entry.endpoint).await;
+            self.upgrade_turn(&entry.endpoint, &entry.ticket).await;
         }
         let waiter = entry.waiter.take();
         let delivered_inline = waiter.is_some_and(|tx| tx.send(decision).is_ok());
         if allowed && !delivered_inline {
-            // Parked: remember the allowance and wake the agent so it can proceed.
+            // Parked: bind the one-shot allowance to THIS exact action digest (ES-32) and wake.
             if decision == OwnerDecision::AllowActionOnce {
                 let mut changed = false;
                 {
                     let mut st = self.state();
-                    if let Some(t) = st.turns.get_mut(&entry.endpoint) {
-                        t.allow_once = t.allow_once.saturating_add(1);
+                    if let Some(t) = st.turns.get_mut(&entry.endpoint)
+                        && t.ticket == entry.ticket
+                    {
+                        t.allow_once_digests.push(entry.action_digest);
                         changed = true;
                     }
                 }

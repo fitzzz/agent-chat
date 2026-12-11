@@ -39,16 +39,19 @@ impl Engine {
                     (0, false, None)
                 }
             };
-        let incomplete = self
-            .inner
-            .store
-            .incomplete_ring_attempts()
-            .await
-            .map(|v| v.len())
-            .unwrap_or(0);
-        if incomplete > 0 {
-            problems.push(format!("{incomplete} session wake(s) never confirmed"));
-        }
+        let incomplete = match self.inner.store.incomplete_ring_attempts().await {
+            Ok(v) => {
+                let n = v.len();
+                if n > 0 {
+                    problems.push(format!("{n} session wake(s) never confirmed"));
+                }
+                n
+            }
+            Err(e) => {
+                problems.push(format!("wake ledger unreadable: {e}"));
+                0
+            }
+        };
         let secret_store = self.inner.platform.secrets.status().await;
         if !matches!(secret_store, SecretStoreStatus::Ready) {
             problems.push("secret store is not ready".to_string());
@@ -64,7 +67,10 @@ impl Engine {
         }
         let (pending_holds, tampered_holds) = {
             let st = self.state();
-            (st.holds.len(), st.tampered_holds)
+            (
+                st.holds.len().saturating_add(st.action_holds.len()),
+                st.tampered_holds,
+            )
         };
         if tampered_holds > 0 {
             problems.push(format!(

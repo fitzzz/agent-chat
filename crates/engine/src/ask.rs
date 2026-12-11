@@ -33,21 +33,35 @@ const DEVICE_ONLINE_WINDOW_MS: u64 = 90_000;
 /// Matches the server's `limits::DIRECTORY_LIMIT` for deciding whether a follow-up query is needed.
 const DIRECTORY_PAGE_LIMIT: usize = 50;
 
-/// RAII waiter registration ensuring `Ticket::waiting` is always decremented even on early return
-/// or future cancellation.
+/// RAII waiter registration ensuring `Ticket::waiting` (and `Ticket::content_waiters` for
+/// content-capable waiters) is always decremented even on early return or future cancellation.
 pub(crate) struct WaitGuard<'a> {
     engine: &'a Engine,
     task: agentchat_protocol::TaskId,
+    content: bool,
 }
 
 impl<'a> WaitGuard<'a> {
     pub(crate) fn enter(engine: &'a Engine, task: &agentchat_protocol::TaskId) -> Self {
         if let Some(t) = engine.state().tickets.get_mut(task) {
             t.waiting = t.waiting.saturating_add(1);
+            t.content_waiters = t.content_waiters.saturating_add(1);
         }
         Self {
             engine,
             task: task.clone(),
+            content: true,
+        }
+    }
+
+    pub(crate) fn enter_notice(engine: &'a Engine, task: &agentchat_protocol::TaskId) -> Self {
+        if let Some(t) = engine.state().tickets.get_mut(task) {
+            t.waiting = t.waiting.saturating_add(1);
+        }
+        Self {
+            engine,
+            task: task.clone(),
+            content: false,
         }
     }
 }
@@ -56,6 +70,60 @@ impl Drop for WaitGuard<'_> {
     fn drop(&mut self) {
         if let Some(t) = self.engine.state().tickets.get_mut(&self.task) {
             t.waiting = t.waiting.saturating_sub(1);
+            if self.content {
+                t.content_waiters = t.content_waiters.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// RAII claim ensuring at most one reply (`mcp.reply` or `SendEditedReply`) can be in flight
+/// for a given inbound ticket across concurrent connections (ES-45).
+pub(crate) struct ReplyClaimGuard<'a> {
+    engine: &'a Engine,
+    task: agentchat_protocol::TaskId,
+}
+
+impl Drop for ReplyClaimGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.state().replying_tickets.remove(&self.task);
+    }
+}
+
+/// RAII guard for an endpoint's in-flight live turn reservation during inbox/wait collection (ES-07).
+pub(crate) struct LiveTurnReservationGuard<'a> {
+    engine: &'a Engine,
+    endpoint: EndpointId,
+    delivery: DeliveryId,
+    armed: bool,
+}
+
+impl<'a> LiveTurnReservationGuard<'a> {
+    pub(crate) fn new(engine: &'a Engine, endpoint: EndpointId, delivery: DeliveryId) -> Self {
+        Self {
+            engine,
+            endpoint,
+            delivery,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LiveTurnReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut st = self.engine.state();
+            if st
+                .live_turn_reservations
+                .get(&self.endpoint)
+                .is_some_and(|(d, _)| d == &self.delivery)
+            {
+                st.live_turn_reservations.remove(&self.endpoint);
+            }
         }
     }
 }
@@ -188,6 +256,40 @@ impl Engine {
             .await
     }
 
+    pub(crate) fn try_claim_reply(
+        &self,
+        task: &agentchat_protocol::TaskId,
+    ) -> Result<ReplyClaimGuard<'_>, EngineError> {
+        let mut st = self.state();
+        if !st.replying_tickets.insert(task.clone()) {
+            return Err(EngineError::Invalid(
+                "a reply for this ticket is already in progress".to_string(),
+            ));
+        }
+        Ok(ReplyClaimGuard {
+            engine: self,
+            task: task.clone(),
+        })
+    }
+
+    pub(crate) async fn is_received_share_expired(
+        &self,
+        share: &ReceivedShareRecord,
+        now: Timestamp,
+    ) -> bool {
+        if let Some(exp) = self.state().grant_expiries.get(&share.grant).copied()
+            && exp <= now
+        {
+            return true;
+        }
+        if let Ok(Some(g)) = self.inner.store.grant(&share.grant).await
+            && (g.revoked || g.expires_at.is_some_and(|e| e <= now))
+        {
+            return true;
+        }
+        false
+    }
+
     /// Endpoint-scoped `mcp.find_peer` that surfaces same-PC local pairs strictly to their
     /// paired endpoints and falls back cleanly when the directory is offline.
     pub async fn find_peer_for(
@@ -198,22 +300,21 @@ impl Engine {
         let me = self.me();
         let now = self.now();
         let revoked = self.state().revoked_received.clone();
-        let received: Vec<ReceivedShareRecord> = self
-            .inner
-            .store
-            .list_received_shares()
-            .await?
-            .into_iter()
-            .filter(|s| {
-                !revoked.contains(&s.grant)
-                    && self.received_share_visible_to_endpoint(s, caller.endpoint.as_ref())
-            })
-            .collect();
-        let has_local_shares = received.iter().any(|s| s.owner == me);
+        let raw_received = self.inner.store.list_received_shares().await?;
+        let mut received = Vec::new();
+        for s in raw_received {
+            if !revoked.contains(&s.grant)
+                && self.received_share_visible_to_endpoint(&s, caller.endpoint.as_ref())
+                && !self.is_received_share_expired(&s, now).await
+            {
+                received.push(s);
+            }
+        }
+        let has_cached_shares = !received.is_empty();
 
         let mut found = match self.inner.directory.find_participants("").await {
             Ok(list) => list,
-            Err(_) if has_local_shares => Vec::new(),
+            Err(_) if has_cached_shares => Vec::new(),
             Err(err) => return Err(err.into()),
         };
         let trimmed = query.trim();
@@ -377,29 +478,44 @@ impl Engine {
                 "no active shared session matches ``; open a share link first".to_string(),
             ));
         }
+        let now = self.now();
         let revoked = self.state().revoked_received.clone();
-        let shares: Vec<ReceivedShareRecord> = self
-            .inner
-            .store
-            .list_received_shares()
-            .await?
-            .into_iter()
-            .rev()
-            .filter(|s| {
-                !revoked.contains(&s.grant) && self.received_share_visible_to_endpoint(s, caller_ep)
-            })
-            .collect();
+        let raw_shares = self.inner.store.list_received_shares().await?;
+        let mut shares = Vec::new();
+        for s in raw_shares.into_iter().rev() {
+            if !revoked.contains(&s.grant)
+                && self.received_share_visible_to_endpoint(&s, caller_ep)
+                && !self.is_received_share_expired(&s, now).await
+            {
+                shares.push(s);
+            }
+        }
         if shares.is_empty() {
             return Err(EngineError::NotFound(format!(
                 "no active shared session matches `{query}`; open a share link first"
             )));
         }
-        let participants = self
-            .inner
-            .directory
-            .find_participants("")
-            .await
-            .unwrap_or_default();
+        // Priority 1a (ES-51, ES-64): exact session/share ID match always wins over any display
+        // name or title, and needs zero directory calls.
+        if let Some(exact_id) = shares
+            .iter()
+            .find(|s| s.session.as_str() == trimmed || s.share.as_str() == trimmed)
+        {
+            return Ok(exact_id.clone());
+        }
+        let me = self.me();
+        let has_remote_shares = shares.iter().any(|s| s.owner != me);
+        // Zero-directory loopback path (ES-64): when all visible shares are local same-PC pairs,
+        // avoid contacting the directory server entirely.
+        let participants = if has_remote_shares {
+            self.inner
+                .directory
+                .find_participants("")
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let by_participant: HashMap<ParticipantId, &DirectoryParticipant> =
             participants.iter().map(|p| (p.id.clone(), p)).collect();
         let device_names: HashMap<DeviceId, &str> = participants
@@ -420,21 +536,51 @@ impl Engine {
             })
             .collect();
 
-        // Priority 1: exact match on session/share ID, computer name, title, handle, display name,
-        // or compound (`handle/device`, `device/title`, `handle/title`).
-        if let Some((share, _, _)) = enriched.iter().find(|(_, exact_ids, names)| {
-            exact_ids.iter().any(|id| id == trimmed)
-                || names.iter().any(|n| n.to_lowercase() == q_lower)
-        }) {
-            return Ok(share.clone());
+        let format_disambiguation = |matches: &[&ReceivedShareRecord]| -> String {
+            let options: Vec<String> = matches
+                .iter()
+                .take(5)
+                .map(|s| {
+                    let title = sanitize_label(&s.title, 40, "session");
+                    format!("{title} ({})", s.session)
+                })
+                .collect();
+            format!(
+                "multiple shared sessions match `{query}`: {}; specify a session ID or computer/title",
+                options.join(", ")
+            )
+        };
+
+        // Priority 1b: exact match on computer name, title, handle, display name, or compound.
+        let mut exact_matches: Vec<&ReceivedShareRecord> = Vec::new();
+        let mut seen_sessions: BTreeSet<SharedSessionId> = BTreeSet::new();
+        for (share, _, names) in &enriched {
+            if names.iter().any(|n| n.to_lowercase() == q_lower)
+                && seen_sessions.insert(share.session.clone())
+            {
+                exact_matches.push(share);
+            }
+        }
+        if exact_matches.len() == 1 {
+            return Ok(exact_matches[0].clone());
+        }
+        if exact_matches.len() > 1 {
+            return Err(EngineError::Invalid(format_disambiguation(&exact_matches)));
         }
 
         // Priority 2: case-insensitive substring or multi-token match across the same fields.
-        if let Some((share, _, _)) = enriched
-            .into_iter()
-            .find(|(_, _, names)| matches_query(names, trimmed))
-        {
-            return Ok(share);
+        let mut fuzzy_matches: Vec<&ReceivedShareRecord> = Vec::new();
+        let mut seen_fuzzy: BTreeSet<SharedSessionId> = BTreeSet::new();
+        for (share, _, names) in &enriched {
+            if matches_query(names, trimmed) && seen_fuzzy.insert(share.session.clone()) {
+                fuzzy_matches.push(share);
+            }
+        }
+        if fuzzy_matches.len() == 1 {
+            return Ok(fuzzy_matches[0].clone());
+        }
+        if fuzzy_matches.len() > 1 {
+            return Err(EngineError::Invalid(format_disambiguation(&fuzzy_matches)));
         }
 
         Err(EngineError::NotFound(format!(
@@ -444,6 +590,11 @@ impl Engine {
 
     /// `mcp.ask`: sends a request to a shared session and optionally waits for the reply.
     pub async fn ask(&self, caller: &Caller, params: AskParams) -> Result<AskResult, EngineError> {
+        if caller.kind == ClientKind::McpShim && caller.endpoint.is_none() {
+            return Err(EngineError::Forbidden(
+                "no calling session is bound to this connection".to_string(),
+            ));
+        }
         let tainted = caller
             .endpoint
             .as_ref()
@@ -494,7 +645,9 @@ impl Engine {
             .map(|b| self.clamp_turn_budget(b))
             .or_else(|| self.thread_budget(&thread));
         let task = self.inner.ids.task();
-        if self.turns_remaining(&thread) == Some(0) {
+        // Atomically check and reserve one turn on `thread` BEFORE enqueueing/sending (ES-09),
+        // preventing both concurrent last-turn races and local-loopback double-charging.
+        let Some(inserted_budget) = self.try_reserve_thread_turn(&thread, turn_budget) else {
             let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
             return Ok(AskResult {
                 ticket: task,
@@ -509,7 +662,7 @@ impl Engine {
                 reply_source: PeerOrigin::Peer,
                 reply_from: None,
             });
-        }
+        };
         let wire_task = if is_local_loopback {
             let tk_in = self.inner.ids.task();
             if let Some(pair) = self.local_pair_by_grant(&share.grant) {
@@ -574,6 +727,7 @@ impl Engine {
                     seq: 0,
                     created_at: now,
                     waiting: 0,
+                    content_waiters: 0,
                     live_approved: false,
                 },
             );
@@ -604,7 +758,7 @@ impl Engine {
             .await;
         match outcome {
             Ok(SendOutcome::Sent { .. }) => {
-                self.note_thread_request(&thread, turn_budget);
+                self.persist_rate_state().await;
                 let local_session = self
                     .inner
                     .store
@@ -627,6 +781,7 @@ impl Engine {
                 );
             }
             Ok(SendOutcome::Held { .. }) => {
+                self.rollback_thread_turn(&thread, inserted_budget);
                 // Our own outgoing text tripped the DLP scanner: never sent.
                 if is_local_loopback {
                     self.remove_local_task_bridge(&wire_task).await;
@@ -664,6 +819,7 @@ impl Engine {
                 });
             }
             Ok(SendOutcome::Blocked(code)) => {
+                self.rollback_thread_turn(&thread, inserted_budget);
                 if is_local_loopback {
                     self.remove_local_task_bridge(&wire_task).await;
                 }
@@ -695,6 +851,7 @@ impl Engine {
                 });
             }
             Err(e) => {
+                self.rollback_thread_turn(&thread, inserted_budget);
                 if is_local_loopback {
                     self.remove_local_task_bridge(&wire_task).await;
                 }
@@ -726,6 +883,23 @@ impl Engine {
             self.ticket(&task)
         }
         .ok_or_else(|| EngineError::Internal("ticket vanished".to_string()))?;
+        // Inline `ask(wait_s > 0)` consumes the reply copy we durably persisted in `inbox`
+        // (ES-36): if the caller timed out or dropped before reaching here, the copy stays unread.
+        if wait_s > 0 && ticket.reply_text.is_some() {
+            let removed = {
+                let mut st = self.state();
+                let before = st.inbox.len();
+                st.inbox.retain(|e| {
+                    !(e.endpoint == caller.endpoint
+                        && e.item.ticket == task
+                        && e.item.item_kind == Some(agentchat_policy::InboxItemKind::Reply))
+                });
+                st.inbox.len() < before
+            };
+            if removed {
+                self.persist_inbox().await;
+            }
+        }
         let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
         let has_active_interest = match caller.endpoint.as_ref() {
             Some(ep) => self.has_active_interest(ep).await,
@@ -826,11 +1000,12 @@ impl Engine {
         caller: &Caller,
         params: ReplyParams,
     ) -> Result<ReplyResult, EngineError> {
+        let _reply_claim = self.try_claim_reply(&params.ticket)?;
         let ticket = self
             .ticket(&params.ticket)
             .filter(|t| t.direction == Direction::Inbound)
             .ok_or_else(|| EngineError::NotFound(format!("ticket {}", params.ticket)))?;
-        if !ticket.is_open() {
+        if !ticket.can_resume_inbound() {
             return Err(EngineError::Invalid("ticket is already closed".to_string()));
         }
         let has_pending_action_hold = self
@@ -936,11 +1111,13 @@ impl Engine {
                     .task_set(&ticket.task, TaskState::Completed, None, None)
                     .await;
                 self.set_ticket_state(&ticket.task, TaskState::Completed, None);
+                self.forget_stored_inbound_ticket(&ticket.task).await;
                 self.remove_local_task_bridge(&ticket.task).await;
                 self.resolve_no_answer_holds_for_ticket(&ticket.task).await;
                 if let Some(ep) = &ticket.endpoint {
                     self.cool_confined_turn(ep, &ticket.task).await;
                 }
+                self.persist_live_deliveries().await;
                 let (peer_display, _) = self.peer_display(&ticket.peer).await;
                 let session_title = match &ticket.session {
                     Some(s) => match self.session_record(s).await {
@@ -1080,7 +1257,7 @@ impl Engine {
                 {
                     let engine = self.clone();
                     self.inner.tasks.spawn(async move {
-                        engine.begin_confined_turns(&ep, released).await;
+                        let _ = engine.begin_confined_turns(&ep, released).await;
                     });
                 }
                 if changed && tokio::runtime::Handle::try_current().is_ok() {
@@ -1101,6 +1278,357 @@ impl Engine {
             wake: WakePath::NextTurn,
             has_active_interest: false,
         }
+    }
+}
+
+/// Result of revalidating a queued live or owner-approved request right before content release (ES-29).
+pub(crate) enum RevalidateOutcome {
+    Keep(Option<agentchat_policy::confine::ConfineCapability>),
+    DropStale,
+    Hold(agentchat_policy::HoldReason),
+    RerouteAutoAnswer(agentchat_protocol::AnsweringMode),
+}
+
+impl Engine {
+    pub(crate) async fn revalidate_queued_request_entry(
+        &self,
+        ep: &EndpointId,
+        entry: &InboxEntry,
+    ) -> RevalidateOutcome {
+        let Some(orig_cap) = entry.live_capability else {
+            // Non-auto-live entries: only validate owner-approved live requests (ES-24, ES-05).
+            if entry.item.item_kind != Some(agentchat_policy::InboxItemKind::Request) {
+                return RevalidateOutcome::Keep(None);
+            }
+            let Some(ticket) = self
+                .ticket(&entry.item.ticket)
+                .filter(|t| t.can_resume_inbound())
+            else {
+                return RevalidateOutcome::DropStale;
+            };
+            let grant_ok = self
+                .inner
+                .store
+                .grant(&ticket.grant)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|g| !g.revoked && g.expires_at.is_none_or(|e| e > self.now()));
+            if !grant_ok {
+                return RevalidateOutcome::DropStale;
+            }
+            let session_ok = match &ticket.session {
+                Some(sid) => self
+                    .session_record(sid)
+                    .await
+                    .is_ok_and(|s| !s.stopped && s.endpoint == *ep),
+                None => true,
+            };
+            return if session_ok {
+                RevalidateOutcome::Keep(None)
+            } else {
+                RevalidateOutcome::DropStale
+            };
+        };
+
+        // Auto-live request: revalidate ticket, grant, session mode, hook guard, origin & repo cap.
+        let Some(ticket) = self
+            .ticket(&entry.item.ticket)
+            .filter(|t| t.can_resume_inbound())
+        else {
+            return RevalidateOutcome::DropStale;
+        };
+        let grant_ok = self
+            .inner
+            .store
+            .grant(&ticket.grant)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|g| !g.revoked && g.expires_at.is_none_or(|e| e > self.now()));
+        if !grant_ok {
+            return RevalidateOutcome::DropStale;
+        }
+        let Some(sid) = ticket.session.as_ref() else {
+            return RevalidateOutcome::DropStale;
+        };
+        let Ok(session) = self.session_record(sid).await else {
+            return RevalidateOutcome::DropStale;
+        };
+        if session.stopped || session.endpoint != *ep {
+            return RevalidateOutcome::DropStale;
+        }
+        let repo = self.repo_policy_fail_closed(&session);
+        let effective_mode = repo
+            .as_ref()
+            .and_then(|p| p.max_mode)
+            .map_or(session.mode, |cap| session.mode.min(cap));
+        if effective_mode != agentchat_protocol::AnsweringMode::LiveReadOnly {
+            return match effective_mode {
+                agentchat_protocol::AnsweringMode::AskMeFirst => {
+                    RevalidateOutcome::Hold(agentchat_policy::HoldReason::AskMeFirstMode)
+                }
+                other => RevalidateOutcome::RerouteAutoAnswer(other),
+            };
+        }
+        let guard = self.guard_status(ep);
+        if guard != agentchat_policy::GuardStatus::Enforced {
+            return RevalidateOutcome::Hold(
+                agentchat_policy::HoldReason::LiveConfinementUnavailable,
+            );
+        }
+        if ticket.intent == agentchat_protocol::Intent::RequestAction {
+            let origin = self
+                .classify_origin(&ticket.peer, ticket.origin_evidence.as_ref())
+                .await;
+            let action_policy = self.effective_action_policy(&session);
+            if agentchat_policy::authorize_action(
+                guard,
+                action_policy,
+                origin.is_own(),
+                repo.as_ref(),
+            )
+            .is_none()
+            {
+                return RevalidateOutcome::Hold(agentchat_policy::HoldReason::IntentRequiresOwner);
+            }
+            return RevalidateOutcome::Keep(Some(orig_cap));
+        }
+        let current_cap = self.live_ask_capability(&session);
+        let effective_cap =
+            if orig_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
+                || current_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
+            {
+                agentchat_policy::confine::ConfineCapability::ReadOnly
+            } else {
+                agentchat_policy::confine::ConfineCapability::WorkspaceActions
+            };
+        RevalidateOutcome::Keep(Some(effective_cap))
+    }
+
+    /// Shared atomic lease + live-turn reservation + revalidation + IPC frame-budget batcher
+    /// used by both `mcp.inbox` (`inbox_leased`) and `mcp.wait(ToolResult)` (ES-07, ES-08, ES-29, ES-30).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared inbox leasing helper parameterized by caller/wait filters"
+    )]
+    pub(crate) async fn collect_leased_inbox_batch(
+        &self,
+        ep: &EndpointId,
+        conn: ConnId,
+        delivery: &DeliveryId,
+        limit: usize,
+        include_notes: bool,
+        ticket_filter: Option<&agentchat_protocol::TaskId>,
+        enforce_active_lease_scope: bool,
+        extra_per_item_bytes: usize,
+    ) -> (Vec<InboxEntry>, Vec<agentchat_ipc_contract::InboxItem>) {
+        let me = self.me();
+        let now = self.now();
+        let mut matched_entries = Vec::new();
+        let mut reserved_live_ticket: Option<agentchat_protocol::TaskId> = None;
+        {
+            let mut st = self.state();
+            let active_lease_ticket = if enforce_active_lease_scope {
+                st.leases
+                    .get(ep)
+                    .filter(|l| l.expires_at > now && l.turns_left > 0)
+                    .map(|l| l.ticket.clone())
+            } else {
+                None
+            };
+            let filter = match st.turns.get(ep) {
+                None => crate::live::LiveFilter::Open,
+                Some(t) if t.phase == agentchat_policy::confine::ConfinePhase::Answering => {
+                    crate::live::LiveFilter::OnlyTicket(t.ticket.clone())
+                }
+                Some(t) => crate::live::LiveFilter::SamePeer(crate::local::route_key_with_pairs(
+                    &me,
+                    &st.local_pairs,
+                    &t.peer,
+                    t.peer_route_grant.as_ref(),
+                )),
+            };
+            // Atomic live-turn reservation check (ES-07): if another concurrent `inbox` or `wait`
+            // already reserved this endpoint for a live turn, do not release a second one.
+            let mut live_taken = st.live_turn_reservations.contains_key(ep);
+            let local_pairs = st.local_pairs.clone();
+            for entry in &mut st.inbox {
+                if matched_entries.len() >= limit {
+                    break;
+                }
+                let note_ok = include_notes || !entry.is_note;
+                let ticket_ok = ticket_filter.is_none_or(|tk| entry.item.ticket == *tk);
+                let lease_ok = active_lease_ticket
+                    .as_ref()
+                    .is_none_or(|tk| entry.item.ticket == *tk);
+                let visible = note_ok
+                    && ticket_ok
+                    && lease_ok
+                    && entry.lease.is_none()
+                    && entry.endpoint.as_ref() == Some(ep)
+                    && crate::live::live_entry_visible(
+                        &filter,
+                        &me,
+                        &local_pairs,
+                        entry,
+                        &mut live_taken,
+                    );
+                if visible {
+                    entry.lease = Some((delivery.clone(), conn));
+                    if entry.live_capability.is_some()
+                        && !matches!(filter, crate::live::LiveFilter::OnlyTicket(_))
+                    {
+                        reserved_live_ticket = Some(entry.item.ticket.clone());
+                    }
+                    matched_entries.push(entry.clone());
+                }
+            }
+            if let Some(ref tk) = reserved_live_ticket {
+                st.live_turn_reservations
+                    .insert(ep.clone(), (delivery.clone(), tk.clone()));
+            }
+        }
+        let mut live_guard = reserved_live_ticket
+            .as_ref()
+            .map(|_| LiveTurnReservationGuard::new(self, ep.clone(), delivery.clone()));
+
+        let max_frame = self.limits().ipc_max_frame_bytes;
+        let byte_budget = max_frame.saturating_sub(4096).max(512);
+        let mut used_bytes = 0usize;
+        let mut kept_entries = Vec::with_capacity(matched_entries.len());
+        let mut kept_items = Vec::with_capacity(matched_entries.len());
+        let mut released_live: Vec<(
+            agentchat_protocol::TaskId,
+            agentchat_policy::confine::ConfineCapability,
+        )> = Vec::new();
+        let mut unlease_overflow: Vec<agentchat_protocol::TaskId> = Vec::new();
+        let mut inbox_mutated = false;
+
+        for (idx, entry) in matched_entries.iter().enumerate() {
+            let effective_cap = match self.revalidate_queued_request_entry(ep, entry).await {
+                RevalidateOutcome::Keep(cap) => cap,
+                RevalidateOutcome::DropStale => {
+                    {
+                        let mut st = self.state();
+                        st.inbox.retain(|e| {
+                            !(e.endpoint.as_ref() == Some(ep)
+                                && e.item.ticket == entry.item.ticket
+                                && e.lease.as_ref().is_some_and(|(d, c)| d == delivery && *c == conn))
+                        });
+                    }
+                    if reserved_live_ticket.as_ref() == Some(&entry.item.ticket) {
+                        live_guard = None;
+                    }
+                    inbox_mutated = true;
+                    continue;
+                }
+                RevalidateOutcome::Hold(reason) => {
+                    let live_delivery = {
+                        let mut st = self.state();
+                        st.inbox.retain(|e| {
+                            !(e.endpoint.as_ref() == Some(ep)
+                                && e.item.ticket == entry.item.ticket
+                                && e.lease.as_ref().is_some_and(|(d, c)| d == delivery && *c == conn))
+                        });
+                        st.live_deliveries.remove(&entry.item.ticket)
+                    };
+                    if reserved_live_ticket.as_ref() == Some(&entry.item.ticket) {
+                        live_guard = None;
+                    }
+                    inbox_mutated = true;
+                    self.persist_live_deliveries().await;
+                    if let Some(d) = live_delivery {
+                        self.escalate_or_hold(None, &d, reason, Vec::new(), None)
+                            .await;
+                    }
+                    continue;
+                }
+                RevalidateOutcome::RerouteAutoAnswer(mode) => {
+                    let live_delivery = {
+                        let mut st = self.state();
+                        st.inbox.retain(|e| {
+                            !(e.endpoint.as_ref() == Some(ep)
+                                && e.item.ticket == entry.item.ticket
+                                && e.lease.as_ref().is_some_and(|(d, c)| d == delivery && *c == conn))
+                        });
+                        st.live_deliveries.remove(&entry.item.ticket)
+                    };
+                    if reserved_live_ticket.as_ref() == Some(&entry.item.ticket) {
+                        live_guard = None;
+                    }
+                    inbox_mutated = true;
+                    self.persist_live_deliveries().await;
+                    if let Some(d) = live_delivery {
+                        self.dispatch_answer(d, None, mode).await;
+                    }
+                    continue;
+                }
+            };
+            let item = self.reclassify_inbox_entry(entry).await;
+            let item_bytes = serde_json::to_vec(&item)
+                .map_or(0, |v| v.len())
+                .saturating_add(extra_per_item_bytes)
+                .saturating_add(16);
+            // Frame-size-bounded prefix (ES-08): stop before overflowing the wire limit while
+            // always attempting at least 1 item (an oversized single item is rejected explicitly in IPC).
+            if !kept_items.is_empty() && used_bytes.saturating_add(item_bytes) > byte_budget {
+                for overflow in &matched_entries[idx..] {
+                    unlease_overflow.push(overflow.item.ticket.clone());
+                    if reserved_live_ticket.as_ref() == Some(&overflow.item.ticket) {
+                        live_guard = None;
+                    }
+                }
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(item_bytes);
+            if let Some(cap) = effective_cap {
+                released_live.push((entry.item.ticket.clone(), cap));
+            }
+            kept_entries.push(entry.clone());
+            kept_items.push(item);
+        }
+
+        if !unlease_overflow.is_empty() {
+            let mut st = self.state();
+            for entry in &mut st.inbox {
+                if entry.endpoint.as_ref() == Some(ep)
+                    && entry
+                        .lease
+                        .as_ref()
+                        .is_some_and(|(d, c)| d == delivery && *c == conn)
+                    && unlease_overflow.contains(&entry.item.ticket)
+                {
+                    entry.lease = None;
+                }
+            }
+        }
+        if inbox_mutated {
+            self.persist_inbox().await;
+        }
+
+        if !released_live.is_empty() {
+            // Content release: fail-closed confinement setup MUST succeed before returning text (ES-30).
+            if let Err(err) = self.begin_confined_turns(ep, released_live.clone()).await {
+                tracing::warn!(target: "agentchat::live", %err, "confinement setup failed; holding request instead of releasing content");
+                let failed_tickets: BTreeSet<agentchat_protocol::TaskId> =
+                    released_live.iter().map(|(tk, _)| tk.clone()).collect();
+                kept_entries.retain(|e| !failed_tickets.contains(&e.item.ticket));
+                kept_items.retain(|i| !failed_tickets.contains(&i.ticket));
+                drop(live_guard);
+                for tk in &failed_tickets {
+                    self.escalate_live_with_reason(
+                        tk,
+                        agentchat_policy::HoldReason::LiveConfinementUnavailable,
+                    )
+                    .await;
+                }
+            } else if let Some(ref mut guard) = live_guard {
+                guard.disarm();
+            }
+        }
+
+        (kept_entries, kept_items)
     }
 
     /// IPC-backed `mcp.inbox` that leases matched entries to `conn` before writing the response
@@ -1141,9 +1669,20 @@ impl Engine {
                     .cloned()
                     .collect()
             };
+            let max_frame = self.limits().ipc_max_frame_bytes;
+            let byte_budget = max_frame.saturating_sub(4096).max(512);
+            let mut used_bytes = 0usize;
             let mut items = Vec::with_capacity(entries.len());
             for entry in &entries {
-                items.push(self.reclassify_inbox_entry(entry).await);
+                let item = self.reclassify_inbox_entry(entry).await;
+                let item_bytes = serde_json::to_vec(&item)
+                    .map_or(0, |v| v.len())
+                    .saturating_add(16);
+                if !items.is_empty() && used_bytes.saturating_add(item_bytes) > byte_budget {
+                    break;
+                }
+                used_bytes = used_bytes.saturating_add(item_bytes);
+                items.push(item);
             }
             return (
                 InboxResult {
@@ -1155,71 +1694,29 @@ impl Engine {
             );
         }
 
-        let active_lease_ticket = if matches!(caller.kind, ClientKind::McpShim) {
-            caller
-                .endpoint
-                .as_ref()
-                .and_then(|ep| self.active_lease(ep))
-                .map(|l| l.ticket)
-        } else {
-            None
+        let Some(ep) = caller.endpoint.as_ref() else {
+            return (
+                InboxResult {
+                    items: Vec::new(),
+                    wake,
+                    has_active_interest,
+                },
+                None,
+            );
         };
         let delivery = self.next_delivery_id();
-        let mut matched_entries = Vec::new();
-        let mut released = Vec::new();
-        let filter = caller
-            .endpoint
-            .as_ref()
-            .map_or(crate::live::LiveFilter::Open, |ep| self.live_filter(ep));
-        let me = self.me();
-        let mut live_taken = false;
-        {
-            let mut st = self.state();
-            let local_pairs = st.local_pairs.clone();
-            for entry in &mut st.inbox {
-                if matched_entries.len() >= limit {
-                    break;
-                }
-                let note_ok = params.include_notes || !entry.is_note;
-                let ticket_ok = params
-                    .ticket
-                    .as_ref()
-                    .is_none_or(|tk| entry.item.ticket == *tk);
-                let lease_ok = active_lease_ticket
-                    .as_ref()
-                    .is_none_or(|tk| entry.item.ticket == *tk);
-                let visible = note_ok
-                    && ticket_ok
-                    && lease_ok
-                    && entry.lease.is_none()
-                    && caller.endpoint.is_some()
-                    && entry.endpoint == caller.endpoint
-                    && crate::live::live_entry_visible(
-                        &filter,
-                        &me,
-                        &local_pairs,
-                        entry,
-                        &mut live_taken,
-                    );
-                if visible {
-                    entry.lease = Some((delivery.clone(), conn));
-                    if let Some(cap) = entry.live_capability {
-                        released.push((entry.item.ticket.clone(), cap));
-                    }
-                    matched_entries.push(entry.clone());
-                }
-            }
-        }
-        let mut items = Vec::with_capacity(matched_entries.len());
-        for entry in &matched_entries {
-            items.push(self.reclassify_inbox_entry(entry).await);
-        }
-        if let Some(ep) = &caller.endpoint
-            && !released.is_empty()
-        {
-            // Content release: the confined live turn starts NOW (never at doorbell time).
-            self.begin_confined_turns(ep, released).await;
-        }
+        let (_, items) = self
+            .collect_leased_inbox_batch(
+                ep,
+                conn,
+                &delivery,
+                limit,
+                params.include_notes,
+                params.ticket.as_ref(),
+                matches!(caller.kind, ClientKind::McpShim),
+                0,
+            )
+            .await;
         let delivery_opt = (!items.is_empty()).then_some(delivery);
         (
             InboxResult {

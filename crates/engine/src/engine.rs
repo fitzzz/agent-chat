@@ -3,7 +3,7 @@
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use agentchat_connector_api::{DeliveryOutcome, RingMode};
 use agentchat_crypto::{CryptoError, DeviceKeys, Opened, open_at_rest, seal_at_rest};
@@ -38,7 +38,7 @@ use crate::local::{LocalPair, LocalTaskBridge, LoopbackEnvelope};
 use crate::origin::{OriginEvidence, OwnDeviceConfirmation};
 use crate::rng::{EntropyRng, IdGen};
 use crate::view::ViewHost;
-use crate::{DaemonConfig, DaemonParts};
+use crate::{DaemonConfig, DaemonParts, NamedSecret, SharedScanner};
 
 /// Tainted-turn lease lifetime after `ApproveLive` (bounded in time and turns).
 pub const TAINTED_LEASE_S: u64 = 15 * 60;
@@ -57,7 +57,13 @@ const LEASES_SECRET_KEY: &str = "agentchat/tainted-leases";
 const RATE_STATE_SECRET_KEY: &str = "agentchat/rate-state";
 const OUTBOX_META_SECRET_KEY: &str = "agentchat/outbox-meta";
 const OUTBOUND_TICKETS_SECRET_KEY: &str = "agentchat/outbound-tickets";
+const INBOUND_TICKETS_SECRET_KEY: &str = "agentchat/inbound-tickets";
+const LIVE_DELIVERIES_SECRET_KEY: &str = "agentchat/live-deliveries";
 const PENDING_INBOX_ENTRIES_KEY: &str = "agentchat/pending-inbox-entries";
+/// Maximum number of completed/terminal tickets kept resident in memory before pruning (ES-69).
+const MAX_TERMINAL_TICKETS: usize = 512;
+/// Age threshold after which terminal tickets with no active references are evicted from memory.
+const TERMINAL_TICKET_RETENTION_S: u64 = 3_600;
 
 /// Monotonic identifier for a single local IPC connection (used to scope inbox leases).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -255,8 +261,11 @@ pub struct Ticket {
     pub origin_evidence: Option<OriginEvidence>,
     pub seq: u32,
     pub created_at: Timestamp,
-    /// Number of in-flight `ask(wait_s)` waiters (replies are returned inline instead of rung).
+    /// Number of in-flight `ask(wait_s)` or ticket-scoped `mcp.wait` waiters.
     pub waiting: u32,
+    /// Number of content-capable waiters (`ask(wait_s)` or `mcp.wait(ToolResult)`); only these
+    /// suppress doorbell ringing on reply arrival (ES-36).
+    pub content_waiters: u32,
     /// Owner explicitly approved a live-session turn for this ticket.
     pub live_approved: bool,
 }
@@ -271,6 +280,14 @@ impl Ticket {
                 | TaskState::InputRequired
                 | TaskState::AuthRequired
         )
+    }
+
+    /// Whether an inbound ticket can still be resumed and replied to after content pull
+    /// (includes `DeliveryUncertain` when the wake was uncertain but content remained unread).
+    #[must_use]
+    pub const fn can_resume_inbound(&self) -> bool {
+        matches!(self.direction, Direction::Inbound)
+            && (self.is_open() || matches!(self.state, TaskState::DeliveryUncertain))
     }
 }
 
@@ -363,6 +380,8 @@ pub struct PendingRedeem {
     pub session: SharedSessionId,
     pub owner: DeviceAddr,
     pub owner_keys: DevicePublicKeys,
+    /// Grantee's public key bundle sent in `ShareRedeem` (survives local KEM rotation).
+    pub grantee_keys: Option<DevicePublicKeys>,
     pub owner_display: String,
     pub title: String,
     pub expires_at: Timestamp,
@@ -383,12 +402,31 @@ impl fmt::Debug for PendingRedeem {
     }
 }
 
-/// Durable metadata for an outbox entry (recipient for receipt ownership checks + receipt flag).
+/// Durable metadata for an outbox entry (recipient for receipt ownership checks + receipt flag + optional request task).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxMeta {
     pub to: DeviceAddr,
     pub requires_receipt: bool,
     pub expires_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskId>,
+}
+
+/// Durable inbound ticket metadata for unread queued auto-live and owner-approved live requests
+/// so `mcp.reply` and confinement survive daemon restarts before first inbox read (ES-05).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredInboundTicket {
+    pub thread: ThreadId,
+    pub peer: DeviceAddr,
+    pub grant: GrantId,
+    pub session: Option<SharedSessionId>,
+    pub endpoint: Option<EndpointId>,
+    pub intent: Intent,
+    pub seq: u32,
+    pub created_at: Timestamp,
+    pub live_approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_evidence: Option<OriginEvidence>,
 }
 
 /// Durable outbound ticket metadata persisted across daemon restarts so asynchronous replies
@@ -434,12 +472,15 @@ pub struct ActivityRecord {
     pub at: Timestamp,
 }
 
-/// In-flight automatic answer job (cancelled on mode narrowing / revocation).
+/// In-flight automatic answer job (cancelled on mode narrowing / grant or session revocation).
 #[derive(Clone, Debug)]
 pub struct AnswerJob {
     pub session: SharedSessionId,
+    pub grant: GrantId,
+    pub peer: DeviceAddr,
     pub mode: AnsweringMode,
     pub generation: u32,
+    pub owner_released: bool,
     pub token: CancellationToken,
 }
 
@@ -470,7 +511,22 @@ pub struct State {
     pub hold_popup_tokens: BTreeMap<HoldId, String>,
     pub outbox_meta: BTreeMap<EnvelopeId, OutboxMeta>,
     pub outbound_tickets: BTreeMap<TaskId, StoredOutboundTicket>,
+    /// Durable inbound ticket metadata for queued/leased live requests (ES-05).
+    pub inbound_tickets: BTreeMap<TaskId, StoredInboundTicket>,
+    /// Tickets currently mid-reply to prevent concurrent double-sends (ES-45).
+    pub replying_tickets: BTreeSet<TaskId>,
+    /// Tasks whose wake attempt crashed (`dispatching` -> `DeliveryUncertain`); never rung twice (ES-02).
+    pub uncertain_ring_tasks: BTreeSet<TaskId>,
+    /// Envelopes currently persisted in `pending-inbox` awaiting completion/retry (ES-01, ES-03).
+    pub pending_inbox_ids: BTreeSet<EnvelopeId>,
+    /// Loopback envelopes currently persisted in `pending-loopback` awaiting completion/retry (ES-01, ES-03).
+    pub pending_loopback_ids: BTreeSet<EnvelopeId>,
+    /// Endpoints currently reserved for a live turn admission between lease and confinement setup (ES-07).
+    pub live_turn_reservations: BTreeMap<EndpointId, (DeliveryId, TaskId)>,
     pub login_poll_cancel: Option<CancellationToken>,
+    /// Monotonic generation incremented on every `start_login`, `sign_out`, or `set_server`
+    /// origin change so stale login completions can never overwrite newer auth state.
+    pub login_generation: u64,
     pub quiet_notes: u32,
     pub tampered_holds: u32,
     pub server_url: Option<String>,
@@ -493,6 +549,12 @@ pub struct State {
     pub live_deliveries: BTreeMap<TaskId, Cleared<InboundDelivery>>,
     /// Shares opened by `connect` from an agent session, paired as soon as `ShareAccept` lands.
     pub pending_pairs: BTreeMap<ShareId, EndpointId>,
+    /// Monotonic generation incremented on close-all so in-flight connects cannot create sessions
+    /// after the human closed everything.
+    pub connect_cancel_gen: u64,
+    /// Known grant expirations for received shares (so mirror grants and peer resolution enforce
+    /// the same deadline as the owner grant).
+    pub grant_expiries: BTreeMap<GrantId, Timestamp>,
     /// Locally confirmed own computers bound to Ed25519 signing keys (Law L8).
     pub own_devices: BTreeMap<DeviceId, OwnDeviceConfirmation>,
     /// Active zero-server same-PC local pairs keyed by `grant_b_to_a`.
@@ -513,11 +575,14 @@ pub struct Inner {
     pub endpoints: Arc<dyn Endpoints>,
     pub answerers: Vec<Arc<dyn Answerer>>,
     pub identity: LocalIdentity,
-    pub scanner: Scanner,
+    pub scanner: SharedScanner,
+    pub dynamic_secrets: Mutex<Vec<NamedSecret>>,
     pub ids: IdGen,
     pub state: Mutex<State>,
     pub secrets_lock: AsyncMutex<()>,
     pub pair_lock: AsyncMutex<()>,
+    pub auth_lock: AsyncMutex<()>,
+    pub session_create_lock: AsyncMutex<()>,
     pub views: ViewHost,
     pub answer_slots: Arc<Semaphore>,
     pub progress: Notify,
@@ -541,36 +606,47 @@ pub struct Engine {
     pub(crate) inner: Arc<Inner>,
 }
 
+fn build_engine_scanner(secrets: &[NamedSecret], salt: [u8; 16]) -> Arc<Scanner> {
+    let refs: Vec<agentchat_scanner::LocalSecret<'_>> = secrets
+        .iter()
+        .map(|s| agentchat_scanner::LocalSecret {
+            label: s.label.as_str(),
+            value: s.value.as_slice(),
+        })
+        .collect();
+    let deny_globs = crate::HARD_DENIED_GLOBS
+        .iter()
+        .map(|g| (*g).to_string())
+        .collect();
+    Arc::new(
+        Scanner::new(
+            Scanner::default_rules_toml(),
+            &refs,
+            PathPolicy {
+                shared_roots: Vec::new(),
+                deny_globs,
+            },
+            salt,
+        )
+        .or_else(|_| Scanner::with_default_rules(&refs, PathPolicy::default(), salt))
+        .unwrap_or_else(|_| unreachable!("built-in rules with empty path policy always build")),
+    )
+}
+
 impl Engine {
     /// Builds an engine from injected ports and a loaded identity.
     #[must_use]
     pub fn new(parts: DaemonParts, cfg: DaemonConfig, identity: LocalIdentity) -> Self {
         let ids = IdGen::new(Arc::clone(&parts.clock), Arc::clone(&parts.entropy));
-        let secrets: Vec<agentchat_scanner::LocalSecret<'_>> = cfg
-            .local_secrets
-            .iter()
-            .map(|s| agentchat_scanner::LocalSecret {
-                label: s.label.as_str(),
-                value: s.value.as_slice(),
-            })
-            .collect();
-        let deny_globs = crate::HARD_DENIED_GLOBS
-            .iter()
-            .map(|g| (*g).to_string())
-            .collect();
-        let scanner = Scanner::new(
-            Scanner::default_rules_toml(),
-            &secrets,
-            PathPolicy {
-                shared_roots: Vec::new(),
-                deny_globs,
-            },
-            identity.scanner_salt,
-        )
-        .or_else(|_| {
-            Scanner::with_default_rules(&secrets, PathPolicy::default(), identity.scanner_salt)
-        })
-        .unwrap_or_else(|_| unreachable!("built-in rules with empty path policy always build"));
+        let built_scanner = build_engine_scanner(&cfg.local_secrets, identity.scanner_salt);
+        let scanner: SharedScanner = match &cfg.shared_scanner {
+            Some(shared) => {
+                *shared.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&built_scanner);
+                Arc::clone(shared)
+            }
+            None => Arc::new(RwLock::new(built_scanner)),
+        };
+        let dynamic_secrets = Mutex::new(cfg.local_secrets.clone());
         let views = ViewHost::new(cfg.brand, *identity.view_key);
         let slots = usize::from(cfg.limits.answer_concurrency.max(1));
         let state = State {
@@ -590,10 +666,13 @@ impl Engine {
                 answerers: parts.answerers,
                 identity,
                 scanner,
+                dynamic_secrets,
                 ids,
                 state: Mutex::new(state),
                 secrets_lock: AsyncMutex::new(()),
                 pair_lock: AsyncMutex::new(()),
+                auth_lock: AsyncMutex::new(()),
+                session_create_lock: AsyncMutex::new(()),
                 views,
                 answer_slots: Arc::new(Semaphore::new(slots)),
                 progress: Notify::new(),
@@ -603,6 +682,77 @@ impl Engine {
                 local_loopback_rx: Mutex::new(Some(local_loopback_rx)),
                 cfg,
             }),
+        }
+    }
+
+    /// Returns the shared live-updatable scanner handle used by outbound DLP and answerers.
+    #[must_use]
+    pub fn shared_scanner(&self) -> SharedScanner {
+        Arc::clone(&self.inner.scanner)
+    }
+
+    /// Returns a snapshot of the current Outbound Scanner.
+    pub(crate) fn current_scanner(&self) -> Arc<Scanner> {
+        Arc::clone(
+            &self
+                .inner
+                .scanner
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// Adds or replaces exact local secret fingerprints by label and swaps the shared scanner
+    /// live (protecting both outbound DLP and shared-scanner answering workers immediately).
+    pub fn upsert_local_secrets(&self, updates: Vec<NamedSecret>) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .dynamic_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for secret in updates {
+            if let Some(existing) = guard.iter_mut().find(|s| s.label == secret.label) {
+                *existing = secret;
+            } else {
+                guard.push(secret);
+            }
+        }
+        let rebuilt = build_engine_scanner(&guard, self.inner.identity.scanner_salt);
+        *self
+            .inner
+            .scanner
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = rebuilt;
+    }
+
+    /// Removes a dynamic local secret fingerprint by label and rebuilds the shared scanner.
+    pub fn remove_local_secret(&self, label: &str) {
+        let mut guard = self
+            .inner
+            .dynamic_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|s| s.label != label);
+        if guard.len() != before {
+            let rebuilt = build_engine_scanner(&guard, self.inner.identity.scanner_salt);
+            *self
+                .inner
+                .scanner
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = rebuilt;
+        }
+    }
+
+    /// Collects workspace `.env*` secrets for `repo_root` via the configured collector (if any)
+    /// and updates the shared scanner live.
+    pub(crate) fn refresh_workspace_secrets(&self, repo_root: &std::path::Path) {
+        if let Some(collector) = &self.inner.cfg.workspace_secret_collector {
+            let found = collector(repo_root);
+            self.upsert_local_secrets(found);
         }
     }
 
@@ -711,6 +861,10 @@ impl Engine {
                 at,
             }));
         // Content-free metadata only (kind/enums/counters), best effort.
+        // Same-PC loopback exchanges (`peer == me`) stay strictly local (zero server calls, ES-64).
+        if peer.is_some_and(|p| *p == self.me()) {
+            return;
+        }
         let event = agentchat_server_contract::ActivityEventDto {
             kind,
             peer: peer.map(|p| p.participant.clone()),
@@ -820,7 +974,8 @@ impl Engine {
             server_url: st.server_url.clone(),
             active_sessions: u32::try_from(sessions.iter().filter(|s| !s.stopped).count())
                 .unwrap_or(u32::MAX),
-            pending_holds: u32::try_from(st.holds.len()).unwrap_or(u32::MAX),
+            pending_holds: u32::try_from(st.holds.len().saturating_add(st.action_holds.len()))
+                .unwrap_or(u32::MAX),
             paused: st.paused,
         }
     }
@@ -977,6 +1132,9 @@ impl Engine {
         endpoint: &EndpointId,
         doorbell: Cleared<Doorbell>,
     ) -> Result<DeliveryOutcome, EngineError> {
+        if self.state().uncertain_ring_tasks.contains(task) {
+            return Ok(DeliveryOutcome::Uncertain);
+        }
         let attempt = self
             .inner
             .store
@@ -1161,14 +1319,15 @@ impl Engine {
                 "publish_note requires a local human or the session's agent".to_string(),
             ));
         }
+        let scanner = self.current_scanner();
         let scan_field = |text: String| -> Result<(String, u32), EngineError> {
-            let report = self.inner.scanner.scan(&text);
+            let report = scanner.scan(&text);
             match report.worst_severity() {
                 None => Ok((text, 0)),
                 Some(worst) if worst >= Severity::High => Err(EngineError::HeldForOwner(format!(
                     "note contains a secret ({worst:?}) and was not published"
                 ))),
-                Some(_) => Ok(self.inner.scanner.redact(&text, &report)),
+                Some(_) => Ok(scanner.redact(&text, &report)),
             }
         };
         let (clean_title, r1) = scan_field(title)?;
@@ -1297,10 +1456,22 @@ impl Engine {
             rate: BTreeMap<GrantId, Vec<Timestamp>>,
             grant_auto_turns: BTreeMap<GrantId, Vec<Timestamp>>,
             repeats: BTreeMap<GrantId, (String, u32)>,
+            thread_auto_turns: Vec<(GrantId, ThreadId, u32)>,
+            thread_budgets: BTreeMap<ThreadId, u16>,
+            thread_turns_used: BTreeMap<ThreadId, u16>,
         }
         let _guard = self.inner.secrets_lock.lock().await;
         let snapshot = {
             let st = self.state();
+            let thread_auto_turns: Vec<(GrantId, ThreadId, u32)> = st
+                .thread_auto_turns_order
+                .iter()
+                .filter_map(|k| {
+                    st.thread_auto_turns
+                        .get(k)
+                        .map(|n| (k.0.clone(), k.1.clone(), *n))
+                })
+                .collect();
             PersistedRate {
                 rate: st
                     .rate
@@ -1317,6 +1488,9 @@ impl Engine {
                     .iter()
                     .map(|(g, (d, n))| (g.clone(), (crate::rng::to_hex(d), *n)))
                     .collect(),
+                thread_auto_turns,
+                thread_budgets: st.thread_budgets.clone(),
+                thread_turns_used: st.thread_turns_used.clone(),
             }
         };
         let _ = self
@@ -1333,6 +1507,12 @@ impl Engine {
             grant_auto_turns: BTreeMap<GrantId, Vec<Timestamp>>,
             #[serde(default)]
             repeats: BTreeMap<GrantId, (String, u32)>,
+            #[serde(default)]
+            thread_auto_turns: Vec<(GrantId, ThreadId, u32)>,
+            #[serde(default)]
+            thread_budgets: BTreeMap<ThreadId, u16>,
+            #[serde(default)]
+            thread_turns_used: BTreeMap<ThreadId, u16>,
         }
         let _guard = self.inner.secrets_lock.lock().await;
         let Some(loaded) = self
@@ -1374,6 +1554,27 @@ impl Engine {
             {
                 st.repeats.insert(grant, (arr, count));
             }
+        }
+        for (grant, thread, count) in loaded.thread_auto_turns {
+            if st.thread_auto_turns.len() >= MAX_TRACKED_THREADS {
+                break;
+            }
+            let key = (grant, thread);
+            if st.thread_auto_turns.insert(key.clone(), count).is_none() {
+                st.thread_auto_turns_order.push_back(key);
+            }
+        }
+        for (thread, budget) in loaded.thread_budgets {
+            if st.thread_budgets.len() >= MAX_TRACKED_THREADS {
+                break;
+            }
+            st.thread_budgets.insert(thread, budget);
+        }
+        for (thread, used) in loaded.thread_turns_used {
+            if st.thread_turns_used.len() >= MAX_TRACKED_THREADS {
+                break;
+            }
+            st.thread_turns_used.insert(thread, used);
         }
     }
 
@@ -1427,32 +1628,308 @@ impl Engine {
     }
 
     pub(crate) async fn load_outbound_tickets(&self) {
-        let _guard = self.inner.secrets_lock.lock().await;
-        let Some(loaded) = self
-            .get_encrypted_secret::<BTreeMap<TaskId, StoredOutboundTicket>>(
+        let loaded = {
+            let _guard = self.inner.secrets_lock.lock().await;
+            self.get_encrypted_secret::<BTreeMap<TaskId, StoredOutboundTicket>>(
                 OUTBOUND_TICKETS_SECRET_KEY,
                 b"agentchat/v1/outbound-tickets",
             )
             .await
-        else {
+        };
+        let Some(loaded) = loaded else {
+            return;
+        };
+        let revoked_received = self.state().revoked_received.clone();
+        let mut pruned = false;
+        for (task, rec) in loaded {
+            if revoked_received.contains(&rec.grant) {
+                pruned = true;
+                continue;
+            }
+            let task_row = self.inner.store.task_get(&task).await.ok().flatten();
+            let (state, reason, reply_text) = match task_row {
+                Some((s, r, txt))
+                    if matches!(
+                        s,
+                        TaskState::Submitted
+                            | TaskState::Working
+                            | TaskState::InputRequired
+                            | TaskState::AuthRequired
+                    ) =>
+                {
+                    (s, r, txt)
+                }
+                Some(_) => {
+                    pruned = true;
+                    continue;
+                }
+                None => (TaskState::Submitted, None, None),
+            };
+            let mut st = self.state();
+            st.outbound_tickets.insert(task.clone(), rec.clone());
+            // Hydrate into `state.tickets` so ticket_status, wait, and grant teardown find it
+            // immediately after restart without waiting for a late reply (ES-35).
+            st.tickets.entry(task.clone()).or_insert_with(|| Ticket {
+                task,
+                thread: rec.thread,
+                direction: Direction::Outbound,
+                peer: rec.peer,
+                grant: rec.grant,
+                session: rec.session,
+                endpoint: rec.endpoint,
+                intent: rec.intent,
+                state,
+                reason,
+                reply_text,
+                provenance: None,
+                reply_source: PeerOrigin::Peer,
+                reply_from: None,
+                origin_evidence: None,
+                seq: 0,
+                created_at: rec.created_at,
+                waiting: 0,
+                content_waiters: 0,
+                live_approved: false,
+            });
+        }
+        if pruned {
+            self.persist_outbound_tickets().await;
+        }
+    }
+
+    pub(crate) async fn persist_inbound_tickets(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot = self.state().inbound_tickets.clone();
+        let _ = self
+            .put_encrypted_secret(
+                INBOUND_TICKETS_SECRET_KEY,
+                b"agentchat/v1/inbound-tickets",
+                &snapshot,
+            )
+            .await;
+    }
+
+    /// Persists verified inbound ticket metadata so unread queued/leased live requests remain
+    /// replyable across daemon restarts (ES-05).
+    pub(crate) async fn record_stored_inbound_ticket(&self, ticket: &Ticket) {
+        if ticket.direction != Direction::Inbound {
+            return;
+        }
+        self.state().inbound_tickets.insert(
+            ticket.task.clone(),
+            StoredInboundTicket {
+                thread: ticket.thread.clone(),
+                peer: ticket.peer.clone(),
+                grant: ticket.grant.clone(),
+                session: ticket.session.clone(),
+                endpoint: ticket.endpoint.clone(),
+                intent: ticket.intent,
+                seq: ticket.seq,
+                created_at: ticket.created_at,
+                live_approved: ticket.live_approved,
+                origin_evidence: ticket.origin_evidence.clone(),
+            },
+        );
+        self.persist_inbound_tickets().await;
+    }
+
+    pub(crate) async fn forget_stored_inbound_ticket(&self, task: &TaskId) {
+        if self.state().inbound_tickets.remove(task).is_some() {
+            self.persist_inbound_tickets().await;
+        }
+    }
+
+    pub(crate) async fn load_inbound_tickets(&self) {
+        let loaded = {
+            let _guard = self.inner.secrets_lock.lock().await;
+            self.get_encrypted_secret::<BTreeMap<TaskId, StoredInboundTicket>>(
+                INBOUND_TICKETS_SECRET_KEY,
+                b"agentchat/v1/inbound-tickets",
+            )
+            .await
+        };
+        let Some(loaded) = loaded else {
+            return;
+        };
+        let mut pruned = false;
+        for (task, rec) in loaded {
+            let task_row = self.inner.store.task_get(&task).await.ok().flatten();
+            let state = match task_row {
+                Some((s, _, _))
+                    if matches!(
+                        s,
+                        TaskState::Submitted
+                            | TaskState::Working
+                            | TaskState::InputRequired
+                            | TaskState::AuthRequired
+                            | TaskState::DeliveryUncertain
+                    ) =>
+                {
+                    s
+                }
+                Some(_) => {
+                    pruned = true;
+                    continue;
+                }
+                None => TaskState::Working,
+            };
+            let grant_ok = self
+                .inner
+                .store
+                .grant(&rec.grant)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|g| !g.revoked && g.expires_at.is_none_or(|e| e > self.now()));
+            if !grant_ok {
+                pruned = true;
+                continue;
+            }
+            let mut st = self.state();
+            st.inbound_tickets.insert(task.clone(), rec.clone());
+            st.tickets.entry(task.clone()).or_insert_with(|| Ticket {
+                task,
+                thread: rec.thread,
+                direction: Direction::Inbound,
+                peer: rec.peer,
+                grant: rec.grant,
+                session: rec.session,
+                endpoint: rec.endpoint,
+                intent: rec.intent,
+                state,
+                reason: None,
+                reply_text: None,
+                provenance: None,
+                reply_source: PeerOrigin::Peer,
+                reply_from: None,
+                origin_evidence: rec.origin_evidence,
+                seq: rec.seq,
+                created_at: rec.created_at,
+                waiting: 0,
+                content_waiters: 0,
+                live_approved: rec.live_approved,
+            });
+        }
+        if pruned {
+            self.persist_inbound_tickets().await;
+        }
+    }
+
+    /// Persists MAC-authenticated `Cleared<InboundDelivery>` records for active/queued live turns
+    /// so `NoAnswer` escalation, `ring_next_live`, and `ring_action_approved` survive restarts (ES-06).
+    pub(crate) async fn persist_live_deliveries(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot: BTreeMap<TaskId, agentchat_policy::DeliveryRecord> = {
+            let st = self.state();
+            st.live_deliveries
+                .iter()
+                .filter_map(|(task, d)| {
+                    agentchat_policy::to_delivery_record(d, &self.inner.identity.clearance)
+                        .map(|rec| (task.clone(), rec))
+                })
+                .collect()
+        };
+        let _ = self
+            .put_encrypted_secret(
+                LIVE_DELIVERIES_SECRET_KEY,
+                b"agentchat/v1/live-deliveries",
+                &snapshot,
+            )
+            .await;
+    }
+
+    pub(crate) async fn load_live_deliveries(&self) {
+        let loaded = {
+            let _guard = self.inner.secrets_lock.lock().await;
+            self.get_encrypted_secret::<BTreeMap<TaskId, agentchat_policy::DeliveryRecord>>(
+                LIVE_DELIVERIES_SECRET_KEY,
+                b"agentchat/v1/live-deliveries",
+            )
+            .await
+        };
+        let Some(loaded) = loaded else {
             return;
         };
         let mut st = self.state();
         for (task, rec) in loaded {
-            st.outbound_tickets.insert(task, rec);
+            if let Some(delivery) =
+                agentchat_policy::restore_delivery(&rec, &self.inner.identity.clearance)
+            {
+                st.live_deliveries.insert(task, delivery);
+            }
         }
     }
 
-    pub(crate) async fn persist_inbox(&self) {
+    pub(crate) async fn persist_inbox_strict(&self) -> Result<(), EngineError> {
         let _guard = self.inner.secrets_lock.lock().await;
         let snapshot: Vec<InboxEntry> = self.state().inbox.clone();
-        let _ = self
-            .put_encrypted_secret(
-                PENDING_INBOX_ENTRIES_KEY,
-                b"agentchat/v1/pending-inbox-entries",
-                &snapshot,
-            )
-            .await;
+        self.put_encrypted_secret(
+            PENDING_INBOX_ENTRIES_KEY,
+            b"agentchat/v1/pending-inbox-entries",
+            &snapshot,
+        )
+        .await
+    }
+
+    pub(crate) async fn persist_inbox(&self) {
+        if let Err(err) = self.persist_inbox_strict().await {
+            tracing::warn!(target: "agentchat::inbox", %err, "failed to persist encrypted inbox");
+        }
+    }
+
+    /// Evicts oldest terminal tickets from in-memory `State.tickets` once over the bounded cap
+    /// or retention age, preserving tickets referenced by holds, turns, leases, inbox, jobs,
+    /// live deliveries, or active waiters (ES-69).
+    pub(crate) fn prune_terminal_tickets(&self) {
+        let now = self.now();
+        let cutoff = now.saturating_sub_secs(TERMINAL_TICKET_RETENTION_S);
+        let mut st = self.state();
+        let mut pinned: BTreeSet<TaskId> = BTreeSet::new();
+        for h in st.holds.values() {
+            pinned.insert(h.held.get().body.task.clone());
+        }
+        for ah in st.action_holds.values() {
+            pinned.insert(ah.ticket.clone());
+        }
+        for t in st.turns.values() {
+            pinned.insert(t.ticket.clone());
+        }
+        for l in st.leases.values() {
+            pinned.insert(l.ticket.clone());
+        }
+        for e in &st.inbox {
+            pinned.insert(e.item.ticket.clone());
+        }
+        for tk in st.jobs.keys() {
+            pinned.insert(tk.clone());
+        }
+        for tk in st.live_deliveries.keys() {
+            pinned.insert(tk.clone());
+        }
+        for tk in st.replying_tickets.iter() {
+            pinned.insert(tk.clone());
+        }
+        // First drop old terminal tickets past the retention threshold.
+        st.tickets.retain(|tk, t| {
+            t.is_open()
+                || t.waiting > 0
+                || pinned.contains(tk)
+                || t.created_at >= cutoff
+        });
+        // Then cap total remaining terminal tickets at MAX_TERMINAL_TICKETS (evicting oldest).
+        let mut terminal: Vec<(Timestamp, TaskId)> = st
+            .tickets
+            .iter()
+            .filter(|(tk, t)| !t.is_open() && t.waiting == 0 && !pinned.contains(*tk))
+            .map(|(tk, t)| (t.created_at, tk.clone()))
+            .collect();
+        if terminal.len() > MAX_TERMINAL_TICKETS {
+            terminal.sort_by_key(|(ts, _)| *ts);
+            let to_drop = terminal.len() - MAX_TERMINAL_TICKETS;
+            for (_, tk) in terminal.into_iter().take(to_drop) {
+                st.tickets.remove(&tk);
+            }
+        }
     }
 
     pub(crate) async fn load_inbox(&self) {

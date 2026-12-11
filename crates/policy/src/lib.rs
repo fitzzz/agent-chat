@@ -29,8 +29,8 @@ use std::collections::BTreeSet;
 use agentchat_crypto::{DeviceSecret, Opened};
 use agentchat_protocol::{
     ActionPolicy, AnsweringMode, BodyKind, ContentRef, Control, DeviceAddr, EnvelopeBody,
-    EnvelopeHeader, EnvelopeId, GrantId, Intent, PROTOCOL_VERSION, ReasonCode, RepoPolicy,
-    SharedSessionId, TaskId, Timestamp,
+    EnvelopeHeader, EnvelopeId, GrantId, Intent, PROTOCOL_VERSION, Provenance, ReasonCode,
+    RepoPolicy, SharedSessionId, TaskId, Timestamp,
 };
 use agentchat_scanner::{FindingKind, Scanner, Severity};
 use hmac::{Hmac, KeyInit, Mac as _};
@@ -578,6 +578,94 @@ pub struct RemovalStats {
     pub confusable_warning: bool,
 }
 
+impl RemovalStats {
+    /// Accumulates another `RemovalStats` into `self` with saturating counters.
+    pub fn merge(&mut self, other: &Self) {
+        self.controls_stripped = self
+            .controls_stripped
+            .saturating_add(other.controls_stripped);
+        self.escapes_stripped = self
+            .escapes_stripped
+            .saturating_add(other.escapes_stripped);
+        self.bidi_stripped = self.bidi_stripped.saturating_add(other.bidi_stripped);
+        self.zero_width_stripped = self
+            .zero_width_stripped
+            .saturating_add(other.zero_width_stripped);
+        self.unicode_tags_stripped = self
+            .unicode_tags_stripped
+            .saturating_add(other.unicode_tags_stripped);
+        self.leading_commands_escaped = self
+            .leading_commands_escaped
+            .saturating_add(other.leading_commands_escaped);
+        self.confusable_warning |= other.confusable_warning;
+    }
+}
+
+/// Sanitizes every peer-authored string field inside a [`ContentRef`].
+#[must_use]
+pub fn sanitize_content_ref(r: &ContentRef) -> (ContentRef, RemovalStats) {
+    let mut stats = RemovalStats::default();
+    let clean = match r {
+        ContentRef::RepoPath {
+            remote_hash,
+            commit,
+            path,
+            lines,
+        } => {
+            let (rh, s1) = sanitize(remote_hash);
+            let (cm, s2) = sanitize(commit);
+            let (pt, s3) = sanitize(path);
+            stats.merge(&s1);
+            stats.merge(&s2);
+            stats.merge(&s3);
+            ContentRef::RepoPath {
+                remote_hash: rh,
+                commit: cm,
+                path: pt,
+                lines: *lines,
+            }
+        }
+        ContentRef::Note { id, title } => {
+            let (t, s1) = sanitize(title);
+            stats.merge(&s1);
+            ContentRef::Note {
+                id: id.clone(),
+                title: t,
+            }
+        }
+        ContentRef::Url { url } => {
+            let (u, s1) = sanitize(url);
+            stats.merge(&s1);
+            ContentRef::Url { url: u }
+        }
+    };
+    (clean, stats)
+}
+
+/// Sanitizes every peer-authored reference string inside a [`Provenance`].
+#[must_use]
+pub fn sanitize_provenance(provenance: &Provenance) -> (Provenance, RemovalStats) {
+    let mut stats = RemovalStats::default();
+    let mut sources = Vec::with_capacity(provenance.sources.len());
+    for src in &provenance.sources {
+        let (clean, s) = sanitize_content_ref(src);
+        stats.merge(&s);
+        sources.push(clean);
+    }
+    (
+        Provenance {
+            answered_by: provenance.answered_by,
+            mode: provenance.mode,
+            as_of: provenance.as_of,
+            needs_owner: provenance.needs_owner,
+            redactions: provenance.redactions,
+            binding_generation: provenance.binding_generation,
+            sources,
+        },
+        stats,
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboundDelivery {
     pub envelope_id: EnvelopeId,
@@ -591,6 +679,18 @@ pub struct InboundDelivery {
     /// on an `Ask`/`Inform` request turns it into a hold instead).
     #[serde(default)]
     pub risk_chips: Vec<String>,
+    /// Target session resolved from the authenticated grant when `body.target` is omitted.
+    #[serde(default)]
+    pub resolved_target: Option<SharedSessionId>,
+}
+
+impl InboundDelivery {
+    /// Returns the explicit `body.target` when present, falling back to the authenticated
+    /// grant's target session (`resolved_target`).
+    #[must_use]
+    pub fn effective_target(&self) -> Option<&SharedSessionId> {
+        self.body.target.as_ref().or(self.resolved_target.as_ref())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -604,10 +704,31 @@ pub struct HeldRequest {
     pub sanitized_text: String,
     pub removal_stats: RemovalStats,
     pub received_at: Timestamp,
+    /// Target session resolved from the authenticated grant when `body.target` is omitted.
+    #[serde(default)]
+    pub resolved_target: Option<SharedSessionId>,
+}
+
+impl HeldRequest {
+    /// Returns the explicit `body.target` when present, falling back to the authenticated
+    /// grant's target session (`resolved_target`).
+    #[must_use]
+    pub fn effective_target(&self) -> Option<&SharedSessionId> {
+        self.body.target.as_ref().or(self.resolved_target.as_ref())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldRecord {
+    pub payload_json: String,
+    pub receipt_json: String,
+    pub mac: [u8; 32],
+}
+
+/// MAC-authenticated persistence record for a `Cleared<InboundDelivery>` (e.g. active confined
+/// live turns or queued automatic answer jobs surviving daemon restart).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryRecord {
     pub payload_json: String,
     pub receipt_json: String,
     pub mac: [u8; 32],
@@ -869,16 +990,6 @@ struct Content {
     chips: Vec<String>,
 }
 
-fn ref_strings<'a>(refs: impl IntoIterator<Item = &'a ContentRef>) -> Vec<String> {
-    refs.into_iter()
-        .map(|r| match r {
-            ContentRef::RepoPath { path, .. } => path.clone(),
-            ContentRef::Note { title, .. } => title.clone(),
-            ContentRef::Url { url } => url.clone(),
-        })
-        .collect()
-}
-
 fn outbound_ref_strings<'a>(refs: impl IntoIterator<Item = &'a ContentRef>) -> Vec<&'a str> {
     let mut out = Vec::new();
     for r in refs {
@@ -900,25 +1011,97 @@ fn outbound_ref_strings<'a>(refs: impl IntoIterator<Item = &'a ContentRef>) -> V
     out
 }
 
-fn analyze<'a>(text: &str, refs: impl IntoIterator<Item = &'a ContentRef>) -> Content {
-    let (clean, stats) = sanitize(text);
-    let sanitized_refs: Vec<String> = ref_strings(refs).iter().map(|r| sanitize(r).0).collect();
-    let chips = risk_chips(
-        core::iter::once(clean.as_str()).chain(sanitized_refs.iter().map(String::as_str)),
-    );
-    Content {
-        text: clean,
-        stats,
-        chips,
+fn analyze_body(body: &EnvelopeBody) -> (EnvelopeBody, Content) {
+    let mut sanitized_body = body.clone();
+    match &mut sanitized_body.kind {
+        BodyKind::Request(req) => {
+            let (clean, mut stats) = sanitize(&req.text);
+            let mut sanitized_refs = Vec::with_capacity(req.refs.len());
+            let mut ref_strs = Vec::new();
+            for r in &req.refs {
+                let (clean_ref, rs) = sanitize_content_ref(r);
+                stats.merge(&rs);
+                collect_ref_strings(&clean_ref, &mut ref_strs);
+                sanitized_refs.push(clean_ref);
+            }
+            req.refs = sanitized_refs;
+            let chips = risk_chips(
+                core::iter::once(clean.as_str()).chain(ref_strs.iter().map(String::as_str)),
+            );
+            (
+                sanitized_body,
+                Content {
+                    text: clean,
+                    stats,
+                    chips,
+                },
+            )
+        }
+        BodyKind::Reply(reply) => {
+            let (clean, mut stats) = sanitize(&reply.text);
+            let mut sanitized_refs = Vec::with_capacity(reply.refs.len());
+            let mut ref_strs = Vec::new();
+            for r in &reply.refs {
+                let (clean_ref, rs) = sanitize_content_ref(r);
+                stats.merge(&rs);
+                collect_ref_strings(&clean_ref, &mut ref_strs);
+                sanitized_refs.push(clean_ref);
+            }
+            reply.refs = sanitized_refs;
+            let (clean_prov, ps) = sanitize_provenance(&reply.provenance);
+            stats.merge(&ps);
+            for r in &clean_prov.sources {
+                collect_ref_strings(r, &mut ref_strs);
+            }
+            reply.provenance = clean_prov;
+            let chips = risk_chips(
+                core::iter::once(clean.as_str()).chain(ref_strs.iter().map(String::as_str)),
+            );
+            (
+                sanitized_body,
+                Content {
+                    text: clean,
+                    stats,
+                    chips,
+                },
+            )
+        }
+        BodyKind::Status(_) | BodyKind::Control(_) => (
+            sanitized_body,
+            Content {
+                text: String::new(),
+                stats: RemovalStats::default(),
+                chips: Vec::new(),
+            },
+        ),
     }
 }
 
+fn collect_ref_strings(r: &ContentRef, out: &mut Vec<String>) {
+    match r {
+        ContentRef::RepoPath {
+            remote_hash,
+            commit,
+            path,
+            ..
+        } => {
+            out.push(remote_hash.clone());
+            out.push(commit.clone());
+            out.push(path.clone());
+        }
+        ContentRef::Note { title, .. } => out.push(title.clone()),
+        ContentRef::Url { url } => out.push(url.clone()),
+    }
+}
+
+#[allow(clippy::too_many_arguments, reason = "internal helper threading policy state")]
 fn hold(
     mut ev: Eval,
     stage: Stage,
     note: &'static str,
     header: &EnvelopeHeader,
-    body: &EnvelopeBody,
+    body: EnvelopeBody,
+    resolved_target: Option<SharedSessionId>,
     reason: HoldReason,
     content: Content,
 ) -> InboundVerdict {
@@ -929,12 +1112,13 @@ fn hold(
         envelope_id: header.id.clone(),
         from: header.from.clone(),
         grant: header.grant.clone(),
-        body: body.clone(),
+        body,
         reason,
         risk_chips: content.chips,
         sanitized_text: content.text,
         removal_stats: content.stats,
         received_at: now,
+        resolved_target,
     };
     let receipt = ev.receipt();
     InboundVerdict::Hold(Cleared::mint(held, receipt))
@@ -944,7 +1128,8 @@ fn deliver(
     mut ev: Eval,
     note: &'static str,
     header: &EnvelopeHeader,
-    body: &EnvelopeBody,
+    body: EnvelopeBody,
+    resolved_target: Option<SharedSessionId>,
     route: AutoRoute,
     content: Content,
 ) -> InboundVerdict {
@@ -954,11 +1139,12 @@ fn deliver(
         envelope_id: header.id.clone(),
         from: header.from.clone(),
         grant: header.grant.clone(),
-        body: body.clone(),
+        body,
         route: route.into(),
         sanitized_text: content.text,
         removal_stats: content.stats,
         risk_chips: content.chips,
+        resolved_target,
     };
     let receipt = ev.receipt();
     InboundVerdict::Deliver(Cleared::mint(delivery, receipt))
@@ -991,6 +1177,82 @@ fn authorize_request(
         return Err("g4:target_mismatch");
     }
     Ok(())
+}
+
+/// Validates shared G0 (structure/version/suite), G1 (freshness/TTL), G4 (control grant binding),
+/// G6 (hop limit), and G7 (body size) gates for control envelopes routed through the engine's
+/// cryptographic control path. Preserves unpinned `ShareRedeem` and outbox `Receipt` rules.
+pub fn validate_control_envelope(
+    opened: &Opened,
+    body: &EnvelopeBody,
+    now: Timestamp,
+    limits: &Limits,
+) -> Result<(), (Stage, &'static str, ReasonCode)> {
+    let header = opened.header();
+    if opened.body().len() > limits.max_envelope_bytes as usize {
+        return Err((
+            Stage::Structure,
+            "g0:plaintext_exceeds_envelope_limit",
+            ReasonCode::TooLarge,
+        ));
+    }
+    match serde_json::from_slice::<EnvelopeBody>(opened.body()) {
+        Ok(parsed) if &parsed == body => {}
+        _ => {
+            return Err((
+                Stage::Structure,
+                "g0:malformed_or_mismatched_body",
+                ReasonCode::PolicyDenied,
+            ));
+        }
+    }
+    if header.v != PROTOCOL_VERSION {
+        return Err((
+            Stage::Version,
+            "g0:unsupported_version",
+            ReasonCode::UnsupportedVersion,
+        ));
+    }
+    if !agentchat_crypto::suite_supported(header.suite) {
+        return Err((
+            Stage::Version,
+            "g0:unsupported_suite",
+            ReasonCode::UnsupportedVersion,
+        ));
+    }
+    let sent = header.sent_at;
+    if header.ttl_s == 0 || header.ttl_s > limits.max_ttl_s {
+        return Err((Stage::Freshness, "g1:ttl_out_of_range", ReasonCode::Expired));
+    }
+    if sent > now.saturating_add_secs(u64::from(limits.max_clock_skew_s)) {
+        return Err((Stage::Freshness, "g1:from_future", ReasonCode::Expired));
+    }
+    if now > sent.saturating_add_secs(u64::from(header.ttl_s)) {
+        return Err((Stage::Freshness, "g1:expired", ReasonCode::Expired));
+    }
+    if body.hops >= limits.max_hops {
+        return Err((Stage::Hops, "g6:hop_limit", ReasonCode::PolicyDenied));
+    }
+    if opened.body().len() > limits.max_body_bytes as usize {
+        return Err((Stage::Size, "g7:too_large", ReasonCode::TooLarge));
+    }
+    match &body.kind {
+        BodyKind::Control(
+            Control::GrantRevoked { grant }
+            | Control::SessionDisconnect { grant, .. }
+            | Control::SessionConnect { grant, .. },
+        ) if grant != &header.grant => Err((
+            Stage::Authorization,
+            "g4:control_grant_mismatch",
+            ReasonCode::NotAuthorized,
+        )),
+        BodyKind::Control(_) => Ok(()),
+        _ => Err((
+            Stage::Structure,
+            "g0:expected_control_body",
+            ReasonCode::PolicyDenied,
+        )),
+    }
 }
 
 /// Deterministic inbound PolicyGuard (G0-G13). First failure wins.
@@ -1113,17 +1375,15 @@ pub fn evaluate_inbound(
                 return ev.reject(Stage::Size, "g7:too_large", ReasonCode::TooLarge, true);
             }
             ev.pass(Stage::Size);
-            let content = analyze(
-                &reply.text,
-                reply.refs.iter().chain(&reply.provenance.sources),
-            );
+            let (clean_body, content) = analyze_body(body);
             ev.pass(Stage::Sanitize);
             ev.pass_note(Stage::IntentAndRisk, "g11:reply_informational_chips_only");
             deliver(
                 ev,
                 "g13:reply_to_asker",
                 header,
-                body,
+                clean_body,
+                None,
                 AutoRoute::ReplyToAsker,
                 content,
             )
@@ -1174,7 +1434,8 @@ pub fn evaluate_inbound(
                 ev,
                 "g13:status_or_control_note",
                 header,
-                body,
+                body.clone(),
+                None,
                 AutoRoute::NoteNoWake,
                 content,
             )
@@ -1242,7 +1503,8 @@ fn evaluate_request(
     }
 
     // G10: sanitize (never fails).
-    let content = analyze(&req.text, &req.refs);
+    let (clean_body, content) = analyze_body(body);
+    let resolved_target = ctx.grant.map(|g| g.session.clone());
 
     if paused {
         return hold(
@@ -1250,7 +1512,8 @@ fn evaluate_request(
             Stage::MuteOrPause,
             "g5:owner_paused",
             header,
-            body,
+            clean_body,
+            resolved_target,
             HoldReason::Paused,
             content,
         );
@@ -1266,7 +1529,8 @@ fn evaluate_request(
             Stage::RateAndBudget,
             "g8:budget_exceeded",
             header,
-            body,
+            clean_body,
+            resolved_target,
             HoldReason::BudgetExceeded,
             content,
         );
@@ -1279,7 +1543,8 @@ fn evaluate_request(
             Stage::LoopBreaker,
             "g9:auto_round_trip_cap",
             header,
-            body,
+            clean_body,
+            resolved_target,
             HoldReason::LoopBreaker,
             content,
         );
@@ -1302,7 +1567,8 @@ fn evaluate_request(
                 Stage::IntentAndRisk,
                 "g11:intent_requires_owner",
                 header,
-                body,
+                clean_body,
+                resolved_target,
                 HoldReason::IntentRequiresOwner,
                 content,
             );
@@ -1316,7 +1582,8 @@ fn evaluate_request(
             Stage::IntentAndRisk,
             "g12:tripwire",
             header,
-            body,
+            clean_body,
+            resolved_target,
             HoldReason::SensitiveContent,
             content,
         );
@@ -1329,7 +1596,8 @@ fn evaluate_request(
             ev,
             "g13:inform_note",
             header,
-            body,
+            clean_body,
+            resolved_target,
             AutoRoute::NoteNoWake,
             content,
         );
@@ -1351,7 +1619,8 @@ fn evaluate_request(
                 Stage::Route,
                 "g13:action_needs_live_mode",
                 header,
-                body,
+                clean_body,
+                resolved_target,
                 HoldReason::IntentRequiresOwner,
                 content,
             );
@@ -1362,7 +1631,8 @@ fn evaluate_request(
                 Stage::Route,
                 "g13:live_confinement_unavailable",
                 header,
-                body,
+                clean_body,
+                resolved_target,
                 HoldReason::LiveConfinementUnavailable,
                 content,
             );
@@ -1371,7 +1641,8 @@ fn evaluate_request(
             ev,
             "g13:auto_live_act",
             header,
-            body,
+            clean_body,
+            resolved_target,
             AutoRoute::AutoLiveAct,
             content,
         );
@@ -1382,7 +1653,8 @@ fn evaluate_request(
             Stage::Route,
             "g13:ask_me_first",
             header,
-            body,
+            clean_body,
+            resolved_target,
             HoldReason::AskMeFirstMode,
             content,
         ),
@@ -1390,7 +1662,8 @@ fn evaluate_request(
             ev,
             "g13:auto_answer",
             header,
-            body,
+            clean_body,
+            resolved_target,
             AutoRoute::AutoAnswer(mode),
             content,
         ),
@@ -1398,7 +1671,8 @@ fn evaluate_request(
             ev,
             "g13:auto_live_read_only",
             header,
-            body,
+            clean_body,
+            resolved_target,
             AutoRoute::AutoLiveReadOnly,
             content,
         ),
@@ -1407,7 +1681,8 @@ fn evaluate_request(
             Stage::Route,
             "g13:live_confinement_unavailable",
             header,
-            body,
+            clean_body,
+            resolved_target,
             HoldReason::LiveConfinementUnavailable,
             content,
         ),
@@ -1461,6 +1736,7 @@ pub fn release(
         sanitized_text: req.sanitized_text,
         removal_stats: req.removal_stats,
         risk_chips: req.risk_chips,
+        resolved_target: req.resolved_target,
     };
     Some(Cleared::mint(delivery, receipt))
 }
@@ -1530,6 +1806,7 @@ pub fn escalate_cleared(
         sanitized_text: d.sanitized_text.clone(),
         removal_stats: d.removal_stats.clone(),
         received_at: now,
+        resolved_target: d.resolved_target.clone(),
     };
     Some(Cleared::mint(held, receipt))
 }
@@ -1641,13 +1918,23 @@ pub fn build_quiet_note(
 // ---------------------------------------------------------------------------------------
 
 const HELD_RECORD_DOMAIN: &[u8] = b"agentchat/v1/held-record";
+const DELIVERY_RECORD_DOMAIN: &[u8] = b"agentchat/v1/delivery-record";
 
 fn held_mac(key: &ClearanceKey, payload_json: &str, receipt_json: &str) -> [u8; 32] {
+    record_mac(HELD_RECORD_DOMAIN, key, payload_json, receipt_json)
+}
+
+fn record_mac(
+    domain: &[u8],
+    key: &ClearanceKey,
+    payload_json: &str,
+    receipt_json: &str,
+) -> [u8; 32] {
     let mut mac = match <HmacSha256 as KeyInit>::new_from_slice(key.as_bytes()) {
         Ok(m) => m,
         Err(_) => unreachable!("HMAC-SHA256 accepts any key length"),
     };
-    mac.update(HELD_RECORD_DOMAIN);
+    mac.update(domain);
     mac.update(&(payload_json.len() as u64).to_be_bytes());
     mac.update(payload_json.as_bytes());
     mac.update(&(receipt_json.len() as u64).to_be_bytes());
@@ -1677,6 +1964,66 @@ pub fn restore(record: &HeldRecord, key: &ClearanceKey) -> Option<Cleared<HeldRe
         return None;
     }
     let inner: HeldRequest = serde_json::from_str(&record.payload_json).ok()?;
+    let receipt: Receipt = serde_json::from_str(&record.receipt_json).ok()?;
+    if receipt.envelope_id != inner.envelope_id {
+        return None;
+    }
+    Some(Cleared::mint(inner, receipt))
+}
+
+/// Serializes and MACs a hop-0 automatic request `Cleared<InboundDelivery>` for restart
+/// recovery (confined live turns and durably queued automatic answer jobs).
+#[must_use]
+pub fn to_delivery_record(
+    delivery: &Cleared<InboundDelivery>,
+    key: &ClearanceKey,
+) -> Option<DeliveryRecord> {
+    let d = delivery.get();
+    if d.body.hops != 0
+        || !matches!(d.body.kind, BodyKind::Request(_))
+        || !matches!(
+            d.route,
+            Route::AutoLiveReadOnly | Route::AutoLiveAct | Route::AutoAnswer(_)
+        )
+    {
+        return None;
+    }
+    let payload_json = serde_json::to_string(d).ok()?;
+    let receipt_json = serde_json::to_string(delivery.receipt()).ok()?;
+    let mac = record_mac(DELIVERY_RECORD_DOMAIN, key, &payload_json, &receipt_json);
+    Some(DeliveryRecord {
+        payload_json,
+        receipt_json,
+        mac,
+    })
+}
+
+/// Verifies the MAC (constant time) and restores a hop-0 automatic request
+/// `Cleared<InboundDelivery>`.
+#[must_use]
+pub fn restore_delivery(
+    record: &DeliveryRecord,
+    key: &ClearanceKey,
+) -> Option<Cleared<InboundDelivery>> {
+    let expected = record_mac(
+        DELIVERY_RECORD_DOMAIN,
+        key,
+        &record.payload_json,
+        &record.receipt_json,
+    );
+    if !bool::from(expected.ct_eq(&record.mac)) {
+        return None;
+    }
+    let inner: InboundDelivery = serde_json::from_str(&record.payload_json).ok()?;
+    if inner.body.hops != 0
+        || !matches!(inner.body.kind, BodyKind::Request(_))
+        || !matches!(
+            inner.route,
+            Route::AutoLiveReadOnly | Route::AutoLiveAct | Route::AutoAnswer(_)
+        )
+    {
+        return None;
+    }
     let receipt: Receipt = serde_json::from_str(&record.receipt_json).ok()?;
     if receipt.envelope_id != inner.envelope_id {
         return None;

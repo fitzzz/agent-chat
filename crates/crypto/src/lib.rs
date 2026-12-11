@@ -548,13 +548,34 @@ impl DeviceKeys {
 
     #[must_use]
     pub fn public_keys(&self) -> DevicePublicKeys {
+        self.public_keys_for(&self.active_kem)
+    }
+
+    /// Returns the public key bundle corresponding to a specific active or retained KEM key id.
+    #[must_use]
+    pub fn public_keys_for_kem(&self, id: &KemKeyId) -> Option<DevicePublicKeys> {
+        self.find_kem(id).map(|k| self.public_keys_for(k))
+    }
+
+    /// Returns public key bundles for the active KEM and all retained KEMs (active first).
+    #[must_use]
+    pub fn all_public_keys(&self) -> Vec<DevicePublicKeys> {
+        let mut out = Vec::with_capacity(1 + self.retained_kems.len());
+        out.push(self.public_keys_for(&self.active_kem));
+        for kem in self.retained_kems.iter().rev() {
+            out.push(self.public_keys_for(kem));
+        }
+        out
+    }
+
+    fn public_keys_for(&self, kem: &KemKeyPair) -> DevicePublicKeys {
         DevicePublicKeys {
             sign: B64(self.signing.verifying_key().to_bytes().to_vec()),
-            kem_key_id: self.active_kem.key_id.clone(),
-            agree: B64(self.active_kem.public_bytes.clone()),
-            suite: self.active_kem.suite,
-            kem_cert_sig: B64(self.active_kem.cert_sig.to_vec()),
-            kem_not_after: self.active_kem.not_after,
+            kem_key_id: kem.key_id.clone(),
+            agree: B64(kem.public_bytes.clone()),
+            suite: kem.suite,
+            kem_cert_sig: B64(kem.cert_sig.to_vec()),
+            kem_not_after: kem.not_after,
         }
     }
 

@@ -89,12 +89,38 @@ async fn read_frame_into<R: AsyncBufRead + Unpin>(
     }
 }
 
+enum WriteJsonOutcome {
+    Ok,
+    TooLarge,
+    Io,
+}
+
 async fn write_json<W: AsyncWrite + Unpin, T: Serialize>(writer: &mut W, value: &T) -> bool {
     let Ok(mut line) = serde_json::to_vec(value) else {
         return false;
     };
     line.push(b'\n');
     writer.write_all(&line).await.is_ok() && writer.flush().await.is_ok()
+}
+
+/// Writes one NDJSON frame enforcing the negotiated `ipc_max_frame_bytes` ceiling (ES-08).
+async fn write_json_bounded<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+    max_bytes: usize,
+) -> WriteJsonOutcome {
+    let Ok(mut line) = serde_json::to_vec(value) else {
+        return WriteJsonOutcome::Io;
+    };
+    line.push(b'\n');
+    if line.len() > max_bytes {
+        return WriteJsonOutcome::TooLarge;
+    }
+    if writer.write_all(&line).await.is_ok() && writer.flush().await.is_ok() {
+        WriteJsonOutcome::Ok
+    } else {
+        WriteJsonOutcome::Io
+    }
 }
 
 fn ok_response(id: u64, result: Value) -> JsonRpcResponse {
@@ -182,12 +208,15 @@ impl IpcServer {
     }
 
     /// Accept loop over a platform `IpcListener` until `shutdown`. Enforces a concurrency ceiling,
-    /// retries transient accept errors with exponential backoff, and bounds handshake duration.
+    /// retries transient accept errors with exponential backoff, bounds handshake duration, and
+    /// drains active IPC handlers cleanly on shutdown (ES-72).
     pub async fn serve(self, listener: Box<dyn IpcListener>, shutdown: CancellationToken) {
         let slots = Arc::new(Semaphore::new(self.max_connections.max(1)));
         let this = Arc::new(self);
         let mut backoff = ACCEPT_BACKOFF_MIN;
+        let mut active: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
         loop {
+            while active.try_join_next().is_some() {}
             let permit = tokio::select! {
                 () = shutdown.cancelled() => break,
                 p = Arc::clone(&slots).acquire_owned() => match p {
@@ -202,7 +231,7 @@ impl IpcServer {
                         backoff = ACCEPT_BACKOFF_MIN;
                         let server = Arc::clone(&this);
                         let conn_shutdown = shutdown.clone();
-                        tokio::spawn(async move {
+                        active.spawn(async move {
                             let _permit = permit;
                             server.serve_connection_until(conn, conn_shutdown).await;
                         });
@@ -223,6 +252,11 @@ impl IpcServer {
                 },
             }
         }
+        // Bounded graceful drain of in-flight IPC connection handlers (ES-72).
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while active.join_next().await.is_some() {}
+        })
+        .await;
     }
 
     /// Serves one authenticated connection (handshake, dispatch loop, view pushes).
@@ -517,15 +551,32 @@ impl IpcServer {
                     },
                     Err(e) => (err_response(id, e.code(), e.to_string()), None),
                 };
-                if !write_json(writer, &resp).await {
-                    drop(accept_guard);
-                    self.engine.release_leases(session.conn_id);
-                    return false;
+                match write_json_bounded(writer, &resp, max).await {
+                    WriteJsonOutcome::Ok => {
+                        if let Some(guard) = accept_guard.as_mut() {
+                            guard.confirm_delivered();
+                        }
+                        true
+                    }
+                    WriteJsonOutcome::TooLarge => {
+                        drop(accept_guard);
+                        self.engine.release_leases(session.conn_id);
+                        write_json(
+                            writer,
+                            &err_response(
+                                id,
+                                codes::INVALID_REQUEST,
+                                "response exceeds IPC frame limit",
+                            ),
+                        )
+                        .await
+                    }
+                    WriteJsonOutcome::Io => {
+                        drop(accept_guard);
+                        self.engine.release_leases(session.conn_id);
+                        false
+                    }
                 }
-                if let Some(guard) = accept_guard.as_mut() {
-                    guard.confirm_delivered();
-                }
-                true
             }
             IpcMethod::McpInbox => {
                 let p: InboxParams = if req.params.is_null() {
@@ -547,17 +598,33 @@ impl IpcServer {
                     Ok(v) => ok_response(id, v),
                     Err(e) => err_response(id, e.code(), e.to_string()),
                 };
-                if !write_json(writer, &resp).await {
-                    self.engine.release_leases(session.conn_id);
-                    return false;
+                match write_json_bounded(writer, &resp, max).await {
+                    WriteJsonOutcome::Ok => {
+                        if let Some(delivery) = delivery_opt {
+                            let _ = self
+                                .engine
+                                .ack(&session.caller, session.conn_id, &AckParams { delivery })
+                                .await;
+                        }
+                        true
+                    }
+                    WriteJsonOutcome::TooLarge => {
+                        self.engine.release_leases(session.conn_id);
+                        write_json(
+                            writer,
+                            &err_response(
+                                id,
+                                codes::INVALID_REQUEST,
+                                "response exceeds IPC frame limit",
+                            ),
+                        )
+                        .await
+                    }
+                    WriteJsonOutcome::Io => {
+                        self.engine.release_leases(session.conn_id);
+                        false
+                    }
                 }
-                if let Some(delivery) = delivery_opt {
-                    let _ = self
-                        .engine
-                        .ack(&session.caller, session.conn_id, &AckParams { delivery })
-                        .await;
-                }
-                true
             }
             _ => {
                 let resp = match self.dispatch(session, method, req.params).await {

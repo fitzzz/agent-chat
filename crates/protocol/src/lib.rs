@@ -637,6 +637,37 @@ impl fmt::Debug for ShareLink {
     }
 }
 
+/// Normalizes an `http(s)` server URL to its canonical origin plus optional normalized base path
+/// (without trailing slash, query, fragment, or userinfo).
+#[must_use]
+pub fn canonical_server_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        return None;
+    }
+    let clean_path = parsed.path().trim_end_matches('/');
+    if clean_path.is_empty() {
+        Some(origin)
+    } else {
+        Some(format!("{origin}{clean_path}"))
+    }
+}
+
 impl ShareLink {
     #[must_use]
     pub fn to_https_url(&self) -> String {
@@ -675,15 +706,26 @@ impl ShareLink {
 
         let (server, share_str) = if parsed.scheme() == "http" || parsed.scheme() == "https" {
             let origin = parsed.origin().ascii_serialization();
-            let mut segments = parsed
+            let mut segments: Vec<&str> = parsed
                 .path_segments()
-                .ok_or(ShareLinkError::MissingShareId)?;
-            let first = segments.next().ok_or(ShareLinkError::MissingShareId)?;
-            let second = segments.next().ok_or(ShareLinkError::MissingShareId)?;
-            if first != "s" {
+                .ok_or(ShareLinkError::MissingShareId)?
+                .collect();
+            if segments.last() == Some(&"") {
+                segments.pop();
+            }
+            if segments.len() < 2
+                || segments.iter().any(|s| s.is_empty())
+                || segments[segments.len() - 2] != "s"
+            {
                 return Err(ShareLinkError::MissingShareId);
             }
-            (origin, second.to_string())
+            let prefix = &segments[..segments.len() - 2];
+            let server = if prefix.is_empty() {
+                origin
+            } else {
+                format!("{origin}/{}", prefix.join("/"))
+            };
+            (server, segments[segments.len() - 1].to_string())
         } else {
             // Custom scheme: `<scheme>://open?server=<origin>&share=<sh_...>#v=1&k=...`
             let mut server_q: Option<String> = None;
@@ -752,6 +794,35 @@ mod tests {
         );
         let parsed_custom = ShareLink::parse_url(&custom).unwrap();
         assert_eq!(parsed_custom, link);
+
+        // Subpath, explicit port, and trailing slash variants round-trip cleanly.
+        for base in [
+            "https://chat.example.com/team",
+            "https://chat.example.com:8443/org/team",
+            "http://127.0.0.1:8080/chat",
+            "https://chat.example.com",
+        ] {
+            let sub = ShareLink {
+                server: base.to_string(),
+                share: share.clone(),
+                secret: [0xCD; 32],
+            };
+            let encoded = sub.to_https_url();
+            assert_eq!(ShareLink::parse_url(&encoded).unwrap(), sub);
+            assert_eq!(
+                canonical_server_url(&format!("{base}/")),
+                Some(base.to_string())
+            );
+        }
+        // Extra trailing segment after /s/<share> is rejected.
+        let bad = format!(
+            "https://chat.example.com/team/s/{share}/extra#v=1&k={}",
+            URL_SAFE_NO_PAD.encode([0xCD; 32])
+        );
+        assert!(matches!(
+            ShareLink::parse_url(&bad),
+            Err(ShareLinkError::MissingShareId)
+        ));
     }
 
     #[test]

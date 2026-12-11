@@ -40,7 +40,7 @@ pub mod wait;
 
 use core::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use agentchat_brand::Brand;
@@ -51,6 +51,7 @@ use agentchat_ports::{
     SharedSessionRecord, Store,
 };
 use agentchat_protocol::RepoPolicy;
+use agentchat_scanner::Scanner;
 use futures_util::future::BoxFuture;
 use thiserror::Error;
 use tokio::task::JoinHandle;
@@ -115,6 +116,13 @@ pub type RepoOpener =
 /// Keeps OS-specific file permissions out of the portable Ring-2 engine (Law L1 / Rule A6).
 pub type PrivateFileWriter = Arc<dyn Fn(&Path, &[u8]) -> Result<(), String> + Send + Sync>;
 
+/// Composition-root supplied collector of approved workspace secret values (e.g. `.env*` files)
+/// so the portable Ring-2 engine can refresh DLP fingerprints without performing filesystem I/O.
+pub type WorkspaceSecretCollector = Arc<dyn Fn(&Path) -> Vec<NamedSecret> + Send + Sync>;
+
+/// Live-updatable Outbound Scanner handle shared between the engine and answering workers.
+pub type SharedScanner = Arc<RwLock<Arc<Scanner>>>;
+
 /// Exact local secret value fingerprinted by the Outbound Scanner (live env / `.env*` values).
 #[derive(Clone)]
 pub struct NamedSecret {
@@ -154,6 +162,10 @@ pub struct DaemonConfig {
     pub write_private_file: Option<PrivateFileWriter>,
     /// Exact-value secrets the Outbound Scanner must never let leave the device.
     pub local_secrets: Vec<NamedSecret>,
+    /// Optional shared scanner handle synchronized with answering workers (ES-16/ES-17).
+    pub shared_scanner: Option<SharedScanner>,
+    /// Optional workspace `.env*` secret collector invoked when sessions share a repo root.
+    pub workspace_secret_collector: Option<WorkspaceSecretCollector>,
 }
 
 impl fmt::Debug for DaemonConfig {
@@ -166,6 +178,11 @@ impl fmt::Debug for DaemonConfig {
             .field("repo_opener", &self.repo_opener.is_some())
             .field("write_private_file", &self.write_private_file.is_some())
             .field("local_secrets", &self.local_secrets.len())
+            .field("shared_scanner", &self.shared_scanner.is_some())
+            .field(
+                "workspace_secret_collector",
+                &self.workspace_secret_collector.is_some(),
+            )
             .finish()
     }
 }
@@ -180,6 +197,8 @@ impl Default for DaemonConfig {
             repo_opener: None,
             write_private_file: None,
             local_secrets: Vec::new(),
+            shared_scanner: None,
+            workspace_secret_collector: None,
         }
     }
 }

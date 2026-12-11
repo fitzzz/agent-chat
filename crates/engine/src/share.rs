@@ -47,6 +47,7 @@ use crate::ask::{matches_query, share_match_candidates};
 use crate::engine::{
     Caller, Engine, EngineError, MAX_LABEL_CHARS, OwnerShare, PendingRedeem, sanitize_label,
 };
+use crate::pipeline::outbound::SendOutcome;
 use crate::rng::{EntropyRng, from_hex, to_hex};
 
 /// Default share-link lifetime.
@@ -91,9 +92,47 @@ struct StoredPendingRedeem {
     session: SharedSessionId,
     owner: DeviceAddr,
     owner_keys: DevicePublicKeys,
+    #[serde(default)]
+    grantee_keys: Option<DevicePublicKeys>,
     owner_display: String,
     title: String,
     expires_at: Timestamp,
+}
+
+fn normalize_shared_root(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    let stripped = trimmed
+        .trim_start_matches("./")
+        .trim_end_matches('/');
+    if stripped.is_empty() || stripped == "." {
+        return (!trimmed.is_empty()).then(|| ".".to_string());
+    }
+    if stripped.starts_with('/') || stripped.split('/').any(|c| c == ".." || c == ".") {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+fn root_covers(existing: &str, candidate: &str) -> bool {
+    existing == "."
+        || existing == candidate
+        || candidate
+            .strip_prefix(existing)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Returns `true` when `next` grants access to any folder not already covered by `prev`.
+fn shared_paths_widened(prev: &[String], next: &[String]) -> bool {
+    let prev_norm: Vec<String> = prev.iter().filter_map(|p| normalize_shared_root(p)).collect();
+    for cand in next {
+        let Some(c_norm) = normalize_shared_root(cand) else {
+            return true;
+        };
+        if !prev_norm.iter().any(|old| root_covers(old, &c_norm)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Default intents granted on redemption. `RequestAction` passes G4 and is decided at G11
@@ -106,17 +145,10 @@ pub fn default_intents() -> BTreeSet<Intent> {
         .collect()
 }
 
-/// Normalizes a server URL to its canonical ASCII origin (`scheme://host[:port]`) using
-/// `ShareLink::parse_url` (which parses via `url::Url`).
+/// Normalizes a server URL to its canonical ASCII origin plus optional base path
+/// (`scheme://host[:port][/prefix]`) using `agentchat_protocol::canonical_server_url`.
 pub(crate) fn canonical_origin(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let probe = format!(
-        "{trimmed}/s/sh_01ARZ3NDEKTSV4RRFFQ69G5FAV#v=1&k=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-    );
-    ShareLink::parse_url(&probe).ok().map(|l| l.server.clone())
+    agentchat_protocol::canonical_server_url(raw)
 }
 
 impl Engine {
@@ -142,6 +174,7 @@ impl Engine {
             .into_iter()
             .find(|e| e.id == endpoint_id)
             .ok_or_else(|| EngineError::NotFound(format!("endpoint {}", endpoint_id.0)))?;
+        let _create_guard = self.inner.session_create_lock.lock().await;
         let now = self.now();
         let existing = self
             .inner
@@ -167,6 +200,23 @@ impl Engine {
             ));
         }
         let existed = existing.is_some();
+        let existed_as_owner = existing.as_ref().is_some_and(|s| !s.is_grantee);
+        let prev_paths = existing
+            .as_ref()
+            .map(|s| s.shared_paths.clone())
+            .unwrap_or_default();
+        let paths_changed = existed_as_owner
+            && !params.shared_paths.is_empty()
+            && params.shared_paths != prev_paths;
+        if paths_changed
+            && shared_paths_widened(&prev_paths, &params.shared_paths)
+            && !caller.is_local_human()
+        {
+            return Err(EngineError::Forbidden(
+                "agents cannot widen shared folders on an existing session; widen from a local prompt"
+                    .to_string(),
+            ));
+        }
         let mut session = existing.unwrap_or_else(|| SharedSessionRecord {
             id: self.inner.ids.session(),
             endpoint: endpoint_id.clone(),
@@ -190,6 +240,10 @@ impl Engine {
         if !params.shared_paths.is_empty() {
             session.shared_paths.clone_from(&params.shared_paths);
         }
+        session.is_grantee = false;
+        if let Some(repo_root) = session.repo_root.as_deref() {
+            self.refresh_workspace_secrets(repo_root);
+        }
         // Repository policy can only clamp downward (and fails closed on policy/repo errors).
         let mut mode = requested;
         if let Some(policy) = self.repo_policy_fail_closed(&session) {
@@ -200,10 +254,11 @@ impl Engine {
             }
         }
         let narrowed = prev_mode.is_some_and(|cur| mode < cur);
+        let mode_changed = prev_mode.is_some_and(|cur| mode != cur);
         session.mode = mode;
 
         // Guard against concurrent `sync_server_sessions` falsely revoking a session mid-creation,
-        // and avoid persisting a brand-new SharedSessionRecord until the server accepts it.
+        // and avoid persisting session or folder/mode mutations until the server accepts the share.
         struct CreatingSessionGuard<'a> {
             engine: &'a Engine,
             session_id: SharedSessionId,
@@ -221,14 +276,6 @@ impl Engine {
             engine: self,
             session_id: session.id.clone(),
         };
-
-        if existed {
-            self.inner.store.put_shared_session(&session).await?;
-            if narrowed {
-                let _ = self.inner.store.set_mode(&session.id, mode).await;
-                self.cancel_jobs(&session.id, Some(mode));
-            }
-        }
 
         // Mint ShareId BEFORE sealing so HKDF salt and AES-GCM AAD bind directly to ShareId
         // (matching browser landing.js and server CreateShareBody.id).
@@ -287,8 +334,35 @@ impl Engine {
                     .to_string(),
             ));
         }
-        if !existed {
-            self.inner.store.put_shared_session(&session).await?;
+        let effective_expiry = expires_at.min(record.expires_at);
+        let owner_share = OwnerShare {
+            share: record.id.clone(),
+            session: session.id.clone(),
+            key_auth: Zeroizing::new(derived.key_auth_key),
+            mode,
+            expires_at: effective_expiry,
+            single_use,
+            for_participant: params.for_participant.clone(),
+        };
+        // Persist owner share proof BEFORE mutating local session or returning the URL; compensate
+        // at the directory if SecretStore persistence fails (ES-48).
+        if let Err(err) = self.persist_owner_share(&owner_share).await {
+            let _ = self.inner.directory.revoke_share(&record.id).await;
+            return Err(err);
+        }
+        if paths_changed && !mode_changed {
+            session.binding_generation = session.binding_generation.saturating_add(1);
+        }
+        self.inner.store.put_shared_session(&session).await?;
+        if existed && mode_changed {
+            // Apply mode transition across existing grants and bump binding_generation (ES-70).
+            self.inner.store.set_mode(&session.id, mode).await?;
+            if narrowed {
+                self.cancel_jobs(&session.id, Some(mode));
+            }
+        } else if paths_changed {
+            // Cancel in-flight jobs that may have used a wider folder set.
+            self.cancel_jobs(&session.id, None);
         }
         let cleared_dirty = {
             let mut st = self.state();
@@ -302,17 +376,6 @@ impl Engine {
         if cleared_dirty.1 {
             self.persist_pending_server_stops().await;
         }
-        let effective_expiry = expires_at.min(record.expires_at);
-        let owner_share = OwnerShare {
-            share: record.id.clone(),
-            session: session.id.clone(),
-            key_auth: Zeroizing::new(derived.key_auth_key),
-            mode,
-            expires_at: effective_expiry,
-            single_use,
-            for_participant: params.for_participant.clone(),
-        };
-        self.persist_owner_share(&owner_share).await;
         {
             let mut st = self.state();
             st.owner_shares.insert(record.id.clone(), owner_share);
@@ -344,7 +407,7 @@ impl Engine {
         })
     }
 
-    async fn persist_owner_share(&self, share: &OwnerShare) {
+    async fn persist_owner_share(&self, share: &OwnerShare) -> Result<(), EngineError> {
         let _guard = self.inner.secrets_lock.lock().await;
         let secrets = &self.inner.platform.secrets;
         let stored = StoredOwnerShare {
@@ -355,21 +418,35 @@ impl Engine {
             single_use: share.single_use,
             for_participant: share.for_participant.clone(),
         };
-        if let Ok(json) = serde_json::to_vec(&stored) {
-            let _ = secrets
-                .put(&format!("agentchat/share/{}", share.share), &json)
-                .await;
-        }
-        let mut index: Vec<ShareId> = match secrets.get(SHARE_INDEX_KEY).await {
-            Ok(Some(raw)) => serde_json::from_slice(&raw).unwrap_or_default(),
-            _ => Vec::new(),
+        let share_json = serde_json::to_vec(&stored)
+            .map_err(|e| EngineError::Internal(format!("encode owner share: {e}")))?;
+        let mut index: Vec<ShareId> = match secrets
+            .get(SHARE_INDEX_KEY)
+            .await
+            .map_err(|e| EngineError::Unavailable(format!("read share index: {e}")))?
+        {
+            None => Vec::new(),
+            Some(raw) => serde_json::from_slice(&raw)
+                .map_err(|e| EngineError::Unavailable(format!("corrupt share index: {e}")))?,
         };
+        secrets
+            .put(&format!("agentchat/share/{}", share.share), &share_json)
+            .await
+            .map_err(|e| EngineError::Unavailable(format!("persist owner share: {e}")))?;
         if !index.contains(&share.share) {
             index.push(share.share.clone());
+            let index_json = serde_json::to_vec(&index)
+                .map_err(|e| EngineError::Internal(format!("encode share index: {e}")))?;
+            if let Err(e) = secrets.put(SHARE_INDEX_KEY, &index_json).await {
+                let _ = secrets
+                    .delete(&format!("agentchat/share/{}", share.share))
+                    .await;
+                return Err(EngineError::Unavailable(format!(
+                    "persist share index: {e}"
+                )));
+            }
         }
-        if let Ok(json) = serde_json::to_vec(&index) {
-            let _ = secrets.put(SHARE_INDEX_KEY, &json).await;
-        }
+        Ok(())
     }
 
     /// Reloads unexpired open owner shares from the `SecretStore` after a restart.
@@ -425,6 +502,7 @@ impl Engine {
             session: pending.session.clone(),
             owner: pending.owner.clone(),
             owner_keys: pending.owner_keys.clone(),
+            grantee_keys: pending.grantee_keys.clone(),
             owner_display: pending.owner_display.clone(),
             title: pending.title.clone(),
             expires_at: pending.expires_at,
@@ -513,6 +591,7 @@ impl Engine {
                     session: stored.session,
                     owner: stored.owner,
                     owner_keys: stored.owner_keys,
+                    grantee_keys: stored.grantee_keys,
                     owner_display: stored.owner_display,
                     title: stored.title,
                     expires_at: stored.expires_at,
@@ -866,6 +945,7 @@ impl Engine {
             session: redeemed.share.shared_session.clone(),
             owner: owner.clone(),
             owner_keys,
+            grantee_keys: Some(my_keys.clone()),
             owner_display: owner_display.clone(),
             title: session_label.clone(),
             expires_at: redeemed.share.expires_at,
@@ -886,8 +966,26 @@ impl Engine {
                 proof: B64(proof.to_vec()),
             }),
         };
-        self.send_body(&owner, &redeemed.grant_id, body, false)
-            .await?;
+        match self
+            .send_body(&owner, &redeemed.grant_id, body, false)
+            .await
+        {
+            Ok(SendOutcome::Sent { .. }) => {}
+            Ok(SendOutcome::Blocked(code)) => {
+                self.forget_pending_redeem(&link.share).await;
+                return Err(EngineError::Policy(code));
+            }
+            Ok(SendOutcome::Held { .. }) => {
+                self.forget_pending_redeem(&link.share).await;
+                return Err(EngineError::Unavailable(
+                    "share redeem control message was blocked by outbound policy".to_string(),
+                ));
+            }
+            Err(err) => {
+                self.forget_pending_redeem(&link.share).await;
+                return Err(err);
+            }
+        }
         Ok(OpenShareResult {
             share: link.share.clone(),
             session: redeemed.share.shared_session,
@@ -927,6 +1025,7 @@ impl Engine {
         claimed_keys: &DevicePublicKeys,
         proof: &[u8],
     ) -> Result<(), EngineError> {
+        let _pair_guard = self.inner.pair_lock.lock().await;
         let now = self.now();
         let owner_share = self
             .state()
@@ -962,20 +1061,39 @@ impl Engine {
             .into_iter()
             .find(|d| d.id == header.from.device && !d.revoked)
             .ok_or_else(|| EngineError::NotFound("grantee device".to_string()))?;
-        if device.keys != *claimed_keys {
+        // Require the directory's Ed25519 identity key to match; tolerate certified KEM
+        // rotation in-flight as long as `claimed_keys` carries a valid cert from that signing key.
+        if device.keys.sign != claimed_keys.sign {
             return Err(EngineError::Forbidden(
                 "grantee keys differ from the directory record".to_string(),
             ));
         }
         verify_kem_cert(claimed_keys, now)?;
-        let me = self.public_keys();
-        let expected =
-            share_link_proof(&owner_share.key_auth, ShareRole::Grantee, &me, claimed_keys);
-        if !proofs_match(&expected, proof) {
-            return Err(EngineError::Forbidden(
-                "share key-auth proof mismatch (possible key substitution)".to_string(),
-            ));
-        }
+        let my_bundle = self.inner.identity.keys_snapshot();
+        let matched_me = my_bundle
+            .public_keys_for_kem(&header.to_kem_key)
+            .into_iter()
+            .chain(my_bundle.all_public_keys())
+            .find(|candidate| {
+                let expected = share_link_proof(
+                    &owner_share.key_auth,
+                    ShareRole::Grantee,
+                    candidate,
+                    claimed_keys,
+                );
+                proofs_match(&expected, proof)
+            })
+            .ok_or_else(|| {
+                EngineError::Forbidden(
+                    "share key-auth proof mismatch (possible key substitution)".to_string(),
+                )
+            })?;
+        // Prefer the latest valid directory KEM under the same signing key for future sends.
+        let pin_keys = if verify_kem_cert(&device.keys, now).is_ok() {
+            device.keys.clone()
+        } else {
+            claimed_keys.clone()
+        };
 
         // Preserve higher trust and never un-revoke a revoked peer.
         let existing_pin = self.inner.store.get_pinned_device(&header.from).await?;
@@ -1045,7 +1163,7 @@ impl Engine {
             .store
             .put_pinned_device(&PinnedPeerDevice {
                 addr: header.from.clone(),
-                keys: claimed_keys.clone(),
+                keys: pin_keys,
                 trust: pin_trust,
                 display_name: sanitize_label(&pinned_display, MAX_LABEL_CHARS, "Unknown sender"),
                 revoked: false,
@@ -1078,8 +1196,12 @@ impl Engine {
                 0,
             );
         }
-        let accept_proof =
-            share_link_proof(&owner_share.key_auth, ShareRole::Owner, &me, claimed_keys);
+        let accept_proof = share_link_proof(
+            &owner_share.key_auth,
+            ShareRole::Owner,
+            &matched_me,
+            claimed_keys,
+        );
         let accept = EnvelopeBody {
             thread: body.thread.clone(),
             task: body.task.clone(),
@@ -1094,8 +1216,16 @@ impl Engine {
                 proof: B64(accept_proof.to_vec()),
             }),
         };
-        self.send_body(&header.from, &grant.id, accept, false)
-            .await?;
+        match self.send_body(&header.from, &grant.id, accept, false).await {
+            Ok(SendOutcome::Sent { .. }) => {}
+            Ok(SendOutcome::Blocked(code)) => return Err(EngineError::Policy(code)),
+            Ok(SendOutcome::Held { .. }) => {
+                return Err(EngineError::Unavailable(
+                    "share accept control message blocked by outbound policy".to_string(),
+                ));
+            }
+            Err(err) => return Err(err),
+        }
         self.refresh_sessions_view().await;
         self.bump();
         Ok(())
@@ -1121,14 +1251,50 @@ impl Engine {
                 "share acceptance does not match".to_string(),
             ));
         }
-        let me = self.public_keys();
-        let expected = share_link_proof(
-            &pending.key_auth,
-            ShareRole::Owner,
-            &pending.owner_keys,
-            &me,
-        );
-        if !proofs_match(&expected, proof) {
+        let now = self.now();
+        // Match against the exact key snapshot sent in `ShareRedeem` plus retained local KEMs,
+        // tolerating ordinary certified KEM rotation on either side under the same signing key.
+        let my_bundle = self.inner.identity.keys_snapshot();
+        let mut my_candidates: Vec<DevicePublicKeys> = Vec::new();
+        if let Some(gk) = &pending.grantee_keys {
+            my_candidates.push(gk.clone());
+        }
+        for k in my_bundle.all_public_keys() {
+            if !my_candidates.contains(&k) {
+                my_candidates.push(k);
+            }
+        }
+        let mut owner_candidates = vec![pending.owner_keys.clone()];
+        let mut proof_ok = my_candidates.iter().any(|me_k| {
+            let expected =
+                share_link_proof(&pending.key_auth, ShareRole::Owner, &pending.owner_keys, me_k);
+            proofs_match(&expected, proof)
+        });
+        let mut latest_owner_keys = pending.owner_keys.clone();
+        if !proof_ok
+            && let Ok(devices) = self
+                .inner
+                .directory
+                .devices(&pending.owner.participant)
+                .await
+            && let Some(dir_dev) = devices
+                .into_iter()
+                .find(|d| d.id == pending.owner.device && !d.revoked)
+            && dir_dev.keys.sign == pending.owner_keys.sign
+            && verify_kem_cert(&dir_dev.keys, now).is_ok()
+        {
+            owner_candidates.push(dir_dev.keys.clone());
+            proof_ok = my_candidates.iter().any(|me_k| {
+                let expected =
+                    share_link_proof(&pending.key_auth, ShareRole::Owner, &dir_dev.keys, me_k);
+                proofs_match(&expected, proof)
+            });
+            if proof_ok {
+                latest_owner_keys = dir_dev.keys;
+            }
+        }
+        let _ = owner_candidates;
+        if !proof_ok {
             return Err(EngineError::Forbidden(
                 "owner key-auth proof mismatch (possible key substitution)".to_string(),
             ));
@@ -1164,7 +1330,7 @@ impl Engine {
             .store
             .put_pinned_device(&PinnedPeerDevice {
                 addr: pending.owner.clone(),
-                keys: pending.owner_keys.clone(),
+                keys: latest_owner_keys,
                 trust,
                 display_name: sanitize_label(
                     &owner_pinned_display,
@@ -1197,6 +1363,9 @@ impl Engine {
             })
             .await?;
         self.persist_grant_key(grant, &pending.key_auth).await;
+        self.state()
+            .grant_expiries
+            .insert(grant.clone(), pending.expires_at);
         self.forget_pending_redeem(share).await;
         self.sync_pinned_peer_presence(&pending.owner).await;
         if pending.owner.participant == self.me().participant
@@ -1288,7 +1457,10 @@ impl Engine {
                 for r in received {
                     if grants.contains(&r.grant) {
                         revoked_devices.insert(r.owner.clone());
-                        if self.disconnect_received(&r).await? {
+                        if self
+                            .disconnect_received_from(&r, Some(&session.endpoint))
+                            .await?
+                        {
                             notified_peers = notified_peers.saturating_add(1);
                         }
                         closed.push(ClosedSessionSummary {
@@ -1424,7 +1596,10 @@ impl Engine {
                                 grant: grant_id.clone(),
                             }),
                         };
-                        if self.send_body(device, grant_id, body, false).await.is_ok() {
+                        if matches!(
+                            self.send_body(device, grant_id, body, false).await,
+                            Ok(SendOutcome::Sent { .. })
+                        ) {
                             notified_devices.insert(device.clone());
                         }
                     }
@@ -1501,7 +1676,9 @@ impl Engine {
                 "agents may only close their own session".to_string(),
             ));
         }
-        let notified = self.disconnect_received(&received).await?;
+        let notified = self
+            .disconnect_received_from(&received, caller.endpoint.as_ref())
+            .await?;
         let mut revoked_devices = BTreeSet::new();
         revoked_devices.insert(received.owner);
         self.prune_revoked_peer_routes(&revoked_devices).await;
@@ -1571,7 +1748,10 @@ impl Engine {
                         grant: grant_id.clone(),
                     }),
                 };
-                if self.send_body(device, grant_id, body, false).await.is_ok() {
+                if matches!(
+                    self.send_body(device, grant_id, body, false).await,
+                    Ok(SendOutcome::Sent { .. })
+                ) {
                     notified_devices.insert(device.clone());
                 }
             }
@@ -1603,7 +1783,24 @@ impl Engine {
     async fn close_matched_received(
         &self,
         record: &ReceivedShareRecord,
+        initiator_ep: Option<&EndpointId>,
     ) -> Result<(Vec<ClosedSessionSummary>, u32), EngineError> {
+        if self.is_local_pair_grant(&record.grant) {
+            let notified = self
+                .teardown_local_pair(&record.grant, initiator_ep)
+                .await?;
+            self.refresh_sessions_view().await;
+            self.bump();
+            return Ok((
+                vec![ClosedSessionSummary {
+                    session: record.session.clone(),
+                    title: record.title.clone(),
+                    peer_display: Some("this computer".to_string()),
+                    role: "guest".to_string(),
+                }],
+                u32::from(notified),
+            ));
+        }
         if let Ok(Some(g)) = self.inner.store.grant(&record.grant).await
             && let Ok(Some(s)) = self.inner.store.get_shared_session(&g.session).await
             && !s.is_grantee
@@ -1611,7 +1808,7 @@ impl Engine {
             let (summary, notified) = self.revoke_single_owner_grant(&s, &record.grant).await?;
             return Ok((vec![summary], notified));
         }
-        let notified = self.disconnect_received(record).await?;
+        let notified = self.disconnect_received_from(record, initiator_ep).await?;
         let mut revoked_devices = BTreeSet::new();
         revoked_devices.insert(record.owner.clone());
         self.prune_revoked_peer_routes(&revoked_devices).await;
@@ -1636,6 +1833,41 @@ impl Engine {
         let mut closed = Vec::new();
         let mut notified_peers = 0u32;
 
+        // 0. Tear down any same-PC LocalPairs involving `ep` with `ep` as the exact initiator
+        // so guest B notifies owner A instead of notifying itself (ES-68).
+        let local_pairs: Vec<crate::local::LocalPair> = self
+            .state()
+            .local_pairs
+            .values()
+            .filter(|p| p.ep_a == *ep || p.ep_b == *ep)
+            .cloned()
+            .collect();
+        for pair in local_pairs {
+            let initiator_is_a = pair.ep_a == *ep;
+            let peer_session = if initiator_is_a {
+                pair.session_b.clone()
+            } else {
+                pair.session_a.clone()
+            };
+            let title = self
+                .inner
+                .store
+                .get_shared_session(&peer_session)
+                .await
+                .ok()
+                .flatten()
+                .map_or_else(|| "this computer".to_string(), |s| s.title);
+            if self.teardown_local_pair(&pair.grant_b_to_a, Some(ep)).await? {
+                notified_peers = notified_peers.saturating_add(1);
+            }
+            closed.push(ClosedSessionSummary {
+                session: peer_session,
+                title,
+                peer_display: Some("this computer".to_string()),
+                role: if initiator_is_a { "owner" } else { "guest" }.to_string(),
+            });
+        }
+
         // 1. Disconnect any guest received shares belonging to this endpoint.
         let revoked = self.state().revoked_received.clone();
         let received: Vec<ReceivedShareRecord> = self
@@ -1657,7 +1889,7 @@ impl Engine {
             {
                 continue;
             }
-            let (c, n) = self.close_matched_received(&r).await?;
+            let (c, n) = self.close_matched_received(&r, Some(ep)).await?;
             closed.extend(c);
             notified_peers = notified_peers.saturating_add(n);
         }
@@ -1802,7 +2034,9 @@ impl Engine {
                 {
                     continue;
                 }
-                let (c, n) = self.close_matched_received(&r).await?;
+                let (c, n) = self
+                    .close_matched_received(&r, caller.endpoint.as_ref())
+                    .await?;
                 closed.extend(c);
                 notified_peers = notified_peers.saturating_add(n);
             }
@@ -1818,6 +2052,18 @@ impl Engine {
                 let (c, n) = self.revoke_share_detailed(caller, &s.id).await?;
                 closed.extend(c);
                 notified_peers = notified_peers.saturating_add(n);
+            }
+            // Cancel all pending in-flight connect pairs and redemptions on close-all (ES-67).
+            let pending_shares: BTreeSet<ShareId> = {
+                let mut st = self.state();
+                st.connect_cancel_gen = st.connect_cancel_gen.wrapping_add(1);
+                let mut shares: BTreeSet<ShareId> = st.pending_pairs.keys().cloned().collect();
+                shares.extend(st.redeems.keys().cloned());
+                st.pending_pairs.clear();
+                shares
+            };
+            for sh in pending_shares {
+                self.forget_pending_redeem(&sh).await;
             }
             (closed, notified_peers)
         } else if let Some(q) = query {
@@ -1891,7 +2137,10 @@ impl Engine {
             0 => Ok((Vec::new(), 0)),
             1 => match targets.pop() {
                 Some(Target::Local(s)) => self.revoke_share_detailed(caller, &s.id).await,
-                Some(Target::Received(r)) => self.close_matched_received(&r).await,
+                Some(Target::Received(r)) => {
+                self.close_matched_received(&r, caller.endpoint.as_ref())
+                    .await
+            }
                 None => Ok((Vec::new(), 0)),
             },
             _ => {
@@ -2028,7 +2277,10 @@ impl Engine {
         if let Some((_, chosen)) = allowed_matches.into_iter().next() {
             return match chosen {
                 Candidate::Local(s) => self.revoke_share_detailed(caller, &s.id).await,
-                Candidate::Received(r) => self.close_matched_received(&r).await,
+                Candidate::Received(r) => {
+                    self.close_matched_received(&r, caller.endpoint.as_ref())
+                        .await
+                }
             };
         }
 

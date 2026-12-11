@@ -2,7 +2,7 @@
 //! `AnswerRouter` that dispatches a cleared delivery to the right mode. Both modes return
 //! `AnswerOutcome::Draft` which the engine MUST pass through `policy::evaluate_outbound`.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use agentchat_platform_api::{Sandbox, SandboxStrength};
 use agentchat_policy::{
@@ -15,7 +15,7 @@ use agentchat_protocol::{AnsweringMode, BodyKind, Intent};
 use agentchat_scanner::Scanner;
 use async_trait::async_trait;
 
-use crate::AnsweringConfig;
+use crate::{AnsweringConfig, SharedScanner};
 use crate::pack::{CHARS_PER_TOKEN, build_shared_pack, render_session_snapshot};
 use crate::sensitivity::classify;
 
@@ -81,7 +81,7 @@ fn requires_os_sandbox(runtime_id: &str) -> bool {
 /// Mode 1: zero tools, zero transcript access, BM25 shared pack + published notes only.
 pub struct SharedContextAnswerer {
     runtime: Arc<dyn WorkerRuntime>,
-    scanner: Arc<Scanner>,
+    scanner: SharedScanner,
     cfg: AnsweringConfig,
 }
 
@@ -100,11 +100,24 @@ impl SharedContextAnswerer {
         scanner: Arc<Scanner>,
         cfg: AnsweringConfig,
     ) -> Self {
+        Self::with_shared_scanner(runtime, Arc::new(RwLock::new(scanner)), cfg)
+    }
+
+    #[must_use]
+    pub fn with_shared_scanner(
+        runtime: Arc<dyn WorkerRuntime>,
+        scanner: SharedScanner,
+        cfg: AnsweringConfig,
+    ) -> Self {
         Self {
             runtime,
             scanner,
             cfg,
         }
+    }
+
+    fn current_scanner(&self) -> Arc<Scanner> {
+        Arc::clone(&self.scanner.read().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -157,11 +170,12 @@ impl SharedContextAnswerer {
         }
         // NOTE: `scope.session_context` is deliberately never read in Mode 1.
         let budget = self.cfg.max_context_tokens.saturating_mul(CHARS_PER_TOKEN);
+        let scanner = self.current_scanner();
         let pack = build_shared_pack(
             question,
             scope.repo.as_ref(),
             scope.notes,
-            &self.scanner,
+            &scanner,
             budget,
         )
         .await;
@@ -226,7 +240,7 @@ impl SharedContextAnswerer {
 /// Mode 2: Mode 1 context + bounded read-only session snapshot + 3-tool `RepoReader` loop.
 pub struct SideHelperAnswerer {
     runtime: Arc<dyn WorkerRuntime>,
-    scanner: Arc<Scanner>,
+    scanner: SharedScanner,
     sandbox: Arc<dyn Sandbox>,
     cfg: AnsweringConfig,
 }
@@ -248,12 +262,26 @@ impl SideHelperAnswerer {
         sandbox: Arc<dyn Sandbox>,
         cfg: AnsweringConfig,
     ) -> Self {
+        Self::with_shared_scanner(runtime, Arc::new(RwLock::new(scanner)), sandbox, cfg)
+    }
+
+    #[must_use]
+    pub fn with_shared_scanner(
+        runtime: Arc<dyn WorkerRuntime>,
+        scanner: SharedScanner,
+        sandbox: Arc<dyn Sandbox>,
+        cfg: AnsweringConfig,
+    ) -> Self {
         Self {
             runtime,
             scanner,
             sandbox,
             cfg,
         }
+    }
+
+    fn current_scanner(&self) -> Arc<Scanner> {
+        Arc::clone(&self.scanner.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn sandbox_ok(&self) -> Result<(), AnswerError> {
@@ -328,17 +356,18 @@ impl SideHelperAnswerer {
             return Ok(outcome);
         }
         let budget = self.cfg.max_context_tokens.saturating_mul(CHARS_PER_TOKEN);
+        let scanner = self.current_scanner();
         let pack = build_shared_pack(
             question,
             scope.repo.as_ref(),
             scope.notes,
-            &self.scanner,
+            &scanner,
             budget,
         )
         .await;
         let (snapshot, snap_redactions) = scope.session_context.map_or_else(
             || (String::new(), 0),
-            |ctx| render_session_snapshot(ctx, &self.scanner, MAX_SNAPSHOT_CHARS),
+            |ctx| render_session_snapshot(ctx, &scanner, MAX_SNAPSHOT_CHARS),
         );
         let from = sender_label(delivery);
         let user_prompt = format!(

@@ -15,8 +15,10 @@ use agentchat_platform_api::SecretStore;
 use agentchat_policy::ClearanceKey;
 use agentchat_protocol::{
     DeviceAddr, DeviceId, DevicePublicKeys, KemKeyId, ParticipantId, Timestamp,
+    canonical_server_url,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
 use crate::DaemonError;
@@ -44,6 +46,8 @@ struct StoredIdentity {
     display_name: String,
     enrolled: bool,
     #[serde(default)]
+    enrolled_server: Option<String>,
+    #[serde(default)]
     keys_unpublished: bool,
     kems: Vec<StoredKem>,
 }
@@ -52,6 +56,7 @@ struct MutableIdentity {
     me: DeviceAddr,
     display_name: String,
     enrolled: bool,
+    enrolled_server: Option<String>,
     keys: DeviceKeys,
     keys_unpublished: bool,
 }
@@ -60,6 +65,9 @@ struct MutableIdentity {
 /// KEM rotation without restarting the daemon).
 pub struct LocalIdentity {
     inner: RwLock<MutableIdentity>,
+    /// Serializes read-modify-write mutations to `KEY_IDENTITY` so concurrent KEM rotation,
+    /// publication, enrollment, and sign-out can never overwrite each other.
+    persist_lock: AsyncMutex<()>,
     device_secret: Zeroizing<[u8; 32]>,
     pub clearance: ClearanceKey,
     pub view_key: Zeroizing<[u8; 32]>,
@@ -112,9 +120,11 @@ impl LocalIdentity {
                 me,
                 display_name: display_name.to_string(),
                 enrolled: false,
+                enrolled_server: None,
                 keys,
                 keys_unpublished: false,
             }),
+            persist_lock: AsyncMutex::new(()),
             device_secret: Zeroizing::new(secret_bytes),
             clearance: ClearanceKey::from_bytes(ids.bytes32()),
             scanner_salt: salt_from(&view_key),
@@ -147,6 +157,43 @@ impl LocalIdentity {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .enrolled
+    }
+
+    #[must_use]
+    pub fn enrolled_server(&self) -> Option<String> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .enrolled_server
+            .clone()
+    }
+
+    /// Reads the enrolled `DeviceId` from `SecretStore` only if its recorded server origin
+    /// matches `expected_server` (preventing credential reuse across team server switches).
+    pub async fn load_enrolled_device_for_server(
+        secrets: &dyn SecretStore,
+        expected_server: Option<&str>,
+    ) -> Result<Option<DeviceId>, DaemonError> {
+        let Some(raw) = secrets
+            .get(KEY_IDENTITY)
+            .await
+            .map_err(|e| DaemonError::Config(format!("secret store: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let stored: StoredIdentity = serde_json::from_slice(&raw)
+            .map_err(|e| DaemonError::Config(format!("corrupt identity record: {e}")))?;
+        if !stored.enrolled {
+            return Ok(None);
+        }
+        if let (Some(bound), Some(expected)) = (
+            stored.enrolled_server.as_deref().and_then(canonical_server_url),
+            expected_server.and_then(canonical_server_url),
+        ) && bound != expected
+        {
+            return Ok(None);
+        }
+        Ok(Some(stored.device))
     }
 
     #[must_use]
@@ -200,14 +247,28 @@ impl LocalIdentity {
         default_display_name: &str,
     ) -> Result<Self, DaemonError> {
         let now = ids.now();
-        let get32 = |raw: Option<Zeroizing<Vec<u8>>>| -> Option<[u8; 32]> {
-            raw.and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+        let parse_key32 = |name: &str,
+                           raw: Option<Zeroizing<Vec<u8>>>|
+         -> Result<Option<[u8; 32]>, DaemonError> {
+            match raw {
+                None => Ok(None),
+                Some(v) => <[u8; 32]>::try_from(v.as_slice())
+                    .map(Some)
+                    .map_err(|_| {
+                        DaemonError::Config(format!(
+                            "{name} in secret store is malformed (expected 32 bytes); refusing to replace it"
+                        ))
+                    }),
+            }
         };
         let secret_err = |e: agentchat_platform_api::PlatformError| {
             DaemonError::Config(format!("secret store: {e}"))
         };
 
-        let device_secret = match get32(secrets.get(KEY_DEVICE_SECRET).await.map_err(secret_err)?) {
+        let device_secret = match parse_key32(
+            KEY_DEVICE_SECRET,
+            secrets.get(KEY_DEVICE_SECRET).await.map_err(secret_err)?,
+        )? {
             Some(s) => s,
             None => {
                 let s = ids.bytes32();
@@ -218,7 +279,10 @@ impl LocalIdentity {
                 s
             }
         };
-        let clearance = match get32(secrets.get(KEY_CLEARANCE).await.map_err(secret_err)?) {
+        let clearance = match parse_key32(
+            KEY_CLEARANCE,
+            secrets.get(KEY_CLEARANCE).await.map_err(secret_err)?,
+        )? {
             Some(s) => s,
             None => {
                 let s = ids.bytes32();
@@ -226,7 +290,8 @@ impl LocalIdentity {
                 s
             }
         };
-        let view_key = match get32(secrets.get(KEY_VIEW).await.map_err(secret_err)?) {
+        let view_key = match parse_key32(KEY_VIEW, secrets.get(KEY_VIEW).await.map_err(secret_err)?)?
+        {
             Some(s) => s,
             None => {
                 let s = ids.bytes32();
@@ -246,6 +311,7 @@ impl LocalIdentity {
                     device: DeviceId::from_timestamp_and_random(now.as_millis(), ids.random10()),
                     display_name: default_display_name.to_string(),
                     enrolled: false,
+                    enrolled_server: None,
                     keys_unpublished: false,
                     kems: Vec::new(),
                 },
@@ -281,9 +347,11 @@ impl LocalIdentity {
                 },
                 display_name: stored.display_name,
                 enrolled: stored.enrolled,
+                enrolled_server: stored.enrolled_server,
                 keys,
                 keys_unpublished: stored.keys_unpublished,
             }),
+            persist_lock: AsyncMutex::new(()),
             device_secret: Zeroizing::new(device_secret),
             clearance: ClearanceKey::from_bytes(clearance),
             scanner_salt: salt_from(&view_key),
@@ -299,6 +367,7 @@ impl LocalIdentity {
         secrets: &dyn SecretStore,
         ids: &IdGen,
     ) -> Result<bool, DaemonError> {
+        let _persist = self.persist_lock.lock().await;
         let now = ids.now();
         let due = self
             .inner
@@ -351,12 +420,81 @@ impl LocalIdentity {
         Ok(true)
     }
 
+    /// Independently prunes retained KEM seeds whose post-expiry retention window has elapsed
+    /// (so long-running daemons drop old KEM seeds promptly at day 14 without waiting for the
+    /// next rotation). Persists only when the retained set actually changes.
+    pub async fn prune_expired_kems(
+        &self,
+        secrets: &dyn SecretStore,
+        now: Timestamp,
+    ) -> Result<bool, DaemonError> {
+        let _persist = self.persist_lock.lock().await;
+        let retention_ms = retention_after_expiry_ms();
+        let needs_in_memory_prune = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys
+            .retained_kems()
+            .iter()
+            .any(|k| now.as_millis().saturating_sub(k.not_after.as_millis()) > retention_ms);
+        let secret_err = |e: agentchat_platform_api::PlatformError| {
+            DaemonError::Config(format!("secret store: {e}"))
+        };
+        if let Some(raw) = secrets.get(KEY_IDENTITY).await.map_err(secret_err)? {
+            let mut stored: StoredIdentity = serde_json::from_slice(&raw)
+                .map_err(|e| DaemonError::Config(format!("corrupt identity record: {e}")))?;
+            let before = stored.kems.len();
+            let active_id = stored.kems.last().map(|k| k.id.clone());
+            stored.kems.retain(|k| {
+                Some(&k.id) == active_id.as_ref()
+                    || now.as_millis().saturating_sub(k.not_after.as_millis()) <= retention_ms
+            });
+            let pruned_store = stored.kems.len() < before;
+            if pruned_store {
+                let json = serde_json::to_vec(&stored)
+                    .map_err(|e| DaemonError::Config(format!("identity encode: {e}")))?;
+                secrets.put(KEY_IDENTITY, &json).await.map_err(secret_err)?;
+            }
+            if pruned_store || needs_in_memory_prune {
+                self.inner
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys
+                    .prune_retained(now, retention_ms);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if needs_in_memory_prune {
+            self.inner
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys
+                .prune_retained(now, retention_ms);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Clears the persisted `keys_unpublished` retry flag once `Directory::update_device_keys`
     /// succeeds.
     pub async fn mark_keys_published(&self, secrets: &dyn SecretStore) -> Result<(), DaemonError> {
-        {
-            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            guard.keys_unpublished = false;
+        let active_kem = self.public_keys().kem_key_id;
+        self.mark_keys_published_for(secrets, &active_kem).await
+    }
+
+    /// Clears `keys_unpublished` ONLY if `published_kem` is still the active KEM key (so a
+    /// concurrent rotation that happened while publishing is never masked as published).
+    pub async fn mark_keys_published_for(
+        &self,
+        secrets: &dyn SecretStore,
+        published_kem: &KemKeyId,
+    ) -> Result<(), DaemonError> {
+        let _persist = self.persist_lock.lock().await;
+        let current_kem = self.public_keys().kem_key_id;
+        if &current_kem != published_kem {
+            return Ok(());
         }
         if let Some(raw) = secrets
             .get(KEY_IDENTITY)
@@ -365,6 +503,9 @@ impl LocalIdentity {
         {
             let mut stored: StoredIdentity = serde_json::from_slice(&raw)
                 .map_err(|e| DaemonError::Config(format!("corrupt identity record: {e}")))?;
+            if stored.kems.last().map(|k| &k.id) != Some(published_kem) {
+                return Ok(());
+            }
             if stored.keys_unpublished {
                 stored.keys_unpublished = false;
                 let json =
@@ -374,6 +515,10 @@ impl LocalIdentity {
                     .await
                     .map_err(|e| DaemonError::Config(e.to_string()))?;
             }
+        }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if &guard.keys.active_kem().key_id == published_kem {
+            guard.keys_unpublished = false;
         }
         Ok(())
     }
@@ -387,8 +532,29 @@ impl LocalIdentity {
         device: DeviceId,
         display_name: &str,
     ) -> Result<(), DaemonError> {
-        Self::persist_enrollment(secrets, participant.clone(), device.clone(), display_name)
-            .await?;
+        self.apply_enrollment_for_server(secrets, participant, device, display_name, None)
+            .await
+    }
+
+    /// Persists enrollment bound to a specific canonical server URL.
+    pub async fn apply_enrollment_for_server(
+        &self,
+        secrets: &dyn SecretStore,
+        participant: ParticipantId,
+        device: DeviceId,
+        display_name: &str,
+        server_url: Option<&str>,
+    ) -> Result<(), DaemonError> {
+        let _persist = self.persist_lock.lock().await;
+        let bound_server = server_url.and_then(canonical_server_url);
+        Self::persist_enrollment_inner(
+            secrets,
+            participant.clone(),
+            device.clone(),
+            display_name,
+            bound_server.clone(),
+        )
+        .await?;
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.me = DeviceAddr {
             participant,
@@ -396,11 +562,13 @@ impl LocalIdentity {
         };
         guard.display_name = display_name.to_string();
         guard.enrolled = true;
+        guard.enrolled_server = bound_server;
         Ok(())
     }
 
     /// Clears enrolled state on sign-out both in `SecretStore` and in memory.
     pub async fn clear_enrollment(&self, secrets: &dyn SecretStore) -> Result<(), DaemonError> {
+        let _persist = self.persist_lock.lock().await;
         if let Some(raw) = secrets
             .get(KEY_IDENTITY)
             .await
@@ -408,8 +576,9 @@ impl LocalIdentity {
         {
             let mut stored: StoredIdentity = serde_json::from_slice(&raw)
                 .map_err(|e| DaemonError::Config(format!("corrupt identity record: {e}")))?;
-            if stored.enrolled {
+            if stored.enrolled || stored.enrolled_server.is_some() {
                 stored.enrolled = false;
+                stored.enrolled_server = None;
                 let json =
                     serde_json::to_vec(&stored).map_err(|e| DaemonError::Config(e.to_string()))?;
                 secrets
@@ -418,11 +587,17 @@ impl LocalIdentity {
                     .map_err(|e| DaemonError::Config(e.to_string()))?;
             }
         }
-        self.inner
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .enrolled = false;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.enrolled = false;
+        guard.enrolled_server = None;
         Ok(())
+    }
+
+    /// Clears in-memory enrollment only (e.g. startup server-URL override mismatch without
+    /// destroying the previously stored server's enrollment record).
+    pub fn mark_unenrolled_in_memory(&self) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.enrolled = false;
     }
 
     /// Persists server-assigned participant/device ids after RFC 8628 device login approval.
@@ -431,6 +606,16 @@ impl LocalIdentity {
         participant: ParticipantId,
         device: DeviceId,
         display_name: &str,
+    ) -> Result<(), DaemonError> {
+        Self::persist_enrollment_inner(secrets, participant, device, display_name, None).await
+    }
+
+    async fn persist_enrollment_inner(
+        secrets: &dyn SecretStore,
+        participant: ParticipantId,
+        device: DeviceId,
+        display_name: &str,
+        enrolled_server: Option<String>,
     ) -> Result<(), DaemonError> {
         let raw = secrets
             .get(KEY_IDENTITY)
@@ -443,6 +628,7 @@ impl LocalIdentity {
         stored.device = device;
         stored.display_name = display_name.to_string();
         stored.enrolled = true;
+        stored.enrolled_server = enrolled_server;
         let json = serde_json::to_vec(&stored).map_err(|e| DaemonError::Config(e.to_string()))?;
         secrets
             .put(KEY_IDENTITY, &json)

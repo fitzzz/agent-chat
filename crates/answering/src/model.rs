@@ -63,9 +63,24 @@ pub struct ModelRequest {
     pub max_tokens: u32,
 }
 
+/// Provider completion reason for a model turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StopReason {
+    /// Normal completion (end of turn, stop sequence, or tool call request).
+    #[default]
+    Complete,
+    /// Output was truncated at the provider token limit (`max_tokens` / `length`).
+    MaxTokens,
+    /// Provider refused to answer (`refusal` / `content_filter`).
+    Refusal,
+    /// Any other abnormal or incomplete completion reason.
+    Incomplete,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelResponse {
     pub blocks: Vec<Block>,
+    pub stop_reason: StopReason,
 }
 
 impl ModelResponse {
@@ -344,7 +359,16 @@ pub fn parse_anthropic_response(value: &Value) -> Result<ModelResponse, AnswerEr
             _ => {}
         }
     }
-    Ok(ModelResponse { blocks })
+    let stop_reason = match value.get("stop_reason").and_then(Value::as_str) {
+        None | Some("end_turn" | "stop_sequence" | "tool_use") => StopReason::Complete,
+        Some("max_tokens") => StopReason::MaxTokens,
+        Some("refusal") => StopReason::Refusal,
+        Some(_) => StopReason::Incomplete,
+    };
+    Ok(ModelResponse {
+        blocks,
+        stop_reason,
+    })
 }
 
 /// Builds an OpenAI-compatible Chat Completions request body.
@@ -423,11 +447,13 @@ pub fn openai_request(model: &str, request: &ModelRequest) -> Value {
 }
 
 pub fn parse_openai_response(value: &Value) -> Result<ModelResponse, AnswerError> {
-    let message = value
+    let choice = value
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|c| c.first())
-        .and_then(|c| c.get("message"))
+        .ok_or_else(|| AnswerError::Inference("missing `choices[0]`".to_string()))?;
+    let message = choice
+        .get("message")
         .ok_or_else(|| AnswerError::Inference("missing `choices[0].message`".to_string()))?;
     let mut blocks = Vec::new();
     if let Some(t) = message.get("content").and_then(Value::as_str)
@@ -458,7 +484,24 @@ pub fn parse_openai_response(value: &Value) -> Result<ModelResponse, AnswerError
             });
         }
     }
-    Ok(ModelResponse { blocks })
+    let has_refusal = message
+        .get("refusal")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let stop_reason = if has_refusal {
+        StopReason::Refusal
+    } else {
+        match choice.get("finish_reason").and_then(Value::as_str) {
+            None | Some("stop" | "tool_calls" | "function_call") => StopReason::Complete,
+            Some("length") => StopReason::MaxTokens,
+            Some("content_filter") => StopReason::Refusal,
+            Some(_) => StopReason::Incomplete,
+        }
+    };
+    Ok(ModelResponse {
+        blocks,
+        stop_reason,
+    })
 }
 
 #[cfg(test)]
