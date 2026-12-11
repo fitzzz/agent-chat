@@ -93,6 +93,29 @@ impl Drop for WakeAcceptGuard {
     }
 }
 
+/// RAII guard tracking an active `mcp.wait` waiter on `endpoint` so periodic dead-session
+/// sweeping never closes an endpoint while a live wait is parked on it.
+struct EndpointWaiterGuard {
+    engine: Engine,
+    endpoint: agentchat_ports::EndpointId,
+}
+
+impl EndpointWaiterGuard {
+    fn enter(engine: &Engine, endpoint: &agentchat_ports::EndpointId) -> Self {
+        engine.enter_endpoint_waiter(endpoint);
+        Self {
+            engine: engine.clone(),
+            endpoint: endpoint.clone(),
+        }
+    }
+}
+
+impl Drop for EndpointWaiterGuard {
+    fn drop(&mut self) {
+        self.engine.leave_endpoint_waiter(&self.endpoint);
+    }
+}
+
 impl Engine {
     /// `mcp.wait`: blocks until an inbox item, doorbell wake, settled ticket, share revocation,
     /// superseding listener, or timeout occurs on the caller's kernel-PID-bound endpoint.
@@ -120,6 +143,8 @@ impl Engine {
         let ep = caller.endpoint.clone().ok_or_else(|| {
             EngineError::Forbidden("no calling session is bound to this connection".to_string())
         })?;
+        self.record_session_anchor_for_peer(&ep, peer, None).await;
+        let _waiter_guard = EndpointWaiterGuard::enter(self, &ep);
         let max_wait_s = params.max_wait_s.clamp(1, self.limits().listen_max_s);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(max_wait_s));
 

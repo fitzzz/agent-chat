@@ -1557,7 +1557,9 @@ async fn hook_proof_rejected_and_pruned_after_process_exit_or_pid_reuse() {
     let bob = world.node("Bob").await;
     let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
 
-    // 1. Process exits before daemon restart -> rejected & pruned, inbound Ask fails closed.
+    // 1. Process exits before daemon restart -> hook proof rejected & pruned, AND the anchored
+    //    share auto-closes cleanly. A fresh unhooked share still fails closed to
+    //    `LiveConfinementUnavailable`.
     let hook_pid = insert_paseo_claude_hook_tree(&alice, 4_100, 1_000);
     prove_hook_with_peer(&alice, hook_pid).await;
     alice.processes.remove(hook_pid);
@@ -1570,9 +1572,20 @@ async fn hook_proof_rejected_and_pruned_after_process_exit_or_pid_reuse() {
         GuardStatus::Unverified
     );
     assert!(alice.engine.hook_proofs().is_empty());
+    assert!(
+        alice
+            .store
+            .get_shared_session(&share.session)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped,
+        "exited harness process must auto-close its shared session on restart"
+    );
 
+    let fresh_share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
     bob.engine
-        .ask(&bob.me_mcp(), ask(&share.title, "Still there?", 0))
+        .ask(&bob.me_mcp(), ask(&fresh_share.title, "Still there?", 0))
         .await
         .unwrap();
     assert!(eventually(2_000, || !alice.engine.pending_holds().is_empty()).await);
@@ -1946,4 +1959,597 @@ async fn repo_policy_max_action_policy_clamps_live_turn_to_strict_read_only() {
     let parked = pre_tool(&alice, "Bash", json!({"command": "cargo test"})).await;
     assert_eq!(parked["decision"], "block");
     assert_eq!(parked["reason"], ACTION_WAIT_REASON);
+}
+
+#[tokio::test]
+async fn anchored_session_exiting_process_auto_closes_notifies_peer_and_stops_on_server() {
+    use agentchat_ipc_contract::{ListenerKind, WaitParams, WaitResult};
+    use agentchat_ports::Directory as _;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let world = World::new();
+    let (alice, _root) = live_node(&world, "Alice", 2).await;
+    let bob = world.node("Bob").await;
+
+    // Register a realistic long-lived harness (`claude`) spawning an MCP shim (`agentchat-mcp`).
+    alice.processes.insert(
+        ProcessInfo {
+            pid: Pid(1),
+            parent: None,
+            started_at_ms: 10,
+            name: "systemd".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec!["systemd".into()],
+        },
+        BTreeMap::new(),
+    );
+    alice.processes.insert(
+        ProcessInfo {
+            pid: Pid(8_100),
+            parent: Some(Pid(1)),
+            started_at_ms: 10_000,
+            name: "claude".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec!["claude".into()],
+        },
+        BTreeMap::new(),
+    );
+    let mcp_pid = Pid(8_101);
+    alice.processes.insert(
+        ProcessInfo {
+            pid: mcp_pid,
+            parent: Some(Pid(8_100)),
+            started_at_ms: 10_050,
+            name: "agentchat-mcp".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec!["agentchat-mcp".into()],
+        },
+        BTreeMap::new(),
+    );
+    alice
+        .endpoints
+        .pid_bindings
+        .lock()
+        .unwrap()
+        .insert(mcp_pid, alice.endpoint.clone());
+
+    // Open a real MCP IPC connection from `mcp_pid` and call `mcp.share_session`.
+    let cookie = IpcCookie::from_bytes([7u8; 32]);
+    let server = IpcServer::new(alice.engine.clone(), cookie.clone());
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let srv_task = tokio::spawn(async move {
+        server
+            .serve_connection(IpcConnection {
+                stream: Box::new(server_io),
+                peer: PeerProcess {
+                    pid: Some(mcp_pid),
+                    same_user: true,
+                },
+            })
+            .await;
+    });
+
+    let (r, mut w) = tokio::io::split(client_io);
+    let mut reader = BufReader::new(r);
+    let hello = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "daemon.hello",
+        "params": HelloParams {
+            ipc_version: IPC_VERSION,
+            view_contract: None,
+            cookie: cookie.to_hex().to_string(),
+            client: ClientKind::McpShim,
+            tty: false,
+            popup_token: None,
+            shim: None,
+        },
+    });
+    w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+
+    let share_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "mcp.share_session",
+        "params": {
+            "title": "Anchored session",
+            "mode": "live_read_only"
+        },
+    });
+    w.write_all(format!("{share_req}\n").as_bytes())
+        .await
+        .unwrap();
+    w.flush().await.unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    let share_resp: Value = serde_json::from_str(&line).unwrap();
+    let share_url = share_resp["result"]["share_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let session_id: agentchat_protocol::SharedSessionId =
+        serde_json::from_value(share_resp["result"]["session"].clone()).unwrap();
+
+    // Seed server_sessions mirror so we can verify `directory.stop_session` removes it.
+    world.team.lock().server_sessions =
+        Some(vec![agentchat_server_contract::web::ManagedSessionDto {
+            id: session_id.clone(),
+            device_id: alice.addr.device.clone(),
+            device_name: "Alice".into(),
+            title: "Anchored session".into(),
+            runs_in: "Claude Code".into(),
+            answering_mode: AnsweringMode::LiveReadOnly,
+            wakes_by_itself: true,
+            active_grants: 1,
+            pending_widening_request: None,
+            action_policy: None,
+            effective_action_policy: Default::default(),
+            role: "owner".into(),
+            pending_action_policy_request: None,
+        }]);
+
+    // Anchor must point to the long-lived `claude` process (8_100), NEVER `agentchat-mcp` (8_101).
+    assert_eq!(
+        alice.engine.session_anchors().get(&alice.endpoint).copied(),
+        Some(ProcessRef {
+            pid: Pid(8_100),
+            started_at_ms: 10_000,
+        })
+    );
+    assert_eq!(alice.directory.list_sessions().await.unwrap().len(), 1);
+
+    // Bob connects and parks in `mcp.wait`.
+    bob.engine
+        .connect_share(&bob.me_mcp(), &share_url)
+        .await
+        .unwrap();
+    assert!(!bob.store.list_received_shares().await.unwrap().is_empty());
+    let bob_engine = bob.engine.clone();
+    let bob_caller = bob.me_mcp();
+    let bob_wait = tokio::spawn(async move {
+        bob_engine
+            .wait(
+                &bob_caller,
+                ConnId(99),
+                None,
+                WaitParams {
+                    ticket: None,
+                    kind: ListenerKind::ToolResult,
+                    max_wait_s: 5,
+                    include_notes: false,
+                },
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 1. While `claude` is alive -> `reap_dead_sessions` MUST NOT close the share.
+    assert_eq!(alice.engine.reap_dead_sessions().await, 0);
+    assert!(
+        !alice
+            .store
+            .get_shared_session(&session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped
+    );
+
+    // 2. Even if `claude` exits while a live MCP IPC connection is still open -> MUST NOT close!
+    alice.processes.remove(Pid(8_100));
+    alice.processes.remove(mcp_pid);
+    assert_eq!(
+        alice.engine.reap_dead_sessions().await,
+        0,
+        "live MCP IPC connection must prevent premature auto-close"
+    );
+    assert!(
+        !alice
+            .store
+            .get_shared_session(&session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped
+    );
+
+    // 3. Drop the MCP IPC connection -> dead harness process is detected and share auto-closes,
+    //    stopping the session on the server and waking Bob with `DoorbellKind::SessionClosed`.
+    drop(w);
+    drop(reader);
+    srv_task.await.unwrap();
+    alice.engine.drain().await;
+
+    assert!(
+        alice
+            .store
+            .get_shared_session(&session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped,
+        "dead anchored session must auto-close once MCP IPC connection drops"
+    );
+    assert!(
+        alice.directory.list_sessions().await.unwrap().is_empty(),
+        "directory.stop_session must be called when auto-closing a dead session"
+    );
+    assert!(!alice.engine.session_anchors().contains_key(&alice.endpoint));
+
+    let (bob_res, _) = tokio::time::timeout(Duration::from_secs(3), bob_wait)
+        .await
+        .expect("Bob's parked wait must wake promptly on peer auto-close")
+        .unwrap();
+    match bob_res {
+        WaitResult::Ready {
+            notices,
+            has_active_interest,
+            ..
+        } => {
+            assert!(
+                notices
+                    .iter()
+                    .any(|n| n.kind == DoorbellKind::SessionClosed),
+                "expected SessionClosed doorbell notice, got {notices:?}"
+            );
+            assert!(
+                !has_active_interest,
+                "Bob must have no remaining active interest after Alice auto-closed"
+            );
+        }
+        other => panic!("expected Ready with SessionClosed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn session_end_hook_auto_closes_share_and_notifies_peer() {
+    use agentchat_ipc_contract::{ListenerKind, WaitParams, WaitResult};
+    use agentchat_ports::Directory as _;
+
+    let world = World::new();
+    let (alice, _root) = live_node(&world, "Alice", 2).await;
+    let bob = world.node("Bob").await;
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    world.team.lock().server_sessions =
+        Some(vec![agentchat_server_contract::web::ManagedSessionDto {
+            id: share.session.clone(),
+            device_id: alice.addr.device.clone(),
+            device_name: "Alice".into(),
+            title: share.title.clone(),
+            runs_in: "Claude Code".into(),
+            answering_mode: AnsweringMode::LiveReadOnly,
+            wakes_by_itself: true,
+            active_grants: 1,
+            pending_widening_request: None,
+            action_policy: None,
+            effective_action_policy: Default::default(),
+            role: "owner".into(),
+            pending_action_policy_request: None,
+        }]);
+    assert_eq!(alice.directory.list_sessions().await.unwrap().len(), 1);
+
+    // Park Bob in `mcp.wait`.
+    let bob_engine = bob.engine.clone();
+    let bob_caller = bob.me_mcp();
+    let bob_wait = tokio::spawn(async move {
+        bob_engine
+            .wait(
+                &bob_caller,
+                ConnId(101),
+                None,
+                WaitParams {
+                    ticket: None,
+                    kind: ListenerKind::ToolResult,
+                    max_wait_s: 5,
+                    include_notes: false,
+                },
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Fire `SessionEnd` hook on Alice -> immediately closes share, stops server session, notifies Bob.
+    let resp = hook(&alice, "SessionEnd", json!({})).await;
+    assert_eq!(resp["decision"], "allow");
+    assert!(
+        alice
+            .store
+            .get_shared_session(&share.session)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped
+    );
+    assert!(alice.directory.list_sessions().await.unwrap().is_empty());
+
+    let (bob_res, _) = tokio::time::timeout(Duration::from_secs(3), bob_wait)
+        .await
+        .expect("Bob must wake promptly on SessionEnd hook")
+        .unwrap();
+    match bob_res {
+        WaitResult::Ready {
+            notices,
+            has_active_interest,
+            ..
+        } => {
+            assert!(
+                notices
+                    .iter()
+                    .any(|n| n.kind == DoorbellKind::SessionClosed)
+            );
+            assert!(!has_active_interest);
+        }
+        other => panic!("expected Ready with SessionClosed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn reconcile_on_start_cleans_up_dead_anchored_shares_and_keeps_alive_ones() {
+    use agentchat_ports::Directory as _;
+
+    let world = World::new();
+    let (mut alice, _root_a) = live_node(&world, "Alice", 2).await;
+    let (mut carol, _root_c) = live_node(&world, "Carol", 2).await;
+    let bob = world.node("Bob").await;
+
+    let alice_share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let carol_share = share_between(&carol, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    world.team.lock().server_sessions = Some(vec![
+        agentchat_server_contract::web::ManagedSessionDto {
+            id: alice_share.session.clone(),
+            device_id: alice.addr.device.clone(),
+            device_name: "Alice".into(),
+            title: alice_share.title.clone(),
+            runs_in: "Claude Code".into(),
+            answering_mode: AnsweringMode::LiveReadOnly,
+            wakes_by_itself: true,
+            active_grants: 1,
+            pending_widening_request: None,
+            action_policy: None,
+            effective_action_policy: Default::default(),
+            role: "owner".into(),
+            pending_action_policy_request: None,
+        },
+        agentchat_server_contract::web::ManagedSessionDto {
+            id: carol_share.session.clone(),
+            device_id: carol.addr.device.clone(),
+            device_name: "Carol".into(),
+            title: carol_share.title.clone(),
+            runs_in: "Codex".into(),
+            answering_mode: AnsweringMode::LiveReadOnly,
+            wakes_by_itself: true,
+            active_grants: 1,
+            pending_widening_request: None,
+            action_policy: None,
+            effective_action_policy: Default::default(),
+            role: "owner".into(),
+            pending_action_policy_request: None,
+        },
+    ]);
+
+    // Anchor Alice to Pid(8_200) and Carol to Pid(8_300).
+    let alice_proc = ProcessRef {
+        pid: Pid(8_200),
+        started_at_ms: 20_000,
+    };
+    alice.processes.insert(
+        ProcessInfo {
+            pid: alice_proc.pid,
+            parent: Some(Pid(1)),
+            started_at_ms: alice_proc.started_at_ms,
+            name: "claude".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec!["claude".into()],
+        },
+        BTreeMap::new(),
+    );
+    alice
+        .engine
+        .record_session_anchor(&alice.endpoint, alice_proc)
+        .await;
+
+    let carol_proc = ProcessRef {
+        pid: Pid(8_300),
+        started_at_ms: 30_000,
+    };
+    carol.processes.insert(
+        ProcessInfo {
+            pid: carol_proc.pid,
+            parent: Some(Pid(1)),
+            started_at_ms: carol_proc.started_at_ms,
+            name: "codex".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec!["codex".into()],
+        },
+        BTreeMap::new(),
+    );
+    carol
+        .engine
+        .record_session_anchor(&carol.endpoint, carol_proc)
+        .await;
+
+    // Kill Alice's harness process before restart; keep Carol's harness process alive.
+    alice.processes.remove(alice_proc.pid);
+
+    world.restart(&mut alice).await;
+    world.restart(&mut carol).await;
+
+    // Alice's dead share is auto-closed locally and removed from the server, while Carol's stays.
+    assert!(
+        alice
+            .store
+            .get_shared_session(&alice_share.session)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped
+    );
+    let server_sessions = alice.directory.list_sessions().await.unwrap();
+    assert!(
+        !server_sessions.iter().any(|s| s.id == alice_share.session),
+        "Alice's dead session must be stopped on the server"
+    );
+    assert!(
+        server_sessions.iter().any(|s| s.id == carol_share.session),
+        "Carol's alive session must remain active on the server"
+    );
+    // Wait for GrantRevoked to arrive on Bob over SimNet.
+    let mut bob_revoked = false;
+    for _ in 0..40 {
+        if !bob
+            .store
+            .list_received_shares()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.session == alice_share.session)
+        {
+            bob_revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        bob_revoked,
+        "Bob must receive GrantRevoked when Alice's dead session is reaped on startup"
+    );
+
+    // Carol's alive share remains open locally, on the server, and on Bob.
+    assert!(
+        !carol
+            .store
+            .get_shared_session(&carol_share.session)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped
+    );
+    assert_eq!(carol.directory.list_sessions().await.unwrap().len(), 1);
+    assert!(
+        bob.store
+            .list_received_shares()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.session == carol_share.session)
+    );
+}
+
+#[tokio::test]
+async fn legacy_unanchored_sessions_mcp_pid_vs_non_pid_behavior() {
+    use agentchat_ports::{EndpointId, SharedSessionRecord};
+
+    let world = World::new();
+    let (alice, _root) = live_node(&world, "Alice", 2).await;
+
+    // 1. Legacy non-PID unanchored session (`ep_legacy_herdr`) -> untouched by reaper.
+    let legacy_non_pid_ep = EndpointId("ep_legacy_herdr_0123456789abcdef".into());
+    let legacy_non_pid_id =
+        agentchat_protocol::SharedSessionId::from_timestamp_and_random(100, [1u8; 10]);
+    alice
+        .store
+        .put_shared_session(&SharedSessionRecord {
+            id: legacy_non_pid_id.clone(),
+            endpoint: legacy_non_pid_ep,
+            title: "Legacy Herdr".into(),
+            runs_in: "Herdr".into(),
+            mode: AnsweringMode::AskMeFirst,
+            binding_generation: 0,
+            shared_paths: vec![],
+            repo_root: None,
+            stopped: false,
+            action_policy: None,
+            is_grantee: false,
+        })
+        .await
+        .unwrap();
+
+    // 2. Legacy MCP PID-embedded endpoint (`ep_mcp_<pid>-<started_at_ms>_<16hex>`) with NO
+    //    `session_anchors` entry: kept while PID+start is alive, auto-closed once it exits.
+    let legacy_mcp_ep = EndpointId("ep_mcp_8400-44000_0123456789abcdef".into());
+    let legacy_mcp_id =
+        agentchat_protocol::SharedSessionId::from_timestamp_and_random(200, [2u8; 10]);
+    alice.processes.insert(
+        ProcessInfo {
+            pid: Pid(8_400),
+            parent: Some(Pid(1)),
+            started_at_ms: 44_000,
+            name: "agy".into(),
+            exe: None,
+            cwd: None,
+            cmdline: vec!["agy".into()],
+        },
+        BTreeMap::new(),
+    );
+    alice
+        .store
+        .put_shared_session(&SharedSessionRecord {
+            id: legacy_mcp_id.clone(),
+            endpoint: legacy_mcp_ep,
+            title: "Legacy MCP".into(),
+            runs_in: "Antigravity".into(),
+            mode: AnsweringMode::AskMeFirst,
+            binding_generation: 0,
+            shared_paths: vec![],
+            repo_root: None,
+            stopped: false,
+            action_policy: None,
+            is_grantee: false,
+        })
+        .await
+        .unwrap();
+
+    // While Pid(8_400) is alive, neither session is reaped.
+    assert_eq!(alice.engine.reap_dead_sessions().await, 0);
+    assert!(
+        !alice
+            .store
+            .get_shared_session(&legacy_non_pid_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped
+    );
+    assert!(
+        !alice
+            .store
+            .get_shared_session(&legacy_mcp_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped
+    );
+
+    // Once Pid(8_400) exits, the legacy MCP PID-embedded share auto-closes, while the non-PID
+    // legacy share remains safely untouched.
+    alice.processes.remove(Pid(8_400));
+    assert_eq!(alice.engine.reap_dead_sessions().await, 1);
+    assert!(
+        alice
+            .store
+            .get_shared_session(&legacy_mcp_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped
+    );
+    assert!(
+        !alice
+            .store
+            .get_shared_session(&legacy_non_pid_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped
+    );
 }

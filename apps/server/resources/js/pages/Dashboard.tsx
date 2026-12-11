@@ -12,6 +12,7 @@ export default function Dashboard(props: DashboardPage) {
         ownerName={props.user_name}
         sessions={props.sessions ?? []}
         sessionMeta={props.session_meta ?? {}}
+        inactiveSessions={props.inactive_sessions ?? []}
       />
     </Layout>
   );

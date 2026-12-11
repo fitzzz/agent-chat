@@ -161,9 +161,20 @@ export type SessionWebMetaDto = { peers: Array<SessionPeerDto>, answered_count: 
  */
 device_online: boolean, };
 
+export type InactiveSessionDto = { id: SharedSessionId, device_id: DeviceId, device_name: string, title: string, runs_in: string, 
+/**
+ * `"owner"` or `"grantee"`.
+ */
+role: string, stopped_at: Timestamp, peers: Array<SessionPeerDto>, sent_count: number, received_count: number, };
+
 export type ConnectorInfoDto = { id: string, name: string, enabled: boolean, };
 
-export type DashboardPage = { user_handle: string, user_name: string, active_sessions: number, online_devices: number, pending_setting_requests: number, recent_activity: Array<ActivityEventDto>, sessions: Array<ManagedSessionDto>, session_meta: { [key in string]: SessionWebMetaDto }, server_url: string, };
+export type DashboardPage = { user_handle: string, user_name: string, active_sessions: number, online_devices: number, pending_setting_requests: number, recent_activity: Array<ActivityEventDto>, sessions: Array<ManagedSessionDto>, session_meta: { [key in string]: SessionWebMetaDto }, server_url: string, 
+/**
+ * Stopped/closed shared sessions rendered in the collapsed-by-default Inactive section
+ * below the live map (ICR MAP-V4-001, additive).
+ */
+inactive_sessions: Array<InactiveSessionDto>, };
 
 export type PeoplePage = { participants: Array<DirectoryParticipant>, current_user_handle: string, shared_sessions_by_peer: { [key in string]: Array<string> }, own_shared_session_count: number, server_url: string, friend_ids: Array<string>, incoming_requests: Array<FriendRequestDto>, outgoing_requests: Array<FriendRequestDto>, };
 
@@ -173,7 +184,12 @@ export type ManagedSessionDto = { id: SharedSessionId, device_id: DeviceId, devi
  */
 role: string, pending_action_policy_request?: SettingRequestDto | null, };
 
-export type SessionsPage = { sessions: Array<ManagedSessionDto>, user_name: string, session_meta: { [key in string]: SessionWebMetaDto }, server_url: string, };
+export type SessionsPage = { sessions: Array<ManagedSessionDto>, user_name: string, session_meta: { [key in string]: SessionWebMetaDto }, server_url: string, 
+/**
+ * Stopped/closed shared sessions rendered in the collapsed-by-default Inactive section
+ * below the live map (ICR MAP-V4-001, additive).
+ */
+inactive_sessions: Array<InactiveSessionDto>, };
 
 export type ActivityPage = { events: Array<ActivityEventDto>, peer_names: { [key in string]: string }, session_titles: { [key in string]: string }, };
 

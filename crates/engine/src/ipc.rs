@@ -136,15 +136,27 @@ struct Session {
     screens: Vec<Screen>,
 }
 
-/// RAII guard ensuring any unacked inbox leases owned by a connection are released on exit.
+/// RAII guard ensuring any unacked inbox leases owned by a connection are released on exit,
+/// and unregistering live MCP IPC connections so dead-process shares can be reaped promptly.
 struct ConnLeaseGuard {
     engine: Engine,
     conn_id: ConnId,
+    mcp_endpoint: Option<agentchat_ports::EndpointId>,
 }
 
 impl Drop for ConnLeaseGuard {
     fn drop(&mut self) {
         self.engine.release_leases(self.conn_id);
+        if let Some(ep) = &self.mcp_endpoint
+            && self.engine.unregister_endpoint_conn(ep, self.conn_id)
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let engine = self.engine.clone();
+            let ep = ep.clone();
+            self.engine.inner.tasks.spawn(async move {
+                let _ = engine.reap_endpoint_if_dead(&ep).await;
+            });
+        }
     }
 }
 
@@ -284,9 +296,21 @@ impl IpcServer {
                 return;
             }
         };
+        let mcp_endpoint = if session.caller.kind == ClientKind::McpShim {
+            session.caller.endpoint.clone()
+        } else {
+            None
+        };
+        if let Some(ep) = &mcp_endpoint {
+            self.engine.register_endpoint_conn(ep, session.conn_id);
+            self.engine
+                .record_session_anchor_for_peer(ep, session.peer_pid, None)
+                .await;
+        }
         let _lease_guard = ConnLeaseGuard {
             engine: self.engine.clone(),
             conn_id: session.conn_id,
+            mcp_endpoint,
         };
         let mut revs = self.engine.views().subscribe();
         loop {
@@ -603,6 +627,11 @@ impl IpcServer {
             }
             IpcMethod::McpShareSession => {
                 let p: ShareSessionParams = params(raw)?;
+                if let Some(ep) = caller.endpoint.as_ref() {
+                    engine
+                        .record_session_anchor_for_peer(ep, session.peer_pid, None)
+                        .await;
+                }
                 to_value(&engine.share_session(&caller, p).await?)
             }
             IpcMethod::McpAsk => {
@@ -696,6 +725,11 @@ impl IpcServer {
             }
             IpcMethod::McpConnect => {
                 let p: ConnectParams = params(raw)?;
+                if let Some(ep) = caller.endpoint.as_ref() {
+                    engine
+                        .record_session_anchor_for_peer(ep, session.peer_pid, None)
+                        .await;
+                }
                 to_value(&engine.connect_share(&caller, &p.url).await?)
             }
             IpcMethod::McpCloseSession => {

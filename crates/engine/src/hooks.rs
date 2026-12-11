@@ -169,6 +169,13 @@ impl Engine {
         params: &HookEventParams,
     ) -> Result<Value, EngineError> {
         let event = params.event.to_ascii_lowercase();
+        if matches!(event.as_str(), "sessionend" | "session_end") {
+            if let Some(endpoint) = caller.endpoint.as_ref() {
+                self.auto_close_dead_endpoint(endpoint, "session_end_hook")
+                    .await;
+            }
+            return Ok(json!({ "decision": "allow" }));
+        }
         if let Some(endpoint) = caller.endpoint.as_ref()
             && let Some(resp) = self
                 .confined_hook_event(endpoint, peer_pid, &params.harness, &event, &params.payload)

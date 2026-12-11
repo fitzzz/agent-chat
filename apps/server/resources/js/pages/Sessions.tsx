@@ -16,6 +16,7 @@ export default function Sessions(props: SessionsPage) {
         ownerName={ownerName}
         sessions={props.sessions}
         sessionMeta={props.session_meta ?? {}}
+        inactiveSessions={props.inactive_sessions ?? []}
       />
     </Layout>
   );

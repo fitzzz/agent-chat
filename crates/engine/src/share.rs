@@ -331,6 +331,7 @@ impl Engine {
             share: record.id,
             secret: *k,
         };
+        self.promote_live_hook_anchor(&endpoint_id).await;
         self.refresh_sessions_view().await;
         let wake = self.endpoint_wake_path(Some(&endpoint_id)).await;
         let wakes_by_itself = wake != WakePath::NextTurn || endpoint.wakes_by_itself;
@@ -1235,7 +1236,7 @@ impl Engine {
             .map(|_| ())
     }
 
-    async fn received_share_owner_endpoint(
+    pub(crate) async fn received_share_owner_endpoint(
         &self,
         record: &ReceivedShareRecord,
     ) -> Option<EndpointId> {
@@ -1628,7 +1629,7 @@ impl Engine {
         ))
     }
 
-    async fn close_all_for_endpoint(
+    pub(crate) async fn close_all_for_endpoint(
         &self,
         caller: &Caller,
         ep: &EndpointId,

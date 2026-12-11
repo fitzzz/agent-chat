@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use agentchat_protocol::{AnsweringMode, ParticipantId};
 use agentchat_server_contract::SettingRequestKind;
 use agentchat_server_contract::web::{
-    ActivityPage, ConnectorInfoDto, DashboardPage, DevicesPage, InstallPage, LinkDevicePage,
-    ManagedSessionDto, PeoplePage, SessionPeerDto, SessionWebMetaDto, SessionsPage, SettingsPage,
+    ActivityPage, ConnectorInfoDto, DashboardPage, DevicesPage, InactiveSessionDto, InstallPage,
+    LinkDevicePage, ManagedSessionDto, PeoplePage, SessionPeerDto, SessionWebMetaDto, SessionsPage,
+    SettingsPage,
 };
 use laravel::auth::{Auth, Authenticated};
 use laravel::container::Inject;
@@ -30,7 +31,7 @@ use crate::domain::secrets::normalize_user_code;
 use crate::domain::settings::{
     ModeChange, ROLE_GRANTEE, classify_mode_change, parse_mode, parse_policy_choice,
 };
-use crate::domain::{clean_label, is_valid_email, is_valid_handle, now_ms};
+use crate::domain::{clean_label, is_valid_email, is_valid_handle, now_ms, to_ts};
 use crate::http::handlers::api::friends::{
     check_friend_request_throttle, load_friends_overview, normalize_handle_input,
 };
@@ -89,82 +90,138 @@ fn connector_catalog(active_sessions: &[SessionRow]) -> Vec<ConnectorInfoDto> {
         .collect()
 }
 
-/// Batched web map metadata for a slice of the viewer's sessions in constant query count (zero
-/// N+1): peers on BOTH ends of every tunnel (owner side and paired grantee side, with device names
-/// and own-device flags), viewer-relative `sent` / `received` traffic, answered / needs-you
-/// counts, and whether the viewer's own device hosting each session is online.
-async fn session_web_meta(
+fn map_peer_rows(
+    viewer_user_id: i64,
+    now: i64,
+    rows: Option<&Vec<shares::SessionPeerRow>>,
+) -> Vec<SessionPeerDto> {
+    let mut peers = Vec::new();
+    if let Some(rows) = rows {
+        for row in rows {
+            if let Ok(participant) = ParticipantId::parse(&row.user_public_id) {
+                peers.push(SessionPeerDto {
+                    participant,
+                    display_name: row.display_name.clone(),
+                    handle: row.handle.clone(),
+                    online: row.online(now),
+                    device_name: row.device_name.clone().unwrap_or_default(),
+                    session_title: row.session_title.clone(),
+                    own_device: row.user_id == viewer_user_id,
+                    session_runs_in: row.session_runs_in.clone(),
+                });
+            }
+        }
+    }
+    // Teammates first (stable, so the query's name order holds within each kind): `peers[0]`
+    // is the primary recipient the map draws and groups by.
+    peers.sort_by_key(|peer| peer.own_device);
+    peers
+}
+
+/// Batched web map metadata for active sessions AND inactive (stopped) session DTOs in constant
+/// query count (zero N+1): peers on BOTH ends of every tunnel, viewer-relative `sent` / `received`
+/// traffic, answered / needs-you counts, and whether the viewer's own device hosting each active
+/// session is online.
+async fn session_web_data(
     viewer_user_id: i64,
     active: &[SessionRow],
     managed: &[ManagedSessionDto],
-) -> laravel::Result<BTreeMap<String, SessionWebMetaDto>> {
-    if active.is_empty() {
-        return Ok(BTreeMap::new());
+    inactive: &[SessionRow],
+) -> laravel::Result<(BTreeMap<String, SessionWebMetaDto>, Vec<InactiveSessionDto>)> {
+    if active.is_empty() && inactive.is_empty() {
+        return Ok((BTreeMap::new(), Vec::new()));
     }
     let now = now_ms();
-    let session_ids: Vec<i64> = active.iter().map(|s| s.id).collect();
-    let peers_by_session = shares::session_peers(active).await?;
-    let counts_by_session = activity::counts_for_sessions(&session_ids).await?;
     let traffic_by_session = activity::session_traffic_counts(viewer_user_id).await?;
-    let mut device_ids: Vec<i64> = active.iter().map(|s| s.device_id).collect();
+    let mut device_ids: Vec<i64> = active
+        .iter()
+        .chain(inactive.iter())
+        .map(|s| s.device_id)
+        .collect();
     device_ids.sort_unstable();
     device_ids.dedup();
     let devices_by_id = devices::find_many(&device_ids).await?;
 
-    let pending_ids: HashSet<&str> = managed
-        .iter()
-        .filter(|s| {
-            s.pending_widening_request.is_some() || s.pending_action_policy_request.is_some()
-        })
-        .map(|s| s.id.as_str())
-        .collect();
-
     let mut out = BTreeMap::new();
-    for session in active {
-        let mut peers = Vec::new();
-        if let Some(rows) = peers_by_session.get(&session.id) {
-            for row in rows {
-                if let Ok(participant) = ParticipantId::parse(&row.user_public_id) {
-                    peers.push(SessionPeerDto {
-                        participant,
-                        display_name: row.display_name.clone(),
-                        handle: row.handle.clone(),
-                        online: row.online(now),
-                        device_name: row.device_name.clone().unwrap_or_default(),
-                        session_title: row.session_title.clone(),
-                        own_device: row.user_id == viewer_user_id,
-                        session_runs_in: row.session_runs_in.clone(),
-                    });
-                }
-            }
+    if !active.is_empty() {
+        let active_ids: Vec<i64> = active.iter().map(|s| s.id).collect();
+        let peers_by_session = shares::session_peers(active).await?;
+        let counts_by_session = activity::counts_for_sessions(&active_ids).await?;
+        let pending_ids: HashSet<&str> = managed
+            .iter()
+            .filter(|s| {
+                s.pending_widening_request.is_some() || s.pending_action_policy_request.is_some()
+            })
+            .map(|s| s.id.as_str())
+            .collect();
+
+        for session in active {
+            let peers = map_peer_rows(viewer_user_id, now, peers_by_session.get(&session.id));
+            let counts = counts_by_session
+                .get(&session.id)
+                .copied()
+                .unwrap_or_default();
+            let traffic = traffic_by_session
+                .get(&session.id)
+                .copied()
+                .unwrap_or_default();
+            let extra_pending = u32::from(pending_ids.contains(session.public_id.as_str()));
+            out.insert(
+                session.public_id.clone(),
+                SessionWebMetaDto {
+                    peers,
+                    answered_count: counts.answered,
+                    needs_you_count: counts.needs_you.saturating_add(extra_pending),
+                    sent_count: traffic.sent,
+                    received_count: traffic.received,
+                    device_online: devices_by_id
+                        .get(&session.device_id)
+                        .is_some_and(|device| device.is_online(now)),
+                },
+            );
         }
-        // Teammates first (stable, so the query's name order holds within each kind): `peers[0]`
-        // is the primary recipient the map draws and groups by.
-        peers.sort_by_key(|peer| peer.own_device);
-        let counts = counts_by_session
-            .get(&session.id)
-            .copied()
-            .unwrap_or_default();
-        let traffic = traffic_by_session
-            .get(&session.id)
-            .copied()
-            .unwrap_or_default();
-        let extra_pending = u32::from(pending_ids.contains(session.public_id.as_str()));
-        out.insert(
-            session.public_id.clone(),
-            SessionWebMetaDto {
+    }
+
+    let mut inactive_dtos = Vec::new();
+    if !inactive.is_empty() {
+        let inactive_peers = shares::inactive_session_peers(inactive).await?;
+        let mut sorted_inactive: Vec<&SessionRow> = inactive.iter().collect();
+        sorted_inactive.sort_by(|a, b| {
+            b.stopped_at
+                .unwrap_or(0)
+                .cmp(&a.stopped_at.unwrap_or(0))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        inactive_dtos.reserve(sorted_inactive.len());
+        for session in sorted_inactive {
+            let Some(stopped_at) = session.stopped_at else {
+                continue;
+            };
+            let device = devices_by_id
+                .get(&session.device_id)
+                .ok_or_else(|| laravel::abort_with(500, "session device vanished"))?;
+            let traffic = traffic_by_session
+                .get(&session.id)
+                .copied()
+                .unwrap_or_default();
+            let peers = map_peer_rows(viewer_user_id, now, inactive_peers.get(&session.id));
+            inactive_dtos.push(InactiveSessionDto {
+                id: session.session_id()?,
+                device_id: device.device_id()?,
+                device_name: device.name.clone(),
+                title: session.title.clone(),
+                runs_in: session.runs_in.clone(),
+                role: session.role().to_owned(),
+                stopped_at: to_ts(stopped_at),
                 peers,
-                answered_count: counts.answered,
-                needs_you_count: counts.needs_you.saturating_add(extra_pending),
                 sent_count: traffic.sent,
                 received_count: traffic.received,
-                device_online: devices_by_id
-                    .get(&session.device_id)
-                    .is_some_and(|device| device.is_online(now)),
-            },
-        );
+            });
+        }
     }
-    Ok(out)
+
+    Ok((out, inactive_dtos))
 }
 
 /// Which band of the Shared sessions map a session belongs to: sessions reaching a teammate come
@@ -459,14 +516,14 @@ pub async fn logout(auth: Auth<UserRow>) -> laravel::Result<Redirect> {
 #[laravel::auth::page(home)]
 pub async fn dashboard(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
     let now = now_ms();
-    let active: Vec<_> = shares::sessions_for_user(user.id)
+    let (active, inactive): (Vec<_>, Vec<_>) = shares::sessions_for_user(user.id)
         .await?
         .into_iter()
-        .filter(|s| s.stopped_at.is_none())
-        .collect();
+        .partition(|s| s.stopped_at.is_none());
     let active_sessions = active.len();
     let mut managed = managed_sessions(&active).await?;
-    let session_meta = session_web_meta(user.id, &active, &managed).await?;
+    let (session_meta, inactive_sessions) =
+        session_web_data(user.id, &active, &managed, &inactive).await?;
     order_for_map(&mut managed, &session_meta, &active);
     let online_devices = devices::for_user(user.id, false)
         .await?
@@ -488,6 +545,7 @@ pub async fn dashboard(Authenticated(user): Authenticated<UserRow>) -> laravel::
             sessions: managed,
             session_meta,
             server_url: server_url(),
+            inactive_sessions,
         },
     ))
 }
@@ -643,13 +701,13 @@ pub async fn remove_friend(
 
 /// `GET /sessions`
 pub async fn sessions(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
-    let active: Vec<_> = shares::sessions_for_user(user.id)
+    let (active, inactive): (Vec<_>, Vec<_>) = shares::sessions_for_user(user.id)
         .await?
         .into_iter()
-        .filter(|session| session.stopped_at.is_none())
-        .collect();
+        .partition(|session| session.stopped_at.is_none());
     let mut out = managed_sessions(&active).await?;
-    let session_meta = session_web_meta(user.id, &active, &out).await?;
+    let (session_meta, inactive_sessions) =
+        session_web_data(user.id, &active, &out, &inactive).await?;
     order_for_map(&mut out, &session_meta, &active);
     Ok(inertia::render(
         "Sessions",
@@ -658,6 +716,7 @@ pub async fn sessions(Authenticated(user): Authenticated<UserRow>) -> laravel::R
             user_name: user.name,
             session_meta,
             server_url: server_url(),
+            inactive_sessions,
         },
     ))
 }

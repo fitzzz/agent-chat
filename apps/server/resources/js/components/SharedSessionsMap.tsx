@@ -8,17 +8,25 @@ import {
   MODE_LABELS,
   MODE_ORDER,
   RECOMMENDED_MODE,
+  formatRelativeTime,
   trafficLabel,
 } from '../shared';
 import type {
   ActionPolicy,
   AnsweringMode,
+  InactiveSessionDto,
   ManagedSessionDto,
   SessionPeerDto,
   SessionWebMetaDto,
 } from '../types/contracts';
 import { BrandIcon, brandLabel } from './BrandIcons';
-import { CheckIcon, CloseIcon, LaptopNodeIcon, TerminalComputerIcon } from './Icons';
+import {
+  CheckIcon,
+  ChevronRightIcon,
+  CloseIcon,
+  LaptopNodeIcon,
+  TerminalComputerIcon,
+} from './Icons';
 
 function pluralSessions(count: number): string {
   return count === 1 ? '1 shared session' : `${count} shared sessions`;
@@ -246,16 +254,121 @@ function TheirSession({ row }: { row: MapRow }) {
   );
 }
 
+function InactiveSessionsSection({
+  sessions,
+  open,
+  onToggle,
+}: {
+  sessions: InactiveSessionDto[];
+  open: boolean;
+  onToggle: () => void;
+}) {
+  if (sessions.length === 0) return null;
+  return (
+    <section className="inactive-section" aria-label="Inactive shared sessions">
+      <button
+        type="button"
+        className={`inactive-toggle${open ? ' open' : ''}`}
+        aria-expanded={open}
+        aria-controls="inactive-sessions-list"
+        onClick={onToggle}
+      >
+        <span className="inactive-toggle-left">
+          <ChevronRightIcon size={12} className="inactive-chevron" />
+          <span className="inactive-toggle-label tabular">
+            Inactive sessions ({sessions.length})
+          </span>
+        </span>
+        <span className="inactive-toggle-hint">{open ? 'Hide' : 'Show'}</span>
+      </button>
+
+      {open && (
+        <div id="inactive-sessions-list" className="inactive-list">
+          {sessions.map((session) => {
+            const primary =
+              session.peers.find((peer) => !peer.own_device) ?? session.peers[0];
+            const extraPeers = session.peers.length > 1 ? session.peers.length - 1 : 0;
+            const peerTitle = primary ? peerLabel(primary) : null;
+            const peerDeviceSub =
+              primary && !primary.own_device && primary.device_name
+                ? primary.device_name
+                : null;
+            return (
+              <div key={session.id} className="inactive-row">
+                <div className="inactive-col-session">
+                  <span className="inactive-title">{session.title}</span>
+                  <div className="inactive-subrow">
+                    <RunsIn value={session.runs_in} />
+                    {session.device_name && (
+                      <>
+                        {session.runs_in.trim() && (
+                          <span className="inactive-dot" aria-hidden="true">{'\u00B7'}</span>
+                        )}
+                        <span className="inactive-meta-text">On {session.device_name}</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="inactive-col-peer">
+                  {primary && peerTitle ? (
+                    <>
+                      <span className="inactive-peer-name">
+                        {peerTitle}
+                        {extraPeers > 0 && (
+                          <span className="more-peers tabular">+{extraPeers} more</span>
+                        )}
+                      </span>
+                      {(peerDeviceSub || primary.session_runs_in) && (
+                        <div className="inactive-subrow">
+                          {primary.session_runs_in && <RunsIn value={primary.session_runs_in} />}
+                          {primary.session_runs_in && peerDeviceSub && (
+                            <span className="inactive-dot" aria-hidden="true">{'\u00B7'}</span>
+                          )}
+                          {peerDeviceSub && (
+                            <span className="inactive-meta-text">{peerDeviceSub}</span>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <span className="inactive-meta-text">No peer joined</span>
+                  )}
+                </div>
+
+                <div className="inactive-col-meta">
+                  <span className="inactive-traffic tabular">
+                    {trafficLabel(session.sent_count, session.received_count)}
+                  </span>
+                  <span
+                    className="inactive-closed tabular"
+                    title={new Date(session.stopped_at).toLocaleString()}
+                  >
+                    Closed {'\u00B7'} {formatRelativeTime(session.stopped_at)}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function SharedSessionsMap({
   ownerName,
   sessions,
   sessionMeta,
+  inactiveSessions = [],
 }: {
   ownerName: string;
   sessions: ManagedSessionDto[];
   sessionMeta: Record<string, SessionWebMetaDto | undefined>;
+  inactiveSessions?: InactiveSessionDto[];
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [inactiveOpen, setInactiveOpen] = useState(false);
   const selectedSession = sessions.find((s) => s.id === selectedId) ?? null;
   const selectedMeta = selectedSession ? sessionMeta[selectedSession.id] : undefined;
   const selectedPendingSettings = selectedSession
@@ -300,11 +413,21 @@ export function SharedSessionsMap({
 
   if (sessions.length === 0) {
     return (
-      <div className="empty-state">
-        <p className="empty-state-title">No shared sessions yet</p>
-        <p className="muted">
-          Ask your agent in any terminal to share its current session with someone. It will appear here once shared.
-        </p>
+      <div className="shared-map">
+        <div className="empty-state">
+          <p className="empty-state-title">
+            {inactiveSessions.length > 0 ? 'No active shared sessions' : 'No shared sessions yet'}
+          </p>
+          <p className="muted">
+            Ask your agent in any terminal to share its current session with someone. It will appear here once shared.
+          </p>
+        </div>
+
+        <InactiveSessionsSection
+          sessions={inactiveSessions}
+          open={inactiveOpen}
+          onToggle={() => setInactiveOpen((prev) => !prev)}
+        />
       </div>
     );
   }
@@ -417,6 +540,12 @@ export function SharedSessionsMap({
           })}
         </div>
       </section>
+
+      <InactiveSessionsSection
+        sessions={inactiveSessions}
+        open={inactiveOpen}
+        onToggle={() => setInactiveOpen((prev) => !prev)}
+      />
 
       {selectedSession && (
         <div

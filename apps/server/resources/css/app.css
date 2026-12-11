@@ -751,7 +751,12 @@ svg {
 .shared-map .runs-in,
 .shared-map .edge-label,
 .shared-map .more-peers,
-.shared-map .pill {
+.shared-map .pill,
+.shared-map .inactive-toggle-label,
+.shared-map .inactive-toggle-hint,
+.shared-map .inactive-meta-text,
+.shared-map .inactive-traffic,
+.shared-map .inactive-closed {
   font-family: var(--mono);
   font-size: 10px;
   line-height: 16px;
@@ -1114,6 +1119,153 @@ svg {
 .shared-map .radio-circle {
   width: 18px;
   height: 18px;
+}
+
+/* --- Collapsible Inactive Shared Sessions (below the live map) --- */
+
+.inactive-section {
+  margin-top: 24px;
+}
+
+.inactive-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--muted);
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+
+.inactive-toggle:hover {
+  border-color: var(--line-strong);
+  background: var(--subtle);
+  color: var(--ink);
+}
+
+.inactive-toggle.open {
+  border-radius: 8px 8px 0 0;
+  background: var(--subtle);
+  color: var(--ink);
+}
+
+.inactive-toggle-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.inactive-chevron {
+  flex: none;
+  color: var(--dim);
+  transition: transform 140ms ease, color 140ms ease;
+}
+
+.inactive-toggle:hover .inactive-chevron,
+.inactive-toggle.open .inactive-chevron {
+  color: var(--ink);
+}
+
+.inactive-toggle.open .inactive-chevron {
+  transform: rotate(90deg);
+}
+
+.inactive-toggle-hint {
+  color: var(--dim);
+  flex: none;
+}
+
+.inactive-list {
+  border: 1px solid var(--line);
+  border-top: 0;
+  border-radius: 0 0 8px 8px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.inactive-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1.1fr) auto;
+  align-items: center;
+  gap: 12px 24px;
+  padding: 14px 18px;
+  border-top: 1px solid var(--line);
+}
+
+.inactive-row:first-child {
+  border-top: 0;
+}
+
+.inactive-col-session,
+.inactive-col-peer,
+.inactive-col-meta {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.inactive-col-meta {
+  justify-items: end;
+  text-align: right;
+  flex: none;
+}
+
+.inactive-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  letter-spacing: -0.006em;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.inactive-peer-name {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.inactive-subrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.inactive-subrow .runs-in {
+  justify-content: flex-start;
+}
+
+.inactive-dot {
+  color: var(--dim);
+  font-size: 10px;
+  line-height: 16px;
+}
+
+.inactive-meta-text {
+  color: var(--muted);
+}
+
+.inactive-traffic {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.inactive-closed {
+  color: var(--dim);
+  white-space: nowrap;
 }
 
 .empty-state {
@@ -1958,6 +2110,22 @@ svg {
 
   .connectors-grid {
     grid-template-columns: 1fr;
+  }
+
+  .inactive-row {
+    grid-template-columns: 1fr;
+    align-items: start;
+    gap: 8px;
+    padding: 14px 14px;
+  }
+
+  .inactive-col-meta {
+    justify-items: start;
+    text-align: left;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
   }
 }
 

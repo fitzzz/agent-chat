@@ -477,6 +477,14 @@ pub struct State {
     pub connection: Option<ConnectionState>,
     /// AUTO-LIVE-001: proof-of-hook heartbeats (process-attested entries persisted encrypted across restarts).
     pub hooks: BTreeMap<EndpointId, crate::live::HookProof>,
+    /// Persisted process anchors (`EndpointId -> ProcessRef`) for auto-closing shares when the
+    /// owning local agent harness process exits.
+    pub session_anchors: BTreeMap<EndpointId, agentchat_connector_api::ProcessRef>,
+    /// Live local MCP IPC connections currently attached per bound endpoint (prevents reaping a
+    /// session while a live MCP client connection is open).
+    pub active_endpoint_conns: BTreeMap<EndpointId, BTreeSet<ConnId>>,
+    /// Active `mcp.wait` waiters currently parked per endpoint.
+    pub active_endpoint_waiters: BTreeMap<EndpointId, usize>,
     /// AUTO-LIVE-001: active confined live turns per endpoint.
     pub turns: BTreeMap<EndpointId, crate::live::ConfinedTurn>,
     /// AUTO-LIVE-001: pending action escalations (Wait-or-Park decision cards).

@@ -501,6 +501,27 @@ pub mod web {
         pub enabled: bool,
     }
 
+    /// A stopped/closed shared session shown in the collapsed-by-default **Inactive** section
+    /// below the live Shared sessions map (ICR MAP-V4-001, additive).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub struct InactiveSessionDto {
+        pub id: SharedSessionId,
+        pub device_id: DeviceId,
+        pub device_name: String,
+        pub title: String,
+        pub runs_in: String,
+        /// `"owner"` or `"grantee"`.
+        #[serde(default)]
+        pub role: String,
+        pub stopped_at: Timestamp,
+        #[serde(default)]
+        pub peers: Vec<SessionPeerDto>,
+        #[serde(default)]
+        pub sent_count: u32,
+        #[serde(default)]
+        pub received_count: u32,
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
     pub struct DashboardPage {
         pub user_handle: String,
@@ -515,6 +536,10 @@ pub mod web {
         pub session_meta: BTreeMap<String, SessionWebMetaDto>,
         #[serde(default)]
         pub server_url: String,
+        /// Stopped/closed shared sessions rendered in the collapsed-by-default Inactive section
+        /// below the live map (ICR MAP-V4-001, additive).
+        #[serde(default)]
+        pub inactive_sessions: Vec<InactiveSessionDto>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -567,6 +592,10 @@ pub mod web {
         pub session_meta: BTreeMap<String, SessionWebMetaDto>,
         #[serde(default)]
         pub server_url: String,
+        /// Stopped/closed shared sessions rendered in the collapsed-by-default Inactive section
+        /// below the live map (ICR MAP-V4-001, additive).
+        #[serde(default)]
+        pub inactive_sessions: Vec<InactiveSessionDto>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]

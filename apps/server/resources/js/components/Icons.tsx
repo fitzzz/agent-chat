@@ -111,9 +111,9 @@ export function CheckIcon({ size = 14 }: IconProps) {
   );
 }
 
-export function ChevronRightIcon({ size = 14 }: IconProps) {
+export function ChevronRightIcon({ size = 14, className }: IconProps) {
   return (
-    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
       <path d="M6 3.5L10.5 8 6 12.5" />
     </svg>
   );

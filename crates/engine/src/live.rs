@@ -22,12 +22,12 @@
 //! * **FIFO live queue.** One confined turn per endpoint; later live asks wait in the inbox and
 //!   are rung in arrival order once the turn ends (same-peer follow-ups flow during `Cooling`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use agentchat_connector_api::ProcessRef;
-use agentchat_ipc_contract::ClientKind;
+use agentchat_ipc_contract::{ClientKind, WakePath};
 use agentchat_platform_api::{Pid, ProcessInfo, ProcessInspector};
 use agentchat_policy::confine::{
     ActionRequestPreview, ConfineCapability, ConfinePhase, ConfineScope, ConfineVerdict,
@@ -51,7 +51,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::engine::{
-    Caller, ChangeOrigin, Direction, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS,
+    Caller, ChangeOrigin, ConnId, Direction, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS,
     MAX_TRACKED_THREADS, Ticket, sanitize_label,
 };
 use crate::holds::DecideOutcome;
@@ -65,6 +65,9 @@ pub const ACCOUNT_RESTRICT_READS_TO_WORKSPACE_KEY: &str = "account_restrict_read
 /// Encrypted `SecretStore` key persisting process-attested proof-of-hook records across restarts.
 pub const HOOK_PROOFS_SECRET_KEY: &str = "agentchat/hook-proofs";
 const HOOK_PROOFS_AAD: &[u8] = b"agentchat/v1/hook-proofs";
+/// Encrypted `SecretStore` key persisting process anchors for active shared/paired sessions.
+pub const SESSION_ANCHORS_SECRET_KEY: &str = "agentchat/session-anchors";
+const SESSION_ANCHORS_AAD: &[u8] = b"agentchat/v1/session-anchors";
 /// Encrypted `SecretStore` key persisting active confined turns across restarts.
 pub const CONFINED_TURNS_SECRET_KEY: &str = "agentchat/confined-turns";
 const CONFINED_TURNS_AAD: &[u8] = b"agentchat/v1/confined-turns";
@@ -287,20 +290,68 @@ fn proc_matches_harness(proc: &ProcessInfo, harness: HarnessKind) -> bool {
         .any(|arg| token_matches_harness(&normalized_basename(arg), harness))
 }
 
-/// Resolves the live long-lived harness process anchor `(pid, started_at_ms)` from a hook peer's
-/// kernel-attested ancestry. Never anchors to ephemeral `agentchat`/shell wrappers or to
-/// multiplexer/init daemons (`hc`, `paseo`, `systemd`, `init`, `launchd`).
+fn token_matches_any_known_harness(token: &str) -> bool {
+    matches!(
+        token,
+        "claude"
+            | "claude-code"
+            | "claude_code"
+            | "codex"
+            | "agy"
+            | "antigravity"
+            | "antigravity-cli"
+            | "opencode"
+            | "cursor"
+            | "cursor-agent"
+            | "gemini"
+            | "gemini-cli"
+            | "pi"
+            | "amp"
+            | "goose"
+            | "crush"
+            | "zed"
+            | "windsurf"
+            | "code"
+            | "code-insiders"
+            | "vscode"
+    ) || token.starts_with("language_server_")
+}
+
+fn proc_matches_any_known_harness(proc: &ProcessInfo) -> bool {
+    if is_own_binary(proc) || is_shell_binary(proc) {
+        return false;
+    }
+    if proc_name_matches(proc, token_matches_any_known_harness) {
+        return true;
+    }
+    proc.cmdline
+        .iter()
+        .take(3)
+        .any(|arg| token_matches_any_known_harness(&normalized_basename(arg)))
+}
+
+/// Resolves the live long-lived harness process anchor `(pid, started_at_ms)` from a client's
+/// kernel-attested ancestry. Never anchors to ephemeral `agentchat`/`agentchat-mcp`/shell wrappers
+/// or to multiplexer/init daemons (`hc`, `paseo`, `systemd`, `init`, `launchd`).
 #[must_use]
-pub(crate) fn resolve_hook_process(
+pub(crate) fn resolve_session_process(
     inspector: &dyn ProcessInspector,
     peer_pid: Pid,
-    harness: HarnessKind,
+    harness_hint: Option<HarnessKind>,
 ) -> Option<ProcessRef> {
     let ancestry = inspector.ancestry(peer_pid);
     if ancestry.is_empty() {
         return None;
     }
-    if let Some(found) = ancestry.iter().find(|p| proc_matches_harness(p, harness)) {
+    if let Some(harness) = harness_hint
+        && let Some(found) = ancestry.iter().find(|p| proc_matches_harness(p, harness))
+    {
+        return Some(ProcessRef {
+            pid: found.pid,
+            started_at_ms: found.started_at_ms,
+        });
+    }
+    if let Some(found) = ancestry.iter().find(|p| proc_matches_any_known_harness(p)) {
         return Some(ProcessRef {
             pid: found.pid,
             started_at_ms: found.started_at_ms,
@@ -323,6 +374,40 @@ pub(crate) fn resolve_hook_process(
         });
     }
     None
+}
+
+/// Resolves the live long-lived harness process anchor `(pid, started_at_ms)` from a hook peer's
+/// kernel-attested ancestry. Never anchors to ephemeral `agentchat`/shell wrappers or to
+/// multiplexer/init daemons (`hc`, `paseo`, `systemd`, `init`, `launchd`).
+#[must_use]
+pub(crate) fn resolve_hook_process(
+    inspector: &dyn ProcessInspector,
+    peer_pid: Pid,
+    harness: HarnessKind,
+) -> Option<ProcessRef> {
+    resolve_session_process(inspector, peer_pid, Some(harness))
+}
+
+/// Extracts `(pid, started_at_ms)` from a legacy/unanchored built-in MCP endpoint id of the form
+/// `ep_mcp_<pid>-<started_at_ms>[-<suffix>]_<16-hex-hash>`. Returns `None` for non-MCP or
+/// non-PID endpoint ids (so those legacy endpoints remain untouched until stopped or re-anchored).
+#[must_use]
+pub(crate) fn parse_mcp_endpoint_process_ref(endpoint: &EndpointId) -> Option<ProcessRef> {
+    let rest = endpoint.0.strip_prefix("ep_mcp_")?;
+    let (native, hash) = rest.rsplit_once('_')?;
+    if hash.len() != 16 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut parts = native.split('-');
+    let pid: u32 = parts.next()?.parse().ok()?;
+    let started_at_ms: u64 = parts.next()?.parse().ok()?;
+    if pid == 0 || started_at_ms == 0 {
+        return None;
+    }
+    Some(ProcessRef {
+        pid: Pid(pid),
+        started_at_ms,
+    })
 }
 
 impl Engine {
@@ -392,7 +477,7 @@ impl Engine {
         process: Option<ProcessRef>,
     ) {
         let now = self.now();
-        let should_persist = {
+        let (should_persist, resolved_proc) = {
             let mut st = self.state();
             let resolved = process.or_else(|| {
                 st.hooks.get(endpoint).and_then(|prev| {
@@ -414,10 +499,13 @@ impl Engine {
                     process: resolved,
                 },
             );
-            resolved.is_some() && changed
+            (resolved.is_some() && changed, resolved)
         };
         if should_persist {
             self.persist_hook_proofs().await;
+        }
+        if let Some(proc_ref) = resolved_proc {
+            self.record_session_anchor(endpoint, proc_ref).await;
         }
     }
 
@@ -507,6 +595,7 @@ impl Engine {
             return;
         };
         let mut kept: BTreeMap<EndpointId, HookProof> = BTreeMap::new();
+        let mut dead_anchors: Vec<(EndpointId, ProcessRef)> = Vec::new();
         let mut pruned = false;
         for (ep, proof) in loaded {
             let Some(proc_ref) = proof.process else {
@@ -515,6 +604,7 @@ impl Engine {
             };
             if !self.process_is_live(proc_ref) {
                 pruned = true;
+                dead_anchors.push((ep, proc_ref));
                 continue;
             }
             kept.insert(ep, proof);
@@ -523,6 +613,12 @@ impl Engine {
             let mut st = self.state();
             for (ep, proof) in &kept {
                 st.hooks.insert(ep.clone(), proof.clone());
+                if let Some(proc_ref) = proof.process {
+                    st.session_anchors.entry(ep.clone()).or_insert(proc_ref);
+                }
+            }
+            for (ep, proc_ref) in dead_anchors {
+                st.session_anchors.entry(ep).or_insert(proc_ref);
             }
         }
         if pruned {
@@ -545,6 +641,365 @@ impl Engine {
         if removed {
             self.persist_hook_proofs().await;
         }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Session process anchors & auto-close on local session exit
+    // -----------------------------------------------------------------------------------------
+
+    /// Persists an explicit live harness process anchor `(pid, started_at_ms)` for `endpoint`
+    /// so dead/exited sessions can be detected and symmetrically closed across restarts.
+    pub async fn record_session_anchor(&self, endpoint: &EndpointId, process: ProcessRef) {
+        let changed = {
+            let mut st = self.state();
+            let prev = st.session_anchors.insert(endpoint.clone(), process);
+            prev != Some(process)
+        };
+        if changed {
+            self.persist_session_anchors().await;
+        }
+    }
+
+    /// Resolves and persists the long-lived harness process anchor for `endpoint` from an IPC
+    /// peer's kernel-attested PID (never anchoring to ephemeral `agentchat`/shell wrappers or
+    /// host multiplexers/init daemons).
+    pub async fn record_session_anchor_for_peer(
+        &self,
+        endpoint: &EndpointId,
+        peer_pid: Option<Pid>,
+        harness_hint: Option<HarnessKind>,
+    ) {
+        let Some(pid) = peer_pid else {
+            return;
+        };
+        if let Some(proc_ref) =
+            resolve_session_process(self.inner.platform.processes.as_ref(), pid, harness_hint)
+        {
+            self.record_session_anchor(endpoint, proc_ref).await;
+        }
+    }
+
+    /// Promotes an already-verified live hook process anchor into `session_anchors` when a
+    /// session is shared or paired without an IPC `peer_pid` (e.g. direct engine calls).
+    pub(crate) async fn promote_live_hook_anchor(&self, endpoint: &EndpointId) {
+        let live_proc = {
+            let st = self.state();
+            st.hooks
+                .get(endpoint)
+                .and_then(|h| h.process)
+                .filter(|p| self.process_is_live(*p))
+        };
+        if let Some(proc_ref) = live_proc {
+            self.record_session_anchor(endpoint, proc_ref).await;
+        }
+    }
+
+    /// Snapshot of currently tracked endpoint process anchors (diagnostics & tests).
+    #[must_use]
+    pub fn session_anchors(&self) -> BTreeMap<EndpointId, ProcessRef> {
+        self.state().session_anchors.clone()
+    }
+
+    pub(crate) async fn persist_session_anchors(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot = self.state().session_anchors.clone();
+        if let Err(err) = self
+            .put_encrypted_secret(SESSION_ANCHORS_SECRET_KEY, SESSION_ANCHORS_AAD, &snapshot)
+            .await
+        {
+            tracing::warn!(target: "agentchat::live", %err, "could not persist session anchors");
+        }
+    }
+
+    /// Loads persisted session process anchors on daemon startup WITHOUT immediately discarding
+    /// dead entries so `reap_dead_sessions` can symmetrically close their active shares before
+    /// pruning them.
+    pub(crate) async fn load_session_anchors(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let had_raw = matches!(
+            self.inner
+                .platform
+                .secrets
+                .get(SESSION_ANCHORS_SECRET_KEY)
+                .await,
+            Ok(Some(_))
+        );
+        let Some(loaded) = self
+            .get_encrypted_secret::<BTreeMap<EndpointId, ProcessRef>>(
+                SESSION_ANCHORS_SECRET_KEY,
+                SESSION_ANCHORS_AAD,
+            )
+            .await
+        else {
+            if had_raw {
+                tracing::warn!(
+                    target: "agentchat::live",
+                    "corrupted persisted session anchors; degrading safely"
+                );
+            }
+            return;
+        };
+        let mut st = self.state();
+        for (ep, proc_ref) in loaded {
+            st.session_anchors.insert(ep, proc_ref);
+        }
+    }
+
+    /// Registers a live local MCP IPC connection for `endpoint`.
+    pub(crate) fn register_endpoint_conn(&self, endpoint: &EndpointId, conn: ConnId) {
+        self.state()
+            .active_endpoint_conns
+            .entry(endpoint.clone())
+            .or_default()
+            .insert(conn);
+    }
+
+    /// Unregisters a closed local MCP IPC connection for `endpoint`. Returns `true` when this
+    /// was the last live IPC connection on `endpoint`.
+    pub(crate) fn unregister_endpoint_conn(&self, endpoint: &EndpointId, conn: ConnId) -> bool {
+        let mut st = self.state();
+        let Some(set) = st.active_endpoint_conns.get_mut(endpoint) else {
+            return false;
+        };
+        set.remove(&conn);
+        if set.is_empty() {
+            st.active_endpoint_conns.remove(endpoint);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn enter_endpoint_waiter(&self, endpoint: &EndpointId) {
+        let mut st = self.state();
+        *st.active_endpoint_waiters
+            .entry(endpoint.clone())
+            .or_insert(0) += 1;
+    }
+
+    pub(crate) fn leave_endpoint_waiter(&self, endpoint: &EndpointId) {
+        let mut st = self.state();
+        if let Some(n) = st.active_endpoint_waiters.get_mut(endpoint) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                st.active_endpoint_waiters.remove(endpoint);
+            }
+        }
+    }
+
+    /// `true` iff `endpoint` currently has an open MCP IPC connection, an active `mcp.wait`
+    /// waiter, or an attached live MCP listener in `Endpoints`.
+    pub(crate) async fn endpoint_has_live_connection(&self, endpoint: &EndpointId) -> bool {
+        let has_local = {
+            let st = self.state();
+            st.active_endpoint_conns
+                .get(endpoint)
+                .is_some_and(|s| !s.is_empty())
+                || st
+                    .active_endpoint_waiters
+                    .get(endpoint)
+                    .is_some_and(|&n| n > 0)
+        };
+        if has_local {
+            return true;
+        }
+        self.inner.endpoints.wake_path(endpoint).await == WakePath::Listening
+    }
+
+    fn effective_anchor_for_endpoint(&self, endpoint: &EndpointId) -> Option<ProcessRef> {
+        let st = self.state();
+        if let Some(&proc_ref) = st.session_anchors.get(endpoint) {
+            return Some(proc_ref);
+        }
+        if let Some(proc_ref) = st.hooks.get(endpoint).and_then(|h| h.process) {
+            return Some(proc_ref);
+        }
+        parse_mcp_endpoint_process_ref(endpoint)
+    }
+
+    /// Symmetrically closes all local shares, paired grantee sessions, received shares, pending
+    /// pairs, and confinement state for an endpoint whose harness exited or fired `SessionEnd`.
+    pub(crate) async fn auto_close_dead_endpoint(
+        &self,
+        endpoint: &EndpointId,
+        reason: &str,
+    ) -> usize {
+        let (removed_hook, removed_anchor, removed_lease) = {
+            let mut st = self.state();
+            let h = st.hooks.remove(endpoint).is_some();
+            let a = st.session_anchors.remove(endpoint).is_some();
+            let l = st.leases.remove(endpoint).is_some();
+            (h, a, l)
+        };
+        if self.confined_turn(endpoint).is_some() {
+            self.release_confined_turn(endpoint, ReleaseReason::OwnerStopped)
+                .await;
+        }
+        if removed_hook {
+            self.persist_hook_proofs().await;
+        }
+        if removed_anchor {
+            self.persist_session_anchors().await;
+        }
+        if removed_lease {
+            self.persist_leases().await;
+        }
+        let caller = Caller::human(ClientKind::Shell);
+        let (closed, notified) = match self.close_all_for_endpoint(&caller, endpoint).await {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::warn!(
+                    target: "agentchat::live",
+                    endpoint = %endpoint.0,
+                    reason,
+                    %err,
+                    "auto-close for exited session failed"
+                );
+                return 0;
+            }
+        };
+        if !closed.is_empty() {
+            let titles: Vec<&str> = closed.iter().map(|s| s.title.as_str()).collect();
+            tracing::info!(
+                target: "agentchat::live",
+                endpoint = %endpoint.0,
+                reason,
+                closed_count = closed.len(),
+                notified_peers = notified,
+                "auto-closed shared session(s) after local session exit"
+            );
+            let msg = if titles.len() == 1 {
+                format!(
+                    "Closed shared session \"{}\" because the local session ended",
+                    titles[0]
+                )
+            } else {
+                format!(
+                    "Closed {} shared sessions ({}) because the local session ended",
+                    titles.len(),
+                    titles.join(", ")
+                )
+            };
+            self.record_local_activity(msg, None, None, 0);
+        }
+        closed.len()
+    }
+
+    /// Checks a single endpoint right after its last MCP IPC connection disconnects and
+    /// immediately auto-closes it if its anchored harness process has already exited.
+    pub(crate) async fn reap_endpoint_if_dead(&self, endpoint: &EndpointId) -> usize {
+        let Some(proc_ref) = self.effective_anchor_for_endpoint(endpoint) else {
+            return 0;
+        };
+        if self.process_is_live(proc_ref) || self.endpoint_has_live_connection(endpoint).await {
+            return 0;
+        }
+        let creating = {
+            let st = self.state();
+            st.creating_sessions.clone()
+        };
+        let has_creating = self
+            .inner
+            .store
+            .list_shared_sessions()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|s| s.endpoint == *endpoint && creating.contains(&s.id));
+        if has_creating {
+            return 0;
+        }
+        self.auto_close_dead_endpoint(endpoint, "process_exit")
+            .await
+    }
+
+    /// Deterministic process-liveness sweep (invoked on startup in `reconcile_on_start` and on
+    /// periodic discovery ticks): closes any shared/paired session whose anchored harness process
+    /// is dead (`!process_is_live`) AND that has no active MCP/IPC connection or listener.
+    ///
+    /// Safety:
+    /// - Sessions with a live anchored process are never closed.
+    /// - Sessions with an open MCP IPC connection or active `mcp.wait` listener are never closed.
+    /// - Legacy/unanchored sessions with a built-in `ep_mcp_<pid>-<started_at_ms>_<16hex>` id
+    ///   fall back to their embedded `(pid, started_at_ms)` anchor; other unanchored sessions
+    ///   remain untouched until stopped manually or re-anchored.
+    pub async fn reap_dead_sessions(&self) -> usize {
+        let mut active_endpoints: BTreeSet<EndpointId> = BTreeSet::new();
+        let mut creating_endpoints: BTreeSet<EndpointId> = BTreeSet::new();
+        let (creating_ids, revoked_received, pending_eps, anchor_eps) = {
+            let st = self.state();
+            (
+                st.creating_sessions.clone(),
+                st.revoked_received.clone(),
+                st.pending_pairs.values().cloned().collect::<Vec<_>>(),
+                st.session_anchors.keys().cloned().collect::<Vec<_>>(),
+            )
+        };
+        if let Ok(sessions) = self.inner.store.list_shared_sessions().await {
+            for s in sessions {
+                if creating_ids.contains(&s.id) {
+                    creating_endpoints.insert(s.endpoint.clone());
+                }
+                if !s.stopped {
+                    active_endpoints.insert(s.endpoint);
+                }
+            }
+        }
+        if let Ok(received) = self.inner.store.list_received_shares().await {
+            for r in received {
+                if !revoked_received.contains(&r.grant)
+                    && let Some(ep) = self.received_share_owner_endpoint(&r).await
+                {
+                    active_endpoints.insert(ep);
+                }
+            }
+        }
+        for ep in pending_eps {
+            active_endpoints.insert(ep);
+        }
+
+        let mut candidates: BTreeSet<EndpointId> = active_endpoints.clone();
+        for ep in anchor_eps {
+            candidates.insert(ep);
+        }
+
+        let mut closed_total = 0usize;
+        let mut anchors_pruned = false;
+        let mut hooks_pruned = false;
+
+        for ep in candidates {
+            if creating_endpoints.contains(&ep) {
+                continue;
+            }
+            let Some(proc_ref) = self.effective_anchor_for_endpoint(&ep) else {
+                continue;
+            };
+            if self.process_is_live(proc_ref) {
+                continue;
+            }
+            if self.endpoint_has_live_connection(&ep).await {
+                continue;
+            }
+            if active_endpoints.contains(&ep) {
+                closed_total += self.auto_close_dead_endpoint(&ep, "process_exit").await;
+            } else {
+                let mut st = self.state();
+                if st.session_anchors.remove(&ep).is_some() {
+                    anchors_pruned = true;
+                }
+                if st.hooks.remove(&ep).is_some() {
+                    hooks_pruned = true;
+                }
+            }
+        }
+
+        if anchors_pruned {
+            self.persist_session_anchors().await;
+        }
+        if hooks_pruned {
+            self.persist_hook_proofs().await;
+        }
+        closed_total
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2360,6 +2815,40 @@ mod tests {
                 pid: Pid(900),
                 started_at_ms: 7_000,
             })
+        );
+    }
+
+    #[test]
+    fn parse_mcp_endpoint_process_ref_handles_valid_and_legacy_ids() {
+        assert_eq!(
+            parse_mcp_endpoint_process_ref(&EndpointId("ep_mcp_400-1000_0123456789abcdef".into())),
+            Some(ProcessRef {
+                pid: Pid(400),
+                started_at_ms: 1_000,
+            })
+        );
+        assert_eq!(
+            parse_mcp_endpoint_process_ref(&EndpointId(
+                "ep_mcp_500-2000-th-abc_0123456789abcdef".into()
+            )),
+            Some(ProcessRef {
+                pid: Pid(500),
+                started_at_ms: 2_000,
+            })
+        );
+        assert_eq!(
+            parse_mcp_endpoint_process_ref(&EndpointId(
+                "ep_herdr_400-1000_0123456789abcdef".into()
+            )),
+            None
+        );
+        assert_eq!(
+            parse_mcp_endpoint_process_ref(&EndpointId("ep_mcp_test".into())),
+            None
+        );
+        assert_eq!(
+            parse_mcp_endpoint_process_ref(&EndpointId("ep_mcp_0-1000_0123456789abcdef".into())),
+            None
         );
     }
 }

@@ -101,6 +101,7 @@ fn generate_ts_contracts() -> String {
         agentchat_server_contract::UserSettingsDto::decl(&cfg),
         agentchat_server_contract::web::SessionPeerDto::decl(&cfg),
         agentchat_server_contract::web::SessionWebMetaDto::decl(&cfg),
+        agentchat_server_contract::web::InactiveSessionDto::decl(&cfg),
         agentchat_server_contract::web::ConnectorInfoDto::decl(&cfg),
         agentchat_server_contract::web::DashboardPage::decl(&cfg),
         agentchat_server_contract::web::PeoplePage::decl(&cfg),

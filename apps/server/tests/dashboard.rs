@@ -682,3 +682,154 @@ async fn map_groups_rows_by_own_computer_and_recipient_and_carries_paired_sessio
         // A link nobody joined has no peer (and so no paired session fields).
         .has_count(format!("{}.peers", lum_meta(&waiting.session)).as_str(), 0);
 }
+
+#[laravel::test]
+async fn stopped_sessions_move_to_inactive_with_zero_n_plus_1_and_reappear_when_reshared(
+    app: Application,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fitz = user("fitz-inactive").await;
+    let lum = user("lum-inactive").await;
+    let threadripper = enroll(&app, &fitz, "workstation", 50).await;
+    let lum_laptop = enroll(&app, &lum, "lum-laptop", 51).await;
+
+    // 1 active session + 1 stopped session (with paired peer + traffic) to baseline query count.
+    let active_share = create_share(
+        &app,
+        &threadripper,
+        ShareOptions {
+            label: "Active workspace",
+            ..ShareOptions::default()
+        },
+        60,
+    )
+    .await;
+    let stopped_one = create_share(
+        &app,
+        &threadripper,
+        ShareOptions {
+            label: "Closed API session",
+            ..ShareOptions::default()
+        },
+        61,
+    )
+    .await;
+    let grant = support::redeem(&app, &lum_laptop, &stopped_one).await;
+    connect_paired(
+        &app,
+        &lum_laptop,
+        &grant,
+        70,
+        "Lum API review",
+        "Codex in T3 Code",
+    )
+    .await;
+    record(&app, &threadripper, &stopped_one.session, 2).await;
+    app.delete(format!("/api/v1/sessions/{}", stopped_one.session))
+        .token(&threadripper.token)
+        .await
+        .assert_no_content();
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&count);
+    laravel::db::default_connection().unwrap().listen(move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+
+    count.store(0, Ordering::Relaxed);
+    app.get("/sessions")
+        .acting_as(&fitz)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Sessions")
+        .has_count("sessions", 1)
+        .equals("sessions.0.id", active_share.session.as_str())
+        .has_count("inactive_sessions", 1)
+        .equals("inactive_sessions.0.id", stopped_one.session.as_str())
+        .equals("inactive_sessions.0.title", "Billing API refactor")
+        .equals("inactive_sessions.0.device_name", "workstation")
+        .equals("inactive_sessions.0.sent_count", 2)
+        .equals("inactive_sessions.0.received_count", 0)
+        .equals("inactive_sessions.0.peers.0.display_name", "Lum-inactive")
+        .equals("inactive_sessions.0.peers.0.device_name", "lum-laptop")
+        .equals(
+            "inactive_sessions.0.peers.0.session_runs_in",
+            "Codex in T3 Code",
+        );
+    let queries_for_one_inactive = count.load(Ordering::Relaxed);
+
+    // Add 4 more stopped sessions -> query count must stay strictly constant (zero N+1).
+    for i in 0u8..4 {
+        let extra = create_share(
+            &app,
+            &threadripper,
+            ShareOptions {
+                label: "Extra closed session",
+                ..ShareOptions::default()
+            },
+            80 + i,
+        )
+        .await;
+        let g = support::redeem(&app, &lum_laptop, &extra).await;
+        connect_paired(&app, &lum_laptop, &g, 90 + i, "Lum extra", "Claude Code").await;
+        app.delete(format!("/api/v1/sessions/{}", extra.session))
+            .token(&threadripper.token)
+            .await
+            .assert_no_content();
+    }
+
+    count.store(0, Ordering::Relaxed);
+    app.get("/sessions")
+        .acting_as(&fitz)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Sessions")
+        .has_count("sessions", 1)
+        .has_count("inactive_sessions", 5);
+    let queries_for_five_inactive = count.load(Ordering::Relaxed);
+    assert_eq!(
+        queries_for_five_inactive, queries_for_one_inactive,
+        "GET /sessions with inactive sessions must execute a constant number of queries (no N+1)"
+    );
+
+    // Dashboard (`/`) also reports active_sessions = 1, live sessions = 1, inactive_sessions = 5.
+    app.get("/")
+        .acting_as(&fitz)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Dashboard")
+        .equals("active_sessions", 1)
+        .has_count("sessions", 1)
+        .has_count("inactive_sessions", 5);
+
+    // Re-sharing the stopped session resets `stopped_at = NULL`, moving it back to live `sessions`.
+    app.post("/api/v1/shares")
+        .token(&threadripper.token)
+        .json(json!({
+            "shared_session": stopped_one.session,
+            "title": "Closed API session (resumed)",
+            "runs_in": "Claude Code in Paseo",
+            "answering_mode": "live_read_only",
+            "sealed_descriptor": agentchat_protocol::B64(vec![0x55; 40]),
+            "redeem_verifier": agentchat_protocol::B64(vec![0x66; 32]),
+            "max_redemptions": 10,
+            "expires_at": support::now_ms() + 3_600_000,
+            "public_meta": { "harness": "Claude Code in Paseo", "wakes_by_itself": true },
+        }))
+        .await
+        .assert_created();
+
+    app.get("/sessions")
+        .acting_as(&fitz)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Sessions")
+        .has_count("sessions", 2)
+        .has_count("inactive_sessions", 4);
+}

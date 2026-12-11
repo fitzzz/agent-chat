@@ -63,6 +63,9 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
     - *"the icons looks weird on https://agent-chat-production-aqqdz8.laravel.cloud/ -- ... tell it to stop making black-only versions of icons keep their proper colors."*
     - *"for the subtext like "Antigravity in Paseo" and "Connected" and 1 sent 0 received" tell it ot use the geist mono font (all caps) for those things"*
     - *"i have fitz on the left, then fitz on office-pc and workstation on the right... whys there just 1 fitz on the left? shouldn't i have 1 per machine??"*
+31. **Auto-Close Shared Sessions on Local Session Exit & Collapsed Inactive Section Below the Map (`1a + b`) (Stated by Fitz, 2026-12-11):**
+    - When a local agent session closes or exits, detect it deterministically, auto-close its share, and notify connected peers symmetrically.
+    - Keep the main **Shared sessions** web map strictly for live active sessions and place closed/stopped sessions in a collapsed-by-default **Inactive** section below the map (automatically returning to the live map if re-shared or resumed).
 
 ## Agent / Reviewer / Console Operational Decisions
 

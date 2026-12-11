@@ -814,6 +814,61 @@ pub async fn session_peers(
     Ok(out)
 }
 
+/// Historical peers on both ends of stopped/closed `sessions`, in two batched queries (zero N+1).
+/// Unlike [`session_peers`], includes revoked/expired grants and stopped remote sessions so the
+/// collapsed **Inactive** section still shows who each closed session was connected to.
+pub async fn inactive_session_peers(
+    sessions: &[SessionRow],
+) -> laravel::Result<HashMap<i64, Vec<SessionPeerRow>>> {
+    if sessions.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let session_ids: Vec<i64> = sessions.iter().map(|s| s.id).collect();
+    let now = now_ms();
+    let cutoff = now - devices::ONLINE_WINDOW_MS;
+    let owner_side = db::query!(
+        "SELECT g.shared_session_id, u.id AS user_id, u.public_id AS user_public_id, u.handle, \
+         u.name AS display_name, gd.name AS device_name, gd.last_seen_at AS device_last_seen_at, \
+         gd.revoked_at AS device_revoked_at, \
+         EXISTS(SELECT 1 FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL \
+                AND d.last_seen_at >= {cutoff}) AS any_online, \
+         gs.title AS session_title, gs.runs_in AS session_runs_in \
+         FROM grants g JOIN users u ON u.id = g.grantee_user_id \
+         LEFT JOIN devices gd ON gd.public_id = g.grantee_device_id \
+         LEFT JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
+         WHERE g.shared_session_id IN ({...session_ids}) \
+         ORDER BY u.name, u.handle, g.id"
+    )
+    .select_as::<SessionPeerRow>()
+    .await?;
+    let grantee_side = db::query!(
+        "SELECT gs.id AS shared_session_id, ou.id AS user_id, ou.public_id AS user_public_id, \
+         ou.handle, ou.name AS display_name, od.name AS device_name, \
+         od.last_seen_at AS device_last_seen_at, od.revoked_at AS device_revoked_at, \
+         EXISTS(SELECT 1 FROM devices d WHERE d.user_id = ou.id AND d.revoked_at IS NULL \
+                AND d.last_seen_at >= {cutoff}) AS any_online, \
+         s.title AS session_title, s.runs_in AS session_runs_in \
+         FROM grants g JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
+         JOIN shared_sessions s ON s.id = g.shared_session_id \
+         JOIN devices od ON od.id = s.device_id JOIN users ou ON ou.id = od.user_id \
+         WHERE gs.id IN ({...session_ids}) \
+         ORDER BY ou.name, ou.handle, g.id"
+    )
+    .select_as::<SessionPeerRow>()
+    .await?;
+    let mut out: HashMap<i64, Vec<SessionPeerRow>> = HashMap::new();
+    for row in owner_side.into_iter().chain(grantee_side) {
+        let list = out.entry(row.shared_session_id).or_default();
+        let duplicate = list
+            .iter()
+            .any(|seen| seen.user_id == row.user_id && seen.device_name == row.device_name);
+        if !duplicate {
+            list.push(row);
+        }
+    }
+    Ok(out)
+}
+
 /// Whether `user_id` holds (or held) a grant for `session_id`.
 pub async fn user_has_grant_for_session(session_id: i64, user_id: i64) -> laravel::Result<bool> {
     let count = db::query!(

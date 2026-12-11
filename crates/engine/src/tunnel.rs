@@ -229,6 +229,7 @@ impl Engine {
         };
         self.send_body(&record.owner, &record.grant, body, false)
             .await?;
+        self.promote_live_hook_anchor(endpoint).await;
         self.refresh_sessions_view().await;
         self.bump();
         Ok(session.id)
