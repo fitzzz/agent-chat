@@ -508,13 +508,19 @@ disallowed-methods = [
 
 - **`brand.toml`** (parsed at compile time by `crates/brand/build.rs` and exported to `apps/server/resources/js/brand.ts` by `xtask brand`):
   ```toml
-  product_name = "agent-chat"
-  display_name = "Agent Chat"
-  slug         = "agentchat"
-  url_scheme   = "agentchat"
-  reverse_dns  = "dev.agentchat"
-  env_prefix   = "AGENTCHAT_"
-  bins         = { daemon = "agentchatd", tray = "agentchat-tray", cli = "agentchat", mcp = "agentchat-mcp" }
+  product_name       = "agent-chat"
+  display_name       = "Agent Chat"
+  slug               = "agentchat"
+  url_scheme         = "agentchat"
+  reverse_dns        = "dev.agentchat"
+  env_prefix         = "AGENTCHAT_"
+  default_server_url = "https://agentchat.app"
+
+  [bins]
+  daemon = "agentchatd"
+  tray   = "agentchat-tray"
+  cli    = "agentchat"
+  mcp    = "agentchat-mcp"
   ```
   *Invariant:* Protocol cryptographic domain strings (`b"agentchat/v1/envelope"`, ALPN `b"agentchat/lan/1"`) live frozen in `crates/protocol` / `crates/crypto` so rebranding `brand.toml` never invalidates wire signatures!
 - **DDD Ubiquitous Language update (WP-0 updates `docs/rules/naming.md`):**
@@ -557,7 +563,7 @@ Shipping Omarchy Linux first MUST NEVER couple core, connectors, ViewModels, or 
    - **A14 (Hermetic Licenses, Banned Upstreams, Single SQLite Link & Entrypoint Hygiene):** Checks every `cargo metadata` package against the OSI-permissive allowlist (`MIT`, `MIT-0`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, `Zlib`, `CC0-1.0`, `BSL-1.0`, `Unicode-3.0`, `CDLA-Permissive-2.0`, plus scoped `Unlicense` exception for `ksni` — decision `D-3`); bans `mcp_agent_mail*`, `trufflehog*`, `agentapi*`, `openssl*`, `native-tls`, `nucleo*`, `notify-rust`, and any GPL/LGPL/AGPL/MPL/SSPL/BUSL/FSL crate (and checks git sources/submodules/npm via `tools/npm-licenses.mjs`); asserts **exactly one** `libsqlite3-sys` version in `Cargo.lock`; and asserts zero `CLAUDE.md` or nested `AGENTS.md` anywhere.
 4. **Layer 4 — `deny.toml` (`cargo deny` Mirror):** Independent second net run whenever `cargo-deny` is installed and mandatory in CI (adds RUSTSEC advisories).
 5. **Layer 5 — Compiler Lints (`clippy.toml` + `#![forbid(unsafe_code)]`):** Makes disallowed OS sockets, `SystemTime`, `env::vars`, and `unwrap_used` hard compile errors under `-D warnings`.
-6. **Layer 6 — 3-OS Native CI & Generic Platform Conformance Suite:** GitHub Actions runs `ubuntu-latest` (full `mise run verify` + Postgres server tests), `macos-latest` (portable tests + `platform-macos` conformance + headless smoke), and `windows-latest` (portable tests + `platform-windows` conformance + headless smoke). Native macOS/Windows ports are "done" when `platform_api::conformance::run_all` passes natively.
+6. **Layer 6 — Cross-Platform Verification & Generic Platform Conformance Suite:** Local verification runs `mise run verify` (3-target `arch:check`, Ring-0 `arch:wasm`, portable + Linux platform conformance, and server tests); GitHub Actions workflows are intentionally not used in this repo (see [verification.md](../operations/verification.md)). Native macOS/Windows ports are "done" when `platform_api::conformance::run_all` passes natively on those OSes.
 
 ---
 
@@ -1393,10 +1399,7 @@ Every pilot connector enforces **Law L6 (`Cleared<Doorbell>` only — zero peer 
 
 - **`MockModel` Server (pure-Rust Axum on `127.0.0.1:0`):** Implements Anthropic Messages (`POST /v1/messages` JSON + SSE streaming `tool_use`) and OpenAI Responses (`POST /v1/responses`) + Chat Completions (`POST /v1/chat/completions`), driven by deterministic YAML/JSON scenario scripts at **$0.00 LLM spend**.
 - **Tier 1 — Hermetic Replay (runs inside EVERY `mise run verify`):** Replays recorded wire fixtures (`connectors/<id>/fixtures/*.jsonl`) through `FakeDoor` servers validating all 7 isolated external connectors across 9 mandatory probes: `discover`, `idle_wake_doorbell_only`, `busy_queue_no_interrupt`, `draft_collision_refused`, `blocked_refused_no_force`, `quiet_note_no_wake`, `mcp_reply_correlation`, `ancestry_dedup`, `drift_and_uncertain_handling`.
-- **Tier 2 — Live Nightly & On-Demand (`mise run connectors:live`):** Launches real upstream binaries (`hc`, `claude`, `codex`, `opencode`, and installed Paseo/T3) in isolated temporary `HOME` dirs with real credentials stripped, pointed solely at `MockModel`, executing **two distinct pilot wake certifications**:
-  1. *Auto-Answer Isolation:* Safe `ask` produces a bound reply in Mode 1 & Mode 2 while owner's live session records **0 new turns**.
-  2. *True Live Idle Wake:* Idle host receives `Cleared<Doorbell>` -> host starts a real turn -> `MockModel` invokes `agentchat_inbox` and `agentchat_reply` -> correlated receipt confirmed!
-  Nightly CI diffs `hc schema`, `codex app-server generate-json-schema`, and OpenCode `/doc`, emits signed step-down `compat` entries for any broken version range ONLY, and auto-opens a PR for renamed params (closing loop `L-001`).
+- **Tier 2 — Live On-Demand Local Runner (`mise run connectors:live`):** Launches real upstream binaries (`hc`, `claude`, `codex`, `opencode`, `paseo`, `t3`) in isolated temporary `HOME` dirs with real credentials stripped, pointed at `MockModel`. Currently diffs `hc schema` and `codex app-server generate-json-schema`, runs version probes on the other installed binaries, writes `target/contract/compat-report.json`, and reports the two planned pilot wake certifications (*Auto-Answer Isolation* and *True Live Idle Wake*) as `NotVerified` until wired end-to-end against `agentchatd` + `agentchat-mcp` (closing loop `L-001`; no GitHub Actions nightly job exists).
 
 ---
 
@@ -1704,8 +1707,8 @@ Before spawning the 6 parallel Opus 5.5 High worktrees, WP-0 commits:
 - **WP-3 (`engine-answering`):** Complete ports-only `agentchat-engine` (inbound/outbound pipelines with sole `crypto::seal_envelope` call site A12, share creation & `#fragment` redeem/accept mutual key pinning, ticket & hold state machines, `DeliveryUncertain` restart reconciliation, `TaintedTurnLease`, tighten-only server setting sync, IPC NDJSON JSON-RPC server enforcing `ipc.cookie` + L9 `ClientKind` matrix, ViewModel host, `doctor` audit-chain check) and `agentchat-answering` (`AnswerRouter`, Mode 1 `SharedContextOnly` with BM25 repo pack + 0 tools, Mode 2 `ReadOnlySideHelper` with built-in 3-tool Rust `ApiWorker` zero-shell/zero-write/zero-network + Anthropic/OpenAI-compatible HTTP runtimes + optional sandboxed `CliWorker`/`AcpWorker` refusing below `SandboxStrength::Filesystem`, quiet next-turn `Cleared<QuietNote>` emission). Must pass full hermetic `two_daemons.rs` SimNet suite (share → ask → Mode 1 → Mode 2 + quiet note → `request_action` hold/approve → Bob attack → planted secret blocked → tainted-turn A→B→C blocked → crash points → web mode-escalation confirmation).
   *Verify:* `cargo nextest run --locked -p agentchat-engine -p agentchat-answering`, `mise run verify`.
 
-- **WP-4 (`connectors-ecosystem`):** Complete `agentchat-connector-host` (`SessionGraph` ancestry dedupe with `(pid, started_at_ms)` & `HC_TERMINAL_ID` / Dotfiles `HERDR_ENV=1` precedence, wake ladder honoring `Doorbell`-only L6, Ed25519-signed lower-only compat feed + ceiling-checked manifest hot-swap with auto-rollback + `connector-rpc` out-of-process plugin host + scrubbed `Spawner` + generic door drivers), all **8 isolated pilot connector crates** (`mcp-baseline`, `herdr`, `paseo`, `t3code`, `claude-code`, `codex`, `opencode`, `acp`) with `connector.toml` + recorded Tier-1 fixtures enforcing every verified safeguard (never `--force`, Paseo explicit `queue`, Claude Unix tokenless vs Windows `requires_daemon_claude_hold`, Codex `--no-daemon`/no foreign approvals/`thread/inject_items`, OpenCode `/doc` probe, T3 `queue_after_active` single-writer, ACP 5.7 spawn-owned + proxy), and `agentchat-mock-model` ($0 Axum Anthropic + OpenAI SSE mock server + Tier-1 replay & Tier-2 live contract harness).
-  *Verify:* `cargo nextest run --locked -p agentchat-connector-host -p agentchat-mock-model -p agentchat-connector-mcp-baseline -p agentchat-connector-herdr -p agentchat-connector-paseo -p agentchat-connector-t3code -p agentchat-connector-claude-code -p agentchat-connector-codex -p agentchat-connector-opencode -p agentchat-connector-acp`, `mise run verify`.
+- **WP-4 (`connectors-ecosystem`):** Complete `agentchat-connector-host` (`SessionGraph` ancestry dedupe with `(pid, started_at_ms)` & `HC_TERMINAL_ID` / Dotfiles `HERDR_ENV=1` precedence, built-in Live MCP plane replacing the retired `mcp-baseline` crate, wake ladder honoring `Doorbell`-only L6, Ed25519-signed lower-only compat feed + ceiling-checked manifest hot-swap with auto-rollback + `connector-rpc` out-of-process plugin host + scrubbed `Spawner` + generic door drivers), all **7 isolated external connector crates** (`herdr`, `paseo`, `t3code`, `claude-code`, `codex`, `opencode`, `acp`) with `connector.toml` + recorded Tier-1 fixtures enforcing every verified safeguard (never `--force`, Paseo steer, Claude Unix tokenless vs Windows `requires_daemon_claude_hold`, Codex `--no-daemon`/no foreign approvals/`thread/inject_items`, OpenCode `/openapi.json` + `/doc` probe, T3 `queue_after_active` single-writer, ACP 5.7 spawn-owned + proxy), and `agentchat-mock-model` ($0 Axum Anthropic + OpenAI SSE mock server + Tier-1 replay & Tier-2 live contract harness).
+  *Verify:* `cargo nextest run --locked -p agentchat-connector-host -p agentchat-mock-model -p agentchat-connector-herdr -p agentchat-connector-paseo -p agentchat-connector-t3code -p agentchat-connector-claude-code -p agentchat-connector-codex -p agentchat-connector-opencode -p agentchat-connector-acp`, `mise run verify`.
 
 - **WP-5 (`platforms-views-apps`):** Complete `agentchat-presenter` (Ring-0 pure reducers, copy catalog with zero raw UUIDs, HMAC `ActionToken`, 15 golden `contracts/fixtures/view/*.json`), `agentchat-shell` (IPC tray/notifier view loop + optional `127.0.0.1:0` bearer-token loopback View HTTP/SSE bridge), `agentchat-platform-portable`, full Omarchy Linux `agentchat-platform-linux` (`ksni 0.3.8` SNI tray with monochrome SVG + ARGB32 pixmaps, custom `zbus 5` `org.freedesktop.Notifications` proxy with Quickshell actions & `replaces_id`, `keyring-core` + `zbus-secret-service-keyring-store`, `0700`/`0600` UDS `SO_PEERCRED`, `/proc` allowlisted inspector, `bwrap` sandbox, `systemd --user` + linger, `pkcheck`, Omarchy floating terminal launcher, `.desktop` URL scheme, mock D-Bus conformance test), compile-checked headless-functional `agentchat-platform-macos` (`<= 104B` `sun_path` test) & `agentchat-platform-windows` (`requires_daemon_claude_hold = true`, named pipe contract) passing `conformance::run_all`, plus thin binaries `apps/daemon` (`agentchatd`, ZERO `ksni`), `apps/tray` (`agentchat-tray`), `apps/cli` (`agentchat` + `review` TUI + `dev serve-fixtures`), `apps/mcp` (`agentchat-mcp` via `rmcp 3.12.1`, 6 tools, zero caller-session arg), `packaging/linux/**`, and `assets/icons/**`.
   *Verify:* `cargo nextest run --locked -p agentchat-presenter -p agentchat-shell -p agentchat-platform-portable -p agentchat-platform-linux -p agentchat-platform-macos -p agentchat-platform-windows -p agentchat-daemon -p agentchat-tray -p agentchat-cli -p agentchat-mcp`, `mise run arch:check`, `mise run verify`.

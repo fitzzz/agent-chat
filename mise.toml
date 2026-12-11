@@ -37,8 +37,11 @@ run = """cargo check --locked --target wasm32-unknown-unknown \
   -p agentchat-crypto -p agentchat-scanner -p agentchat-policy -p agentchat-presenter"""
 
 [tasks."contracts:check"]
-description = "Verify committed JSON Schemas, TS contracts.d.ts, and ViewModel fixtures match Rust types"
-run = "cargo xtask contracts --check"
+description = "Verify committed JSON Schemas, TS contracts.d.ts, and ViewModel golden fixtures match Rust types"
+run = [
+  "cargo xtask contracts --check",
+  "cargo test --locked -p agentchat-presenter --test golden",
+]
 
 [tasks.lint]
 description = "Run clippy with -D warnings and disallowed OS/time/env types across workspace"
@@ -59,14 +62,21 @@ run = "node tools/npm-licenses.mjs --check-web"
 description = "Check gofmt, go vet, and go test for the Charm Go installer (apps/installer) and packaging/install.sh"
 dir = "apps/installer"
 run = [
-  "test -z \"$(gofmt -l .)\"",
+  "node ../../tools/check-gofmt.mjs",
   "go vet ./...",
   "go test ./...",
 ]
 
 [tasks.deny]
-description = "Run cargo-deny when installed (enforced hermetically locally by arch:check and required in CI)"
-run = "if command -v cargo-deny >/dev/null 2>&1; then cargo deny --all-features check bans licenses sources; else echo 'SKIP cargo-deny not installed locally (enforced hermetically by arch:check and in CI)'; fi"
+description = "Run cargo-deny (advisories, bans, licenses, sources) when installed; fail closed when AGENTCHAT_REQUIRE_DENY=1"
+run = """if command -v cargo-deny >/dev/null 2>&1; then
+  cargo deny --all-features check advisories bans licenses sources
+elif [ "${AGENTCHAT_REQUIRE_DENY:-0}" = "1" ]; then
+  echo 'FAIL [deny]: AGENTCHAT_REQUIRE_DENY=1 but cargo-deny is not installed' >&2
+  exit 1
+else
+  echo 'SKIP cargo-deny not installed locally (enforced hermetically by arch:check; set AGENTCHAT_REQUIRE_DENY=1 to require)'
+fi"""
 
 [tasks.verify]
 description = "THE single repository verification gate. Every PR and WP branch MUST pass."
@@ -88,5 +98,8 @@ description = "Nightly / on-demand $0 live contract run against real host harnes
 run = "cargo run --locked -p agentchat-mock-model -- live --report target/contract/compat-report.json"
 
 [tasks."conformance:desktop"]
-description = "Run platform conformance suite live on Omarchy Linux desktop session"
-run = "cargo run --locked -p agentchat-daemon -- conformance --desktop"
+description = "Build fresh agentchat-tray sibling and run platform conformance suite live on Omarchy Linux desktop session"
+run = [
+  "cargo build --locked -p agentchat-tray",
+  "cargo run --locked -p agentchat-daemon -- conformance --desktop",
+]

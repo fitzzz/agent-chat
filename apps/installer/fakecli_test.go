@@ -37,11 +37,17 @@ type fakeState struct {
 	Own            bool                `json:"own"`
 	Reads          bool                `json:"reads"`
 	Clients        []fakeClient        `json:"clients"`
-	Setup          string              `json:"setup"`       // ok, error, hang, manual
-	Blocked        []string            `json:"blocked"`     // harnesses whose files are read-only
-	StaleOnce      bool                `json:"stale_once"`  // the first apply reports a stale plan
+	Setup          string              `json:"setup"`        // ok, error, hang, manual
+	Blocked        []string            `json:"blocked"`      // harnesses whose files are read-only
+	BlockedPaired  bool                `json:"blocked_pair"` // emit a companion hooks edit alongside blocked MCP
+	StaleOnce      bool                `json:"stale_once"`   // the first apply reports a stale plan
+	ApplyError     string              `json:"apply_error,omitempty"`
+	ApplyBadJSON   bool                `json:"apply_bad_json,omitempty"`
+	PlanPadBytes   int                 `json:"plan_pad_bytes,omitempty"`
 	DoctorFail     bool                `json:"doctor_fail"` // doctor reports a failed check
+	DoctorFailures []Finding           `json:"doctor_failures,omitempty"`
 	DoctorWarnings []Finding           `json:"doctor_warnings,omitempty"`
+	PlanNotes      map[string][]string `json:"plan_notes,omitempty"`
 	PlanWarnings   map[string][]string `json:"plan_warnings,omitempty"`
 	PlanFixes      map[string]string   `json:"plan_fixes,omitempty"`
 	RestartNote    string              `json:"restart_note,omitempty"`
@@ -50,10 +56,13 @@ type fakeState struct {
 }
 
 type fakeClient struct {
-	ID         string `json:"id"`
-	Name       string `json:"display_name"`
-	Detected   bool   `json:"detected"`
-	Configured bool   `json:"configured"`
+	ID              string `json:"id"`
+	Name            string `json:"display_name"`
+	Detected        bool   `json:"detected"`
+	Configured      bool   `json:"configured"`
+	HooksSupported  *bool  `json:"hooks_supported,omitempty"`
+	HooksConfigured *bool  `json:"hooks_configured,omitempty"`
+	Disabled        bool   `json:"disabled,omitempty"`
 }
 
 const fakeDefaultServer = "https://cloud.agentchat.test"
@@ -62,13 +71,13 @@ func defaultFakeState() fakeState {
 	return fakeState{
 		Contract: 1, Default: fakeDefaultServer, Setup: "ok",
 		Clients: []fakeClient{
-			{"agy", "Antigravity", true, false},
-			{"claude", "Claude Code", true, false},
-			{"codex", "Codex", true, false},
-			{"opencode", "OpenCode", true, false},
-			{"cursor", "Cursor", true, false},
-			{"zed", "Zed", false, false},
-			{"gemini", "Gemini CLI", false, false},
+			{ID: "agy", Name: "Antigravity", Detected: true},
+			{ID: "claude", Name: "Claude Code", Detected: true},
+			{ID: "codex", Name: "Codex", Detected: true},
+			{ID: "opencode", Name: "OpenCode", Detected: true},
+			{ID: "cursor", Name: "Cursor", Detected: true},
+			{ID: "zed", Name: "Zed"},
+			{ID: "gemini", Name: "Gemini CLI"},
 		},
 	}
 }
@@ -196,9 +205,17 @@ func fakeCLI(dir string, args []string) int {
 	case cmd == "clients list --json":
 		var clients []map[string]interface{}
 		for _, c := range s.Clients {
+			hs := true
+			if c.HooksSupported != nil {
+				hs = *c.HooksSupported
+			}
+			hc := c.Configured
+			if c.HooksConfigured != nil {
+				hc = *c.HooksConfigured
+			}
 			item := map[string]interface{}{
 				"id": c.ID, "display_name": c.Name, "detected": c.Detected, "configured": c.Configured,
-				"hooks_supported": true, "hooks_configured": c.Configured, "provenance": "verified_binary",
+				"hooks_supported": hs, "hooks_configured": hc, "disabled": c.Disabled, "provenance": "verified_binary",
 				"files": []map[string]interface{}{{"role": "mcp", "path": "/fake/" + c.ID, "real_path": "/fake/" + c.ID,
 					"exists": true, "readonly": false, "status": "valid"}},
 			}
@@ -231,6 +248,9 @@ func fakeCLI(dir string, args []string) int {
 					}
 				}
 			}
+			if ns := s.PlanNotes[id]; len(ns) > 0 {
+				e["notes"] = ns
+			}
 			if ws := s.PlanWarnings[id]; len(ws) > 0 {
 				e["warnings"] = ws
 			}
@@ -238,6 +258,12 @@ func fakeCLI(dir string, args []string) int {
 				e["fix_command"] = fix
 			}
 			edits = append(edits, e)
+			if s.BlockedPaired && e["action"] == "blocked" {
+				edits = append(edits, map[string]interface{}{
+					"harness": id, "path": "/fake/" + id + "-hooks", "real_path": "/fake/" + id + "-hooks", "action": action,
+					"before_sha256": "aa", "after_sha256": "bb", "deltas": []interface{}{},
+				})
+			}
 		}
 		for _, id := range enable {
 			add(id, "update")
@@ -253,15 +279,19 @@ func fakeCLI(dir string, args []string) int {
 			plan["restart_note"] = s.RestartNote
 		}
 		raw, _ := json.MarshalIndent(plan, "", "  ")
-		s.LastPlan = string(raw)
+		payload := string(raw) + "\n"
+		if s.PlanPadBytes > 0 {
+			payload = strings.Repeat(" ", s.PlanPadBytes) + payload
+		}
+		s.LastPlan = payload
 		saveFake(dir, s)
-		fmt.Println(string(raw))
+		fmt.Print(payload)
 		return 0
 
 	case cmd == "clients apply --plan-stdin --yes --json":
 		raw, _ := io.ReadAll(os.Stdin)
-		if strings.TrimSpace(string(raw)) != strings.TrimSpace(s.LastPlan) {
-			return fail(2, "the plan on stdin is not the plan that was printed")
+		if string(raw) != s.LastPlan {
+			return fail(2, "the plan on stdin is not the exact bytes that were printed")
 		}
 		var plan struct {
 			Enable, Disable []string
@@ -272,6 +302,9 @@ func fakeCLI(dir string, args []string) int {
 		}
 		if plan.HasBlocked {
 			return fail(2, "plan contains blocked read-only targets; resolve them or apply manual snippets first")
+		}
+		if s.ApplyError != "" {
+			return fail(1, s.ApplyError)
 		}
 		if s.StaleOnce {
 			s.StaleOnce = false
@@ -290,6 +323,10 @@ func fakeCLI(dir string, args []string) int {
 		set(plan.Enable, true)
 		set(plan.Disable, false)
 		saveFake(dir, s)
+		if s.ApplyBadJSON {
+			fmt.Println("{not-valid-json")
+			return 0
+		}
 		return out(map[string]interface{}{
 			"contract_version": s.Contract, "tx_id": "tx-1", "backup_dir": "/fake/backups/tx-1",
 			"updated_paths": plan.Enable, "removed_paths": plan.Disable,
@@ -320,21 +357,22 @@ func fakeCLI(dir string, args []string) int {
 			findings = append(findings, map[string]interface{}{"ok": false, "severity": "fail", "category": "daemon",
 				"code": "peers_connected", "message": "connected to peers", "fix_command": "agentchat setup"})
 		}
-		raw, _ := json.MarshalIndent(map[string]interface{}{
-			"contract_version": s.Contract, "healthy": !s.DoctorFail, "findings": findings,
-		}, "", "  ")
-		fmt.Println(string(raw))
-		for _, w := range s.DoctorWarnings {
+		for _, f := range s.DoctorFailures {
 			item := map[string]interface{}{
-				"ok": true, "severity": "warn", "category": "client",
-				"harness": w.Harness, "code": w.Code, "message": w.Message,
+				"ok": false, "severity": "fail", "category": f.Category,
+				"harness": f.Harness, "code": f.Code, "message": f.Message,
 			}
-			if w.FixCommand != "" {
-				item["fix_command"] = w.FixCommand
+			if f.FixCommand != "" {
+				item["fix_command"] = f.FixCommand
 			}
 			findings = append(findings, item)
 		}
-		if s.DoctorFail {
+		unhealthy := s.DoctorFail || len(s.DoctorFailures) > 0
+		raw, _ := json.MarshalIndent(map[string]interface{}{
+			"contract_version": s.Contract, "healthy": !unhealthy, "findings": findings,
+		}, "", "  ")
+		fmt.Println(string(raw))
+		if unhealthy {
 			return fail(1, "some checks failed") // the real CLI exits non-zero too
 		}
 		return 0

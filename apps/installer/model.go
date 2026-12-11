@@ -92,15 +92,21 @@ type model struct {
 	signedNow bool // sign-in happened during this run
 
 	// what the CLI told us about this PC
-	status      Status
-	statusKnown bool
-	preErr      string // the first look at this PC failed
+	status           Status
+	statusKnown      bool
+	initialStatusSet bool
+	initialSignedIn  bool
+	initialServerURL string
+	preErr           string // the first look at this PC failed
 
-	clients       []Client
-	clientsKnown  bool
-	clientsErr    string
-	settingsKnown bool
-	settingsErr   string
+	clients         []Client
+	clientsKnown    bool
+	clientsErr      string
+	settingsKnown   bool
+	settingsLive    bool
+	settingsLoading bool
+	settingsSeq     int
+	settingsErr     string
 
 	// springs shared by every step
 	tabX, tabW spring
@@ -114,36 +120,41 @@ type model struct {
 	ctaArrow     spring
 
 	// sign in
-	signPhase      int
-	signChoice     int
-	signRun        int // bumps on every attempt, so late messages are ignored
-	signCancel     context.CancelFunc
-	signStatus     string
-	signURL        string // where to sign in, when no browser could be opened
-	signCode       string
-	signManual     bool // the CLI could not open a browser: show the link
-	signErr        string
-	signServer     string // the server this PC is signed in to
-	signAccount    string
-	signGreetFrame int // types out the signed-in singularity greeting
-	urlInput       textinput.Model
-	urlErr         string
-	selfOpen       spring // the URL field unfolding under Self-hosted
-	wireOpen       spring // the track unfolding into view
-	wire           spring // the travelling dot
-	wireFill       spring // the line filling in once signed in
+	signPhase          int
+	signChoice         int
+	signRun            int // bumps on every attempt, so late messages are ignored
+	signCancel         context.CancelFunc
+	signAttempted      bool   // a non-demo sign-in attempt was started
+	signTarget         string // explicit server requested for this sign-in attempt
+	signServerMismatch string
+	signStatus         string
+	signURL            string // where to sign in, when no browser could be opened
+	signCode           string
+	signManual         bool // the CLI could not open a browser: show the link
+	signErr            string
+	signServer         string // the server this PC is signed in to
+	signAccount        string
+	signGreetFrame     int // types out the signed-in singularity greeting
+	urlInput           textinput.Model
+	urlErr             string
+	selfOpen           spring // the URL field unfolding under Self-hosted
+	wireOpen           spring // the track unfolding into view
+	wire               spring // the travelling dot
+	wireFill           spring // the line filling in once signed in
 
 	// harnesses
-	selected map[string]bool
-	baseline map[string]bool // what was connected when this run started
-	knobs    map[string]*spring
-	cur      int
+	selected  map[string]bool
+	baseline  map[string]bool // fully connected harnesses when this run started
+	installed map[string]bool // harnesses with any existing config (MCP or hooks)
+	knobs     map[string]*spring
+	cur       int
 
 	// safety
-	safetyCur  int
-	safety     [2]bool
-	safetyBase [2]bool
-	safetyKnob [2]spring
+	safetyCur     int
+	safety        [2]bool
+	safetyBase    [2]bool
+	settingsDirty [2]bool
+	safetyKnob    [2]spring
 
 	// apply
 	apply    applyState
@@ -160,9 +171,8 @@ type model struct {
 	copies      int
 	whirl       spring // extra spin on the rainbow border after a copy
 	borderPhase float64
-	blockX      int // where the centred page sits, for mouse hit tests
+	blockX      int // where the centred page sits, for confetti placement
 	blockY      int
-	copyRect    image.Rectangle   // the Next step box, relative to the page
 	cards       []image.Rectangle // boxes confetti falls behind, relative to the page
 
 	hint      string
@@ -198,12 +208,20 @@ func newModel(be Backend, o options) *model {
 	m.copied = newSpring(11, 0.38)
 	m.whirl = newSpring(2.4, 1)
 	m.ctaArrow = newSpring(7, 0.45)
-	m.ctaArrow.set(ctaArrowPark)
 	m.pops = map[string]float64{}
 	m.letters = bouncyLetters(letterCount(brandWordmark))
+	if m.noMotion {
+		m.ctaArrow.set(0)
+		for i := range m.letters {
+			m.letters[i].set(0)
+		}
+	} else {
+		m.ctaArrow.set(ctaArrowPark)
+	}
 
 	m.selected = map[string]bool{}
 	m.baseline = map[string]bool{}
+	m.installed = map[string]bool{}
 	m.knobs = map[string]*spring{}
 	for i := range m.safetyKnob {
 		m.safetyKnob[i] = newSpring(13, 0.55)
@@ -270,6 +288,7 @@ type statusMsg struct {
 }
 
 type settingsMsg struct {
+	seq int
 	v   Settings
 	err error
 }
@@ -319,8 +338,10 @@ func (m *model) loadStatus() tea.Cmd {
 }
 
 func (m *model) loadSettings() tea.Cmd {
-	be := m.be
-	return m.call(func(ctx context.Context) tea.Msg { v, err := be.Settings(ctx); return settingsMsg{v, err} })
+	m.settingsSeq++
+	m.settingsLoading = true
+	seq, be := m.settingsSeq, m.be
+	return m.call(func(ctx context.Context) tea.Msg { v, err := be.Settings(ctx); return settingsMsg{seq, v, err} })
 }
 
 func (m *model) loadClients() tea.Cmd {
@@ -381,18 +402,41 @@ func (m *model) selectable() []Client {
 	return out
 }
 
-// harnessDelta is what Apply has to do: connect the harnesses switched on
-// that were not connected, disconnect the ones switched off that were.
+// harnessDelta is what Apply has to do: connect or repair the harnesses
+// switched on that are not fully connected, and disconnect any switched off
+// that have existing config (including orphaned hooks).
 func (m *model) harnessDelta() (enable, disable []string) {
 	for _, c := range m.clients {
 		switch {
 		case m.selected[c.ID] && !m.baseline[c.ID]:
 			enable = append(enable, c.ID)
-		case !m.selected[c.ID] && m.baseline[c.ID]:
+		case !m.selected[c.ID] && m.installed[c.ID]:
 			disable = append(disable, c.ID)
 		}
 	}
 	return enable, disable
+}
+
+func (m *model) connectedCount() int {
+	n := 0
+	for _, c := range m.clients {
+		if m.baseline[c.ID] {
+			n++
+		}
+	}
+	return n
+}
+
+// readyDegraded reports whether setup completed with unresolved doctor failures
+// or zero usable harnesses connected.
+func (m *model) readyDegraded() bool {
+	if m.demo {
+		return false
+	}
+	if len(m.apply.failures) > 0 {
+		return true
+	}
+	return len(m.clients) > 0 && m.connectedCount() == 0
 }
 
 func (m *model) clientName(id string) string {
@@ -535,13 +579,6 @@ func (m *model) handle(msg tea.Msg) tea.Cmd {
 	case tea.KeyPressMsg:
 		cmd = m.handleKey(msg)
 
-	case tea.MouseClickMsg:
-		// A click anywhere on the Next step box copies the prompt.
-		if m.step == stepReady && msg.Button == tea.MouseLeft &&
-			image.Pt(msg.X-m.blockX, msg.Y-m.blockY).In(m.copyRect) {
-			cmd = m.copyPrompt()
-		}
-
 	default:
 		// Cursor blink and clipboard replies belong to the URL field.
 		if m.editingURL() {
@@ -570,7 +607,7 @@ func (m *model) needsFrames() bool {
 	}
 	switch m.step {
 	case stepWelcome:
-		return true // gentle shimmer keeps the hero alive
+		return !m.noMotion // gentle shimmer keeps the hero alive when motion is on
 	case stepSignIn:
 		if m.signPhase == signConnecting || m.signPhase == signLoading || (m.signPhase == signDone && !m.noMotion) {
 			return true
@@ -580,7 +617,7 @@ func (m *model) needsFrames() bool {
 			return true
 		}
 	case stepSafety:
-		if !m.settingsKnown && m.settingsErr == "" {
+		if m.settingsLoading || (!m.settingsKnown && m.settingsErr == "") {
 			return true
 		}
 	case stepApply:
@@ -627,18 +664,20 @@ func (m *model) advance() {
 
 	switch m.step {
 	case stepWelcome:
-		if m.intro.on {
-			m.advanceIntro()
-		} else {
-			m.welcomeFrame++
-			for i := range m.letters {
-				if m.welcomeFrame >= 4+i*4 {
-					m.letters[i].target = 0
+		if !m.noMotion {
+			if m.intro.on {
+				m.advanceIntro()
+			} else {
+				m.welcomeFrame++
+				for i := range m.letters {
+					if m.welcomeFrame >= 4+i*4 {
+						m.letters[i].target = 0
+					}
 				}
 			}
-		}
-		if m.welcomeTyped() >= len([]rune(welcomeCTA)) {
-			m.ctaArrow.target = 0
+			if m.welcomeTyped() >= len([]rune(welcomeCTA)) {
+				m.ctaArrow.target = 0
+			}
 		}
 	case stepSignIn:
 		if m.signPhase == signConnecting && m.stepFrame%34 == 12 {
@@ -735,8 +774,23 @@ func (m *model) onStatus(msg statusMsg) {
 		return
 	}
 	m.status, m.statusKnown, m.preErr = msg.v, true, ""
+	if !m.initialStatusSet {
+		m.initialStatusSet = true
+		m.initialSignedIn = msg.v.SignedIn()
+		m.initialServerURL = msg.v.ServerURL
+	}
 	if m.signPhase != signLoading {
-		return // a refresh after sign-in: nothing on screen depends on it
+		// Reconcile state after a cancelled or completed sign-in so the exit
+		// receipt never claims nothing changed if enrollment landed anyway.
+		if m.signAttempted && m.status.SignedIn() &&
+			(!m.initialSignedIn || !sameServerOrigin(m.status.ServerURL, m.initialServerURL)) {
+			m.signedNow = true
+			m.signServer = m.status.ServerURL
+			if who := oneLine(m.status.Account); who != "" {
+				m.signAccount = who
+			}
+		}
+		return
 	}
 	if m.status.SignedIn() {
 		m.signServer = m.status.ServerURL
@@ -748,7 +802,7 @@ func (m *model) onStatus(msg statusMsg) {
 			m.signChoice = choiceSelf
 			m.urlInput.SetValue(m.signServer)
 		}
-		wants := m.wantServer != "" && strings.TrimRight(m.wantServer, "/") != strings.TrimRight(m.signServer, "/")
+		wants := m.wantServer != "" && !sameServerOrigin(m.wantServer, m.signServer)
 		if !wants {
 			m.signPhase = signDone
 			m.signGreetFrame = 0
@@ -759,28 +813,38 @@ func (m *model) onStatus(msg statusMsg) {
 		}
 	}
 	m.signPhase = signChoose
-	if m.wantServer != "" && !m.isDefaultServer(m.wantServer) {
-		m.signChoice = choiceSelf
-		m.urlInput.SetValue(m.wantServer)
-		m.urlInput.CursorEnd()
+	if m.wantServer != "" {
+		if m.isDefaultServer(m.wantServer) {
+			m.signChoice = choiceCloud
+		} else {
+			m.signChoice = choiceSelf
+			m.urlInput.SetValue(m.wantServer)
+			m.urlInput.CursorEnd()
+		}
 	}
 	m.selfOpen.set(b2f(m.signChoice == choiceSelf))
 	m.focusURL()
 }
 
 func (m *model) onSettings(msg settingsMsg) {
+	if msg.seq != m.settingsSeq {
+		return // ignore stale responses from an earlier refresh
+	}
+	m.settingsLoading = false
 	if msg.err != nil {
+		m.settingsKnown, m.settingsLive = false, false
 		m.settingsErr = msg.err.Error()
 		return
 	}
-	m.settingsKnown, m.settingsErr = true, ""
+	m.settingsKnown, m.settingsLive, m.settingsErr = true, msg.v.DaemonRunning, ""
 	// Positive UI polarity: safetyReads ON means external reads are allowed
 	// (RestrictReadsWorkspace == false).
 	m.safetyBase = [2]bool{msg.v.AllowOwnComputerActions, !msg.v.RestrictReadsWorkspace}
-	// The person's own switches win once they have reached the Safety page.
-	if m.step < stepSafety {
-		m.safety = m.safetyBase
-		for i := range m.safetyKnob {
+	// Sync every switch the person has not explicitly flipped, even on Safety,
+	// so a late live baseline never turns an untouched switch into a diff.
+	for i := range m.safety {
+		if !m.settingsDirty[i] {
+			m.safety[i] = m.safetyBase[i]
 			m.safetyKnob[i].set(b2f(m.safety[i]))
 		}
 	}
@@ -795,16 +859,17 @@ func (m *model) onClients(msg clientsMsg) {
 	m.clients, m.clientsKnown, m.clientsErr = msg.v.Clients, true, ""
 	anyConfigured := false
 	for _, c := range m.clients {
-		m.baseline[c.ID] = c.Configured
-		anyConfigured = anyConfigured || c.Configured
+		m.baseline[c.ID] = c.FullyConnected()
+		m.installed[c.ID] = c.HasAnyConfig()
+		anyConfigured = anyConfigured || c.HasAnyConfig()
 	}
 	if !first && m.step >= stepTools {
 		return // keep the person's own choices
 	}
 	// A first run offers everything found on this PC. A later run starts
-	// from what is connected today.
+	// from what is configured today, without auto-re-enabling disabled entries.
 	for _, c := range m.clients {
-		on := c.Configured
+		on := c.Configured && !c.Disabled
 		if !anyConfigured {
 			on = c.Detected
 		}
@@ -876,9 +941,60 @@ func checkServerURL(raw string) (string, string) {
 	return strings.TrimRight(raw, "/"), ""
 }
 
-// signInServer works out the --server argument for the focused choice. The
-// default server needs none, unless this PC is signed in somewhere else and
-// is switching back.
+// sameServerOrigin compares two server URLs by canonical scheme, host and
+// trimmed path so trailing slashes or case differences match accurately.
+func sameServerOrigin(a, b string) bool {
+	ua, ea := url.Parse(strings.TrimSpace(a))
+	ub, eb := url.Parse(strings.TrimSpace(b))
+	if ea != nil || eb != nil || ua.Host == "" || ub.Host == "" {
+		return strings.TrimRight(strings.TrimSpace(a), "/") == strings.TrimRight(strings.TrimSpace(b), "/")
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
+		strings.EqualFold(ua.Host, ub.Host) &&
+		strings.TrimRight(ua.Path, "/") == strings.TrimRight(ub.Path, "/")
+}
+
+// validSignURL checks that a device-login verification URL returned by the CLI
+// uses a safe scheme (https or loopback http), has no userinfo or fragment,
+// and matches the expected server origin when one is known.
+func validSignURL(raw, expectedServer string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
+		return false
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	loopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !loopback {
+			return false
+		}
+	default:
+		return false
+	}
+	if expectedServer != "" {
+		if exp, err := url.Parse(strings.TrimSpace(expectedServer)); err == nil && exp.Host != "" {
+			if !strings.EqualFold(u.Scheme, exp.Scheme) || !strings.EqualFold(u.Host, exp.Host) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// signInServer works out the --server argument for the focused choice. Passing
+// the managed default_server_url explicitly ensures a stopped daemon with a
+// prior self-hosted setting cannot silently resume the wrong server.
 func (m *model) signInServer() (server string, ok bool) {
 	if m.signChoice == choiceSelf {
 		u, problem := checkServerURL(m.urlInput.Value())
@@ -890,7 +1006,7 @@ func (m *model) signInServer() (server string, ok bool) {
 		m.urlErr = ""
 		return u, true
 	}
-	if m.status.ServerURL != "" && !m.isDefaultServer(m.status.ServerURL) {
+	if m.status.DefaultServerURL != "" {
 		return m.status.DefaultServerURL, true
 	}
 	return "", true
@@ -904,6 +1020,11 @@ func (m *model) startSignIn() tea.Cmd {
 	m.cancelSignIn()
 	m.signRun++
 	run := m.signRun
+	if !m.demo {
+		m.signAttempted = true
+	}
+	m.signTarget = server
+	m.signServerMismatch = ""
 	m.signPhase = signConnecting
 	m.signStatus = "Starting " + brandName + "…"
 	m.signURL, m.signCode, m.signManual, m.signErr = "", "", false, ""
@@ -944,11 +1065,24 @@ func (m *model) onSignEvent(ev SetupEvent) {
 			m.signServer = ev.Server
 		}
 	case evBrowserOpened:
-		m.signURL, m.signCode, m.signManual = ev.URL, ev.FallbackCode, !ev.Callback
+		expected := m.signTarget
+		if expected == "" {
+			expected = m.signServer
+		}
+		if validSignURL(ev.URL, expected) {
+			m.signURL = strings.TrimSpace(ev.URL)
+		} else {
+			m.signURL = ""
+		}
+		m.signCode, m.signManual = ev.FallbackCode, !ev.Callback
 		m.signStatus = "Waiting for you to sign in…"
 	case evSignedIn, evAlreadySignedIn:
 		if ev.Server != "" {
 			m.signServer = ev.Server
+			if m.signTarget != "" && !sameServerOrigin(ev.Server, m.signTarget) {
+				m.signServerMismatch = "signed in to " + oneLine(ev.Server) + " instead of " + oneLine(m.signTarget)
+				return
+			}
 		}
 		m.signAccount = oneLine(ev.Account)
 		if ev.Event == evSignedIn {
@@ -959,6 +1093,9 @@ func (m *model) onSignEvent(ev SetupEvent) {
 
 func (m *model) onSignDone(err error) tea.Cmd {
 	m.signCancel = nil
+	if err == nil && m.signServerMismatch != "" {
+		err = &signMismatchError{msg: m.signServerMismatch}
+	}
 	if err != nil {
 		m.signPhase = signError
 		m.signErr = err.Error()
@@ -971,10 +1108,16 @@ func (m *model) onSignDone(err error) tea.Cmd {
 	m.wire.target = 0.5
 	m.wireFill.target = 1
 	m.pops["signin"] = 1
-	// Signing in starts the background service, so the settings it reports
-	// are now the real ones. Look again before the Safety page shows them.
+	// Signing in starts the background service, so any preflight defaults are
+	// now stale. Invalidate them and load the real live settings before Safety.
+	m.settingsKnown, m.settingsLive, m.settingsErr = false, false, ""
+	m.settingsDirty = [2]bool{}
 	return tea.Batch(m.loadStatus(), m.loadSettings())
 }
+
+type signMismatchError struct{ msg string }
+
+func (e *signMismatchError) Error() string { return e.msg }
 
 // signLabel is what sits at the far end of the track: Agent Chat, or the
 // host of a self-hosted server.
@@ -1007,7 +1150,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	if m.width < minWidth || m.height < minHeight {
 		if k == "esc" {
-			return m.quit()
+			return m.requestQuit(false)
 		}
 		return nil
 	}
@@ -1127,6 +1270,7 @@ func (m *model) keySignIn(msg tea.KeyPressMsg, k string) tea.Cmd {
 			m.signRun++ // whatever the stopped attempt still says is ignored
 			m.signPhase = signChoose
 			m.focusURL()
+			return m.loadStatus()
 		case "c", "y":
 			if m.signURL != "" {
 				m.say("Sign-in link copied.")
@@ -1247,6 +1391,11 @@ func (m *model) keySafety(k string) tea.Cmd {
 			return m.loadSettings()
 		}
 	case "enter":
+		if m.settingsLoading {
+			m.nudge()
+			m.say("Reading your settings...")
+			return nil
+		}
 		m.goTo(stepApply)
 	case "esc", "backspace":
 		m.goTo(stepTools)
@@ -1263,12 +1412,16 @@ func b2f(b bool) float64 {
 
 // setSafety flips a switch on screen only. Nothing is written until Apply.
 func (m *model) setSafety(i int, on bool) {
-	if !m.settingsKnown {
+	if !m.settingsKnown || m.settingsLoading {
 		m.nudge()
 		return
 	}
 	m.safety[i] = on
+	m.settingsDirty[i] = true
 	m.safetyKnob[i].target = b2f(on)
+	if m.noMotion {
+		m.safetyKnob[i].snap()
+	}
 	m.pops["safety"] = 1
 }
 

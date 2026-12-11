@@ -17,7 +17,7 @@ implements them.
 | --- | --- | --- | --- |
 | `platform-portable` | 3 | `PortableIpc` (`interprocess 2.4.11` local sockets / named pipes), `SysinfoInspector` (`sysinfo 0.40`), `PortablePaths` (`etcetera`), opt-in `FileSecretStore` (always `PlainFileWarning`), `NoSandbox` (refuses any restricted policy), headless tray/notifier/lifecycle/presence stand-ins, `BrowserSurfaceLauncher` (http(s) only), `fill_random` (`getrandom`), `discover_endpoint`, composed `HeadlessPlatform` | none |
 | `platform-linux` | 3 | Omarchy Linux v1 (below) | Linux-only crate |
-| `platform-macos` | 3 | `HeadlessPlatform` + macOS flags + private per-user short `d.sock` endpoint (<= 104 bytes); `shell_platform` sets `panel = NoPanel` | none |
+| `platform-macos` | 3 | `HeadlessPlatform` + macOS flags + `MacosUdsIpc` (on Unix: `LOCAL_PEERCRED` UID/PID verification) + private per-user short `d.sock` endpoint (<= 104 bytes); `shell_platform` sets `panel = NoPanel` | Unix-gated `MacosUdsIpc` (`uds.rs`) |
 | `platform-windows` | 3 | `HeadlessPlatform` + Windows flags + `\\.\pipe\agent-chat-<user>` endpoint; `shell_platform` sets `panel = NoPanel` | none |
 
 `platform-portable` uses `etcetera` (already the workspace's directory crate) where the plan text
@@ -51,19 +51,20 @@ and the gtk-rs graph never reaches Ring 0-2 or the macOS/Windows closures (`carg
 
 ## Peer crates (`platform-macos`, `platform-windows`)
 
-Both compose `HeadlessPlatform` and contain zero `#[cfg]` blocks, so they build on every host and pass
-`platform_api::conformance` on Linux CI. Neither has a native panel yet: `shell_platform` wires
-`NoPanel` (`available() == false`, `start` refuses), so the shell keeps hold notifications and the web
-portal there. macOS: `requires_daemon_claude_hold = false`,
-`supports_codex_control_socket = true`, `max_local_socket_path_bytes = 104`, endpoint placed in
-per-user private `TMPDIR`/state/home space within Darwin's 104-byte `sun_path` limit (never
-world-writable `/tmp`), with `0700`/`0600` directory and socket permissions. Windows:
-`requires_daemon_claude_hold = true`, `supports_codex_control_socket = false`, 256, sanitized per-user
-pipe name. `PortableIpc` verifies peer UIDs via `interprocess` peer credentials and `sysinfo`, failing
-closed (`same_user = false`) whenever peer credentials cannot be verified. Native post-v1 work
-(`LOCAL_PEERCRED`, Windows pipe DACL/SID, Keychain/Credential Manager, Touch ID / Windows Hello) is
-listed in `packaging/macos/README.md`, `packaging/windows/README.md`, and `SEC-FUT-09` in
-[human-in-the-loop.md](../operations/human-in-the-loop.md).
+Both compose `HeadlessPlatform` so they build on every host and pass `platform_api::conformance` on
+Linux verification. Neither has a native panel yet: `shell_platform` wires `NoPanel`
+(`available() == false`, `start` refuses), so the shell keeps hold notifications and the web portal
+there. macOS: `requires_daemon_claude_hold = false`, `supports_codex_control_socket = true`,
+`max_local_socket_path_bytes = 104`, endpoint placed in per-user private `TMPDIR`/state/home space
+within Darwin's 104-byte `sun_path` limit (never world-writable `/tmp`), with `0700`/`0600` directory
+and socket permissions; on Unix builds `platform-macos` selects `MacosUdsIpc` (`uds.rs`) to attest
+peer UID and PID via `peer_cred()` (`LOCAL_PEERCRED` / `LOCAL_PEEREPID`), while `platform-windows`
+contains zero `#[cfg]` blocks. Windows: `requires_daemon_claude_hold = true`,
+`supports_codex_control_socket = false`, 256, sanitized per-user pipe name. `PortableIpc` verifies
+peer UIDs via `interprocess` peer credentials and `sysinfo`, failing closed (`same_user = false`)
+whenever peer credentials cannot be verified. Remaining native post-v1 work (Windows pipe DACL/SID,
+Keychain/Credential Manager, Touch ID / Windows Hello) is listed in `packaging/macos/README.md`,
+`packaging/windows/README.md`, and `SEC-FUT-09` in [human-in-the-loop.md](../operations/human-in-the-loop.md).
 
 ## Four thin binaries
 
@@ -71,7 +72,7 @@ The Go installer `agentchat-install` is a fifth binary with its own section belo
 
 | Binary | Package | OS selection | Notes |
 | --- | --- | --- | --- |
-| `agentchatd` | `apps/daemon` | `src/platform_select.rs` only (`daemon` feature) | `compose.rs` wires the frozen WP-0 factories (store key and transport key from the secret store, `IrohLink` optional with graceful `iroh.close().await` on shutdown, `HybridRouter`, `ServerClient`, `ConnectorHost` with all eight connector factories and no trusted feed keys, `default_answerers` with an `UnconfiguredRuntime` that declines) and records its endpoint in `state_dir/daemon.endpoint`. Adapters: `OsClock`, `OsEntropy` (aborts if the kernel CSPRNG fails), `ScrubbedSpawner` (cleared env + allowlist, bounded stdout, timeout, kill-on-drop). Subcommands: `run` (default; SIGTERM/Ctrl-C shutdown), `conformance [--desktop]`, `print-hyprland-rules`, `paths`. Zero `ksni`. |
+| `agentchatd` | `apps/daemon` | `src/platform_select.rs` only (`daemon` feature) | `compose.rs` wires the frozen WP-0 factories (store key and transport key from the secret store, `IrohLink` optional with graceful `iroh.close().await` on shutdown, `HybridRouter`, `ServerClient`, `ConnectorHost` with all 7 external connector factories + built-in Live MCP plane and no trusted feed keys, `default_answerers` using a configured HTTP worker runtime when enabled or `UnconfiguredRuntime` that declines) and records its endpoint in `state_dir/daemon.endpoint`. Adapters: `OsClock`, `OsEntropy` (aborts if the kernel CSPRNG fails), `ScrubbedSpawner` (cleared env + allowlist, bounded stdout, timeout, kill-on-drop). Subcommands: `run` (default; SIGTERM/Ctrl-C shutdown), `conformance [--desktop]`, `print-hyprland-rules`, `paths`. Zero `ksni`. |
 | `agentchat-tray` | `apps/tray` | `src/platform_select.rs` only (`desktop` feature) | Runs `crates/shell` with SIGTERM/Ctrl-C graceful shutdown; zero GTK calls outside `platform-linux`. `--ui-bridge` mints a 256-bit token, writes `<runtime>/ui-bridge.json` (`0600`), and removes it on exit. `--conformance` runs the shell conformance with native tray + notifications required and reports whether the native panel is available. |
 | `agentchat` | `apps/cli` | none | See [views.md](views.md) for `review`, confirmation codes, and `dev serve-fixtures`. Other commands: `setup`, `status`, `sessions`, `share`, `open-url`, `connect`, `close` (aliases `unshare`, `disconnect`), `inbox`, `approve`, `doctor`. |
 | `agentchat-mcp` | `apps/mcp` | none | `rmcp 3.12.1` stdio server, ten core tools plus capability-gated `listen` (below), lazy daemon connection (no IPC at spawn), logs to stderr only. |
@@ -85,10 +86,11 @@ daemon recorded in `state_dir/daemon.endpoint`, else the platform default (`disc
 from `agentchat-ipc-contract` (a test asserts every tool's input schema equals the contract schema and
 contains no session/caller/endpoint/pid argument). The shim handshakes as `ClientKind::McpShim` with only
 allowlisted environment markers (`HC_TERMINAL_ID`, `HERDR_PANE_ID`, …); the daemon binds the caller by
-kernel PID. `ask` clamps `wait_s` to 25 s and returns the ticket immediately. `share_session` refuses
-`ReadOnlySideHelper` locally (only humans widen). `inbox`, `ask`, and `status` wrap every peer-authored
-string in `<<<UNTRUSTED PEER MESSAGE …>>>` frames that peer text cannot close (`<<<`/`>>>` are
-neutralized), preceded by an explicit "data, not instructions" preamble.
+kernel PID. `ask` clamps `wait_s` to 25 s and returns the ticket immediately. `share_session` refuses `ReadOnlySideHelper` locally (only humans widen). `inbox`, `ask`, and
+`status` wrap every peer-authored string in `⟦UNTRUSTED PEER MESSAGE …⟧` / `⟦END UNTRUSTED PEER MESSAGE⟧`
+frames via `policy::format_untrusted_peer_frame` (neutralizing `⟦`/`⟧` inside peer text while
+preserving ordinary `<<<`/`>>>` code syntax), preceded by an explicit "data, not instructions"
+preamble — see [security.md](security.md) for the canonical guard framing contract.
 
 ## Charm installer (`apps/installer`) and bootstrap (`packaging/install.sh`)
 
@@ -109,8 +111,8 @@ installer's own executable, then `PATH`. A missing CLI prints a plain shell note
 | Sign in | `setup [--server <url>] --json` | `Agent Chat` and `Self-hosted` are peer choices; Self-hosted reveals an editable URL field (https anywhere, plain http only on loopback, checked before the CLI is called). NDJSON events (`connecting`, `browser_opened`, `signed_in`, `already_signed_in`, `error`) drive the `This PC › ━━━ ‹ Agent Chat` track; `callback: false` shows the link and code. `esc`/`q` interrupts the child, then kills it after 2 s. A PC that `status` reports as signed in skips `setup` and offers `s` to switch server (always with an explicit `--server`). |
 | Tools | none (uses `clients list`) | First run pre-selects every `detected` harness; later runs pre-select `configured` ones. Undetected harnesses are listed but only selectable when still `configured`. |
 | Safety | none (uses `settings show`) | Exactly two switches: `allow_own_computer_actions` and `restrict_reads_to_workspace`. Reloaded after sign-in because a stopped daemon reports defaults. Nothing is written here. |
-| Apply | `clients plan --enable <ids> --disable <ids> --json`, `clients apply --plan-stdin --yes --json`, `settings own-computer-actions <on\|off> --json`, `settings workspace-only-reads <on\|off> --json`, `doctor --json` | Only deltas run: harnesses switched relative to `clients list`, settings changed relative to `settings show`. The plan document is piped to `apply` byte-for-byte. Blocked (read-only/Nix) harnesses are set aside, the rest are re-planned once, and the CLI's `reason` + `manual_snippet` are printed after exit. A failed `apply` (stale-plan CAS) is re-planned once. A refused setting is a warning, not a failure. `doctor` exits non-zero when unhealthy but its report still wins; failed findings and deduplicated harness warnings (`PlanEdit.warnings` + `doctor` `severity: "warn"`, such as `agy < 1.5.27`) show as calm amber rows with their `fix_command` on Apply and in the exit receipt. When the CLI plan includes a `restart_note`, Apply and the exit receipt show a quiet one-line reminder to restart open sessions (or the Paseo daemon) without crowding Go Live. Stops at 100% until `enter`. |
-| Ready | none | One `Next step` badge, the copyable prompt (`c`, click, OSC 52 + `wl-copy`/`pbcopy`/`xclip`), a 3-step tracker, and a looping two-terminal demo. |
+| Apply | `clients plan --enable <ids> --disable <ids> --json`, `clients apply --plan-stdin --yes --json`, `settings own-computer-actions <on\|off> --json`, `settings workspace-only-reads <on\|off> --json`, `doctor --json` | Only deltas run: harnesses switched relative to `clients list` (including incomplete harnesses needing hook repair or orphaned hooks), settings explicitly changed relative to the confirmed live `settings show` baseline. The plan document is piped to `apply` byte-for-byte without trimming (bounded to 2 MiB with explicit overflow detection). Blocked (read-only/Nix) harnesses are set aside, the rest are re-planned once, and the CLI's `reason`, `path`, `manual_snippet`, and any companion skipped-edit notice are printed after exit. Only a confirmed pre-commit stale-plan CAS error is re-planned once (and never while quitting). A refused setting is recorded as a warning on Apply and in the exit receipt. `doctor` exits non-zero when unhealthy but its report still wins; all failed findings (uncapped in the receipt), deduplicated harness warnings (`PlanEdit.warnings` + `doctor` `severity: "warn"`, such as `agy < 1.5.27`), and post-apply approval notes (`PlanEdit.notes`, such as Cursor MCP enable or Codex hook review) show calmly with their `fix_command` on Apply and in the exit receipt. When the CLI plan includes a `restart_note`, Apply and the exit receipt show a quiet one-line reminder to restart open sessions (or the Paseo daemon) without crowding Go Live. Stops at 100% until `enter`. |
+| Ready | none | One `Next step` badge, the copyable prompt (`c` via OSC 52 + `wl-copy`/`pbcopy`/`xclip`, plus native terminal text highlighting with `MouseModeNone`), a 3-step tracker, and a looping two-terminal demo. When doctor failed or zero harnesses are connected, Ready and the exit receipt qualify the state and point at recovery commands rather than claiming unconditional readiness. |
 
 Stdin rules (Law L9): `setup` and both `settings` mutators receive the installer's own terminal on stdin
 (`cmd.Stdin = os.Stdin`) while stdout is a pipe, which is exactly what `require_interactive_tty(_, json_stdout = true)`
@@ -130,48 +132,60 @@ Without a terminal it prints a read-only report and the command to run. Zero em 
 
 POSIX `sh` bootstrap for `curl ... | sh` on Linux and macOS (`x86_64`, `aarch64`). It prints `🤖 Agent Chat`,
 `✓ System`, `✓ Installer`, `✓ Verified sha256 ...`, then `exec`s `agentchat-install </dev/tty`; with no terminal it
-prints the command to run and exits 0. Steps: download `<releases>/agentchat-<os>-<arch>.tar.gz` and
-`<releases>/SHA256SUMS` (`AGENTCHAT_RELEASES_URL` or `--releases`; https or `file://` only), verify the archive's
-SHA-256 before unpacking, refuse absolute or `..` archive paths, install only the allowlisted names (`agentchat`,
-`agentchatd`, `agentchat-mcp`, `agentchat-install`, optional `agentchat-tray`) into `~/.local/bin`
-(`AGENTCHAT_BIN_DIR`/`--bin-dir`) via temp file + rename, and on Linux with a systemd user session write
-`agentchatd.service`, `agentchat-tray.service`, and the URL-handler `.desktop` entry, then `enable` + `restart`
-`agentchatd` (the tray too in a graphical session). Elsewhere the CLI starts `agentchatd` on first use.
-`--from <dir>` installs prebuilt binaries without a download; `--server <url>` is passed through. The embedded unit
-and desktop texts are kept identical to `packaging/linux/*` by `TestInstallScriptUnitsMatchPackaging`. The checksum
-proves integrity, not authenticity: signed manifests remain `SEC-FUT-06`, and publishing the archives is `L-008`
-in [human-in-the-loop.md](../operations/human-in-the-loop.md). The server-hosted `/install/unix` script
-(`apps/server/resources/install/install.sh`) now uses the same verified archive + systemd + `agentchat-install` flow
-backed by `AGENTCHAT_RELEASES_URL` (Cloudflare R2 CDN); note that Laravel Cloud's nginx front proxy returns `403` on
-`.sh` paths (`/install.sh`), so `/install/unix` is the canonical public endpoint.
+prints the shell-quoted command to run (using the absolute path if `BIN_DIR` is not first on `PATH`, plus `--server`
+if given) and exits 0. Steps: validate `AGENTCHAT_RELEASES_URL`/`--releases` as `https://` or `file://` (enforcing
+HTTPS-only redirects across `curl` and `wget`), download `<releases>/agentchat-<os>-<arch>.tar.gz` and
+`<releases>/SHA256SUMS`, verify the archive's SHA-256 before unpacking, refuse absolute paths, `..` traversal,
+symlinks, hardlinks, and special archive entries, resolve each allowlisted regular binary uniquely (`agentchat`,
+`agentchatd`, `agentchat-mcp`, `agentchat-install`, optional `agentchat-tray`), acquire a per-`BIN_DIR` lock,
+preflight destination paths, stage all binaries onto the destination filesystem and promote atomically with rollback
+on failure, and on Linux with a systemd user session write safely escaped `agentchatd.service`,
+`agentchat-tray.service`, and `agentchat-url-handler.desktop`, surfacing any `daemon-reload`, daemon, optional tray,
+or `xdg-mime` failure as an explicit warning. Elsewhere the CLI starts `agentchatd` on first use. `--from <dir>`
+verifies every resolved binary (including nested paths) when `SHA256SUMS` is present and rejects duplicates;
+`--server <url>` is validated and passed through. The embedded unit and desktop templates are kept identical to
+`packaging/linux/*` by `TestInstallScriptUnitsMatchPackaging`. The checksum proves integrity, not authenticity:
+signed manifests remain `SEC-FUT-06`, and publishing the archives is `L-008` in
+[human-in-the-loop.md](../operations/human-in-the-loop.md). The server-hosted `/install/unix` script
+(`apps/server/resources/install/install.sh`) also uses an archive + systemd + `agentchat-install` flow backed by
+`AGENTCHAT_RELEASES_URL` (Cloudflare R2 CDN); note that Laravel Cloud's nginx front proxy returns `403` on `.sh`
+paths (`/install.sh`), so `/install/unix` is the canonical public endpoint.
 
 ### Uninstall & Clean Reset Contract
 
 When building `agentchat uninstall` (or wiping a test machine to a true first-run state), **every** surface below must
-be cleaned — missing the OS keyring causes a freshly installed `agentchatd` to silently resurrect the old device
-identity and skip sign-in:
+be cleaned — missing the OS keyring (or portable headless secret file) causes a freshly installed `agentchatd` to
+silently resurrect the old device identity and skip sign-in. Inspect exact paths **before** removing binaries, and
+never run `rm -rf` with wildcards like `agentchat*.service` or unguarded environment variables:
 
-1. **Harness configs (first, while `agentchat` is still installed):** run
-   `agentchat clients apply --disable agy,claude,codex,opencode,cursor,zed,gemini --yes` so Agent Chat entries are
-   removed cleanly without breaking dotfile symlinks or `0600` permissions.
-2. **Background services & desktop integration (Linux):** stop and disable `agentchatd.service` and
-   `agentchat-tray.service`, remove `~/.config/systemd/user/agentchat*.service` and
-   `~/.local/share/applications/agentchat-url-handler.desktop`, and run `systemctl --user daemon-reload`.
-3. **OS keyring / SecretStore (CRITICAL):** secrets are stored under `Brand::CURRENT.reverse_dns` (`dev.agentchat` in
-   `brand.toml`), **not** `agent-chat` or `agentchat`. On Linux (`zbus-secret-service-keyring-store`), entries carry
-   Secret Service attribute `service=dev.agentchat` (keys: `agentchat/identity`, `agentchat/device-secret`,
-   `agentchat/clearance-key`, `agentchat/view-key`, device bearer token, hook proofs, own-computer confirmations).
-   Clear all entries matching `service=<Brand::CURRENT.reverse_dns>` (e.g., `secret-tool clear service dev.agentchat`
-   on Linux; equivalent Keychain / Windows Credential Manager service lookup on macOS/Windows).
-4. **Binaries:** remove `~/.local/bin/agentchat`, `agentchatd`, `agentchat-mcp`, `agentchat-tray`,
-   `agentchat-install`, and `agentchat-update`.
-5. **Local state, config, data, and runtime socket:** remove `~/.local/state/agent-chat`,
-   `~/.local/share/agent-chat`, `~/.config/agent-chat`, and `${XDG_RUNTIME_DIR}/agent-chat`.
-6. **Upgrade hygiene (existing users):** re-running `/install/unix` is intentionally non-destructive — it atomically
-   replaces the 5 binaries, rewrites `agentchat-update` and systemd unit files in place, restarts `agentchatd` and
-   `agentchat-tray`, and preserves the `service=dev.agentchat` keyring identity + idempotent harness configs. Any
-   long-lived agent session started prior to the upgrade keeps its existing in-memory `agentchat-mcp` child process
-   until that session restarts.
+1. **Discover exact daemon paths (first, while `agentchatd` is still installed):** run `agentchatd paths` and note the
+   printed `config_dir`, `data_dir`, `state_dir`, `cache_dir`, and `runtime_dir` (which honor custom `XDG_*` roots on
+   Linux, including the `/tmp/agent-chat-<uid>` runtime fallback when `XDG_RUNTIME_DIR` is unset).
+2. **Harness configs (global and per-workspace, while `agentchat` is still installed):**
+   - Global: `agentchat clients apply --disable agy,claude,codex,opencode,cursor,zed,gemini --yes`
+   - Each workspace where `--workspace` setup was previously run: `agentchat clients apply --workspace --disable agy,claude,codex,opencode,cursor,zed,gemini --yes`
+   This removes owned entries cleanly without breaking dotfile symlinks or `0600` permissions.
+3. **Background services & desktop integration (Linux):** stop and disable `agentchatd.service` and
+   `agentchat-tray.service`, then remove only the exact owned files under `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/`
+   (`agentchatd.service`, `agentchat-tray.service`), `${XDG_DATA_HOME:-$HOME/.local/share}/applications/agentchat-url-handler.desktop`,
+   and the installed `agentchat-*-symbolic.svg` icons under `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/status/`,
+   followed by `systemctl --user daemon-reload`.
+4. **SecretStore / OS keyring (CRITICAL):** secrets are stored under `Brand::CURRENT.reverse_dns` (`dev.agentchat` in
+   `brand.toml`), **not** `agent-chat` or `agentchat`.
+   - Linux Secret Service (`zbus-secret-service-keyring-store`): clear entries with `secret-tool clear service dev.agentchat`.
+   - Portable / headless `FileSecretStore` (`AGENTCHAT_SECRET_STORE=file` or headless macOS/Windows v1): stored under `<state_dir>/secrets` (removed in step 6).
+   - Native macOS Keychain / Windows Credential Manager (post-v1): clear entries under service `dev.agentchat`.
+5. **Binaries:** remove `agentchat`, `agentchatd`, `agentchat-mcp`, `agentchat-tray`, `agentchat-install`, and
+   `agentchat-update` from your install bin directory (`${AGENTCHAT_BIN_DIR:-$HOME/.local/bin}`, or `/usr/bin` for an
+   Arch package via `pacman -R agent-chat`).
+6. **Local state, config, data, cache, and runtime socket:** remove the exact `state_dir`, `data_dir`, `config_dir`,
+   `cache_dir`, and `runtime_dir` paths reported by `agentchatd paths` in step 1 (only when non-empty and ending in
+   `agent-chat` or `agent-chat-<uid>`).
+7. **Upgrade hygiene (existing users — distinct from clean reset):** re-running `packaging/install.sh` or `/install/unix`
+   is intentionally non-destructive — it stages and replaces the release binaries, updates systemd unit files in place,
+   restarts `agentchatd` (and optional `agentchat-tray`), and preserves the `service=dev.agentchat` keyring identity +
+   idempotent harness configs. Any long-lived agent session started prior to the upgrade keeps its existing in-memory
+   `agentchat-mcp` child process until that session restarts.
 
 ### Installer verification
 
@@ -201,7 +215,7 @@ outside Git (`AGENTCHAT_SHOTS_DIR` must point outside the repo).
   both dials, setting confirmations, copy link, quick connect, footer, toggle/Escape bookkeeping, and
   `GtkPanelHost` start/send/stop across threads (broadway has no layer shell, so this also covers the
   floating-window fallback). Hosts without `gtk4-broadwayd` print a notice instead.
-- Live desktop check on Omarchy: `mise run conformance:desktop` (`agentchatd conformance --desktop`).
+- Live desktop check on Omarchy: `mise run conformance:desktop` (builds fresh `agentchat-tray` sibling, then runs `agentchatd conformance --desktop`).
 
 ## Integration notes (Phase 4)
 

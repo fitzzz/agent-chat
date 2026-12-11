@@ -126,7 +126,7 @@ func TestOnlyDocumentedCommandsAreSent(t *testing.T) {
 		}
 		seen[strings.Join(strings.Fields(line)[:min(2, len(strings.Fields(line)))], " ")] = true
 	}
-	for _, want := range []string{"status --json", "setup --json", "settings show", "settings own-computer-actions", "settings workspace-only-reads", "clients list", "clients plan", "clients apply", "doctor --json"} {
+	for _, want := range []string{"status --json", "setup --server", "settings show", "settings own-computer-actions", "settings workspace-only-reads", "clients list", "clients plan", "clients apply", "doctor --json"} {
 		if !seen[want] {
 			t.Errorf("the journey never sent %q (saw %v)", want, fmt.Sprint(seen))
 		}

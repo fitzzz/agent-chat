@@ -28,6 +28,7 @@ const OWNED_PATHS = {
     'crates/mock-model/**',
     'connectors/**',
     'docs/architecture/connectors.md',
+    'docs/rules/harness-configs.md',
   ],
   'WP-5': [
     'crates/presenter/**',
@@ -41,6 +42,7 @@ const OWNED_PATHS = {
     'apps/cli/**',
     'apps/mcp/**',
     'apps/installer/**',
+    'connectors/upstream-schemas/harnesses/**',
     'packaging/install.sh',
     'packaging/linux/**',
     'packaging/macos/**',
@@ -49,6 +51,7 @@ const OWNED_PATHS = {
     'contracts/fixtures/view/**',
     'docs/architecture/platform.md',
     'docs/architecture/views.md',
+    'docs/rules/harness-configs.md',
   ],
   'WP-6': [
     'apps/server/**',
@@ -89,6 +92,50 @@ function matchesGlob(filePath, pattern) {
   return filePath === pattern;
 }
 
+// Parse NUL-delimited path output (git diff --name-only -z --no-renames), preserving
+// literal filenames including spaces, arrows, quotes, and non-ASCII characters.
+function parseNullPaths(raw) {
+  const out = [];
+  for (const part of raw.split('\0')) {
+    if (part.length > 0) out.push(part);
+  }
+  return out;
+}
+
+// Parse `git status --porcelain=v1 -z -uall`, recording BOTH destination and source
+// paths for renames/copies so moving an out-of-scope file into an owned directory
+// cannot hide the out-of-scope removal.
+function parsePorcelainZ(raw) {
+  const out = [];
+  const entries = raw.split('\0');
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry.length < 4) continue;
+    const x = entry[0];
+    const y = entry[1];
+    const path = entry.slice(3);
+    if (path.length > 0) out.push(path);
+    if (x === 'R' || y === 'R' || x === 'C' || y === 'C') {
+      const origPath = entries[i + 1];
+      if (origPath && origPath.length > 0) out.push(origPath);
+      i += 1;
+    }
+  }
+  return out;
+}
+
+function allowedPatternsFor(wp) {
+  const wpNum = wp.replace(/^WP-/, '');
+  return [...OWNED_PATHS[wp], `docs/architecture/icr/WP${wpNum}-*.md`];
+}
+
+function checkOwnershipPaths(wp, paths) {
+  const allowed = allowedPatternsFor(wp);
+  return [...new Set(paths)]
+    .sort()
+    .filter((file) => !allowed.some((pat) => matchesGlob(file, pat)));
+}
+
 function runSelfTests() {
   const cases = [
     // Exact path matches
@@ -117,7 +164,43 @@ function runSelfTests() {
       process.exit(1);
     }
   }
-  console.log(`check-ownership --self-test OK (${cases.length} glob cases verified).`);
+
+  // IP-33 regression: cross-package renames must catch BOTH source and destination,
+  // and literal filenames with spaces, arrows, and non-ASCII must stay intact.
+  const porcelainCrossRename = 'R  apps/cli/src/moved.rs\0crates/crypto/src/secret.rs\0';
+  const crossPaths = parsePorcelainZ(porcelainCrossRename);
+  const crossViolations = checkOwnershipPaths('WP-5', crossPaths);
+  if (crossViolations.length !== 1 || crossViolations[0] !== 'crates/crypto/src/secret.rs') {
+    console.error(`FAIL [check-ownership --self-test]: cross-package rename missed source: ${JSON.stringify(crossViolations)}`);
+    process.exit(1);
+  }
+
+  const porcelainWeirdName = '?? apps/cli/src/a -> b café .rs\0';
+  const weirdPaths = parsePorcelainZ(porcelainWeirdName);
+  if (weirdPaths.length !== 1 || weirdPaths[0] !== 'apps/cli/src/a -> b café .rs') {
+    console.error(`FAIL [check-ownership --self-test]: literal filename altered: ${JSON.stringify(weirdPaths)}`);
+    process.exit(1);
+  }
+
+  const nullDiff = 'apps/cli/src/clients.rs\0connectors/upstream-schemas/harnesses/agy/profiles/1.5.27.toml\0docs/rules/harness-configs.md\0';
+  const diffPaths = parseNullPaths(nullDiff);
+  // IP-73 regression: WP-5 clients.rs + harness profile + harness-configs.md allowed;
+  // unrelated connector code in WP-5 still rejected; WP-4 connector + harness-configs.md allowed.
+  if (checkOwnershipPaths('WP-5', diffPaths).length !== 0) {
+    console.error(`FAIL [check-ownership --self-test]: valid WP-5 harness change rejected: ${JSON.stringify(checkOwnershipPaths('WP-5', diffPaths))}`);
+    process.exit(1);
+  }
+  if (checkOwnershipPaths('WP-4', ['connectors/herdr/src/lib.rs', 'docs/rules/harness-configs.md']).length !== 0) {
+    console.error('FAIL [check-ownership --self-test]: valid WP-4 connector + guide change rejected');
+    process.exit(1);
+  }
+  const wp5ConnectorLeak = checkOwnershipPaths('WP-5', ['connectors/herdr/src/lib.rs']);
+  if (wp5ConnectorLeak.length !== 1) {
+    console.error('FAIL [check-ownership --self-test]: WP-5 must not own connector crates');
+    process.exit(1);
+  }
+
+  console.log(`check-ownership --self-test OK (${cases.length} glob cases + rename/literal/harness-doc cases verified).`);
 }
 
 const { wp, base, selfTest } = parseArgs(process.argv.slice(2));
@@ -132,37 +215,29 @@ if (!wp || !OWNED_PATHS[wp]) {
   process.exit(1);
 }
 
-const wpNum = wp.replace(/^WP-/, '');
-const allowed = [...OWNED_PATHS[wp], `docs/architecture/icr/WP${wpNum}-*.md`];
-
 const changed = new Set();
 try {
-  const committed = execFileSync('git', ['diff', '--name-only', `${base}...HEAD`], {
+  const committed = execFileSync('git', ['diff', '--name-only', '-z', '--no-renames', `${base}...HEAD`], {
     encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
   });
-  for (const line of committed.split(/\r?\n/)) {
-    if (line.trim()) changed.add(line.trim());
+  for (const p of parseNullPaths(committed)) {
+    changed.add(p);
   }
 } catch (err) {
   console.error(`FAIL [check-ownership]: git diff against ${base} failed: ${err.message}`);
   process.exit(1);
 }
 
-const status = execFileSync('git', ['status', '--porcelain', '-uall'], { encoding: 'utf8' });
-for (const line of status.split(/\r?\n/)) {
-  if (!line.trim()) continue;
-  const rawPath = line.slice(3).trim();
-  const pathPart = rawPath.includes(' -> ') ? rawPath.split(' -> ').pop() : rawPath;
-  if (pathPart) changed.add(pathPart);
+const status = execFileSync('git', ['status', '--porcelain=v1', '-z', '-uall'], {
+  encoding: 'utf8',
+  maxBuffer: 32 * 1024 * 1024,
+});
+for (const p of parsePorcelainZ(status)) {
+  changed.add(p);
 }
 
-const violations = [];
-for (const file of [...changed].sort()) {
-  if (!allowed.some((pat) => matchesGlob(file, pat))) {
-    violations.push(file);
-  }
-}
-
+const violations = checkOwnershipPaths(wp, [...changed]);
 if (violations.length > 0) {
   console.error(`FAIL [check-ownership] ${wp} touched files outside its ownedPaths:`);
   for (const v of violations) console.error(`  - ${v}`);

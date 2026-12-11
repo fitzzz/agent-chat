@@ -16,6 +16,9 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -66,7 +69,12 @@ func main() {
 
 	interactive := term.IsTerminal(os.Stdout.Fd()) && term.IsTerminal(os.Stdin.Fd())
 	if *plain || !interactive {
-		printPlain(th, be, *demo, !*plain)
+		printPlain(th, be, plainOptions{
+			demo:    *demo,
+			nudge:   !*plain,
+			server:  strings.TrimSpace(*server),
+			cliPath: strings.TrimSpace(*cliPath),
+		})
 		return
 	}
 
@@ -141,10 +149,67 @@ func printMissing(th theme, err error) {
 	p("")
 }
 
+type plainOptions struct {
+	demo    bool
+	nudge   bool
+	server  string
+	cliPath string
+}
+
+// shellQuote safely quotes one argument for copy-paste in the current OS shell.
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			strings.ContainsRune("._/:+-@=", r)) {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	if runtime.GOOS == "windows" {
+		return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// plainNextCommand builds the exact copyable command for noninteractive runs,
+// preserving explicit overrides and using the absolute installer path when it
+// is not the binary resolved on PATH.
+func plainNextCommand(o plainOptions) string {
+	exe := brandSelf
+	if self, err := os.Executable(); err == nil && self != "" {
+		inPath, perr := exec.LookPath(brandSelf)
+		if perr != nil || filepath.Clean(inPath) != filepath.Clean(self) {
+			exe = self
+		}
+	}
+	parts := []string{shellQuote(exe)}
+	if o.demo {
+		parts = append(parts, "--demo")
+	}
+	if o.server != "" {
+		parts = append(parts, "--server", shellQuote(o.server))
+	}
+	if o.cliPath != "" {
+		abs := o.cliPath
+		if a, err := filepath.Abs(o.cliPath); err == nil {
+			abs = a
+		}
+		parts = append(parts, "--agentchat-bin", shellQuote(abs))
+	}
+	return strings.Join(parts, " ")
+}
+
 // printPlain is the no-TUI path: a tidy, read-only report of what the CLI
 // sees on this PC. It runs when output is not a terminal (a pipe, CI), and
 // then also says how to start the real setup.
-func printPlain(th theme, be Backend, demo, nudge bool) {
+func printPlain(th theme, be Backend, o plainOptions) {
 	p := func(s string) { lipgloss.Println(s) }
 	tick, dot := th.ok.Render("✓"), th.dim.Render("·")
 	ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
@@ -152,12 +217,12 @@ func printPlain(th theme, be Backend, demo, nudge bool) {
 	p("")
 	p(brandLine(th))
 	p("")
-	if st, err := be.Status(ctx); err == nil {
-		if st.SignedIn() {
-			p(shellRow(th, tick, "Signed in", oneLine(st.ServerURL)))
-		} else {
-			p(shellRow(th, dot, "Signed in", "Not yet"))
-		}
+	if st, err := be.Status(ctx); err != nil {
+		p(shellRow(th, th.warn.Render("!"), "Status", oneLine(err.Error())))
+	} else if st.SignedIn() {
+		p(shellRow(th, tick, "Signed in", oneLine(st.ServerURL)))
+	} else {
+		p(shellRow(th, dot, "Signed in", "Not yet"))
 	}
 	list, err := be.Clients(ctx)
 	if err != nil {
@@ -165,18 +230,19 @@ func printPlain(th theme, be Backend, demo, nudge bool) {
 	}
 	for _, c := range list.Clients {
 		switch {
-		case c.Configured:
+		case c.FullyConnected():
 			p(shellRow(th, tick, "Connected", c.Name()))
+		case c.Disabled:
+			p(shellRow(th, dot, "Disabled", c.Name()))
+		case c.NeedsRepair():
+			p(shellRow(th, th.warn.Render("!"), "Repair", c.Name()))
 		case c.Detected:
 			p(shellRow(th, dot, "Found", c.Name()))
 		}
 	}
-	if nudge {
+	if o.nudge {
 		p("")
-		cmd := brandSelf
-		if demo {
-			cmd += " --demo"
-		}
+		cmd := plainNextCommand(o)
 		p(shellRow(th, th.gradientText("→", true), "Next step", "Run this in a terminal window to set up:"))
 		p(shellRow(th, " ", "", th.code.Bold(true).Render(cmd)))
 	}
@@ -209,7 +275,11 @@ func receiptLines(m *model) []string {
 	case !m.completed:
 		p(shellRow(th, dot, "Closed", "Nothing was changed. Run it again any time."))
 	default:
-		p(shellRow(th, th.ok.Render("✓"), "Ready", brandName+" is ready on this PC"))
+		if m.readyDegraded() {
+			p(shellRow(th, th.warn.Render("!"), "Action", brandName+" setup finished, with items to fix"))
+		} else {
+			p(shellRow(th, th.ok.Render("✓"), "Ready", brandName+" is ready on this PC"))
+		}
 		if m.apply.restartNote != "" {
 			for i, l := range wrap(m.apply.restartNote, 64) {
 				if i == 0 {
@@ -220,10 +290,35 @@ func receiptLines(m *model) []string {
 			}
 		}
 		p("")
-		p(shellRow(th, th.gradientText("→", true), "Next step", "Copy and paste the message below to one of your agents:"))
-		p(shellRow(th, " ", "", th.code.Bold(true).Render(sharePrompt)))
+		if m.readyDegraded() {
+			if len(m.clients) > 0 && m.connectedCount() == 0 {
+				p(shellRow(th, th.gradientText("→", true), "Next step", "Connect a harness or resolve the items below, then run:"))
+				p(shellRow(th, " ", "", th.code.Bold(true).Render(brandCLI+" doctor")))
+			} else {
+				p(shellRow(th, th.gradientText("→", true), "Next step", "Resolve the items below, then run:"))
+				p(shellRow(th, " ", "", th.code.Bold(true).Render(brandCLI+" doctor")))
+			}
+		} else {
+			p(shellRow(th, th.gradientText("→", true), "Next step", "Copy and paste the message below to one of your agents:"))
+			p(shellRow(th, " ", "", th.code.Bold(true).Render(sharePrompt)))
+		}
 	}
 	if !m.demo {
+		for _, f := range m.apply.failures {
+			p("")
+			for i, l := range wrap(f.message, 64) {
+				if i == 0 {
+					p(shellRow(th, th.bad.Render("✗"), "Failed", l))
+				} else {
+					p(shellRow(th, " ", "", l))
+				}
+			}
+			if f.fix != "" {
+				for _, l := range wrap(printable(f.fix), 64) {
+					p(shellRow(th, " ", "", th.code.Render(l)))
+				}
+			}
+		}
 		for _, w := range m.apply.warnings {
 			p("")
 			for i, l := range wrap(w.message, 64) {
@@ -239,14 +334,39 @@ func receiptLines(m *model) []string {
 				}
 			}
 		}
+		for _, n := range m.apply.approvals {
+			p("")
+			for i, l := range wrap(n.message, 64) {
+				if i == 0 {
+					p(shellRow(th, th.warn.Render("!"), "Approval", l))
+				} else {
+					p(shellRow(th, " ", "", l))
+				}
+			}
+		}
 	}
 	// A harness whose config the CLI would not edit (read-only, Nix): hand
-	// over the CLI's own reason and snippet, where they can be copied.
+	// over the CLI's own reason, path, snippet and any companion skip note.
 	for _, ms := range m.apply.manual {
 		p("")
-		p(shellRow(th, th.warn.Render("!"), "By hand", ms.name+": "+ms.reason))
+		head := ms.name + ": " + ms.reason
+		if ms.path != "" {
+			head = ms.name + " (" + ms.path + "): " + ms.reason
+		}
+		for i, l := range wrap(head, 64) {
+			if i == 0 {
+				p(shellRow(th, th.warn.Render("!"), "By hand", l))
+			} else {
+				p(shellRow(th, " ", "", l))
+			}
+		}
 		for _, l := range strings.Split(strings.TrimRight(ms.snippet, "\n"), "\n") {
 			p(shellRow(th, " ", "", th.code.Render(printable(l))))
+		}
+		if ms.note != "" {
+			for _, l := range wrap(ms.note, 64) {
+				p(shellRow(th, " ", "", th.mute.Render(l)))
+			}
 		}
 	}
 	p("")

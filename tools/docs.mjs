@@ -17,16 +17,25 @@ const MAX_AGENTS_LINES = 200;
 const VALID_DOC_CLASSES = new Set(['guide', 'generated', 'record', 'frozen']);
 const IGNORE_DIRS = new Set(['.git', '.herdr', 'node_modules', 'target', 'build', 'dist', 'spikes', '.venv']);
 
-function walk(dir, out = []) {
+function walk(dir, out = [], specialEntries = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (IGNORE_DIRS.has(entry.name)) continue;
     const full = join(dir, entry.name);
     const rel = relative(ROOT, full).replaceAll('\\', '/');
-    if (entry.isSymbolicLink()) continue;
-    if (entry.isDirectory()) walk(full, out);
-    else out.push(rel);
+    if (entry.isSymbolicLink()) {
+      specialEntries.push(rel);
+      continue;
+    }
+    if (entry.isDirectory()) {
+      if (rel === 'apps/server/.agents') specialEntries.push(rel);
+      walk(full, out, specialEntries);
+    } else {
+      out.push(rel);
+    }
   }
-  return out.sort();
+  out.sort();
+  specialEntries.sort();
+  return { files: out, specialEntries };
 }
 
 function parseFrontMatter(raw) {
@@ -66,7 +75,7 @@ function parseFrontMatter(raw) {
   return { data, body: m[2].trim() };
 }
 
-const files = walk(ROOT);
+const { files, specialEntries } = walk(ROOT);
 const failures = [];
 const fail = (owner, msg) => failures.push({ owner, msg });
 
@@ -115,19 +124,24 @@ const skills = files
   .map((f) => readDoc(f, MAIN))
   .filter(Boolean);
 
+const isNonEmptyStr = (v) => typeof v === 'string' && v.trim().length > 0;
+const isNonEmptyStringList = (v) => Array.isArray(v) && v.every(isNonEmptyStr);
+
 for (const d of docs) {
-  if (!d.data.read_when) fail(RESOLVER, `${d.path}: missing read_when`);
+  if (!isNonEmptyStr(d.data.read_when)) fail(RESOLVER, `${d.path}: missing or blank read_when`);
   for (const k of ['paths', 'checks']) {
-    if (!Array.isArray(d.data[k])) fail(RESOLVER, `${d.path}: missing ${k} list`);
+    if (!isNonEmptyStringList(d.data[k])) fail(RESOLVER, `${d.path}: invalid or blank item in ${k} list`);
   }
 }
 for (const t of traps) {
-  if (!Array.isArray(t.data.paths) || t.data.paths.length === 0) {
+  if (!isNonEmptyStringList(t.data.paths) || t.data.paths.length === 0) {
     fail(RESOLVER, `${t.path}: trap rule needs non-empty paths`);
   }
 }
 for (const s of skills) {
-  if (!s.data.name || !s.data.description) fail(MAIN, `${s.path}: skill needs name and description`);
+  if (!isNonEmptyStr(s.data.name) || !isNonEmptyStr(s.data.description)) {
+    fail(MAIN, `${s.path}: skill needs non-empty name and description`);
+  }
 }
 
 function renderAgents() {
@@ -210,8 +224,16 @@ if (cmd === 'build') {
 }
 
 // Check mode
-if (files.some((f) => f === 'CLAUDE.md' || f.endsWith('/CLAUDE.md'))) {
-  fail(MAIN, 'CLAUDE.md found: Claude Code auto-reads AGENTS.md; remove CLAUDE.md files');
+for (const rel of [...files, ...specialEntries]) {
+  if (rel === 'CLAUDE.md' || rel.endsWith('/CLAUDE.md')) {
+    fail(MAIN, `CLAUDE.md found (${rel}): Claude Code auto-reads AGENTS.md; remove CLAUDE.md files/symlinks`);
+  }
+  if (rel.endsWith('/AGENTS.md')) {
+    fail(MAIN, `nested AGENTS.md is forbidden (${rel})`);
+  }
+  if (rel === 'apps/server/.agents' || rel.startsWith('apps/server/.agents/')) {
+    fail(MAIN, `apps/server/.agents starter-kit directory is forbidden (${rel})`);
+  }
 }
 for (const [linkPath, target] of [
   ['.claude/skills', '../.ai/skills'],
@@ -238,7 +260,14 @@ if (!existsSync(join(ROOT, AGENTS)) || readFileSync(join(ROOT, AGENTS), 'utf8') 
 if (!existsSync(join(ROOT, RULES_INDEX)) || readFileSync(join(ROOT, RULES_INDEX), 'utf8') !== expectedRulesIndex) {
   fail(RESOLVER, `${RULES_INDEX} is stale; run \`mise run docs:build\``);
 }
-for (const rel of [AGENTS, ...docs.map((d) => d.path)]) {
+const linkCheckedDocs = [
+  AGENTS,
+  ...docs.map((d) => d.path),
+  ...traps.map((t) => t.path),
+  ...skills.map((s) => s.path),
+  ...files.filter((f) => f.startsWith('docs/') && f.endsWith('.md') && docClassOf(f) !== 'guide'),
+];
+for (const rel of [...new Set(linkCheckedDocs)]) {
   const text = readFileSync(join(ROOT, rel), 'utf8');
   for (const m of text.matchAll(/\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)/g)) {
     const href = m[1];

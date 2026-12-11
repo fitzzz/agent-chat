@@ -60,35 +60,45 @@ type applyStep struct {
 }
 
 // manualStep is a harness the CLI would not edit (a read-only or Nix-managed
-// file), with the CLI's own reason and the snippet to add by hand.
+// file), with the CLI's own reason, path, snippet to add by hand, and an
+// optional note when companion edits for the same harness were also skipped.
 type manualStep struct {
-	name, reason, snippet string
+	name, path, reason, snippet, note string
 }
 
-// applyWarning is a deduplicated warning from clients plan or doctor, paired
-// with an optional CLI-suggested fix command.
+// applyWarning is a deduplicated warning or failure from clients plan,
+// settings, or doctor, paired with an optional CLI-suggested fix command.
 type applyWarning struct {
 	harness, message, fix string
 }
 
+// applyNote is a deduplicated post-apply approval or follow-up instruction
+// from PlanEdit.notes (for example Codex hook review or Cursor MCP enable).
+type applyNote struct {
+	harness, message string
+}
+
 type applyState struct {
-	phase   int
-	run     int // bumps on every start, so late results are ignored
-	steps   []applyStep
-	idx     int
-	done    int // commands finished, for the progress bar
-	dwell   int // frames the current command has been on screen
-	result  *applyMsg
-	rows    []applyRow
-	reveal  int  // harness rows still to tick over, one at a time
-	started bool // the first command has been sent
+	phase    int
+	run      int // bumps on every start, so late results are ignored
+	steps    []applyStep
+	idx      int
+	done     int // commands finished, for the progress bar
+	dwell    int // frames the current command has been on screen
+	result   *applyMsg
+	rows     []applyRow
+	reveal   int  // harness rows still to tick over, one at a time
+	started  bool // the first command has been sent
+	inFlight bool // a CLI command for the current step is currently running
 
 	enable, disable []string
 	plan            Plan
 	replanned       bool
 	attempts        int
 	manual          []manualStep
+	approvals       []applyNote
 	warnings        []applyWarning
+	failures        []applyWarning
 	restartNote     string
 	failure         string
 	notes           int // rows that ended as a warning or a failure
@@ -117,6 +127,45 @@ func (a *applyState) recordWarning(harness, msg, fix string) {
 	})
 }
 
+// recordFailure stores an unresolved failure once (uncapped for the receipt).
+func (a *applyState) recordFailure(harness, msg, fix string) {
+	msg = oneLine(msg)
+	fix = oneLine(fix)
+	if msg == "" {
+		return
+	}
+	for i := range a.failures {
+		if a.failures[i].message == msg {
+			if a.failures[i].fix == "" && fix != "" {
+				a.failures[i].fix = fix
+			}
+			return
+		}
+	}
+	a.failures = append(a.failures, applyWarning{
+		harness: oneLine(harness),
+		message: msg,
+		fix:     fix,
+	})
+}
+
+// recordApproval stores a non-empty PlanEdit.notes instruction once.
+func (a *applyState) recordApproval(harness, msg string) {
+	msg = oneLine(msg)
+	if msg == "" {
+		return
+	}
+	for i := range a.approvals {
+		if a.approvals[i].message == msg {
+			return
+		}
+	}
+	a.approvals = append(a.approvals, applyNote{
+		harness: oneLine(harness),
+		message: msg,
+	})
+}
+
 // applyMsg is the result of one CLI command.
 type applyMsg struct {
 	run    int
@@ -130,9 +179,10 @@ type applyMsg struct {
 // minDwell keeps each command on screen long enough to read.
 const minDwell = 20
 
-// writing reports whether the running command changes files or settings.
+// writing reports whether an already-issued command is currently changing files
+// or settings. Pending steps that have not started yet can stop immediately.
 func (a *applyState) writing() bool {
-	if a.idx >= len(a.steps) {
+	if !a.inFlight || a.idx >= len(a.steps) {
 		return false
 	}
 	switch a.steps[a.idx].kind {
@@ -173,12 +223,12 @@ func (m *model) startApply() {
 			a.rows = append(a.rows, applyRow{key: "h:" + id, label: m.clientName(id), detail: "disconnect"})
 		}
 	}
-	if m.settingsKnown {
-		if m.safety[safetyOwn] != m.safetyBase[safetyOwn] {
+	if m.settingsKnown && !m.settingsLoading {
+		if m.settingsDirty[safetyOwn] && m.safety[safetyOwn] != m.safetyBase[safetyOwn] {
 			a.steps = append(a.steps, applyStep{kindOwn, cmdline("settings", "own-computer-actions", onOff(m.safety[safetyOwn]))})
 			a.rows = append(a.rows, applyRow{key: "own", label: safetyTitles[safetyOwn], detail: stateWord(m.safety[safetyOwn])})
 		}
-		if m.safety[safetyReads] != m.safetyBase[safetyReads] {
+		if m.settingsDirty[safetyReads] && m.safety[safetyReads] != m.safetyBase[safetyReads] {
 			a.steps = append(a.steps, applyStep{kindReads, cmdline("settings", "workspace-only-reads", onOff(!m.safety[safetyReads]))})
 			a.rows = append(a.rows, applyRow{key: "reads", label: safetyTitles[safetyReads], detail: stateWord(m.safety[safetyReads])})
 		}
@@ -194,7 +244,7 @@ func (m *model) runStep() tea.Cmd {
 	a := &m.apply
 	run, be := a.run, m.be
 	st := a.steps[a.idx]
-	a.dwell, a.result = 0, nil
+	a.dwell, a.result, a.inFlight = 0, nil, true
 	switch st.kind {
 	case kindPlan:
 		a.setHarnessRows(rowRunning)
@@ -349,8 +399,18 @@ func without(ids, drop []string) []string {
 	return out
 }
 
+func containsID(ids []string, target string) bool {
+	for _, id := range ids {
+		if id == target {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *model) finishStep(res applyMsg) {
 	a := &m.apply
+	a.inFlight = false
 	switch res.kind {
 	case kindPlan:
 		if res.err != nil {
@@ -364,13 +424,38 @@ func (m *model) finishStep(res applyMsg) {
 		}
 		if blocked := res.plan.blockedIDs(); len(blocked) > 0 {
 			// The CLI refuses a plan with a blocked target, so set those
-			// harnesses aside, keep the CLI's own reason and snippet for the
-			// person, and plan the rest again.
+			// harnesses aside, keep the CLI's own reason, path, snippet and
+			// any companion skipped edits for the person, and plan the rest again.
+			companionPaths := map[string][]string{}
+			for _, e := range res.plan.Edits {
+				if e.Blocked == nil && e.Action != "blocked" && containsID(blocked, e.Harness) {
+					if p := oneLine(e.Path); p != "" {
+						companionPaths[e.Harness] = append(companionPaths[e.Harness], p)
+					} else {
+						companionPaths[e.Harness] = append(companionPaths[e.Harness], "companion config")
+					}
+				}
+			}
 			for _, e := range res.plan.Edits {
 				if e.Blocked == nil {
 					continue
 				}
-				a.manual = append(a.manual, manualStep{m.clientName(e.Harness), oneLine(e.Blocked.Reason), e.Blocked.ManualSnippet})
+				var note string
+				if others := companionPaths[e.Harness]; len(others) > 0 {
+					flag := "--enable"
+					if containsID(a.disable, e.Harness) {
+						flag = "--disable"
+					}
+					note = fmt.Sprintf("Other edits for %s (%s) were also skipped; after this manual step, run %s clients apply %s %s --yes",
+						m.clientName(e.Harness), strings.Join(others, ", "), brandCLI, flag, e.Harness)
+				}
+				a.manual = append(a.manual, manualStep{
+					name:    m.clientName(e.Harness),
+					path:    oneLine(e.Path),
+					reason:  oneLine(e.Blocked.Reason),
+					snippet: e.Blocked.ManualSnippet,
+					note:    note,
+				})
 			}
 			for _, id := range blocked {
 				r := a.row("h:" + id)
@@ -384,7 +469,16 @@ func (m *model) finishStep(res applyMsg) {
 					m.pending = append(m.pending, m.runStep())
 					return
 				}
-				// Still blocked on a second look: leave the rest alone.
+				// Still blocked on a second look: leave the rest alone and record
+				// them for the receipt so skipped harnesses are never hidden.
+				for _, id := range append(append([]string(nil), a.enable...), a.disable...) {
+					flag := "--enable"
+					if containsID(a.disable, id) {
+						flag = "--disable"
+					}
+					a.recordWarning(id, m.clientName(id)+" was not changed because another target stayed blocked.",
+						brandCLI+" clients apply "+flag+" "+id+" --yes")
+				}
 				for i := range a.rows {
 					if strings.HasPrefix(a.rows[i].key, "h:") && a.rows[i].state == rowRunning {
 						a.rows[i].state, a.rows[i].detail = rowWarn, "not changed"
@@ -411,9 +505,9 @@ func (m *model) finishStep(res applyMsg) {
 
 	case kindApply:
 		if res.err != nil {
-			// A harness may rewrite its own config between plan and apply.
-			// The CLI then refuses the stale plan, so plan once more.
-			if a.attempts < 1 {
+			// Only retry a confirmed pre-commit stale-plan conflict, and never
+			// after the person asked to quit.
+			if !m.quitting && a.attempts < 1 && isStalePlanError(res.err) {
 				a.attempts++
 				a.idx--
 				a.done--
@@ -424,6 +518,14 @@ func (m *model) finishStep(res applyMsg) {
 			return
 		}
 		m.commitHarnesses()
+		for _, e := range a.plan.Edits {
+			if e.Blocked != nil || e.Action == "blocked" {
+				continue
+			}
+			for _, n := range e.Notes {
+				a.recordApproval(e.Harness, n)
+			}
+		}
 		for _, r := range a.rows {
 			if strings.HasPrefix(r.key, "h:") && r.state == rowRunning {
 				a.reveal++
@@ -440,10 +542,13 @@ func (m *model) finishStep(res applyMsg) {
 		if res.kind == kindReads {
 			i, key = safetyReads, "reads"
 		}
+		m.settingsDirty[i] = false
 		r := a.row(key)
 		if res.err != nil {
-			// Not fatal: the setting simply stays as it was.
+			// Not fatal: the setting stays as it was, and the refusal is kept
+			// for the exit receipt so it is never hidden.
 			r.state, r.detail = rowWarn, "not changed: "+res.err.Error()
+			a.recordWarning("", safetyTitles[i]+" was not changed: "+res.err.Error(), "")
 			m.safety[i] = m.safetyBase[i]
 			m.safetyKnob[i].target = b2f(m.safety[i])
 		} else {
@@ -466,18 +571,21 @@ func (m *model) commitHarnesses() {
 	a := &m.apply
 	for _, id := range a.enable {
 		m.baseline[id] = true
+		m.installed[id] = true
 	}
 	for _, id := range a.disable {
 		m.baseline[id] = false
+		m.installed[id] = false
 	}
 }
 
 // maxDoctorNotes is how many warning or failed checks get a row of their own.
 const maxDoctorNotes = 3
 
-// showDoctor turns the real doctor report and any plan warnings into rows:
-// one for the background service, one for the overall health check, and one
-// for each failure or warning, with the command the CLI suggests to fix it.
+// showDoctor turns the real doctor report and any plan warnings or approvals
+// into rows: one for the background service, one for the overall health check,
+// and rows for failures, warnings and required approvals, while retaining every
+// unresolved item in full for the exit receipt.
 func (m *model) showDoctor(res applyMsg) {
 	a := &m.apply
 	svc, doc := a.row("service"), a.row("doctor")
@@ -485,6 +593,7 @@ func (m *model) showDoctor(res applyMsg) {
 	if res.err != nil {
 		svc.state = rowWarn
 		doc.state, doc.detail, doc.fix = rowWarn, "could not run", brandCLI+" doctor"
+		a.recordFailure("", "Health check could not run: "+res.err.Error(), brandCLI+" doctor")
 	} else {
 		svc.state, doc.state = rowOK, rowOK
 		m.pops["task:service"], m.pops["task:doctor"] = 1, 1
@@ -495,6 +604,7 @@ func (m *model) showDoctor(res applyMsg) {
 				if f.Category == "state" || f.Category == "daemon" {
 					svc.state = rowFail
 				}
+				a.recordFailure(f.Harness, f.Message, f.FixCommand)
 				items = append(items, applyRow{
 					key:   "f:" + f.Code,
 					state: rowFail,
@@ -509,6 +619,9 @@ func (m *model) showDoctor(res applyMsg) {
 		}
 		if hasFail || !res.report.Healthy {
 			doc.state = rowWarn
+			if !hasFail {
+				a.recordFailure("", "Health check reported issues.", brandCLI+" doctor")
+			}
 		}
 	}
 	for i, w := range a.warnings {
@@ -517,6 +630,13 @@ func (m *model) showDoctor(res applyMsg) {
 			state: rowWarn,
 			label: w.message,
 			fix:   w.fix,
+		})
+	}
+	for i, n := range a.approvals {
+		items = append(items, applyRow{
+			key:   fmt.Sprintf("n:%d", i),
+			state: rowWarn,
+			label: n.message,
 		})
 	}
 	if len(items) == 0 {

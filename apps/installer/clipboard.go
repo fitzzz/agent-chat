@@ -27,8 +27,12 @@ func (m *model) copyPrompt() tea.Cmd {
 	return m.copyText(sharePrompt)
 }
 
-// copyText sends text to the clipboard both ways.
+// copyText sends text to the clipboard both ways. In --demo mode it is
+// simulated so a rehearsal never overwrites the real clipboard.
 func (m *model) copyText(text string) tea.Cmd {
+	if m.demo {
+		return nil
+	}
 	cmds := []tea.Cmd{tea.SetClipboard(text)}
 	if m.nativeClip {
 		cmds = append(cmds, nativeCopy(text))

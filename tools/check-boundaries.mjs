@@ -20,10 +20,18 @@ const LINUX_AND_DESKTOP_BANS = [
   'sd-notify',
   'wayland-',
   'x11',
+  'x11rb',
   'xcb',
   'gtk',
+  'gtk4',
+  'gdk',
+  'gdk4',
+  'pango',
+  'cairo',
+  'graphene',
   'glib',
   'gio',
+  'gobject',
   'ashpd',
   'libappindicator',
   'objc2-app-kit',
@@ -32,7 +40,28 @@ const LINUX_AND_DESKTOP_BANS = [
   'landlock',
 ];
 
-const DAEMON_DESKTOP_BANS = ['ksni', 'notify-rust', 'wayland-', 'x11', 'gtk', 'ashpd'];
+const DAEMON_DESKTOP_BANS = [
+  'ksni',
+  'notify-rust',
+  'wayland-',
+  'x11',
+  'x11rb',
+  'gtk',
+  'gtk4',
+  'gdk',
+  'gdk4',
+  'pango',
+  'cairo',
+  'graphene',
+  'glib',
+  'gio',
+  'gobject',
+  'ashpd',
+];
+
+const ALLOWED_REGISTRY_SOURCES = new Set([
+  'registry+https://github.com/rust-lang/crates.io-index',
+]);
 
 const BANNED_PREFIXES = [
   'mcp_agent_mail',
@@ -151,28 +180,44 @@ function prodClosure(meta, rootId) {
   return visited;
 }
 
-function walkFiles(dir, out = []) {
+function walkFiles(dir, out = [], symlinkEntries = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (['.git', '.herdr', 'target', 'node_modules', 'dist', 'build'].includes(entry.name)) continue;
-    if (entry.isSymbolicLink()) continue;
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) walkFiles(full, out);
-    else out.push(relative(ROOT, full).replaceAll('\\', '/'));
+    const rel = relative(ROOT, full).replaceAll('\\', '/');
+    if (entry.isSymbolicLink()) {
+      // Record symlink paths before skipping traversal so forbidden entrypoint
+      // symlinks (CLAUDE.md, nested AGENTS.md, apps/server/.agents) cannot hide.
+      symlinkEntries.push(rel);
+      continue;
+    }
+    if (entry.isDirectory()) {
+      if (rel === 'apps/server/.agents') symlinkEntries.push(rel);
+      walkFiles(full, out, symlinkEntries);
+    } else {
+      out.push(rel);
+    }
   }
-  return out;
+  return { files: out, symlinkEntries };
 }
 
 const failures = [];
-const allFiles = walkFiles(ROOT);
+const { files: allFiles, symlinkEntries } = walkFiles(ROOT);
 
-// 1. Entrypoint hygiene (zero CLAUDE.md or nested AGENTS.md)
-for (const rel of allFiles) {
+// 1. Entrypoint hygiene (zero CLAUDE.md, nested AGENTS.md, apps/server/.agents, or .gitmodules)
+for (const rel of [...allFiles, ...symlinkEntries]) {
   if (rel === 'CLAUDE.md' || rel.endsWith('/CLAUDE.md')) {
     failures.push(`CLAUDE.md is forbidden: ${rel}`);
   }
   if (rel.endsWith('/AGENTS.md')) {
     failures.push(`nested AGENTS.md is forbidden: ${rel}`);
   }
+  if (rel === 'apps/server/.agents' || rel.startsWith('apps/server/.agents/')) {
+    failures.push(`apps/server/.agents starter-kit directory is forbidden: ${rel}`);
+  }
+}
+if (existsSync(join(ROOT, '.gitmodules'))) {
+  failures.push('.gitmodules is forbidden: git submodules are disallowed');
 }
 
 // 2. Scan Cargo.toml and Cargo.lock directly for banned crates
@@ -276,14 +321,17 @@ for (const pkg of targetPackages.values()) {
     failures.push(`banned dependency \`${pkg.name}\` (${pkg.version}) in workspace graph`);
   }
   if (wsIds.has(pkg.id)) continue;
+  if (pkg.source && !ALLOWED_REGISTRY_SOURCES.has(pkg.source)) {
+    failures.push(`disallowed dependency source \`${pkg.source}\` on \`${pkg.name}\` (${pkg.version})`);
+  }
   const allowed = new Set(ALLOWED_LICENSES);
   for (const exc of SCOPED_LICENSE_EXCEPTIONS.get(pkg.name) || []) allowed.add(exc);
   if (pkg.license) {
     if (!spdxAllowed(pkg.license, allowed)) {
       failures.push(`non-allowlisted license \`${pkg.license}\` on \`${pkg.name}\` (${pkg.version})`);
     }
-  } else if (!pkg.license_file) {
-    failures.push(`missing license metadata on \`${pkg.name}\` (${pkg.version})`);
+  } else {
+    failures.push(`missing reviewed SPDX license metadata on \`${pkg.name}\` (${pkg.version})${pkg.license_file ? ` (unreviewed license_file: ${pkg.license_file})` : ''}`);
   }
 }
 
