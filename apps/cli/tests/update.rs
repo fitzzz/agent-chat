@@ -20,14 +20,17 @@ fn cli_bin() -> &'static str {
 #[test]
 fn cli_version_matches_installer_version_txt() {
     let expected = include_str!("../../installer/version.txt").trim();
-    let out = Command::new(cli_bin()).arg("--version").output().unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(stdout.trim(), format!("agentchat {expected}"));
+    assert_eq!(agentchat_brand::RELEASE_VERSION, expected);
+    for flag in ["--version", "-V"] {
+        let out = Command::new(cli_bin()).arg(flag).output().unwrap();
+        assert!(
+            out.status.success(),
+            "flag {flag} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.trim(), format!("agentchat {expected}"));
+    }
 }
 
 #[test]

@@ -1,8 +1,8 @@
 //! `GET /install/manifest`, `GET /install/unix`, `GET /install.sh`, and `GET /install.ps1` with this server's URL pre-filled.
 
 use agentchat_brand::Brand;
+use agentchat_server_contract::InstallDiscoveryManifest;
 use laravel::prelude::*;
-use serde::Serialize;
 
 use crate::config::ServerSettings;
 use crate::http::support::server_url;
@@ -11,12 +11,7 @@ const INSTALL_SH: &str = include_str!("../../../../resources/install/install.sh"
 const INSTALL_PS1: &str = include_str!("../../../../resources/install/install.ps1");
 
 /// Wire-identical discovery payload for `GET /install/manifest` (`contract_version = 1`).
-#[derive(Debug, Serialize)]
-pub struct InstallManifest {
-    pub contract_version: u32,
-    pub server_url: String,
-    pub releases_url: Option<String>,
-}
+pub type InstallManifest = InstallDiscoveryManifest;
 
 /// Only URL-safe characters may be substituted into the scripts (no quotes, no `$`, no spaces).
 fn is_script_safe(value: &str) -> bool {

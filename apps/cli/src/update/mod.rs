@@ -55,8 +55,8 @@ use crate::update::swap::{
     stage_verify_and_swap, validate_install_dir,
 };
 
-/// Release version embedded from the single source of truth (`apps/installer/version.txt`).
-pub const RELEASE_VERSION: &str = include_str!("../../../installer/version.txt").trim_ascii();
+/// Release version embedded from the Ring-0 single source of truth (`apps/installer/version.txt`).
+pub const RELEASE_VERSION: &str = agentchat_brand::RELEASE_VERSION;
 
 /// Maximum metadata response size (`manifest`, `install/unix`, `release.json`, `version.txt`, `SHA256SUMS`).
 pub const MAX_METADATA_BYTES: usize = 1024 * 1024;
