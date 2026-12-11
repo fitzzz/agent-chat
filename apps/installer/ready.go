@@ -156,14 +156,15 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 	title := th.strong.Render(nextStepLabel)
 
 	// The prompt sits on one line whenever the window allows it, wearing the
-	// brand gradient fill so it is the unmistakable focal point to copy.
+	// brand gradient fill flanked by quiet quote marks outside the gradient.
 	var prompt []string
-	wrapped := wrap(sharePrompt, max(8, inner-2))
+	wrapped := wrap(sharePrompt, max(8, inner-6))
 	lw := 0
 	for _, l := range wrapped {
 		lw = max(lw, ansi.StringWidth(l))
 	}
-	for _, l := range wrapped {
+	quote := th.dim.Render("\"")
+	for idx, l := range wrapped {
 		runes := []rune(" " + padTo(l, lw) + " ")
 		var pb strings.Builder
 		for i, r := range runes {
@@ -171,7 +172,14 @@ func (m *model) viewNextStep(W int, wide, compact bool) []string {
 			bg := m.popColor("copied", th.brandAt(f))
 			pb.WriteString(n().Bold(true).Foreground(th.onAccent).Background(bg).Render(string(r)))
 		}
-		prompt = append(prompt, pb.String())
+		left, right := "  ", ""
+		if idx == 0 {
+			left = quote + " "
+		}
+		if idx == len(wrapped)-1 {
+			right = " " + quote
+		}
+		prompt = append(prompt, left+pb.String()+right)
 	}
 
 	// Right-aligned Charm keyboard hint matching the footer hierarchy: bold

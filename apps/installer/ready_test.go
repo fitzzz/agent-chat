@@ -441,6 +441,9 @@ func TestReadyShowsGuideAndAlphabeticalInstalledHarnesses(t *testing.T) {
 	if !strings.Contains(s, "Copy and paste the message below to one of your agents:") {
 		t.Fatalf("missing updated guide text:\n%s", s)
 	}
+	if !strings.Contains(s, "\"  "+sharePrompt+"  \"") {
+		t.Fatalf("prompt should be flanked by quote marks outside the gradient pill:\n%s", s)
+	}
 	want := "Installed on Antigravity, Claude Code, Codex"
 	noteRow := row(s, want)
 	boxRow := row(s, nextStepLabel)
