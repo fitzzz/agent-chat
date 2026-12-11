@@ -233,6 +233,7 @@ async fn prove_hook_for(engine: &Engine, ep: &EndpointId) {
                 kind: ClientKind::Hook,
                 tty: false,
                 endpoint: Some(ep.clone()),
+                capabilities: Default::default(),
             },
             &HookEventParams {
                 harness: "claude".into(),
@@ -340,6 +341,7 @@ async fn law_l8_own_device_confirmation_lifecycle_and_downgrade_at_release() {
         kind: ClientKind::Cli,
         tty: false,
         endpoint: None,
+        capabilities: Default::default(),
     };
     assert!(matches!(
         office
@@ -843,6 +845,7 @@ async fn reply_lifecycle_blocks_premature_reply_on_pending_action_hold_and_clear
                 kind: ClientKind::Hook,
                 tty: false,
                 endpoint: Some(alice.endpoint.clone()),
+                capabilities: Default::default(),
             },
             &HookEventParams {
                 harness: "claude".into(),

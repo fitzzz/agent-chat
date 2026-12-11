@@ -857,6 +857,7 @@ impl Engine {
             .await
             .map_err(|e| EngineError::Unavailable(format!("persist server url: {e}")))?;
         self.state().server_url = Some(normalized.clone());
+        self.write_server_url_mirror(&normalized);
         self.prune_own_devices_for_current_server().await;
         self.inner
             .views
@@ -1042,6 +1043,7 @@ impl Engine {
         }
         // 4. Clear enrolled state and own-device confirmations in memory and in SecretStore.
         self.clear_own_devices().await;
+        self.remove_server_url_mirror();
         self.inner
             .identity
             .clear_enrollment(self.inner.platform.secrets.as_ref())

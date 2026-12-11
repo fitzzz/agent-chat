@@ -331,6 +331,24 @@
     },
     "TicketStatusResult": {
       "properties": {
+        "guidance": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preamble_own": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preamble_peer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "provenance": {
           "anyOf": [
             {
@@ -421,6 +439,12 @@
         "delivery": {
           "type": "string"
         },
+        "guidance": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "has_active_interest": {
           "default": false,
           "type": "boolean"
@@ -440,6 +464,18 @@
         "outcome": {
           "const": "ready",
           "type": "string"
+        },
+        "preamble_own": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preamble_peer": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "ticket": {
           "anyOf": [

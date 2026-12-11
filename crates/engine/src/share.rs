@@ -342,6 +342,7 @@ impl Engine {
             wakes_by_itself,
             wake,
             has_active_interest: true,
+            guidance: None,
         })
     }
 
@@ -1844,6 +1845,7 @@ impl Engine {
             notified_peers,
             summary,
             has_active_interest,
+            guidance: None,
         })
     }
 

@@ -94,6 +94,12 @@ impl Engine {
             self.state().server_url.get_or_insert(url);
         }
         let server_url = self.state().server_url.clone();
+        if let Some(ref server) = server_url
+            && !server.trim().is_empty()
+            && !server.contains("unconfigured.invalid")
+        {
+            self.write_server_url_mirror(server);
+        }
         if self.is_enrolled()
             && let Some(server) = server_url
         {

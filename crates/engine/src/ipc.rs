@@ -12,15 +12,16 @@ use std::time::Duration;
 
 use agentchat_ipc_contract::{
     AccountSetActionPolicyParams, AccountSetReadScopeParams, AckParams, ApprovalDecideParams,
-    AskParams, ClientKind, CloseParams, ConnectParams, DeviceConfirmOwnParams,
-    DeviceForgetOwnParams, FindPeerParams, HelloParams, HelloResult, HookEventParams, IPC_VERSION,
-    InboxParams, IpcMethod, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    PluginTrustParams, ReadSharedParams, ReplyParams, SearchSharedParams, ShareOpenParams,
-    ShareRevokeParams, ShareSessionParams, ShareSetActionPolicyParams, ShareSetModeParams,
-    TicketStatusParams, ViewDispatchParams, ViewSnapshotNotification, ViewSubscribeParams,
-    WaitParams, method_allowed,
+    AskParams, ClientKind, CloseParams, ConnectParams, DaemonShutdownParams,
+    DeviceConfirmOwnParams, DeviceForgetOwnParams, FindPeerParams, HelloParams, HelloResult,
+    HookEventParams, IPC_VERSION, InboxParams, IpcMethod, JsonRpcError, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, PluginTrustParams, ReadSharedParams, ReplyParams,
+    SearchSharedParams, ShareOpenParams, ShareRevokeParams, ShareSessionParams,
+    ShareSetActionPolicyParams, ShareSetModeParams, TicketStatusParams, ViewDispatchParams,
+    ViewSnapshotNotification, ViewSubscribeParams, WaitParams, method_allowed,
 };
 use agentchat_platform_api::{IpcConnection, IpcListener, Pid, PlatformError};
+use agentchat_protocol::Timestamp;
 use agentchat_viewmodel::{Screen, VIEW_CONTRACT_VERSION};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -30,7 +31,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::cookie::IpcCookie;
-use crate::engine::{Caller, ChangeOrigin, ConnId, Engine, EngineError};
+use crate::engine::{Caller, ChangeOrigin, ConnId, ConnectedShimRecord, Engine, EngineError};
 
 /// Maximum time a newly accepted local IPC connection has to complete `daemon.hello`.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -147,6 +148,7 @@ struct ConnLeaseGuard {
 impl Drop for ConnLeaseGuard {
     fn drop(&mut self) {
         self.engine.release_leases(self.conn_id);
+        self.engine.unregister_connected_shim(self.conn_id);
         if let Some(ep) = &self.mcp_endpoint
             && self.engine.unregister_endpoint_conn(ep, self.conn_id)
             && tokio::runtime::Handle::try_current().is_ok()
@@ -165,6 +167,7 @@ impl Drop for ConnLeaseGuard {
 pub struct IpcServer {
     engine: Engine,
     cookie: IpcCookie,
+    previous_cookie: Option<(IpcCookie, Timestamp)>,
     handshake_timeout: Duration,
     max_connections: usize,
 }
@@ -176,9 +179,36 @@ impl IpcServer {
         Self {
             engine,
             cookie,
+            previous_cookie: None,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             max_connections,
         }
+    }
+
+    /// Configures a startup grace window accepting `previous` until `grace_until` (Invariant U6;
+    /// gated strictly on `SO_PEERCRED` `same_user == true`).
+    #[must_use]
+    pub fn with_previous_cookie(
+        mut self,
+        previous: Option<IpcCookie>,
+        grace_until: Timestamp,
+    ) -> Self {
+        self.previous_cookie = previous.map(|c| (c, grace_until));
+        self
+    }
+
+    fn verify_cookie(&self, presented: &str, same_user: bool) -> bool {
+        if self.cookie.verify(presented) {
+            return true;
+        }
+        if same_user
+            && let Some((prev, until)) = &self.previous_cookie
+            && self.engine.now() <= *until
+            && prev.verify(presented)
+        {
+            return true;
+        }
+        false
     }
 
     #[must_use]
@@ -284,7 +314,7 @@ impl IpcServer {
                 }
             },
         };
-        let mut session = match self.handshake(&first, peer.pid).await {
+        let mut session = match self.handshake(&first, peer.pid, peer.same_user).await {
             Ok((session, resp)) => {
                 if !write_json(&mut writer, &resp).await {
                     return;
@@ -313,9 +343,22 @@ impl IpcServer {
             mcp_endpoint,
         };
         let mut revs = self.engine.views().subscribe();
+        let mut restarting = self.engine.subscribe_restarting();
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
+                notice = restarting.recv() => {
+                    if let Ok(reason) = notice {
+                        let note = JsonRpcNotification {
+                            jsonrpc: "2.0".to_string(),
+                            method: "daemon.restarting".to_string(),
+                            params: json!({ "reason": reason }),
+                        };
+                        if !write_json(&mut writer, &note).await {
+                            return;
+                        }
+                    }
+                }
                 frame = read_frame_into(&mut reader, &mut frame_buf, max) => {
                     let frame = match frame {
                         Ok(Some(f)) => f,
@@ -363,6 +406,7 @@ impl IpcServer {
         &self,
         frame: &[u8],
         pid: Option<agentchat_platform_api::Pid>,
+        same_user: bool,
     ) -> Result<(Session, JsonRpcResponse), Box<JsonRpcResponse>> {
         let req: JsonRpcRequest = serde_json::from_slice(frame).map_err(|_| {
             Box::new(err_response(
@@ -399,7 +443,7 @@ impl IpcServer {
                 "unsupported ipc_version",
             )));
         }
-        if !self.cookie.verify(&hello.cookie) {
+        if !self.verify_cookie(&hello.cookie, same_user) {
             return Err(Box::new(err_response(
                 req.id,
                 codes::UNAUTHENTICATED,
@@ -429,18 +473,61 @@ impl IpcServer {
             },
             ClientKind::Shell | ClientKind::View | ClientKind::Popup => None,
         };
+        let proc_info = pid.and_then(|p| self.engine.inner.platform.processes.info(p));
+        let started_at_ms = proc_info.as_ref().map(|p| p.started_at_ms);
+        let exe_path = proc_info
+            .as_ref()
+            .and_then(|p| p.exe.as_ref())
+            .map(|p| p.to_string_lossy().into_owned());
+        let capabilities = hello
+            .client_build
+            .as_ref()
+            .map(|b| b.capabilities.iter().cloned().collect())
+            .unwrap_or_default();
         let caller = Caller {
             kind: hello.client,
             tty: hello.client == ClientKind::Cli && hello.tty,
             endpoint: endpoint.clone(),
+            capabilities,
         };
+        let conn_id = ConnId(NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed));
+        if hello.client == ClientKind::McpShim {
+            let harness = if let Some(ep) = &endpoint {
+                self.engine
+                    .inner
+                    .endpoints
+                    .list()
+                    .await
+                    .into_iter()
+                    .find(|e| e.id == *ep)
+                    .map(|e| e.runs_in)
+            } else {
+                None
+            };
+            self.engine.register_connected_shim(
+                conn_id,
+                ConnectedShimRecord {
+                    peer_pid: pid,
+                    endpoint: endpoint.clone(),
+                    harness,
+                    client_build: hello.client_build.clone(),
+                    started_at_ms,
+                    exe_path: exe_path.clone(),
+                },
+            );
+        }
+        let daemon_build = self.engine.daemon_build_info(
+            hello.client_build.as_ref(),
+            started_at_ms,
+            exe_path.as_deref(),
+        );
         let result = HelloResult {
             ipc_version: IPC_VERSION,
             view_contract: VIEW_CONTRACT_VERSION,
             bound_endpoint: endpoint.map(|e| e.0),
+            daemon_build: Some(daemon_build),
         };
         let resp = ok_response(req.id, json!(result));
-        let conn_id = ConnId(NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed));
         Ok((
             Session {
                 conn_id,
@@ -787,6 +874,16 @@ impl IpcServer {
                 let p: DeviceForgetOwnParams = params(raw)?;
                 engine.forget_own_device(&caller, &p.device).await?;
                 Ok(json!({ "forgotten": true }))
+            }
+            IpcMethod::McpGuidance => to_value(&engine.guidance_bundle()),
+            IpcMethod::DaemonPrepareRestart => to_value(&engine.prepare_restart()),
+            IpcMethod::DaemonShutdown => {
+                let p: DaemonShutdownParams = if raw.is_null() {
+                    DaemonShutdownParams::default()
+                } else {
+                    params(raw)?
+                };
+                to_value(&engine.request_daemon_shutdown(p))
             }
         }
     }

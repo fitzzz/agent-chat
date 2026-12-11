@@ -227,17 +227,21 @@ impl Daemon {
                 .await
                 .map_err(|e| DaemonError::Ipc(format!("bind {socket}: {e}")))?;
 
-            // 2. Rotate `ipc.cookie` on every daemon start using private (`0600`) file writes.
+            // 2. Rotate `ipc.cookie` on every daemon start using private (`0600`) file writes,
+            //    retaining the previous valid cookie for `COOKIE_GRACE_S` seconds (Invariant U6).
             let state_dir = parts.platform.paths.state_dir();
             let cookie_path = state_dir.join("ipc.cookie");
-            let cookie = match &cfg.write_private_file {
-                Some(writer) => {
-                    IpcCookie::rotate_file_with(&cookie_path, parts.entropy.as_ref(), |p, b| {
-                        writer(p, b)
-                    })?
+            let (cookie, previous_cookie) = match &cfg.write_private_file {
+                Some(writer) => IpcCookie::rotate_file_returning_previous_with(
+                    &cookie_path,
+                    parts.entropy.as_ref(),
+                    |p, b| writer(p, b),
+                )?,
+                None => {
+                    IpcCookie::rotate_file_returning_previous(&cookie_path, parts.entropy.as_ref())?
                 }
-                None => IpcCookie::rotate_file(&cookie_path, parts.entropy.as_ref())?,
             };
+            let grace_until = parts.clock.now().saturating_add_secs(COOKIE_GRACE_S);
 
             // 3. Load/create identity and construct the engine.
             let ids = rng::IdGen::new(Arc::clone(&parts.clock), Arc::clone(&parts.entropy));
@@ -248,10 +252,12 @@ impl Daemon {
             )
             .await?;
             let engine = Engine::new(parts, cfg, identity);
+            engine.set_daemon_shutdown(shutdown.clone());
             engine.reconcile_on_start().await;
 
             // 4. Supervise IPC and background tasks; any unexpected exit or panic tears down both.
-            let server = IpcServer::new(engine.clone(), cookie);
+            let server = IpcServer::new(engine.clone(), cookie)
+                .with_previous_cookie(previous_cookie, grace_until);
             let ipc_task = tokio::spawn(server.serve(listener, shutdown.clone()));
             let bg_task = tokio::spawn(engine.clone().run_background(shutdown.clone()));
             supervise(engine, shutdown, ipc_task, bg_task).await
@@ -261,6 +267,17 @@ impl Daemon {
 
 /// Upper bound on how long shutdown waits for tasks to drain before exiting anyway.
 pub const SHUTDOWN_DRAIN: Duration = Duration::from_secs(3);
+
+/// Previous-cookie startup grace window (seconds) so shims reconnecting across a daemon restart
+/// survive the bind-to-rotate window (Invariant U6; gated on `SO_PEERCRED` `same_user == true`).
+pub const COOKIE_GRACE_S: u64 = 10;
+
+/// Default pre-shutdown drain window (milliseconds) for `daemon.shutdown` so in-flight inline
+/// `ask(wait_s)` calls return `Submitted` and `daemon.restarting` notifications flush.
+pub const PRE_SHUTDOWN_DRAIN_MS: u32 = 500;
+
+/// Upper bound on caller-requested `daemon.shutdown` drain duration (milliseconds).
+pub const MAX_SHUTDOWN_DRAIN_MS: u32 = 5_000;
 
 /// Supervises the IPC and background tasks. `biased` polling checks `shutdown` FIRST, and a
 /// task that finishes after cancellation is a clean exit, so SIGTERM always exits `0`; only a

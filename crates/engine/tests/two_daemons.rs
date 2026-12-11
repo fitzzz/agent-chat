@@ -812,6 +812,7 @@ async fn tainted_turn_blocks_transitive_a_to_b_to_c_ask() {
         kind: agentchat_ipc_contract::ClientKind::Hook,
         tty: false,
         endpoint: Some(b.endpoint.clone()),
+        capabilities: Default::default(),
     };
     let verdict = b
         .engine
@@ -2114,6 +2115,7 @@ async fn tainted_lease_serializes_overlapping_live_approvals_binds_reply_decreme
         kind: ClientKind::Hook,
         tty: false,
         endpoint: Some(alice.endpoint.clone()),
+        capabilities: Default::default(),
     };
     let stop_resp = alice
         .engine
@@ -2330,6 +2332,7 @@ async fn revoke_share_notifies_grantees_before_revoking_server_share_and_cli_inb
         kind: ClientKind::Cli,
         tty: false,
         endpoint: None,
+        capabilities: Default::default(),
     };
     assert!(
         carol
@@ -2344,6 +2347,7 @@ async fn revoke_share_notifies_grantees_before_revoking_server_share_and_cli_inb
         kind: ClientKind::Cli,
         tty: true,
         endpoint: None,
+        capabilities: Default::default(),
     };
     assert_eq!(
         carol
@@ -3532,6 +3536,7 @@ async fn popup_token_lifecycle_and_content_free_reply_and_answer_activity_toasts
         kind: ClientKind::Shell,
         endpoint: None,
         tty: false,
+        capabilities: Default::default(),
     };
     alice
         .engine

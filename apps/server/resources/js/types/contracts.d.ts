@@ -147,6 +147,14 @@ export type UpdateAccountActionPolicyRequest = { allow_own_computer_actions: boo
 
 export type UserSettingsDto = { default_answering_mode: AnsweringMode, allow_own_computer_actions: boolean, notifications_enabled: boolean, tray_count_enabled: boolean, start_at_login: boolean, };
 
+export type InstallDiscoveryManifest = { contract_version: number, server_url: string, releases_url?: string | null, };
+
+export type ReleaseTargetRecord = { archive: string, sha256: string, size: bigint, binaries?: { [key in string]: string }, };
+
+export type ReleaseSignature = { key_id: string, signature_b64: string, };
+
+export type ReleaseManifest = { manifest_version: number, version: string, sequence?: bigint | null, published_at?: string | null, min_updatable_from?: string | null, shim_epoch?: number | null, min_recommended_shim_epoch?: number | null, min_required_shim_epoch?: number | null, targets?: { [key in string]: ReleaseTargetRecord }, signatures?: Array<ReleaseSignature>, };
+
 export type SessionPeerDto = { participant: ParticipantId, display_name: string, handle: string, online: boolean, device_name: string, session_title?: string | null, own_device: boolean, 
 /**
  * Where the peer's paired session runs (`"<Harness>"` or `"<Harness> in <Host>"`), when

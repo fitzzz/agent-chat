@@ -3,14 +3,20 @@
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use agentchat_connector_api::{DeliveryOutcome, RingMode};
 use agentchat_crypto::{CryptoError, DeviceKeys, Opened, open_at_rest, seal_at_rest};
-use agentchat_ipc_contract::{ClientKind, DaemonStatusResult, DeliveryId, InboxItem, WakePath};
-use agentchat_platform_api::DaemonPlatform;
+use agentchat_ipc_contract::{
+    ClientBuildInfo, ClientKind, ConnectedShimSummary, DaemonBuildInfo, DaemonShutdownParams,
+    DaemonShutdownResult, DaemonStatusResult, DeliveryId, GuidanceBundle, InboxItem,
+    PrepareRestartResult, ShimRestartLevel, WakePath,
+};
+use agentchat_platform_api::{DaemonPlatform, Pid};
+use agentchat_policy::confine::ConfinePhase;
 use agentchat_policy::{
-    Cleared, Doorbell, HeldRequest, HoldReason, InboundDelivery, Limits, PeerOrigin,
+    Cleared, Doorbell, HeldRequest, HoldReason, InboundDelivery, InboxItemKind, Limits, PeerOrigin,
 };
 use agentchat_ports::{
     Answerer, Clock, Directory, DirectoryError, EndpointId, Endpoints, Entropy, Link, LinkError,
@@ -28,7 +34,7 @@ use agentchat_viewmodel::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use zeroize::Zeroizing;
@@ -39,6 +45,10 @@ use crate::origin::{OriginEvidence, OwnDeviceConfirmation};
 use crate::rng::{EntropyRng, IdGen};
 use crate::view::ViewHost;
 use crate::{DaemonConfig, DaemonParts};
+
+/// File in `state_dir` mirroring the enrolled/configured server URL (`0600`) so offline CLI
+/// commands (`agentchat update`) never silently fall through to public cloud.
+pub const SERVER_URL_FILE: &str = "server_url";
 
 /// Tainted-turn lease lifetime after `ApproveLive` (bounded in time and turns).
 pub const TAINTED_LEASE_S: u64 = 15 * 60;
@@ -189,6 +199,8 @@ pub struct Caller {
     pub tty: bool,
     /// Endpoint bound via kernel PID + `SessionGraph` (never caller-supplied).
     pub endpoint: Option<EndpointId>,
+    /// Optional capabilities negotiated in `HelloParams.client_build`.
+    pub capabilities: BTreeSet<String>,
 }
 
 impl Caller {
@@ -199,6 +211,7 @@ impl Caller {
             kind,
             tty: false,
             endpoint: None,
+            capabilities: BTreeSet::new(),
         }
     }
 
@@ -209,7 +222,14 @@ impl Caller {
             kind: ClientKind::McpShim,
             tty: false,
             endpoint: Some(endpoint),
+            capabilities: BTreeSet::new(),
         }
+    }
+
+    /// `true` iff the caller negotiated capability `cap` during `daemon.hello`.
+    #[must_use]
+    pub fn has_capability(&self, cap: &str) -> bool {
+        self.capabilities.contains(cap)
     }
 
     /// Human surfaces, or an interactive (TTY) CLI.
@@ -315,6 +335,24 @@ pub struct InboxEntry {
     /// Local-pair grant ID used to compute `PeerRouteKey` for same-PC isolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_route_grant: Option<GrantId>,
+    /// Target shared session ID for rebuilding inbound `st.tickets` across daemon restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SharedSessionId>,
+    /// Wire sequence number for rebuilding inbound `st.tickets` across daemon restarts.
+    #[serde(default)]
+    pub seq: u32,
+}
+
+/// Live connected `agentchat-mcp` process tracked for kernel-attested staleness reporting
+/// (Invariant U7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectedShimRecord {
+    pub peer_pid: Option<Pid>,
+    pub endpoint: Option<EndpointId>,
+    pub harness: Option<String>,
+    pub client_build: Option<ClientBuildInfo>,
+    pub started_at_ms: Option<u64>,
+    pub exe_path: Option<String>,
 }
 
 /// Time- and turn-bounded lease after an owner approves a live turn on a tainted request.
@@ -507,6 +545,8 @@ pub struct State {
     pub local_pairs: BTreeMap<GrantId, LocalPair>,
     /// Active two-`TaskId` loopback bridges keyed by receiver inbound `TaskId`.
     pub local_task_bridges: BTreeMap<TaskId, LocalTaskBridge>,
+    /// Live connected MCP shim connections keyed by `ConnId` (kernel-attested staleness).
+    pub connected_shims: BTreeMap<ConnId, ConnectedShimRecord>,
 }
 
 /// Shared engine internals (all ports are injected; zero concrete adapters, Law L4).
@@ -523,6 +563,7 @@ pub struct Inner {
     pub identity: LocalIdentity,
     pub scanner: Scanner,
     pub ids: IdGen,
+    pub boot_id: String,
     pub state: Mutex<State>,
     pub secrets_lock: AsyncMutex<()>,
     pub pair_lock: AsyncMutex<()>,
@@ -531,6 +572,9 @@ pub struct Inner {
     pub progress: Notify,
     pub tasks: TaskTracker,
     pub shutdown: CancellationToken,
+    pub daemon_shutdown: Mutex<Option<CancellationToken>>,
+    pub restarting: AtomicBool,
+    pub restarting_tx: broadcast::Sender<Option<String>>,
     pub local_loopback_tx: mpsc::UnboundedSender<LoopbackEnvelope>,
     pub local_loopback_rx: Mutex<Option<mpsc::UnboundedReceiver<LoopbackEnvelope>>>,
 }
@@ -586,6 +630,8 @@ impl Engine {
             ..State::default()
         };
         let (local_loopback_tx, local_loopback_rx) = mpsc::unbounded_channel();
+        let (restarting_tx, _) = broadcast::channel(16);
+        let boot_id = format!("boot_{}", crate::rng::to_hex(&ids.bytes32()[..8]));
         Self {
             inner: Arc::new(Inner {
                 platform: parts.platform,
@@ -599,6 +645,7 @@ impl Engine {
                 identity,
                 scanner,
                 ids,
+                boot_id,
                 state: Mutex::new(state),
                 secrets_lock: AsyncMutex::new(()),
                 pair_lock: AsyncMutex::new(()),
@@ -607,6 +654,9 @@ impl Engine {
                 progress: Notify::new(),
                 tasks: TaskTracker::new(),
                 shutdown: CancellationToken::new(),
+                daemon_shutdown: Mutex::new(None),
+                restarting: AtomicBool::new(false),
+                restarting_tx,
                 local_loopback_tx,
                 local_loopback_rx: Mutex::new(Some(local_loopback_rx)),
                 cfg,
@@ -807,6 +857,230 @@ impl Engine {
             .collect()
     }
 
+    /// Unique identifier for this daemon process boot (changes on every restart).
+    #[must_use]
+    pub fn boot_id(&self) -> &str {
+        &self.inner.boot_id
+    }
+
+    /// Registers the outer supervisor shutdown token so `daemon.shutdown` can cleanly exit `Daemon::run`.
+    pub fn set_daemon_shutdown(&self, token: CancellationToken) {
+        *self
+            .inner
+            .daemon_shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(token);
+    }
+
+    /// `true` once `daemon.shutdown` has entered its pre-shutdown drain window.
+    #[must_use]
+    pub fn is_restarting(&self) -> bool {
+        self.inner.restarting.load(Ordering::Acquire)
+    }
+
+    /// Subscribes to `daemon.restarting` broadcast events for live IPC connections.
+    #[must_use]
+    pub fn subscribe_restarting(&self) -> broadcast::Receiver<Option<String>> {
+        self.inner.restarting_tx.subscribe()
+    }
+
+    /// Tracks one connected `agentchat-mcp` shim for `daemon.status` staleness reporting.
+    pub fn register_connected_shim(&self, conn_id: ConnId, rec: ConnectedShimRecord) {
+        self.state().connected_shims.insert(conn_id, rec);
+    }
+
+    /// Removes a disconnected `agentchat-mcp` shim from the live inventory.
+    pub fn unregister_connected_shim(&self, conn_id: ConnId) {
+        self.state().connected_shims.remove(&conn_id);
+    }
+
+    fn installed_at_ms_from_receipt(&self) -> Option<u64> {
+        let receipt_path = self.inner.platform.paths.state_dir().join("install.json");
+        let raw = std::fs::read_to_string(receipt_path).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        val.get("installed_at_ms")
+            .and_then(serde_json::Value::as_u64)
+    }
+
+    /// Classifies whether a connected shim is stale and what restart level applies (Invariant U7).
+    #[must_use]
+    pub fn shim_restart_classification(
+        &self,
+        client_build: Option<&ClientBuildInfo>,
+        started_at_ms: Option<u64>,
+        exe_path: Option<&str>,
+    ) -> (bool, ShimRestartLevel, Option<String>) {
+        let installed_at_ms = self.installed_at_ms_from_receipt();
+        let release_differs = client_build.is_some_and(|b| {
+            !b.release.is_empty() && b.release != agentchat_brand::RELEASE_VERSION
+        });
+        let started_before_install = matches!(
+            (started_at_ms, installed_at_ms),
+            (Some(started), Some(installed)) if started > 0 && started < installed
+        );
+        let exe_deleted_or_old = exe_path.is_some_and(|p| {
+            p.contains("(deleted)") || p.contains(".agentchat-old") || p.ends_with(".old")
+        });
+        let stale = release_differs || started_before_install || exe_deleted_or_old;
+
+        let epoch = client_build.map_or(0, |b| b.shim_epoch);
+        #[allow(
+            clippy::absurd_extreme_comparisons,
+            reason = "MIN_REQUIRED_SHIM_EPOCH starts at 0 and may increase in future releases"
+        )]
+        let (level, reason) = if epoch < agentchat_brand::MIN_REQUIRED_SHIM_EPOCH {
+            (
+                ShimRestartLevel::Required,
+                Some(format!(
+                    "MCP session shim epoch {epoch} is below required epoch {}",
+                    agentchat_brand::MIN_REQUIRED_SHIM_EPOCH
+                )),
+            )
+        } else if epoch < agentchat_brand::MIN_RECOMMENDED_SHIM_EPOCH {
+            (
+                ShimRestartLevel::Recommended,
+                Some(
+                    "Restart this agent session's MCP server to enable live guidance refresh."
+                        .to_string(),
+                ),
+            )
+        } else {
+            (ShimRestartLevel::None, None)
+        };
+        (stale, level, reason)
+    }
+
+    /// Builds `DaemonBuildInfo` returned in `HelloResult.daemon_build`.
+    #[must_use]
+    pub fn daemon_build_info(
+        &self,
+        client_build: Option<&ClientBuildInfo>,
+        started_at_ms: Option<u64>,
+        exe_path: Option<&str>,
+    ) -> DaemonBuildInfo {
+        let (_stale, restart_level, restart_reason) =
+            self.shim_restart_classification(client_build, started_at_ms, exe_path);
+        DaemonBuildInfo {
+            release: agentchat_brand::RELEASE_VERSION.to_string(),
+            boot_id: self.inner.boot_id.clone(),
+            shim_epoch: agentchat_brand::SHIM_EPOCH,
+            min_recommended_shim_epoch: agentchat_brand::MIN_RECOMMENDED_SHIM_EPOCH,
+            min_required_shim_epoch: agentchat_brand::MIN_REQUIRED_SHIM_EPOCH,
+            guidance_rev: agentchat_policy::guidance::guidance_rev(),
+            restart_level,
+            restart_reason,
+        }
+    }
+
+    /// Builds the Ring-0 static const-only `GuidanceBundle` for `mcp.guidance`.
+    #[must_use]
+    pub fn guidance_bundle(&self) -> GuidanceBundle {
+        GuidanceBundle {
+            daemon_version: agentchat_brand::RELEASE_VERSION.to_string(),
+            guidance_rev: agentchat_policy::guidance::guidance_rev(),
+            reply_guidance: agentchat_policy::guidance::REPLY_GUIDANCE.to_string(),
+            listen_hint: agentchat_policy::guidance::LISTEN_HINT.to_string(),
+            preamble_own_open: agentchat_policy::guidance::PREAMBLE_OWN_OPEN.to_string(),
+            preamble_own_closed: agentchat_policy::guidance::PREAMBLE_OWN_CLOSED.to_string(),
+            preamble_peer_open: agentchat_policy::guidance::PREAMBLE_PEER_OPEN.to_string(),
+            preamble_peer_closed: agentchat_policy::guidance::PREAMBLE_PEER_CLOSED.to_string(),
+            tool_descriptions: agentchat_policy::guidance::tool_descriptions(),
+        }
+    }
+
+    /// `daemon.prepare_restart`: reports whether active confined live turns are currently running.
+    #[must_use]
+    pub fn prepare_restart(&self) -> PrepareRestartResult {
+        let st = self.state();
+        let active_confined_turns = u32::try_from(
+            st.turns
+                .values()
+                .filter(|t| t.phase == ConfinePhase::Answering)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        let pending_holds =
+            u32::try_from(st.holds.len().saturating_add(st.action_holds.len())).unwrap_or(u32::MAX);
+        let active_waits =
+            u32::try_from(st.active_endpoint_waiters.values().sum::<usize>()).unwrap_or(u32::MAX);
+        let ready = active_confined_turns == 0;
+        let detail = (!ready).then(|| {
+            format!("{active_confined_turns} active confined live turn(s) currently answering")
+        });
+        PrepareRestartResult {
+            ready,
+            active_confined_turns,
+            pending_holds,
+            active_waits,
+            detail,
+        }
+    }
+
+    /// `daemon.shutdown`: drains in-flight `ask(wait_s)` calls to `Submitted`, broadcasts
+    /// `daemon.restarting` to live IPC connections, and schedules clean daemon shutdown after
+    /// `drain_ms` (default `PRE_SHUTDOWN_DRAIN_MS` = 500 ms).
+    #[must_use]
+    pub fn request_daemon_shutdown(&self, params: DaemonShutdownParams) -> DaemonShutdownResult {
+        let drain_ms = params
+            .drain_ms
+            .unwrap_or(crate::PRE_SHUTDOWN_DRAIN_MS)
+            .min(crate::MAX_SHUTDOWN_DRAIN_MS);
+        let already = self.inner.restarting.swap(true, Ordering::AcqRel);
+        // Wake in-flight `ask(wait_s)` waiters immediately so they return `Submitted`.
+        self.bump();
+        let _ = self.inner.restarting_tx.send(params.reason);
+        if !already && tokio::runtime::Handle::try_current().is_ok() {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                if drain_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(u64::from(drain_ms))).await;
+                }
+                let outer = engine
+                    .inner
+                    .daemon_shutdown
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(tok) = outer {
+                    tok.cancel();
+                }
+                engine.shutdown();
+            });
+        }
+        DaemonShutdownResult {
+            accepted: true,
+            draining_ms: drain_ms,
+        }
+    }
+
+    /// Mirrors the normalized server URL to `<state_dir>/server_url` (`0600`) so offline CLI
+    /// commands (such as `agentchat update` while `agentchatd` is stopped) never fall back to
+    /// public cloud for self-hosted enrollments.
+    pub(crate) fn write_server_url_mirror(&self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path = self.inner.platform.paths.state_dir().join(SERVER_URL_FILE);
+        let content = format!("{trimmed}\n");
+        if let Some(writer) = &self.inner.cfg.write_private_file {
+            if let Err(err) = writer(&path, content.as_bytes()) {
+                tracing::warn!(target: "agentchat::setup", %err, "could not write state_dir/server_url mirror");
+            }
+        } else {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, content.as_bytes());
+        }
+    }
+
+    /// Removes `<state_dir>/server_url` on `setup.sign_out`.
+    pub(crate) fn remove_server_url_mirror(&self) {
+        let path = self.inner.platform.paths.state_dir().join(SERVER_URL_FILE);
+        let _ = std::fs::remove_file(path);
+    }
+
     /// `daemon.status` payload.
     pub async fn status(&self) -> DaemonStatusResult {
         let sessions = self
@@ -816,20 +1090,49 @@ impl Engine {
             .await
             .unwrap_or_default();
         let link_online = self.inner.link.is_connected().await;
-        let st = self.state();
-        let connected = match st.connection {
-            Some(ConnectionState::Disconnected) => false,
-            Some(_) => true,
-            None => link_online,
+        let (connected, server_url, pending_holds, paused, shim_records) = {
+            let st = self.state();
+            let connected = match st.connection {
+                Some(ConnectionState::Disconnected) => false,
+                Some(_) => true,
+                None => link_online,
+            };
+            (
+                connected,
+                st.server_url.clone(),
+                u32::try_from(st.holds.len()).unwrap_or(u32::MAX),
+                st.paused,
+                st.connected_shims.values().cloned().collect::<Vec<_>>(),
+            )
         };
+        let connected_shims = shim_records
+            .into_iter()
+            .map(|rec| {
+                let (stale, restart_level, _) = self.shim_restart_classification(
+                    rec.client_build.as_ref(),
+                    rec.started_at_ms,
+                    rec.exe_path.as_deref(),
+                );
+                ConnectedShimSummary {
+                    harness: rec.harness,
+                    release: rec.client_build.as_ref().map(|b| b.release.clone()),
+                    shim_epoch: rec.client_build.as_ref().map_or(0, |b| b.shim_epoch),
+                    stale,
+                    restart_level,
+                }
+            })
+            .collect();
         DaemonStatusResult {
             running: !self.inner.shutdown.is_cancelled(),
             connected,
-            server_url: st.server_url.clone(),
+            server_url,
             active_sessions: u32::try_from(sessions.iter().filter(|s| !s.stopped).count())
                 .unwrap_or(u32::MAX),
-            pending_holds: u32::try_from(st.holds.len()).unwrap_or(u32::MAX),
-            paused: st.paused,
+            pending_holds,
+            paused,
+            daemon_version: Some(agentchat_brand::RELEASE_VERSION.to_string()),
+            boot_id: Some(self.inner.boot_id.clone()),
+            connected_shims,
         }
     }
 
@@ -1445,8 +1748,41 @@ impl Engine {
         else {
             return;
         };
-        let mut st = self.state();
+        let mut hydrated = Vec::with_capacity(loaded.len());
         for (task, rec) in loaded {
+            let (state, reason, reply_text) = self
+                .inner
+                .store
+                .task_get(&task)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or((TaskState::Submitted, None, None));
+            hydrated.push((task, rec, state, reason, reply_text));
+        }
+        let mut st = self.state();
+        for (task, rec, state, reason, reply_text) in hydrated {
+            st.tickets.entry(task.clone()).or_insert_with(|| Ticket {
+                task: task.clone(),
+                thread: rec.thread.clone(),
+                direction: Direction::Outbound,
+                peer: rec.peer.clone(),
+                grant: rec.grant.clone(),
+                session: rec.session.clone(),
+                endpoint: rec.endpoint.clone(),
+                intent: rec.intent,
+                state,
+                reason,
+                reply_text,
+                provenance: None,
+                reply_source: PeerOrigin::Peer,
+                reply_from: None,
+                origin_evidence: None,
+                seq: 0,
+                created_at: rec.created_at,
+                waiting: 0,
+                live_approved: false,
+            });
             st.outbound_tickets.insert(task, rec);
         }
     }
@@ -1474,7 +1810,68 @@ impl Engine {
         else {
             return;
         };
+        let mut rebuilt_inbound: Vec<Ticket> = Vec::new();
+        for entry in &loaded {
+            let is_inbound_request = entry.live_capability.is_some()
+                || entry.item.item_kind == Some(InboxItemKind::Request);
+            if !is_inbound_request {
+                continue;
+            }
+            let (Some(peer), Some(grant)) = (entry.peer.clone(), entry.peer_route_grant.clone())
+            else {
+                continue;
+            };
+            let stored = self
+                .inner
+                .store
+                .task_get(&entry.item.ticket)
+                .await
+                .ok()
+                .flatten();
+            let (state, reason) = match stored {
+                Some((s, r, _)) => (s, r),
+                None => (TaskState::Submitted, None),
+            };
+            let session = match entry.session.clone() {
+                Some(s) => Some(s),
+                None => self
+                    .inner
+                    .store
+                    .grant(&grant)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|g| g.session),
+            };
+            let ticket = Ticket {
+                task: entry.item.ticket.clone(),
+                thread: entry.item.thread.clone(),
+                direction: Direction::Inbound,
+                peer,
+                grant,
+                session,
+                endpoint: entry.endpoint.clone(),
+                intent: entry.item.intent,
+                state,
+                reason,
+                reply_text: None,
+                provenance: None,
+                reply_source: PeerOrigin::Peer,
+                reply_from: None,
+                origin_evidence: entry.origin_evidence.clone(),
+                seq: entry.seq,
+                created_at: entry.item.received_at,
+                waiting: 0,
+                live_approved: true,
+            };
+            if ticket.is_open() {
+                rebuilt_inbound.push(ticket);
+            }
+        }
         let mut st = self.state();
+        for ticket in rebuilt_inbound {
+            st.tickets.entry(ticket.task.clone()).or_insert(ticket);
+        }
         for mut entry in loaded {
             entry.lease = None;
             st.inbox.push(entry);

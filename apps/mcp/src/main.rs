@@ -7,6 +7,7 @@
 //! `--claude-channel`.
 
 mod daemon;
+mod fallback_copy;
 mod profile;
 mod tools;
 mod wake;
@@ -55,7 +56,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if opts.show_version {
-        println!("agentchat-mcp {}", env!("CARGO_PKG_VERSION"));
+        println!(
+            "{} {}",
+            Brand::CURRENT.bin_mcp,
+            agentchat_brand::RELEASE_VERSION
+        );
         return ExitCode::SUCCESS;
     }
     if opts.list_tools {

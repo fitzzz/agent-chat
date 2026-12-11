@@ -142,6 +142,7 @@ async fn session(
                     ipc_version: IPC_VERSION,
                     view_contract: VIEW_CONTRACT_VERSION,
                     bound_endpoint: None,
+                    daemon_build: None,
                 })
                 .ok(),
                 None,
@@ -154,6 +155,9 @@ async fn session(
                     active_sessions: 3,
                     pending_holds: 2,
                     paused: false,
+                    daemon_version: Some(agentchat_brand::RELEASE_VERSION.to_string()),
+                    boot_id: Some("boot_fixtures".to_string()),
+                    connected_shims: Vec::new(),
                 })
                 .ok(),
                 None,

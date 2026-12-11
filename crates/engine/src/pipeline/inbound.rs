@@ -1310,6 +1310,8 @@ impl Engine {
                 session_closed_title: None,
                 origin_evidence: Some(evidence),
                 peer_route_grant: Some(d.grant.clone()),
+                session: Some(session.id.clone()),
+                seq: d.body.seq,
             });
         }
         self.persist_inbox().await;
@@ -1404,6 +1406,8 @@ impl Engine {
             session_closed_title: None,
             origin_evidence: Some(evidence),
             peer_route_grant: Some(d.grant.clone()),
+            session: None,
+            seq: 0,
         });
         self.persist_inbox().await;
         let mut delivered_live = false;
@@ -1535,6 +1539,8 @@ impl Engine {
                 session_closed_title: None,
                 origin_evidence: None,
                 peer_route_grant: None,
+                session: None,
+                seq: 0,
             });
             self.persist_inbox().await;
             self.bump();
@@ -1589,6 +1595,8 @@ impl Engine {
             session_closed_title: None,
             origin_evidence: Some(evidence),
             peer_route_grant: Some(d.grant.clone()),
+            session: None,
+            seq: 0,
         });
         self.persist_inbox().await;
         let note = build_quiet_note(

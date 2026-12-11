@@ -1,0 +1,98 @@
+{
+  "$defs": {
+    "DaemonBuildInfo": {
+      "description": "Daemon build, boot identity, epoch policy, and guidance digest returned in `daemon.hello`\n(ICR SELF-UPDATE-001).",
+      "properties": {
+        "boot_id": {
+          "type": "string"
+        },
+        "guidance_rev": {
+          "type": "string"
+        },
+        "min_recommended_shim_epoch": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_required_shim_epoch": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "release": {
+          "type": "string"
+        },
+        "restart_level": {
+          "$ref": "#/$defs/ShimRestartLevel",
+          "default": "none"
+        },
+        "restart_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shim_epoch": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "release",
+        "boot_id",
+        "shim_epoch",
+        "min_recommended_shim_epoch",
+        "min_required_shim_epoch",
+        "guidance_rev"
+      ],
+      "type": "object"
+    },
+    "ShimRestartLevel": {
+      "description": "Mechanical restart urgency for a connected MCP shim session (ICR SELF-UPDATE-001).\nUnknown future variants deserialize cleanly to [`ShimRestartLevel::None`].",
+      "enum": [
+        "none",
+        "recommended",
+        "required"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "bound_endpoint": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "daemon_build": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DaemonBuildInfo"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ipc_version": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "view_contract": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "ipc_version",
+    "view_contract"
+  ],
+  "title": "HelloResult",
+  "type": "object"
+}
