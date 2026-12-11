@@ -389,3 +389,12 @@ pub async fn create(
         .await?
         .ok_or_else(|| laravel::abort_with(500, "inserted user vanished"))
 }
+
+/// Replaces a participant's password with a freshly hashed value.
+pub async fn set_password(user_id: i64, password: &str) -> laravel::Result<()> {
+    let hashed = hash::make(password).await?;
+    db::query!("UPDATE users SET password = {hashed} WHERE id = {user_id}")
+        .update()
+        .await?;
+    Ok(())
+}

@@ -40,6 +40,7 @@ pub fn routes(route: &mut Router) {
         route.get("/install", dashboard::install_page);
         route.get("/settings", dashboard::settings_page);
         route.post("/settings", dashboard::update_settings);
+        route.post("/settings/password", dashboard::update_password);
         route.post(
             "/settings/action-policy",
             dashboard::update_account_action_policy,

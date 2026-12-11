@@ -980,3 +980,53 @@ pub async fn update_settings(
     .await?;
     Ok(Redirect::back().with("status", "Settings saved."))
 }
+
+#[laravel::input]
+#[validate(authenticated)]
+#[derive(Debug)]
+pub struct UpdatePasswordForm {
+    #[validate(required)]
+    pub current_password: Password,
+    #[validate(required)]
+    pub new_password: Password,
+    #[validate(required)]
+    pub new_password_confirmation: Password,
+}
+
+/// `POST /settings/password`: verifies current password and updates the signed-in user's password.
+pub async fn update_password(
+    Authenticated(user): Authenticated<UserRow>,
+    Valid(form): Valid<UpdatePasswordForm>,
+) -> laravel::Result<Redirect> {
+    let limit = Limit::per_minute(LOGIN_ATTEMPTS_PER_MINUTE_PER_ACCOUNT);
+    let key = format!("password-change:user:{}", user.id);
+    rate_limit::check(&key, limit).await??;
+
+    if !laravel::hash::check(form.current_password.as_str(), user.password.as_str()).await {
+        rate_limit::hit(&key, limit).await?;
+        laravel::validation::invalid!(
+            current_password => "Current password is incorrect."
+        );
+    }
+
+    let password_len = form.new_password.as_str().chars().count();
+    if password_len < MIN_PASSWORD_LEN {
+        laravel::validation::invalid!(
+            new_password => "Password must be at least 12 characters."
+        );
+    }
+    if password_len > MAX_PASSWORD_LEN {
+        laravel::validation::invalid!(
+            new_password => "Password must be 128 characters or fewer."
+        );
+    }
+    if form.new_password.as_str() != form.new_password_confirmation.as_str() {
+        laravel::validation::invalid!(
+            new_password_confirmation => "Passwords do not match."
+        );
+    }
+
+    users::set_password(user.id, form.new_password.as_str()).await?;
+    rate_limit::clear(&key).await?;
+    Ok(Redirect::back().with("status", "Password updated."))
+}

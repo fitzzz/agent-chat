@@ -1,5 +1,5 @@
-import { Link, router } from '@inertiajs/react';
-import { useEffect, useState } from 'react';
+import { Link, router, useForm } from '@inertiajs/react';
+import { type FormEvent, useEffect, useState } from 'react';
 import { Layout } from '../components/Layout';
 import { CheckIcon, ChevronRightIcon } from '../components/Icons';
 import { MODE_DESCRIPTIONS, MODE_LABELS, MODE_ORDER, RECOMMENDED_MODE } from '../shared';
@@ -54,6 +54,18 @@ function ToggleControl({
 
 export default function Settings(props: SettingsPage) {
   const [copiedServer, setCopiedServer] = useState(false);
+  const passwordForm = useForm({
+    current_password: '',
+    new_password: '',
+    new_password_confirmation: '',
+  });
+  const submitPassword = (event: FormEvent) => {
+    event.preventDefault();
+    passwordForm.post('/settings/password', {
+      preserveScroll: true,
+      onSuccess: () => passwordForm.reset(),
+    });
+  };
   const [defaultMode, setDefaultMode] = useState<AnsweringMode>(props.default_answering_mode);
   const [prefs, setPrefs] = useState<LocalPrefs>({
     notifications: props.notifications_enabled ?? true,
@@ -272,6 +284,67 @@ export default function Settings(props: SettingsPage) {
             />
           </div>
         </div>
+      </section>
+
+      {/* 5. Account password */}
+      <section className="settings-band" aria-labelledby="heading-password">
+        <div className="settings-band-head">
+          <h2 id="heading-password" className="settings-band-title">
+            Password
+          </h2>
+          <p className="settings-band-desc">
+            Update the password you use to sign in and link computers.
+          </p>
+        </div>
+
+        <form className="settings-band-body" onSubmit={submitPassword}>
+          <label className="field-label">
+            <span>Current password</span>
+            <input
+              className="text-input"
+              type="password"
+              value={passwordForm.data.current_password}
+              onChange={(e) => passwordForm.setData('current_password', e.target.value)}
+              autoComplete="current-password"
+            />
+          </label>
+          {passwordForm.errors.current_password && (
+            <p className="error-text">{passwordForm.errors.current_password}</p>
+          )}
+          <label className="field-label">
+            <span>New password (12+ characters)</span>
+            <input
+              className="text-input"
+              type="password"
+              value={passwordForm.data.new_password}
+              onChange={(e) => passwordForm.setData('new_password', e.target.value)}
+              autoComplete="new-password"
+            />
+          </label>
+          {passwordForm.errors.new_password && (
+            <p className="error-text">{passwordForm.errors.new_password}</p>
+          )}
+          <label className="field-label">
+            <span>Confirm new password</span>
+            <input
+              className="text-input"
+              type="password"
+              value={passwordForm.data.new_password_confirmation}
+              onChange={(e) =>
+                passwordForm.setData('new_password_confirmation', e.target.value)
+              }
+              autoComplete="new-password"
+            />
+          </label>
+          {passwordForm.errors.new_password_confirmation && (
+            <p className="error-text">{passwordForm.errors.new_password_confirmation}</p>
+          )}
+          <div>
+            <button type="submit" className="btn" disabled={passwordForm.processing}>
+              Update password
+            </button>
+          </div>
+        </form>
       </section>
     </Layout>
   );

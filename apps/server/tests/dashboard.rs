@@ -443,3 +443,49 @@ async fn settings_page_persists_changes_across_reloads(app: Application) {
         .equals("tray_count_enabled", true)
         .equals("start_at_login", false);
 }
+
+#[laravel::test]
+async fn settings_password_change_verifies_current_and_updates(app: Application) {
+    let alice = user("alice-pw").await;
+
+    // Wrong current password is rejected with a validation error.
+    app.post("/settings/password")
+        .acting_as(&alice)
+        .from("/settings")
+        .json(json!({
+            "current_password": "wrong-password-1234",
+            "new_password": "new-secure-password-1234",
+            "new_password_confirmation": "new-secure-password-1234",
+        }))
+        .await
+        .assert_unprocessable();
+
+    // Short new password is rejected.
+    app.post("/settings/password")
+        .acting_as(&alice)
+        .from("/settings")
+        .json(json!({
+            "current_password": support::PASSWORD,
+            "new_password": "short",
+            "new_password_confirmation": "short",
+        }))
+        .await
+        .assert_unprocessable();
+
+    // Valid current password + valid confirmation updates the hash.
+    app.post("/settings/password")
+        .acting_as(&alice)
+        .from("/settings")
+        .json(json!({
+            "current_password": support::PASSWORD,
+            "new_password": "brand-new-passphrase-2026",
+            "new_password_confirmation": "brand-new-passphrase-2026",
+        }))
+        .await
+        .assert_redirect();
+
+    // Old password no longer verifies; new password verifies.
+    let reloaded = app::store::users::find(alice.id).await.unwrap().unwrap();
+    assert!(!laravel::hash::check(support::PASSWORD, reloaded.password.as_str()).await);
+    assert!(laravel::hash::check("brand-new-passphrase-2026", reloaded.password.as_str()).await);
+}
