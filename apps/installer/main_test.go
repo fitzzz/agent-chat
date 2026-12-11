@@ -110,7 +110,7 @@ func TestShellSummariesFitEightyColumnsWithNoDashes(t *testing.T) {
 	if got := ansi.Strip(shellRow(th, "✓", "System", "Linux x86_64")); got != "  ✓ System     Linux x86_64" {
 		t.Fatalf("grid row: %q", got)
 	}
-	if got := ansi.Strip(brandLine(th)); got != "  ◖◗ Agent Chat" {
+	if got := ansi.Strip(brandLine(th)); got != "  🤖 Agent Chat" {
 		t.Fatalf("brand line: %q", got)
 	}
 }

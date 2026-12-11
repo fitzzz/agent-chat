@@ -104,8 +104,7 @@ func shellRow(th theme, mark, label, value string) string {
 }
 
 func brandLine(th theme) string {
-	return "  " + lipgloss.NewStyle().Foreground(th.violet).Render("◖") +
-		lipgloss.NewStyle().Foreground(th.pink).Render("◗") + " " + th.strong.Render(brandName)
+	return "  🤖 " + th.strong.Render(brandName)
 }
 
 func usage() {

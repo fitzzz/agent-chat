@@ -121,7 +121,7 @@ fetch() {
   fi
 }
 
-printf '\n  %s◖%s◗%s %s%s%s\n\n' "$V" "$P" "$R" "$B" "$BRAND" "$R"
+printf '\n  🤖 %s%s%s\n\n' "$B" "$BRAND" "$R"
 pause 0.25
 
 # 1. Which system is this?

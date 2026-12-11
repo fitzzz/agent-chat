@@ -148,7 +148,7 @@ func TestInstallScriptFromALocalFolder(t *testing.T) {
 		t.Fatalf("install.sh failed: %v\n%s", err, out)
 	}
 	// The grid: brand line, then mark, ten-cell label, value.
-	for _, want := range []string{"  ◖◗ Agent Chat\n", "  ✓ System     ", "  ✓ Installer  ", "  · Local      ", "  → Next step  Run this in a terminal window to finish setup:", "agentchat-install\n"} {
+	for _, want := range []string{"  🤖 Agent Chat\n", "  ✓ System     ", "  ✓ Installer  ", "  · Local      ", "  → Next step  Run this in a terminal window to finish setup:", "agentchat-install\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output is missing %q:\n%s", want, out)
 		}
