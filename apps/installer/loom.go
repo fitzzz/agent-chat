@@ -86,7 +86,10 @@ type loomBurst struct {
 type loomBursts struct {
 	step, party, flare loomBurst
 	active             [loomN]bool    // the harnesses switched on (on Tools), the only ones that relay
+	conn               [loomN]uint8   // smooth connection progress per harness, 0..100
+	connReady          bool           // true when conn is populated from m.loomConn springs
 	wake               [loomN]float64 // when each was last switched on, for its wake-up pulse
+	sleep              [loomN]float64 // when each was last switched off, for its power-down pulse
 }
 
 // loomIDs are the CLI's ids for the nodes, in the same order.
@@ -103,6 +106,9 @@ type loomCell struct {
 	exact bool // col and bg are final colours (the rain, the black hole)
 	hasBg bool
 	bold  bool
+	dim   bool // faint/muted styling (dormant harnesses)
+	wide  bool // two-cell-wide glyph (the robot mark)
+	cont  bool // trailing half of a wide glyph, reserved so nothing overlaps it
 }
 
 // loomLayer accumulates braille dots over a band.
@@ -214,13 +220,15 @@ type loomFlight struct {
 }
 
 const (
-	loomStreams    = 4
+	loomStreams    = 7
 	loomTravel     = 1.25 // seconds a scheduled packet takes
 	loomRippleLife = 1.0  // seconds a landing ripple lasts
 )
 
 // loomFlights lists the packets at time t: the steady schedule plus bursts,
-// only ever between harnesses that are switched on.
+// only ever between harnesses that are switched on. Stream slots hash onto
+// fixed harness indices so toggling one harness never teleports unrelated
+// comets already in flight.
 func loomFlights(t, celebrate float64, b loomBursts, out []loomFlight) []loomFlight {
 	out = out[:0]
 	var on []int
@@ -232,21 +240,44 @@ func loomFlights(t, celebrate float64, b loomBursts, out []loomFlight) []loomFli
 	if len(on) < 2 {
 		return out // nobody to talk to
 	}
-	n := uint32(len(on))
 	rate := 1 + 0.9*celebrate
 	for s := 0; s < loomStreams; s++ {
-		period := (2.6 + 0.9*float64(s)) / rate
+		period := (2.4 + 0.65*float64(s)) / rate
 		travel := loomTravel / math.Sqrt(rate)
 		off := float64(s) * 0.77
 		slot := math.Floor((t + off) / period)
 		for k := slot - 1; k <= slot; k++ {
 			start := k*period - off
 			h := hash32(uint32(int64(k))*0x9e3779b9 ^ uint32(s+1)*0x85ebca6b)
-			fi := h % n
-			ti := (fi + 1 + (h>>8)%(n-1)) % n
-			f := loomFlight{from: on[fi], to: on[ti], p: (t - start) / travel, hue: float64((h>>16)&0xff) / 255}
+			fi := int(h % loomN)
+			ti := (fi + 1 + int((h>>8)%(loomN-1))) % loomN
+			if !b.active[fi] || !b.active[ti] {
+				continue
+			}
+			f := loomFlight{from: fi, to: ti, p: (t - start) / travel, hue: float64((h>>16)&0xff) / 255}
 			if f.p >= 1 {
 				f.age = (t - start - travel)
+			}
+			if f.p >= 0 && f.age < loomRippleLife {
+				out = append(out, f)
+			}
+		}
+	}
+	// When exactly two harnesses are active, keep a gentle direct link alive
+	// even if most fixed slots hash onto dormant harnesses.
+	if len(on) == 2 {
+		period := 3.2 / rate
+		travel := loomTravel / math.Sqrt(rate)
+		slot := math.Floor(t / period)
+		for k := slot - 1; k <= slot; k++ {
+			start := k * period
+			fi, ti := on[0], on[1]
+			if int64(k)&1 != 0 {
+				fi, ti = on[1], on[0]
+			}
+			f := loomFlight{from: fi, to: ti, p: (t - start) / travel, hue: float64(int64(k)&3) / 4}
+			if f.p >= 1 {
+				f.age = t - start - travel
 			}
 			if f.p >= 0 && f.age < loomRippleLife {
 				out = append(out, f)
@@ -265,6 +296,7 @@ func loomFlights(t, celebrate float64, b loomBursts, out []loomFlight) []loomFli
 			}
 		}
 	}
+	n := uint32(len(on))
 	if b.step.on {
 		src := int(uint32(b.step.src) % n)
 		var pairs [][2]int
@@ -321,19 +353,31 @@ func (l *loomLayer) field(w, h int, mo waveMoment, b loomBursts, th theme, fligh
 		l.dot(px, hy*float64(4*h), violet, 0.08+0.14*depth*tw)
 	}
 
-	// The mesh: each switched-on harness to the next switched-on one round
-	// the orbit, a soft glow beside a crisp line, and fainter to the one after.
-	var on []int
-	for i, a := range b.active {
-		if a {
-			on = append(on, i)
+	// Smooth per-harness connection progress (0 = dormant, 1 = fully linked).
+	var conn [loomN]float64
+	sumConn := 0.0
+	for i := 0; i < loomN; i++ {
+		if b.connReady {
+			conn[i] = float64(b.conn[i]) / 100.0
+		} else if b.active[i] {
+			conn[i] = 1
 		}
+		sumConn += conn[i]
 	}
+
+	// The mesh: continuous per-pair weights so strands extend out like
+	// tendrils when a harness connects, retract cleanly when it disconnects,
+	// and bypass arcs fade smoothly in or out with zero single-frame popping.
 	mesh := 0.34 + 0.2*mo.celebrate
-	arc := func(i, j int, ink float64, step int, glow bool) {
-		n := int(math.Hypot(g.nx[j]-g.nx[i], g.ny[j]-g.ny[i])) * 2
-		for k := 0; k <= n; k += step {
-			t := float64(k) / float64(max(1, n))
+	arcSeg := func(i, j int, t0, t1, ink float64, step int, glow bool, tipAt float64, tipCol rgb) {
+		if ink < 0.015 || t1 <= t0 {
+			return
+		}
+		n := max(1, int(math.Hypot(g.nx[j]-g.nx[i], g.ny[j]-g.ny[i]))*2)
+		k0 := max(0, int(math.Floor(t0*float64(n))))
+		k1 := min(n, int(math.Ceil(t1*float64(n))))
+		for k := k0; k <= k1; k += step {
+			t := float64(k) / float64(n)
 			x, y := g.curve(i, j, t)
 			c := violet.mix(orchid, 0.5+0.5*math.Sin(t*math.Pi*2+mo.t*0.8))
 			l.dot(x, y, c, ink)
@@ -345,16 +389,87 @@ func (l *loomLayer) field(w, h int, mo waveMoment, b loomBursts, th theme, fligh
 				}
 			}
 		}
-	}
-	if len(on) >= 2 {
-		for k := range on {
-			i, j := on[k], on[(k+1)%len(on)]
-			if len(on) == 2 && k == 1 {
-				break
+		if tipAt >= 0 && tipAt <= 1 {
+			tx, ty := g.curve(i, j, tipAt)
+			for _, d := range [][2]float64{{0, 0}, {1, 0}, {0, 1}, {-1, 0}, {0, -1}} {
+				l.dot(tx+d[0], ty+d[1], tipCol, math.Min(1, ink*1.9))
 			}
-			arc(i, j, mesh, 1, true)
-			if len(on) > 3 {
-				arc(i, on[(k+2)%len(on)], mesh*0.45, 4, false)
+		}
+	}
+	betweenFree := func(i, j int) float64 {
+		p := 1.0
+		for k := (i + 1) % loomN; k != j; k = (k + 1) % loomN {
+			p *= 1 - conn[k]
+		}
+		return p
+	}
+	for i := 0; i < loomN; i++ {
+		if conn[i] < 0.02 {
+			continue
+		}
+		for d := 1; d < loomN; d++ {
+			j := (i + d) % loomN
+			if conn[j] < 0.02 {
+				continue
+			}
+			bf := betweenFree(i, j)
+			if bf < 0.02 {
+				continue
+			}
+			// Avoid doubling a lone 2-node pair when both directions are unobstructed.
+			if j < i && bf > 0.98 && betweenFree(j, i) > 0.98 {
+				continue
+			}
+			ci, cj := conn[i], conn[j]
+			switch {
+			case ci >= 0.98 && cj >= 0.98:
+				arcSeg(i, j, 0, 1, mesh*bf, 1, true, -1, rgb{})
+			case ci < 0.98 && cj >= 0.98:
+				// Strand extends from j toward i on connect, or retracts away from i on disconnect.
+				reach := smooth(0, 1, ci)
+				tipCol := orchid.mix(pink, reach)
+				if b.active[i] {
+					tipCol = amber.mix(white, 0.35)
+				}
+				arcSeg(i, j, 1-reach, 1, mesh*bf*(0.35+0.65*reach), 1, true, 1-reach, tipCol)
+			case cj < 0.98 && ci >= 0.98:
+				reach := smooth(0, 1, cj)
+				tipCol := orchid.mix(pink, reach)
+				if b.active[j] {
+					tipCol = amber.mix(white, 0.35)
+				}
+				arcSeg(i, j, 0, reach, mesh*bf*(0.35+0.65*reach), 1, true, reach, tipCol)
+			default:
+				arcSeg(i, j, 0, 1, mesh*bf*ci*cj, 1, true, -1, rgb{})
+			}
+		}
+	}
+	if chordGate := smooth(3.0, 3.8, sumConn); chordGate > 0.02 {
+		for i := 0; i < loomN; i++ {
+			if conn[i] < 0.05 {
+				continue
+			}
+			for d := 2; d <= loomN-2; d++ {
+				j := (i + d) % loomN
+				if conn[j] < 0.05 {
+					continue
+				}
+				wChord := 0.0
+				for m := (i + 1) % loomN; m != j; m = (m + 1) % loomN {
+					if conn[m] < 0.02 {
+						continue
+					}
+					rest := 1.0
+					for k := (i + 1) % loomN; k != j; k = (k + 1) % loomN {
+						if k != m {
+							rest *= 1 - conn[k]
+						}
+					}
+					wChord += conn[i] * conn[m] * conn[j] * rest
+				}
+				if wChord > 0.03 {
+					arcSeg(i, j, 0, 1, mesh*0.45*wChord*chordGate, 4, false, -1, rgb{})
+				}
 			}
 		}
 	}
@@ -372,8 +487,12 @@ func (l *loomLayer) field(w, h int, mo waveMoment, b loomBursts, th theme, fligh
 	}
 	for _, f := range *flights {
 		hue := math.Mod(f.hue+0.08*mo.t*mo.celebrate, 1)
+		scale := math.Min(conn[f.from], conn[f.to])
+		if scale < 0.08 {
+			continue
+		}
 		if f.p < 1 {
-			pulse[f.from] = math.Max(pulse[f.from], 1-f.p*3)
+			pulse[f.from] = math.Max(pulse[f.from], (1-f.p*3)*scale)
 			for k := 0; k < 28; k++ {
 				tt := f.p - float64(k)*0.009
 				if tt < 0 {
@@ -385,26 +504,26 @@ func (l *loomLayer) field(w, h int, mo waveMoment, b loomBursts, th theme, fligh
 				if th.dark {
 					col = col.mix(white, 0.5*fade*fade*fade)
 				}
-				l.dot(x, y, col, math.Pow(fade, 1.1))
+				l.dot(x, y, col, math.Pow(fade, 1.1)*scale)
 				if k < 3 { // a bright head
 					for _, d := range [][2]float64{{1, 0}, {0, 1}, {1, 1}, {-1, 0}, {0, -1}} {
-						l.dot(x+d[0], y+d[1], col, 1-float64(k)*0.25)
+						l.dot(x+d[0], y+d[1], col, (1-float64(k)*0.25)*scale)
 					}
 				}
 			}
 			continue
 		}
 		a := f.age / loomRippleLife
-		pulse[f.to] = math.Max(pulse[f.to], 1-a)
+		pulse[f.to] = math.Max(pulse[f.to], (1-a)*scale)
 		c := tail(0.5 + 0.5*hue)
 		for k, lag := range [3]float64{0, 0.18, 0.36} {
 			if aa := a - lag; aa > 0 {
-				ring(g.nx[f.to], g.ny[f.to], 2+aa*14, 0.8*(1-aa)*(1-0.25*float64(k)), c)
+				ring(g.nx[f.to], g.ny[f.to], 2+aa*14, 0.8*(1-aa)*(1-0.25*float64(k))*scale, c)
 			}
 		}
 	}
 
-	// Wake-up pulses: a harness just switched on rings out once.
+	// Wake-up pulses: a harness just switched on rings outward in amber/pink.
 	for i := range b.wake {
 		if age := mo.t - b.wake[i]; b.active[i] && b.wake[i] != 0 && age >= 0 && age < 1.2 {
 			pulse[i] = math.Max(pulse[i], 1-age/1.2)
@@ -416,10 +535,27 @@ func (l *loomLayer) field(w, h int, mo waveMoment, b loomBursts, th theme, fligh
 		}
 	}
 
-	// A soft halo round every harness that is switched on.
-	for _, i := range on {
-		hr := 3.2 + 0.6*math.Sin(mo.t*2+float64(i)) + 2*pulse[i]
-		ring(g.nx[i], g.ny[i], hr, 0.22+0.4*pulse[i], tail(float64(i)/float64(loomN-1)))
+	// Power-down pulses: a harness just switched off pulls an inward ring as
+	// its strands retract.
+	for i := range b.sleep {
+		if age := mo.t - b.sleep[i]; !b.active[i] && b.sleep[i] != 0 && age >= 0 && age < 0.7 {
+			aa := age / 0.7
+			for k, lag := range [2]float64{0, 0.2} {
+				if u := aa - lag; u > 0 && u < 1 {
+					r := 16*(1-u) + 2
+					ring(g.nx[i], g.ny[i], r, 0.65*(1-u)*(1-0.3*float64(k)), orchid.mix(violet, u))
+				}
+			}
+		}
+	}
+
+	// A soft halo round every connected harness, scaling smoothly with conn[i].
+	for i := 0; i < loomN; i++ {
+		if conn[i] < 0.04 {
+			continue
+		}
+		hr := 2.6 + 0.8*conn[i] + 0.6*conn[i]*math.Sin(mo.t*2+float64(i)) + 2*pulse[i]
+		ring(g.nx[i], g.ny[i], hr, conn[i]*(0.22+0.4*pulse[i]), tail(float64(i)/float64(loomN-1)))
 	}
 
 	// Braille dots into cells.
@@ -429,46 +565,51 @@ func (l *loomLayer) field(w, h int, mo waveMoment, b loomBursts, th theme, fligh
 		}
 	}
 
-	// The harnesses: switched on, a bright dot and a crisp name that light up
-	// with traffic; switched off, a hollow ring and a faint name.
+	// The harnesses: each node wears the two-cell robot mark and its name,
+	// smoothly brightening on connect and dimming when dormant.
 	muted, text := toRGB(th.muted), toRGB(th.text)
 	for i, name := range loomHarnesses {
-		x, y := int(g.nx[i]/2), int(g.ny[i]/4)
-		x, y = max(0, min(w-1, x)), max(0, min(h-1, y))
+		x := max(0, min(w-2, int(math.Round(g.nx[i]/2))-1))
+		y := max(0, min(h-1, int(g.ny[i]/4)))
 		hue := tail(float64(i) / float64(loomN-1))
 		p := pulse[i]
-		put := func(x int, r rune, c rgb, ink float64) {
-			if x >= 0 && x < w {
-				l.cells[y*w+x] = loomCell{r: r, col: c, ink: float32(ink), node: int8(i)}
+		ci := conn[i]
+		dormant := ci < 0.5
+		put := func(cx int, r rune, c rgb, ink float64, dim bool) {
+			if cx >= 0 && cx < w {
+				l.cells[y*w+cx] = loomCell{r: r, col: c, ink: float32(ink), node: int8(i), dim: dim}
 			}
 		}
 		lbl := []rune(name)
-		lx := x + 2
+		lx := x + 3 // robot sits in [x, x+1], one clear gap at x+2
 		if g.nx[i] > g.cx {
 			lx = x - 1 - len(lbl)
 		}
 		lx = max(0, min(w-len(lbl), lx))
-		if lx <= x && x < lx+len(lbl) { // a narrow window: keep the dot clear
-			lx = x + 2
-		}
-		if b.active[i] {
-			dot := hue.mix(white, 0.35+0.5*p)
-			if !th.dark {
-				dot = hue
-			}
-			put(x, '●', dot, 0.8+0.2*p)
-			for k, r := range lbl {
-				put(lx+k, r, muted.mix(text, 0.55+0.45*p).mix(hue, 0.25*p), 0.8+0.2*p)
-			}
-		} else {
-			put(x, '○', muted, 0.4)
-			for k, r := range lbl {
-				put(lx+k, r, muted, 0.3)
+		if lx <= x+1 && x < lx+len(lbl) { // narrow window: keep the robot clear
+			if x+3+len(lbl) <= w {
+				lx = x + 3
+			} else if x-1-len(lbl) >= 0 {
+				lx = x - 1 - len(lbl)
 			}
 		}
-		// One clear cell around the label, so dots never touch the letters.
-		for _, cx := range []int{lx - 1, lx + len(lbl)} {
-			if cx >= 0 && cx < w && cx != x && l.cells[y*w+cx].node < 0 {
+		robotCol := muted.mix(hue.mix(white, 0.35+0.5*p), ci)
+		if !th.dark {
+			robotCol = muted.mix(hue, ci)
+		}
+		robotInk := 0.45 + (0.45+0.1*p)*ci
+		l.cells[y*w+x] = loomCell{r: '🤖', col: robotCol, ink: float32(robotInk), node: int8(i), dim: dormant, wide: true}
+		l.cells[y*w+x+1] = loomCell{r: ' ', col: robotCol, ink: 0, node: int8(i), cont: true}
+
+		litLabel := muted.mix(text, 0.55+0.45*p).mix(hue, 0.25*p)
+		labelCol := muted.mix(litLabel, ci)
+		labelInk := 0.34 + (0.46+0.2*p)*ci
+		for k, r := range lbl {
+			put(lx+k, r, labelCol, labelInk, dormant)
+		}
+		// One clear cell around the label and robot, so dots never touch them.
+		for _, cx := range []int{lx - 1, lx + len(lbl), x - 1, x + 2} {
+			if cx >= 0 && cx < w && cx != x && cx != x+1 && l.cells[y*w+cx].node < 0 {
 				l.cells[y*w+cx] = loomCell{r: ' ', node: int8(i)}
 			}
 		}

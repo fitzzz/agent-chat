@@ -614,20 +614,155 @@ func TestLoomFollowsTheToolsSwitches(t *testing.T) {
 	if m.selected["agy"] || m.bursts.active[agy] || traffic(agy) {
 		t.Fatal("switching Antigravity off should stop its traffic")
 	}
+	if m.bursts.sleep[agy] == 0 {
+		t.Fatal("switching Antigravity off should trigger a power-down pulse")
+	}
+	// Smooth disconnect: conn[agy] ramps down across frames instead of snapping to 0 in 1 frame.
+	frames(m, 6)
+	midOff := m.bursts.conn[agy]
+	if midOff == 0 || midOff == 100 {
+		t.Fatalf("expected smooth disconnect interpolation after 6 frames, got conn=%d", midOff)
+	}
+	frames(m, 90)
+	if m.bursts.conn[agy] != 0 {
+		t.Fatalf("expected conn[agy] to settle at 0 after disconnect, got %d", m.bursts.conn[agy])
+	}
 	_ = m.View()
-	hollow := 0
+	dormantRobots, activeRobots := 0, 0
 	for _, c := range m.bd.layer.cells {
-		if c.r == '○' {
-			hollow++
+		if c.r == '🤖' {
+			if c.dim {
+				dormantRobots++
+			} else {
+				activeRobots++
+			}
 		}
 	}
-	if hollow < 1 {
-		t.Fatal("dormant harnesses should be drawn as hollow rings")
+	if dormantRobots < 2 || activeRobots < 1 {
+		t.Fatalf("expected dimmed dormant 🤖 (>=2) and bright active 🤖 (>=1), got dormant=%d active=%d", dormantRobots, activeRobots)
 	}
-	frames(m, 20)
+	// Unrelated flights must stay on identical (from, to) pairs when toggling a harness.
+	beforePairs := map[[2]int]bool{}
+	var flOut []loomFlight
+	for _, fl := range loomFlights(m.wavePhase+1.5, 0, m.bursts, flOut) {
+		beforePairs[[2]int{fl.from, fl.to}] = true
+	}
 	press(m, "space") // and on again
 	if !m.bursts.active[agy] || m.bursts.wake[agy] == 0 {
 		t.Fatal("switching it on should wake it with a pulse")
+	}
+	for pair := range beforePairs {
+		found := false
+		for _, fl := range loomFlights(m.wavePhase+1.5, 0, m.bursts, flOut) {
+			if fl.from == pair[0] && fl.to == pair[1] {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("existing flight %v teleported when toggling Antigravity back on", pair)
+		}
+	}
+	frames(m, 6)
+	midOn := m.bursts.conn[agy]
+	if midOn == 0 || midOn == 100 {
+		t.Fatalf("expected smooth connect interpolation after 6 frames, got conn=%d", midOn)
+	}
+	frames(m, 90)
+	if m.bursts.conn[agy] != 100 {
+		t.Fatalf("expected conn[agy] to settle at 100 after connect, got %d", m.bursts.conn[agy])
+	}
+}
+
+// Double-width robot glyphs in the Loom orbit must consume both blank cells so
+// every row keeps exact terminal width and never shifts page borders.
+func TestSplicePreservesExactWidthWithDoubleWidthRobot(t *testing.T) {
+	line := "    │ box │    "
+	got := splice(line, func(x int, out []byte) ([]byte, int) {
+		if x == 1 {
+			return append(out, "🤖"...), 2
+		}
+		return out, 0
+	})
+	if ansi.StringWidth(got) != ansi.StringWidth(line) {
+		t.Fatalf("splice width drifted: want %d got %d (%q)", ansi.StringWidth(line), ansi.StringWidth(got), got)
+	}
+	if !strings.Contains(ansi.Strip(got), "🤖 │ box │") {
+		t.Fatalf("expected double-width robot to preserve border alignment, got %q", ansi.Strip(got))
+	}
+
+	for _, sz := range [][2]int{{80, 24}, {120, 38}, {148, 46}, {200, 60}} {
+		f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer })
+		m := newTestModel(t, f.be, sz[0], sz[1], options{backdrop: styleLoom})
+		press(m, "enter", "enter") // Tools
+		frames(m, 20)
+		content := m.View().Content
+		if !strings.Contains(content, "🤖") {
+			t.Fatalf("%dx%d: expected 🤖 robot markers in Loom orbit", sz[0], sz[1])
+		}
+		for y, row := range strings.Split(content, "\n") {
+			if w := ansi.StringWidth(row); w != sz[0] {
+				t.Fatalf("%dx%d row %d: width %d != %d: %q", sz[0], sz[1], y, w, sz[0], ansi.Strip(row))
+			}
+		}
+	}
+}
+
+// Transitioning from Apply (Loom) to Go Live (Matrix) freezes the outgoing
+// Loom's pre-transition clearing, glide, and calm traffic so the orbit never
+// expands or surges while dissolving into Matrix rain.
+func TestLoomFreezesOnApplyToGoLiveTransition(t *testing.T) {
+	m := newTestModel(t, newDemoBackend(), 148, 46, options{})
+	press(m, "enter", "enter", "enter", "enter", "enter") // Welcome -> Sign in -> done -> Tools -> Safety -> Apply
+	for i := 0; i < 300 && m.step != stepApply; i++ {
+		frames(m, 1)
+		if m.step == stepSignIn && m.signPhase == signDone {
+			press(m, "enter")
+		} else if m.step == stepTools || m.step == stepSafety {
+			press(m, "enter")
+		}
+	}
+	if m.step != stepApply {
+		t.Fatalf("expected stepApply, got %d", m.step)
+	}
+	// Render Apply once so lastAround records Apply's compact clearing.
+	frames(m, 10)
+	_ = m.View()
+	applyAround := m.lastAround
+	if applyAround.Empty() {
+		t.Fatal("expected Apply clearing to be recorded before Go Live transition")
+	}
+	_, moBefore := m.waveClock()
+	gBefore := loomLayout(m.width, m.height, moBefore, applyAround)
+
+	// Advance until Apply auto-advances to Go Live.
+	for i := 0; i < 400 && m.step != stepReady; i++ {
+		frames(m, 1)
+		_ = m.View()
+	}
+	if m.step != stepReady {
+		t.Fatal("expected Apply to auto-advance to Go Live")
+	}
+	if m.from != styleLoom || m.shown != styleMatrix || m.xfade >= 1 {
+		t.Fatalf("expected active Loom->Matrix dissolve, got from=%s shown=%s xfade=%v", m.from, m.shown, m.xfade)
+	}
+	if m.fromAround != applyAround {
+		t.Fatalf("expected outgoing Loom clearing to stay frozen at Apply %v, got %v", applyAround, m.fromAround)
+	}
+	if m.fromBursts.party.on {
+		t.Fatal("outgoing Loom must not play a party burst while dissolving into Matrix rain")
+	}
+	frames(m, 12)
+	_ = m.View()
+	if m.knock.Dx() <= applyAround.Dx() {
+		t.Fatalf("expected Go Live clearing (%v) to be wider than Apply (%v)", m.knock, applyAround)
+	}
+	_, moMid := m.waveClock()
+	moMid.glide = m.fromGlide
+	gMid := loomLayout(m.width, m.height, moMid, m.fromAround)
+	if gMid.rx != gBefore.rx || gMid.ry != gBefore.ry {
+		t.Fatalf("outgoing Loom orbit expanded during dissolve: before=(%.1f,%.1f) mid=(%.1f,%.1f)",
+			gBefore.rx, gBefore.ry, gMid.rx, gMid.ry)
 	}
 }
 

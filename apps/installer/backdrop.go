@@ -136,6 +136,8 @@ type paletteKey struct {
 const (
 	rowBg   = 1 << iota // the cell has a glow behind its glyph
 	rowBold             // the cell is bold (a rain head)
+	rowDim              // the cell is faint/dimmed (a dormant harness)
+	rowWide             // the glyph occupies two terminal columns
 )
 
 func waveReach(l backdropLevel, dark bool) float64 {
@@ -536,14 +538,14 @@ type picCell struct {
 // picture fits a style for this frame into b and returns how to read any
 // blank cell of it, already given way to the page (att is how much a cell
 // may show).
-func (m *model) picture(b *backdrop, style backdropStyle, tick int, mo waveMoment, bg rgb, geo singGeo,
+func (m *model) picture(b *backdrop, style backdropStyle, tick int, mo waveMoment, bursts loomBursts, bg rgb, geo singGeo,
 	around image.Rectangle, blank []bool, att func(style backdropStyle, x, y int) float64) func(x, y int) (picCell, bool) {
 	w, h := m.width, m.height
 	ambient := 1.0
 	if style == styleMatrix && m.style == styleAuto {
 		ambient = m.celebrate.pos // auto mode: the rain fades in on Go Live
 	}
-	b.fit(w, h, tick, mo, style, m.bursts, ambient, m.th, geo, around, bg, m.backdrop)
+	b.fit(w, h, tick, mo, style, bursts, ambient, m.th, geo, around, bg, m.backdrop)
 	b.palette(m.th, m.backdrop, bg)
 	reach := waveReach(m.backdrop, m.th.dark)
 
@@ -573,7 +575,9 @@ func (m *model) picture(b *backdrop, style backdropStyle, tick int, mo waveMomen
 		}
 		for i, c := range b.layer.cells {
 			if c.node >= 0 {
-				// A label is crisp or absent: only the hard margin hides it.
+				// A label (including both cells of its wide robot mark) is
+				// crisp or absent: only the hard margin or a non-blank page
+				// cell hides it.
 				a := 0.0
 				if blank[i] && att(style, i%w, i/w) > 0 {
 					a = 1
@@ -584,7 +588,7 @@ func (m *model) picture(b *backdrop, style backdropStyle, tick int, mo waveMomen
 	}
 	return func(x, y int) (picCell, bool) {
 		c := b.layer.cells[y*w+x]
-		if c.ink <= 0 || c.r == ' ' {
+		if c.ink <= 0 || c.r == ' ' || c.cont {
 			return picCell{}, false
 		}
 		a := att(style, x, y)
@@ -595,17 +599,25 @@ func (m *model) picture(b *backdrop, style backdropStyle, tick int, mo waveMomen
 		if v < 0.06 {
 			return picCell{}, false
 		}
+		var flags uint8
+		if c.dim {
+			flags |= rowDim
+		}
+		if c.wide {
+			flags |= rowWide
+		}
 		if c.exact {
-			pc := picCell{r: c.r, fg: bg.mix(c.col, a)}
+			pc := picCell{r: c.r, fg: bg.mix(c.col, a), flags: flags}
 			if c.hasBg {
-				pc.bk, pc.flags = bg.mix(c.bg, a), rowBg
+				pc.bk = bg.mix(c.bg, a)
+				pc.flags |= rowBg
 			}
 			if c.bold {
 				pc.flags |= rowBold
 			}
 			return pc, true
 		}
-		return picCell{r: c.r, fg: bg.mix(c.col, math.Min(1, (0.3+0.7*reach)*(0.22+0.78*v)))}, true
+		return picCell{r: c.r, fg: bg.mix(c.col, math.Min(1, (0.3+0.7*reach)*(0.22+0.78*v))), flags: flags}, true
 	}
 }
 
@@ -646,11 +658,29 @@ func (m *model) paintBackdrop(lines []string, knock image.Rectangle) []string {
 		return smooth(haloHard, soft, d)
 	}
 	geo, around := singPlace(w, h, 2, knock), knock.Sub(image.Pt(0, top))
-	cur := m.picture(bd, m.activeStyle(), tick, mo, bg, geo, around, bd.blank, att)
+	cur := m.picture(bd, m.activeStyle(), tick, mo, m.bursts, bg, geo, around, bd.blank, att)
+	if m.activeStyle() == styleLoom {
+		m.lastAround = around
+		m.lastGlide = mo.glide
+		m.lastCelebrate = mo.celebrate
+		m.lastBursts = m.bursts
+	}
 	var old func(x, y int) (picCell, bool)
 	ease := 1.0
 	if m.xfade < 1 && m.from != m.activeStyle() {
-		old = m.picture(&m.bdOld, m.from, tick, mo, bg, geo, around, bd.blank, att)
+		oldMo, oldAround, oldBursts := mo, around, m.bursts
+		if m.from == styleLoom {
+			// Keep the outgoing orbit calm at its pre-transition size and
+			// angle so Apply -> Go Live never expands or surges the Loom
+			// right as Matrix rain dissolves in.
+			if !m.fromAround.Empty() {
+				oldAround = m.fromAround
+			}
+			oldMo.glide = m.fromGlide
+			oldMo.celebrate = m.fromCelebrate
+			oldBursts = m.fromBursts
+		}
+		old = m.picture(&m.bdOld, m.from, tick, oldMo, oldBursts, bg, geo, oldAround, bd.blank, att)
 		ease = m.xfade * m.xfade * (3 - 2*m.xfade)
 	}
 
@@ -715,21 +745,37 @@ func (m *model) paintBackdrop(lines []string, knock image.Rectangle) []string {
 			if !ok || alpha < 0.08 {
 				continue
 			}
+			if c.flags&rowWide != 0 {
+				if x+1 >= w || !blank[x+1] || frameAt(x+1, y) != 0 || alpha < 0.35 {
+					continue
+				}
+				if alpha < 0.72 {
+					c.flags |= rowDim
+				}
+			}
 			if alpha < 1 {
 				c.fg, c.bk = bg.mix(c.fg, alpha), bg.mix(c.bk, alpha)
 			}
 			bd.rowR[x], bd.rowC[x], bd.rowB[x], bd.rowF[x], hit = c.r, c.fg, c.bk, c.flags, true
+			if c.flags&rowWide != 0 {
+				// Reserve the trailing column so nothing paints over the second half of the glyph.
+				bd.rowR[x+1], bd.rowF[x+1] = 0, 0
+				x++
+			}
 		}
 		if !hit {
 			continue
 		}
 		p := &bd.pen
-		lines[y] = splice(lines[y], func(x int, out []byte) ([]byte, bool) {
+		lines[y] = splice(lines[y], func(x int, out []byte) ([]byte, int) {
 			if x >= w || bd.rowR[x] == 0 {
-				return out, false
+				return out, 0
 			}
 			if bd.rowF[x]&rowBold != 0 {
 				out = append(out, "\x1b[1m"...)
+			}
+			if bd.rowF[x]&rowDim != 0 {
+				out = append(out, "\x1b[2m"...)
 			}
 			p.b, p.mode = out, 0
 			if bd.rowF[x]&rowBg != 0 {
@@ -738,25 +784,49 @@ func (m *model) paintBackdrop(lines []string, knock image.Rectangle) []string {
 				p.style(1, bd.rowC[x], rgb{})
 			}
 			p.b = utf8.AppendRune(p.b, bd.rowR[x])
-			return p.b, true
+			if bd.rowF[x]&rowWide != 0 {
+				return p.b, 2
+			}
+			return p.b, 1
 		})
 	}
 	return lines
 }
 
 // syncLoom keeps the loom's harnesses in step with the Tools switches: on,
-// they relay; off (or not on this PC), they sit dormant. A harness switched
-// on gets a wake-up pulse.
+// they relay; off (or not on this PC), they sit dormant. Toggling a harness
+// drives its Harmonica connection spring smoothly and emits an outward wake
+// pulse or inward power-down pulse.
 func (m *model) syncLoom() {
 	var mask [loomN]bool
 	for i, id := range loomIDs {
 		mask[i] = !m.clientsKnown || m.selected[id]
 	}
-	for i := range mask {
-		if mask[i] && !m.bursts.active[i] && m.clientsKnown && !m.noMotion && m.width > 0 {
-			m.bursts.wake[i] = m.wavePhase
-		}
+	snap := m.noMotion || m.width == 0 || (!m.loomInit && m.clientsKnown)
+	if m.clientsKnown {
+		m.loomInit = true
 	}
+	for i := range mask {
+		want := 0.0
+		if mask[i] {
+			want = 1
+		}
+		if snap {
+			m.loomConn[i].set(want)
+		} else if mask[i] != m.bursts.active[i] {
+			m.loomConn[i].target = want
+			if mask[i] {
+				m.bursts.wake[i] = m.wavePhase
+			} else {
+				m.bursts.sleep[i] = m.wavePhase
+			}
+		} else {
+			m.loomConn[i].target = want
+		}
+		v := math.Max(0, math.Min(1, m.loomConn[i].pos))
+		m.bursts.conn[i] = uint8(math.Round(v * 100))
+	}
+	m.bursts.connReady = true
 	m.bursts.active = mask
 }
 
@@ -771,6 +841,24 @@ func (m *model) syncStyle() {
 		m.shown, m.from, m.xfade = a, a, 1
 		return
 	}
+	// Freeze the outgoing Loom's pre-transition clearing, glide, and calm
+	// traffic so Apply -> Go Live dissolves the orbit in place instead of
+	// expanding or surging it.
+	top, _ := m.backdropRows()
+	if !m.lastAround.Empty() {
+		m.fromAround = m.lastAround
+		m.fromGlide = m.lastGlide
+		m.fromCelebrate = m.lastCelebrate
+		m.fromBursts = m.lastBursts
+	} else {
+		m.fromAround = m.knock.Sub(image.Pt(0, top))
+		m.fromGlide = m.glide.pos
+		m.fromCelebrate = m.celebrate.pos
+		m.fromBursts = m.bursts
+	}
+	m.fromBursts.party.on = false
+	m.fromBursts.step.on = false
+
 	// The outgoing picture keeps its cache; the incoming one gets the other.
 	m.from, m.shown, m.xfade = m.shown, a, 0
 	m.bd, m.bdOld = m.bdOld, m.bd
@@ -872,27 +960,36 @@ func (m *model) surgeWave() {
 	m.bursts.party = loomBurst{t: m.wavePhase, on: true}
 }
 
-// splice rewrites some single-width cells of a styled line in one pass. cell
-// is asked about each cell in turn; when it appends replacement bytes (with
-// their own style) the page's character there is dropped, and afterwards the
-// page's own style is put back exactly as it was, so a styled blank around a
-// replaced cell keeps its look.
-func splice(line string, cell func(x int, out []byte) ([]byte, bool)) string {
+// splice rewrites selected cells of a styled line in one pass. cell is asked
+// about each single-width cell in turn and returns how many columns it wrote
+// (0 to keep the page's cell, 1 for a single-width glyph, 2 for a double-width
+// glyph such as the robot mark, which consumes the next blank column so total
+// line width stays exact). Afterwards the page's own style is put back so a
+// styled blank around a replaced cell keeps its look.
+func splice(line string, cell func(x int, out []byte) ([]byte, int)) string {
 	out := make([]byte, 0, len(line)+len(line)/2)
 	var sgr []byte // the page's style since its last reset
 	var state byte
-	x := 0
+	x, skip := 0, 0
 	for rest := line; rest != ""; {
 		seq, width, n, st := ansi.DecodeSequence(rest, state, nil)
 		state = st
 		rest = rest[n:]
 		switch {
 		case width == 1:
+			if skip > 0 {
+				skip--
+				x++
+				continue
+			}
 			mark := len(out)
 			out = append(out, "\x1b[m"...)
-			if o, ok := cell(x, out); ok {
+			if o, consumed := cell(x, out); consumed > 0 {
 				out = append(o, "\x1b[m"...)
 				out = append(out, sgr...)
+				if consumed > 1 {
+					skip = consumed - 1
+				}
 			} else {
 				out = append(out[:mark], seq...)
 			}

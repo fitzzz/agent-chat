@@ -116,33 +116,43 @@ type model struct {
 	pops       map[string]float64
 
 	// the Great Wave backdrop behind every page (backdrop.go)
-	backdrop  backdropLevel
-	bd        backdrop
-	bg        rgb // the terminal's background, once it has told us
-	bgKnown   bool
-	knock     image.Rectangle // the clearing around the page on the last frame
-	hideMark  bool            // Welcome leaves the wordmark to the spring intro
-	waveT     int             // the ribbons' clock, in frames
-	wavePhase float64         // and where that has carried them, in seconds of drift
-	halo      haloMode
-	style     backdropStyle // the picture behind the pages (v switches)
-	bursts    loomBursts    // the last packet bursts and rain cascade
-	shown     backdropStyle // the picture on screen
-	from      backdropStyle // the picture dissolving away
-	xfade     float64       // how far the dissolve has got, 1 when done
-	bdOld     backdrop      // the outgoing picture's cache
-	holeSpin  spring        // the singularity's spin
-	spinPhase float64       // and the swirl it has turned through
-	spinUp    int           // frames spent winding up while signing in
-	spinHot   int           // frames left at full spin after signing in
-	flash     float64       // the photon ring's flash
-	inMotes   []vmote       // motes spiralling into the hole
-	nsSlide   spring        // Go Live's Next Step sliding up into place, in rows
-	celebrate spring        // Go Live's celebration, faded in and out
-	shock     spring        // the shockwave's radius, 0 to 1
-	waveWait  bool          // a slow ribbon tick is on its way
-	swell     spring        // an energy swell on every step change
-	glide     spring        // the ribbons' pose, gliding to each step's own
+	backdrop      backdropLevel
+	bd            backdrop
+	bg            rgb // the terminal's background, once it has told us
+	bgKnown       bool
+	knock         image.Rectangle // the clearing around the page on the last frame
+	hideMark      bool            // Welcome leaves the wordmark to the spring intro
+	waveT         int             // the ribbons' clock, in frames
+	wavePhase     float64         // and where that has carried them, in seconds of drift
+	halo          haloMode
+	style         backdropStyle   // the picture behind the pages (v switches)
+	bursts        loomBursts      // the last packet bursts and rain cascade
+	loomConn      [loomN]spring   // smooth per-harness connect/disconnect progress (0..1)
+	loomInit      bool            // true once loomConn has snapped to initial client selection
+	shown         backdropStyle   // the picture on screen
+	from          backdropStyle   // the picture dissolving away
+	xfade         float64         // how far the dissolve has got, 1 when done
+	bdOld         backdrop        // the outgoing picture's cache
+	lastAround    image.Rectangle // last settled clearing for freezing outgoing Loom dissolves
+	lastGlide     float64
+	lastCelebrate float64
+	lastBursts    loomBursts
+	fromAround    image.Rectangle // frozen outgoing clearing during xfade (prevents Loom expansion)
+	fromGlide     float64
+	fromCelebrate float64
+	fromBursts    loomBursts
+	holeSpin      spring  // the singularity's spin
+	spinPhase     float64 // and the swirl it has turned through
+	spinUp        int     // frames spent winding up while signing in
+	spinHot       int     // frames left at full spin after signing in
+	flash         float64 // the photon ring's flash
+	inMotes       []vmote // motes spiralling into the hole
+	nsSlide       spring  // Go Live's Next Step sliding up into place, in rows
+	celebrate     spring  // Go Live's celebration, faded in and out
+	shock         spring  // the shockwave's radius, 0 to 1
+	waveWait      bool    // a slow ribbon tick is on its way
+	swell         spring  // an energy swell on every step change
+	glide         spring  // the ribbons' pose, gliding to each step's own
 
 	// welcome
 	intro        intro // the opening pulse that plays before Welcome loads
@@ -264,6 +274,12 @@ func newModel(be Backend, o options) *model {
 	m.knobs = map[string]*spring{}
 	for i := range m.safetyKnob {
 		m.safetyKnob[i] = newSpring(13, 0.55)
+	}
+	for i := range m.loomConn {
+		m.loomConn[i] = newSpring(5.5, 0.90)
+		m.loomConn[i].set(1)
+		m.bursts.active[i] = true
+		m.bursts.conn[i] = 100
 	}
 
 	ti := textinput.New()
@@ -705,6 +721,9 @@ func (m *model) allSprings() []*spring {
 	}
 	for i := range m.safetyKnob {
 		out = append(out, &m.safetyKnob[i])
+	}
+	for i := range m.loomConn {
+		out = append(out, &m.loomConn[i])
 	}
 	for _, c := range m.clients {
 		if k := m.knobs[c.ID]; k != nil {
