@@ -162,11 +162,17 @@ func squircle(a float64) (float64, float64) {
 	return sp(c), sp(s)
 }
 
-// loomLayout places the orbit around the page's clearing (around, in band
+// loomOrbit is the orbit's shape in cells: its centre and its two radii.
+// Harmonica springs carry it from one page's clearing to the next (see
+// model.orbitTo), so the orbit, its harnesses and their tendrils breathe to a
+// new size instead of snapping.
+type loomOrbit struct{ cx, cy, rx, ry float64 }
+
+// loomOrbitFor places the orbit around the page's clearing (around, in band
 // cells): about 14 to 22 columns and 6 to 10 rows outside it, capped so on a
 // big screen the harnesses frame the page instead of drifting to the corners,
 // never inside the clearing and never off the window.
-func loomLayout(w, h int, mo waveMoment, around image.Rectangle) loomGeom {
+func loomOrbitFor(w, h int, around image.Rectangle) loomOrbit {
 	cx, cy := float64(w)/2, float64(h)/2
 	rx, ry := math.Min(48, float64(w)/2), math.Min(17, float64(h)/2)
 	if !around.Empty() {
@@ -177,7 +183,18 @@ func loomLayout(w, h int, mo waveMoment, around image.Rectangle) loomGeom {
 	}
 	rx = math.Min(rx, math.Min(cx, float64(w)-cx)-3)   // the dots stay in the window
 	ry = math.Min(ry, math.Min(cy, float64(h)-cy)-3.5) // and clear of the header and key bar, whose text margins would hide a label
-	g := loomGeom{cx: cx * 2, cy: cy * 4, rx: math.Max(4, rx*2), ry: math.Max(4, ry*4)}
+	return loomOrbit{cx, cy, rx, ry}
+}
+
+// loomLayout places the orbit around a page's clearing at once (no spring).
+func loomLayout(w, h int, mo waveMoment, around image.Rectangle) loomGeom {
+	return loomLayoutAt(loomOrbitFor(w, h, around), mo)
+}
+
+// loomLayoutAt lays the harnesses out on an orbit of shape o, in sub-cell
+// dots (two across and four down a cell).
+func loomLayoutAt(o loomOrbit, mo waveMoment) loomGeom {
+	g := loomGeom{cx: o.cx * 2, cy: o.cy * 4, rx: math.Max(4, o.rx*2), ry: math.Max(4, o.ry*4)}
 	orbit := 0.018*mo.t + 0.4*mo.glide
 	for i := 0; i < loomN; i++ {
 		a := -math.Pi/2 + float64(i)*2*math.Pi/loomN + orbit
@@ -321,12 +338,12 @@ func loomFlights(t, celebrate float64, b loomBursts, out []loomFlight) []loomFli
 // Harnesses that are switched on glow, are joined by the mesh and trade
 // packets; the rest sit dormant, a hollow ring and a faint name, with no
 // paths and no traffic.
-func (l *loomLayer) field(w, h int, mo waveMoment, b loomBursts, th theme, flights *[]loomFlight, around image.Rectangle) {
+func (l *loomLayer) field(w, h int, mo waveMoment, b loomBursts, th theme, flights *[]loomFlight, orb loomOrbit) {
 	l.reset(w, h)
 	if w < 4 || h < 4 {
 		return
 	}
-	g := loomLayout(w, h, mo, around)
+	g := loomLayoutAt(orb, mo)
 	violet, orchid, pink, amber := toRGB(th.violet), rgb{0xD9, 0x6B, 0xFF}, toRGB(th.pink), toRGB(th.amber)
 	white := toRGB(th.white)
 	if !th.dark {

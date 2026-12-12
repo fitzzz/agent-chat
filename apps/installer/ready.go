@@ -550,10 +550,10 @@ func (m *model) termRows(lines []termLine, w, rows int, fade float64) []string {
 		wrapW := max(8, w)
 		switch l.kind {
 		case lineUser:
-			prefix, cont = "👤 ", "   "
+			prefix, cont = fadeEmoji("👤", fade)+" ", "   "
 			wrapW = max(8, w-3)
 		case lineAgent:
-			prefix, cont = "🤖 ", "   "
+			prefix, cont = fadeEmoji("🤖", fade)+" ", "   "
 			wrapW = max(8, w-3)
 		case lineSpin:
 			f := spinner.MiniDot.Frames
@@ -594,6 +594,21 @@ func (m *model) termRows(lines []termLine, w, rows int, fade float64) []string {
 		out = out[len(out)-rows:]
 	}
 	return out
+}
+
+// fadeEmoji is a two-cell emoji as its terminal fades towards the
+// background (fade 0 to 1). An emoji keeps its own colours, so it cannot be
+// blended like text: it holds full while the box is mostly there, goes faint
+// through the middle, and gives way to two blanks once the box has mostly
+// gone, so it never hangs on bright over a terminal that is not there yet.
+func fadeEmoji(e string, fade float64) string {
+	switch {
+	case fade >= 0.62:
+		return "  "
+	case fade >= 0.3:
+		return "\x1b[2m" + e + "\x1b[22m"
+	}
+	return e
 }
 
 // termBox frames rows as a small terminal window: a title bar with the three

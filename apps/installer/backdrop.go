@@ -122,7 +122,7 @@ type fieldKey struct {
 	ambient                        int
 	dark                           bool
 	geo                            singGeo
-	around                         image.Rectangle
+	orbit                          loomOrbit
 	bg                             rgb
 	level                          backdropLevel
 }
@@ -321,9 +321,9 @@ func waveField(val []float32, hue []uint8, w, rows int, mo waveMoment) {
 // fit computes the picture for a moment. It only does the work when the
 // size, the style or the moment has changed. ambient is how much of the
 // rain's steady fall shows (auto mode fades it in on Go Live).
-func (bd *backdrop) fit(w, rows, tick int, mo waveMoment, style backdropStyle, b loomBursts, ambient float64, th theme, geo singGeo, around image.Rectangle, bg rgb, level backdropLevel) {
+func (bd *backdrop) fit(w, rows, tick int, mo waveMoment, style backdropStyle, b loomBursts, ambient float64, th theme, geo singGeo, orb loomOrbit, bg rgb, level backdropLevel) {
 	hd := func(f float64) int { return int(math.Round(f * 100)) }
-	key := fieldKey{tick, hd(mo.swell), hd(mo.glide), hd(mo.celebrate), hd(mo.shock), style, b, hd(ambient), th.dark, geo, around, bg, level}
+	key := fieldKey{tick, hd(mo.swell), hd(mo.glide), hd(mo.celebrate), hd(mo.shock), style, b, hd(ambient), th.dark, geo, orb, bg, level}
 	if bd.w == w && bd.rows == rows && bd.key == key && bd.val != nil {
 		return
 	}
@@ -336,7 +336,7 @@ func (bd *backdrop) fit(w, rows, tick int, mo waveMoment, style backdropStyle, b
 	}
 	switch style {
 	case styleLoom:
-		bd.layer.field(w, rows, mo, b, th, &bd.flights, around)
+		bd.layer.field(w, rows, mo, b, th, &bd.flights, orb)
 	case styleMatrix:
 		bd.layer.rain(w, rows, mo.secs, mo.t, ambient, b.party, bg, th.dark, portStrength(level))
 	case styleSingularity:
@@ -539,13 +539,13 @@ type picCell struct {
 // blank cell of it, already given way to the page (att is how much a cell
 // may show).
 func (m *model) picture(b *backdrop, style backdropStyle, tick int, mo waveMoment, bursts loomBursts, bg rgb, geo singGeo,
-	around image.Rectangle, blank []bool, att func(style backdropStyle, x, y int) float64) func(x, y int) (picCell, bool) {
+	orb loomOrbit, blank []bool, att func(style backdropStyle, x, y int) float64) func(x, y int) (picCell, bool) {
 	w, h := m.width, m.height
 	ambient := 1.0
 	if style == styleMatrix && m.style == styleAuto {
 		ambient = m.celebrate.pos // auto mode: the rain fades in on Go Live
 	}
-	b.fit(w, h, tick, mo, style, bursts, ambient, m.th, geo, around, bg, m.backdrop)
+	b.fit(w, h, tick, mo, style, bursts, ambient, m.th, geo, orb, bg, m.backdrop)
 	b.palette(m.th, m.backdrop, bg)
 	reach := waveReach(m.backdrop, m.th.dark)
 
@@ -623,8 +623,10 @@ func (m *model) picture(b *backdrop, style backdropStyle, tick int, mo waveMomen
 
 // paintBackdrop draws the backdrop behind a finished frame (every line
 // exactly m.width cells), across the whole window. knock is the framed
-// style's clearing. While the style changes, the old picture dissolves into
-// the new one from the middle of the window outward.
+// style's clearing. While the style changes, the old picture fades all the
+// way out to the terminal's background, the window rests empty for a breath,
+// and only then does the new picture fade in (see xfadeAlpha), so two
+// pictures never smear over each other.
 func (m *model) paintBackdrop(lines []string, knock image.Rectangle) []string {
 	if m.backdrop == backdropOff {
 		return lines
@@ -657,31 +659,33 @@ func (m *model) paintBackdrop(lines []string, knock image.Rectangle) []string {
 		}
 		return smooth(haloHard, soft, d)
 	}
-	geo, around := singPlace(w, h, 2, knock), knock.Sub(image.Pt(0, top))
-	cur := m.picture(bd, m.activeStyle(), tick, mo, m.bursts, bg, geo, around, bd.blank, att)
+	// The black hole has one fixed place per window (never the current
+	// page's), so it cannot shrink or shift on any page or while fading out.
+	geo := singAnchor(w, h)
+	if m.activeStyle() == styleSingularity || (m.xfade < 1 && m.from == styleSingularity) {
+		m.singAt = geo
+	}
+	orb := m.orbitTo(knock.Sub(image.Pt(0, top)))
+	cur := m.picture(bd, m.activeStyle(), tick, mo, m.bursts, bg, geo, orb, bd.blank, att)
 	if m.activeStyle() == styleLoom {
-		m.lastAround = around
+		m.lastOrbit, m.lastOrbitOK = orb, true
 		m.lastGlide = mo.glide
 		m.lastCelebrate = mo.celebrate
 		m.lastBursts = m.bursts
 	}
 	var old func(x, y int) (picCell, bool)
-	ease := 1.0
 	if m.xfade < 1 && m.from != m.activeStyle() {
-		oldMo, oldAround, oldBursts := mo, around, m.bursts
+		oldMo, oldOrb, oldBursts := mo, orb, m.bursts
 		if m.from == styleLoom {
-			// Keep the outgoing orbit calm at its pre-transition size and
-			// angle so Apply -> Go Live never expands or surges the Loom
-			// right as Matrix rain dissolves in.
-			if !m.fromAround.Empty() {
-				oldAround = m.fromAround
-			}
+			// Keep the outgoing orbit calm at its pre-transition shape and
+			// angle so it fades out in place, never expanding or surging
+			// while the next page's picture waits to come in.
+			oldOrb = m.fromOrbit
 			oldMo.glide = m.fromGlide
 			oldMo.celebrate = m.fromCelebrate
 			oldBursts = m.fromBursts
 		}
-		old = m.picture(&m.bdOld, m.from, tick, oldMo, oldBursts, bg, geo, oldAround, bd.blank, att)
-		ease = m.xfade * m.xfade * (3 - 2*m.xfade)
+		old = m.picture(&m.bdOld, m.from, tick, oldMo, oldBursts, bg, geo, oldOrb, bd.blank, att)
 	}
 
 	// The framed style's hairline: the clearing's own edges, where they fall
@@ -729,17 +733,18 @@ func (m *model) paintBackdrop(lines []string, knock image.Rectangle) []string {
 			c, ok := cur(x, y)
 			alpha := 1.0
 			if old != nil {
-				// An organic wipe: each cell turns over at its own moment, the
-				// middle of the window first, with a little noise.
+				// Each cell fades at its own moment, the middle of the window
+				// first, with a little noise; the old picture is gone from
+				// every cell before the new one shows in any.
 				rn := math.Hypot((float64(x)-cx)/cx, (float64(y)-cy)/cy) / math.Sqrt2
-				thr := 0.1 + 0.7*(0.75*rn+0.25*cellHash(x, y))
-				wNew := smooth(thr-0.1, thr+0.1, ease)
-				o, okOld := old(x, y)
-				switch {
-				case ok && (!okOld || wNew >= 0.5):
-					alpha = wNew
-				case okOld:
-					c, ok, alpha = o, true, 1-wNew
+				outA, inA := xfadeAlpha(m.xfade, 0.75*rn+0.25*cellHash(x, y))
+				switch o, okOld := old(x, y); {
+				case ok && inA > 0:
+					alpha = inA
+				case okOld && outA > 0:
+					c, ok, alpha = o, true, outA
+				default:
+					ok = false
 				}
 			}
 			if !ok || alpha < 0.08 {
@@ -793,6 +798,32 @@ func (m *model) paintBackdrop(lines []string, knock image.Rectangle) []string {
 	return lines
 }
 
+// orbitTo eases the loom's orbit towards the shape that frames around (this
+// page's clearing) on Harmonica springs, and returns the shape to draw now.
+// Changing page inside the loom (Tools, Safety, Apply) therefore breathes the
+// orbit, its harnesses and their tendrils to the new size, the way a harness
+// connects or disconnects, instead of jumping in one frame. The orbit snaps
+// straight to its shape on its first frame, after a resize, with
+// --reduced-motion, and whenever the loom is not on screen (including while
+// the previous picture is still fading out), so it always fades in already
+// settled at the page's own shape.
+func (m *model) orbitTo(around image.Rectangle) loomOrbit {
+	want := loomOrbitFor(m.width, m.height, around)
+	vals := [4]float64{want.cx, want.cy, want.rx, want.ry}
+	size := image.Pt(m.width, m.height)
+	hidden := m.activeStyle() != styleLoom || (m.xfade < 1 && m.from != styleLoom && m.xfade < xfadeInAt)
+	snap := m.noMotion || !m.orbitInit || m.orbitSize != size || hidden
+	for i := range m.orbit {
+		m.orbit[i].target = vals[i]
+		if snap {
+			m.orbit[i].snap()
+		}
+	}
+	m.orbitInit, m.orbitSize = true, size
+	q := func(v float64) float64 { return math.Round(v*100) / 100 } // a stable cache key once settled
+	return loomOrbit{q(m.orbit[0].pos), q(m.orbit[1].pos), q(m.orbit[2].pos), q(m.orbit[3].pos)}
+}
+
 // syncLoom keeps the loom's harnesses in step with the Tools switches: on,
 // they relay; off (or not on this PC), they sit dormant. Toggling a harness
 // drives its Harmonica connection spring smoothly and emits an outward wake
@@ -841,17 +872,16 @@ func (m *model) syncStyle() {
 		m.shown, m.from, m.xfade = a, a, 1
 		return
 	}
-	// Freeze the outgoing Loom's pre-transition clearing, glide, and calm
-	// traffic so Apply -> Go Live dissolves the orbit in place instead of
-	// expanding or surging it.
+	// Freeze the outgoing Loom's last orbit, glide, and calm traffic so it
+	// fades out in place (Apply -> Go Live) instead of expanding or surging.
 	top, _ := m.backdropRows()
-	if !m.lastAround.Empty() {
-		m.fromAround = m.lastAround
+	if m.lastOrbitOK {
+		m.fromOrbit = m.lastOrbit
 		m.fromGlide = m.lastGlide
 		m.fromCelebrate = m.lastCelebrate
 		m.fromBursts = m.lastBursts
 	} else {
-		m.fromAround = m.knock.Sub(image.Pt(0, top))
+		m.fromOrbit = loomOrbitFor(m.width, m.height, m.knock.Sub(image.Pt(0, top)))
 		m.fromGlide = m.glide.pos
 		m.fromCelebrate = m.celebrate.pos
 		m.fromBursts = m.bursts
@@ -864,8 +894,27 @@ func (m *model) syncStyle() {
 	m.bd, m.bdOld = m.bdOld, m.bd
 }
 
-// xfadeFrames is how long the dissolve between two pictures takes.
-const xfadeFrames = 45 // 0.75 s
+// xfadeFrames is how long the change between two pictures takes: the old
+// one fades out completely by xfadeOutEnd, the window rests empty until
+// xfadeInAt, then the new one fades in (fractions of the whole).
+const (
+	xfadeFrames = 96 // 1.6 s
+	xfadeOutEnd = 0.42
+	xfadeInAt   = 0.5
+)
+
+// xfadeAlpha is how much of the outgoing and the incoming picture a cell
+// shows at progress p (0..1) of a picture change. s (0..1) staggers the
+// cell: lower fades out first and in first. The two never overlap: outA
+// reaches 0 by xfadeOutEnd for every cell, inA stays 0 until xfadeInAt.
+func xfadeAlpha(p, s float64) (outA, inA float64) {
+	s = math.Max(0, math.Min(1, s))
+	o0 := 0.16 * s
+	outA = 1 - smooth(o0, o0+(xfadeOutEnd-0.16), p)
+	i0 := xfadeInAt + 0.2*s
+	inA = smooth(i0, i0+(1-xfadeInAt-0.2), p)
+	return outA, inA
+}
 
 // bgColor is the terminal's own background when it told us, or a stand-in
 // for the theme.

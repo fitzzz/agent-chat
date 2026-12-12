@@ -57,6 +57,18 @@ func singPlace(w, rows, top int, knock image.Rectangle) singGeo {
 	return g
 }
 
+// singAnchor is the black hole's one fixed place for a window: where
+// singPlace puts it above the Sign in page, whose height never changes
+// (signInRows). Every page, phase and dissolve draws the hole here, so it
+// never resizes or shifts: not between choosing, connecting and signed in,
+// and not while it fades away as Tools arrives.
+func singAnchor(w, h int) singGeo {
+	bodyH := h - 4
+	rows := min(signInRows, max(0, bodyH))
+	top := 2 + signInTop(bodyH, rows) - backdropPadY // the Sign in clearing's top edge, as clearing() draws it
+	return singPlace(w, h, 2, image.Rect(0, top, w, top+rows+2*backdropPadY))
+}
+
 // singularity draws the black hole for a moment into the layer's cells. t is
 // the ribbon clock, flare the last sign-in burst on it.
 func (l *loomLayer) singularity(w, h int, mo waveMoment, flare loomBurst, g singGeo, bg rgb, dark bool, strength float64) {

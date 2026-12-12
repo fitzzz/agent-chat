@@ -61,11 +61,8 @@ func (m *model) frameLines() []string {
 	w := max(1, min(page.w, cw))
 	left := mx + (cw-w)/2
 	top := (bodyH - len(page.lines)) / 2
-	if m.step == stepSignIn && bodyH > len(page.lines)+6 {
-		// Leave room above the Sign in card so the full Singularity (upper
-		// photon ring, event horizon, and front disk) sits cleanly below the
-		// header halo instead of clipping into row 2.
-		top = min(bodyH-len(page.lines)-3, (bodyH-len(page.lines))*3/4)
+	if m.step == stepSignIn {
+		top = signInTop(bodyH, len(page.lines))
 	}
 	m.blockX, m.blockY = left, 2+top
 
@@ -94,6 +91,18 @@ func (m *model) frameLines() []string {
 	}
 	m.knock = clearing(page.lines, left, 2+top)
 	return m.paintBackdrop(lines, m.knock)
+}
+
+// signInTop is where the Sign in page starts in the body. When vertical room
+// allows it sits lower, so the full Singularity (upper photon ring, event
+// horizon, and front disk) fits cleanly below the header halo instead of
+// clipping into row 2. The black hole is anchored to this same layout
+// (singAnchor), so the two can never disagree.
+func signInTop(bodyH, rows int) int {
+	if bodyH > rows+6 {
+		return min(bodyH-rows-3, (bodyH-rows)*3/4)
+	}
+	return (bodyH - rows) / 2
 }
 
 func (m *model) viewTooSmall() string {

@@ -15,7 +15,7 @@ import (
 func fitAt(w, rows int, tick int, swell float64) *backdrop {
 	var bd backdrop
 	mo := waveMoment{t: float64(tick*waveStep) / fps, swell: swell}
-	bd.fit(w, rows, tick, mo, styleWave, loomBursts{}, 1, newTheme(true), singGeo{}, image.Rectangle{}, rgb{0x16, 0x14, 0x1F}, backdropSubtle)
+	bd.fit(w, rows, tick, mo, styleWave, loomBursts{}, 1, newTheme(true), singGeo{}, loomOrbit{}, rgb{0x16, 0x14, 0x1F}, backdropSubtle)
 	return &bd
 }
 
@@ -58,11 +58,11 @@ func TestBackdropMovesAndIsCached(t *testing.T) {
 	bd := fitAt(120, 34, 10, 0)
 	first := &bd.val[0]
 	before := append([]float32(nil), bd.val...)
-	bd.fit(120, 34, 10, waveMoment{t: float64(10*waveStep) / fps}, styleWave, loomBursts{}, 1, th, singGeo{}, image.Rectangle{}, rgb{0x16, 0x14, 0x1F}, backdropSubtle)
+	bd.fit(120, 34, 10, waveMoment{t: float64(10*waveStep) / fps}, styleWave, loomBursts{}, 1, th, singGeo{}, loomOrbit{}, rgb{0x16, 0x14, 0x1F}, backdropSubtle)
 	if &bd.val[0] != first {
 		t.Fatal("the same clock step should reuse the drawn field")
 	}
-	bd.fit(120, 34, 30, waveMoment{t: float64(30*waveStep) / fps}, styleWave, loomBursts{}, 1, th, singGeo{}, image.Rectangle{}, rgb{0x16, 0x14, 0x1F}, backdropSubtle)
+	bd.fit(120, 34, 30, waveMoment{t: float64(30*waveStep) / fps}, styleWave, loomBursts{}, 1, th, singGeo{}, loomOrbit{}, rgb{0x16, 0x14, 0x1F}, backdropSubtle)
 	moved := 0
 	for i := range before {
 		if before[i] != bd.val[i] {
@@ -536,12 +536,15 @@ func TestSingularityOnSignIn(t *testing.T) {
 // feathered halo so the upper photon-ring arc over the event horizon is never
 // sliced flat.
 func TestSingularityUpperLobeUnclippedOnSignIn(t *testing.T) {
-	for _, sz := range [][2]int{{120, 38}, {160, 48}} {
+	for _, sz := range [][2]int{{120, 38}, {148, 46}, {160, 48}} {
 		f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = false, false, "" })
 		m := newTestModel(t, f.be, sz[0], sz[1], options{noMotion: true})
 		press(m, "enter") // Sign in (signChoose)
 		raw := strings.Split(m.View().Content, "\n")
-		geo := singPlace(m.width, m.height, 2, m.knock)
+		geo := m.singAt // where the hole was actually drawn
+		if geo != singPlace(m.width, m.height, 2, m.knock) {
+			t.Fatalf("%dx%d: the hole (%+v) should sit where the Sign in page leaves room for it (%+v)", sz[0], sz[1], geo, singPlace(m.width, m.height, 2, m.knock))
+		}
 		if topEdge := geo.cy - 0.825*geo.r; topEdge < 3.8 {
 			t.Fatalf("%dx%d: upper photon ring reaches row %.2f (inside header halo); cy=%.2f r=%.2f knock=%v",
 				sz[0], sz[1], topEdge, geo.cy, geo.r, m.knock)
@@ -725,18 +728,17 @@ func TestLoomFreezesOnApplyToGoLiveTransition(t *testing.T) {
 	if m.step != stepApply {
 		t.Fatalf("expected stepApply, got %d", m.step)
 	}
-	// Render Apply once so lastAround records Apply's compact clearing.
+	// Render Apply so lastOrbit records Apply's compact shape.
 	frames(m, 10)
 	_ = m.View()
-	applyAround := m.lastAround
-	if applyAround.Empty() {
-		t.Fatal("expected Apply clearing to be recorded before Go Live transition")
+	applyOrbit := m.lastOrbit
+	if !m.lastOrbitOK {
+		t.Fatal("expected Apply orbit to be recorded before Go Live transition")
 	}
-	_, moBefore := m.waveClock()
-	gBefore := loomLayout(m.width, m.height, moBefore, applyAround)
 
 	// Advance until Apply auto-advances to Go Live.
 	for i := 0; i < 400 && m.step != stepReady; i++ {
+		applyOrbit = m.lastOrbit
 		frames(m, 1)
 		_ = m.View()
 	}
@@ -744,25 +746,21 @@ func TestLoomFreezesOnApplyToGoLiveTransition(t *testing.T) {
 		t.Fatal("expected Apply to auto-advance to Go Live")
 	}
 	if m.from != styleLoom || m.shown != styleMatrix || m.xfade >= 1 {
-		t.Fatalf("expected active Loom->Matrix dissolve, got from=%s shown=%s xfade=%v", m.from, m.shown, m.xfade)
+		t.Fatalf("expected active Loom->Matrix fade, got from=%s shown=%s xfade=%v", m.from, m.shown, m.xfade)
 	}
-	if m.fromAround != applyAround {
-		t.Fatalf("expected outgoing Loom clearing to stay frozen at Apply %v, got %v", applyAround, m.fromAround)
+	if m.fromOrbit != applyOrbit {
+		t.Fatalf("expected outgoing Loom orbit to stay frozen at Apply %+v, got %+v", applyOrbit, m.fromOrbit)
 	}
 	if m.fromBursts.party.on {
-		t.Fatal("outgoing Loom must not play a party burst while dissolving into Matrix rain")
+		t.Fatal("outgoing Loom must not play a party burst while fading into Matrix rain")
 	}
 	frames(m, 12)
 	_ = m.View()
-	if m.knock.Dx() <= applyAround.Dx() {
-		t.Fatalf("expected Go Live clearing (%v) to be wider than Apply (%v)", m.knock, applyAround)
+	if m.fromOrbit != applyOrbit {
+		t.Fatalf("outgoing Loom orbit changed while fading out: before=%+v mid=%+v", applyOrbit, m.fromOrbit)
 	}
-	_, moMid := m.waveClock()
-	moMid.glide = m.fromGlide
-	gMid := loomLayout(m.width, m.height, moMid, m.fromAround)
-	if gMid.rx != gBefore.rx || gMid.ry != gBefore.ry {
-		t.Fatalf("outgoing Loom orbit expanded during dissolve: before=(%.1f,%.1f) mid=(%.1f,%.1f)",
-			gBefore.rx, gBefore.ry, gMid.rx, gMid.ry)
+	if goLive := loomOrbitFor(m.width, m.height, m.knock); goLive.rx <= applyOrbit.rx && goLive.ry <= applyOrbit.ry {
+		t.Fatalf("expected Go Live's own orbit (%+v) to differ from Apply's (%+v), or this test proves nothing", goLive, applyOrbit)
 	}
 }
 
@@ -802,5 +800,180 @@ func TestBackdropIsFullBleedAndDissolves(t *testing.T) {
 	press(still, "v")
 	if still.xfade != 1 || still.shown != styleWave {
 		t.Fatal("with motion off the picture switches at once")
+	}
+}
+
+// toSignedIn drives a demo install from Welcome to the signed-in Sign in page.
+func toSignedIn(t *testing.T, w, h int, o options) *model {
+	t.Helper()
+	be := newDemoBackend()
+	be.pace = 0
+	m := newTestModel(t, be, w, h, o)
+	press(m, "enter") // Sign in
+	for i := 0; i < 200 && m.signPhase != signDone; i++ {
+		if m.signPhase == signChoose {
+			press(m, "enter")
+		}
+		frames(m, 1)
+	}
+	if m.step != stepSignIn || m.signPhase != signDone {
+		t.Fatalf("expected to be signed in on Sign in, got step %d phase %d", m.step, m.signPhase)
+	}
+	return m
+}
+
+// The black hole never resizes or shifts: not between choosing, connecting
+// and signed in, and not while it fades away as Tools arrives. Its upper
+// photon ring stays clear of the header halo at every size.
+func TestSingularityNeverResizes(t *testing.T) {
+	for _, sz := range [][2]int{{120, 38}, {148, 46}, {160, 48}} {
+		m := toSignedIn(t, sz[0], sz[1], options{})
+		want := singAnchor(m.width, m.height)
+		if top := want.cy - 0.825*want.r; top < 3.8 {
+			t.Fatalf("%dx%d: upper photon ring reaches row %.2f (inside header halo): %+v", sz[0], sz[1], top, want)
+		}
+		for _, ph := range []int{signChoose, signConnecting, signDone} {
+			m.signPhase = ph
+			_ = m.View()
+			if m.singAt != want {
+				t.Fatalf("%dx%d phase %d: hole drawn at %+v, want the fixed %+v", sz[0], sz[1], ph, m.singAt, want)
+			}
+			if got := singPlace(m.width, m.height, 2, m.knock); got != want {
+				t.Fatalf("%dx%d phase %d: the anchor %+v disagrees with the Sign in page's own place %+v", sz[0], sz[1], ph, want, got)
+			}
+		}
+		m.signPhase = signDone
+		press(m, "enter") // Tools: the Singularity fades out
+		if m.step != stepTools || m.from != styleSingularity || m.xfade >= 1 {
+			t.Fatalf("%dx%d: expected the Singularity to be fading out on Tools", sz[0], sz[1])
+		}
+		for m.xfade < xfadeOutEnd {
+			_ = m.View()
+			if m.singAt != want {
+				t.Fatalf("%dx%d xfade %.2f: the fading hole moved or resized to %+v (want %+v)", sz[0], sz[1], m.xfade, m.singAt, want)
+			}
+			frames(m, 1)
+		}
+	}
+}
+
+// Sign in -> Tools never smears the two pictures together: the Singularity
+// fades all the way out to the terminal's background, the window rests empty
+// for a breath, and only then does the Loom fade in, already settled at
+// Tools's own orbit (no resize as it appears).
+func TestSingularityFadesToBackgroundBeforeLoom(t *testing.T) {
+	m := toSignedIn(t, 148, 46, options{})
+	frames(m, 30)
+	press(m, "enter") // Tools
+	bare := func() string {
+		was := m.backdrop
+		m.backdrop = backdropOff
+		defer func() { m.backdrop = was }()
+		return m.View().Content
+	}
+	sawOld, sawEmpty, sawNew := false, false, false
+	for i := 0; i <= xfadeFrames; i++ {
+		p := m.xfade
+		got := m.View().Content
+		robots := strings.Count(got, "🤖") - strings.Count(bare(), "🤖") // the header wears one too
+		switch {
+		case p < xfadeOutEnd*0.5:
+			if got != bare() {
+				sawOld = true
+			}
+			if robots > 0 {
+				t.Fatalf("xfade %.2f: the Loom shows while the Singularity is still fading out", p)
+			}
+		case p >= xfadeOutEnd && p < xfadeInAt:
+			if got != bare() {
+				t.Fatalf("xfade %.2f: the window should rest empty between the two pictures", p)
+			}
+			sawEmpty = true
+		case p >= xfadeInAt:
+			// The orbit fades in settled: its springs sit at Tools's own shape.
+			want := loomOrbitFor(m.width, m.height, m.knock)
+			for k, v := range []float64{want.cx, want.cy, want.rx, want.ry} {
+				if math.Abs(m.orbit[k].pos-v) > 0.05 {
+					t.Fatalf("xfade %.2f: the incoming orbit is still moving (%d: %.2f, want %.2f)", p, k, m.orbit[k].pos, v)
+				}
+			}
+			if p > 0.85 && robots > 0 {
+				sawNew = true
+			}
+		}
+		if m.xfade >= 1 {
+			break
+		}
+		frames(m, 1)
+	}
+	if !sawOld || !sawEmpty || !sawNew {
+		t.Fatalf("expected fade out (%v), an empty breath (%v), then the Loom fading in (%v)", sawOld, sawEmpty, sawNew)
+	}
+	for s := 0.0; s <= 1; s += 0.125 {
+		if o, i := xfadeAlpha(xfadeOutEnd, s); o != 0 || i != 0 {
+			t.Fatalf("cell %.2f at the end of the fade out: out %.2f in %.2f", s, o, i)
+		}
+		if o, i := xfadeAlpha(1, s); o != 0 || i != 1 {
+			t.Fatalf("cell %.2f at the end: out %.2f in %.2f", s, o, i)
+		}
+	}
+}
+
+// Changing page inside the Loom (Tools -> Safety -> Apply) breathes the orbit
+// to its new shape on springs, like a harness connecting, instead of snapping
+// it in one frame.
+func TestLoomOrbitBreathesBetweenPages(t *testing.T) {
+	m := toSignedIn(t, 148, 46, options{})
+	press(m, "enter") // Tools
+	frames(m, 2*xfadeFrames)
+	_ = m.View()
+	frames(m, 120)
+	_ = m.View()
+	for _, next := range []step{stepSafety, stepApply} {
+		before := m.lastOrbit
+		press(m, "enter")
+		if m.step != next {
+			t.Fatalf("expected step %d, got %d", next, m.step)
+		}
+		_ = m.View()
+		target := loomOrbitFor(m.width, m.height, m.knock)
+		dx, dy := target.rx-before.rx, target.ry-before.ry
+		if math.Abs(dx) < 1 && math.Abs(dy) < 1 {
+			t.Fatalf("step %d: the orbit should change shape (%+v -> %+v) for this test to mean anything", next, before, target)
+		}
+		prev := before
+		moved := 0
+		for i := 0; i < 8; i++ {
+			frames(m, 1)
+			_ = m.View()
+			cur := m.lastOrbit
+			for _, d := range [][3]float64{{prev.rx, cur.rx, target.rx - before.rx}, {prev.ry, cur.ry, target.ry - before.ry}} {
+				if step := math.Abs(d[1] - d[0]); step > 0.25*math.Abs(d[2])+0.01 {
+					t.Fatalf("step %d frame %d: the orbit jumped %.2f of a %.2f change in one frame", next, i, step, math.Abs(d[2]))
+				}
+			}
+			if cur != prev {
+				moved++
+			}
+			prev = cur
+		}
+		if moved < 6 {
+			t.Fatalf("step %d: the orbit should be easing every frame, moved on %d of 8", next, moved)
+		}
+		if next == stepApply {
+			break // Apply auto-advances; easing has been shown
+		}
+		frames(m, 150)
+		_ = m.View()
+		if got := m.lastOrbit; math.Abs(got.rx-target.rx) > 0.05 || math.Abs(got.ry-target.ry) > 0.05 {
+			t.Fatalf("step %d: the orbit should settle at %+v, got %+v", next, target, got)
+		}
+	}
+	// With motion off the orbit is simply at each page's shape.
+	still := toSignedIn(t, 148, 46, options{noMotion: true})
+	press(still, "enter", "enter")
+	_ = still.View()
+	if got, want := still.lastOrbit, loomOrbitFor(still.width, still.height, still.knock); math.Abs(got.rx-want.rx) > 0.01 || math.Abs(got.ry-want.ry) > 0.01 {
+		t.Fatalf("--reduced-motion: the orbit should sit at once at %+v, got %+v", want, got)
 	}
 }

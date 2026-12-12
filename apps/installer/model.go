@@ -125,22 +125,27 @@ type model struct {
 	waveT         int             // the ribbons' clock, in frames
 	wavePhase     float64         // and where that has carried them, in seconds of drift
 	halo          haloMode
-	style         backdropStyle   // the picture behind the pages (v switches)
-	bursts        loomBursts      // the last packet bursts and rain cascade
-	loomConn      [loomN]spring   // smooth per-harness connect/disconnect progress (0..1)
-	loomInit      bool            // true once loomConn has snapped to initial client selection
-	shown         backdropStyle   // the picture on screen
-	from          backdropStyle   // the picture dissolving away
-	xfade         float64         // how far the dissolve has got, 1 when done
-	bdOld         backdrop        // the outgoing picture's cache
-	lastAround    image.Rectangle // last settled clearing for freezing outgoing Loom dissolves
+	style         backdropStyle // the picture behind the pages (v switches)
+	bursts        loomBursts    // the last packet bursts and rain cascade
+	loomConn      [loomN]spring // smooth per-harness connect/disconnect progress (0..1)
+	loomInit      bool          // true once loomConn has snapped to initial client selection
+	shown         backdropStyle // the picture on screen
+	from          backdropStyle // the picture dissolving away
+	xfade         float64       // how far the dissolve has got, 1 when done
+	bdOld         backdrop      // the outgoing picture's cache
+	orbit         [4]spring     // the loom orbit's centre and radii (cx, cy, rx, ry), sprung between pages
+	orbitInit     bool          // the orbit has had its first (snapped) frame
+	orbitSize     image.Point   // the window the orbit was laid out for
+	lastOrbit     loomOrbit     // the orbit last drawn, frozen for an outgoing Loom fade
+	lastOrbitOK   bool
 	lastGlide     float64
 	lastCelebrate float64
 	lastBursts    loomBursts
-	fromAround    image.Rectangle // frozen outgoing clearing during xfade (prevents Loom expansion)
+	fromOrbit     loomOrbit // frozen outgoing orbit while the Loom fades out (never resizes)
 	fromGlide     float64
 	fromCelebrate float64
 	fromBursts    loomBursts
+	singAt        singGeo // where the black hole was last drawn
 	holeSpin      spring  // the singularity's spin
 	spinPhase     float64 // and the swirl it has turned through
 	spinUp        int     // frames spent winding up while signing in
@@ -274,6 +279,9 @@ func newModel(be Backend, o options) *model {
 	m.knobs = map[string]*spring{}
 	for i := range m.safetyKnob {
 		m.safetyKnob[i] = newSpring(13, 0.55)
+	}
+	for i := range m.orbit {
+		m.orbit[i] = newSpring(4.2, 0.92) // a calm breath, the feel of a harness connecting
 	}
 	for i := range m.loomConn {
 		m.loomConn[i] = newSpring(5.5, 0.90)
@@ -724,6 +732,9 @@ func (m *model) allSprings() []*spring {
 	}
 	for i := range m.loomConn {
 		out = append(out, &m.loomConn[i])
+	}
+	for i := range m.orbit {
+		out = append(out, &m.orbit[i])
 	}
 	for _, c := range m.clients {
 		if k := m.knobs[c.ID]; k != nil {
