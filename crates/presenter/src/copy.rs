@@ -102,7 +102,8 @@ pub fn notification_title(from_display: &str, intent: Intent) -> String {
 #[must_use]
 pub fn intent_phrase(intent: Intent) -> &'static str {
     match intent {
-        Intent::Ask => "is asking a question",
+        Intent::Ask => "sent a message",
+        // LEGACY-INFORM-COMPAT (L-011): kept for pre-upgrade restored hold cards.
         Intent::Inform => "shared an update",
         Intent::RequestAction => "is asking your agent to do something",
         Intent::Handoff => "wants to hand work to your agent",

@@ -141,6 +141,9 @@ fn shared_paths_widened(prev: &[String], next: &[String]) -> bool {
 /// opt-in and always needs the owner.
 #[must_use]
 pub fn default_intents() -> BTreeSet<Intent> {
+    // LEGACY-INFORM-COMPAT (L-011): keep `Intent::Inform` in default grants during the rolling
+    // transition so older daemons sending raw `Inform` pass G4 dual-authorization until Fitz, Lum,
+    // and Kris have all upgraded.
     [Intent::Ask, Intent::Inform, Intent::RequestAction]
         .into_iter()
         .collect()

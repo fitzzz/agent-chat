@@ -279,6 +279,13 @@ fn evaluate_inbound_never_yields_live_session() {
         seen.insert(common::label(&v));
         if let InboundVerdict::Deliver(d) = &v {
             assert_ne!(d.get().route, Route::LiveSession, "case {case}");
+            if matches!(b.kind, BodyKind::Request(_)) {
+                assert_ne!(
+                    d.get().route,
+                    Route::NoteNoWake,
+                    "case {case}: peer requests must never route to NoteNoWake"
+                );
+            }
         }
         // Receipts never contain peer text.
         let receipt = match &v {
@@ -419,11 +426,17 @@ fn auto_live_read_only_requires_confinement_clean_ask_and_never_otherwise() {
         let BodyKind::Request(req) = &b.kind else {
             panic!("case {case}: non-request routed live");
         };
-        assert_eq!(
-            req.intent,
-            Intent::Ask,
+        assert!(
+            matches!(req.intent, Intent::Ask | Intent::Inform),
             "case {case}: intent {:?}",
             req.intent
+        );
+        assert!(
+            matches!(
+                &d.get().body.kind,
+                BodyKind::Request(clean_req) if clean_req.intent == Intent::Ask
+            ),
+            "case {case}: delivered live request must canonicalize intent to Ask"
         );
         assert!(
             chips_of(b).is_empty(),
@@ -529,6 +542,13 @@ fn live_session_stays_unreachable_from_evaluate_inbound_with_live_contexts() {
         let v = evaluate_inbound(opened, b, &ctx.ctx());
         if let InboundVerdict::Deliver(d) = &v {
             assert_ne!(d.get().route, Route::LiveSession, "case {case}");
+            if matches!(b.kind, BodyKind::Request(_)) {
+                assert_ne!(
+                    d.get().route,
+                    Route::NoteNoWake,
+                    "case {case}: peer requests must never route to NoteNoWake"
+                );
+            }
         }
     }
 }
@@ -704,14 +724,31 @@ fn doorbell_and_quiet_note_carry_zero_peer_free_text() {
     }))
     .unwrap();
     assert!(!note.render().contains("/clear") && !note.render().contains("!rm"));
-    // Non-waking routes never ring.
+    // Non-waking routes (such as Status / AutoAnswer) never ring.
+    let mut status_ctx = Ctx::new(&w);
+    status_ctx.matching_open_ticket = true;
+    let status = common::body(BodyKind::Status(agentchat_protocol::StatusUpdate {
+        state: agentchat_protocol::TaskState::Working,
+        reason: None,
+    }));
+    let InboundVerdict::Deliver(d) = evaluate_inbound(&w.open(&status), &status, &status_ctx.ctx())
+    else {
+        panic!()
+    };
+    assert_eq!(d.get().route, Route::NoteNoWake);
+    assert!(build_doorbell(&d, "Bob", "t").is_none());
+    // Legacy Inform never routes to NoteNoWake across randomized contexts.
     let inform = request(Intent::Inform, "fyi");
-    let InboundVerdict::Deliver(d) =
+    let InboundVerdict::Deliver(d_inform) =
         evaluate_inbound(&w.open(&inform), &inform, &Ctx::new(&w).ctx())
     else {
         panic!()
     };
-    assert!(build_doorbell(&d, "Bob", "t").is_none());
+    assert_eq!(
+        d_inform.get().route,
+        Route::AutoAnswer(AnsweringMode::SharedContextOnly)
+    );
+    assert!(build_doorbell(&d_inform, "Bob", "t").is_none());
 }
 
 #[test]

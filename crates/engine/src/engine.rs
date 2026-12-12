@@ -614,6 +614,12 @@ pub struct State {
     pub required_restart_notified: BTreeSet<EndpointId>,
     /// SecretStore recovery keys that failed to load/decrypt on startup (`astra-55`; surfaced in `doctor`).
     pub degraded_recovery_keys: BTreeSet<String>,
+    /// LEGACY-INFORM-COMPAT (L-011): content-free count of outbound `Intent::Inform` calls
+    /// coerced to `Intent::Ask` during this daemon boot (exit evidence surfaced in `doctor`).
+    pub legacy_inform_outbound: u64,
+    /// LEGACY-INFORM-COMPAT (L-011): content-free count of authorized inbound wire `Intent::Inform`
+    /// envelopes unified onto `Intent::Ask` during this daemon boot (exit evidence in `doctor`).
+    pub legacy_inform_inbound: u64,
 }
 
 /// Shared engine internals (all ports are injected; zero concrete adapters, Law L4).
@@ -1196,7 +1202,30 @@ impl Engine {
         }
     }
 
-    /// Builds the Ring-0 static const-only `GuidanceBundle` for `mcp.guidance`.
+    /// Builds the Ring-0 static const-only `GuidanceBundle` for `mcp.guidance` tailored to the
+    /// caller's negotiated capabilities (ICR MSG-UNIFY-001: older shims lacking `CAP_MESSAGE_V1`
+    /// still expose `intent` in their compiled schema and receive `TOOL_DESC_ASK_LEGACY_INTENT`).
+    #[must_use]
+    pub fn guidance_bundle_for(&self, caller: &Caller) -> GuidanceBundle {
+        let tool_descriptions = if caller.has_capability(agentchat_ipc_contract::CAP_MESSAGE_V1) {
+            agentchat_policy::guidance::tool_descriptions()
+        } else {
+            agentchat_policy::guidance::tool_descriptions_for_legacy_intent()
+        };
+        GuidanceBundle {
+            daemon_version: agentchat_brand::RELEASE_VERSION.to_string(),
+            guidance_rev: agentchat_policy::guidance::guidance_rev(),
+            reply_guidance: agentchat_policy::guidance::REPLY_GUIDANCE.to_string(),
+            listen_hint: agentchat_policy::guidance::LISTEN_HINT.to_string(),
+            preamble_own_open: agentchat_policy::guidance::PREAMBLE_OWN_OPEN.to_string(),
+            preamble_own_closed: agentchat_policy::guidance::PREAMBLE_OWN_CLOSED.to_string(),
+            preamble_peer_open: agentchat_policy::guidance::PREAMBLE_PEER_OPEN.to_string(),
+            preamble_peer_closed: agentchat_policy::guidance::PREAMBLE_PEER_CLOSED.to_string(),
+            tool_descriptions,
+        }
+    }
+
+    /// Builds the default Ring-0 static const-only `GuidanceBundle` for `mcp.guidance`.
     #[must_use]
     pub fn guidance_bundle(&self) -> GuidanceBundle {
         GuidanceBundle {
@@ -2469,6 +2498,14 @@ impl Engine {
             let is_inbound_request = entry.live_capability.is_some()
                 || entry.item.item_kind == Some(InboxItemKind::Request);
             if !is_inbound_request {
+                // LEGACY-INFORM-COMPAT (L-011): rescue pre-upgrade unread peer `Inform` notes so
+                // they surface in default `inbox()` as closed informational items instead of
+                // staying hidden behind `include_notes: true`. Internal daemon-authored digests
+                // (`InboxItemKind::DaemonNotice`, e.g. Mode 2 `SideHelperAnswered`) stay quiet.
+                if entry.is_note && entry.item.item_kind == Some(InboxItemKind::Inform) {
+                    entry.is_note = false;
+                    pruned_stale = true;
+                }
                 kept_entries.push(entry);
                 continue;
             }
@@ -2576,6 +2613,11 @@ impl Engine {
                 || stored_inbound
                     .get(&entry.item.ticket)
                     .is_some_and(|r| r.live_approved);
+            let canonical_intent = agentchat_policy::canonical_request_intent(entry.item.intent);
+            if entry.item.intent != canonical_intent {
+                entry.item.intent = canonical_intent;
+                pruned_stale = true;
+            }
             rebuilt_tickets.push(Ticket {
                 task: entry.item.ticket.clone(),
                 thread: entry.item.thread.clone(),
@@ -2584,7 +2626,7 @@ impl Engine {
                 grant,
                 session,
                 endpoint: entry.endpoint.clone(),
-                intent: entry.item.intent,
+                intent: canonical_intent,
                 state,
                 reason,
                 reply_text: None,

@@ -362,6 +362,9 @@ pub enum BodyKind {
 #[non_exhaustive]
 pub enum Intent {
     Ask,
+    // LEGACY-INFORM-COMPAT (L-011): retired as a non-waking peer split (ICR MSG-UNIFY-001).
+    // Retained in wire v1 until Fitz, Lum, and Kris have all upgraded; treated identically to
+    // `Ask` on send and receive. Kept as a non-doc comment so `schemars` preserves the flat enum.
     Inform,
     RequestAction,
     Handoff,

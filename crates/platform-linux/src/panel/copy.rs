@@ -115,7 +115,8 @@ pub fn action_label(policy: Option<ActionPolicy>) -> &'static str {
 #[must_use]
 pub fn request_title(from: &str, intent: Intent) -> String {
     let phrase = match intent {
-        Intent::Ask => "is asking a question",
+        Intent::Ask => "sent a message",
+        // LEGACY-INFORM-COMPAT (L-011): kept for pre-upgrade restored hold cards.
         Intent::Inform => "shared an update",
         Intent::RequestAction => "wants your agent to do something",
         Intent::Handoff => "wants to hand work to your agent",
@@ -178,10 +179,7 @@ mod tests {
             live_turn("Fitz", false),
             "Answering Fitz · Harness permissions"
         );
-        assert_eq!(
-            request_title("Bob", Intent::Ask),
-            "Bob is asking a question"
-        );
+        assert_eq!(request_title("Bob", Intent::Ask), "Bob sent a message");
         assert_eq!(more_in_panel(1), "1 more in the panel");
         assert_eq!(more_in_panel(4), "4 more in the panel");
         assert_eq!(waiting_caption(18), "Your agent is waiting · 18s");

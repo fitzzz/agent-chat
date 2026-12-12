@@ -11,9 +11,9 @@ use std::task::Poll;
 use std::time::Duration;
 
 use agentchat_ipc_contract::{
-    CAP_DAEMON_GUIDANCE_V1, CAP_DOORBELL_FALLBACK_V1, CAP_RESTARTING_NOTIF_V1, CAP_TOOL_CATALOG_V1,
-    ClientBuildInfo, ClientKind, DaemonBuildInfo, HelloParams, HelloResult, IPC_VERSION,
-    JsonRpcRequest, JsonRpcResponse, ShimContext,
+    CAP_DAEMON_GUIDANCE_V1, CAP_DOORBELL_FALLBACK_V1, CAP_MESSAGE_V1, CAP_RESTARTING_NOTIF_V1,
+    CAP_TOOL_CATALOG_V1, ClientBuildInfo, ClientKind, DaemonBuildInfo, HelloParams, HelloResult,
+    IPC_VERSION, JsonRpcRequest, JsonRpcResponse, ShimContext,
 };
 use agentchat_platform_api::{AppPaths, IpcStream, LocalIpc};
 use agentchat_platform_portable::discover_endpoint;
@@ -62,6 +62,7 @@ pub const SHIM_CAPABILITIES: &[&str] = &[
     CAP_TOOL_CATALOG_V1,
     CAP_DOORBELL_FALLBACK_V1,
     CAP_RESTARTING_NOTIF_V1,
+    CAP_MESSAGE_V1,
 ];
 
 /// Retry delays (ms) when `daemon.hello` hits a transient `-32000` cookie-rotation race.

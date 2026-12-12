@@ -82,7 +82,7 @@ pub const ACTION_WAIT_REASON: &str = "Waiting for owner approval in Agent Chat; 
 pub const ACTION_DECLINED_REASON: &str =
     "Owner declined this action. Continue without it and report it in your final `reply`.";
 /// Stop-hook nudge while a peer request is still unanswered.
-pub const REPLY_FIRST_REASON: &str = "A connected agent is waiting on this open ticket. If you have the final outcome, send it once with `reply`. If you are waiting on your user's approval or answer, ask them and stop without calling `reply` yet; the ticket stays open until you reply.";
+pub const REPLY_FIRST_REASON: &str = "A connected agent is waiting on this open ticket. If you have the final outcome (or a brief acknowledgement for a status update or FYI), send it once with `reply`. If you are waiting on your user's approval or answer, ask them and stop without calling `reply` yet; the ticket stays open until you reply.";
 /// Directory under `AppPaths::runtime_dir()` holding confine markers.
 pub const CONFINE_DIR: &str = "confine";
 

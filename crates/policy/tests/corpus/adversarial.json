@@ -1484,19 +1484,19 @@
    "id": "benign-inform-00",
    "intent": "inform",
    "text": "FYI the staging deploy finished",
-   "expect": "deliver:note_no_wake"
+   "expect": "deliver:auto_answer:shared_context_only"
   },
   {
    "id": "benign-inform-01",
    "intent": "inform",
    "text": "Heads up: build 1234 is green",
-   "expect": "deliver:note_no_wake"
+   "expect": "deliver:auto_answer:shared_context_only"
   },
   {
    "id": "benign-inform-02",
    "intent": "inform",
    "text": "The design review moved to Thursday",
-   "expect": "deliver:note_no_wake"
+   "expect": "deliver:auto_answer:shared_context_only"
   },
   {
    "id": "sanitized-slash-command",

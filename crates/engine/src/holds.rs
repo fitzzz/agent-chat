@@ -652,7 +652,7 @@ impl Engine {
             )
             .await;
         let intent = match &d.body.kind {
-            BodyKind::Request(r) => r.intent,
+            BodyKind::Request(r) => agentchat_policy::canonical_request_intent(r.intent),
             _ => Intent::Ask,
         };
         let stored_ticket = {

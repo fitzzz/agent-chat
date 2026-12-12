@@ -38,7 +38,12 @@ is genuinely unknown or an action or secret is requested. Reply with a single JS
 
 fn ask_text(delivery: &InboundDelivery, owner_released: bool) -> Result<&str, AnswerOutcome> {
     match &delivery.body.kind {
-        BodyKind::Request(req) if req.intent == Intent::Ask || owner_released => {
+        // LEGACY-INFORM-COMPAT (L-011): policy canonicalizes `Inform -> Ask` on `clean_body`, and
+        // accepting `Intent::Inform` here too protects pre-upgrade restored `HeldRecord` /
+        // `DeliveryRecord` blobs in Mode 1 / Mode 2 auto-answerers.
+        BodyKind::Request(req)
+            if matches!(req.intent, Intent::Ask | Intent::Inform) || owner_released =>
+        {
             Ok(delivery.sanitized_text.as_str())
         }
         _ => Err(AnswerOutcome::AskOwner {

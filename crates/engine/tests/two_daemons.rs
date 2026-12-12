@@ -1575,27 +1575,66 @@ async fn publish_note_enforces_outbound_dlp_and_inbox_include_notes_filters_info
         1
     );
 
-    // Inform messages stay filtered out of inbox unless `include_notes: true`.
-    bob.engine
+    // Internal daemon-authored Mode 2 side-helper digest notes stay filtered out of default
+    // `inbox()` unless `include_notes: true` (`is_note == true => DaemonNotice` invariant), while
+    // peer-authored messages (even legacy `Intent::Inform`) NEVER route to a quiet note.
+    let mode2_alice = world
+        .node_with(
+            "AliceMode2",
+            DaemonConfig::default(),
+            None,
+            Some(ScriptedAnswerer::new(
+                AnsweringMode::ReadOnlySideHelper,
+                "Webhook timeout is 10s.",
+                true,
+            )),
+        )
+        .await;
+    let mode2_bob = world.node("BobMode2").await;
+    let mode2_share = share_between(
+        &mode2_alice,
+        &mode2_bob,
+        Some(AnsweringMode::SharedContextOnly),
+    )
+    .await;
+    mode2_alice
+        .engine
+        .set_mode(
+            &Node::shell(),
+            &mode2_share.session,
+            AnsweringMode::ReadOnlySideHelper,
+            ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+    let mode2_res = mode2_bob
+        .engine
         .ask(
-            &bob.me_mcp(),
+            &mode2_bob.me_mcp(),
             AskParams {
-                peer: share.title.clone(),
+                peer: mode2_share.title.clone(),
                 text: "FYI we bumped the webhook timeout to 10s.".into(),
                 intent: Intent::Inform,
                 thread: None,
                 refs: vec![],
-                wait_s: None,
+                wait_s: Some(2),
                 turn_budget: None,
             },
         )
         .await
         .unwrap();
-    assert!(eventually(2_000, || alice.endpoints.note_count() == 1).await);
-    let without_notes = alice.engine.inbox(&alice.me_mcp(), &InboxParams::default());
+    assert_eq!(mode2_res.state, TaskState::Completed);
+    assert_eq!(
+        mode2_res.guidance.as_deref(),
+        Some(agentchat_policy::guidance::INTENT_RETIRED_NOTICE)
+    );
+    assert!(eventually(2_000, || mode2_alice.endpoints.note_count() == 1).await);
+    let without_notes = mode2_alice
+        .engine
+        .inbox(&mode2_alice.me_mcp(), &InboxParams::default());
     assert!(without_notes.items.is_empty());
-    let with_notes = alice.engine.inbox(
-        &alice.me_mcp(),
+    let with_notes = mode2_alice.engine.inbox(
+        &mode2_alice.me_mcp(),
         &InboxParams {
             limit: None,
             include_notes: true,
@@ -1603,7 +1642,16 @@ async fn publish_note_enforces_outbound_dlp_and_inbox_include_notes_filters_info
         },
     );
     assert_eq!(with_notes.items.len(), 1);
-    assert!(with_notes.items[0].framed_text.contains("webhook timeout"));
+    assert_eq!(
+        with_notes.items[0].item_kind,
+        Some(agentchat_policy::InboxItemKind::DaemonNotice),
+        "only daemon-authored quiet digests may be stored with is_note = true"
+    );
+    assert!(
+        with_notes.items[0]
+            .framed_text
+            .contains("Side-helper answered")
+    );
 }
 
 // =================================================================================================
@@ -2076,7 +2124,7 @@ async fn control_receipt_and_grant_revoked_enforce_object_ownership() {
 async fn tainted_lease_serializes_overlapping_live_approvals_binds_reply_decrements_on_stop_and_persists()
  {
     let w = World::new();
-    let mut alice = w.node("Alice").await;
+    let mut alice = w.node_with("Alice", live_test_cfg(), None, None).await;
     let bob = w.node("Bob").await;
 
     let share = share_between(&alice, &bob, Some(AnsweringMode::AskMeFirst)).await;
@@ -3982,5 +4030,581 @@ async fn slow_same_thread_auto_answer_loop_still_trips_g9_loop_breaker() {
             .pending_holds()
             .iter()
             .any(|(_, reason, _)| *reason == HoldReason::LoopBreaker)
+    );
+}
+
+// =================================================================================================
+// ICR MSG-UNIFY-001: Unified Waking Messaging & Legacy Inform Compatibility Tests
+// =================================================================================================
+
+fn live_test_cfg() -> DaemonConfig {
+    DaemonConfig {
+        write_private_file: Some(Arc::new(|path: &std::path::Path, bytes: &[u8]| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(path, bytes).map_err(|e| e.to_string())
+        })),
+        ..DaemonConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn incident_staging_ready_wait0_legacy_inform_emits_v1_ask_and_wakes_live_session() {
+    let w = World::new();
+    let lum = w.node_with("Lum", live_test_cfg(), None, None).await;
+    let fitz = w.node_with("Fitz", live_test_cfg(), None, None).await;
+    lum.engine.record_hook_heartbeat(&lum.endpoint, "agy");
+    let share = share_between(&lum, &fitz, Some(AnsweringMode::LiveReadOnly)).await;
+
+    // Reproduce the 2026-12-11 incident: an un-restarted older shim on Fitz's machine sends a
+    // staging-ready status update with `intent: Intent::Inform` and `wait_s: Some(0)`.
+    let sent = fitz
+        .engine
+        .ask(
+            &fitz.me_mcp(),
+            AskParams {
+                peer: share.title.clone(),
+                text: "Staging is ready for ISO expansion testing.".into(),
+                intent: Intent::Inform,
+                thread: None,
+                refs: vec![],
+                wait_s: Some(0),
+                turn_budget: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.state, TaskState::Submitted);
+    assert_eq!(
+        sent.guidance.as_deref(),
+        Some(agentchat_policy::guidance::INTENT_RETIRED_NOTICE)
+    );
+    assert_eq!(fitz.engine.doctor().await.legacy_inform_outbound, 1);
+
+    // Decrypt the actual wire envelope in Fitz's TapLink: MUST carry v1 `Intent::Ask` so old
+    // v0.116..v0.123 daemons (Lum/Kris on Paseo) wake immediately without upgrading first!
+    let sent_envelopes = fitz.link.sent.lock().unwrap().clone();
+    let request_body = sent_envelopes
+        .iter()
+        .find_map(|(_, env)| {
+            let opened = agentchat_crypto::open_envelope(
+                env,
+                &fitz.addr,
+                &fitz.engine.public_keys(),
+                &lum.addr,
+                &lum.engine.keys_snapshot(),
+            )
+            .ok()?;
+            let body: agentchat_protocol::EnvelopeBody =
+                serde_json::from_slice(opened.body()).ok()?;
+            matches!(body.kind, agentchat_protocol::BodyKind::Request(_)).then_some(body)
+        })
+        .expect("captured wire Request envelope");
+    assert!(
+        matches!(
+            &request_body.kind,
+            agentchat_protocol::BodyKind::Request(r) if r.intent == Intent::Ask
+        ),
+        "outbound wire envelope must canonicalize legacy inform to Intent::Ask: {request_body:?}"
+    );
+
+    // Lum's live session wakes with a LiveQuestion doorbell (zero quiet notes!) and sees the
+    // update in default `inbox(include_notes: false)`.
+    assert!(eventually(2_000, || lum.endpoints.ring_count() == 1).await);
+    assert_eq!(lum.endpoints.note_count(), 0);
+    let bell = lum.endpoints.rings.lock().unwrap()[0].1.clone();
+    assert_eq!(bell.kind, DoorbellKind::LiveQuestion);
+    assert!(
+        bell.render().contains("message for your open session"),
+        "unexpected doorbell text: {}",
+        bell.render()
+    );
+
+    let inbox = lum.engine.inbox(&lum.me_mcp(), &InboxParams::default());
+    assert_eq!(inbox.items.len(), 1);
+    assert_eq!(inbox.items[0].intent, Intent::Ask);
+    assert_eq!(
+        inbox.items[0].item_kind,
+        Some(agentchat_policy::InboxItemKind::Request)
+    );
+    assert!(inbox.items[0].framed_text.contains("Staging is ready"));
+
+    // Lum closes the ticket with a brief acknowledgement reply -> Fitz's ticket completes and
+    // rings ReplyReady without opening any reciprocal inbound ticket on Fitz.
+    lum.engine
+        .reply(
+            &lum.me_mcp(),
+            ReplyParams {
+                ticket: inbox.items[0].ticket.clone(),
+                text: "Received, running verification now.".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || {
+            fitz.engine
+                .ticket(&sent.ticket)
+                .is_some_and(|t| t.state == TaskState::Completed)
+        })
+        .await
+    );
+    assert!(eventually(2_000, || fitz.endpoints.ring_count() == 1).await);
+    assert_eq!(
+        fitz.endpoints.rings.lock().unwrap()[0].1.kind,
+        DoorbellKind::ReplyReady
+    );
+    assert_eq!(
+        fitz.engine
+            .ticket(&sent.ticket)
+            .unwrap()
+            .reply_text
+            .as_deref(),
+        Some("Received, running verification now.")
+    );
+}
+
+#[tokio::test]
+async fn raw_legacy_wire_inform_wakes_live_session_enforces_modes_g4_g9_and_closes_old_sender_ticket()
+ {
+    let w = World::new();
+    let mut cfg = live_test_cfg();
+    cfg.limits.max_auto_round_trips_per_thread = 2;
+    let fitz = w.node_with("Fitz", cfg, None, None).await;
+    let lum = w.node("Lum").await;
+    fitz.engine.record_hook_heartbeat(&fitz.endpoint, "agy");
+    let share = share_between(&fitz, &lum, Some(AnsweringMode::LiveReadOnly)).await;
+    let rec = lum
+        .store
+        .list_received_shares()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.session == share.session)
+        .unwrap();
+
+    // Helper to seal an ACTUAL raw signed v1 `Intent::Inform` envelope directly (simulating Lum
+    // running an older v0.116..v0.123 daemon that still transmits `intent: "inform"` on the wire).
+    let make_raw_inform = |id_byte: u8,
+                           thread: ThreadId,
+                           task: TaskId,
+                           grant: GrantId,
+                           target: SharedSessionId,
+                           text: &str| {
+        let body = agentchat_protocol::EnvelopeBody {
+            thread,
+            task,
+            seq: 0,
+            hops: 0,
+            target: Some(target),
+            binding_generation: 0,
+            kind: agentchat_protocol::BodyKind::Request(agentchat_protocol::Request {
+                intent: Intent::Inform,
+                text: text.to_string(),
+                refs: vec![],
+                turn_budget: None,
+            }),
+        };
+        let hdr = agentchat_protocol::EnvelopeHeader {
+            v: agentchat_protocol::PROTOCOL_VERSION,
+            id: agentchat_protocol::EnvelopeId::from_timestamp_and_random(
+                T0 + u64::from(id_byte) * 1_000,
+                [id_byte; 10],
+            ),
+            from: lum.addr.clone(),
+            to: fitz.addr.clone(),
+            to_kem_key: fitz.engine.public_keys().kem_key_id,
+            grant,
+            sent_at: w.clock.now(),
+            ttl_s: 600,
+            suite: agentchat_protocol::CipherSuite::X25519ChaCha20,
+        };
+        let sealed = agentchat_crypto::seal_envelope(
+            &hdr,
+            &serde_json::to_vec(&body).unwrap(),
+            &lum.engine.keys_snapshot(),
+            &fitz.engine.public_keys(),
+            &mut agentchat_testkit::SeededRng::new(u64::from(id_byte)),
+        )
+        .unwrap();
+        (hdr, sealed)
+    };
+
+    // 1. Clean raw wire `Intent::Inform` wakes Fitz's LiveReadOnly session, records
+    // `legacy_inform_inbound`, and allows Fitz to close via `reply`.
+    let thread = ThreadId::from_timestamp_and_random(T0 + 1, [41; 10]);
+    let task1 = TaskId::from_timestamp_and_random(T0 + 1, [42; 10]);
+    let (hdr1, sealed1) = make_raw_inform(
+        1,
+        thread.clone(),
+        task1.clone(),
+        rec.grant.clone(),
+        share.session.clone(),
+        "Heads up: API migration finished.",
+    );
+    let out1 = fitz
+        .engine
+        .handle_incoming(agentchat_ports::Incoming {
+            envelope: sealed1,
+            ack: agentchat_ports::AckToken {
+                link: agentchat_ports::LinkKind::Relay,
+                cursor: 1,
+                envelope_id: hdr1.id.clone(),
+            },
+            received_via: agentchat_ports::LinkKind::Relay,
+        })
+        .await;
+    assert_eq!(
+        out1,
+        agentchat_engine::pipeline::inbound::InboundOutcome::Processed
+    );
+    assert_eq!(fitz.engine.doctor().await.legacy_inform_inbound, 1);
+    assert_eq!(fitz.endpoints.ring_count(), 1);
+    assert_eq!(fitz.endpoints.note_count(), 0);
+    assert_eq!(
+        fitz.endpoints.rings.lock().unwrap()[0].1.kind,
+        DoorbellKind::LiveQuestion
+    );
+    let inbox = fitz.engine.inbox(&fitz.me_mcp(), &InboxParams::default());
+    assert_eq!(inbox.items.len(), 1);
+    assert_eq!(inbox.items[0].ticket, task1);
+    assert_eq!(inbox.items[0].intent, Intent::Ask);
+    assert_eq!(
+        inbox.items[0].item_kind,
+        Some(agentchat_policy::InboxItemKind::Request)
+    );
+    fitz.engine
+        .reply(
+            &fitz.me_mcp(),
+            ReplyParams {
+                ticket: task1.clone(),
+                text: "Got it, thanks!".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Verify Fitz transmitted a real `BodyKind::Reply` for Lum's raw `Inform` ticket (which
+    // completes Lum's outbound ticket even on pre-v0.120 daemons via `ticket_matches_response`).
+    let fitz_sent = fitz.link.sent.lock().unwrap().clone();
+    let has_reply = fitz_sent.iter().any(|(_, env)| {
+        agentchat_crypto::open_envelope(
+            env,
+            &fitz.addr,
+            &fitz.engine.public_keys(),
+            &lum.addr,
+            &lum.engine.keys_snapshot(),
+        )
+        .ok()
+        .and_then(|o| serde_json::from_slice::<agentchat_protocol::EnvelopeBody>(o.body()).ok())
+        .is_some_and(|b| {
+            b.task == task1 && matches!(b.kind, agentchat_protocol::BodyKind::Reply(_))
+        })
+    });
+    assert!(
+        has_reply,
+        "Fitz must reply with BodyKind::Reply to close Lum's Inform ticket"
+    );
+
+    // 2. G9 loop-breaker counts legacy Inform turns on the same thread (turn 2 passes, turn 3 holds).
+    let task2 = TaskId::from_timestamp_and_random(T0 + 2, [43; 10]);
+    let (hdr2, sealed2) = make_raw_inform(
+        2,
+        thread.clone(),
+        task2.clone(),
+        rec.grant.clone(),
+        share.session.clone(),
+        "Second legacy inform on same thread.",
+    );
+    fitz.engine
+        .handle_incoming(agentchat_ports::Incoming {
+            envelope: sealed2,
+            ack: agentchat_ports::AckToken {
+                link: agentchat_ports::LinkKind::Relay,
+                cursor: 2,
+                envelope_id: hdr2.id.clone(),
+            },
+            received_via: agentchat_ports::LinkKind::Relay,
+        })
+        .await;
+    let inbox2 = fitz.engine.inbox(&fitz.me_mcp(), &InboxParams::default());
+    assert_eq!(inbox2.items.len(), 1);
+    fitz.engine
+        .reply(
+            &fitz.me_mcp(),
+            ReplyParams {
+                ticket: task2,
+                text: "Noted #2.".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let task3 = TaskId::from_timestamp_and_random(T0 + 3, [44; 10]);
+    let (hdr3, sealed3) = make_raw_inform(
+        3,
+        thread.clone(),
+        task3.clone(),
+        rec.grant.clone(),
+        share.session.clone(),
+        "Third legacy inform exceeds max_auto_round_trips_per_thread=2.",
+    );
+    fitz.engine
+        .handle_incoming(agentchat_ports::Incoming {
+            envelope: sealed3,
+            ack: agentchat_ports::AckToken {
+                link: agentchat_ports::LinkKind::Relay,
+                cursor: 3,
+                envelope_id: hdr3.id.clone(),
+            },
+            received_via: agentchat_ports::LinkKind::Relay,
+        })
+        .await;
+    assert!(
+        fitz.engine
+            .pending_holds()
+            .iter()
+            .any(|(_, reason, _)| *reason == HoldReason::LoopBreaker),
+        "legacy Inform must trip G9 LoopBreaker on turn 3"
+    );
+
+    // 3. `AskMeFirst` mode holds legacy wire `Inform` visibly (closing the I3 side-door) with
+    // canonical `Intent::Ask` on both the ticket and the hold card.
+    let share_amf = share_between(&fitz, &lum, Some(AnsweringMode::AskMeFirst)).await;
+    let rec_amf = lum
+        .store
+        .list_received_shares()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.session == share_amf.session)
+        .unwrap();
+    let task_amf = TaskId::from_timestamp_and_random(T0 + 4, [45; 10]);
+    let (hdr_amf, sealed_amf) = make_raw_inform(
+        4,
+        ThreadId::from_timestamp_and_random(T0 + 4, [46; 10]),
+        task_amf.clone(),
+        rec_amf.grant.clone(),
+        share_amf.session.clone(),
+        "Update sent to AskMeFirst session.",
+    );
+    fitz.engine
+        .handle_incoming(agentchat_ports::Incoming {
+            envelope: sealed_amf,
+            ack: agentchat_ports::AckToken {
+                link: agentchat_ports::LinkKind::Relay,
+                cursor: 4,
+                envelope_id: hdr_amf.id.clone(),
+            },
+            received_via: agentchat_ports::LinkKind::Relay,
+        })
+        .await;
+    assert!(
+        fitz.engine
+            .pending_holds()
+            .iter()
+            .any(|(_, reason, _)| *reason == HoldReason::AskMeFirstMode),
+        "AskMeFirst must hold legacy Inform instead of leaking it silently into inbox"
+    );
+    assert_eq!(
+        fitz.engine.ticket(&task_amf).unwrap().intent,
+        Intent::Ask,
+        "held legacy Inform ticket must store canonical Intent::Ask"
+    );
+}
+
+#[tokio::test]
+async fn load_inbox_rescues_pre_upgrade_inform_notes_while_mode2_digests_stay_quiet_and_crash_upgrade_never_strands_ticket()
+ {
+    use agentchat_policy::InboxItemKind;
+
+    let w = World::new();
+    let mut alice = w.node_with("Alice", live_test_cfg(), None, None).await;
+    let bob = w.node("Bob").await;
+    alice.engine.record_hook_heartbeat(&alice.endpoint, "agy");
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let rec = bob
+        .store
+        .list_received_shares()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.session == share.session)
+        .unwrap();
+
+    let tk_inform = TaskId::from_timestamp_and_random(T0 + 10, [61; 10]);
+    let tk_digest = TaskId::from_timestamp_and_random(T0 + 11, [62; 10]);
+    let tk_crash = TaskId::from_timestamp_and_random(T0 + 12, [64; 10]);
+    let th = ThreadId::from_timestamp_and_random(T0 + 10, [63; 10]);
+
+    // Seed the encrypted SecretStore inbox as a pre-upgrade daemon would have persisted it:
+    // 1. A stranded unread peer `Inform` note (`is_note: true`, `item_kind: "inform"`).
+    // 2. A Mode 2 `SideHelperAnswered` quiet digest (`is_note: true`, `item_kind: "daemon_notice"`).
+    // 3. A crash-boundary peer `Inform` note for `tk_crash` whose unprocessed envelope arrives next.
+    let pre_upgrade_json = serde_json::json!([
+        {
+            "endpoint": alice.endpoint.0,
+            "item": {
+                "ticket": tk_inform,
+                "thread": th,
+                "from_display": "Fitz - office",
+                "intent": "inform",
+                "framed_text": "Stranded pre-upgrade staging-ready note.",
+                "received_at": T0 + 10,
+                "source": "peer",
+                "from_device": "office",
+                "item_kind": "inform"
+            },
+            "is_note": true
+        },
+        {
+            "endpoint": alice.endpoint.0,
+            "item": {
+                "ticket": tk_digest,
+                "thread": th,
+                "from_display": "Fitz - office",
+                "intent": "inform",
+                "framed_text": "[agent-chat] Side-helper answered Fitz on work (read-only).",
+                "received_at": T0 + 11,
+                "source": "peer",
+                "item_kind": "daemon_notice"
+            },
+            "is_note": true
+        },
+        {
+            "endpoint": alice.endpoint.0,
+            "item": {
+                "ticket": tk_crash,
+                "thread": th,
+                "from_display": "Bob",
+                "intent": "inform",
+                "framed_text": "Crash-interrupted pre-upgrade note.",
+                "received_at": T0 + 12,
+                "source": "peer",
+                "item_kind": "inform"
+            },
+            "is_note": true
+        }
+    ]);
+
+    let raw_view_key = alice
+        .secrets
+        .get("agentchat/view-key")
+        .await
+        .unwrap()
+        .expect("view key persisted in SecretStore");
+    let view_key: [u8; 32] = raw_view_key.as_slice().try_into().unwrap();
+    let plain = serde_json::to_vec(&pre_upgrade_json).unwrap();
+    let (ct, nonce) = agentchat_crypto::seal_at_rest(
+        &view_key,
+        b"agentchat/v1/pending-inbox-entries",
+        &plain,
+        &mut agentchat_testkit::SeededRng::new(61),
+    )
+    .unwrap();
+    let mut blob = Vec::with_capacity(24 + ct.len());
+    blob.extend_from_slice(&nonce);
+    blob.extend_from_slice(&ct);
+    alice
+        .secrets
+        .put("agentchat/pending-inbox-entries", &blob)
+        .await
+        .unwrap();
+
+    // Restart Alice's engine so `load_inbox` runs cleanly on the pre-upgrade persisted entries.
+    w.restart(&mut alice).await;
+    alice.engine.record_hook_heartbeat(&alice.endpoint, "agy");
+
+    // Pre-upgrade stranded Inform notes are rescued (`is_note: false`) without opening a ticket or
+    // ringing on startup; Mode 2 DaemonNotice stays quiet (`is_note: true`).
+    assert_eq!(alice.endpoints.ring_count(), 0);
+    assert!(alice.engine.ticket(&tk_inform).is_none());
+
+    // Simulate crash-boundary replay: raw wire `Inform` envelope for `tk_crash` arrives on the
+    // upgraded daemon while the pre-upgrade closed `Inform` note for `tk_crash` is in inbox.
+    // `on_auto_live` MUST replace it with a live `Request` entry and NEVER strand a Working ticket.
+    let crash_body = agentchat_protocol::EnvelopeBody {
+        thread: th.clone(),
+        task: tk_crash.clone(),
+        seq: 0,
+        hops: 0,
+        target: Some(share.session.clone()),
+        binding_generation: 0,
+        kind: agentchat_protocol::BodyKind::Request(agentchat_protocol::Request {
+            intent: Intent::Inform,
+            text: "Crash-interrupted pre-upgrade note.".into(),
+            refs: vec![],
+            turn_budget: None,
+        }),
+    };
+    let crash_hdr = agentchat_protocol::EnvelopeHeader {
+        v: agentchat_protocol::PROTOCOL_VERSION,
+        id: agentchat_protocol::EnvelopeId::from_timestamp_and_random(T0 + 20, [65; 10]),
+        from: bob.addr.clone(),
+        to: alice.addr.clone(),
+        to_kem_key: alice.engine.public_keys().kem_key_id,
+        grant: rec.grant.clone(),
+        sent_at: w.clock.now(),
+        ttl_s: 600,
+        suite: agentchat_protocol::CipherSuite::X25519ChaCha20,
+    };
+    let crash_sealed = agentchat_crypto::seal_envelope(
+        &crash_hdr,
+        &serde_json::to_vec(&crash_body).unwrap(),
+        &bob.engine.keys_snapshot(),
+        &alice.engine.public_keys(),
+        &mut agentchat_testkit::SeededRng::new(65),
+    )
+    .unwrap();
+    alice
+        .engine
+        .handle_incoming(agentchat_ports::Incoming {
+            envelope: crash_sealed,
+            ack: agentchat_ports::AckToken {
+                link: agentchat_ports::LinkKind::Relay,
+                cursor: 65,
+                envelope_id: crash_hdr.id.clone(),
+            },
+            received_via: agentchat_ports::LinkKind::Relay,
+        })
+        .await;
+    assert_eq!(alice.endpoints.ring_count(), 1);
+
+    let default_inbox = alice.engine.inbox(&alice.me_mcp(), &InboxParams::default());
+    // Default inbox exposes: (1) rescued `tk_inform` (closed Inform), (2) upgraded `tk_crash`
+    // (open live Request, zero duplicate Inform copy!), and NEVER the Mode 2 DaemonNotice!
+    assert_eq!(default_inbox.items.len(), 2, "{:?}", default_inbox.items);
+    assert!(
+        default_inbox
+            .items
+            .iter()
+            .any(|i| i.ticket == tk_inform && i.item_kind == Some(InboxItemKind::Inform))
+    );
+    assert!(default_inbox.items.iter().any(|i| i.ticket == tk_crash
+        && i.item_kind == Some(InboxItemKind::Request)
+        && i.intent == Intent::Ask));
+    assert!(
+        !default_inbox.items.iter().any(|i| i.ticket == tk_digest),
+        "Mode 2 side-helper digest must stay hidden unless include_notes = true"
+    );
+
+    // `include_notes: true` reveals the quiet Mode 2 DaemonNotice digest.
+    let notes_inbox = alice.engine.inbox(
+        &alice.me_mcp(),
+        &InboxParams {
+            limit: None,
+            include_notes: true,
+            ticket: None,
+        },
+    );
+    assert!(
+        notes_inbox
+            .items
+            .iter()
+            .any(|i| i.ticket == tk_digest && i.item_kind == Some(InboxItemKind::DaemonNotice))
     );
 }

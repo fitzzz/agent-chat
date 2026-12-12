@@ -559,6 +559,7 @@ const SAFE_AGENTCHAT_SUBCOMMANDS: &[&str] = &[
     "sessions",
     "doctor",
     "ask",
+    "message",
     "inbox",
     "reply",
     "share",
@@ -1554,7 +1555,7 @@ pub fn evaluate_tool_with_scope(
     } = scope;
     if let Some(tool) = agentchat_tool_suffix(tool_name) {
         return match tool {
-            "ask" => match phase {
+            "ask" | "message" => match phase {
                 ConfinePhase::Answering => ConfineVerdict::HardDeny(reasons::ASK_WHILE_ANSWERING),
                 ConfinePhase::Cooling if same_peer_target => ConfineVerdict::Allow,
                 ConfinePhase::Cooling => ConfineVerdict::HardDeny(reasons::ASK_THIRD_PEER),
@@ -2573,10 +2574,53 @@ mod tests {
             "grep -rn 'agentchat update' docs/",
             "git commit -m 'update agentchat daemon docs'",
             "agentchat ask bob 'please update the docs'",
+            "agentchat message bob 'staging is ready'",
         ] {
             assert!(
                 !is_self_protected_command(benign),
                 "unexpectedly fenced benign cmd: {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn message_tool_alias_obeys_same_hop_containment_as_ask() {
+        for tool in ["mcp__agent-chat__ask", "mcp__agent-chat__message"] {
+            assert_eq!(
+                evaluate_tool(
+                    HarnessKind::Claude,
+                    ConfinePhase::Answering,
+                    ConfineCapability::WorkspaceActions,
+                    tool,
+                    &json!({"peer": "bob", "text": "update"}),
+                    true,
+                    true,
+                ),
+                ConfineVerdict::HardDeny(reasons::ASK_WHILE_ANSWERING)
+            );
+            assert_eq!(
+                evaluate_tool(
+                    HarnessKind::Claude,
+                    ConfinePhase::Cooling,
+                    ConfineCapability::WorkspaceActions,
+                    tool,
+                    &json!({"peer": "bob", "text": "update"}),
+                    true,
+                    true,
+                ),
+                ConfineVerdict::Allow
+            );
+            assert_eq!(
+                evaluate_tool(
+                    HarnessKind::Claude,
+                    ConfinePhase::Cooling,
+                    ConfineCapability::WorkspaceActions,
+                    tool,
+                    &json!({"peer": "charlie", "text": "fanout"}),
+                    false,
+                    true,
+                ),
+                ConfineVerdict::HardDeny(reasons::ASK_THIRD_PEER)
             );
         }
     }

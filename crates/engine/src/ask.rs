@@ -692,6 +692,15 @@ impl Engine {
             // In-place upgrade: pair this accepted link back so the peer can ask us too.
             self.upgrade_unpaired_shares(ep, Some(&share.grant)).await;
         }
+        // LEGACY-INFORM-COMPAT (L-011): canonicalize retired `Intent::Inform` -> `Intent::Ask`
+        // before sealing so even un-restarted older shims wake older receivers reliably (ICR
+        // MSG-UNIFY-001). Never coerces `RequestAction` or `Handoff` (Law L8).
+        let legacy_inform_coerced = params.intent == agentchat_protocol::Intent::Inform;
+        let effective_intent = agentchat_policy::canonical_request_intent(params.intent);
+        if legacy_inform_coerced {
+            let mut st = self.state();
+            st.legacy_inform_outbound = st.legacy_inform_outbound.saturating_add(1);
+        }
         let thread = params
             .thread
             .clone()
@@ -752,7 +761,7 @@ impl Engine {
             target: Some(share.session.clone()),
             binding_generation: 0,
             kind: BodyKind::Request(Request {
-                intent: params.intent,
+                intent: effective_intent,
                 text: params.text.clone(),
                 refs: params.refs.clone(),
                 turn_budget,
@@ -775,7 +784,7 @@ impl Engine {
                     grant: share.grant.clone(),
                     session: Some(share.session.clone()),
                     endpoint: caller.endpoint.clone(),
-                    intent: params.intent,
+                    intent: effective_intent,
                     state: TaskState::Submitted,
                     reason: None,
                     reply_text: None,
@@ -798,7 +807,7 @@ impl Engine {
                     grant: share.grant.clone(),
                     session: Some(share.session.clone()),
                     endpoint: caller.endpoint.clone(),
-                    intent: params.intent,
+                    intent: effective_intent,
                     created_at: now,
                 },
             );
@@ -830,7 +839,7 @@ impl Engine {
                 self.record_activity(
                     agentchat_server_contract::ActivityEventKind::RequestSent,
                     format!(
-                        "Asked {} on {title}",
+                        "Messaged {} on {title}",
                         sanitize_label(&share.owner_display, MAX_LABEL_CHARS, "a teammate")
                     ),
                     None,
@@ -1008,7 +1017,7 @@ impl Engine {
             turns_remaining: self.turns_remaining(&thread),
             reply_source,
             reply_from,
-            guidance: None,
+            guidance: legacy_inform_coerced.then(|| guidance::INTENT_RETIRED_NOTICE.to_string()),
             preamble_own,
             preamble_peer,
         })

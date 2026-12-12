@@ -424,10 +424,10 @@ fn g8_rate_and_budget() {
     ctx.budget_exceeded = true;
     let v = eval(&w, &ctx, &request(Intent::Ask, "q"));
     assert_eq!(label(&v), "hold:budget_exceeded");
-    // Inform does not consume model budget.
+    // Legacy Inform now consumes model budget identically to Ask (ICR MSG-UNIFY-001).
     assert_eq!(
         label(&eval(&w, &ctx, &request(Intent::Inform, "fyi"))),
-        "deliver:note_no_wake"
+        "hold:budget_exceeded"
     );
 }
 
@@ -570,13 +570,14 @@ fn g13_routing_and_repo_clamp() {
         ..RepoPolicy::default()
     });
     assert_eq!(label(&eval(&w, &ctx, &ask)), "hold:ask_me_first_mode");
+    // Legacy Inform follows the exact same mode routing as Ask (never NoteNoWake).
     assert_eq!(
         label(&eval(
             &w,
             &Ctx::new(&w),
             &request(Intent::Inform, "fyi build is green")
         )),
-        "deliver:note_no_wake"
+        "deliver:auto_answer:shared_context_only"
     );
     let _ = ReasonCode::HeldForOwner;
 }
@@ -604,12 +605,87 @@ fn g13_live_read_only_routes_only_with_confinement() {
         label(&eval(&w, &ctx, &ask)),
         "deliver:auto_answer:shared_context_only"
     );
-    // Inform never wakes the live session.
+    // Legacy Inform wakes the live session under the exact same confinement rules as Ask.
     ctx.repo_policy = None;
-    assert_eq!(
-        label(&eval(&w, &ctx, &request(Intent::Inform, "fyi"))),
-        "deliver:note_no_wake"
-    );
+    let v_inform = eval(&w, &ctx, &request(Intent::Inform, "fyi"));
+    assert_eq!(label(&v_inform), "deliver:auto_live_read_only");
+    let InboundVerdict::Deliver(d_inform) = v_inform else {
+        panic!("expected delivery for legacy inform");
+    };
+    assert!(matches!(
+        &d_inform.get().body.kind,
+        BodyKind::Request(r) if r.intent == Intent::Ask
+    ));
+    assert!(d_inform.receipt().stages.iter().any(|s| {
+        s.stage == Stage::Authorization
+            && s.passed
+            && s.note.as_deref() == Some("g4:legacy_inform_as_message")
+    }));
+}
+
+mod legacy_inform {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn inform_only_grant_fails_closed_at_g4_without_privilege_escalation() {
+        let w = World::new();
+        let mut ctx = Ctx::new(&w);
+        ctx.grant_mut().intents = BTreeSet::from([Intent::Inform]);
+        let v = eval(&w, &ctx, &request(Intent::Inform, "staging is ready"));
+        assert_eq!(label(&v), "reject:not_authorized");
+        assert_eq!(last_stage(&v).0, Stage::Authorization);
+        assert_eq!(last_stage(&v).2.as_deref(), Some("g4:intent_not_granted"));
+    }
+
+    #[test]
+    fn legacy_inform_matches_ask_across_every_mode_and_loop_breaker() {
+        let w = World::new();
+        let inform = request(Intent::Inform, "Staging is ready.");
+        for (mode, confined, expected) in [
+            (AnsweringMode::AskMeFirst, false, "hold:ask_me_first_mode"),
+            (
+                AnsweringMode::SharedContextOnly,
+                false,
+                "deliver:auto_answer:shared_context_only",
+            ),
+            (
+                AnsweringMode::ReadOnlySideHelper,
+                false,
+                "deliver:auto_answer:read_only_side_helper",
+            ),
+            (
+                AnsweringMode::LiveReadOnly,
+                false,
+                "hold:live_confinement_unavailable",
+            ),
+            (
+                AnsweringMode::LiveReadOnly,
+                true,
+                "deliver:auto_live_read_only",
+            ),
+        ] {
+            let mut ctx = Ctx::new(&w);
+            ctx.grant_mut().mode = mode;
+            ctx.live_confinement_active = confined;
+            let v = eval(&w, &ctx, &inform);
+            assert_eq!(label(&v), expected, "mode={mode:?} confined={confined}");
+            let body_out = match &v {
+                InboundVerdict::Deliver(d) => &d.get().body,
+                InboundVerdict::Hold(h) => &h.get().body,
+                other => panic!("unexpected verdict {other:?}"),
+            };
+            assert!(
+                matches!(&body_out.kind, BodyKind::Request(r) if r.intent == Intent::Ask),
+                "cleared/held body must canonicalize Inform to Ask"
+            );
+        }
+
+        // G9 loop-breaker applies equally to legacy Inform.
+        let mut ctx = Ctx::new(&w);
+        ctx.thread_auto_turns = 20;
+        assert_eq!(label(&eval(&w, &ctx, &inform)), "hold:loop_breaker");
+    }
 }
 
 #[test]

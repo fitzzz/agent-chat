@@ -48,6 +48,20 @@ pub use tripwires::{TRIPWIRES_TOML, risk_chips};
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// LEGACY-INFORM-COMPAT (L-011): Request-only compatibility helper (ICR MSG-UNIFY-001).
+///
+/// Maps retired `Intent::Inform` to `Intent::Ask` while leaving every other intent (`Ask`,
+/// `RequestAction`, `Handoff`, and any future variant) untouched so Law L8 action/handoff gates
+/// can never be silently downgraded. Never apply this to stored grants or non-request inbox
+/// markers (`Reply` / `DaemonNotice`).
+#[must_use]
+pub const fn canonical_request_intent(intent: Intent) -> Intent {
+    match intent {
+        Intent::Inform => Intent::Ask,
+        other => other,
+    }
+}
+
 /// Unforgeable custody token — private fields, ONLY constructible inside `agentchat-policy`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cleared<T> {
@@ -265,7 +279,7 @@ impl Doorbell {
             DoorbellKind::ReplyReady => "reply ready",
             DoorbellKind::ApprovedRequest => "owner-approved request ready",
             DoorbellKind::NoteAvailable => "note available",
-            DoorbellKind::LiveQuestion => "question for your open session",
+            DoorbellKind::LiveQuestion => "message for your open session",
             DoorbellKind::ActionApproved => "owner approved your pending action",
             DoorbellKind::SessionClosed => {
                 return format!(
@@ -285,6 +299,8 @@ impl Doorbell {
 #[serde(rename_all = "snake_case")]
 pub enum QuietNoteKind {
     SideHelperAnswered,
+    // LEGACY-INFORM-COMPAT (L-011): no longer emitted for peer requests (ICR MSG-UNIFY-001);
+    // retained for wire/IPC compatibility until Phase 2b removal.
     InformReceived,
 }
 
@@ -1175,6 +1191,12 @@ fn authorize_request(
     if !grant.intents.contains(&intent) {
         return Err("g4:intent_not_granted");
     }
+    // LEGACY-INFORM-COMPAT (L-011): Law L8 — legacy `Inform` now routes identically to `Ask`
+    // (waking live turns / auto-answerers / holds), so an `Inform`-only grant lacking `Ask` must
+    // fail closed with coarse `NotAuthorized` rather than silently widening privileges.
+    if intent == Intent::Inform && !grant.intents.contains(&Intent::Ask) {
+        return Err("g4:intent_not_granted");
+    }
     if body.target.as_ref().is_some_and(|t| t != &grant.session) {
         return Err("g4:target_mismatch");
     }
@@ -1459,7 +1481,15 @@ fn evaluate_request(
     if let Err(note) = authorize_request(header, body, req.intent, ctx) {
         return ev.reject(Stage::Authorization, note, ReasonCode::NotAuthorized, true);
     }
-    ev.pass(Stage::Authorization);
+    // LEGACY-INFORM-COMPAT (L-011): record content-free audit evidence when a legacy wire
+    // `Intent::Inform` envelope is unified onto the waking `Intent::Ask` pipeline.
+    let was_legacy_inform = req.intent == Intent::Inform;
+    let effective_intent = canonical_request_intent(req.intent);
+    if was_legacy_inform {
+        ev.pass_note(Stage::Authorization, "g4:legacy_inform_as_message");
+    } else {
+        ev.pass(Stage::Authorization);
+    }
 
     // G5: mute drops silently; pause is recorded here but only takes effect after the
     // hard gates G6-G9 so a hold can never carry a request that must be rejected.
@@ -1504,8 +1534,13 @@ fn evaluate_request(
         return ev.drop_silently(Stage::LoopBreaker, "g9:identical_repeat");
     }
 
-    // G10: sanitize (never fails).
-    let (clean_body, content) = analyze_body(body);
+    // G10: sanitize (never fails). Canonicalize legacy `Inform` on the policy-owned copy only
+    // (raw `body` already passed G0 equality) so every downstream route, hold card, ticket, and
+    // auto-answerer agrees on `Intent::Ask`.
+    let (mut clean_body, content) = analyze_body(body);
+    if was_legacy_inform && let BodyKind::Request(clean_req) = &mut clean_body.kind {
+        clean_req.intent = effective_intent;
+    }
     let resolved_target = ctx.grant.map(|g| g.session.clone());
 
     if paused {
@@ -1522,9 +1557,10 @@ fn evaluate_request(
     }
 
     // An action request only rides an automatic route when it carries an `ActGrant`; only then
-    // does it consume the per-thread automatic turn budget.
-    let act_candidate = req.intent == Intent::RequestAction && ctx.act_grant.is_some();
-    let consumes_budget = req.intent == Intent::Ask || act_candidate;
+    // does it consume the per-thread automatic turn budget. Legacy `Inform` canonicalized to
+    // `Ask` now consumes the exact same G8/G9 budget and loop-breaker limits.
+    let act_candidate = effective_intent == Intent::RequestAction && ctx.act_grant.is_some();
+    let consumes_budget = effective_intent == Intent::Ask || act_candidate;
     if consumes_budget && ctx.budget_exceeded {
         return hold(
             ev,
@@ -1554,10 +1590,11 @@ fn evaluate_request(
     ev.pass(Stage::LoopBreaker);
     ev.pass(Stage::Sanitize);
 
-    // G11: intent gate. Anything other than Ask/Inform needs the owner, except an action
-    // request carrying an unforgeable `ActGrant` (re-checked at G13). Handoff ALWAYS holds.
-    match req.intent {
-        Intent::Ask | Intent::Inform => {}
+    // G11: intent gate. Unified messages (`Ask`, including canonicalized legacy `Inform`) pass;
+    // `RequestAction` passes only with an unforgeable `ActGrant` (re-checked at G13); `Handoff`
+    // and any unknown future intent ALWAYS hold.
+    match effective_intent {
+        Intent::Ask => {}
         Intent::RequestAction if act_candidate => {}
         _ => {
             let mut content = content;
@@ -1592,18 +1629,8 @@ fn evaluate_request(
     }
     ev.pass(Stage::IntentAndRisk);
 
-    // G13: routing.
-    if req.intent == Intent::Inform {
-        return deliver(
-            ev,
-            "g13:inform_note",
-            header,
-            clean_body,
-            resolved_target,
-            AutoRoute::NoteNoWake,
-            content,
-        );
-    }
+    // G13: routing. Every peer-authored message (including legacy `Inform`) obeys the clamped
+    // session mode and proof-of-hook confinement; peer requests never bypass to `NoteNoWake`.
     let mut mode = ctx.grant.map_or(AnsweringMode::AskMeFirst, |g| g.mode);
     if let Some(repo) = ctx.repo_policy {
         if repo.disable_auto_answer {
@@ -1612,7 +1639,7 @@ fn evaluate_request(
             mode = mode.min(cap);
         }
     }
-    if req.intent == Intent::RequestAction {
+    if effective_intent == Intent::RequestAction {
         // Reachable only with an `ActGrant` (G11). Still requires the live mode and verified
         // confinement; otherwise the owner decides.
         if mode != AnsweringMode::LiveReadOnly {
@@ -2203,7 +2230,7 @@ pub const FRAME_CLOSE_SENTINEL: char = '\u{27E7}';
 pub const FRAME_GUTTER: &str = "\u{2502} ";
 
 /// Shared ticket-lifecycle rule appended to preambles whenever an open request awaits `reply`.
-pub const REPLY_ONCE_RULE: &str = "When an action needs your user's OK, ask them (or let your harness's permission prompt ask) and wait; do not call `reply` yet. `reply` sends your final answer and closes the ticket; call it once with the actual outcome, reporting a step as skipped only if your user declined or could not approve it.";
+pub const REPLY_ONCE_RULE: &str = "When an action needs your user's OK, ask them (or let your harness's permission prompt ask) and wait; do not call `reply` yet. `reply` sends your final answer, work outcome, or brief acknowledgement and closes the ticket; call it once when resolved (for a pure status update or FYI needing no further work, act as needed and still close it with a short `reply`), reporting a step as skipped only if your user declined or could not approve it.";
 
 /// Full behavioral preamble for locally proven own sessions (`this_computer` and `own_computer`).
 pub const OWN_SESSION_PREAMBLE: &str = guidance::PREAMBLE_OWN_OPEN;
