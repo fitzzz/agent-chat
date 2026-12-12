@@ -67,6 +67,13 @@ pub const SHIM_CAPABILITIES: &[&str] = &[
 /// Retry delays (ms) when `daemon.hello` hits a transient `-32000` cookie-rotation race.
 const COOKIE_RETRY_DELAYS_MS: &[u64] = &[50, 100, 200];
 
+/// JSON-RPC error code returned by `agentchatd` BEFORE dispatch when inside its pre-shutdown
+/// drain window (`astra-25`), making reconnect + retry safe even for mutating methods.
+pub(crate) const DAEMON_RESTARTING_CODE: i32 = -32050;
+
+/// Retry delays (ms) when `agentchatd` rejects a call pre-dispatch with `DAEMON_RESTARTING_CODE`.
+const RESTART_RETRY_DELAYS_MS: &[u64] = &[150, 300, 600];
+
 /// Host environment markers forwarded to the daemon's `SessionGraph` (names only from this list).
 /// Only markers actively consumed by `connector-host/src/markers.rs` belong here.
 pub const MARKER_ALLOWLIST: &[&str] = &[
@@ -503,15 +510,6 @@ impl DaemonClient {
             .clone()
     }
 
-    /// Updates the observed `DaemonBuildInfo` (called by `WakeClient` after a dedicated reconnect
-    /// so idle/parked sessions also notice daemon updates or rollbacks).
-    pub fn record_daemon_build(&self, build: Option<DaemonBuildInfo>) {
-        *self
-            .last_daemon_build
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = build;
-    }
-
     /// Shared handle to `last_daemon_build` for `WakeClient`.
     #[must_use]
     pub fn daemon_build_handle(&self) -> Arc<StdMutex<Option<DaemonBuildInfo>>> {
@@ -566,7 +564,9 @@ impl DaemonClient {
             guard.active = None;
         }
         let max_attempts = if is_idempotent_method(method) { 2 } else { 1 };
-        for attempt in 0..max_attempts {
+        let mut attempt = 0usize;
+        let mut restart_attempts = 0usize;
+        loop {
             // Take the connection out before awaiting I/O so future cancellation drops any
             // half-written or half-read stream instead of leaving it poisoned in `guard.active`.
             let mut conn = match guard.active.take() {
@@ -605,6 +605,28 @@ impl DaemonClient {
                     }
                     return Ok(val);
                 }
+                Err(DaemonError::Rejected {
+                    code: DAEMON_RESTARTING_CODE,
+                    message,
+                }) => {
+                    drop(conn);
+                    if let Some(&delay_ms) = RESTART_RETRY_DELAYS_MS.get(restart_attempts) {
+                        restart_attempts += 1;
+                        tracing::debug!(
+                            %method,
+                            restart_attempts,
+                            delay_ms,
+                            %message,
+                            "daemon rejected pre-dispatch during restart drain (-32050); reconnecting"
+                        );
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(DaemonError::Rejected {
+                        code: DAEMON_RESTARTING_CODE,
+                        message,
+                    });
+                }
                 Err(err @ (DaemonError::Rejected { .. } | DaemonError::Unsupported(_))) => {
                     if !conn.restarting {
                         guard.active = Some(conn);
@@ -614,6 +636,7 @@ impl DaemonClient {
                 Err(DaemonError::Unavailable(m)) => {
                     drop(conn);
                     if attempt + 1 < max_attempts {
+                        attempt += 1;
                         tracing::debug!(%method, %m, "daemon connection dropped; retrying idempotent call");
                         continue;
                     }
@@ -635,7 +658,6 @@ impl DaemonClient {
                 }
             }
         }
-        Err(DaemonError::Unavailable("reconnect failed".into()))
     }
 }
 

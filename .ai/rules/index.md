@@ -3,4 +3,4 @@
 
 - [.ai/rules/connector-gotchas.md](connector-gotchas.md) — paths: `connectors/**`, `crates/connector-host/**`, `apps/mcp/**`
 - [.ai/rules/security-and-secrets.md](security-and-secrets.md) — paths: `**/*`
-- [.ai/rules/self-update-compat.md](self-update-compat.md) — paths: `apps/cli/src/update/**`, `apps/installer/version.txt`, `apps/server/resources/install/**`, `contracts/compat/**`, `crates/*-contract/**`, `packaging/install.sh`
+- [.ai/rules/self-update-compat.md](self-update-compat.md) — paths: `apps/cli/src/clients.rs`, `apps/cli/src/ipc.rs`, `apps/cli/src/update/**`, `apps/daemon/**`, `apps/installer/**`, `apps/mcp/**`, `apps/server/resources/install/**`, `apps/server/src/http/handlers/web/install.rs`, `apps/tray/**`, `contracts/compat/**`, `crates/brand/**`, `crates/engine/**`, `crates/*-contract/**`, `crates/policy/**`, `crates/protocol/**`, `crates/store/**`, `packaging/**`, `xtask/src/contracts.rs`

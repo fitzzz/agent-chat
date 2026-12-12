@@ -28,6 +28,9 @@ struct Args {
     /// Allow plain http:// server URLs (loopback / trusted LAN development only).
     #[arg(long, env = "AGENTCHAT_ALLOW_INSECURE_HTTP")]
     allow_insecure_http: bool,
+    /// Spawn the daemon detached in its own process group and exit immediately (used by unmanaged self-update restarts).
+    #[arg(long)]
+    daemonize: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -96,6 +99,20 @@ async fn run(args: Args) -> Result<(), String> {
     let brand = Brand::CURRENT;
     match args.command.unwrap_or(Command::Run) {
         Command::Run => {
+            if args.daemonize {
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("resolve current executable for --daemonize: {e}"))?;
+                let mut fwd_args = Vec::new();
+                if let Some(ref server) = args.server {
+                    fwd_args.push("--server".to_string());
+                    fwd_args.push(server.clone());
+                }
+                if args.allow_insecure_http {
+                    fwd_args.push("--allow-insecure-http".to_string());
+                }
+                platform_select::spawn_detached(&exe, &fwd_args).map_err(|e| e.to_string())?;
+                return Ok(());
+            }
             let shutdown = CancellationToken::new();
             let stop = shutdown.clone();
             tokio::spawn(async move {
@@ -170,6 +187,11 @@ mod tests {
                 .unwrap()
                 .command
                 .is_none()
+        );
+        assert!(
+            Args::try_parse_from(["agentchatd", "--daemonize"])
+                .unwrap()
+                .daemonize
         );
         assert!(matches!(
             Args::try_parse_from(["agentchatd", "conformance", "--desktop"])

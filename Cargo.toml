@@ -128,6 +128,7 @@ url                = { version = "2.5", features = ["serde"] }
 semver             = { version = "1", features = ["serde"] }
 base64             = "0.23"
 hex                = "0.4"
+miniz_oxide        = "0.9"
 
 # Crypto (pure RustCrypto/dalek — WASM32 compatible)
 ed25519-dalek     = { version = "3.0.0", default-features = false, features = ["alloc", "zeroize"] }

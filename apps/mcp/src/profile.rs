@@ -57,9 +57,12 @@ impl CliOptions {
                 "" | "inline" => opts.park_background = false,
                 "background" => opts.park_background = true,
                 other => {
-                    return Err(format!(
-                        "invalid AGENTCHAT_MCP_PARK={other:?} (expected `background` or `inline`)"
-                    ));
+                    // Rollback tolerance (`fable-25`, Invariant U11): warn to stderr and fall back
+                    // to safe default (`inline`) rather than failing startup on future park modes.
+                    eprintln!(
+                        "agentchat-mcp: ignoring unknown AGENTCHAT_MCP_PARK={other:?}; defaulting to inline"
+                    );
+                    opts.park_background = false;
                 }
             }
         }
@@ -84,9 +87,10 @@ impl CliOptions {
                         "background" => opts.park_background = true,
                         "inline" => opts.park_background = false,
                         other => {
-                            return Err(format!(
-                                "invalid --park {other:?} (expected `background` or `inline`)"
-                            ));
+                            eprintln!(
+                                "agentchat-mcp: ignoring unknown --park {other:?}; defaulting to inline"
+                            );
+                            opts.park_background = false;
                         }
                     }
                 }
@@ -94,23 +98,17 @@ impl CliOptions {
                     "background" => opts.park_background = true,
                     "inline" => opts.park_background = false,
                     other => {
-                        return Err(format!(
-                            "invalid --park={other:?} (expected `background` or `inline`)"
-                        ));
+                        eprintln!(
+                            "agentchat-mcp: ignoring unknown --park={other:?}; defaulting to inline"
+                        );
+                        opts.park_background = false;
                     }
                 },
                 other => {
-                    // Rollback tolerance (Invariant U11): warn to stderr and ignore unknown
-                    // future flags so rolling back `agentchat-mcp` never breaks harness configs.
+                    // Rollback tolerance (`fable-25`, Invariant U11): warn to stderr and ignore
+                    // unknown future flags without consuming a following argument (future flags
+                    // that carry values MUST use `--flag=value` syntax).
                     eprintln!("agentchat-mcp: ignoring unknown option {other}");
-                    if other.starts_with('-')
-                        && !other.contains('=')
-                        && iter
-                            .peek()
-                            .is_some_and(|next| !next.as_ref().starts_with('-'))
-                    {
-                        let _ = iter.next();
-                    }
                 }
             }
         }
@@ -181,21 +179,28 @@ mod tests {
         );
         assert!(USAGE.contains("--version"));
         assert!(USAGE.contains("--help"));
-        assert!(CliOptions::parse(["--park", "invalid"], none).is_err());
-        // Rollback tolerance: unknown future flags warn and are ignored rather than failing startup.
+        // Rollback tolerance (`fable-25`): unknown `--park` values warn and fall back to inline,
+        // and unknown future flags warn without swallowing adjacent arguments.
+        let unknown_park = CliOptions::parse(["--park", "future_mode"], none).unwrap();
+        assert!(!unknown_park.park_background);
+        let unknown_park_eq = CliOptions::parse(["--park=future_mode"], none).unwrap();
+        assert!(!unknown_park_eq.park_background);
+        let unknown_env = CliOptions::parse(["--claude-channel"], |k| {
+            (k == "AGENTCHAT_MCP_PARK").then(|| "future_mode".into())
+        })
+        .unwrap();
+        assert!(!unknown_env.park_background);
+        assert!(unknown_env.claude_channel);
+
         let parsed = CliOptions::parse(
-            [
-                "--future-flag",
-                "--future-opt",
-                "val",
-                "--future-eq=123",
-                "--park",
-                "background",
-            ],
+            ["--future-flag", "--future-eq=123", "--park", "background"],
             none,
         )
         .unwrap();
         assert!(parsed.park_background);
         assert!(!parsed.claude_channel);
+
+        // Missing value for `--park` itself is still a syntax error.
+        assert!(CliOptions::parse(["--park"], none).is_err());
     }
 }

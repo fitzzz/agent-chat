@@ -66,9 +66,24 @@ mod tests {
     fn release_version_and_shim_epoch_are_well_formed() {
         assert!(!RELEASE_VERSION.is_empty());
         assert_eq!(RELEASE_VERSION, RELEASE_VERSION.trim());
-        assert!(RELEASE_VERSION.starts_with("0."));
+        let minor = RELEASE_VERSION
+            .strip_prefix("0.")
+            .expect("RELEASE_VERSION must start with 0.");
+        assert_eq!(
+            minor.len(),
+            3,
+            "RELEASE_VERSION must match 0.NNN: {RELEASE_VERSION}"
+        );
+        assert!(
+            minor.bytes().all(|b| b.is_ascii_digit()),
+            "RELEASE_VERSION minor must be 3 ASCII digits: {RELEASE_VERSION}"
+        );
         assert!(!RELEASE_VERSION.contains('\u{2014}'));
         assert!(!RELEASE_VERSION.contains('\u{2013}'));
+        assert_eq!(
+            MIN_REQUIRED_SHIM_EPOCH, 0,
+            "raising MIN_REQUIRED_SHIM_EPOCH requires human gate H-011"
+        );
         const {
             assert!(SHIM_EPOCH >= MIN_RECOMMENDED_SHIM_EPOCH);
             #[allow(

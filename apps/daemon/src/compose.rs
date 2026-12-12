@@ -151,54 +151,23 @@ pub fn record_server_url(state_dir: &Path, server_url: &str) -> Result<(), Strin
     .map_err(|e| e.to_string())
 }
 
-/// Reads the 4-byte big-endian SQLite `PRAGMA user_version` at file offset `60..64`.
-fn sqlite_header_user_version(db_path: &Path) -> Option<u32> {
-    use std::io::Read as _;
-    let mut file = std::fs::File::open(db_path).ok()?;
-    let mut header = [0u8; 64];
-    file.read_exact(&mut header).ok()?;
-    if &header[..16] != b"SQLite format 3\0" {
-        return None;
+fn restrict_pre_migration_snapshot_files(data_dir: &Path) {
+    let meta = data_dir.join(agentchat_store::SNAPSHOT_METADATA_FILE);
+    if meta.is_file() {
+        let _ = platform_select::restrict_private_file(&meta);
+        if let Ok(raw) = std::fs::read_to_string(&meta)
+            && let Ok(rec) = serde_json::from_str::<agentchat_store::PreMigrationSnapshotRecord>(
+                raw.trim_start_matches('\u{feff}'),
+            )
+            && !rec.snapshot_file.contains(['/', '\\'])
+            && !rec.snapshot_file.contains("..")
+        {
+            let snap = data_dir.join(&rec.snapshot_file);
+            if snap.is_file() {
+                let _ = platform_select::restrict_private_file(&snap);
+            }
+        }
     }
-    Some(u32::from_be_bytes([
-        header[60], header[61], header[62], header[63],
-    ]))
-}
-
-/// Snapshots `db_path` to `<data_dir>/store.db.pre-v<target_version>.bak` (`0600`) before an
-/// in-place forward SQLite schema migration so health-gate rollback can restore compatibility
-/// (Invariant U10).
-///
-/// # Errors
-/// I/O failures reading or writing the backup snapshot.
-pub fn maybe_snapshot_pre_migration(
-    db_path: &Path,
-    target_version: u32,
-) -> Result<Option<std::path::PathBuf>, String> {
-    let Some(on_disk_version) = sqlite_header_user_version(db_path) else {
-        return Ok(None);
-    };
-    if on_disk_version == 0 || on_disk_version >= target_version {
-        return Ok(None);
-    }
-    let Some(parent) = db_path.parent() else {
-        return Ok(None);
-    };
-    let backup_path = parent.join(format!("store.db.pre-v{target_version}.bak"));
-    if backup_path.exists() {
-        return Ok(Some(backup_path));
-    }
-    let bytes = std::fs::read(db_path)
-        .map_err(|e| format!("read {} for backup: {e}", db_path.display()))?;
-    platform_select::write_private_file(&backup_path, &bytes)
-        .map_err(|e| format!("write {}: {e}", backup_path.display()))?;
-    tracing::info!(
-        from_version = on_disk_version,
-        to_version = target_version,
-        backup = %backup_path.display(),
-        "created pre-migration SQLite snapshot"
-    );
-    Ok(Some(backup_path))
 }
 
 /// All seven isolated external connectors (the Live MCP plane is built into `ConnectorHost`).
@@ -527,15 +496,27 @@ pub async fn compose(
     .await?;
     let audit_key = agentchat_crypto::DeviceSecret::from_bytes(device_secret).derive_audit_key();
     let db_path = data_dir.join(DB_FILE);
-    if db_path.exists() {
-        maybe_snapshot_pre_migration(&db_path, agentchat_store::SCHEMA_VERSION)?;
-    }
     platform_select::create_private_file_if_missing(&db_path)
         .map_err(|e| format!("create {}: {e}", db_path.display()))?;
-    let store = SqliteStore::open_with_audit_key(&db_path, store_key, *audit_key)
-        .map_err(|e| format!("open store: {e}"))?;
+    if let Ok(Some(preserved)) = SqliteStore::restore_pre_migration_snapshot_if_newer(
+        &db_path,
+        agentchat_store::SCHEMA_VERSION,
+    ) {
+        tracing::warn!(
+            preserved = %preserved.display(),
+            "restored pre-migration SQLite snapshot after downgrade to older schema version"
+        );
+    }
+    let store = SqliteStore::open_for_release(
+        &db_path,
+        store_key,
+        *audit_key,
+        agentchat_brand::RELEASE_VERSION,
+    )
+    .map_err(|e| format!("open store: {e}"))?;
     platform_select::restrict_private_file(&db_path)
         .map_err(|e| format!("restrict {}: {e}", db_path.display()))?;
+    restrict_pre_migration_snapshot_files(&data_dir);
 
     // Load saved server URL, enrolled DeviceId, and bearer token from SecretStore.
     let saved_server_url = platform
@@ -551,6 +532,7 @@ pub async fn compose(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let has_explicit_server = explicit_server_url.is_some();
     let server_origin_changed = match (&explicit_server_url, &saved_server_url) {
         (Some(explicit), Some(saved)) => {
             normalize_server_identity(explicit) != normalize_server_identity(saved)
@@ -559,9 +541,6 @@ pub async fn compose(
         (None, _) => false,
     };
     let configured_server_url = explicit_server_url.or(saved_server_url);
-    if let Some(ref url) = configured_server_url {
-        record_server_url(&state_dir, url)?;
-    }
 
     let saved_device_id = LocalIdentity::load_enrolled_device_for_server(
         platform.secrets.as_ref(),
@@ -569,6 +548,22 @@ pub async fn compose(
     )
     .await
     .map_err(|e| format!("load enrolled device: {e}"))?;
+    let is_signed_out = platform
+        .secrets
+        .get("agentchat/signed-out")
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    // Only mirror `state_dir/server_url` when not signed out (or explicitly passed `--server`),
+    // so `sign_out` removal of the mirror survives daemon restarts (`astra-34`).
+    if (saved_device_id.is_some() || has_explicit_server || !is_signed_out)
+        && let Some(ref url) = configured_server_url
+    {
+        record_server_url(&state_dir, url)?;
+    } else if is_signed_out && !has_explicit_server {
+        let _ = std::fs::remove_file(state_dir.join(SERVER_URL_FILE));
+    }
     let saved_bearer = platform
         .secrets
         .get(BEARER_TOKEN_KEY)
@@ -782,27 +777,16 @@ mod tests {
     }
 
     #[test]
-    fn pre_migration_snapshot_triggers_only_when_user_version_is_older() {
-        let dir = std::env::temp_dir().join(format!(
-            "agentchatd-pre-mig-snapshot-{}",
-            std::process::id()
-        ));
+    fn instance_lock_prevents_competing_daemon_from_mutating_state() {
+        let dir =
+            std::env::temp_dir().join(format!("agentchatd-instance-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join(DB_FILE);
-        let mut fake_sqlite = vec![0u8; 128];
-        fake_sqlite[..16].copy_from_slice(b"SQLite format 3\0");
-        fake_sqlite[60..64].copy_from_slice(&1u32.to_be_bytes());
-        std::fs::write(&db_path, &fake_sqlite).unwrap();
-
-        // Older on-disk version (1 < 2) creates snapshot.
-        let snap = maybe_snapshot_pre_migration(&db_path, 2).unwrap();
-        let expected = dir.join("store.db.pre-v2.bak");
-        assert_eq!(snap.as_deref(), Some(expected.as_path()));
-        assert_eq!(std::fs::read(&expected).unwrap(), fake_sqlite);
-
-        // Current or newer on-disk version (1 >= 1) does not snapshot.
-        assert_eq!(maybe_snapshot_pre_migration(&db_path, 1).unwrap(), None);
+        let lock1 = acquire_instance_lock(&dir).expect("first daemon acquires lock");
+        let err = acquire_instance_lock(&dir).expect_err("second daemon must be refused");
+        assert!(err.contains("already running"), "{err}");
+        drop(lock1);
+        let _lock2 = acquire_instance_lock(&dir).expect("lock released cleanly");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -12,13 +12,14 @@ use std::time::Duration;
 
 use agentchat_ipc_contract::{
     AccountSetActionPolicyParams, AccountSetReadScopeParams, AckParams, ApprovalDecideParams,
-    AskParams, ClientKind, CloseParams, ConnectParams, DaemonShutdownParams,
-    DeviceConfirmOwnParams, DeviceForgetOwnParams, FindPeerParams, HelloParams, HelloResult,
-    HookEventParams, IPC_VERSION, InboxParams, IpcMethod, JsonRpcError, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, PluginTrustParams, ReadSharedParams, ReplyParams,
-    SearchSharedParams, ShareOpenParams, ShareRevokeParams, ShareSessionParams,
-    ShareSetActionPolicyParams, ShareSetModeParams, TicketStatusParams, ViewDispatchParams,
-    ViewSnapshotNotification, ViewSubscribeParams, WaitParams, method_allowed,
+    AskParams, ClientBuildInfo, ClientKind, CloseParams, ConnectParams, DaemonBuildInfo,
+    DaemonShutdownParams, DeviceConfirmOwnParams, DeviceForgetOwnParams, FindPeerParams,
+    HelloParams, HelloResult, HookEventParams, IPC_VERSION, InboxParams, IpcMethod, JsonRpcError,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PluginTrustParams, ReadSharedParams,
+    ReplyParams, SearchSharedParams, ShareOpenParams, ShareRevokeParams, ShareSessionParams,
+    ShareSetActionPolicyParams, ShareSetModeParams, ShimRestartLevel, TicketStatusParams,
+    ViewDispatchParams, ViewSnapshotNotification, ViewSubscribeParams, WaitParams, method_allowed,
+    parse_close_params,
 };
 use agentchat_platform_api::{IpcConnection, IpcListener, Pid, PlatformError};
 use agentchat_protocol::Timestamp;
@@ -47,6 +48,45 @@ pub mod codes {
     pub const INVALID_PARAMS: i32 = -32602;
     pub const UNAUTHENTICATED: i32 = -32000;
     pub const FORBIDDEN: i32 = -32001;
+    /// Returned BEFORE dispatch when the daemon is inside its `daemon.shutdown` drain window so
+    /// callers can safely reconnect to the new boot without violating no-replay-after-dispatch.
+    pub const DAEMON_RESTARTING: i32 = -32050;
+}
+
+const MAX_CLIENT_RELEASE_LEN: usize = 64;
+const MAX_CLIENT_CAPABILITIES: usize = 32;
+const MAX_CAPABILITY_TOKEN_LEN: usize = 64;
+
+fn sanitize_client_build(mut build: ClientBuildInfo) -> Result<ClientBuildInfo, &'static str> {
+    if build.release.len() > MAX_CLIENT_RELEASE_LEN || build.release.chars().any(char::is_control) {
+        return Err("invalid client_build.release");
+    }
+    if build.capabilities.len() > MAX_CLIENT_CAPABILITIES {
+        build.capabilities.truncate(MAX_CLIENT_CAPABILITIES);
+    }
+    build.capabilities.retain(|c| {
+        !c.is_empty()
+            && c.len() <= MAX_CAPABILITY_TOKEN_LEN
+            && c.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    });
+    Ok(build)
+}
+
+const fn allowed_during_restart(method: IpcMethod) -> bool {
+    matches!(
+        method,
+        IpcMethod::DaemonStatus
+            | IpcMethod::DaemonDoctor
+            | IpcMethod::DaemonPrepareRestart
+            | IpcMethod::DaemonShutdown
+            | IpcMethod::McpGuidance
+            | IpcMethod::McpStatus
+            | IpcMethod::McpAck
+            | IpcMethod::AccountSettings
+            | IpcMethod::DeviceList
+            | IpcMethod::ViewSubscribe
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -348,34 +388,43 @@ impl IpcServer {
                 }
             },
         };
-        let mut session = match self.handshake(&first, peer.pid, peer.same_user).await {
-            Ok((session, resp)) => {
-                if !write_json(&mut writer, &resp).await {
+        let (mut session, pending_shim, daemon_build) =
+            match self.handshake(&first, peer.pid, peer.same_user).await {
+                Ok((session, resp, pending_shim, daemon_build)) => {
+                    if !write_json(&mut writer, &resp).await {
+                        return;
+                    }
+                    (session, pending_shim, daemon_build)
+                }
+                Err(resp) => {
+                    let _ = write_json(&mut writer, &resp).await;
                     return;
                 }
-                session
-            }
-            Err(resp) => {
-                let _ = write_json(&mut writer, &resp).await;
-                return;
-            }
-        };
+            };
         let mcp_endpoint = if session.caller.kind == ClientKind::McpShim {
             session.caller.endpoint.clone()
         } else {
             None
         };
+        if let Some(rec) = pending_shim {
+            self.engine.register_connected_shim(session.conn_id, rec);
+        }
         if let Some(ep) = &mcp_endpoint {
             self.engine.register_endpoint_conn(ep, session.conn_id);
-            self.engine
-                .record_session_anchor_for_peer(ep, session.peer_pid, None)
-                .await;
         }
         let _lease_guard = ConnLeaseGuard {
             engine: self.engine.clone(),
             conn_id: session.conn_id,
-            mcp_endpoint,
+            mcp_endpoint: mcp_endpoint.clone(),
         };
+        if let Some(ep) = &mcp_endpoint {
+            self.engine
+                .record_session_anchor_for_peer(ep, session.peer_pid, None)
+                .await;
+            if daemon_build.restart_level == ShimRestartLevel::Required {
+                self.engine.maybe_enqueue_required_restart_notice(ep).await;
+            }
+        }
         let mut revs = self.engine.views().subscribe();
         let mut restarting = self.engine.subscribe_restarting();
         loop {
@@ -411,6 +460,7 @@ impl IpcServer {
                             max,
                             &mut writer,
                             &shutdown,
+                            &mut restarting,
                         )
                         .await
                     {
@@ -441,7 +491,15 @@ impl IpcServer {
         frame: &[u8],
         pid: Option<agentchat_platform_api::Pid>,
         same_user: bool,
-    ) -> Result<(Session, JsonRpcResponse), Box<JsonRpcResponse>> {
+    ) -> Result<
+        (
+            Session,
+            JsonRpcResponse,
+            Option<ConnectedShimRecord>,
+            DaemonBuildInfo,
+        ),
+        Box<JsonRpcResponse>,
+    > {
         let req: JsonRpcRequest = serde_json::from_slice(frame).map_err(|_| {
             Box::new(err_response(
                 0,
@@ -507,14 +565,20 @@ impl IpcServer {
             },
             ClientKind::Shell | ClientKind::View | ClientKind::Popup => None,
         };
+        let client_build = match hello.client_build {
+            Some(b) => Some(
+                sanitize_client_build(b)
+                    .map_err(|msg| Box::new(err_response(req.id, codes::INVALID_PARAMS, msg)))?,
+            ),
+            None => None,
+        };
         let proc_info = pid.and_then(|p| self.engine.inner.platform.processes.info(p));
         let started_at_ms = proc_info.as_ref().map(|p| p.started_at_ms);
         let exe_path = proc_info
             .as_ref()
             .and_then(|p| p.exe.as_ref())
             .map(|p| p.to_string_lossy().into_owned());
-        let capabilities = hello
-            .client_build
+        let capabilities = client_build
             .as_ref()
             .map(|b| b.capabilities.iter().cloned().collect())
             .unwrap_or_default();
@@ -525,7 +589,7 @@ impl IpcServer {
             capabilities,
         };
         let conn_id = ConnId(NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed));
-        if hello.client == ClientKind::McpShim {
+        let pending_shim = if hello.client == ClientKind::McpShim {
             let harness = if let Some(ep) = &endpoint {
                 self.engine
                     .inner
@@ -538,20 +602,19 @@ impl IpcServer {
             } else {
                 None
             };
-            self.engine.register_connected_shim(
-                conn_id,
-                ConnectedShimRecord {
-                    peer_pid: pid,
-                    endpoint: endpoint.clone(),
-                    harness,
-                    client_build: hello.client_build.clone(),
-                    started_at_ms,
-                    exe_path: exe_path.clone(),
-                },
-            );
-        }
+            Some(ConnectedShimRecord {
+                peer_pid: pid,
+                endpoint: endpoint.clone(),
+                harness,
+                client_build: client_build.clone(),
+                started_at_ms,
+                exe_path: exe_path.clone(),
+            })
+        } else {
+            None
+        };
         let daemon_build = self.engine.daemon_build_info(
-            hello.client_build.as_ref(),
+            client_build.as_ref(),
             started_at_ms,
             exe_path.as_deref(),
         );
@@ -559,7 +622,7 @@ impl IpcServer {
             ipc_version: IPC_VERSION,
             view_contract: VIEW_CONTRACT_VERSION,
             bound_endpoint: endpoint.map(|e| e.0),
-            daemon_build: Some(daemon_build),
+            daemon_build: Some(daemon_build.clone()),
         };
         let resp = ok_response(req.id, json!(result));
         Ok((
@@ -570,6 +633,8 @@ impl IpcServer {
                 screens: Vec::new(),
             },
             resp,
+            pending_shim,
+            daemon_build,
         ))
     }
 
@@ -586,6 +651,7 @@ impl IpcServer {
         max: usize,
         writer: &mut W,
         shutdown: &CancellationToken,
+        restarting: &mut tokio::sync::broadcast::Receiver<Option<String>>,
     ) -> bool {
         let Ok(req) = serde_json::from_slice::<JsonRpcRequest>(frame) else {
             return write_json(
@@ -628,6 +694,17 @@ impl IpcServer {
             )
             .await;
         }
+        if self.engine.is_restarting() && !allowed_during_restart(method) {
+            return write_json(
+                writer,
+                &err_response(
+                    id,
+                    codes::DAEMON_RESTARTING,
+                    "daemon is restarting; reconnect to the new daemon",
+                ),
+            )
+            .await;
+        }
 
         match method {
             IpcMethod::McpWait => {
@@ -646,6 +723,17 @@ impl IpcServer {
                 );
                 let result = tokio::select! {
                     () = shutdown.cancelled() => return false,
+                    notice = restarting.recv() => {
+                        if let Ok(reason) = notice {
+                            let note = JsonRpcNotification {
+                                jsonrpc: "2.0".to_string(),
+                                method: "daemon.restarting".to_string(),
+                                params: json!({ "reason": reason }),
+                            };
+                            let _ = write_json(writer, &note).await;
+                        }
+                        return false;
+                    }
                     eof = read_frame_into(reader, frame_buf, max) => match eof {
                         Ok(None) | Err(_) => return false,
                         Ok(Some(_)) => {
@@ -890,7 +978,8 @@ impl IpcServer {
                 let p: CloseParams = if raw.is_null() {
                     CloseParams::default()
                 } else {
-                    params(raw)?
+                    parse_close_params(&raw)
+                        .map_err(|e| EngineError::Invalid(format!("params: {e}")))?
                 };
                 to_value(&engine.close_session(&caller, p).await?)
             }

@@ -1,0 +1,556 @@
+{
+  "$defs": {
+    "AnsweredBy": {
+      "enum": [
+        "shared_context",
+        "side_helper",
+        "live_session",
+        "human"
+      ],
+      "type": "string"
+    },
+    "AnsweringMode": {
+      "description": "`Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).",
+      "oneOf": [
+        {
+          "enum": [
+            "ask_me_first",
+            "shared_context_only",
+            "read_only_side_helper"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "live_read_only",
+          "description": "\"Auto-reply\": clean questions go straight to the live session under a verified,\nfail-closed read-only confinement lease (AUTO-LIVE-001). Kept LAST so `Ord` stays the\nprivilege order relied on by Law L8 widening checks and `RepoPolicy::max_mode` caps.",
+          "type": "string"
+        }
+      ]
+    },
+    "ContentRef": {
+      "oneOf": [
+        {
+          "properties": {
+            "commit": {
+              "type": "string"
+            },
+            "lines": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "remote_hash": {
+              "type": "string"
+            },
+            "type": {
+              "const": "repo_path",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "remote_hash",
+            "commit",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/NoteId"
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "const": "note",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "title"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "url",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DoorbellKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "reply_ready",
+            "approved_request",
+            "note_available"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "live_question",
+          "description": "A clean peer question auto-routed to the live session under read-only confinement.",
+          "type": "string"
+        },
+        {
+          "const": "action_approved",
+          "description": "The owner approved a parked action escalation; the agent may proceed with it.",
+          "type": "string"
+        },
+        {
+          "const": "session_closed",
+          "description": "The remote peer closed or disconnected the shared session.",
+          "type": "string"
+        }
+      ]
+    },
+    "InboxItem": {
+      "properties": {
+        "framed_text": {
+          "description": "Sanitized unframed peer text (framed once by `agentchat-mcp` via `frame_peer_message`).",
+          "type": "string"
+        },
+        "from_device": {
+          "description": "Optional daemon-attested peer computer name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from_display": {
+          "type": "string"
+        },
+        "intent": {
+          "$ref": "#/$defs/Intent"
+        },
+        "item_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InboxItemKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Distinguishes inbound requests, async replies, peer informs, and daemon-authored notices."
+        },
+        "received_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "source": {
+          "$ref": "#/$defs/PeerOrigin",
+          "default": "peer",
+          "description": "Receiver-attested origin tier (defaults fail-closed to `Peer`)."
+        },
+        "thread": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "ticket": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "turns_remaining": {
+          "description": "Automatic turns left on this thread's budget (when a budget applies).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ticket",
+        "thread",
+        "from_display",
+        "intent",
+        "framed_text",
+        "received_at"
+      ],
+      "type": "object"
+    },
+    "InboxItemKind": {
+      "description": "Kind of item queued in an agent's inbox so the MCP shim renders requests, async replies,\npeer informs, and daemon-authored notices accurately.",
+      "enum": [
+        "request",
+        "reply",
+        "inform",
+        "daemon_notice"
+      ],
+      "type": "string"
+    },
+    "Intent": {
+      "enum": [
+        "ask",
+        "inform",
+        "request_action",
+        "handoff"
+      ],
+      "type": "string"
+    },
+    "NoteId": {
+      "description": "Published shared note identifier (`nt_<ULID>`).",
+      "type": "string"
+    },
+    "PeerOrigin": {
+      "description": "Receiver-attested origin tier of a peer message (Ring-0 local classification; never\ntransmitted on the wire). Fail-closed default and unknown-value fallback is [`PeerOrigin::Peer`].",
+      "oneOf": [
+        {
+          "const": "peer",
+          "description": "External teammate, unconfirmed same-account device, or legacy item without local evidence.",
+          "type": "string"
+        },
+        {
+          "const": "own_computer",
+          "description": "Another computer on the same account locally confirmed by the human via safety number.",
+          "type": "string"
+        },
+        {
+          "const": "this_computer",
+          "description": "Another local agent session bound to this exact daemon over in-process loopback.",
+          "type": "string"
+        }
+      ]
+    },
+    "Provenance": {
+      "properties": {
+        "answered_by": {
+          "$ref": "#/$defs/AnsweredBy"
+        },
+        "as_of": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "binding_generation": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AnsweringMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "needs_owner": {
+          "type": "boolean"
+        },
+        "redactions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/ContentRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "answered_by",
+        "as_of",
+        "needs_owner",
+        "redactions",
+        "binding_generation"
+      ],
+      "type": "object"
+    },
+    "ReasonCode": {
+      "description": "Deliberately coarse to eliminate existence oracles.",
+      "enum": [
+        "policy_denied",
+        "not_authorized",
+        "rate_limited",
+        "expired",
+        "unavailable",
+        "held_for_owner",
+        "too_large",
+        "unsupported_version"
+      ],
+      "type": "string"
+    },
+    "TaskId": {
+      "description": "Asynchronous ticket identifier (`tk_<ULID>`, A2A Task.id).",
+      "type": "string"
+    },
+    "TaskState": {
+      "enum": [
+        "submitted",
+        "working",
+        "input_required",
+        "auth_required",
+        "completed",
+        "rejected",
+        "canceled",
+        "failed",
+        "delivery_uncertain"
+      ],
+      "type": "string"
+    },
+    "ThreadId": {
+      "description": "Conversation thread identifier (`th_<ULID>`, A2A contextId).",
+      "type": "string"
+    },
+    "TicketStatusResult": {
+      "properties": {
+        "guidance": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preamble_own": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preamble_peer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provenance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Provenance"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reply_from": {
+          "description": "Daemon-authored sender label for `reply_text`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reply_source": {
+          "$ref": "#/$defs/PeerOrigin",
+          "default": "peer",
+          "description": "Receiver-attested origin tier of `reply_text` (defaults fail-closed to `Peer`)."
+        },
+        "reply_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/TaskState"
+        },
+        "thread": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "ticket": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "ticket",
+        "thread",
+        "state"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "UTC milliseconds since Unix epoch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "WakeNotice": {
+      "description": "Daemon-authored wake line (`text` is strictly `Doorbell::render()`).",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/DoorbellKind"
+        },
+        "text": {
+          "type": "string"
+        },
+        "ticket": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "kind",
+        "ticket",
+        "text"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "description": "Ready to deliver. For `ToolResult`, `items` remain leased until `mcp.ack`.\nFor `Channel` / `HookRewake`, `items` is ALWAYS empty (Law L6).",
+      "properties": {
+        "delivery": {
+          "type": "string"
+        },
+        "guidance": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "has_active_interest": {
+          "default": false,
+          "type": "boolean"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/$defs/InboxItem"
+          },
+          "type": "array"
+        },
+        "notices": {
+          "items": {
+            "$ref": "#/$defs/WakeNotice"
+          },
+          "type": "array"
+        },
+        "outcome": {
+          "const": "ready",
+          "type": "string"
+        },
+        "preamble_own": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preamble_peer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ticket": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TicketStatusResult"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "outcome",
+        "delivery",
+        "notices"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "`max_wait_s` elapsed with no event.",
+      "properties": {
+        "outcome": {
+          "const": "timeout",
+          "type": "string"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Endpoint has no active owner share and no open outbound ticket.",
+      "properties": {
+        "outcome": {
+          "const": "idle",
+          "type": "string"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Replaced by a newer listener of equal or higher priority.",
+      "properties": {
+        "outcome": {
+          "const": "superseded",
+          "type": "string"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Tainted-turn lease active; answer `ticket` with `reply` before listening again.",
+      "properties": {
+        "outcome": {
+          "const": "busy",
+          "type": "string"
+        },
+        "ticket": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "outcome",
+        "ticket"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "WaitResult"
+}

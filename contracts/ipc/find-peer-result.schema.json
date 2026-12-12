@@ -1,0 +1,103 @@
+{
+  "$defs": {
+    "ParticipantId": {
+      "description": "Participant identifier (`pt_<ULID>`).",
+      "type": "string"
+    },
+    "PeerDeviceSummary": {
+      "description": "Active (non-revoked) computer/device linked to a participant.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "os": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "os",
+        "online"
+      ],
+      "type": "object"
+    },
+    "PeerSharedSessionSummary": {
+      "description": "Accepted shared session belonging to a participant that this device can `ask`.",
+      "properties": {
+        "device": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session": {
+          "$ref": "#/$defs/SharedSessionId"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "session"
+      ],
+      "type": "object"
+    },
+    "PeerSummary": {
+      "properties": {
+        "devices": {
+          "items": {
+            "$ref": "#/$defs/PeerDeviceSummary"
+          },
+          "type": "array"
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "participant": {
+          "$ref": "#/$defs/ParticipantId"
+        },
+        "shared_sessions": {
+          "items": {
+            "$ref": "#/$defs/PeerSharedSessionSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "participant",
+        "handle",
+        "display_name",
+        "online"
+      ],
+      "type": "object"
+    },
+    "SharedSessionId": {
+      "description": "Explicitly shared session identifier (`ss_<ULID>`).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "peers": {
+      "items": {
+        "$ref": "#/$defs/PeerSummary"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "peers"
+  ],
+  "title": "FindPeerResult",
+  "type": "object"
+}

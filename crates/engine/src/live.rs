@@ -2149,10 +2149,10 @@ impl Engine {
                 }),
             None => ConfineCapability::ReadOnly,
         };
-        let updated = {
+        let (updated, removed_live) = {
             let mut st = self.state();
-            st.live_deliveries.remove(ticket);
-            match st.turns.get_mut(endpoint) {
+            let removed_live = st.live_deliveries.remove(ticket).is_some();
+            let turn = match st.turns.get_mut(endpoint) {
                 Some(turn) if &turn.ticket == ticket => {
                     turn.phase = ConfinePhase::Cooling;
                     turn.capability = base_cap;
@@ -2160,8 +2160,12 @@ impl Engine {
                     Some(turn.clone())
                 }
                 _ => None,
-            }
+            };
+            (turn, removed_live)
         };
+        if removed_live {
+            self.persist_live_deliveries().await;
+        }
         if let Some(turn) = updated {
             let _ = self.write_marker(&turn).await;
             self.persist_confined_turns().await;

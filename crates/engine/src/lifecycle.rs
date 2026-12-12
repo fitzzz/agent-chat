@@ -126,9 +126,20 @@ impl Engine {
         if origin_mismatch {
             let _ = self.inner.directory.clear_credentials().await;
             self.inner.identity.mark_unenrolled_in_memory();
+            self.remove_server_url_mirror();
         }
-        if self.is_enrolled()
-            && let Some(ref server) = server_url
+        let is_signed_out = self
+            .inner
+            .platform
+            .secrets
+            .get("agentchat/signed-out")
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if is_signed_out && !self.is_enrolled() {
+            self.remove_server_url_mirror();
+        } else if let Some(ref server) = server_url
             && !server.trim().is_empty()
             && !server.contains("unconfigured.invalid")
         {

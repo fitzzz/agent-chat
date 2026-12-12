@@ -65,16 +65,26 @@ impl Engine {
             }
             answerers.push((a.mode(), readiness));
         }
-        let (pending_holds, tampered_holds) = {
+        let (pending_holds, tampered_holds, degraded_recovery_keys) = {
             let st = self.state();
             (
                 st.holds.len().saturating_add(st.action_holds.len()),
                 st.tampered_holds,
+                st.degraded_recovery_keys
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
             )
         };
         if tampered_holds > 0 {
             problems.push(format!(
                 "{tampered_holds} tampered hold record(s) discarded"
+            ));
+        }
+        if !degraded_recovery_keys.is_empty() {
+            problems.push(format!(
+                "encrypted recovery state could not be read for: {}",
+                degraded_recovery_keys.join(", ")
             ));
         }
         DoctorReport {

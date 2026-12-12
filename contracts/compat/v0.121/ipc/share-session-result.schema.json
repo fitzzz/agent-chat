@@ -1,0 +1,82 @@
+{
+  "$defs": {
+    "AnsweringMode": {
+      "description": "`Ord` == privilege order (Law L8: remote changes can only lower without local confirmation).",
+      "oneOf": [
+        {
+          "enum": [
+            "ask_me_first",
+            "shared_context_only",
+            "read_only_side_helper"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "live_read_only",
+          "description": "\"Auto-reply\": clean questions go straight to the live session under a verified,\nfail-closed read-only confinement lease (AUTO-LIVE-001). Kept LAST so `Ord` stays the\nprivilege order relied on by Law L8 widening checks and `RepoPolicy::max_mode` caps.",
+          "type": "string"
+        }
+      ]
+    },
+    "SharedSessionId": {
+      "description": "Explicitly shared session identifier (`ss_<ULID>`).",
+      "type": "string"
+    },
+    "WakePath": {
+      "oneOf": [
+        {
+          "const": "native",
+          "description": "Native agent or enclosing host door wakes this session without model action.",
+          "type": "string"
+        },
+        {
+          "const": "listening",
+          "description": "Live MCP listener is currently parked or waking this session.",
+          "type": "string"
+        },
+        {
+          "const": "next_turn",
+          "description": "No active wake path; messages wait in inbox until next turn.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "guidance": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "has_active_interest": {
+      "default": false,
+      "type": "boolean"
+    },
+    "mode": {
+      "$ref": "#/$defs/AnsweringMode"
+    },
+    "session": {
+      "$ref": "#/$defs/SharedSessionId"
+    },
+    "share_url": {
+      "type": "string"
+    },
+    "wake": {
+      "$ref": "#/$defs/WakePath",
+      "default": "next_turn"
+    },
+    "wakes_by_itself": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "session",
+    "share_url",
+    "mode",
+    "wakes_by_itself"
+  ],
+  "title": "ShareSessionResult",
+  "type": "object"
+}

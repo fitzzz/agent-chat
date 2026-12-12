@@ -170,6 +170,7 @@ dependencies = [
  "agentchat-policy",
  "agentchat-presenter",
  "agentchat-protocol",
+ "agentchat-server-contract",
  "agentchat-shell",
  "agentchat-viewmodel",
  "base64 0.23.1",

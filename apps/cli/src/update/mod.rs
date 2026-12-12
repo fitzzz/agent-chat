@@ -26,7 +26,8 @@ pub mod report;
 pub mod service;
 pub mod swap;
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -38,7 +39,10 @@ use crate::CliError;
 use crate::ipc::{Target, is_stdin_tty, is_tty};
 use crate::update::archive::extract_release_archive;
 use crate::update::drift::check_and_optionally_apply_client_drift;
-use crate::update::fetch::{canonical_origin, fetch_bytes, join_release_url, sha256_hex};
+use crate::update::fetch::{
+    canonical_origin, fetch_bytes, join_same_origin_release_url, sha256_hex,
+    validate_archive_filename, validate_remote_url,
+};
 use crate::update::manifest::{
     InstallReceipt, InstalledReleaseMeta, PreviousInstallMeta, ReleaseVersion, TrustedReleaseKey,
     fetch_release_manifest, fetch_remote_version, lookup_sha256sum, resolve_releases_url,
@@ -47,12 +51,13 @@ use crate::update::manifest::{
 use crate::update::report::{UpdateReport, VerificationLevel, print_human_report};
 use crate::update::service::{
     CommandRunner, DaemonRpc, IpcDaemonRpc, PreUpdateDaemonState, RealCommandRunner,
-    build_restart_advisory, preflight_daemon, restart_services, verify_daemon_health_gate,
+    build_restart_advisory, check_split_install_supervisor, merge_observed_shims, preflight_daemon,
+    restart_services, stop_daemon_gracefully, verify_daemon_health_gate,
 };
 use crate::update::swap::{
     FsOps, JournalPhase, RealFsOps, UpdateJournal, acquire_update_lock, apply_explicit_rollback,
-    gc_old_quarantines, make_executable, recover_interrupted_journal, rollback_swapped_binaries,
-    stage_verify_and_swap, validate_install_dir,
+    canonicalize_install_path, gc_old_quarantines, make_executable, recover_interrupted_journal,
+    rollback_journaled_binaries, stage_verify_and_swap, validate_install_dir,
 };
 
 /// Release version embedded from the Ring-0 single source of truth (`apps/installer/version.txt`).
@@ -271,13 +276,15 @@ pub async fn execute_update(
     let current = ReleaseVersion::parse(env.current_version)?;
     let explicit_bin_dir = opts.bin_dir.is_some();
     let bin_dir = resolve_bin_dir(opts.bin_dir.as_deref())?;
-    let state_dir = target.paths.state_dir();
+    let live_state_dir = target.paths.state_dir();
+    let (state_dir, isolated_rehearsal) =
+        resolve_effective_state_dir(&live_state_dir, &bin_dir, explicit_bin_dir)?;
     let user_agent = format!("{}-cli/{}", brand.bin_cli, env.current_version);
 
     // Mutating operations enforce confinement + TTY override guards BEFORE any writes or network I/O.
     if !opts.check {
         refuse_if_confined(target, wall_clock_ms())?;
-        enforce_override_tty_gate(opts, env.is_interactive)?;
+        enforce_override_tty_gate(opts, &brand, env.is_interactive)?;
     }
 
     if opts.rollback {
@@ -288,8 +295,10 @@ pub async fn execute_update(
         }
         return execute_rollback(
             target,
+            &state_dir,
             &bin_dir,
             explicit_bin_dir,
+            isolated_rehearsal,
             opts,
             &current,
             &brand,
@@ -301,9 +310,11 @@ pub async fn execute_update(
     if let Some(from_dir) = &opts.from {
         return execute_local_update(
             target,
+            &state_dir,
             from_dir,
             &bin_dir,
             explicit_bin_dir,
+            isolated_rehearsal,
             opts,
             &current,
             &brand,
@@ -312,9 +323,22 @@ pub async fn execute_update(
         .await;
     }
 
-    let existing_receipt = InstallReceipt::load(&state_dir);
+    // For mutating remote runs, acquire the exclusive self-update lock and recover any
+    // interrupted crash journal BEFORE any early-return decisions (`astra-09`).
+    let mut notes = Vec::new();
+    let _lock = if !opts.check {
+        let lock = acquire_update_lock(&state_dir)?;
+        if let Some(recovery_note) = recover_interrupted_journal(&state_dir, env.fs_ops)? {
+            notes.push(recovery_note);
+        }
+        Some(lock)
+    } else {
+        None
+    };
 
-    // Strictly read-only discovery for `--check` (and initial check before locking).
+    let existing_receipt = InstallReceipt::load_strict(&state_dir)?;
+
+    // Strictly read-only discovery for `--check` and remote update metadata.
     let resolved = resolve_releases_url(
         target,
         &bin_dir,
@@ -333,15 +357,45 @@ pub async fn execute_update(
     // Prefer `release.json` (with Ed25519 signature verifier hook), falling back to `version.txt`.
     let release_manifest =
         fetch_release_manifest(&releases_url, env.trusted_keys, &user_agent).await?;
-    let (latest, manifest_target, verification_level, min_updatable_from) =
-        if let Some((manifest, level)) = release_manifest {
-            let ver = ReleaseVersion::parse(&manifest.version)?;
-            let target_rec = manifest.targets.get(&target_key).cloned();
-            (Some(ver), target_rec, level, manifest.min_updatable_from)
-        } else {
-            let ver = fetch_remote_version(&releases_url, &user_agent).await?;
-            (ver, None, VerificationLevel::Sha256Only, None)
-        };
+    let (
+        latest,
+        manifest_target,
+        verification_level,
+        min_updatable_from,
+        manifest_sequence,
+        manifest_min_rec_epoch,
+        manifest_min_req_epoch,
+    ) = if let Some((manifest, level)) = release_manifest {
+        let ver = ReleaseVersion::parse(&manifest.version)?;
+        // When `release.json` IS present, require an explicit entry for the current target
+        // rather than silently falling back to unsigned `SHA256SUMS` (`astra-04`).
+        let target_rec = manifest.targets.get(&target_key).cloned().ok_or_else(|| {
+            CliError::Io(format!(
+                "release.json for v{} has no target entry for `{target_key}`",
+                ver.as_str()
+            ))
+        })?;
+        (
+            Some(ver),
+            Some(target_rec),
+            level,
+            manifest.min_updatable_from,
+            manifest.sequence,
+            manifest.min_recommended_shim_epoch,
+            manifest.min_required_shim_epoch,
+        )
+    } else {
+        let ver = fetch_remote_version(&releases_url, &user_agent).await?;
+        (
+            ver,
+            None,
+            VerificationLevel::Sha256Only,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
 
     if let Some(min_from_raw) = min_updatable_from.as_deref() {
         let min_from = ReleaseVersion::parse(min_from_raw)?;
@@ -354,11 +408,44 @@ pub async fn execute_update(
         }
     }
 
+    // Anti-rollback sequence guard when both receipt and `release.json` carry monotonic sequence (`fable-17`).
+    if let (Some(prev_seq), Some(next_seq)) = (
+        existing_receipt
+            .as_ref()
+            .and_then(|r| r.current.as_ref())
+            .and_then(|c| c.sequence),
+        manifest_sequence,
+    ) && next_seq < prev_seq
+        && !opts.allow_downgrade
+        && !opts.check
+    {
+        return Err(CliError::Usage(format!(
+            "refusing release sequence rollback ({next_seq} < installed {prev_seq}); pass `--allow-downgrade` to override"
+        )));
+    }
+
+    if let Some(req_epoch) = manifest_min_req_epoch
+        && req_epoch > agentchat_brand::SHIM_EPOCH
+    {
+        notes.push(format!(
+            "Target release requires MCP shim epoch >= {req_epoch}; open agent sessions will require a restart after updating."
+        ));
+    } else if let Some(rec_epoch) = manifest_min_rec_epoch
+        && rec_epoch > agentchat_brand::SHIM_EPOCH
+    {
+        notes.push(format!(
+            "Target release recommends MCP shim epoch >= {rec_epoch} for full live guidance support."
+        ));
+    }
+
     let archive_name = manifest_target
         .as_ref()
         .map_or_else(|| default_archive_name.clone(), |t| t.archive.clone());
+    // Strictly validate `archive_name` as a single basename + verify same-origin URL BEFORE any
+    // network or filesystem fetch (`fable-05`, `astra-01`, `carbon-10`).
+    validate_archive_filename(&archive_name, env.platform)?;
+    let archive_url = join_same_origin_release_url(&releases_url, &archive_name)?;
 
-    let mut notes = Vec::new();
     if let Some(old_origin) = &resolved.origin_changed_from {
         notes.push(format!(
             "Release origin differs from pinned `{old_origin}` (now `{}`).",
@@ -372,7 +459,6 @@ pub async fn execute_update(
         Some(v) if v < &current => ("up_to_date", false, true),
         Some(_) => ("up_to_date", false, false),
         None => {
-            // Check whether SHA256SUMS matches our recorded receipt hash.
             let same_as_receipt = check_unknown_version_against_receipt(
                 &releases_url,
                 &archive_name,
@@ -401,6 +487,12 @@ pub async fn execute_update(
     }
 
     if opts.check {
+        // Populate read-only expected digest and verification level when metadata is available (`astra-47`).
+        let check_sha = if let Some(ref rec) = manifest_target {
+            Some(rec.sha256.to_ascii_lowercase())
+        } else {
+            fetch_optional_sha256sum(&releases_url, &archive_name, &user_agent).await
+        };
         let mut report = UpdateReport::new(
             status_str,
             current.as_str(),
@@ -409,7 +501,13 @@ pub async fn execute_update(
             bin_dir.display().to_string(),
         );
         report.update_available = update_available;
+        report.verification_level = if check_sha.is_some() {
+            verification_level
+        } else {
+            VerificationLevel::None
+        };
         report.archive = Some(archive_name);
+        report.sha256 = check_sha;
         report.notes = notes;
         return Ok(report);
     }
@@ -429,6 +527,17 @@ pub async fn execute_update(
                 "cannot verify whether an update is newer because the release source did not publish release.json or version.txt (pass `--force` to install anyway)".into(),
             ));
         }
+        // Even when binaries are already up to date, run read-only drift check and honor
+        // `--apply-clients` without swapping binaries or restarting services (`fable-21`, `astra-17`).
+        let (config_drift, clients_applied) = check_and_optionally_apply_client_drift(
+            &bin_dir,
+            env.platform,
+            &brand,
+            opts.apply_clients,
+            &mut notes,
+            env.runner,
+        )
+        .await?;
         let mut report = UpdateReport::new(
             "up_to_date",
             current.as_str(),
@@ -437,18 +546,18 @@ pub async fn execute_update(
             bin_dir.display().to_string(),
         );
         report.archive = Some(archive_name);
+        report.clients_applied = clients_applied;
+        report.config_drift = config_drift;
         report.notes = notes;
         return Ok(report);
     }
 
-    // Acquire exclusive self-update lock, validate destination dir, recover any interrupted journal.
-    let _lock = acquire_update_lock(&state_dir)?;
     validate_install_dir(&bin_dir, explicit_bin_dir, existing_receipt.as_ref())?;
-    if let Some(recovery_note) = recover_interrupted_journal(&state_dir, env.fs_ops)? {
-        notes.push(recovery_note);
+    let will_restart = !opts.no_restart && !isolated_rehearsal;
+    if will_restart {
+        check_split_install_supervisor(&bin_dir, env.platform, &brand, env.runner).await?;
     }
-
-    let pre_daemon = preflight_daemon(env.rpc, !opts.no_restart, opts.force, &mut notes).await?;
+    let pre_daemon = preflight_daemon(env.rpc, will_restart, opts.force, &mut notes).await?;
 
     // Resolve expected SHA-256 (from `release.json` target record or `SHA256SUMS`).
     let (expected_sha, expected_size, expected_bin_shas) = if let Some(rec) = manifest_target {
@@ -458,7 +567,7 @@ pub async fn execute_update(
             rec.binaries,
         )
     } else {
-        let sums_url = join_release_url(&releases_url, "SHA256SUMS")?;
+        let sums_url = join_same_origin_release_url(&releases_url, "SHA256SUMS")?;
         let sums_bytes = fetch_bytes(&sums_url, MAX_METADATA_BYTES, METADATA_TIMEOUT, &user_agent)
             .await
             .map_err(|e| CliError::Io(format!("download SHA256SUMS from {sums_url}: {e}")))?;
@@ -472,7 +581,6 @@ pub async fn execute_update(
         (sha, None, std::collections::BTreeMap::new())
     };
 
-    let archive_url = join_release_url(&releases_url, &archive_name)?;
     let archive_bytes = fetch_bytes(
         &archive_url,
         MAX_ARCHIVE_BYTES,
@@ -510,12 +618,15 @@ pub async fn execute_update(
         }
     }
 
+    // Re-check confinement immediately before touching live binaries (`fable-20`, `astra-27`).
+    refuse_if_confined(target, wall_clock_ms())?;
+
     let swapped = stage_verify_and_swap(
         &state_dir,
         &bin_dir,
         &extracted,
         latest.as_ref(),
-        Some(current.as_str()),
+        Some(&current),
         opts.allow_downgrade,
         env.platform,
         &brand,
@@ -524,12 +635,19 @@ pub async fn execute_update(
     )
     .await?;
 
-    let (restarted_services, connected_shims) = finish_post_swap_with_health_gate(
+    let effective_new_version = latest
+        .as_ref()
+        .or(swapped.observed_version.as_ref())
+        .map(|v| v.as_str().to_string());
+
+    let (restarted_services, restart_pending, connected_shims) = finish_post_swap_with_health_gate(
+        target,
         &state_dir,
         &bin_dir,
         &swapped,
-        latest.as_ref().map(ReleaseVersion::as_str),
+        effective_new_version.as_deref(),
         opts,
+        isolated_rehearsal,
         &pre_daemon,
         &brand,
         &mut notes,
@@ -537,12 +655,7 @@ pub async fn execute_update(
     )
     .await?;
 
-    // Commit journal and persist `<state_dir>/install.json` receipt.
-    let mut final_journal = swapped.journal.clone();
-    final_journal.phase = JournalPhase::Committed;
-    let _ = final_journal.write_fsynced(&state_dir);
-    UpdateJournal::remove(&state_dir);
-
+    // Persist durable fsynced `<state_dir>/install.json` BEFORE removing `update.journal` (`astra-09`).
     let receipt = build_next_receipt(
         existing_receipt.as_ref(),
         "script",
@@ -553,14 +666,18 @@ pub async fn execute_update(
             .map(|u| u.as_str().trim_end_matches('/').to_string()),
         Some(source_display.clone()),
         Some(canonical_origin(&releases_url)),
-        latest
-            .as_ref()
-            .map_or(current.as_str(), ReleaseVersion::as_str),
+        effective_new_version.as_deref().unwrap_or(current.as_str()),
         Some(actual_sha.clone()),
+        manifest_sequence,
         &swapped,
         current.as_str(),
     );
     receipt.save(&state_dir)?;
+
+    let mut final_journal = swapped.journal.clone();
+    final_journal.phase = JournalPhase::Committed;
+    let _ = final_journal.write_fsynced(&state_dir);
+    UpdateJournal::remove(&state_dir);
 
     gc_old_quarantines(&bin_dir, &[swapped.tx_id.as_str()], env.fs_ops);
     migrate_legacy_updater_script(
@@ -574,7 +691,7 @@ pub async fn execute_update(
         env.fs_ops,
     );
 
-    let (config_drift, clients_applied) = check_and_optionally_apply_client_drift(
+    let (config_drift, clients_applied) = match check_and_optionally_apply_client_drift(
         &bin_dir,
         env.platform,
         &brand,
@@ -582,14 +699,31 @@ pub async fn execute_update(
         &mut notes,
         env.runner,
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            // Binaries are ALREADY committed and verified; surface a clear error without hiding
+            // the committed binary upgrade (`astra-17`).
+            return Err(CliError::Io(format!(
+                "binaries updated to v{}, but `--apply-clients` failed: {err} (re-run `{} update --apply-clients` to retry client config updates)",
+                effective_new_version.as_deref().unwrap_or(current.as_str()),
+                brand.bin_cli
+            )));
+        }
+    };
 
     let restart_advisory = build_restart_advisory(&connected_shims, true, &brand);
+    let final_status = if !restart_pending.is_empty() {
+        "restart_pending"
+    } else {
+        "updated"
+    };
 
     let mut report = UpdateReport::new(
-        "updated",
+        final_status,
         current.as_str(),
-        latest.as_ref().map(|v| v.as_str().to_string()),
+        effective_new_version,
         source_display,
         bin_dir.display().to_string(),
     );
@@ -601,6 +735,7 @@ pub async fn execute_update(
     report.tx_id = Some(swapped.tx_id);
     report.installed_binaries = swapped.installed_binaries;
     report.restarted_services = restarted_services;
+    report.restart_pending = restart_pending;
     report.clients_applied = clients_applied;
     report.config_drift = config_drift;
     report.connected_shims = connected_shims;
@@ -615,9 +750,11 @@ pub async fn execute_update(
 )]
 async fn execute_local_update(
     target: &Target,
+    state_dir: &Path,
     from_dir: &Path,
     bin_dir: &Path,
     explicit_bin_dir: bool,
+    isolated_rehearsal: bool,
     opts: &UpdateOptions,
     current: &ReleaseVersion,
     brand: &Brand,
@@ -629,8 +766,18 @@ async fn execute_local_update(
             from_dir.display()
         )));
     }
-    let state_dir = target.paths.state_dir();
-    let existing_receipt = InstallReceipt::load(&state_dir);
+    let mut notes = Vec::new();
+    let _lock = if !opts.check {
+        let lock = acquire_update_lock(state_dir)?;
+        if let Some(recovery_note) = recover_interrupted_journal(state_dir, env.fs_ops)? {
+            notes.push(recovery_note);
+        }
+        Some(lock)
+    } else {
+        None
+    };
+
+    let existing_receipt = InstallReceipt::load_strict(state_dir)?;
 
     let latest = match fs::read_to_string(from_dir.join("version.txt")) {
         Ok(raw) if !raw.trim().is_empty() => Some(ReleaseVersion::parse(&raw)?),
@@ -664,6 +811,20 @@ async fn execute_local_update(
             "`{cli_name}` not found in local directory {}",
             from_dir.display()
         )));
+    }
+
+    // Require a coherent binary set when updating over an existing multi-binary install unless
+    // `--force` is explicitly passed (`astra-59`).
+    if !opts.check && !opts.force {
+        for req in env.platform.required_archive_binaries(brand) {
+            if bin_dir.join(&req).is_file() && !found.iter().any(|(n, _)| n == &req) {
+                return Err(CliError::Usage(format!(
+                    "local directory {} is missing `{req}`, which is already installed in {} (provide the complete binary set or pass `--force`)",
+                    from_dir.display(),
+                    bin_dir.display()
+                )));
+            }
+        }
     }
 
     let mut verified_sha = None;
@@ -726,6 +887,15 @@ async fn execute_local_update(
                 "local update folder has no version.txt (pass `--force` to install anyway)".into(),
             ));
         }
+        let (config_drift, clients_applied) = check_and_optionally_apply_client_drift(
+            bin_dir,
+            env.platform,
+            brand,
+            opts.apply_clients,
+            &mut notes,
+            env.runner,
+        )
+        .await?;
         let mut report = UpdateReport::new(
             "up_to_date",
             current.as_str(),
@@ -735,23 +905,29 @@ async fn execute_local_update(
         );
         report.verification_level = verification_level;
         report.sha256 = verified_sha;
+        report.clients_applied = clients_applied;
+        report.config_drift = config_drift;
+        report.notes = notes;
         return Ok(report);
     }
 
-    let _lock = acquire_update_lock(&state_dir)?;
     validate_install_dir(bin_dir, explicit_bin_dir, existing_receipt.as_ref())?;
-    let mut notes = Vec::new();
-    if let Some(recovery_note) = recover_interrupted_journal(&state_dir, env.fs_ops)? {
-        notes.push(recovery_note);
+    let daemon_exe = format!("{}{}", brand.bin_daemon, env.platform.exe_suffix);
+    let swapping_daemon = found.iter().any(|(n, _)| n == &daemon_exe);
+    let will_restart = !opts.no_restart && !isolated_rehearsal && swapping_daemon;
+    if will_restart {
+        check_split_install_supervisor(bin_dir, env.platform, brand, env.runner).await?;
     }
-    let pre_daemon = preflight_daemon(env.rpc, !opts.no_restart, opts.force, &mut notes).await?;
+    let pre_daemon = preflight_daemon(env.rpc, will_restart, opts.force, &mut notes).await?;
+
+    refuse_if_confined(target, wall_clock_ms())?;
 
     let swapped = stage_verify_and_swap(
-        &state_dir,
+        state_dir,
         bin_dir,
         &found,
         latest.as_ref(),
-        Some(current.as_str()),
+        Some(current),
         opts.allow_downgrade,
         env.platform,
         brand,
@@ -760,23 +936,25 @@ async fn execute_local_update(
     )
     .await?;
 
-    let (restarted_services, connected_shims) = finish_post_swap_with_health_gate(
-        &state_dir,
+    let effective_new_version = latest
+        .as_ref()
+        .or(swapped.observed_version.as_ref())
+        .map(|v| v.as_str().to_string());
+
+    let (restarted_services, restart_pending, connected_shims) = finish_post_swap_with_health_gate(
+        target,
+        state_dir,
         bin_dir,
         &swapped,
-        latest.as_ref().map(ReleaseVersion::as_str),
+        effective_new_version.as_deref(),
         opts,
+        isolated_rehearsal,
         &pre_daemon,
         brand,
         &mut notes,
         env,
     )
     .await?;
-
-    let mut final_journal = swapped.journal.clone();
-    final_journal.phase = JournalPhase::Committed;
-    let _ = final_journal.write_fsynced(&state_dir);
-    UpdateJournal::remove(&state_dir);
 
     let receipt = build_next_receipt(
         existing_receipt.as_ref(),
@@ -789,18 +967,22 @@ async fn execute_local_update(
         existing_receipt
             .as_ref()
             .and_then(|r| r.releases_origin.clone()),
-        latest
-            .as_ref()
-            .map_or(current.as_str(), ReleaseVersion::as_str),
+        effective_new_version.as_deref().unwrap_or(current.as_str()),
         verified_sha.clone(),
+        None,
         &swapped,
         current.as_str(),
     );
-    receipt.save(&state_dir)?;
+    receipt.save(state_dir)?;
+
+    let mut final_journal = swapped.journal.clone();
+    final_journal.phase = JournalPhase::Committed;
+    let _ = final_journal.write_fsynced(state_dir);
+    UpdateJournal::remove(state_dir);
 
     gc_old_quarantines(bin_dir, &[swapped.tx_id.as_str()], env.fs_ops);
 
-    let (config_drift, clients_applied) = check_and_optionally_apply_client_drift(
+    let (config_drift, clients_applied) = match check_and_optionally_apply_client_drift(
         bin_dir,
         env.platform,
         brand,
@@ -808,14 +990,29 @@ async fn execute_local_update(
         &mut notes,
         env.runner,
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            return Err(CliError::Io(format!(
+                "binaries updated to v{}, but `--apply-clients` failed: {err} (re-run `{} update --apply-clients` to retry client config updates)",
+                effective_new_version.as_deref().unwrap_or(current.as_str()),
+                brand.bin_cli
+            )));
+        }
+    };
 
     let restart_advisory = build_restart_advisory(&connected_shims, true, brand);
+    let final_status = if !restart_pending.is_empty() {
+        "restart_pending"
+    } else {
+        "updated"
+    };
 
     let mut report = UpdateReport::new(
-        "updated",
+        final_status,
         current.as_str(),
-        latest.as_ref().map(|v| v.as_str().to_string()),
+        effective_new_version,
         from_dir.display().to_string(),
         bin_dir.display().to_string(),
     );
@@ -826,6 +1023,7 @@ async fn execute_local_update(
     report.tx_id = Some(swapped.tx_id);
     report.installed_binaries = swapped.installed_binaries;
     report.restarted_services = restarted_services;
+    report.restart_pending = restart_pending;
     report.clients_applied = clients_applied;
     report.config_drift = config_drift;
     report.connected_shims = connected_shims;
@@ -834,18 +1032,27 @@ async fn execute_local_update(
     Ok(report)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "rollback requires target, effective state/bin dirs, options, and env"
+)]
 async fn execute_rollback(
     target: &Target,
+    state_dir: &Path,
     bin_dir: &Path,
     explicit_bin_dir: bool,
+    isolated_rehearsal: bool,
     opts: &UpdateOptions,
     current: &ReleaseVersion,
     brand: &Brand,
     env: &UpdateEnv<'_>,
 ) -> Result<UpdateReport, CliError> {
-    let state_dir = target.paths.state_dir();
-    let _lock = acquire_update_lock(&state_dir)?;
-    let receipt = InstallReceipt::load(&state_dir).ok_or_else(|| {
+    let _lock = acquire_update_lock(state_dir)?;
+    let mut notes = Vec::new();
+    if let Some(recovery_note) = recover_interrupted_journal(state_dir, env.fs_ops)? {
+        notes.push(recovery_note);
+    }
+    let receipt = InstallReceipt::load_strict(state_dir)?.ok_or_else(|| {
         CliError::Usage("no install.json receipt found; nothing to roll back to".into())
     })?;
     validate_install_dir(bin_dir, explicit_bin_dir, Some(&receipt))?;
@@ -856,18 +1063,45 @@ async fn execute_rollback(
         )
     })?;
 
-    let mut notes = Vec::new();
-    let pre_daemon = preflight_daemon(env.rpc, !opts.no_restart, opts.force, &mut notes).await?;
+    let will_restart = !opts.no_restart && !isolated_rehearsal;
+    if will_restart {
+        check_split_install_supervisor(bin_dir, env.platform, brand, env.runner).await?;
+    }
+    let pre_daemon = preflight_daemon(env.rpc, will_restart, opts.force, &mut notes).await?;
+    refuse_if_confined(target, wall_clock_ms())?;
+
+    // Stop daemon cleanly BEFORE restoring any pre-migration SQLite snapshot so the database is
+    // quiesced (`fable-04`, `astra-11`, `carbon-05`).
+    if will_restart && pre_daemon.running {
+        stop_daemon_gracefully(bin_dir, env.platform, brand, env.runner, env.rpc).await;
+    }
+    if !isolated_rehearsal {
+        let _ = restore_pre_migration_db_if_needed(&target.paths.data_dir(), &mut notes)?;
+    }
+
     let prev_quarantine = PathBuf::from(&previous.quarantine_dir);
-    let (rollback_tx_id, displaced_dir, restored_binaries) =
-        apply_explicit_rollback(bin_dir, &prev_quarantine, &previous.binaries, env.fs_ops)?;
+    let (rollback_tx_id, displaced_dir, restored_binaries, mut rb_journal) =
+        apply_explicit_rollback(
+            state_dir,
+            bin_dir,
+            &prev_quarantine,
+            &previous.binaries,
+            &receipt.binaries,
+            env.fs_ops,
+        )?;
 
     let mut restarted_services = Vec::new();
-    let mut connected_shims = pre_daemon.connected_shims.clone();
-    if opts.no_restart {
-        notes.push("Skipped service restart (`--no-restart`).".to_string());
+    let mut restart_pending = Vec::new();
+    let mut connected_shims = merge_observed_shims(&pre_daemon.connected_shims, &[]);
+    if !will_restart {
+        if opts.no_restart {
+            notes.push("Skipped service restart (`--no-restart`).".to_string());
+        }
+        if pre_daemon.running {
+            restart_pending.push(brand.bin_daemon.to_string());
+        }
     } else {
-        restarted_services = restart_services(
+        let restart_res = restart_services(
             bin_dir,
             env.platform,
             brand,
@@ -878,6 +1112,8 @@ async fn execute_rollback(
             env.rpc,
         )
         .await;
+        restarted_services = restart_res.restarted;
+        restart_pending = restart_res.restart_pending;
         if restarted_services.iter().any(|s| s == brand.bin_daemon) {
             let gate = verify_daemon_health_gate(
                 env.rpc,
@@ -888,12 +1124,21 @@ async fn execute_rollback(
             )
             .await;
             if gate.healthy {
-                connected_shims = gate.connected_shims;
+                connected_shims =
+                    merge_observed_shims(&pre_daemon.connected_shims, &gate.connected_shims);
+                if gate.restart_pending {
+                    restart_pending.push(brand.bin_daemon.to_string());
+                    if let Some(detail) = gate.detail {
+                        notes.push(detail);
+                    }
+                }
             } else {
-                notes.push(format!(
-                    "Rolled back binaries, but daemon health check reported: {}",
+                // Explicit rollback MUST return an error if the restored daemon fails health check (`astra-10`, `astra-61`).
+                return Err(CliError::Daemon(format!(
+                    "rolled back binaries to v{}, but restored daemon failed health check: {}",
+                    previous.version,
                     gate.detail.unwrap_or_else(|| "unknown".into())
-                ));
+                )));
             }
         }
     }
@@ -903,21 +1148,31 @@ async fn execute_rollback(
         version: previous.version.clone(),
         archive_sha256: None,
         tx_id: Some(rollback_tx_id.clone()),
+        sequence: None,
     });
     updated_receipt.previous = Some(PreviousInstallMeta {
         version: current.as_str().to_string(),
         tx_id: rollback_tx_id.clone(),
         quarantine_dir: displaced_dir.display().to_string(),
-        binaries: restored_binaries.clone(),
+        binaries: receipt.binaries.clone(),
     });
     updated_receipt.installed_at_ms = wall_clock_ms();
     updated_receipt.binaries = restored_binaries.clone();
-    updated_receipt.save(&state_dir)?;
+    updated_receipt.save(state_dir)?;
+
+    rb_journal.phase = JournalPhase::Committed;
+    let _ = rb_journal.write_fsynced(state_dir);
+    UpdateJournal::remove(state_dir);
 
     let restart_advisory = build_restart_advisory(&connected_shims, true, brand);
+    let final_status = if !restart_pending.is_empty() {
+        "restart_pending"
+    } else {
+        "rolled_back"
+    };
 
     let mut report = UpdateReport::new(
-        "rolled_back",
+        final_status,
         current.as_str(),
         Some(previous.version),
         prev_quarantine.display().to_string(),
@@ -927,6 +1182,7 @@ async fn execute_rollback(
     report.tx_id = Some(rollback_tx_id);
     report.installed_binaries = restored_binaries;
     report.restarted_services = restarted_services;
+    report.restart_pending = restart_pending;
     report.connected_shims = connected_shims;
     report.restart_advisory = restart_advisory;
     report.notes = notes;
@@ -938,22 +1194,56 @@ async fn execute_rollback(
     reason = "post-swap restart + health gate needs transaction state to perform automatic rollback"
 )]
 async fn finish_post_swap_with_health_gate(
+    target: &Target,
     state_dir: &Path,
     bin_dir: &Path,
     swapped: &swap::SwappedTransaction,
     expected_version: Option<&str>,
     opts: &UpdateOptions,
+    isolated_rehearsal: bool,
     pre_daemon: &PreUpdateDaemonState,
     brand: &Brand,
     notes: &mut Vec<String>,
     env: &UpdateEnv<'_>,
-) -> Result<(Vec<String>, Vec<report::ConnectedShimReport>), CliError> {
-    if opts.no_restart {
-        notes.push("Skipped service restart (`--no-restart`).".to_string());
-        return Ok((Vec::new(), pre_daemon.connected_shims.clone()));
+) -> Result<(Vec<String>, Vec<String>, Vec<report::ConnectedShimReport>), CliError> {
+    let daemon_exe = format!("{}{}", brand.bin_daemon, env.platform.exe_suffix);
+    let swapped_daemon = swapped.installed_binaries.iter().any(|b| b == &daemon_exe);
+    let stale_pre_shims = merge_observed_shims(&pre_daemon.connected_shims, &[]);
+
+    if isolated_rehearsal {
+        notes.push(
+            "Isolated `--bin-dir` update: skipped restarting the live daemon and kept live install state untouched."
+                .to_string(),
+        );
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
 
-    let restarted = restart_services(
+    if opts.no_restart {
+        notes.push("Skipped service restart (`--no-restart`).".to_string());
+        let mut pending = Vec::new();
+        if swapped_daemon && pre_daemon.running {
+            pending.push(brand.bin_daemon.to_string());
+        }
+        return Ok((Vec::new(), pending, stale_pre_shims));
+    }
+
+    // Re-check confinement immediately before stopping the running daemon; if a confined peer
+    // turn started during download/swap, defer restart cleanly instead of tearing down an active
+    // confined turn (`fable-20`, `astra-27`).
+    if swapped_daemon && pre_daemon.running && refuse_if_confined(target, wall_clock_ms()).is_err()
+    {
+        notes.push(
+            "Deferred daemon restart because a confined peer turn became active during the update; restart `agentchatd` once the turn finishes."
+                .to_string(),
+        );
+        return Ok((
+            Vec::new(),
+            vec![brand.bin_daemon.to_string()],
+            stale_pre_shims,
+        ));
+    }
+
+    let restart_res = restart_services(
         bin_dir,
         env.platform,
         brand,
@@ -965,8 +1255,12 @@ async fn finish_post_swap_with_health_gate(
     )
     .await;
 
-    if !restarted.iter().any(|s| s == brand.bin_daemon) {
-        return Ok((restarted, pre_daemon.connected_shims.clone()));
+    if !restart_res.restarted.iter().any(|s| s == brand.bin_daemon) {
+        return Ok((
+            restart_res.restarted,
+            restart_res.restart_pending,
+            stale_pre_shims,
+        ));
     }
 
     let gate = verify_daemon_health_gate(
@@ -979,26 +1273,33 @@ async fn finish_post_swap_with_health_gate(
     .await;
 
     if gate.healthy {
-        return Ok((restarted, gate.connected_shims));
+        let mut pending = restart_res.restart_pending;
+        if gate.restart_pending {
+            pending.push(brand.bin_daemon.to_string());
+            if let Some(detail) = gate.detail {
+                notes.push(detail);
+            }
+        }
+        let merged_shims = merge_observed_shims(&pre_daemon.connected_shims, &gate.connected_shims);
+        return Ok((restart_res.restarted, pending, merged_shims));
     }
 
-    // Automatic binary rollback on post-restart health-gate failure!
+    // Automatic binary + DB-snapshot rollback on post-restart health-gate failure (`fable-04`,
+    // `astra-11`, `astra-61`, `carbon-05`)!
     let mut rb_journal = swapped.journal.clone();
     rb_journal.phase = JournalPhase::RollingBack;
     let _ = rb_journal.write_fsynced(state_dir);
 
-    let rollback_result = rollback_swapped_binaries(
-        bin_dir,
-        &swapped.stage_dir,
-        &swapped.quarantine_dir,
-        &swapped.moved_to_quarantine,
-        &swapped.installed_binaries,
-        env.fs_ops,
-    );
+    stop_daemon_gracefully(bin_dir, env.platform, brand, env.runner, env.rpc).await;
+    let mut rb_notes = Vec::new();
+    let db_restore_res =
+        restore_pre_migration_db_if_needed(&target.paths.data_dir(), &mut rb_notes);
 
+    let rollback_result = rollback_journaled_binaries(&rb_journal, env.fs_ops);
+
+    let mut recovery_health_err: Option<String> = None;
     if rollback_result.is_ok() {
-        let mut rb_notes = Vec::new();
-        let _ = restart_services(
+        let rb_restart = restart_services(
             bin_dir,
             env.platform,
             brand,
@@ -1009,18 +1310,46 @@ async fn finish_post_swap_with_health_gate(
             env.rpc,
         )
         .await;
+        if rb_restart.restarted.iter().any(|s| s == brand.bin_daemon) {
+            let prev_ver = swapped.journal.previous_version.as_deref();
+            let prev_gate = verify_daemon_health_gate(
+                env.rpc,
+                prev_ver,
+                None,
+                env.health_gate_timeout,
+                env.health_gate_poll,
+            )
+            .await;
+            if !prev_gate.healthy {
+                recovery_health_err = Some(
+                    prev_gate
+                        .detail
+                        .unwrap_or_else(|| "restored daemon did not become healthy".into()),
+                );
+            }
+        }
     }
-    UpdateJournal::remove(state_dir);
+
+    // ONLY remove journal if binary rollback succeeded without errors (`astra-07`, `astra-61`).
+    if rollback_result.is_ok() && db_restore_res.is_ok() {
+        UpdateJournal::remove(state_dir);
+    }
 
     let reason = gate
         .detail
         .unwrap_or_else(|| "daemon failed post-restart health check".into());
-    match rollback_result {
-        Ok(()) => Err(CliError::Daemon(format!(
+    match (rollback_result, db_restore_res, recovery_health_err) {
+        (Ok(()), Ok(_), None) => Err(CliError::Daemon(format!(
             "updated daemon failed post-restart health gate ({reason}); previous binaries were automatically rolled back"
         ))),
-        Err(rb_err) => Err(CliError::Daemon(format!(
-            "updated daemon failed post-restart health gate ({reason}); automatic rollback also failed: {rb_err}"
+        (Ok(()), Ok(_), Some(rec_err)) => Err(CliError::Daemon(format!(
+            "updated daemon failed post-restart health gate ({reason}); previous binaries were restored, but restored daemon health check failed: {rec_err}"
+        ))),
+        (Err(rb_err), _, _) => Err(CliError::Daemon(format!(
+            "updated daemon failed post-restart health gate ({reason}); automatic rollback also failed (journal preserved): {rb_err}"
+        ))),
+        (Ok(()), Err(db_err), _) => Err(CliError::Daemon(format!(
+            "updated daemon failed post-restart health gate ({reason}); binary rollback ran but DB snapshot restore failed (journal preserved): {db_err}"
         ))),
     }
 }
@@ -1038,6 +1367,7 @@ fn build_next_receipt(
     releases_origin: Option<String>,
     new_version: &str,
     archive_sha256: Option<String>,
+    sequence: Option<u64>,
     swapped: &swap::SwappedTransaction,
     previous_version: &str,
 ) -> InstallReceipt {
@@ -1069,11 +1399,26 @@ fn build_next_receipt(
             version: new_version.to_string(),
             archive_sha256,
             tx_id: Some(swapped.tx_id.clone()),
+            sequence,
         }),
         previous,
         installed_at_ms: wall_clock_ms(),
         binaries: swapped.installed_binaries.clone(),
     }
+}
+
+async fn fetch_optional_sha256sum(
+    releases_url: &url::Url,
+    archive_name: &str,
+    user_agent: &str,
+) -> Option<String> {
+    let sums_url = join_same_origin_release_url(releases_url, "SHA256SUMS").ok()?;
+    let bytes =
+        fetch::fetch_bytes_optional(&sums_url, MAX_METADATA_BYTES, METADATA_TIMEOUT, user_agent)
+            .await
+            .ok()??;
+    let text = String::from_utf8(bytes).ok()?;
+    lookup_sha256sum(&text, archive_name)
 }
 
 async fn check_unknown_version_against_receipt(
@@ -1088,19 +1433,150 @@ async fn check_unknown_version_against_receipt(
     else {
         return false;
     };
-    let Ok(sums_url) = join_release_url(releases_url, "SHA256SUMS") else {
-        return false;
+    fetch_optional_sha256sum(releases_url, archive_name, user_agent)
+        .await
+        .is_some_and(|sha| sha == recorded_sha)
+}
+
+/// Isolates receipt, journal, and lock state to `<bin_dir>/.agentchat-state` when `--bin-dir`
+/// explicitly targets a different installation than the live state directory, preventing rehearsal
+/// runs from overwriting live `install.json` or marking live MCP shims stale (`fable-18`, `astra-51`).
+fn resolve_effective_state_dir(
+    live_state_dir: &Path,
+    bin_dir: &Path,
+    explicit_bin_dir: bool,
+) -> Result<(PathBuf, bool), CliError> {
+    if !explicit_bin_dir {
+        return Ok((live_state_dir.to_path_buf(), false));
+    }
+    let canon_bin = canonicalize_install_path(bin_dir);
+    if let Ok(Some(live_receipt)) = InstallReceipt::load_strict(live_state_dir)
+        && !live_receipt.bin_dir.is_empty()
+    {
+        let receipt_bin = canonicalize_install_path(Path::new(&live_receipt.bin_dir));
+        if receipt_bin != canon_bin {
+            return Ok((bin_dir.join(".agentchat-state"), true));
+        }
+    }
+    let shares_parent = live_state_dir
+        .parent()
+        .zip(bin_dir.parent())
+        .is_some_and(|(a, b)| canonicalize_install_path(a) == canonicalize_install_path(b));
+    let live_has_daemon_state = live_state_dir.join("ipc.cookie").is_file()
+        || live_state_dir.join("daemon.endpoint").is_file();
+    if !shares_parent
+        && live_has_daemon_state
+        && let Ok(default_bin) = resolve_bin_dir(None)
+        && canonicalize_install_path(&default_bin) != canon_bin
+    {
+        return Ok((bin_dir.join(".agentchat-state"), true));
+    }
+    Ok((live_state_dir.to_path_buf(), false))
+}
+
+#[derive(Deserialize)]
+struct PreMigrationSnapshotMeta {
+    snapshot_file: String,
+    from_version: u32,
+    to_version: u32,
+}
+
+/// Restores a WAL-consistent pre-migration SQLite snapshot written by `agentchat-store` before
+/// schema migration when rolling back (`fable-04`, `astra-11`, `carbon-05`).
+fn restore_pre_migration_db_if_needed(
+    data_dir: &Path,
+    notes: &mut Vec<String>,
+) -> Result<bool, CliError> {
+    let meta_path = data_dir.join("store.snapshot.json");
+    let raw = match fs::read_to_string(&meta_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(CliError::Io(format!(
+                "read pre-migration snapshot metadata {}: {err}",
+                meta_path.display()
+            )));
+        }
     };
-    let Ok(Some(bytes)) =
-        fetch::fetch_bytes_optional(&sums_url, MAX_METADATA_BYTES, METADATA_TIMEOUT, user_agent)
-            .await
-    else {
-        return false;
-    };
-    let Ok(text) = String::from_utf8(bytes) else {
-        return false;
-    };
-    lookup_sha256sum(&text, archive_name).is_some_and(|sha| sha == recorded_sha)
+    let meta: PreMigrationSnapshotMeta =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .map_err(|e| CliError::Io(format!("parse {}: {e}", meta_path.display())))?;
+    if meta.snapshot_file.is_empty()
+        || meta.snapshot_file.contains('/')
+        || meta.snapshot_file.contains('\\')
+        || meta.snapshot_file.contains("..")
+    {
+        return Err(CliError::Io(format!(
+            "unsafe pre-migration snapshot filename `{}`",
+            meta.snapshot_file
+        )));
+    }
+    let snap_path = data_dir.join(&meta.snapshot_file);
+    let snap_meta = fs::symlink_metadata(&snap_path).map_err(|e| {
+        CliError::Io(format!(
+            "inspect pre-migration snapshot {}: {e}",
+            snap_path.display()
+        ))
+    })?;
+    if snap_meta.file_type().is_symlink() || !snap_meta.is_file() {
+        return Err(CliError::Io(format!(
+            "refusing non-regular pre-migration snapshot {}",
+            snap_path.display()
+        )));
+    }
+
+    let db_path = data_dir.join("agentchat.db");
+    let failed_base = data_dir.join(format!("agentchat.db.failed-v{}", meta.to_version));
+    for suffix in ["", "-wal", "-shm"] {
+        let src = if suffix.is_empty() {
+            db_path.clone()
+        } else {
+            data_dir.join(format!("agentchat.db{suffix}"))
+        };
+        if src.exists() {
+            let dst = if suffix.is_empty() {
+                failed_base.clone()
+            } else {
+                data_dir.join(format!("agentchat.db.failed-v{}{suffix}", meta.to_version))
+            };
+            let _ = fs::remove_file(&dst);
+            let _ = fs::rename(&src, &dst);
+        }
+    }
+
+    let tmp_restore = data_dir.join(format!(".agentchat.db.restore-{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_restore);
+    let snap_bytes = fs::read(&snap_path).map_err(|e| {
+        CliError::Io(format!(
+            "read pre-migration snapshot {}: {e}",
+            snap_path.display()
+        ))
+    })?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_restore)
+        .map_err(|e| CliError::Io(format!("create {}: {e}", tmp_restore.display())))?;
+    f.write_all(&snap_bytes)
+        .map_err(|e| CliError::Io(format!("write {}: {e}", tmp_restore.display())))?;
+    f.sync_all()
+        .map_err(|e| CliError::Io(format!("sync {}: {e}", tmp_restore.display())))?;
+    drop(f);
+    fs::rename(&tmp_restore, &db_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_restore);
+        CliError::Io(format!(
+            "restore pre-migration database into {}: {e}",
+            db_path.display()
+        ))
+    })?;
+    let _ = fs::remove_file(&meta_path);
+    notes.push(format!(
+        "Restored pre-migration SQLite snapshot (schema v{} -> v{}) and preserved failed DB as {}.",
+        meta.to_version,
+        meta.from_version,
+        failed_base.display()
+    ));
+    Ok(true)
 }
 
 #[derive(Deserialize)]
@@ -1108,10 +1584,11 @@ struct ConfineMarkerExpiry {
     expires_at: u64,
 }
 
-/// Refuses mutating updates whenever any live (non-expired) or unreadable confine marker exists.
+/// Refuses mutating updates whenever any live (non-expired) or unreadable confine marker exists,
+/// failing closed on `read_dir` errors other than `NotFound` (`fable-20`, `astra-27`).
 ///
 /// # Errors
-/// Returns `CliError::Daemon` if an active confined peer turn is detected (fail-closed).
+/// Returns `CliError::Daemon` if an active confined peer turn is detected or marker state cannot be verified.
 pub fn refuse_if_confined(target: &Target, now_ms: u64) -> Result<(), CliError> {
     let mut dirs = Vec::new();
     let is_device_namespace = target.endpoint.starts_with(r"\\.\")
@@ -1129,10 +1606,23 @@ pub fn refuse_if_confined(target: &Target, now_ms: u64) -> Result<(), CliError> 
     }
 
     for dir in dirs {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(CliError::Daemon(format!(
+                    "refusing to run mutating `agentchat update`: cannot inspect confine directory {}: {err}",
+                    dir.display()
+                )));
+            }
         };
-        for entry in entries.filter_map(Result::ok) {
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                CliError::Daemon(format!(
+                    "refusing to run mutating `agentchat update`: cannot read confine entry in {}: {err}",
+                    dir.display()
+                ))
+            })?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
@@ -1160,24 +1650,43 @@ pub fn refuse_if_confined(target: &Target, now_ms: u64) -> Result<(), CliError> 
     Ok(())
 }
 
-/// Gates mutating source/destination overrides (`--server`, `--releases`, `--from`, `--bin-dir`)
-/// behind an interactive terminal unless `--yes` is explicitly supplied in trusted automation.
-fn enforce_override_tty_gate(opts: &UpdateOptions, is_interactive: bool) -> Result<(), CliError> {
+/// Gates mutating source/destination overrides (`--server`, `--releases`, `--from`, `--bin-dir`,
+/// plus `AGENTCHAT_SERVER` / `AGENTCHAT_RELEASES_URL` env overrides) behind an interactive
+/// terminal unless `--yes` is explicitly supplied in trusted automation (`fable-23`, `astra-57`).
+fn enforce_override_tty_gate(
+    opts: &UpdateOptions,
+    brand: &Brand,
+    is_interactive: bool,
+) -> Result<(), CliError> {
+    let has_env_override = [brand.env_var("SERVER"), brand.env_var("RELEASES_URL")]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
     let has_override = opts.server.is_some()
         || opts.releases.is_some()
         || opts.from.is_some()
-        || opts.bin_dir.is_some();
+        || opts.bin_dir.is_some()
+        || has_env_override;
     if has_override && !is_interactive && !opts.yes {
         return Err(CliError::NeedsTty(
-            "agentchat update with --server/--releases/--from/--bin-dir (pass --yes in trusted non-interactive automation)"
+            "agentchat update with --server/--releases/--from/--bin-dir or env overrides (pass --yes in trusted non-interactive automation)"
                 .into(),
         ));
     }
     Ok(())
 }
 
-/// Rewrites recognized legacy `<bin_dir>/agentchat-update` shell scripts so they delegate to
-/// `agentchat update "$@"` instead of piping `curl | sh`.
+fn is_script_safe_url(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.contains('\'')
+        && !raw.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '$' | '`' | '"' | '\\' | ';')
+        })
+}
+
+/// Rewrites recognized legacy `<bin_dir>/agentchat-update` shell scripts to the unified safe
+/// wrapper (probing `"$CLI" update --help`, single-quoted validated `SERVER`, sibling
+/// `dirname "$0"`, never falling back on refusal or `--check`, zero `sh -c`, `fable-10`,
+/// `astra-35`, `astra-39`).
 fn migrate_legacy_updater_script(
     bin_dir: &Path,
     server_url: Option<&str>,
@@ -1197,15 +1706,44 @@ fn migrate_legacy_updater_script(
     if !looks_legacy {
         return;
     }
-    let server = server_url
+    let raw_server = server_url
         .map(str::to_string)
         .or_else(|| manifest::parse_server_from_legacy_updater(&existing));
-    let cli_path = bin_dir.join(brand.bin_cli);
+    let validated_server = raw_server
+        .as_deref()
+        .and_then(|s| validate_remote_url(s, false).ok())
+        .map(|u| u.as_str().trim_end_matches('/').to_string())
+        .filter(|s| is_script_safe_url(s));
+
     let mut new_script = String::from("#!/bin/sh\nset -eu\n");
-    if let Some(s) = server {
-        new_script.push_str(&format!("SERVER=\"{s}\"\n"));
+    if let Some(s) = validated_server {
+        new_script.push_str(&format!("SERVER='{s}'\n"));
+    } else {
+        new_script.push_str("SERVER=''\n");
     }
-    new_script.push_str(&format!("exec \"{}\" update \"$@\"\n", cli_path.display()));
+    new_script.push_str("SELF_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n");
+    new_script.push_str(&format!("CLI=\"$SELF_DIR/{}\"\n", brand.bin_cli));
+    new_script.push_str(
+        "if [ -x \"$CLI\" ] && \"$CLI\" update --help >/dev/null 2>&1; then\n\
+         \texec \"$CLI\" update \"$@\"\n\
+         fi\n\
+         for arg in \"$@\"; do\n\
+         \tcase \"$arg\" in\n\
+         \t\t--check|--rollback|--json) echo \"Installed CLI does not support $arg yet; re-run the installer to upgrade.\" >&2; exit 1 ;;\n\
+         \tesac\n\
+         done\n\
+         if [ -z \"$SERVER\" ]; then\n\
+         \techo \"No server URL configured for legacy installer fallback.\" >&2\n\
+         \texit 1\n\
+         fi\n\
+         TMP_INSTALLER=$(mktemp \"${TMPDIR:-/tmp}/agentchat-install.XXXXXX\")\n\
+         trap 'rm -f \"$TMP_INSTALLER\"' EXIT INT TERM\n\
+         case \"$SERVER\" in\n\
+         \thttps://*) curl --proto '=https' --proto-redir '=https' -fsSL \"$SERVER/install/unix\" -o \"$TMP_INSTALLER\" ;;\n\
+         \t*) curl -fsSL \"$SERVER/install/unix\" -o \"$TMP_INSTALLER\" ;;\n\
+         esac\n\
+         exec sh \"$TMP_INSTALLER\" \"$@\"\n",
+    );
 
     let tmp_path = bin_dir.join(format!(
         ".{}-update.tmp-{}",

@@ -392,6 +392,7 @@ pub struct ReleaseTargetRecord {
     pub archive: String,
     pub sha256: String,
     #[serde(default)]
+    #[ts(type = "number")]
     pub size: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub binaries: BTreeMap<String, String>,
@@ -404,6 +405,9 @@ pub struct ReleaseSignature {
     pub signature_b64: String,
 }
 
+/// Domain separation prefix for Ed25519 signatures over `release.json` (ICR SELF-UPDATE-001).
+pub const RELEASE_MANIFEST_SIGNING_DOMAIN: &[u8] = b"agentchat/v1/release-manifest\0";
+
 /// Static release manifest (`<releases>/release.json`) published alongside archives and
 /// `SHA256SUMS` (ICR SELF-UPDATE-001).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -411,6 +415,7 @@ pub struct ReleaseManifest {
     pub manifest_version: u32,
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
     pub sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_at: Option<String>,
@@ -426,6 +431,55 @@ pub struct ReleaseManifest {
     pub targets: BTreeMap<String, ReleaseTargetRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signatures: Vec<ReleaseSignature>,
+}
+
+fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut sorted: BTreeMap<&str, serde_json::Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.as_str(), canonicalize_json_value(v));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k.to_string(), v);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Computes the canonical, forward-compatible signing message for a raw `release.json` payload
+/// (ICR SELF-UPDATE-001):
+///
+/// 1. Parses `raw_json` into a `serde_json::Value` (preserving any unknown future additive fields!).
+/// 2. Requires a top-level JSON object and strips ONLY the top-level `"signatures"` key.
+/// 3. Recursively sorts all object keys lexicographically into compact UTF-8 JSON.
+/// 4. Prepends [`RELEASE_MANIFEST_SIGNING_DOMAIN`].
+///
+/// Both publisher and verifier MUST call this exact function so future additive fields in
+/// `release.json` never break signature verification on `N-1`/`N-2` updaters (`fable-16`, `astra-48`).
+///
+/// # Errors
+/// Returns an error if `raw_json` is not valid JSON or not a top-level JSON object.
+pub fn canonical_release_manifest_signing_bytes(raw_json: &[u8]) -> Result<Vec<u8>, String> {
+    let mut parsed: serde_json::Value =
+        serde_json::from_slice(raw_json).map_err(|e| format!("invalid release.json: {e}"))?;
+    let Some(obj) = parsed.as_object_mut() else {
+        return Err("release.json must be a top-level JSON object".to_string());
+    };
+    obj.remove("signatures");
+    let canonical = canonicalize_json_value(&parsed);
+    let compact =
+        serde_json::to_vec(&canonical).map_err(|e| format!("encode canonical manifest: {e}"))?;
+    let mut msg = Vec::with_capacity(RELEASE_MANIFEST_SIGNING_DOMAIN.len() + compact.len());
+    msg.extend_from_slice(RELEASE_MANIFEST_SIGNING_DOMAIN);
+    msg.extend_from_slice(&compact);
+    Ok(msg)
 }
 
 /// Raw Axum WebSocket relay frames (`GET /relay/v1/ws`).
@@ -908,12 +962,29 @@ mod tests {
 
         let rel: ReleaseManifest = serde_json::from_value(serde_json::json!({
             "manifest_version": 1,
-            "version": "0.118",
+            "version": "0.121",
             "future_field": "ignored"
         }))
         .unwrap();
-        assert_eq!(rel.version, "0.118");
+        assert_eq!(rel.version, "0.121");
         assert!(rel.targets.is_empty());
         assert!(rel.signatures.is_empty());
+
+        // Fixed canonical signing vector: preserves unknown future fields and strips only `signatures`,
+        // independent of input key order or whitespace (`fable-16`, `astra-48`).
+        let raw_a = br#"{
+            "signatures": [{"key_id": "k1", "signature_b64": "AAAA"}],
+            "version": "0.121",
+            "future_v2": {"z": 1, "a": true},
+            "manifest_version": 1
+        }"#;
+        let raw_b = br#"{"manifest_version":1,"future_v2":{"a":true,"z":1},"version":"0.121"}"#;
+        let bytes_a = canonical_release_manifest_signing_bytes(raw_a).unwrap();
+        let bytes_b = canonical_release_manifest_signing_bytes(raw_b).unwrap();
+        assert_eq!(bytes_a, bytes_b);
+        assert_eq!(
+            bytes_a,
+            b"agentchat/v1/release-manifest\0{\"future_v2\":{\"a\":true,\"z\":1},\"manifest_version\":1,\"version\":\"0.121\"}"
+        );
     }
 }

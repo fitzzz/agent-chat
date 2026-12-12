@@ -23,7 +23,10 @@ use serde_json::json;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::daemon::{ACK_TIMEOUT, CONNECT_TIMEOUT, DaemonError, DaemonTarget, DedicatedConnection};
+use crate::daemon::{
+    ACK_TIMEOUT, CONNECT_TIMEOUT, DAEMON_RESTARTING_CODE, DaemonError, DaemonTarget,
+    DedicatedConnection,
+};
 
 /// Spec backoff schedule on daemon disconnect/restart (milliseconds).
 pub const DEFAULT_BACKOFF_MS: &[u64] = &[250, 500, 1_000, 2_000, 5_000];
@@ -479,6 +482,25 @@ impl WakeClient {
                     drop(conn);
                     return Err(WaitLoopError::Cancelled);
                 }
+                Err(WaitLoopError::Daemon(DaemonError::Rejected {
+                    code: DAEMON_RESTARTING_CODE,
+                    message,
+                })) => {
+                    drop(conn);
+                    tracing::debug!(attempt, %message, "wake IPC #2 rejected pre-dispatch during restart drain (-32050); reconnecting");
+                    match self.sleep_backoff_until(attempt, &cancel, deadline).await {
+                        SleepBackoffOutcome::Ready => {
+                            attempt = attempt.saturating_add(1);
+                        }
+                        SleepBackoffOutcome::Cancelled => return Err(WaitLoopError::Cancelled),
+                        SleepBackoffOutcome::DeadlineElapsed => {
+                            return Ok(WaitOutcome {
+                                result: WaitResult::Timeout,
+                                conn: None,
+                            });
+                        }
+                    }
+                }
                 Err(WaitLoopError::Daemon(
                     err @ (DaemonError::Unsupported(_)
                     | DaemonError::Rejected { .. }
@@ -620,6 +642,9 @@ pub fn spawn_channel_pump(
                 }
                 Err(WaitLoopError::Daemon(DaemonError::Rejected { code, message })) => {
                     tracing::debug!(code, %message, "claude channel mcp.wait rejected; backing off");
+                    if code == DAEMON_RESTARTING_CODE {
+                        conn = None;
+                    }
                     if !wake.sleep_backoff(attempt, &cancel).await {
                         break;
                     }

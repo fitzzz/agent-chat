@@ -23,22 +23,24 @@ use crate::update::archive::{
 };
 use crate::update::drift::check_and_optionally_apply_client_drift;
 use crate::update::fetch::{
-    canonical_origin, check_redirect_hop, sha256_hex, validate_discovered_url, validate_remote_url,
+    canonical_origin, check_redirect_hop, join_same_origin_release_url, sha256_hex,
+    validate_archive_filename, validate_discovered_url, validate_remote_url,
 };
 use crate::update::manifest::{
     InstallReceipt, InstalledReleaseMeta, ReleaseManifest, ReleaseSignature, ReleaseTargetRecord,
     ReleaseVersion, TrustedReleaseKey, canonical_release_manifest_message,
     parse_releases_from_install_script, parse_server_from_legacy_updater,
-    verify_release_manifest_signatures, wall_clock_ms,
+    verify_release_manifest_signatures, verify_release_manifest_signatures_raw, wall_clock_ms,
 };
 use crate::update::report::{UPDATE_CONTRACT_VERSION, VerificationLevel};
 use crate::update::service::{
     BoxFuture, CommandOutcome, CommandRunner, DaemonRpc, PreUpdateDaemonState, RealCommandRunner,
-    RpcError, restart_services, systemd_unit_owns_binary,
+    RpcError, launchd_print_owns_binary, restart_services, systemd_unit_owns_binary,
 };
 use crate::update::swap::{
-    FsOps, JournalPhase, RealFsOps, UpdateJournal, acquire_update_lock,
-    recover_interrupted_journal, stage_verify_and_swap, validate_install_dir,
+    FsOps, JournalPhase, RealFsOps, UpdateJournal, acquire_update_lock, gc_old_quarantines,
+    parse_smoke_version, recover_interrupted_journal, rollback_journaled_binaries,
+    stage_verify_and_swap, validate_install_dir,
 };
 use crate::update::{PlatformTarget, UpdateEnv, UpdateOptions, execute_update};
 
@@ -110,12 +112,16 @@ impl StubRunner {
 
     fn smoke_ok(version: &str) -> Self {
         let version = version.to_string();
-        Self::new(move |_prog, args, _stdin| {
+        Self::new(move |prog, args, _stdin| {
             if args == ["--version"] {
+                let stem = Path::new(prog)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("agentchat");
                 CommandOutcome {
                     available: true,
                     success: true,
-                    stdout: format!("agentchat {version}\n"),
+                    stdout: format!("{stem} {version}\n"),
                     stderr: String::new(),
                 }
             } else {
@@ -375,20 +381,32 @@ fn release_version_eq_and_ord_are_consistent_for_padded_zeros() {
 #[test]
 fn redirect_policy_blocks_https_downgrade_ssrf_and_file_schemes() {
     let remote = Url::parse("https://releases.example.com/v1/").unwrap();
-    let https_ok = Url::parse("https://cdn.example.com/archive.tar.gz").unwrap();
-    let http_downgrade = Url::parse("http://cdn.example.com/archive.tar.gz").unwrap();
+    let same_origin_https =
+        Url::parse("https://releases.example.com/assets/archive.tar.gz").unwrap();
+    let cross_origin_https = Url::parse("https://cdn.example.com/archive.tar.gz").unwrap();
+    let github_origin =
+        Url::parse("https://github.com/org/agent-chat/releases/download/v0.121/a.tar.gz").unwrap();
+    let github_cdn = Url::parse(
+        "https://objects.githubusercontent.com/github-production-release-asset/a.tar.gz",
+    )
+    .unwrap();
+    let http_downgrade = Url::parse("http://releases.example.com/archive.tar.gz").unwrap();
     let loopback_http = Url::parse("http://127.0.0.1:8080/secret").unwrap();
     let loopback_https = Url::parse("https://127.0.0.1:8443/secret").unwrap();
     let link_local = Url::parse("https://169.254.169.254/latest/meta-data").unwrap();
     let file_url = Url::parse("file:///etc/passwd").unwrap();
 
-    assert!(check_redirect_hop(&remote, &remote, &https_ok, 0).is_ok());
+    assert!(check_redirect_hop(&remote, &remote, &same_origin_https, 0).is_ok());
+    // Arbitrary cross-origin redirects are blocked (`astra-02`, `fable-05`, `carbon-10`).
+    assert!(check_redirect_hop(&remote, &remote, &cross_origin_https, 0).is_err());
+    // GitHub release asset CDN redirects are explicitly allowed for github.com origins.
+    assert!(check_redirect_hop(&github_origin, &github_origin, &github_cdn, 0).is_ok());
     assert!(check_redirect_hop(&remote, &remote, &http_downgrade, 0).is_err());
     assert!(check_redirect_hop(&remote, &remote, &loopback_http, 0).is_err());
     assert!(check_redirect_hop(&remote, &remote, &loopback_https, 0).is_err());
     assert!(check_redirect_hop(&remote, &remote, &link_local, 0).is_err());
     assert!(check_redirect_hop(&remote, &remote, &file_url, 0).is_err());
-    assert!(check_redirect_hop(&remote, &remote, &https_ok, 5).is_err());
+    assert!(check_redirect_hop(&remote, &remote, &same_origin_https, 5).is_err());
 
     // Remote https:// manifest advertising loopback http:// or file:// is rejected.
     assert!(validate_discovered_url("http://127.0.0.1:8080/releases", &remote).is_err());
@@ -810,7 +828,7 @@ async fn pre_swap_smoke_check_failure_aborts_before_touching_live_binaries() {
             ("agentchatd".into(), b"corrupt-daemon".to_vec()),
         ],
         Some(&ReleaseVersion::parse("0.118").unwrap()),
-        Some("0.117"),
+        Some(&ReleaseVersion::parse("0.117").unwrap()),
         false,
         PlatformTarget::from_env_consts("linux", "x86_64").unwrap(),
         &Brand::CURRENT,
@@ -894,7 +912,7 @@ async fn mid_swap_binary_3_failure_rolls_back_binaries_1_and_2_and_journal_recov
             ("agentchat-mcp".into(), b"v2-mcp".to_vec()),
         ],
         Some(&ReleaseVersion::parse("0.118").unwrap()),
-        Some("0.117"),
+        Some(&ReleaseVersion::parse("0.117").unwrap()),
         false,
         PlatformTarget::from_env_consts("linux", "x86_64").unwrap(),
         &Brand::CURRENT,
@@ -930,6 +948,9 @@ async fn mid_swap_binary_3_failure_rolls_back_binaries_1_and_2_and_journal_recov
         target_version: Some("0.119".into()),
         previous_version: Some("0.117".into()),
         binaries: vec!["agentchat".into()],
+        pre_existing: vec!["agentchat".into()],
+        pre_hashes: BTreeMap::new(),
+        new_hashes: BTreeMap::new(),
         moved_to_quarantine: vec!["agentchat".into()],
         moved_to_live: vec!["agentchat".into()],
     };
@@ -1139,14 +1160,20 @@ async fn post_restart_health_gate_failure_auto_rolls_back_and_explicit_rollback_
     fs::write(src_dir.join("agentchatd"), b"broken-daemon-118").unwrap();
     fs::write(src_dir.join("version.txt"), "0.118\n").unwrap();
 
-    // Pre-update status says running (boot-old); post-restart status fails (broken daemon!).
+    // Pre-update status says running (boot-old); v0.118 crashes on boot (spawn 1);
+    // once auto-rollback restores v0.117 and restarts (spawn 2), daemon boots healthy (`astra-61`).
+    let runner = StubRunner::smoke_ok("0.118");
+    let spawned_ref = Arc::clone(&runner.spawned);
     let call_count = Arc::new(AtomicUsize::new(0));
     let cc = Arc::clone(&call_count);
     let broken_rpc = StubRpc {
         status_fn: Box::new(move || {
             let n = cc.fetch_add(1, Ordering::SeqCst);
+            let spawns = spawned_ref.lock().unwrap().len();
             if n == 0 {
                 Ok(json!({ "daemon_version": "0.117", "boot_id": "boot-1" }))
+            } else if spawns >= 2 {
+                Ok(json!({ "daemon_version": "0.117", "boot_id": "boot-restored" }))
             } else {
                 Err(RpcError::Unavailable("crashed on boot".into()))
             }
@@ -1155,7 +1182,6 @@ async fn post_restart_health_gate_failure_auto_rolls_back_and_explicit_rollback_
         shutdown_fn: Box::new(|_, _| Ok(json!({ "accepted": true, "draining_ms": 500 }))),
     };
 
-    let runner = StubRunner::smoke_ok("0.118");
     let env = UpdateEnv {
         current_version: "0.117",
         platform: PlatformTarget::from_env_consts("linux", "x86_64").unwrap(),
@@ -1213,7 +1239,10 @@ async fn post_restart_health_gate_failure_auto_rolls_back_and_explicit_rollback_
     )
     .await
     .unwrap();
-    assert_eq!(updated.status, "updated");
+    // Because `--no-restart` was passed while the daemon was running, status honestly reports
+    // `restart_pending` instead of claiming the running daemon is already updated (`fable-07`).
+    assert_eq!(updated.status, "restart_pending");
+    assert_eq!(updated.restart_pending, vec!["agentchatd".to_string()]);
     assert_eq!(fs::read(bin_dir.join("agentchat")).unwrap(), b"new-cli-118");
 
     let rolled = execute_update(
@@ -1228,7 +1257,8 @@ async fn post_restart_health_gate_failure_auto_rolls_back_and_explicit_rollback_
     )
     .await
     .unwrap();
-    assert_eq!(rolled.status, "rolled_back");
+    assert_eq!(rolled.status, "restart_pending");
+    assert_eq!(rolled.restart_pending, vec!["agentchatd".to_string()]);
     assert_eq!(rolled.latest_version.as_deref(), Some("0.117"));
     assert_eq!(fs::read(bin_dir.join("agentchat")).unwrap(), b"old-cli-117");
     assert_eq!(
@@ -1272,7 +1302,8 @@ async fn drift_check_preserves_claude_channel_and_applies_via_plan_stdin() {
     let claude_mcp = tmp.path().join(".claude.json");
     fs::write(
         &claude_mcp,
-        r#"{"mcpServers":{"agentchat":{"command":"agentchat-mcp","args":["--claude-channel"]}}}"#,
+        // Use the REAL canonical MCP server key `agent-chat` written by `clients.rs` (`fable-01`, `astra-16`).
+        r#"{"mcpServers":{"agent-chat":{"command":"agentchat-mcp","args":["--claude-channel"]}}}"#,
     )
     .unwrap();
 
@@ -1445,13 +1476,17 @@ async fn linux_systemd_unit_execstart_ownership_check_guards_restart() {
         PlatformTarget::from_env_consts("linux", "x86_64").unwrap(),
         &Brand::CURRENT,
         &["agentchat".into(), "agentchatd".into()],
-        &PreUpdateDaemonState::default(),
+        &PreUpdateDaemonState {
+            running: true,
+            ..Default::default()
+        },
         &mut notes,
         &runner,
         &rpc,
     )
     .await;
-    assert!(restarted.is_empty());
+    assert!(restarted.restarted.is_empty());
+    assert_eq!(restarted.restart_pending, vec!["agentchatd".to_string()]);
     assert!(
         !cmds
             .lock()
@@ -1479,6 +1514,7 @@ async fn tofu_origin_pinning_blocks_unexpected_origin_switch_unless_explicit_rel
             version: "0.117".into(),
             archive_sha256: None,
             tx_id: None,
+            sequence: None,
         }),
         ..Default::default()
     };
@@ -1576,4 +1612,559 @@ async fn tofu_origin_pinning_blocks_unexpected_origin_switch_unless_explicit_rel
 
     cdn_task.abort();
     srv_task.abort();
+}
+
+#[test]
+fn archive_filename_and_same_origin_url_join_block_ssrf_and_traversal() {
+    let linux = PlatformTarget::from_env_consts("linux", "x86_64").unwrap();
+    let win = PlatformTarget::from_env_consts("windows", "x86_64").unwrap();
+    let base = Url::parse("https://releases.example.com/agentchat/v0.121/").unwrap();
+
+    assert!(validate_archive_filename("agentchat-linux-amd64.tar.gz", linux).is_ok());
+    assert!(validate_archive_filename("agentchat-windows-amd64.zip", win).is_ok());
+    for bad in [
+        "http://127.0.0.1:8080/x.tar.gz",
+        "file:///etc/hostname",
+        "//evil.example/x.tar.gz",
+        "../../other/x.tar.gz",
+        "sub/agentchat-linux-amd64.tar.gz",
+        "agentchat-linux-amd64.tar.gz?token=1",
+        "agentchat-linux-amd64.tar.gz#frag",
+        "agentchat-linux-amd64.zip",
+    ] {
+        assert!(
+            validate_archive_filename(bad, linux).is_err(),
+            "expected archive filename `{bad}` to be rejected"
+        );
+    }
+
+    assert_eq!(
+        join_same_origin_release_url(&base, "agentchat-linux-amd64.tar.gz")
+            .unwrap()
+            .as_str(),
+        "https://releases.example.com/agentchat/v0.121/agentchat-linux-amd64.tar.gz"
+    );
+    for evil in [
+        "http://127.0.0.1:8080/x.tar.gz",
+        "https://evil.example/x.tar.gz",
+        "//evil.example/x.tar.gz",
+        "file:///etc/passwd",
+        "../../secret.tar.gz",
+    ] {
+        assert!(
+            join_same_origin_release_url(&base, evil).is_err(),
+            "expected same-origin join for `{evil}` to fail"
+        );
+    }
+}
+
+#[test]
+fn zip_data_descriptor_entries_verify_valid_and_reject_corrupt_or_truncated() {
+    fn build_dd_zip(
+        payload: &[u8],
+        include_sig: bool,
+        dd_crc: u32,
+        dd_comp: u32,
+        dd_uncomp: u32,
+        truncate_dd: bool,
+    ) -> Vec<u8> {
+        let real_crc = crc32_ieee(payload);
+        let compressed = miniz_oxide::deflate::compress_to_vec(payload, 6);
+
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+
+        // Entry 1 & 2: agentchatd.exe + agentchat-mcp.exe (valid DD entries so required-set check passes)
+        for (name, bin_payload) in [
+            (&b"agentchatd.exe"[..], &b"MZ-valid-windows-daemon"[..]),
+            (&b"agentchat-mcp.exe"[..], &b"MZ-valid-windows-mcp"[..]),
+            (
+                &b"agentchat-install.exe"[..],
+                &b"MZ-valid-windows-install"[..],
+            ),
+        ] {
+            let bin_crc = crc32_ieee(bin_payload);
+            let bin_comp = miniz_oxide::deflate::compress_to_vec(bin_payload, 6);
+            let lfh_offset = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0008u16.to_le_bytes());
+            out.extend_from_slice(&8u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&bin_comp);
+            if include_sig {
+                out.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+            }
+            out.extend_from_slice(&bin_crc.to_le_bytes());
+            out.extend_from_slice(&(bin_comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(bin_payload.len() as u32).to_le_bytes());
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0x0008u16.to_le_bytes());
+            cd.extend_from_slice(&8u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&bin_crc.to_le_bytes());
+            cd.extend_from_slice(&(bin_comp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(bin_payload.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lfh_offset.to_le_bytes());
+            cd.extend_from_slice(name);
+        }
+
+        // Entry 3: agentchat.exe (under test for DD corruption/truncation)
+        {
+            let name = b"agentchat.exe";
+            let lfh_offset = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0008u16.to_le_bytes());
+            out.extend_from_slice(&8u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&compressed);
+            if !truncate_dd {
+                if include_sig {
+                    out.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+                }
+                out.extend_from_slice(&dd_crc.to_le_bytes());
+                out.extend_from_slice(&dd_comp.to_le_bytes());
+                out.extend_from_slice(&dd_uncomp.to_le_bytes());
+            }
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0x0008u16.to_le_bytes());
+            cd.extend_from_slice(&8u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&real_crc.to_le_bytes());
+            cd.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lfh_offset.to_le_bytes());
+            cd.extend_from_slice(name);
+        }
+
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&cd);
+        let cd_size = (out.len() as u32) - cd_offset;
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    let win = PlatformTarget::from_env_consts("windows", "x86_64").unwrap();
+    let payload = b"MZ-valid-windows-binary";
+    let crc = crc32_ieee(payload);
+    let comp_len = miniz_oxide::deflate::compress_to_vec(payload, 6).len() as u32;
+    let uncomp_len = payload.len() as u32;
+
+    // Valid with optional 0x08074b50 signature AND valid without signature.
+    let with_sig = build_dd_zip(payload, true, crc, comp_len, uncomp_len, false);
+    let extracted = extract_release_archive(&with_sig, win, &Brand::CURRENT).unwrap();
+    assert_eq!(
+        extracted
+            .iter()
+            .find(|(n, _)| n == "agentchat.exe")
+            .unwrap()
+            .1,
+        payload
+    );
+
+    let without_sig = build_dd_zip(payload, false, crc, comp_len, uncomp_len, false);
+    let extracted2 = extract_release_archive(&without_sig, win, &Brand::CURRENT).unwrap();
+    assert_eq!(
+        extracted2
+            .iter()
+            .find(|(n, _)| n == "agentchat.exe")
+            .unwrap()
+            .1,
+        payload
+    );
+
+    // Mismatched DD CRC rejected (`astra-18`).
+    let bad_crc = build_dd_zip(
+        payload,
+        true,
+        crc ^ 0xdead_beef,
+        comp_len,
+        uncomp_len,
+        false,
+    );
+    assert!(extract_release_archive(&bad_crc, win, &Brand::CURRENT).is_err());
+
+    // Missing/truncated DD colliding into Central Directory rejected (`astra-18`).
+    let truncated = build_dd_zip(payload, true, crc, comp_len, uncomp_len, true);
+    assert!(extract_release_archive(&truncated, win, &Brand::CURRENT).is_err());
+}
+
+#[test]
+fn quarantine_gc_refuses_untagged_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let old_root = bin_dir.join(".agentchat-old");
+    fs::create_dir_all(&old_root).unwrap();
+
+    // 1. Owned tagged quarantine directory SHOULD be collected when not kept.
+    let owned = old_root.join("tx-owned-1");
+    fs::create_dir_all(&owned).unwrap();
+    fs::write(owned.join(".agentchat-tx"), b"tx-owned-1\n").unwrap();
+    fs::write(owned.join("agentchat"), b"old-bin").unwrap();
+
+    // 2. Untagged directory MUST NOT be deleted (`astra-05`).
+    let untagged = old_root.join("tx-not-ours");
+    fs::create_dir_all(&untagged).unwrap();
+    fs::write(untagged.join("sentinel.txt"), b"keep").unwrap();
+
+    gc_old_quarantines(&bin_dir, &[], &RealFsOps);
+
+    assert!(!owned.exists(), "owned tagged quarantine should be GC'd");
+    assert!(
+        untagged.join("sentinel.txt").is_file(),
+        "untagged directory must not be deleted"
+    );
+}
+
+#[test]
+fn rollback_journaled_binaries_is_idempotent_across_repeated_invocations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let stage_dir = bin_dir.join(".agentchat-stage-tx-idem");
+    let quarantine_dir = bin_dir.join(".agentchat-old").join("tx-idem");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&stage_dir).unwrap();
+    fs::create_dir_all(&quarantine_dir).unwrap();
+
+    let v1_bytes = b"v1-original-cli";
+    let v2_bytes = b"v2-new-cli";
+    let added_bytes = b"v2-added-tray";
+    fs::write(quarantine_dir.join("agentchat"), v1_bytes).unwrap();
+    fs::write(bin_dir.join("agentchat"), v2_bytes).unwrap();
+    fs::write(bin_dir.join("agentchat-tray"), added_bytes).unwrap();
+
+    let mut pre_hashes = BTreeMap::new();
+    pre_hashes.insert("agentchat".into(), sha256_hex(v1_bytes));
+    let mut new_hashes = BTreeMap::new();
+    new_hashes.insert("agentchat".into(), sha256_hex(v2_bytes));
+    new_hashes.insert("agentchat-tray".into(), sha256_hex(added_bytes));
+
+    let journal = UpdateJournal {
+        tx_id: "tx-idem".into(),
+        phase: JournalPhase::RollingBack,
+        bin_dir: bin_dir.clone(),
+        stage_dir,
+        quarantine_dir,
+        target_version: Some("0.121".into()),
+        previous_version: Some("0.120".into()),
+        binaries: vec!["agentchat".into(), "agentchat-tray".into()],
+        pre_existing: vec!["agentchat".into()],
+        pre_hashes,
+        new_hashes,
+        moved_to_quarantine: vec!["agentchat".into()],
+        moved_to_live: vec!["agentchat".into(), "agentchat-tray".into()],
+    };
+
+    // First rollback restores v1 agentchat and removes newly-added agentchat-tray.
+    rollback_journaled_binaries(&journal, &RealFsOps).unwrap();
+    assert_eq!(fs::read(bin_dir.join("agentchat")).unwrap(), v1_bytes);
+    assert!(!bin_dir.join("agentchat-tray").exists());
+
+    // Second rollback on the exact same journal MUST NOT delete the already-restored v1 binary (`astra-08`)!
+    rollback_journaled_binaries(&journal, &RealFsOps).unwrap();
+    assert_eq!(fs::read(bin_dir.join("agentchat")).unwrap(), v1_bytes);
+}
+
+#[test]
+fn raw_release_manifest_signature_preserves_unknown_additive_fields() {
+    let signing = SigningKey::from_bytes(&[0x55u8; 32]);
+    let verifying = signing.verifying_key();
+    let trusted = vec![TrustedReleaseKey {
+        key_id: "release-key-future".into(),
+        verifying_key: verifying.to_bytes(),
+    }];
+
+    // Simulate a future v0.125 release.json with an unknown top-level additive field (`future_rollout_pct`)
+    // and unsorted key order.
+    let unsigned_json = r#"{
+        "version": "0.125",
+        "manifest_version": 1,
+        "future_rollout_pct": 100,
+        "targets": {
+            "linux-amd64": {
+                "size": 123,
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "archive": "agentchat-linux-amd64.tar.gz",
+                "future_target_note": "extra"
+            }
+        }
+    }"#;
+    let canonical = agentchat_server_contract::canonical_release_manifest_signing_bytes(
+        unsigned_json.as_bytes(),
+    )
+    .unwrap();
+    let sig = signing.sign(&canonical);
+    let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+    let mut signed_val: Value = serde_json::from_str(unsigned_json).unwrap();
+    signed_val["signatures"] = json!([{
+        "key_id": "release-key-future",
+        "alg": "ed25519",
+        "signature_b64": sig_b64
+    }]);
+    let signed_raw = serde_json::to_vec(&signed_val).unwrap();
+    let parsed: ReleaseManifest = serde_json::from_slice(&signed_raw).unwrap();
+
+    // Raw verification succeeds even though `ReleaseManifest` does not know `future_rollout_pct` (`fable-16`, `astra-48`).
+    assert_eq!(
+        verify_release_manifest_signatures_raw(&signed_raw, &parsed, &trusted).unwrap(),
+        VerificationLevel::SignedManifest
+    );
+
+    // Tampering with the unknown additive field MUST break signature verification!
+    signed_val["future_rollout_pct"] = json!(10);
+    let tampered_raw = serde_json::to_vec(&signed_val).unwrap();
+    assert!(verify_release_manifest_signatures_raw(&tampered_raw, &parsed, &trusted).is_err());
+}
+
+#[test]
+fn systemd_dropin_execstart_reset_and_launchd_exact_binary_matching() {
+    let target = Path::new("/home/u/.local/bin/agentchatd");
+    // Drop-in resets ExecStart= and replaces it with another binary -> MUST return false (`astra-14`).
+    let overridden = "\
+ExecStart=/home/u/.local/bin/agentchatd
+ExecStart=
+ExecStart=/usr/local/bin/agentchatd
+";
+    assert!(!systemd_unit_owns_binary(
+        overridden,
+        target,
+        Some("/home/u")
+    ));
+
+    // Drop-in resets ExecStart= and sets OUR binary -> MUST return true.
+    let restored = "\
+ExecStart=/usr/local/bin/agentchatd
+ExecStart=
+ExecStart=-/home/u/.local/bin/agentchatd --flag
+";
+    assert!(systemd_unit_owns_binary(restored, target, Some("/home/u")));
+
+    // launchd print output must match exact program path, not substring (`astra-14`).
+    let launchd_other = "\tprogram = /home/u/.local/bin/agentchatd-staging\n";
+    let launchd_exact = "\tprogram = /home/u/.local/bin/agentchatd\n";
+    assert!(!launchd_print_owns_binary(launchd_other, target));
+    assert!(launchd_print_owns_binary(launchd_exact, target));
+}
+
+#[test]
+fn parse_smoke_version_rejects_prefix_truncation_and_wrong_binary_name() {
+    assert_eq!(
+        parse_smoke_version("agentchatd 0.120\n", "agentchatd").unwrap(),
+        ReleaseVersion::parse("0.120").unwrap()
+    );
+    // `0.12` MUST NOT match `0.120` (`fable-22`).
+    let parsed_12 = parse_smoke_version("agentchatd 0.12\n", "agentchatd").unwrap();
+    assert_ne!(parsed_12, ReleaseVersion::parse("0.120").unwrap());
+    // Wrong binary name rejected (`astra-15`).
+    assert!(parse_smoke_version("agentchat 0.120\n", "agentchatd").is_err());
+    // Trailing garbage rejected.
+    assert!(parse_smoke_version("agentchatd 0.120 extra\n", "agentchatd").is_err());
+}
+
+#[test]
+fn install_receipt_load_strict_fails_closed_on_corrupt_json_and_strips_bom() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path();
+
+    // Missing receipt returns Ok(None).
+    assert!(InstallReceipt::load_strict(state_dir).unwrap().is_none());
+
+    // Corrupt JSON fails closed (`astra-03`).
+    fs::write(InstallReceipt::path(state_dir), b"{not valid json").unwrap();
+    assert!(InstallReceipt::load_strict(state_dir).is_err());
+
+    // UTF-8 BOM-prefixed receipt parses cleanly (`fable-12`).
+    let bom_json = "\u{feff}{\"receipt_version\":1,\"channel\":\"script\",\"bin_dir\":\"/tmp/bin\",\"releases_origin\":\"https://agentchat.dev\"}";
+    fs::write(InstallReceipt::path(state_dir), bom_json).unwrap();
+    let parsed = InstallReceipt::load_strict(state_dir).unwrap().unwrap();
+    assert_eq!(parsed.channel, "script");
+    assert_eq!(
+        parsed.releases_origin.as_deref(),
+        Some("https://agentchat.dev")
+    );
+}
+
+#[test]
+fn rehearsal_custom_bin_dir_isolates_state_dir_from_live_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let live_state = tmp.path().join("live-state");
+    let live_bin = tmp.path().join("live-bin");
+    let rehearsal_bin = tmp.path().join("rehearsal-bin");
+    fs::create_dir_all(&live_state).unwrap();
+    fs::create_dir_all(&live_bin).unwrap();
+    fs::create_dir_all(&rehearsal_bin).unwrap();
+
+    let live_receipt = InstallReceipt {
+        bin_dir: live_bin.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    live_receipt.save(&live_state).unwrap();
+
+    let (eff, isolated) =
+        super::resolve_effective_state_dir(&live_state, &rehearsal_bin, true).unwrap();
+    assert!(
+        isolated,
+        "different explicit --bin-dir must isolate state dir"
+    );
+    assert_eq!(eff, rehearsal_bin.join(".agentchat-state"));
+
+    let (same_eff, same_isolated) =
+        super::resolve_effective_state_dir(&live_state, &live_bin, true).unwrap();
+    assert!(!same_isolated);
+    assert_eq!(same_eff, live_state);
+}
+
+#[test]
+fn restore_pre_migration_db_replaces_db_cleans_wal_and_preserves_failed_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+    fs::write(data_dir.join("agentchat.db"), b"migrated-v10-db").unwrap();
+    fs::write(data_dir.join("agentchat.db-wal"), b"v10-wal").unwrap();
+    fs::write(data_dir.join("agentchat.db-shm"), b"v10-shm").unwrap();
+    fs::write(
+        data_dir.join("agentchat.db.pre-v10.bak"),
+        b"clean-v9-snapshot",
+    )
+    .unwrap();
+    fs::write(
+        data_dir.join("store.snapshot.json"),
+        r#"{"snapshot_file":"agentchat.db.pre-v10.bak","from_version":9,"to_version":10}"#,
+    )
+    .unwrap();
+
+    let mut notes = Vec::new();
+    let restored = super::restore_pre_migration_db_if_needed(data_dir, &mut notes).unwrap();
+    assert!(restored);
+    assert_eq!(
+        fs::read(data_dir.join("agentchat.db")).unwrap(),
+        b"clean-v9-snapshot"
+    );
+    assert!(!data_dir.join("agentchat.db-wal").exists());
+    assert!(!data_dir.join("agentchat.db-shm").exists());
+    assert_eq!(
+        fs::read(data_dir.join("agentchat.db.failed-v10")).unwrap(),
+        b"migrated-v10-db"
+    );
+    assert!(!data_dir.join("store.snapshot.json").exists());
+    assert!(!notes.is_empty());
+}
+
+#[tokio::test]
+async fn historical_010_binaries_allowed_only_on_verified_legacy_downgrade() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(bin_dir.join("agentchat"), b"v121-cli").unwrap();
+    fs::write(bin_dir.join("agentchatd"), b"v121-daemon").unwrap();
+
+    let runner_010 = StubRunner::smoke_ok("0.1.0");
+    let linux = PlatformTarget::from_env_consts("linux", "x86_64").unwrap();
+    let payload = vec![
+        ("agentchat".into(), b"v117-cli".to_vec()),
+        ("agentchatd".into(), b"v117-daemon".to_vec()),
+    ];
+
+    // 1. Rejected on upgrade or without `--allow-downgrade` (`astra-59`).
+    let err_upgrade = stage_verify_and_swap(
+        &state_dir,
+        &bin_dir,
+        &payload,
+        Some(&ReleaseVersion::parse("0.122").unwrap()),
+        Some(&ReleaseVersion::parse("0.121").unwrap()),
+        false,
+        linux,
+        &Brand::CURRENT,
+        &RealFsOps,
+        &runner_010,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_upgrade.to_string().contains("version mismatch"),
+        "{err_upgrade}"
+    );
+
+    // 2. Rejected when target >= 0.121 even with `--allow-downgrade` (`0.121+` MUST print exact version).
+    let err_modern = stage_verify_and_swap(
+        &state_dir,
+        &bin_dir,
+        &payload,
+        Some(&ReleaseVersion::parse("0.121").unwrap()),
+        Some(&ReleaseVersion::parse("0.122").unwrap()),
+        true,
+        linux,
+        &Brand::CURRENT,
+        &RealFsOps,
+        &runner_010,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_modern.to_string().contains("version mismatch"),
+        "{err_modern}"
+    );
+
+    // 3. Accepted ONLY when explicitly downgrading to an identified historical `< 0.121` release,
+    //    and records observed version as `0.117` (not `0.1.0`)!
+    let swapped = stage_verify_and_swap(
+        &state_dir,
+        &bin_dir,
+        &payload,
+        Some(&ReleaseVersion::parse("0.117").unwrap()),
+        Some(&ReleaseVersion::parse("0.121").unwrap()),
+        true,
+        linux,
+        &Brand::CURRENT,
+        &RealFsOps,
+        &runner_010,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        swapped.observed_version,
+        Some(ReleaseVersion::parse("0.117").unwrap())
+    );
 }

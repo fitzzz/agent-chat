@@ -1179,6 +1179,12 @@ impl Engine {
             .put("agentchat/server-url", normalized.as_bytes())
             .await
             .map_err(|e| EngineError::Unavailable(format!("persist server url: {e}")))?;
+        let _ = self
+            .inner
+            .platform
+            .secrets
+            .delete("agentchat/signed-out")
+            .await;
         self.state().server_url = Some(normalized.clone());
         self.write_server_url_mirror(&normalized);
         self.prune_own_devices_for_current_server().await;
@@ -1358,6 +1364,13 @@ impl Engine {
                             .set_credentials(device, &bearer_token)
                             .await
                             .map_err(|e| format!("apply credentials: {e}"))?;
+                        let _ = secrets.delete("agentchat/signed-out").await;
+                        if let Some(url) = login_server
+                            .as_deref()
+                            .filter(|u| !u.trim().is_empty() && !u.contains("unconfigured.invalid"))
+                        {
+                            self.write_server_url_mirror(url);
+                        }
                         Ok::<(), String>(())
                     }
                     .await;
@@ -1457,6 +1470,12 @@ impl Engine {
         self.remove_local_secret("daemon:bearer_token");
         // 4. Clear enrolled state and own-device confirmations in memory and in SecretStore.
         self.clear_own_devices().await;
+        let _ = self
+            .inner
+            .platform
+            .secrets
+            .put("agentchat/signed-out", b"1")
+            .await;
         self.remove_server_url_mirror();
         self.inner
             .identity

@@ -2,6 +2,8 @@ package main
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -160,5 +162,19 @@ func TestVersionMatchesVersionTxt(t *testing.T) {
 	}
 	if versionTag != "v"+want {
 		t.Fatalf("versionTag = %q, want %q", versionTag, "v"+want)
+	}
+	binPath := filepath.Join(t.TempDir(), brandSelf)
+	build := exec.Command("go", "build", "-o", binPath, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, string(out))
+	}
+	verOut, err := exec.Command(binPath, "--version").CombinedOutput()
+	if err != nil {
+		t.Fatalf("--version failed: %v\n%s", err, string(verOut))
+	}
+	got := strings.TrimSpace(string(verOut))
+	wantLine := brandSelf + " " + want
+	if got != wantLine {
+		t.Fatalf("--version output = %q, want %q", got, wantLine)
 	}
 }

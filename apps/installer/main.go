@@ -52,7 +52,7 @@ func main() {
 	flag.Parse()
 
 	if *showVer {
-		fmt.Println(brandSelf + " " + versionTag)
+		fmt.Println(brandSelf + " " + version)
 		return
 	}
 	style, ok := parseBackdropStyle(*backdrop)

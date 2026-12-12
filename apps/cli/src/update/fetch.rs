@@ -1,24 +1,55 @@
 //! Hardened HTTP and local `file://` fetching with strict SSRF and redirect-downgrade guards.
 
 use std::fs;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 use url::{Host, Url};
 
 use crate::CliError;
+use crate::update::{ArchiveFormat, PlatformTarget};
 
 /// Maximum number of HTTP redirects followed for any metadata or archive download.
 pub const MAX_REDIRECT_HOPS: usize = 5;
 
-/// Returns `true` when `url` targets an exact loopback host (`localhost`, `127.0.0.1`, or `::1`).
+/// Approved cross-origin HTTPS release asset hosts when initial origin is `github.com`.
+const APPROVED_GITHUB_ASSET_HOSTS: &[&str] = &[
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+fn normalize_domain(domain: &str) -> String {
+    domain.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Returns `true` when `ip` is loopback, unspecified (`0.0.0.0`/`::`), or link-local
+/// (`169.254.0.0/16`, `fe80::/10`, including IPv4-mapped IPv6).
+#[must_use]
+pub fn is_local_or_link_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || v4.is_unspecified() || v4.is_link_local();
+            }
+            (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Returns `true` when `url` targets a loopback host (`localhost`, `127.0.0.0/8`, or `::1`).
 #[must_use]
 pub fn is_loopback_url(url: &Url) -> bool {
     match url.host() {
-        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
-        Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        Some(Host::Domain(domain)) => normalize_domain(domain) == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     }
 }
@@ -29,23 +60,85 @@ pub fn is_loopback_url(url: &Url) -> bool {
 pub fn is_loopback_or_local_target(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(domain)) => {
-            let lower = domain.to_ascii_lowercase();
+            let lower = normalize_domain(domain);
             lower == "localhost" || lower.ends_with(".localhost")
         }
-        Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified() || ip.is_link_local(),
-        Some(Host::Ipv6(ip)) => {
-            if ip.is_loopback() || ip.is_unspecified() {
-                return true;
-            }
-            // Reject IPv4-mapped IPv6 addresses targeting loopback/unspecified/link-local
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return v4.is_loopback() || v4.is_unspecified() || v4.is_link_local();
-            }
-            // fe80::/10 link-local IPv6
-            (ip.segments()[0] & 0xffc0) == 0xfe80
-        }
+        Some(Host::Ipv4(ip)) => is_local_or_link_local_ip(IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => is_local_or_link_local_ip(IpAddr::V6(ip)),
         None => true,
     }
+}
+
+/// Validates a `release.json` target `archive` filename strictly as a single basename
+/// (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`) ending with the platform archive extension
+/// (`.tar.gz` or `.zip`), blocking URL schemes, traversal, percent-encoding, and path injection
+/// (`fable-05`, `astra-01`, `carbon-10`).
+///
+/// # Errors
+/// Returns `CliError::Usage` when `name` is not a strict single-segment archive filename.
+pub fn validate_archive_filename(name: &str, platform: PlatformTarget) -> Result<(), CliError> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(CliError::Usage(format!(
+            "invalid release archive filename `{name}` (length must be 1..=128)"
+        )));
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(CliError::Usage(format!(
+            "invalid release archive filename `{name}` (must start with an ASCII letter or digit)"
+        )));
+    }
+    if name.contains("..")
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(CliError::Usage(format!(
+            "invalid release archive filename `{name}` (only single basename [A-Za-z0-9._-] without `..` is allowed)"
+        )));
+    }
+    let want_ext = match platform.format {
+        ArchiveFormat::TarGz => ".tar.gz",
+        ArchiveFormat::Zip => ".zip",
+    };
+    if !name.ends_with(want_ext) {
+        return Err(CliError::Usage(format!(
+            "invalid release archive filename `{name}` (expected `{want_ext}` extension)"
+        )));
+    }
+    Ok(())
+}
+
+/// Joins a relative artifact/metadata filename onto `base` and asserts identical scheme, identical
+/// canonical origin, prefix-contained path, and no query/fragment (`fable-05`, `astra-01`, `carbon-10`).
+///
+/// # Errors
+/// Returns `CliError::Usage` if joining fails or escapes the base release origin/prefix.
+pub fn join_same_origin_release_url(base: &Url, rel: &str) -> Result<Url, CliError> {
+    if rel.contains('/')
+        || rel.contains('\\')
+        || rel.contains(':')
+        || rel.contains('?')
+        || rel.contains('#')
+        || rel.contains('%')
+        || rel.starts_with('.')
+    {
+        return Err(CliError::Usage(format!(
+            "refusing non-basename release path `{rel}`"
+        )));
+    }
+    let joined = join_release_url(base, rel)?;
+    if joined.scheme() != base.scheme()
+        || canonical_origin(&joined) != canonical_origin(base)
+        || !joined.path().starts_with(base.path())
+        || joined.query().is_some()
+        || joined.fragment().is_some()
+    {
+        return Err(CliError::Usage(format!(
+            "refusing release asset URL `{joined}` outside pinned release base `{base}`"
+        )));
+    }
+    Ok(joined)
 }
 
 /// Returns the canonical origin (`scheme://host[:port]`) for TOFU pinning comparisons.
@@ -188,7 +281,66 @@ pub fn check_redirect_hop(
             "refusing remote-to-loopback SSRF redirect to `{next_url}`"
         ));
     }
+    // Prevent arbitrary cross-origin redirects away from a pinned release/server origin, while
+    // still permitting GitHub Releases redirects to official GitHub asset CDNs (`astra-01`, `astra-02`).
+    if canonical_origin(initial_url) != canonical_origin(next_url) {
+        let initial_host = initial_url
+            .host_str()
+            .map(normalize_domain)
+            .unwrap_or_default();
+        let next_host = next_url
+            .host_str()
+            .map(normalize_domain)
+            .unwrap_or_default();
+        let github_asset_ok = initial_url.scheme() == "https"
+            && next_url.scheme() == "https"
+            && initial_host == "github.com"
+            && APPROVED_GITHUB_ASSET_HOSTS.contains(&next_host.as_str());
+        if !github_asset_ok {
+            return Err(format!(
+                "refusing cross-origin redirect from `{}` to `{}`",
+                canonical_origin(initial_url),
+                canonical_origin(next_url)
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Custom DNS resolver blocking DNS-rebinding SSRF to loopback, unspecified, or link-local IPs
+/// (`127.0.0.0/8`, `169.254.0.0/16`, `::1`, `fe80::/10`, `::ffff:127.0.0.1`) whenever the initial
+/// request origin is not loopback (`astra-01`).
+struct SafeDnsResolver {
+    allow_loopback: bool,
+}
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let allow_loopback = self.allow_loopback;
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if !allow_loopback {
+                for addr in &addrs {
+                    if is_local_or_link_local_ip(addr.ip()) {
+                        return Err(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing DNS resolution of `{host}` to local/link-local address {}",
+                                addr.ip()
+                            ),
+                        ))
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
 }
 
 /// Joins a relative path segment onto a validated base URL.
@@ -230,11 +382,13 @@ fn build_http_client(
         .with_platform_verifier()
         .map(|b| b.with_no_client_auth());
 
+    let allow_loopback = is_loopback_url(initial_url);
     let mut builder = reqwest::Client::builder()
         .user_agent(user_agent)
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
         .https_only(https_only)
+        .dns_resolver(Arc::new(SafeDnsResolver { allow_loopback }))
         .redirect(policy);
 
     match tls {

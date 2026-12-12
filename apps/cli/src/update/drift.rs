@@ -42,6 +42,8 @@ struct ClientFileDto {
 #[derive(Debug, Deserialize)]
 struct ClientPlanDto {
     #[serde(default)]
+    has_blocked: bool,
+    #[serde(default)]
     edits: Vec<PlannedEditDto>,
 }
 
@@ -52,6 +54,8 @@ struct PlannedEditDto {
     #[serde(default)]
     action: String,
     #[serde(default)]
+    blocked: Option<Value>,
+    #[serde(default)]
     before_sha256: Option<String>,
     #[serde(default)]
     after_sha256: Option<String>,
@@ -60,10 +64,15 @@ struct PlannedEditDto {
 }
 
 /// Detects whether Claude Code's MCP config currently opts in to `--claude-channel`.
+///
+/// Uses the CLI's JSONC/BOM-tolerant parser and checks ALL canonical and legacy MCP server keys
+/// (`brand.product_name` = `"agent-chat"`, `brand.slug` = `"agentchat"`, plus explicit fallbacks)
+/// matching `apps/cli/src/clients.rs` (`fable-01`, `astra-16`, `carbon-03`).
 fn detect_claude_channel_opt_in(clients: &[ClientEntryDto], brand: &Brand) -> bool {
     let Some(claude) = clients.iter().find(|c| c.id == "claude" && c.configured) else {
         return false;
     };
+    let candidate_keys = [brand.product_name, brand.slug, "agent-chat", "agentchat"];
     for file in &claude.files {
         if file.role != "mcp" || !file.exists {
             continue;
@@ -79,20 +88,24 @@ fn detect_claude_channel_opt_in(clients: &[ClientEntryDto], brand: &Brand) -> bo
         let Ok(raw) = fs::read_to_string(target_path) else {
             continue;
         };
-        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        let Ok(doc) = crate::jsonc::parse_jsonc_value(&raw) else {
             continue;
         };
-        let has_flag = doc
-            .get("mcpServers")
-            .and_then(|m| m.get(brand.slug))
-            .and_then(|entry| entry.get("args"))
-            .and_then(Value::as_array)
-            .is_some_and(|args| {
-                args.iter()
-                    .any(|arg| arg.as_str() == Some("--claude-channel"))
-            });
-        if has_flag {
-            return true;
+        let Some(servers) = doc.get("mcpServers").and_then(Value::as_object) else {
+            continue;
+        };
+        for key in candidate_keys {
+            let has_flag = servers
+                .get(key)
+                .and_then(|entry| entry.get("args"))
+                .and_then(Value::as_array)
+                .is_some_and(|args| {
+                    args.iter()
+                        .any(|arg| arg.as_str() == Some("--claude-channel"))
+                });
+            if has_flag {
+                return true;
+            }
         }
     }
     false
@@ -202,8 +215,16 @@ pub async fn check_and_optionally_apply_client_drift(
         .map_err(|e| CliError::Io(format!("parse `clients plan --json`: {e}")))?;
 
     let mut drifted_set = BTreeSet::new();
+    let mut blocked_harnesses = BTreeSet::new();
     let mut planned_edits = 0usize;
     for edit in &plan_doc.edits {
+        let is_blocked = edit.blocked.is_some() || edit.action.eq_ignore_ascii_case("blocked");
+        if is_blocked {
+            if !edit.harness.is_empty() {
+                blocked_harnesses.insert(edit.harness.clone());
+            }
+            continue;
+        }
         let is_real_change = edit.before_sha256 != edit.after_sha256
             || !edit.deltas.is_empty()
             || matches!(
@@ -216,6 +237,13 @@ pub async fn check_and_optionally_apply_client_drift(
                 drifted_set.insert(edit.harness.clone());
             }
         }
+    }
+    if !blocked_harnesses.is_empty() {
+        let skipped: Vec<String> = blocked_harnesses.iter().cloned().collect();
+        notes.push(format!(
+            "Skipped read-only/blocked client harness config(s): {}.",
+            skipped.join(", ")
+        ));
     }
     let drifted_clients: Vec<String> = drifted_set.into_iter().collect();
 
@@ -241,11 +269,44 @@ pub async fn check_and_optionally_apply_client_drift(
         return Ok((summary, false));
     }
 
+    // If the initial plan included any read-only/blocked harness (e.g. OpenClaw), re-plan ONLY
+    // writable harnesses so `clients apply --plan-stdin --yes` succeeds without aborting (`astra-16`).
+    let plan_stdin_json = if plan_doc.has_blocked || !blocked_harnesses.is_empty() {
+        let writable_ids: Vec<String> = configured_ids
+            .iter()
+            .filter(|id| !blocked_harnesses.contains(*id))
+            .cloned()
+            .collect();
+        if writable_ids.is_empty() {
+            return Ok((summary, false));
+        }
+        let writable_joined = writable_ids.join(",");
+        let mut writable_args: Vec<&str> = vec!["clients", "plan", "--enable", &writable_joined];
+        if preserve_claude_channel && writable_ids.iter().any(|id| id == "claude") {
+            writable_args.push("--claude-channel");
+        }
+        writable_args.push("--json");
+        let filtered_out = runner
+            .run(&new_cli_str, &writable_args, None, SUBPROCESS_TIMEOUT)
+            .await;
+        if !filtered_out.available || !filtered_out.success {
+            return Err(CliError::Io(format!(
+                "`{} {}` failed: {}",
+                brand.bin_cli,
+                writable_args.join(" "),
+                filtered_out.stderr.trim()
+            )));
+        }
+        filtered_out.stdout
+    } else {
+        plan_out.stdout
+    };
+
     let apply_out = runner
         .run(
             &new_cli_str,
             &["clients", "apply", "--plan-stdin", "--yes", "--json"],
-            Some(plan_out.stdout.as_bytes()),
+            Some(plan_stdin_json.as_bytes()),
             APPLY_CLIENTS_TIMEOUT,
         )
         .await;

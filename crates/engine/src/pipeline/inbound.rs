@@ -1482,7 +1482,9 @@ impl Engine {
             t.reply_from = Some(from_display.clone());
             t.origin_evidence = Some(evidence.clone());
             let res = (t.endpoint.clone(), t.content_waiters, t.session.clone());
-            st.outbound_tickets.remove(&task);
+            // Keep outbound_tickets entry until terminal retention pruning so a parked
+            // SEP-2663 `ask` Task reconnecting right after a restart can still retrieve the
+            // terminal outcome instead of `NotFound` (astra-21).
             res
         };
         let turns_remaining = self.turns_remaining(&d.body.thread);
@@ -1628,9 +1630,8 @@ impl Engine {
                     } else {
                         None
                     };
-                    if is_terminal {
-                        st.outbound_tickets.remove(&task);
-                    }
+                    // Retain outbound_tickets until retention pruning so parked waiters
+                    // reconnecting across a restart observe terminal status instead of NotFound.
                     (true, is_terminal, wake)
                 }
                 _ => (false, false, None),

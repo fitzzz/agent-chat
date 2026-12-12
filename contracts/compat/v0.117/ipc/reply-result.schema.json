@@ -1,0 +1,70 @@
+{
+  "$defs": {
+    "TaskId": {
+      "description": "Asynchronous ticket identifier (`tk_<ULID>`, A2A Task.id).",
+      "type": "string"
+    },
+    "TaskState": {
+      "enum": [
+        "submitted",
+        "working",
+        "input_required",
+        "auth_required",
+        "completed",
+        "rejected",
+        "canceled",
+        "failed",
+        "delivery_uncertain"
+      ],
+      "type": "string"
+    },
+    "WakePath": {
+      "oneOf": [
+        {
+          "const": "native",
+          "description": "Native agent or enclosing host door wakes this session without model action.",
+          "type": "string"
+        },
+        {
+          "const": "listening",
+          "description": "Live MCP listener is currently parked or waking this session.",
+          "type": "string"
+        },
+        {
+          "const": "next_turn",
+          "description": "No active wake path; messages wait in inbox until next turn.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "has_active_interest": {
+      "default": false,
+      "type": "boolean"
+    },
+    "redactions": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "state": {
+      "$ref": "#/$defs/TaskState"
+    },
+    "ticket": {
+      "$ref": "#/$defs/TaskId"
+    },
+    "wake": {
+      "$ref": "#/$defs/WakePath",
+      "default": "next_turn"
+    }
+  },
+  "required": [
+    "ticket",
+    "state",
+    "redactions"
+  ],
+  "title": "ReplyResult",
+  "type": "object"
+}

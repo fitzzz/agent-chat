@@ -1772,6 +1772,17 @@ pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
     let mut sandbox_val: Option<Value> = None;
     let mut answerers_val: Vec<Value> = Vec::new();
     let mut session_lines: Vec<String> = Vec::new();
+    struct DeferredDoctorFinding {
+        ok: bool,
+        severity: CheckSeverity,
+        category: &'static str,
+        harness: Option<String>,
+        code: &'static str,
+        message: String,
+        path: Option<String>,
+        fix_command: Option<String>,
+    }
+    let mut deferred_findings: Vec<DeferredDoctorFinding> = Vec::new();
 
     let mut push_finding = |ok: bool,
                             severity: CheckSeverity,
@@ -1876,6 +1887,81 @@ pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
                     "connected to peers".to_string(),
                     None,
                 );
+                // Surface CLI-vs-daemon version skew and stale/outdated connected MCP shims with
+                // per-harness reload hints (`fable-14`, `astra-32`, `carbon-12`).
+                if let Some(ref daemon_ver) = s.daemon_version
+                    && daemon_ver != agentchat_brand::RELEASE_VERSION
+                {
+                    deferred_findings.push(DeferredDoctorFinding {
+                        ok: true,
+                        severity: CheckSeverity::Warn,
+                        category: "version",
+                        harness: None,
+                        code: "daemon_version_skew",
+                        message: format!(
+                            "CLI is v{} while running daemon is v{daemon_ver}",
+                            agentchat_brand::RELEASE_VERSION
+                        ),
+                        path: None,
+                        fix_command: Some(
+                            "Restart agentchatd or run `agentchat update`.".to_string(),
+                        ),
+                    });
+                }
+                for shim in &s.connected_shims {
+                    let harness_label = shim.harness.as_deref().unwrap_or("MCP session");
+                    let hint =
+                        agentchat_policy::guidance::harness_reload_hint(shim.harness.as_deref());
+                    match shim.restart_level {
+                        agentchat_ipc_contract::ShimRestartLevel::Required => {
+                            deferred_findings.push(DeferredDoctorFinding {
+                                ok: false,
+                                severity: CheckSeverity::Fail,
+                                category: "shims",
+                                harness: shim.harness.clone(),
+                                code: "shim_restart_required",
+                                message: format!(
+                                    "{harness_label} MCP shim (epoch {}) requires a restart to match this daemon",
+                                    shim.shim_epoch
+                                ),
+                                path: None,
+                                fix_command: Some(hint.to_string()),
+                            });
+                        }
+                        agentchat_ipc_contract::ShimRestartLevel::Recommended => {
+                            deferred_findings.push(DeferredDoctorFinding {
+                                ok: true,
+                                severity: CheckSeverity::Warn,
+                                category: "shims",
+                                harness: shim.harness.clone(),
+                                code: "shim_restart_recommended",
+                                message: format!(
+                                    "{harness_label} MCP shim (epoch {}) is legacy; restart recommended for live guidance refresh",
+                                    shim.shim_epoch
+                                ),
+                                path: None,
+                                fix_command: Some(hint.to_string()),
+                            });
+                        }
+                        agentchat_ipc_contract::ShimRestartLevel::None if shim.stale => {
+                            deferred_findings.push(DeferredDoctorFinding {
+                                ok: true,
+                                severity: CheckSeverity::Ok,
+                                category: "shims",
+                                harness: shim.harness.clone(),
+                                code: "shim_stale_same_epoch",
+                                message: format!(
+                                    "{harness_label} MCP shim (v{}) stays live with fresh guidance and will load v{} on next restart",
+                                    shim.release.as_deref().unwrap_or("older"),
+                                    agentchat_brand::RELEASE_VERSION
+                                ),
+                                path: None,
+                                fix_command: None,
+                            });
+                        }
+                        agentchat_ipc_contract::ShimRestartLevel::None => {}
+                    }
+                }
                 match client
                     .request::<_, Value>("daemon.doctor", &json!({}))
                     .await
@@ -2019,6 +2105,19 @@ pub async fn doctor(target: &Target, json_out: bool) -> Result<(), CliError> {
             format!("agentchatd unreachable: {e}"),
             Some("agentchatd".to_string()),
         ),
+    }
+    drop(check);
+    for f in deferred_findings {
+        push_finding(
+            f.ok,
+            f.severity,
+            f.category,
+            f.harness,
+            f.code,
+            f.message,
+            f.path,
+            f.fix_command,
+        );
     }
 
     if !json_out && !session_lines.is_empty() {

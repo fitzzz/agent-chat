@@ -13,7 +13,9 @@ use tokio::io::AsyncWriteExt as _;
 
 use crate::CliError;
 use crate::ipc::{Target, connect};
+use crate::update::manifest::ReleaseVersion;
 use crate::update::report::{ConnectedShimReport, RestartAdvisory};
+use crate::update::swap::canonicalize_install_path;
 use crate::update::{PlatformTarget, SUBPROCESS_TIMEOUT};
 
 /// Outcome of running an external command with bounded timeout and concurrent pipe draining.
@@ -67,6 +69,20 @@ impl CommandRunner for RealCommandRunner {
     }
 
     fn spawn_detached(&self, program: &Path) -> Result<(), String> {
+        // Prefer `agentchatd --daemonize`, which uses the daemon's Rule-A6 allowlisted
+        // `platform_select::spawn_detached` to place the daemon in its own process group /
+        // detached Windows console (`fable-08`). Fall back to direct spawn ONLY when rolling back
+        // to a legacy `<= v0.120` daemon that rejects `--daemonize`.
+        if let Ok(status) = std::process::Command::new(program)
+            .arg("--daemonize")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            && status.success()
+        {
+            return Ok(());
+        }
         std::process::Command::new(program)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -203,7 +219,10 @@ impl IpcDaemonRpc {
     }
 
     async fn call(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
-        let client = connect(&self.target, None)
+        // Re-read `state_dir/daemon.endpoint` on every call so restarts with rotated endpoints
+        // are picked up seamlessly (`carbon-06`).
+        let refreshed = self.target.refreshed_endpoint();
+        let client = connect(&refreshed, None)
             .await
             .map_err(|e| RpcError::Unavailable(e.to_string()))?;
         client
@@ -250,11 +269,11 @@ pub struct PreUpdateDaemonState {
 }
 
 /// Probes the running daemon (read-only) and, for mutating updates, checks `daemon.prepare_restart`
-/// for active confined turns.
+/// for active confined turns. Active confined turns are NEVER bypassed by `--force` (`fable-20`, `astra-27`).
 ///
 /// # Errors
 /// Refuses restart-requiring updates when `daemon.prepare_restart` reports active confined turns
-/// and `force` is `false`.
+/// (or non-ready without `--force`).
 pub async fn preflight_daemon(
     rpc: &dyn DaemonRpc,
     will_restart: bool,
@@ -281,7 +300,7 @@ pub async fn preflight_daemon(
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
                 let ready = prep.get("ready").and_then(Value::as_bool).unwrap_or(true);
-                if active_confined > 0 && !force {
+                if active_confined > 0 {
                     return Err(CliError::Daemon(format!(
                         "refusing to update while {active_confined} confined peer turn(s) are active (wait for the turn to finish or pass --no-restart)"
                     )));
@@ -343,7 +362,43 @@ pub fn parse_connected_shims(status: &Value) -> Vec<ConnectedShimReport> {
         .collect()
 }
 
-/// Computes the 3-tier session restart advisory from observed connected shims.
+/// Merges pre-swap connected shims (all now stale after a binary swap) with any shims observed
+/// immediately after daemon restart so still-reconnecting sessions are never under-counted (`astra-31`).
+#[must_use]
+pub fn merge_observed_shims(
+    pre_shims: &[ConnectedShimReport],
+    post_shims: &[ConnectedShimReport],
+) -> Vec<ConnectedShimReport> {
+    if post_shims.is_empty() {
+        return pre_shims
+            .iter()
+            .cloned()
+            .map(|mut s| {
+                s.stale = true;
+                s
+            })
+            .collect();
+    }
+    let mut merged = post_shims.to_vec();
+    for pre in pre_shims {
+        let already_counted = merged.iter().any(|p| {
+            p.harness == pre.harness && p.release == pre.release && p.shim_epoch == pre.shim_epoch
+        });
+        if !already_counted {
+            let mut s = pre.clone();
+            s.stale = true;
+            merged.push(s);
+        }
+    }
+    merged
+}
+
+/// Computes the 3-tier session restart advisory authoritatively from daemon-reported
+/// `restart_level` (`none` / `recommended` / `required`) with per-harness reload hints
+/// (`fable-14`, `astra-31`, `astra-32`, `carbon-12`).
+///
+/// Never inflates `restart_level == "none"` to `"recommended"` merely because a same-epoch shim
+/// is running an older release binary (same-epoch shims stay live via daemon-served guidance!).
 #[must_use]
 pub fn build_restart_advisory(
     shims: &[ConnectedShimReport],
@@ -371,49 +426,64 @@ pub fn build_restart_advisory(
         .count();
     let has_required = shims.iter().any(|s| s.restart_level == "required");
     let has_recommended = shims.iter().any(|s| s.restart_level == "recommended");
+    let sample_harness = shims
+        .iter()
+        .find(|s| s.restart_level == "required")
+        .or_else(|| shims.iter().find(|s| s.restart_level == "recommended"))
+        .or_else(|| shims.iter().find(|s| s.stale))
+        .and_then(|s| s.harness.as_deref());
+    let hint = agentchat_policy::guidance::harness_reload_hint(sample_harness);
 
     if has_required {
         RestartAdvisory {
             level: "required".to_string(),
             stale_shim_count: stale_count,
             message: Some(format!(
-                "{stale_count} open agent session(s) must be restarted to match this daemon release."
+                "{stale_count} open agent session(s) must be restarted to match this daemon release. {hint}"
             )),
         }
-    } else if has_recommended || stale_count > 0 {
+    } else if has_recommended {
         RestartAdvisory {
             level: "recommended".to_string(),
             stale_shim_count: stale_count,
             message: Some(format!(
-                "{stale_count} open agent session(s) are running an older {} (live guidance stays active; restart sessions when convenient).",
+                "{stale_count} open agent session(s) are running a legacy {} (restart recommended to enable live guidance refresh). {hint}",
                 brand.bin_mcp
             )),
         }
     } else {
         RestartAdvisory {
             level: "none".to_string(),
-            stale_shim_count: 0,
-            message: None,
+            stale_shim_count: stale_count,
+            message: if stale_count > 0 {
+                Some(format!(
+                    "{stale_count} open agent session(s) stay live with fresh guidance and will load the new {} on their next restart.",
+                    brand.bin_mcp
+                ))
+            } else {
+                None
+            },
         }
     }
 }
 
-/// Verifies whether a systemd user unit's `ExecStart=` points to `expected_bin`.
+/// Extracts the effective `ExecStart=` binary paths from `systemctl --user cat` output, honoring
+/// systemd drop-in reset semantics (`ExecStart=` with empty value clears all earlier entries,
+/// `astra-14`).
 #[must_use]
-pub fn systemd_unit_owns_binary(
-    unit_text: &str,
-    expected_bin: &Path,
-    home_dir: Option<&str>,
-) -> bool {
-    let expected_canon =
-        std::fs::canonicalize(expected_bin).unwrap_or_else(|_| expected_bin.to_path_buf());
+pub fn effective_systemd_exec_starts(unit_text: &str, home_dir: Option<&str>) -> Vec<PathBuf> {
+    let mut effective: Vec<PathBuf> = Vec::new();
     for line in unit_text.lines() {
         let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix("ExecStart=") else {
             continue;
         };
-        let cmd_token = rest
-            .trim()
+        let rhs = rest.trim();
+        if rhs.is_empty() {
+            effective.clear();
+            continue;
+        }
+        let cmd_token = rhs
             .trim_start_matches(['-', '@', '+', '!', ':'])
             .split_whitespace()
             .next()
@@ -429,16 +499,225 @@ pub fn systemd_unit_owns_binary(
         } else {
             PathBuf::from(cmd_token)
         };
-        let expanded_canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
-        if expanded_canon == expected_canon {
-            return true;
+        effective.push(expanded);
+    }
+    effective
+}
+
+/// Verifies whether a systemd user unit's EFFECTIVE `ExecStart=` points to `expected_bin` (`astra-14`).
+#[must_use]
+pub fn systemd_unit_owns_binary(
+    unit_text: &str,
+    expected_bin: &Path,
+    home_dir: Option<&str>,
+) -> bool {
+    let expected_canon = canonicalize_install_path(expected_bin);
+    effective_systemd_exec_starts(unit_text, home_dir)
+        .into_iter()
+        .any(|p| canonicalize_install_path(&p) == expected_canon)
+}
+
+/// Verifies whether `launchctl print` output points to `expected_bin` via structured `program =`
+/// or `arguments = { ... }` parsing (never loose substring matching, `astra-14`).
+#[must_use]
+pub fn launchd_print_owns_binary(print_stdout: &str, expected_bin: &Path) -> bool {
+    let expected_canon = canonicalize_install_path(expected_bin);
+    let mut in_arguments = false;
+    for line in print_stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("program =") {
+            let candidate = rest.trim().trim_matches('"');
+            if !candidate.is_empty()
+                && canonicalize_install_path(Path::new(candidate)) == expected_canon
+            {
+                return true;
+            }
+        }
+        if trimmed.starts_with("arguments = {") {
+            in_arguments = true;
+            continue;
+        }
+        if in_arguments {
+            if trimmed == "}" {
+                in_arguments = false;
+                continue;
+            }
+            let candidate = trimmed.trim_matches('"');
+            if !candidate.is_empty()
+                && canonicalize_install_path(Path::new(candidate)) == expected_canon
+            {
+                return true;
+            }
+            // Only the first entry in `arguments = { ... }` is argv[0] (the executable).
+            in_arguments = false;
         }
     }
     false
 }
 
-/// Restarts `agentchatd` (and `agentchat-tray` when supervised) gracefully without blind `taskkill /F`
-/// or unverified service targets.
+/// Preflight check detecting split installs where systemd/launchd supervises a DIFFERENT
+/// `agentchatd` path than `bin_dir/agentchatd` (`fable-09`, `astra-14`).
+///
+/// # Errors
+/// Returns `CliError::Usage` if a service supervisor owns a different binary path.
+pub async fn check_split_install_supervisor(
+    bin_dir: &Path,
+    platform: PlatformTarget,
+    brand: &Brand,
+    runner: &dyn CommandRunner,
+) -> Result<(), CliError> {
+    let daemon_exe = format!("{}{}", brand.bin_daemon, platform.exe_suffix);
+    let daemon_path = bin_dir.join(&daemon_exe);
+    let home_dir = std::env::var("HOME").ok();
+
+    match platform.os {
+        "linux" => {
+            let daemon_unit = format!("{}.service", brand.bin_daemon);
+            let env_check = runner
+                .run(
+                    "systemctl",
+                    &["--user", "show-environment"],
+                    None,
+                    SUBPROCESS_TIMEOUT,
+                )
+                .await;
+            if env_check.available && env_check.success {
+                let unit_cat = runner
+                    .run(
+                        "systemctl",
+                        &["--user", "cat", &daemon_unit],
+                        None,
+                        SUBPROCESS_TIMEOUT,
+                    )
+                    .await;
+                if unit_cat.success
+                    && !effective_systemd_exec_starts(&unit_cat.stdout, home_dir.as_deref())
+                        .is_empty()
+                    && !systemd_unit_owns_binary(
+                        &unit_cat.stdout,
+                        &daemon_path,
+                        home_dir.as_deref(),
+                    )
+                {
+                    return Err(CliError::Usage(format!(
+                        "split install detected: systemd unit `{daemon_unit}` points to a different binary than {} (pass `--bin-dir` matching the unit or `--no-restart`)",
+                        daemon_path.display()
+                    )));
+                }
+            }
+        }
+        "darwin" => {
+            let uid_out = runner.run("id", &["-u"], None, SUBPROCESS_TIMEOUT).await;
+            if uid_out.available && uid_out.success {
+                let uid = uid_out.stdout.trim();
+                if !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) {
+                    let target_spec = format!("gui/{uid}/{}.daemon", brand.reverse_dns);
+                    let check = runner
+                        .run(
+                            "launchctl",
+                            &["print", &target_spec],
+                            None,
+                            SUBPROCESS_TIMEOUT,
+                        )
+                        .await;
+                    if check.success
+                        && check.stdout.contains("program =")
+                        && !launchd_print_owns_binary(&check.stdout, &daemon_path)
+                    {
+                        return Err(CliError::Usage(format!(
+                            "split install detected: LaunchAgent `{target_spec}` points to a different binary than {} (pass `--bin-dir` matching the LaunchAgent or `--no-restart`)",
+                            daemon_path.display()
+                        )));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Typed outcome for restarting `agentchatd` (`astra-12`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DaemonRestartOutcome {
+    NotRunning,
+    Restarted,
+    RestartPending(String),
+    Failed(String),
+}
+
+/// Complete typed result of [`restart_services`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceRestartResult {
+    pub restarted: Vec<String>,
+    pub restart_pending: Vec<String>,
+    pub daemon_outcome: Option<DaemonRestartOutcome>,
+}
+
+/// Requests graceful `daemon.shutdown` and waits for the pre-shutdown drain + process exit
+/// BEFORE supervisor/unmanaged restart (`carbon-06`, `fable-09`, `astra-14`).
+async fn request_shutdown_and_wait_drain(rpc: &dyn DaemonRpc) -> Result<(), RpcError> {
+    let val = rpc.shutdown("self-update", 500).await?;
+    let draining_ms = val
+        .get("draining_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(500)
+        .min(5_000);
+    // Wait for the drain window + up to 3.5s clean exit before kicking supervisor or spawning.
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(draining_ms.saturating_add(3_500));
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if rpc.status().await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Stops a running daemon cleanly prior to SQLite pre-migration snapshot restoration & rollback.
+pub async fn stop_daemon_gracefully(
+    bin_dir: &Path,
+    platform: PlatformTarget,
+    brand: &Brand,
+    runner: &dyn CommandRunner,
+    rpc: &dyn DaemonRpc,
+) {
+    if request_shutdown_and_wait_drain(rpc).await.is_ok() {
+        return;
+    }
+    let daemon_exe = format!("{}{}", brand.bin_daemon, platform.exe_suffix);
+    let daemon_path = bin_dir.join(&daemon_exe);
+    let home_dir = std::env::var("HOME").ok();
+    if platform.os == "linux" {
+        let daemon_unit = format!("{}.service", brand.bin_daemon);
+        let unit_cat = runner
+            .run(
+                "systemctl",
+                &["--user", "cat", &daemon_unit],
+                None,
+                SUBPROCESS_TIMEOUT,
+            )
+            .await;
+        if unit_cat.success
+            && systemd_unit_owns_binary(&unit_cat.stdout, &daemon_path, home_dir.as_deref())
+        {
+            let _ = runner
+                .run(
+                    "systemctl",
+                    &["--user", "stop", &daemon_unit],
+                    None,
+                    SUBPROCESS_TIMEOUT,
+                )
+                .await;
+        }
+    }
+}
+
+/// Restarts `agentchatd` (and `agentchat-tray` when supervised) gracefully without blind
+/// `taskkill /F`, never starting a stopped daemon, waiting for graceful drain before kicking
+/// supervisors, and refusing to fall through on split installs (`fable-07`, `fable-09`,
+/// `astra-12`, `astra-14`, `carbon-06`).
 #[allow(
     clippy::too_many_arguments,
     reason = "service restart takes explicit platform, brand, pre-state, and injectable runner/RPC adapters"
@@ -452,14 +731,19 @@ pub async fn restart_services(
     notes: &mut Vec<String>,
     runner: &dyn CommandRunner,
     rpc: &dyn DaemonRpc,
-) -> Vec<String> {
-    let mut restarted = Vec::new();
+) -> ServiceRestartResult {
+    let mut result = ServiceRestartResult::default();
     let daemon_exe = format!("{}{}", brand.bin_daemon, platform.exe_suffix);
     let tray_exe = format!("{}{}", brand.bin_tray, platform.exe_suffix);
     let daemon_path = bin_dir.join(&daemon_exe);
     let tray_path = bin_dir.join(&tray_exe);
     let has_daemon = installed_binaries.iter().any(|b| b == &daemon_exe);
+    let has_tray = installed_binaries.iter().any(|b| b == &tray_exe);
     let home_dir = std::env::var("HOME").ok();
+
+    if has_daemon && !pre_state.running {
+        result.daemon_outcome = Some(DaemonRestartOutcome::NotRunning);
+    }
 
     match platform.os {
         "linux" => {
@@ -474,111 +758,130 @@ pub async fn restart_services(
                 )
                 .await;
 
-            let mut daemon_restarted_by_systemd = false;
+            let mut daemon_handled_by_systemd = false;
             if env_check.available && env_check.success {
-                let unit_cat = runner
-                    .run(
-                        "systemctl",
-                        &["--user", "cat", &daemon_unit],
-                        None,
-                        SUBPROCESS_TIMEOUT,
-                    )
-                    .await;
-                if unit_cat.success
-                    && systemd_unit_owns_binary(&unit_cat.stdout, &daemon_path, home_dir.as_deref())
-                {
-                    if pre_state.running {
-                        let _ = rpc.shutdown("self-update", 500).await;
-                    }
-                    let res = runner
+                if has_daemon && pre_state.running {
+                    let unit_cat = runner
                         .run(
                             "systemctl",
-                            &["--user", "restart", &daemon_unit],
+                            &["--user", "cat", &daemon_unit],
                             None,
                             SUBPROCESS_TIMEOUT,
                         )
                         .await;
-                    if res.success {
-                        restarted.push(brand.bin_daemon.to_string());
-                        daemon_restarted_by_systemd = true;
-                    } else {
-                        notes.push(format!(
-                            "Could not restart {daemon_unit} (check with `systemctl --user status {daemon_unit}`)."
-                        ));
-                    }
-                } else if unit_cat.success {
-                    notes.push(format!(
-                        "Skipped `systemctl --user restart {daemon_unit}` because ExecStart does not point to {}.",
-                        daemon_path.display()
-                    ));
-                }
-
-                let tray_active = runner
-                    .run(
-                        "systemctl",
-                        &["--user", "is-active", "--quiet", &tray_unit],
-                        None,
-                        SUBPROCESS_TIMEOUT,
-                    )
-                    .await;
-                if tray_active.success {
-                    let tray_cat = runner
-                        .run(
-                            "systemctl",
-                            &["--user", "cat", &tray_unit],
-                            None,
-                            SUBPROCESS_TIMEOUT,
-                        )
-                        .await;
-                    if tray_cat.success
+                    if unit_cat.success
                         && systemd_unit_owns_binary(
-                            &tray_cat.stdout,
-                            &tray_path,
+                            &unit_cat.stdout,
+                            &daemon_path,
                             home_dir.as_deref(),
                         )
                     {
+                        daemon_handled_by_systemd = true;
+                        let _ = request_shutdown_and_wait_drain(rpc).await;
                         let res = runner
                             .run(
                                 "systemctl",
-                                &["--user", "restart", &tray_unit],
+                                &["--user", "restart", &daemon_unit],
                                 None,
                                 SUBPROCESS_TIMEOUT,
                             )
                             .await;
                         if res.success {
-                            restarted.push(brand.bin_tray.to_string());
+                            result.restarted.push(brand.bin_daemon.to_string());
+                            result.daemon_outcome = Some(DaemonRestartOutcome::Restarted);
                         } else {
-                            notes.push(format!(
-                                "Could not restart {tray_unit} (check with `systemctl --user status {tray_unit}`)."
-                            ));
+                            let msg = format!(
+                                "Could not restart {daemon_unit} (check with `systemctl --user status {daemon_unit}`)."
+                            );
+                            notes.push(msg.clone());
+                            result.restart_pending.push(brand.bin_daemon.to_string());
+                            result.daemon_outcome = Some(DaemonRestartOutcome::Failed(msg));
+                        }
+                    } else if unit_cat.success
+                        && !effective_systemd_exec_starts(&unit_cat.stdout, home_dir.as_deref())
+                            .is_empty()
+                    {
+                        // Split install: NEVER fall through to unmanaged restart (`fable-09`).
+                        daemon_handled_by_systemd = true;
+                        let msg = format!(
+                            "Skipped `systemctl --user restart {daemon_unit}` because ExecStart does not point to {}.",
+                            daemon_path.display()
+                        );
+                        notes.push(msg.clone());
+                        result.restart_pending.push(brand.bin_daemon.to_string());
+                        result.daemon_outcome = Some(DaemonRestartOutcome::RestartPending(msg));
+                    }
+                }
+
+                if has_tray {
+                    let tray_active = runner
+                        .run(
+                            "systemctl",
+                            &["--user", "is-active", "--quiet", &tray_unit],
+                            None,
+                            SUBPROCESS_TIMEOUT,
+                        )
+                        .await;
+                    if tray_active.success {
+                        let tray_cat = runner
+                            .run(
+                                "systemctl",
+                                &["--user", "cat", &tray_unit],
+                                None,
+                                SUBPROCESS_TIMEOUT,
+                            )
+                            .await;
+                        if tray_cat.success
+                            && systemd_unit_owns_binary(
+                                &tray_cat.stdout,
+                                &tray_path,
+                                home_dir.as_deref(),
+                            )
+                        {
+                            let res = runner
+                                .run(
+                                    "systemctl",
+                                    &["--user", "restart", &tray_unit],
+                                    None,
+                                    SUBPROCESS_TIMEOUT,
+                                )
+                                .await;
+                            if res.success {
+                                result.restarted.push(brand.bin_tray.to_string());
+                            } else {
+                                notes.push(format!(
+                                    "Could not restart {tray_unit} (check with `systemctl --user status {tray_unit}`)."
+                                ));
+                                result.restart_pending.push(brand.bin_tray.to_string());
+                            }
                         }
                     }
                 }
             }
 
-            if !daemon_restarted_by_systemd && has_daemon && pre_state.running {
-                restart_unmanaged_daemon(
-                    &daemon_path,
-                    brand,
-                    platform,
-                    notes,
-                    runner,
-                    rpc,
-                    &mut restarted,
-                )
-                .await;
+            if !daemon_handled_by_systemd && has_daemon && pre_state.running {
+                restart_unmanaged_daemon(&daemon_path, brand, notes, runner, rpc, &mut result)
+                    .await;
             }
         }
         "darwin" => {
-            let mut daemon_restarted_by_launchd = false;
+            let mut daemon_handled_by_launchd = false;
             let uid_out = runner.run("id", &["-u"], None, SUBPROCESS_TIMEOUT).await;
             if uid_out.available && uid_out.success {
                 let uid = uid_out.stdout.trim();
                 if !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) {
-                    for (suffix, bin_name, expected_path) in [
-                        ("daemon", brand.bin_daemon, &daemon_path),
-                        ("tray", brand.bin_tray, &tray_path),
+                    for (suffix, bin_name, expected_path, should_restart) in [
+                        (
+                            "daemon",
+                            brand.bin_daemon,
+                            &daemon_path,
+                            has_daemon && pre_state.running,
+                        ),
+                        ("tray", brand.bin_tray, &tray_path, has_tray),
                     ] {
+                        if !should_restart {
+                            continue;
+                        }
                         let target_spec = format!("gui/{uid}/{}.{suffix}", brand.reverse_dns);
                         let check = runner
                             .run(
@@ -588,13 +891,11 @@ pub async fn restart_services(
                                 SUBPROCESS_TIMEOUT,
                             )
                             .await;
-                        if check.success
-                            && check
-                                .stdout
-                                .contains(&expected_path.to_string_lossy().into_owned())
+                        if check.success && launchd_print_owns_binary(&check.stdout, expected_path)
                         {
-                            if bin_name == brand.bin_daemon && pre_state.running {
-                                let _ = rpc.shutdown("self-update", 500).await;
+                            if bin_name == brand.bin_daemon {
+                                daemon_handled_by_launchd = true;
+                                let _ = request_shutdown_and_wait_drain(rpc).await;
                             }
                             let res = runner
                                 .run(
@@ -605,90 +906,70 @@ pub async fn restart_services(
                                 )
                                 .await;
                             if res.success {
-                                restarted.push(bin_name.to_string());
+                                result.restarted.push(bin_name.to_string());
                                 if bin_name == brand.bin_daemon {
-                                    daemon_restarted_by_launchd = true;
+                                    result.daemon_outcome = Some(DaemonRestartOutcome::Restarted);
                                 }
                             } else {
-                                notes.push(format!("Could not restart LaunchAgent {target_spec}."));
+                                let msg = format!("Could not restart LaunchAgent {target_spec}.");
+                                notes.push(msg.clone());
+                                result.restart_pending.push(bin_name.to_string());
+                                if bin_name == brand.bin_daemon {
+                                    result.daemon_outcome = Some(DaemonRestartOutcome::Failed(msg));
+                                }
                             }
+                        } else if check.success
+                            && bin_name == brand.bin_daemon
+                            && check.stdout.contains("program =")
+                        {
+                            daemon_handled_by_launchd = true;
+                            let msg = format!(
+                                "Skipped `launchctl kickstart {target_spec}` because program does not point to {}.",
+                                expected_path.display()
+                            );
+                            notes.push(msg.clone());
+                            result.restart_pending.push(bin_name.to_string());
+                            result.daemon_outcome = Some(DaemonRestartOutcome::RestartPending(msg));
                         }
                     }
                 }
             }
 
-            if !daemon_restarted_by_launchd && has_daemon && pre_state.running {
-                restart_unmanaged_daemon(
-                    &daemon_path,
-                    brand,
-                    platform,
-                    notes,
-                    runner,
-                    rpc,
-                    &mut restarted,
-                )
-                .await;
+            if !daemon_handled_by_launchd && has_daemon && pre_state.running {
+                restart_unmanaged_daemon(&daemon_path, brand, notes, runner, rpc, &mut result)
+                    .await;
             }
         }
         "windows" if has_daemon && pre_state.running => {
-            restart_unmanaged_daemon(
-                &daemon_path,
-                brand,
-                platform,
-                notes,
-                runner,
-                rpc,
-                &mut restarted,
-            )
-            .await;
+            restart_unmanaged_daemon(&daemon_path, brand, notes, runner, rpc, &mut result).await;
         }
         _ => {}
     }
 
-    restarted
+    result
 }
 
 async fn restart_unmanaged_daemon(
     daemon_path: &Path,
     brand: &Brand,
-    platform: PlatformTarget,
     notes: &mut Vec<String>,
     runner: &dyn CommandRunner,
     rpc: &dyn DaemonRpc,
-    restarted: &mut Vec<String>,
+    result: &mut ServiceRestartResult,
 ) {
-    let shutdown_res = rpc.shutdown("self-update", 500).await;
-    match shutdown_res {
-        Ok(_) => {
-            // Wait briefly for the old daemon to exit cleanly and release its IPC socket.
-            for _ in 0..20 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if rpc.status().await.is_err() {
-                    break;
-                }
-            }
-        }
+    match request_shutdown_and_wait_drain(rpc).await {
+        Ok(()) => {}
         Err(RpcError::MethodNotFound) => {
-            // Older <= v0.117 daemon does not implement `daemon.shutdown`.
-            if platform.os == "windows" {
-                let daemon_exe = format!("{}{}", brand.bin_daemon, platform.exe_suffix);
-                // Try graceful termination before any fallback.
-                let graceful = runner
-                    .run("taskkill", &["/IM", &daemon_exe], None, SUBPROCESS_TIMEOUT)
-                    .await;
-                if !graceful.success {
-                    notes.push(format!(
-                        "Could not gracefully stop older {daemon_exe}; restart it manually to load the update."
-                    ));
-                    return;
-                }
-            } else {
-                notes.push(format!(
-                    "Running {} predates `daemon.shutdown`; stop and restart it manually if not supervised.",
-                    brand.bin_daemon
-                ));
-                return;
-            }
+            // Older <= v0.120 daemon does not implement `daemon.shutdown`. Never blind-kill via
+            // `taskkill /IM`; mark `restart_pending` with calm instructions (`fable-07`, `fable-09`).
+            let msg = format!(
+                "Running {} predates `daemon.shutdown`; stop and restart it manually to load the update.",
+                brand.bin_daemon
+            );
+            notes.push(msg.clone());
+            result.restart_pending.push(brand.bin_daemon.to_string());
+            result.daemon_outcome = Some(DaemonRestartOutcome::RestartPending(msg));
+            return;
         }
         Err(RpcError::Unavailable(_)) => {}
         Err(RpcError::Other(err)) => {
@@ -697,8 +978,16 @@ async fn restart_unmanaged_daemon(
     }
 
     match runner.spawn_detached(daemon_path) {
-        Ok(()) => restarted.push(brand.bin_daemon.to_string()),
-        Err(err) => notes.push(format!("Could not start updated daemon: {err}")),
+        Ok(()) => {
+            result.restarted.push(brand.bin_daemon.to_string());
+            result.daemon_outcome = Some(DaemonRestartOutcome::Restarted);
+        }
+        Err(err) => {
+            let msg = format!("Could not start updated daemon: {err}");
+            notes.push(msg.clone());
+            result.restart_pending.push(brand.bin_daemon.to_string());
+            result.daemon_outcome = Some(DaemonRestartOutcome::Failed(msg));
+        }
     }
 }
 
@@ -706,12 +995,14 @@ async fn restart_unmanaged_daemon(
 #[derive(Clone, Debug)]
 pub struct HealthGateOutcome {
     pub healthy: bool,
+    pub restart_pending: bool,
     pub connected_shims: Vec<ConnectedShimReport>,
     pub detail: Option<String>,
 }
 
-/// Polls `daemon.status` after restarting `agentchatd` to confirm the new binary is healthy and
-/// reports the expected version (when the daemon exposes `daemon_version`).
+/// Polls `daemon.status` under ONE monotonic wall-clock deadline (`astra-13`) to confirm the new
+/// binary is `running == true`, reports a new `boot_id`, and matches `expected_version` via
+/// structured [`ReleaseVersion::parse`] (`fable-07`, `fable-22`).
 pub async fn verify_daemon_health_gate(
     rpc: &dyn DaemonRpc,
     expected_version: Option<&str>,
@@ -719,53 +1010,112 @@ pub async fn verify_daemon_health_gate(
     timeout: Duration,
     poll_interval: Duration,
 ) -> HealthGateOutcome {
-    let max_polls = (timeout.as_millis() / poll_interval.as_millis().max(1)).max(1);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let expected_parsed = expected_version.and_then(|v| ReleaseVersion::parse(v).ok());
     let mut last_detail = "daemon did not respond to `daemon.status`".to_string();
+    let mut attempt = 0usize;
 
-    for attempt in 0..max_polls {
+    loop {
+        let now = tokio::time::Instant::now();
         if attempt > 0 {
-            tokio::time::sleep(poll_interval).await;
+            if now >= deadline {
+                break;
+            }
+            let sleep_for = poll_interval.min(deadline.saturating_duration_since(now));
+            tokio::time::sleep(sleep_for).await;
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
         }
-        match rpc.status().await {
-            Ok(status) => {
-                let reported_ver = status
-                    .get("daemon_version")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let reported_boot = status.get("boot_id").and_then(Value::as_str);
+        attempt += 1;
 
-                if let (Some(prev), Some(curr)) = (previous_boot_id, reported_boot)
-                    && prev == curr
-                {
-                    last_detail = format!("daemon is still on previous boot_id `{prev}`");
-                    continue;
-                }
+        let call_res = tokio::time::timeout_at(deadline, rpc.status()).await;
+        let status = match call_res {
+            Ok(Ok(status)) => status,
+            Ok(Err(err)) => {
+                last_detail = err.to_string();
+                continue;
+            }
+            Err(_) => {
+                last_detail = format!(
+                    "timed out waiting for `daemon.status` after {}s",
+                    timeout.as_secs()
+                );
+                break;
+            }
+        };
 
-                if let (Some(want), Some(got)) = (expected_version, reported_ver.as_deref()) {
-                    let want_clean = want.trim_start_matches(['v', 'V']);
-                    let got_clean = got.trim_start_matches(['v', 'V']);
-                    if got_clean != want_clean {
+        // Verify `running == true` explicitly (`astra-13`).
+        let is_running = status
+            .get("running")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !is_running {
+            last_detail = "daemon reported `running: false`".to_string();
+            continue;
+        }
+
+        let reported_ver = status
+            .get("daemon_version")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let reported_boot = status.get("boot_id").and_then(Value::as_str);
+
+        if let (Some(prev), Some(curr)) = (previous_boot_id, reported_boot)
+            && prev == curr
+        {
+            last_detail = format!("daemon is still on previous boot_id `{prev}`");
+            continue;
+        }
+
+        if let Some(ref want) = expected_parsed {
+            match reported_ver.as_deref() {
+                Some(got_raw) => match ReleaseVersion::parse(got_raw) {
+                    Ok(got) if &got == want => {}
+                    Ok(got) => {
                         last_detail = format!(
-                            "restarted daemon reported version `{got_clean}` instead of expected `{want_clean}`"
+                            "restarted daemon reported version `{}` instead of expected `{}`",
+                            got.as_str(),
+                            want.as_str()
                         );
                         continue;
                     }
+                    Err(_) => {
+                        last_detail =
+                            format!("restarted daemon reported unparseable version `{got_raw}`");
+                        continue;
+                    }
+                },
+                None => {
+                    // Older/legacy daemon didn't advertise `daemon_version` (cannot prove new boot
+                    // took over if we expected a versioned v0.121+ daemon, `fable-07`, `astra-13`).
+                    let v121 = ReleaseVersion::parse("0.121").ok();
+                    if v121.as_ref().is_some_and(|min| want >= min) {
+                        return HealthGateOutcome {
+                            healthy: true,
+                            restart_pending: true,
+                            connected_shims: parse_connected_shims(&status),
+                            detail: Some(
+                                "running daemon does not report `daemon_version`; restart it manually to verify the update"
+                                    .to_string(),
+                            ),
+                        };
+                    }
                 }
-
-                return HealthGateOutcome {
-                    healthy: true,
-                    connected_shims: parse_connected_shims(&status),
-                    detail: None,
-                };
-            }
-            Err(err) => {
-                last_detail = err.to_string();
             }
         }
+
+        return HealthGateOutcome {
+            healthy: true,
+            restart_pending: false,
+            connected_shims: parse_connected_shims(&status),
+            detail: None,
+        };
     }
 
     HealthGateOutcome {
         healthy: false,
+        restart_pending: false,
         connected_shims: Vec::new(),
         detail: Some(last_detail),
     }

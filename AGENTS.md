@@ -56,8 +56,8 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | --- | --- |
 | `**/*` | [security-and-secrets.md](.ai/rules/security-and-secrets.md) |
 | `apps/**`, `Cargo.toml`, `crates/**` | [PLAN.md](docs/architecture/PLAN.md) |
+| `apps/cli/src/clients.rs`, `apps/cli/src/ipc.rs`, `apps/cli/src/update/**`, `apps/daemon/**`, `apps/installer/**`, `apps/mcp/**`, `apps/server/resources/install/**`, `apps/server/src/http/handlers/web/install.rs`, `apps/tray/**`, `contracts/compat/**`, `crates/*-contract/**`, `crates/brand/**`, `crates/engine/**`, `crates/policy/**`, `crates/protocol/**`, `crates/store/**`, `packaging/**`, `xtask/src/contracts.rs` | [self-update-compat.md](.ai/rules/self-update-compat.md) |
 | `apps/cli/src/clients.rs`, `apps/installer/**`, `connectors/upstream-schemas/**` | [harness-configs.md](docs/rules/harness-configs.md) |
-| `apps/cli/src/update/**`, `apps/installer/version.txt`, `apps/server/resources/install/**`, `contracts/compat/**`, `crates/*-contract/**`, `packaging/install.sh` | [self-update-compat.md](.ai/rules/self-update-compat.md) |
 | `apps/mcp/**`, `connectors/**`, `crates/connector-host/**` | [connector-gotchas.md](.ai/rules/connector-gotchas.md) |
 | `apps/server/**` | [server.md](docs/architecture/server.md) |
 | `arch.toml` | [boundaries.md](docs/architecture/boundaries.md) |

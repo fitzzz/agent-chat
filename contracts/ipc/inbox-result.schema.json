@@ -1,0 +1,181 @@
+{
+  "$defs": {
+    "InboxItem": {
+      "properties": {
+        "framed_text": {
+          "description": "Sanitized unframed peer text (framed once by `agentchat-mcp` via `frame_peer_message`).",
+          "type": "string"
+        },
+        "from_device": {
+          "description": "Optional daemon-attested peer computer name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from_display": {
+          "type": "string"
+        },
+        "intent": {
+          "$ref": "#/$defs/Intent"
+        },
+        "item_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InboxItemKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Distinguishes inbound requests, async replies, peer informs, and daemon-authored notices."
+        },
+        "received_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "source": {
+          "$ref": "#/$defs/PeerOrigin",
+          "default": "peer",
+          "description": "Receiver-attested origin tier (defaults fail-closed to `Peer`)."
+        },
+        "thread": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "ticket": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "turns_remaining": {
+          "description": "Automatic turns left on this thread's budget (when a budget applies).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ticket",
+        "thread",
+        "from_display",
+        "intent",
+        "framed_text",
+        "received_at"
+      ],
+      "type": "object"
+    },
+    "InboxItemKind": {
+      "description": "Kind of item queued in an agent's inbox so the MCP shim renders requests, async replies,\npeer informs, and daemon-authored notices accurately.",
+      "enum": [
+        "request",
+        "reply",
+        "inform",
+        "daemon_notice"
+      ],
+      "type": "string"
+    },
+    "Intent": {
+      "enum": [
+        "ask",
+        "inform",
+        "request_action",
+        "handoff"
+      ],
+      "type": "string"
+    },
+    "PeerOrigin": {
+      "description": "Receiver-attested origin tier of a peer message (Ring-0 local classification; never\ntransmitted on the wire). Fail-closed default and unknown-value fallback is [`PeerOrigin::Peer`].",
+      "oneOf": [
+        {
+          "const": "peer",
+          "description": "External teammate, unconfirmed same-account device, or legacy item without local evidence.",
+          "type": "string"
+        },
+        {
+          "const": "own_computer",
+          "description": "Another computer on the same account locally confirmed by the human via safety number.",
+          "type": "string"
+        },
+        {
+          "const": "this_computer",
+          "description": "Another local agent session bound to this exact daemon over in-process loopback.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskId": {
+      "description": "Asynchronous ticket identifier (`tk_<ULID>`, A2A Task.id).",
+      "type": "string"
+    },
+    "ThreadId": {
+      "description": "Conversation thread identifier (`th_<ULID>`, A2A contextId).",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "UTC milliseconds since Unix epoch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "WakePath": {
+      "oneOf": [
+        {
+          "const": "native",
+          "description": "Native agent or enclosing host door wakes this session without model action.",
+          "type": "string"
+        },
+        {
+          "const": "listening",
+          "description": "Live MCP listener is currently parked or waking this session.",
+          "type": "string"
+        },
+        {
+          "const": "next_turn",
+          "description": "No active wake path; messages wait in inbox until next turn.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "guidance": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "has_active_interest": {
+      "default": false,
+      "type": "boolean"
+    },
+    "items": {
+      "items": {
+        "$ref": "#/$defs/InboxItem"
+      },
+      "type": "array"
+    },
+    "preamble_own": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "preamble_peer": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "wake": {
+      "$ref": "#/$defs/WakePath",
+      "default": "next_turn"
+    }
+  },
+  "required": [
+    "items"
+  ],
+  "title": "InboxResult",
+  "type": "object"
+}

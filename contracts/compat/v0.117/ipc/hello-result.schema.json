@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "bound_endpoint": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ipc_version": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "view_contract": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "ipc_version",
+    "view_contract"
+  ],
+  "title": "HelloResult",
+  "type": "object"
+}

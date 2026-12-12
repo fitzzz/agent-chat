@@ -182,7 +182,7 @@ RELEASES_ORIGIN="$(printf '%s' "$RELEASES" | awk -F/ '{print tolower($1 "//" $3)
 
 # Enforce TOFU release origin pin when an existing receipt is present.
 if [ "$ALLOW_ORIGIN_CHANGE" -eq 0 ] && [ -f "${STATE_DIR}/install.json" ]; then
-  PINNED_ORIGIN="$(awk -F'"' '/"releases_origin"[[:space:]]*:/ { print tolower($4); exit }' "${STATE_DIR}/install.json" 2>/dev/null || true)"
+  PINNED_ORIGIN="$(awk -F'"' '/"releases_origin"[ \t]*:/ { print tolower($4); exit }' "${STATE_DIR}/install.json" 2>/dev/null || true)"
   if [ -n "$PINNED_ORIGIN" ] && [ "$PINNED_ORIGIN" != "$RELEASES_ORIGIN" ]; then
     warn "Verified" "Release origin changed from pinned ${PINNED_ORIGIN} to ${RELEASES_ORIGIN}."
     warn "Verified" "Re-run with --allow-origin-change if this migration is intentional."

@@ -79,6 +79,8 @@ pub struct UpdateReport {
     pub tx_id: Option<String>,
     pub installed_binaries: Vec<String>,
     pub restarted_services: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restart_pending: Vec<String>,
     pub clients_applied: bool,
     pub config_drift: ConfigDriftSummary,
     #[serde(default)]
@@ -112,6 +114,7 @@ impl UpdateReport {
             tx_id: None,
             installed_binaries: Vec::new(),
             restarted_services: Vec::new(),
+            restart_pending: Vec::new(),
             clients_applied: false,
             config_drift: ConfigDriftSummary::default(),
             connected_shims: Vec::new(),
@@ -192,6 +195,12 @@ pub fn print_human_report(report: &UpdateReport, check_only: bool) {
         println!(
             "  Services:  restarted {}",
             report.restarted_services.join(", ")
+        );
+    }
+    if !report.restart_pending.is_empty() {
+        println!(
+            "  Pending:   restart required for {}",
+            report.restart_pending.join(", ")
         );
     }
     if report.clients_applied {

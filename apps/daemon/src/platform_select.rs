@@ -202,6 +202,33 @@ pub async fn terminate_requested() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Spawns `program` detached from the caller's process group / console with null stdio so an
+/// unmanaged daemon restart survives parent CLI exit, terminal close, and Ctrl-C (`fable-08`).
+pub fn spawn_detached(program: &Path, args: &[String]) -> Result<u32, PlatformError> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| PlatformError::Io(format!("spawn detached {}: {e}", program.display())))?;
+    Ok(child.id())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +263,40 @@ mod tests {
                 0o600
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_detached_places_child_in_its_own_process_group() {
+        let dir =
+            std::env::temp_dir().join(format!("agentchatd-detach-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_file = dir.join("pgid.txt");
+        let script = format!("ps -o pgid= -p $$ > {}", out_file.display());
+        let child_pid = spawn_detached(Path::new("/bin/sh"), &["-c".to_string(), script]).unwrap();
+        // Wait briefly for the detached shell to write its PGID.
+        for _ in 0..40 {
+            if out_file.exists()
+                && !std::fs::read_to_string(&out_file)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let child_pgid: u32 = std::fs::read_to_string(&out_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            child_pgid, child_pid,
+            "detached child must be leader of its own process group (pgid == pid)"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

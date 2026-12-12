@@ -18,12 +18,12 @@ use agentchat_engine::engine::SERVER_URL_FILE;
 use agentchat_engine::wait::{gate_doorbell_kind, gate_wake_notice};
 use agentchat_engine::{COOKIE_GRACE_S, Caller, ConnId, DaemonConfig, IpcCookie, IpcServer};
 use agentchat_ipc_contract::{
-    AskParams, CAP_DOORBELL_FALLBACK_V1, ClientBuildInfo, ClientKind, DaemonShutdownParams,
-    DaemonShutdownResult, DaemonStatusResult, HelloParams, HookEventParams, IPC_VERSION,
-    InboxParams, JsonRpcRequest, JsonRpcResponse, ListenerKind, ReplyParams, ShimRestartLevel,
-    WaitParams, WaitResult, WakeNotice,
+    AckParams, AskParams, CAP_DOORBELL_FALLBACK_V1, ClientBuildInfo, ClientKind,
+    DaemonShutdownParams, DaemonShutdownResult, DaemonStatusResult, HelloParams, HookEventParams,
+    IPC_VERSION, InboxParams, JsonRpcRequest, JsonRpcResponse, ListenerKind, ReplyParams,
+    ShimRestartLevel, WaitParams, WaitResult, WakeNotice,
 };
-use agentchat_platform_api::{IpcConnection, PeerProcess, Pid, ProcessInfo};
+use agentchat_platform_api::{IpcConnection, PeerProcess, Pid, ProcessInfo, SecretStore as _};
 use agentchat_policy::DoorbellKind;
 use agentchat_ports::Clock as _;
 use agentchat_protocol::{AnsweringMode, Intent, TaskId, TaskState};
@@ -112,6 +112,19 @@ fn ask_params(peer: &str, text: &str, wait_s: u32) -> AskParams {
 }
 
 async fn prove_hook(node: &Node) {
+    let pid = Pid(9_001);
+    node.processes.insert(
+        ProcessInfo {
+            pid,
+            parent: None,
+            started_at_ms: 100,
+            name: "claude".into(),
+            exe: Some(PathBuf::from("/usr/local/bin/claude")),
+            cwd: None,
+            cmdline: vec!["claude".into()],
+        },
+        BTreeMap::new(),
+    );
     let hook_caller = Caller {
         kind: ClientKind::Hook,
         tty: false,
@@ -119,8 +132,9 @@ async fn prove_hook(node: &Node) {
         capabilities: BTreeSet::new(),
     };
     node.engine
-        .hook_event_async(
+        .hook_event_from_peer(
             &hook_caller,
+            Some(pid),
             &HookEventParams {
                 harness: "claude".into(),
                 event: "SessionStart".into(),
@@ -571,9 +585,15 @@ async fn server_url_mirror_is_written_on_set_server_and_startup_and_removed_on_s
         "https://selfhosted.team.example\n"
     );
 
-    // `sign_out` removes the mirror cleanly.
+    // `sign_out` removes the mirror cleanly, and restarting while signed out MUST NOT resurrect it (`astra-34`).
     alice.engine.sign_out(&Node::shell()).await.unwrap();
     assert!(!mirror_path.exists());
+    alice.cfg.server_url = None;
+    world.restart(&mut alice).await;
+    assert!(
+        !mirror_path.exists(),
+        "sign_out must keep state_dir/server_url removed across daemon restarts"
+    );
     let _ = std::fs::remove_dir_all(&alice_dir);
 }
 
@@ -787,4 +807,489 @@ async fn connected_shims_reports_kernel_attested_staleness_and_restart_levels() 
     drop((r1, w1, r2, w2, r3, w3));
     let _ = (h1.await, h2.await, h3.await);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// (h) Dual-socket MCP shim (IPC #1 + IPC #2) deduplicates to a single `connected_shims` entry,
+/// UTF-8 BOM + mtime fallback on `install.json` work, and oversized `client_build.release` is
+/// rejected at handshake (`fable-12`, `fable-13`, `fable-14`, `astra-31`, `astra-56`, `carbon-09`).
+#[tokio::test]
+async fn dual_socket_shims_deduplicate_bom_receipt_works_and_oversized_build_rejected() {
+    let world = World::new();
+    let (alice, dir) = node_with_temp(&world, "Alice", "dedup-shims").await;
+
+    let state_dir = alice.paths_root.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    // Write a UTF-8 BOM receipt WITHOUT `installed_at_ms` so mtime fallback + BOM strip execute.
+    std::fs::write(
+        state_dir.join("install.json"),
+        "\u{feff}{\"version\":\"0.121\"}",
+    )
+    .unwrap();
+
+    alice.processes.insert(
+        ProcessInfo {
+            pid: Pid(5100),
+            parent: None,
+            started_at_ms: 1_000, // far older than current file mtime
+            name: "agentchat-mcp".into(),
+            exe: Some(PathBuf::from("/home/u/.local/bin/agentchat-mcp")),
+            cwd: None,
+            cmdline: vec!["agentchat-mcp".into()],
+        },
+        BTreeMap::new(),
+    );
+
+    let cookie = IpcCookie::generate(&SeededEntropy::new(91));
+    let server = IpcServer::new(alice.engine.clone(), cookie.clone());
+    let shutdown = CancellationToken::new();
+
+    // Open TWO concurrent connections from the same shim PID (IPC #1 + IPC #2).
+    let (mut r1, mut w1, h1) = connect_raw(&server, true, Some(Pid(5100)), shutdown.clone()).await;
+    let (mut r2, mut w2, h2) = connect_raw(&server, true, Some(Pid(5100)), shutdown.clone()).await;
+    for (r, w) in [(&mut r1, &mut w1), (&mut r2, &mut w2)] {
+        send_rpc(
+            w,
+            1,
+            "daemon.hello",
+            serde_json::to_value(HelloParams {
+                client: ClientKind::McpShim,
+                ipc_version: IPC_VERSION,
+                view_contract: None,
+                cookie: cookie.to_hex().to_string(),
+                popup_token: None,
+                tty: false,
+                shim: None,
+                client_build: Some(ClientBuildInfo {
+                    release: agentchat_brand::RELEASE_VERSION.to_string(),
+                    shim_epoch: agentchat_brand::SHIM_EPOCH,
+                    capabilities: vec!["daemon_guidance_v1".into()],
+                }),
+            })
+            .unwrap(),
+        )
+        .await;
+        let resp: JsonRpcResponse = serde_json::from_value(read_json(r).await).unwrap();
+        assert!(resp.error.is_none());
+    }
+
+    let status = alice.engine.status().await;
+    assert_eq!(
+        status.connected_shims.len(),
+        1,
+        "IPC #1 and IPC #2 for the same shim PID must deduplicate to 1 entry"
+    );
+    assert!(
+        status.connected_shims[0].stale,
+        "BOM receipt without installed_at_ms must fall back to file mtime and detect older shim PID"
+    );
+
+    // Oversized `client_build.release` (>64 bytes) is rejected at handshake (`astra-56`).
+    let (mut r3, mut w3, h3) = connect_raw(&server, true, Some(Pid(5101)), shutdown.clone()).await;
+    send_rpc(
+        &mut w3,
+        1,
+        "daemon.hello",
+        serde_json::to_value(HelloParams {
+            client: ClientKind::McpShim,
+            ipc_version: IPC_VERSION,
+            view_contract: None,
+            cookie: cookie.to_hex().to_string(),
+            popup_token: None,
+            tty: false,
+            shim: None,
+            client_build: Some(ClientBuildInfo {
+                release: "x".repeat(128),
+                shim_epoch: 1,
+                capabilities: vec![],
+            }),
+        })
+        .unwrap(),
+    )
+    .await;
+    let resp3: JsonRpcResponse = serde_json::from_value(read_json(&mut r3).await).unwrap();
+    assert_eq!(
+        resp3.error.expect("oversized release rejected").code,
+        -32602
+    );
+
+    shutdown.cancel();
+    drop((r1, w1, r2, w2, r3, w3));
+    let _ = (h1.await, h2.await, h3.await);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// (i) Reply completed BEFORE daemon restart is still returned to a reconnecting SEP-2663 `ask`
+/// Task calling `mcp.wait(ticket: Some(ticket))` instead of failing with `NotFound` (`astra-21`).
+#[tokio::test]
+async fn reply_completed_before_restart_survives_for_reconnecting_ask_waiter() {
+    let world = World::new();
+    let (alice, alice_dir) = node_with_temp(&world, "Alice", "reply-pre-alice").await;
+    let (mut bob, bob_dir) = node_with_temp(&world, "Bob", "reply-pre-bob").await;
+
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    prove_hook(&alice).await;
+
+    let asked = bob
+        .engine
+        .ask(&bob.me_mcp(), ask_params(&share.title, "Status check?", 0))
+        .await
+        .unwrap();
+    let ticket = asked.ticket.clone();
+
+    assert!(
+        eventually(2_000, || !alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .is_empty())
+        .await
+    );
+    let (inbox_res, _) = alice
+        .engine
+        .inbox_leased(&alice.me_mcp(), ConnId(1), &InboxParams::default())
+        .await;
+    alice
+        .engine
+        .reply(
+            &alice.me_mcp(),
+            ReplyParams {
+                ticket: inbox_res.items[0].ticket.clone(),
+                text: "All green before restart.".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Wait for Bob to receive and persist the reply BEFORE Bob's daemon restarts!
+    assert!(
+        eventually(2_000, || {
+            bob.engine
+                .ticket(&ticket)
+                .is_some_and(|t| t.state == TaskState::Completed)
+        })
+        .await
+    );
+
+    // Restart Bob's daemon AFTER completion!
+    world.restart(&mut bob).await;
+
+    // Parked SEP-2663 `ask` Task reconnects and calls `mcp.wait(ticket: Some(ticket))`.
+    let (wait_res, _) = bob
+        .engine
+        .wait(
+            &bob.me_mcp(),
+            ConnId(99),
+            Some(Pid(2000)),
+            WaitParams {
+                ticket: Some(ticket.clone()),
+                kind: ListenerKind::ToolResult,
+                max_wait_s: 2,
+                include_notes: false,
+            },
+        )
+        .await
+        .expect("reconnecting wait for reply completed before restart must not return NotFound");
+    match wait_res {
+        WaitResult::Ready {
+            ticket: Some(status),
+            ..
+        } => {
+            assert_eq!(status.ticket, ticket);
+            assert_eq!(status.state, TaskState::Completed);
+            assert_eq!(
+                status.reply_text.as_deref(),
+                Some("All green before restart.")
+            );
+        }
+        other => panic!("expected Ready with completed ticket, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&alice_dir);
+    let _ = std::fs::remove_dir_all(&bob_dir);
+}
+
+/// (j) During `daemon.shutdown` drain: new mutating RPCs fail BEFORE dispatch with
+/// `codes::DAEMON_RESTARTING` (-32050), parked `mcp.wait` receives `daemon.restarting` and
+/// unwinds, and `mcp.close_session` enforces strict selector keys (`astra-25`, `astra-44`).
+#[tokio::test]
+async fn restarting_drain_rejects_mutations_unwinds_parked_wait_and_close_rejects_typos() {
+    let world = World::new();
+    let (alice, alice_dir) = node_with_temp(&world, "Alice", "drain-alice").await;
+    let (bob, bob_dir) = node_with_temp(&world, "Bob", "drain-bob").await;
+    let _share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+
+    let daemon_shutdown = CancellationToken::new();
+    alice.engine.set_daemon_shutdown(daemon_shutdown.clone());
+    let cookie = IpcCookie::generate(&SeededEntropy::new(92));
+    let server = IpcServer::new(alice.engine.clone(), cookie.clone());
+
+    // Bind a real MCP shim connection for Alice.
+    alice
+        .endpoints
+        .pid_bindings
+        .lock()
+        .unwrap()
+        .insert(Pid(6001), alice.endpoint.clone());
+    let (mut mcp_r, mut mcp_w, mcp_h) =
+        connect_raw(&server, true, Some(Pid(6001)), daemon_shutdown.clone()).await;
+    send_rpc(
+        &mut mcp_w,
+        1,
+        "daemon.hello",
+        serde_json::to_value(HelloParams {
+            client: ClientKind::McpShim,
+            ipc_version: IPC_VERSION,
+            view_contract: None,
+            cookie: cookie.to_hex().to_string(),
+            popup_token: None,
+            tty: false,
+            shim: None,
+            client_build: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    let _ = read_json(&mut mcp_r).await;
+
+    // 1. Strict `mcp.close_session` boundary rejects unknown selector keys and blank peer (`astra-44`).
+    send_rpc(
+        &mut mcp_w,
+        2,
+        "mcp.close_session",
+        json!({ "target": "bob" }),
+    )
+    .await;
+    let bad_close: JsonRpcResponse = serde_json::from_value(read_json(&mut mcp_r).await).unwrap();
+    assert!(
+        bad_close.error.is_some(),
+        "typo'd close_session key must fail at raw IPC boundary: {bad_close:?}"
+    );
+    send_rpc(&mut mcp_w, 3, "mcp.close_session", json!({ "peer": "   " })).await;
+    let blank_close: JsonRpcResponse = serde_json::from_value(read_json(&mut mcp_r).await).unwrap();
+    assert!(blank_close.error.is_some());
+
+    // 2. Park an `mcp.wait` connection on a second MCP socket.
+    let (mut wait_r, mut wait_w, wait_h) =
+        connect_raw(&server, true, Some(Pid(6001)), daemon_shutdown.clone()).await;
+    send_rpc(
+        &mut wait_w,
+        1,
+        "daemon.hello",
+        serde_json::to_value(HelloParams {
+            client: ClientKind::McpShim,
+            ipc_version: IPC_VERSION,
+            view_contract: None,
+            cookie: cookie.to_hex().to_string(),
+            popup_token: None,
+            tty: false,
+            shim: None,
+            client_build: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    let _ = read_json(&mut wait_r).await;
+    send_rpc(
+        &mut wait_w,
+        2,
+        "mcp.wait",
+        serde_json::to_value(WaitParams {
+            ticket: None,
+            kind: ListenerKind::ToolResult,
+            max_wait_s: 30,
+            include_notes: false,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert!(
+        eventually(2_000, || alice.engine.prepare_restart().active_waits > 0).await,
+        "parked mcp.wait must register before shutdown"
+    );
+
+    // Trigger `daemon.shutdown` with a 400ms drain window.
+    let _ = alice.engine.request_daemon_shutdown(DaemonShutdownParams {
+        reason: Some("upgrade-drain".into()),
+        drain_ms: Some(400),
+    });
+
+    // Parked `mcp.wait` MUST receive `daemon.restarting` immediately (NOT wait for 30s or hard cancel).
+    let wait_notif = read_json(&mut wait_r).await;
+    assert_eq!(wait_notif["method"], "daemon.restarting");
+    assert_eq!(wait_notif["params"]["reason"], "upgrade-drain");
+
+    // On IPC #1, drain the `daemon.restarting` notification then attempt a mutating `mcp.inbox`:
+    // it MUST be rejected BEFORE dispatch with `DAEMON_RESTARTING` (-32050).
+    let idle_notif = read_json(&mut mcp_r).await;
+    assert_eq!(idle_notif["method"], "daemon.restarting");
+    send_rpc(&mut mcp_w, 4, "mcp.inbox", json!({})).await;
+    let rej: JsonRpcResponse = serde_json::from_value(read_json(&mut mcp_r).await).unwrap();
+    assert_eq!(
+        rej.error.expect("mutating RPC during drain must fail").code,
+        agentchat_engine::ipc::codes::DAEMON_RESTARTING
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), daemon_shutdown.cancelled())
+        .await
+        .expect("daemon shutdown cancels after drain");
+    drop((mcp_r, mcp_w, wait_r, wait_w));
+    let _ = (mcp_h.await, wait_h.await);
+    let _ = std::fs::remove_dir_all(&alice_dir);
+    let _ = std::fs::remove_dir_all(&bob_dir);
+}
+
+/// (k) One-time `Required` shim-restart `DaemonNotice` + corrupted recovery state surfaced in
+/// `doctor()` (`fable-14`, `astra-32`, `astra-55`).
+#[tokio::test]
+async fn required_restart_notice_is_once_per_boot_and_corrupt_recovery_surfaces_in_doctor() {
+    let world = World::new();
+    let (mut alice, dir) = node_with_temp(&world, "Alice", "notice-doctor").await;
+
+    // Enqueue twice for the same endpoint in the same boot -> exactly 1 static DaemonNotice.
+    alice
+        .engine
+        .maybe_enqueue_required_restart_notice(&alice.endpoint)
+        .await;
+    alice
+        .engine
+        .maybe_enqueue_required_restart_notice(&alice.endpoint)
+        .await;
+    let (inbox, _) = alice
+        .engine
+        .inbox_leased(&alice.me_mcp(), ConnId(10), &InboxParams::default())
+        .await;
+    assert_eq!(inbox.items.len(), 1);
+    assert_eq!(
+        inbox.items[0].item_kind,
+        Some(agentchat_policy::InboxItemKind::DaemonNotice)
+    );
+    assert_eq!(
+        inbox.items[0].framed_text,
+        agentchat_policy::guidance::REQUIRED_SHIM_RESTART_NOTICE
+    );
+
+    // Corrupt persisted encrypted inbox blob and restart -> `doctor()` reports degraded recovery (`astra-55`).
+    alice
+        .secrets
+        .put(
+            "agentchat/pending-inbox-entries",
+            b"corrupted-not-valid-aead-ciphertext-at-all",
+        )
+        .await
+        .unwrap();
+    world.restart(&mut alice).await;
+    let doc = alice.engine.doctor().await;
+    assert!(
+        !doc.ok
+            && doc
+                .problems
+                .iter()
+                .any(|p| p.contains("agentchat/pending-inbox-entries")),
+        "corrupted encrypted recovery secret must be reported in doctor(): {doc:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// (l) Two queued live questions survive a daemon restart (`live_deliveries` restored) so after Q1
+/// is answered and its turn releases, Q2 is still queued and replyable (`fable-19`, `astra-23`),
+/// and an already-terminal SQLite task row drops stale persisted live inbox entries (`astra-22`).
+#[tokio::test]
+async fn two_queued_live_questions_survive_restart_and_terminal_live_entry_is_dropped() {
+    let world = World::new();
+    let (mut alice, alice_dir) = node_with_temp(&world, "Alice", "two-live-alice").await;
+    let (bob, bob_dir) = node_with_temp(&world, "Bob", "two-live-bob").await;
+
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    prove_hook(&alice).await;
+
+    // Bob sends TWO live questions before Alice reads inbox.
+    let q1 = bob
+        .engine
+        .ask(&bob.me_mcp(), ask_params(&share.title, "Question one?", 0))
+        .await
+        .unwrap();
+    let q2 = bob
+        .engine
+        .ask(&bob.me_mcp(), ask_params(&share.title, "Question two?", 0))
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || {
+            alice.engine.queued_live_tickets(&alice.endpoint).len() == 2
+        })
+        .await
+    );
+
+    // Restart Alice BEFORE reading either question.
+    world.restart(&mut alice).await;
+    assert_eq!(alice.engine.queued_live_tickets(&alice.endpoint).len(), 2);
+
+    // Read, ack, & reply to Q1 on restarted daemon.
+    let (inbox1, delivery1) = alice
+        .engine
+        .inbox_leased(&alice.me_mcp(), ConnId(1), &InboxParams::default())
+        .await;
+    assert_eq!(inbox1.items.len(), 1);
+    if let Some(delivery) = delivery1 {
+        alice
+            .engine
+            .ack(&alice.me_mcp(), ConnId(1), &AckParams { delivery })
+            .await
+            .unwrap();
+    }
+    let tk1 = inbox1.items[0].ticket.clone();
+    alice
+        .engine
+        .reply(
+            &alice.me_mcp(),
+            ReplyParams {
+                ticket: tk1.clone(),
+                text: "Answer one.".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    // Simulate turn Stop hook releasing Q1's cooling turn so `ring_next_live` fires for Q2!
+    let hook_caller = Caller {
+        kind: ClientKind::Hook,
+        tty: false,
+        endpoint: Some(alice.endpoint.clone()),
+        capabilities: BTreeSet::new(),
+    };
+    alice
+        .engine
+        .hook_event_from_peer(
+            &hook_caller,
+            Some(Pid(9_001)),
+            &HookEventParams {
+                harness: "claude".into(),
+                event: "Stop".into(),
+                payload: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Now mark Q2 terminal in SQLite BEFORE a second restart (simulating crash between SQLite
+    // commit and encrypted inbox persist) -> on restart, `load_inbox` MUST drop Q2 fail-closed (`astra-22`).
+    let remaining_q2 = alice.engine.queued_live_tickets(&alice.endpoint);
+    assert_eq!(remaining_q2.len(), 1);
+    let tk2 = remaining_q2[0].clone();
+    assert_ne!(tk1, tk2);
+    let _ = (q1, q2);
+    use agentchat_ports::Store as _;
+    alice
+        .store
+        .task_set(&tk2, TaskState::Completed, None, Some("already answered"))
+        .await
+        .unwrap();
+    world.restart(&mut alice).await;
+    assert!(
+        alice.engine.queued_live_tickets(&alice.endpoint).is_empty(),
+        "already-terminal SQLite task row must prevent stale live inbox resurrection on restart"
+    );
+
+    let _ = std::fs::remove_dir_all(&alice_dir);
+    let _ = std::fs::remove_dir_all(&bob_dir);
 }

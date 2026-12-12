@@ -781,8 +781,32 @@ pub(crate) fn extract_zip_safe(
         let data_end = data_start
             .checked_add(comp_size)
             .ok_or_else(|| CliError::Io("ZIP entry data overflow".into()))?;
-        if data_end > zip.len() {
+        if data_end > cd_offset || data_end > zip.len() {
             return Err(CliError::Io("ZIP entry data out of bounds".into()));
+        }
+        // When GP flag bit 3 (data descriptor) is set, parse and strictly verify the trailing
+        // data descriptor immediately following the compressed payload (`astra-18`).
+        if has_data_descriptor {
+            let has_sig = zip
+                .get(data_end..data_end + 4)
+                .is_some_and(|sig| sig == [0x50, 0x4b, 0x07, 0x08]);
+            let dd_fields_start = if has_sig { data_end + 4 } else { data_end };
+            let dd_end = dd_fields_start
+                .checked_add(12)
+                .ok_or_else(|| CliError::Io("ZIP data descriptor overflow".into()))?;
+            if dd_end > cd_offset || dd_end > zip.len() {
+                return Err(CliError::Io(format!(
+                    "ZIP entry `{entry_path}` has truncated or missing data descriptor"
+                )));
+            }
+            let dd_crc = read_u32_le(zip, dd_fields_start)?;
+            let dd_comp = read_u32_le(zip, dd_fields_start + 4)?;
+            let dd_uncomp = read_u32_le(zip, dd_fields_start + 8)?;
+            if dd_crc != expected_crc || dd_comp != comp_size_u32 || dd_uncomp != uncomp_size_u32 {
+                return Err(CliError::Io(format!(
+                    "ZIP data descriptor mismatch against central directory for `{entry_path}`"
+                )));
+            }
         }
         let raw_data = &zip[data_start..data_end];
         let remaining = max_total_bytes - total_extracted;

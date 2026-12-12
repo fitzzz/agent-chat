@@ -97,19 +97,22 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let version_path = manifest_dir.join("../../apps/installer/version.txt");
     println!("cargo::rerun-if-changed={}", version_path.display());
-    let release_version = fs::read_to_string(&version_path)?.trim().to_string();
-    if release_version.is_empty()
-        || !release_version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-    {
+    let raw_version = fs::read_to_string(&version_path)?;
+    // Enforce exact single-line `0.NNN` release version grammar (optional single trailing newline).
+    let normalized = raw_version.strip_suffix('\n').unwrap_or(&raw_version);
+    let normalized = normalized.strip_suffix('\r').unwrap_or(normalized);
+    let is_valid_release = normalized
+        .strip_prefix("0.")
+        .is_some_and(|minor| minor.len() == 3 && minor.bytes().all(|b| b.is_ascii_digit()));
+    if !is_valid_release {
         return Err(format!(
-            "invalid release version {:?} in {}",
-            release_version,
+            "invalid release version {:?} in {} (expected single-line 0.NNN)",
+            raw_version,
             version_path.display()
         )
         .into());
     }
+    let release_version = normalized.to_string();
 
     let raw = fs::read_to_string(&brand_path)?;
     let cfg: BrandConfig = toml::from_str(&raw)?;

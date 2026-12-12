@@ -609,6 +609,11 @@ pub struct State {
     pub local_task_bridges: BTreeMap<TaskId, LocalTaskBridge>,
     /// Live connected MCP shim connections keyed by `ConnId` (kernel-attested staleness).
     pub connected_shims: BTreeMap<ConnId, ConnectedShimRecord>,
+    /// Endpoints that have already received the one-time `Required` shim-restart `DaemonNotice`
+    /// during this daemon boot (`fable-14`, `astra-32`).
+    pub required_restart_notified: BTreeSet<EndpointId>,
+    /// SecretStore recovery keys that failed to load/decrypt on startup (`astra-55`; surfaced in `doctor`).
+    pub degraded_recovery_keys: BTreeSet<String>,
 }
 
 /// Shared engine internals (all ports are injected; zero concrete adapters, Law L4).
@@ -1044,21 +1049,35 @@ impl Engine {
 
     fn installed_at_ms_from_receipt(&self) -> Option<u64> {
         let receipt_path = self.inner.platform.paths.state_dir().join("install.json");
-        let raw = std::fs::read_to_string(receipt_path).ok()?;
-        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        val.get("installed_at_ms")
-            .and_then(serde_json::Value::as_u64)
+        let raw = std::fs::read_to_string(&receipt_path).ok()?;
+        let trimmed = raw.trim_start_matches('\u{feff}');
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && let Some(ms) = val
+                .get("installed_at_ms")
+                .and_then(serde_json::Value::as_u64)
+            && ms > 0
+        {
+            return Some(ms);
+        }
+        // Fallback for older receipts written before `installed_at_ms` existed (`fable-13`).
+        let mtime = std::fs::metadata(&receipt_path).ok()?.modified().ok()?;
+        let ms = u64::try_from(
+            mtime
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis(),
+        )
+        .ok()?;
+        (ms > 0).then_some(ms)
     }
 
-    /// Classifies whether a connected shim is stale and what restart level applies (Invariant U7).
-    #[must_use]
-    pub fn shim_restart_classification(
+    fn shim_restart_classification_with_install_ms(
         &self,
         client_build: Option<&ClientBuildInfo>,
         started_at_ms: Option<u64>,
         exe_path: Option<&str>,
+        installed_at_ms: Option<u64>,
     ) -> (bool, ShimRestartLevel, Option<String>) {
-        let installed_at_ms = self.installed_at_ms_from_receipt();
         let release_differs = client_build.is_some_and(|b| {
             !b.release.is_empty() && b.release != agentchat_brand::RELEASE_VERSION
         });
@@ -1096,6 +1115,63 @@ impl Engine {
             (ShimRestartLevel::None, None)
         };
         (stale, level, reason)
+    }
+
+    /// Classifies whether a connected shim is stale and what restart level applies (Invariant U7).
+    #[must_use]
+    pub fn shim_restart_classification(
+        &self,
+        client_build: Option<&ClientBuildInfo>,
+        started_at_ms: Option<u64>,
+        exe_path: Option<&str>,
+    ) -> (bool, ShimRestartLevel, Option<String>) {
+        let installed_at_ms = self.installed_at_ms_from_receipt();
+        self.shim_restart_classification_with_install_ms(
+            client_build,
+            started_at_ms,
+            exe_path,
+            installed_at_ms,
+        )
+    }
+
+    /// Enqueues at most one calm static Ring-0 `DaemonNotice` per `(endpoint, boot_id)` when a
+    /// connected MCP shim falls below `MIN_REQUIRED_SHIM_EPOCH` (`fable-14`, `astra-32`).
+    pub async fn maybe_enqueue_required_restart_notice(&self, ep: &EndpointId) {
+        let should_enqueue = self.state().required_restart_notified.insert(ep.clone());
+        if !should_enqueue {
+            return;
+        }
+        let notice_ticket = self.inner.ids.task();
+        let notice_thread = self.inner.ids.thread();
+        let entry = InboxEntry {
+            endpoint: Some(ep.clone()),
+            item: InboxItem {
+                ticket: notice_ticket,
+                thread: notice_thread,
+                from_display: self.inner.cfg.brand.product_name.to_string(),
+                intent: Intent::Inform,
+                framed_text: agentchat_policy::guidance::REQUIRED_SHIM_RESTART_NOTICE.to_string(),
+                received_at: self.now(),
+                turns_remaining: None,
+                source: PeerOrigin::OwnComputer,
+                from_device: None,
+                item_kind: Some(InboxItemKind::DaemonNotice),
+            },
+            is_note: false,
+            lease: None,
+            nudged: false,
+            last_ring_floor: false,
+            peer: None,
+            live_capability: None,
+            session_closed_title: None,
+            origin_evidence: None,
+            peer_route_grant: None,
+            session: None,
+            seq: 0,
+        };
+        self.state().inbox.push(entry);
+        self.persist_inbox().await;
+        self.bump();
     }
 
     /// Builds `DaemonBuildInfo` returned in `HelloResult.daemon_build`.
@@ -1211,26 +1287,42 @@ impl Engine {
         }
         let path = self.inner.platform.paths.state_dir().join(SERVER_URL_FILE);
         let content = format!("{trimmed}\n");
-        if let Some(writer) = &self.inner.cfg.write_private_file {
-            if let Err(err) = writer(&path, content.as_bytes()) {
-                tracing::warn!(target: "agentchat::setup", %err, "could not write state_dir/server_url mirror");
-            }
+        let write_result = if let Some(writer) = &self.inner.cfg.write_private_file {
+            writer(&path, content.as_bytes())
         } else {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            if let Some(parent) = path.parent()
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                tracing::warn!(target: "agentchat::setup", %err, "could not create state_dir for server_url mirror");
             }
-            let _ = std::fs::write(&path, content.as_bytes());
+            std::fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())
+        };
+        if let Err(err) = write_result {
+            tracing::warn!(target: "agentchat::setup", %err, "could not write state_dir/server_url mirror; removing stale mirror if present");
+            let _ = std::fs::remove_file(&path);
         }
     }
 
     /// Removes `<state_dir>/server_url` on `setup.sign_out`.
     pub(crate) fn remove_server_url_mirror(&self) {
         let path = self.inner.platform.paths.state_dir().join(SERVER_URL_FILE);
-        let _ = std::fs::remove_file(path);
+        if let Err(err) = std::fs::remove_file(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(target: "agentchat::setup", %err, "could not remove state_dir/server_url mirror");
+        }
     }
 
     /// `daemon.status` payload.
     pub async fn status(&self) -> DaemonStatusResult {
+        const MAX_REPORTED_SHIMS: usize = 64;
+        fn restart_rank(level: ShimRestartLevel) -> u8 {
+            match level {
+                ShimRestartLevel::None => 0,
+                ShimRestartLevel::Recommended => 1,
+                ShimRestartLevel::Required => 2,
+            }
+        }
         let sessions = self
             .inner
             .store
@@ -1251,26 +1343,57 @@ impl Engine {
                 u32::try_from(st.holds.len().saturating_add(st.action_holds.len()))
                     .unwrap_or(u32::MAX),
                 st.paused,
-                st.connected_shims.values().cloned().collect::<Vec<_>>(),
+                st.connected_shims
+                    .iter()
+                    .map(|(id, rec)| (*id, rec.clone()))
+                    .collect::<Vec<_>>(),
             )
         };
-        let connected_shims = shim_records
-            .into_iter()
-            .map(|rec| {
-                let (stale, restart_level, _) = self.shim_restart_classification(
-                    rec.client_build.as_ref(),
-                    rec.started_at_ms,
-                    rec.exe_path.as_deref(),
-                );
-                ConnectedShimSummary {
+        // Read `install.json` at most once per status call (`astra-31`), and deduplicate dual
+        // IPC #1 + IPC #2 sockets belonging to the same shim process/session (`fable-14`, `carbon-09`).
+        type ShimDedupKey = (Option<u32>, Option<String>, Option<u64>);
+        let installed_at_ms = self.installed_at_ms_from_receipt();
+        let mut deduped: BTreeMap<ShimDedupKey, ConnectedShimSummary> = BTreeMap::new();
+        for (conn_id, rec) in shim_records {
+            let (stale, restart_level, _) = self.shim_restart_classification_with_install_ms(
+                rec.client_build.as_ref(),
+                rec.started_at_ms,
+                rec.exe_path.as_deref(),
+                installed_at_ms,
+            );
+            let key = match (rec.peer_pid, rec.endpoint.as_ref()) {
+                (Some(pid), ep) => (Some(pid.0), ep.map(|e| e.0.clone()), None),
+                (None, Some(ep)) => (None, Some(ep.0.clone()), None),
+                (None, None) => (None, None, Some(conn_id.0)),
+            };
+            let release = rec.client_build.as_ref().map(|b| b.release.clone());
+            let shim_epoch = rec.client_build.as_ref().map_or(0, |b| b.shim_epoch);
+            deduped
+                .entry(key)
+                .and_modify(|existing| {
+                    if existing.harness.is_none() {
+                        existing.harness = rec.harness.clone();
+                    }
+                    if existing.release.is_none() {
+                        existing.release = release.clone();
+                    }
+                    if existing.shim_epoch == 0 && shim_epoch > 0 {
+                        existing.shim_epoch = shim_epoch;
+                    }
+                    existing.stale |= stale;
+                    if restart_rank(restart_level) > restart_rank(existing.restart_level) {
+                        existing.restart_level = restart_level;
+                    }
+                })
+                .or_insert_with(|| ConnectedShimSummary {
                     harness: rec.harness,
-                    release: rec.client_build.as_ref().map(|b| b.release.clone()),
-                    shim_epoch: rec.client_build.as_ref().map_or(0, |b| b.shim_epoch),
+                    release,
+                    shim_epoch,
                     stale,
                     restart_level,
-                }
-            })
-            .collect();
+                });
+        }
+        let connected_shims = deduped.into_values().take(MAX_REPORTED_SHIMS).collect();
         DaemonStatusResult {
             running: !self.inner.shutdown.is_cancelled(),
             connected,
@@ -1712,13 +1835,40 @@ impl Engine {
         key: &str,
         aad: &[u8],
     ) -> Option<T> {
-        let raw = self.inner.platform.secrets.get(key).await.ok()??;
+        let raw = match self.inner.platform.secrets.get(key).await {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return None,
+            Err(err) => {
+                tracing::error!(target: "agentchat::recovery", key, %err, "secret store read failed during recovery");
+                self.state().degraded_recovery_keys.insert(key.to_string());
+                return None;
+            }
+        };
         if raw.len() <= 24 {
+            tracing::error!(target: "agentchat::recovery", key, len = raw.len(), "encrypted recovery blob is truncated");
+            self.state().degraded_recovery_keys.insert(key.to_string());
             return None;
         }
-        let nonce: [u8; 24] = raw[..24].try_into().ok()?;
-        let pt = open_at_rest(&self.inner.identity.view_key, aad, &raw[24..], &nonce).ok()?;
-        serde_json::from_slice(&pt).ok()
+        let Ok(nonce) = <[u8; 24]>::try_from(&raw[..24]) else {
+            self.state().degraded_recovery_keys.insert(key.to_string());
+            return None;
+        };
+        let pt = match open_at_rest(&self.inner.identity.view_key, aad, &raw[24..], &nonce) {
+            Ok(pt) => pt,
+            Err(err) => {
+                tracing::error!(target: "agentchat::recovery", key, %err, "encrypted recovery blob failed AEAD verification");
+                self.state().degraded_recovery_keys.insert(key.to_string());
+                return None;
+            }
+        };
+        match serde_json::from_slice(&pt) {
+            Ok(val) => Some(val),
+            Err(err) => {
+                tracing::error!(target: "agentchat::recovery", key, %err, "encrypted recovery blob failed JSON decode");
+                self.state().degraded_recovery_keys.insert(key.to_string());
+                None
+            }
+        }
     }
 
     pub(crate) async fn persist_leases(&self) {
@@ -1945,6 +2095,7 @@ impl Engine {
             return;
         };
         let revoked_received = self.state().revoked_received.clone();
+        let cutoff = self.now().saturating_sub_secs(TERMINAL_TICKET_RETENTION_S);
         let mut pruned = false;
         for (task, rec) in loaded {
             if revoked_received.contains(&rec.grant) {
@@ -1964,9 +2115,14 @@ impl Engine {
                 {
                     (s, r, txt)
                 }
-                Some(_) => {
-                    pruned = true;
-                    continue;
+                Some((s, r, txt)) => {
+                    // Retain recently-terminal outbound tickets across restart so parked SEP-2663
+                    // `ask` Tasks reconnecting after completion receive the result instead of NotFound (`astra-21`).
+                    if rec.created_at < cutoff {
+                        pruned = true;
+                        continue;
+                    }
+                    (s, r, txt)
                 }
                 None => (TaskState::Submitted, None, None),
             };
@@ -2232,53 +2388,195 @@ impl Engine {
                 st.tickets.remove(&tk);
             }
         }
+        let retained_tickets: BTreeSet<TaskId> = st.tickets.keys().cloned().collect();
+        st.outbound_tickets
+            .retain(|tk, _| retained_tickets.contains(tk));
     }
 
     pub(crate) async fn load_inbox(&self) {
-        let _guard = self.inner.secrets_lock.lock().await;
-        let Some(loaded) = self
-            .get_encrypted_secret::<Vec<InboxEntry>>(
+        let loaded = {
+            let _guard = self.inner.secrets_lock.lock().await;
+            self.get_encrypted_secret::<Vec<InboxEntry>>(
                 PENDING_INBOX_ENTRIES_KEY,
                 b"agentchat/v1/pending-inbox-entries",
             )
             .await
-        else {
+        };
+        let Some(loaded) = loaded else {
             return;
         };
-        let mut rebuilt_inbound: Vec<Ticket> = Vec::new();
-        for entry in &loaded {
+        let now = self.now();
+        let stored_inbound = self.state().inbound_tickets.clone();
+        let mut rebuilt_tickets: Vec<Ticket> = Vec::new();
+        let mut kept_entries: Vec<InboxEntry> = Vec::with_capacity(loaded.len());
+        let mut pruned_stale = false;
+        for mut entry in loaded {
+            entry.lease = None;
+            if entry.item.item_kind == Some(InboxItemKind::Reply) {
+                // Hydrate terminal outbound ticket from unread Reply so parked SEP-2663 `ask`
+                // Tasks reconnecting after completion-before-restart recover the reply (`astra-21`).
+                if let (Some(peer), Some(grant)) =
+                    (entry.peer.clone(), entry.peer_route_grant.clone())
+                {
+                    let (state, reason, reply_text) =
+                        match self.inner.store.task_get(&entry.item.ticket).await {
+                            Ok(Some((s, r, txt))) => {
+                                let s = if matches!(
+                                    s,
+                                    TaskState::Submitted
+                                        | TaskState::Working
+                                        | TaskState::InputRequired
+                                        | TaskState::AuthRequired
+                                ) {
+                                    TaskState::Completed
+                                } else {
+                                    s
+                                };
+                                (s, r, txt.or_else(|| Some(entry.item.framed_text.clone())))
+                            }
+                            _ => (
+                                TaskState::Completed,
+                                None,
+                                Some(entry.item.framed_text.clone()),
+                            ),
+                        };
+                    rebuilt_tickets.push(Ticket {
+                        task: entry.item.ticket.clone(),
+                        thread: entry.item.thread.clone(),
+                        direction: Direction::Outbound,
+                        peer,
+                        grant,
+                        session: entry.session.clone(),
+                        endpoint: entry.endpoint.clone(),
+                        intent: Intent::Ask,
+                        state,
+                        reason,
+                        reply_text,
+                        provenance: None,
+                        reply_source: entry.item.source,
+                        reply_from: Some(entry.item.from_display.clone()),
+                        origin_evidence: entry.origin_evidence.clone(),
+                        seq: entry.seq,
+                        created_at: entry.item.received_at,
+                        waiting: 0,
+                        content_waiters: 0,
+                        live_approved: false,
+                    });
+                }
+                kept_entries.push(entry);
+                continue;
+            }
             let is_inbound_request = entry.live_capability.is_some()
                 || entry.item.item_kind == Some(InboxItemKind::Request);
             if !is_inbound_request {
+                kept_entries.push(entry);
                 continue;
             }
+            // Fail-closed validation for persisted live / inbound request entries (`astra-22`):
+            // require verified peer/grant, non-error SQLite state that is still open, and an
+            // active (non-revoked, non-expired) grant + unstopped session before admitting into
+            // `st.inbox` or `st.tickets`.
             let (Some(peer), Some(grant)) = (entry.peer.clone(), entry.peer_route_grant.clone())
             else {
+                pruned_stale = true;
                 continue;
             };
-            let stored = self
-                .inner
-                .store
-                .task_get(&entry.item.ticket)
-                .await
-                .ok()
-                .flatten();
-            let (state, reason) = match stored {
-                Some((s, r, _)) => (s, r),
-                None => (TaskState::Submitted, None),
+            let task_row = match self.inner.store.task_get(&entry.item.ticket).await {
+                Ok(row) => row,
+                Err(err) => {
+                    tracing::error!(
+                        target: "agentchat::recovery",
+                        ticket = %entry.item.ticket,
+                        %err,
+                        "withholding persisted inbound inbox entry because task_get failed"
+                    );
+                    self.state()
+                        .degraded_recovery_keys
+                        .insert(PENDING_INBOX_ENTRIES_KEY.to_string());
+                    continue;
+                }
             };
-            let session = match entry.session.clone() {
-                Some(s) => Some(s),
-                None => self
-                    .inner
-                    .store
-                    .grant(&grant)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|g| g.session),
+            let (state, reason) = match task_row {
+                Some((s, r, _))
+                    if matches!(
+                        s,
+                        TaskState::Submitted
+                            | TaskState::Working
+                            | TaskState::InputRequired
+                            | TaskState::AuthRequired
+                            | TaskState::DeliveryUncertain
+                    ) =>
+                {
+                    (s, r)
+                }
+                Some(_) => {
+                    // Already terminal before restart — drop stale unread request copy.
+                    pruned_stale = true;
+                    continue;
+                }
+                None => {
+                    // If `live_capability` is set, require a corroborating persisted inbound ticket
+                    // rather than fabricating `Submitted` + `live_approved = true` out of thin air.
+                    if entry.live_capability.is_some()
+                        && !stored_inbound.contains_key(&entry.item.ticket)
+                    {
+                        tracing::warn!(
+                            target: "agentchat::recovery",
+                            ticket = %entry.item.ticket,
+                            "quarantining live inbox entry missing both SQLite task row and inbound_tickets record"
+                        );
+                        pruned_stale = true;
+                        continue;
+                    }
+                    (TaskState::Submitted, None)
+                }
             };
-            let ticket = Ticket {
+            let grant_row = match self.inner.store.grant(&grant).await {
+                Ok(Some(g)) if !g.revoked && g.expires_at.is_none_or(|e| e > now) => g,
+                Ok(_) => {
+                    pruned_stale = true;
+                    continue;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        target: "agentchat::recovery",
+                        ticket = %entry.item.ticket,
+                        %err,
+                        "withholding persisted inbound inbox entry because grant lookup failed"
+                    );
+                    self.state()
+                        .degraded_recovery_keys
+                        .insert(PENDING_INBOX_ENTRIES_KEY.to_string());
+                    continue;
+                }
+            };
+            let session = entry.session.clone().or(Some(grant_row.session.clone()));
+            if let Some(ref sid) = session {
+                match self.inner.store.get_shared_session(sid).await {
+                    Ok(Some(s)) if !s.stopped => {}
+                    Ok(_) => {
+                        pruned_stale = true;
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            target: "agentchat::recovery",
+                            ticket = %entry.item.ticket,
+                            %err,
+                            "withholding persisted inbound inbox entry because session lookup failed"
+                        );
+                        self.state()
+                            .degraded_recovery_keys
+                            .insert(PENDING_INBOX_ENTRIES_KEY.to_string());
+                        continue;
+                    }
+                }
+            }
+            let live_approved = entry.live_capability.is_some()
+                || stored_inbound
+                    .get(&entry.item.ticket)
+                    .is_some_and(|r| r.live_approved);
+            rebuilt_tickets.push(Ticket {
                 task: entry.item.ticket.clone(),
                 thread: entry.item.thread.clone(),
                 direction: Direction::Inbound,
@@ -2298,19 +2596,41 @@ impl Engine {
                 created_at: entry.item.received_at,
                 waiting: 0,
                 content_waiters: 0,
-                live_approved: true,
-            };
-            if ticket.is_open() {
-                rebuilt_inbound.push(ticket);
+                live_approved,
+            });
+            kept_entries.push(entry);
+        }
+        {
+            let mut st = self.state();
+            for ticket in rebuilt_tickets {
+                match st.tickets.entry(ticket.task.clone()) {
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        v.insert(ticket);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut o) => {
+                        if ticket.direction == Direction::Outbound
+                            && ticket.reply_text.is_some()
+                            && o.get().reply_text.is_none()
+                        {
+                            let existing = o.get_mut();
+                            existing.state = ticket.state;
+                            existing.reason = ticket.reason;
+                            existing.reply_text = ticket.reply_text;
+                            existing.reply_source = ticket.reply_source;
+                            existing.reply_from = ticket.reply_from;
+                            if existing.origin_evidence.is_none() {
+                                existing.origin_evidence = ticket.origin_evidence;
+                            }
+                        }
+                    }
+                }
+            }
+            for entry in kept_entries {
+                st.inbox.push(entry);
             }
         }
-        let mut st = self.state();
-        for ticket in rebuilt_inbound {
-            st.tickets.entry(ticket.task.clone()).or_insert(ticket);
-        }
-        for mut entry in loaded {
-            entry.lease = None;
-            st.inbox.push(entry);
+        if pruned_stale {
+            self.persist_inbox().await;
         }
     }
 

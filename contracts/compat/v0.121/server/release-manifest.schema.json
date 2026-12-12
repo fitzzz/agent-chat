@@ -1,0 +1,122 @@
+{
+  "$defs": {
+    "ReleaseSignature": {
+      "description": "Detached signature entry inside `release.json` (ICR SELF-UPDATE-001).",
+      "properties": {
+        "key_id": {
+          "type": "string"
+        },
+        "signature_b64": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key_id",
+        "signature_b64"
+      ],
+      "type": "object"
+    },
+    "ReleaseTargetRecord": {
+      "description": "Per-target archive entry inside `release.json` (ICR SELF-UPDATE-001).",
+      "properties": {
+        "archive": {
+          "type": "string"
+        },
+        "binaries": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "size": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "archive",
+        "sha256"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Static release manifest (`<releases>/release.json`) published alongside archives and\n`SHA256SUMS` (ICR SELF-UPDATE-001).",
+  "properties": {
+    "manifest_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "min_recommended_shim_epoch": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "min_required_shim_epoch": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "min_updatable_from": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "published_at": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sequence": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "shim_epoch": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "signatures": {
+      "items": {
+        "$ref": "#/$defs/ReleaseSignature"
+      },
+      "type": "array"
+    },
+    "targets": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ReleaseTargetRecord"
+      },
+      "type": "object"
+    },
+    "version": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "manifest_version",
+    "version"
+  ],
+  "title": "ReleaseManifest",
+  "type": "object"
+}

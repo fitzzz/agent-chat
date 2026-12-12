@@ -72,7 +72,7 @@ Under [self-update.md](self-update.md) (`U2`, `U7`), `agentchat update` NEVER ki
 | **Zed (`zed` / `zeditor`)** | Restart the `agent-chat` context server in Zed's Assistant panel or restart Zed. | `unverified` (not installed on host) |
 | **Gemini CLI (`gemini`)** | Restart the `gemini` CLI session (or run `/mcp refresh` if supported by the installed release). | `unverified` (live reload not exercised) |
 
-Post-update drift checks in `agentchat update` run read-only `clients list --json` + `clients plan --json` (preserving opt-in `--claude-channel` whenever already configured) and mutate harness configs ONLY when `--apply-clients` is explicitly passed, piping `clients plan --json` byte-for-byte into `clients apply --plan-stdin --yes --json` (`U11`).
+Post-update drift checks in `agentchat update` run read-only `clients list --json` + `clients plan --json` (preserving opt-in `--claude-channel` whenever already configured) and mutate harness configs ONLY when `--apply-clients` is explicitly passed, piping `clients plan --json` byte-for-byte into `clients apply --plan-stdin --yes --json` (`U11`). Both `agentchat update` and `agentchat doctor` print the per-harness reload hint above whenever stale/outdated connected shims are detected. Any future value-bearing `agentchat-mcp` CLI flag written into harness configs MUST use `--flag=value` syntax so rolling back to an older `agentchat-mcp` binary warns and ignores the unknown flag without misparsing adjacent arguments (`U11`).
 
 ## 3. Safe Config Parsing & Mutation Rules (Mandatory Invariants)
 

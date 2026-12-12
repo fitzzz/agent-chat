@@ -491,6 +491,7 @@ impl Engine {
         let (
             closed_tickets,
             removed_outbound,
+            removed_live_deliveries,
             inbox_changed,
             stale_holds,
             lease_removed,
@@ -499,6 +500,7 @@ impl Engine {
             let mut st = self.state();
             let mut closed_tickets = Vec::new();
             let mut removed_outbound = false;
+            let mut removed_live_deliveries = false;
             for (tk, ticket) in &mut st.tickets {
                 if ticket.grant == *grant
                     && peer.is_none_or(|p| ticket.peer == *p)
@@ -513,7 +515,9 @@ impl Engine {
                 if st.outbound_tickets.remove(tk).is_some() {
                     removed_outbound = true;
                 }
-                st.live_deliveries.remove(tk);
+                if st.live_deliveries.remove(tk).is_some() {
+                    removed_live_deliveries = true;
+                }
             }
             let before_inbox = st.inbox.len();
             // Remove ALL pending Request inbox entries for closed tickets or this grant
@@ -568,6 +572,7 @@ impl Engine {
             (
                 closed_tickets,
                 removed_outbound,
+                removed_live_deliveries,
                 inbox_changed,
                 stale_holds,
                 lease_removed,
@@ -576,6 +581,9 @@ impl Engine {
         };
         if removed_outbound {
             self.persist_outbound_tickets().await;
+        }
+        if removed_live_deliveries {
+            self.persist_live_deliveries().await;
         }
         if inbox_changed {
             self.persist_inbox().await;

@@ -309,6 +309,9 @@ async fn piped_install_script_validates_archives_and_runs_isolated(app: Applicat
                 .env("HOME", home)
                 .env("XDG_CONFIG_HOME", home.join(".config"))
                 .env("XDG_DATA_HOME", home.join(".local/share"))
+                .env("XDG_STATE_HOME", home.join(".local/state"))
+                .env("XDG_CACHE_HOME", home.join(".cache"))
+                .env("XDG_RUNTIME_DIR", home.join(".runtime"))
                 .env(
                     "PATH",
                     format!(

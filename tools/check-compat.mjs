@@ -4,26 +4,44 @@
 //   node tools/check-compat.mjs             # run all compatibility checks against repo
 //   node tools/check-compat.mjs --self-test # run synthetic breaking-change self-tests
 // Standard-library Node only (zero external dependencies). Wired into `mise run compat:check` / `verify`.
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const BASELINE_DIR = 'contracts/compat/v0.117/ipc';
-const CURRENT_DIR = 'contracts/ipc';
+const COMPAT_ROOT = 'contracts/compat';
+const REQUIRED_BASELINES = ['v0.117', 'v0.121'];
 const VERSION_FILE = 'apps/installer/version.txt';
 const IPC_CONTRACT_LIB = 'crates/ipc-contract/src/lib.rs';
 const PROTOCOL_LIB = 'crates/protocol/src/lib.rs';
+const BRAND_LIB = 'crates/brand/src/lib.rs';
 const NO_DENY_UNKNOWN_DIRS = ['crates/ipc-contract/src', 'crates/server-contract/src'];
 
-// Explicit registry for capability-gated response enum/union variants added after v0.117
+// Explicit registry for capability-gated response enum/union variants added after a baseline
 // (Invariant U3: new daemon->client variants must be capability-gated or leniently deserialized
 // and logged in an ICR before adding them here).
 // Key: "<schema-file>:<json-pointer-path>" -> Set of allowed additive values.
 const CAPABILITY_GATED_RESPONSE_VARIANTS = new Map();
 
-function isResponseSchema(filename) {
-  return filename.endsWith('-result.schema.json');
+function schemaDirections(kind, filename) {
+  if (kind === 'ipc') {
+    if (filename.endsWith('-result.schema.json') || filename === 'guidance-bundle.schema.json') {
+      return ['response'];
+    }
+    return ['request'];
+  }
+  if (kind === 'server') {
+    if (filename === 'connect-grant.schema.json' || filename === 'relay-client.schema.json') {
+      return ['request'];
+    }
+    if (filename === 'user-settings.schema.json') {
+      return ['request', 'response'];
+    }
+    return ['response'];
+  }
+  return ['request', 'response'];
 }
 
 function resolveRef(node, root, visited = new Set()) {
@@ -199,6 +217,15 @@ export function checkSchemaCompat(baselineRoot, currentRoot, { direction, schema
       return;
     }
 
+    // Newly introduced scalar enum/const restriction on a previously unconstrained request string
+    // breaks older clients sending other valid values (`astra-49`).
+    if (!baseEnum && curEnum && !isResponse) {
+      errors.push(
+        `${schemaName} ${path}: request string narrowed to closed enum/const (${[...curEnum].join(', ')})`
+      );
+      return;
+    }
+
     // Tagged object unions (e.g. WaitResult, ContentRef)
     const baseUnion = extractTaggedObjectUnion(base, baselineRoot);
     const curUnion = extractTaggedObjectUnion(cur, currentRoot);
@@ -235,6 +262,49 @@ export function checkSchemaCompat(baselineRoot, currentRoot, { direction, schema
     if (baseType !== curType) {
       errors.push(`${schemaName} ${path}: type changed from "${baseType}" to "${curType}"`);
       return;
+    }
+
+    // Directional numeric and string bounds (`astra-49`):
+    // - Request: tightening bounds (higher min / lower max / adding bound) rejects old client payloads.
+    // - Response: loosening bounds (lower min / higher max / removing bound) produces values old clients reject.
+    if (baseType === 'integer' || baseType === 'number') {
+      const baseMin = typeof base.minimum === 'number' ? base.minimum : null;
+      const curMin = typeof cur.minimum === 'number' ? cur.minimum : null;
+      if (!isResponse && curMin !== null && (baseMin === null || curMin > baseMin)) {
+        errors.push(`${schemaName} ${path}: request minimum tightened (${baseMin ?? 'none'} -> ${curMin})`);
+      }
+      if (isResponse && baseMin !== null && (curMin === null || curMin < baseMin)) {
+        errors.push(`${schemaName} ${path}: response minimum loosened (${baseMin} -> ${curMin ?? 'none'})`);
+      }
+
+      const baseMax = typeof base.maximum === 'number' ? base.maximum : null;
+      const curMax = typeof cur.maximum === 'number' ? cur.maximum : null;
+      if (!isResponse && curMax !== null && (baseMax === null || curMax < baseMax)) {
+        errors.push(`${schemaName} ${path}: request maximum tightened (${baseMax ?? 'none'} -> ${curMax})`);
+      }
+      if (isResponse && baseMax !== null && (curMax === null || curMax > baseMax)) {
+        errors.push(`${schemaName} ${path}: response maximum loosened (${baseMax} -> ${curMax ?? 'none'})`);
+      }
+    }
+
+    if (baseType === 'string') {
+      const baseMinLen = typeof base.minLength === 'number' ? base.minLength : null;
+      const curMinLen = typeof cur.minLength === 'number' ? cur.minLength : null;
+      if (!isResponse && curMinLen !== null && (baseMinLen === null || curMinLen > baseMinLen)) {
+        errors.push(`${schemaName} ${path}: request minLength tightened (${baseMinLen ?? 'none'} -> ${curMinLen})`);
+      }
+      if (isResponse && baseMinLen !== null && (curMinLen === null || curMinLen < baseMinLen)) {
+        errors.push(`${schemaName} ${path}: response minLength loosened (${baseMinLen} -> ${curMinLen ?? 'none'})`);
+      }
+
+      const baseMaxLen = typeof base.maxLength === 'number' ? base.maxLength : null;
+      const curMaxLen = typeof cur.maxLength === 'number' ? cur.maxLength : null;
+      if (!isResponse && curMaxLen !== null && (baseMaxLen === null || curMaxLen < baseMaxLen)) {
+        errors.push(`${schemaName} ${path}: request maxLength tightened (${baseMaxLen ?? 'none'} -> ${curMaxLen})`);
+      }
+      if (isResponse && baseMaxLen !== null && (curMaxLen === null || curMaxLen > baseMaxLen)) {
+        errors.push(`${schemaName} ${path}: response maxLength loosened (${baseMaxLen} -> ${curMaxLen ?? 'none'})`);
+      }
     }
 
     // Objects
@@ -373,9 +443,72 @@ export function hasDenyUnknownFields(rustSource) {
 }
 
 export function isValidReleaseVersion(raw) {
+  if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.includes('\n') || trimmed.includes('\r')) return false;
-  return /^(0\.\d{3,}|[1-9]\d*\.\d+\.\d+)$/.test(trimmed);
+  // Strict single-line 0.NNN format matching crates/brand/build.rs and apps/installer/version.txt (`astra-50`).
+  return /^0\.[0-9]{3}$/.test(trimmed);
+}
+
+export function verifyBaselineManifest(baseAbsDir, baselineLabel) {
+  const errors = [];
+  const manifestPath = join(baseAbsDir, 'manifest.sha256');
+  if (!existsSync(manifestPath)) {
+    return [`${baselineLabel}: missing manifest.sha256 integrity file`];
+  }
+  const lines = readFileSync(manifestPath, 'utf8')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length === 0) {
+    return [`${baselineLabel}: manifest.sha256 is empty`];
+  }
+
+  const expected = new Map();
+  for (const line of lines) {
+    const match = /^([0-9a-f]{64})  ([a-z]+\/[a-z0-9._-]+\.schema\.json)$/.exec(line);
+    if (!match) {
+      errors.push(`${baselineLabel}: malformed manifest.sha256 line: ${JSON.stringify(line)}`);
+      continue;
+    }
+    const [, hash, rel] = match;
+    if (expected.has(rel)) {
+      errors.push(`${baselineLabel}: duplicate entry in manifest.sha256: ${rel}`);
+      continue;
+    }
+    expected.set(rel, hash);
+  }
+
+  const actualFiles = new Set();
+  for (const sub of ['ipc', 'server']) {
+    const subDir = join(baseAbsDir, sub);
+    if (!existsSync(subDir)) continue;
+    for (const file of readdirSync(subDir).filter((f) => f.endsWith('.schema.json')).sort()) {
+      actualFiles.add(`${sub}/${file}`);
+    }
+  }
+
+  for (const [rel, wantHash] of expected.entries()) {
+    const full = join(baseAbsDir, rel);
+    if (!existsSync(full)) {
+      errors.push(`${baselineLabel}: manifest.sha256 entry missing on disk: ${rel}`);
+      continue;
+    }
+    const gotHash = createHash('sha256').update(readFileSync(full)).digest('hex');
+    if (gotHash !== wantHash) {
+      errors.push(
+        `${baselineLabel}: baseline schema ${rel} was modified (expected sha256 ${wantHash}, got ${gotHash})`
+      );
+    }
+  }
+
+  for (const rel of actualFiles) {
+    if (!expected.has(rel)) {
+      errors.push(`${baselineLabel}: unlisted baseline schema not in manifest.sha256: ${rel}`);
+    }
+  }
+
+  return errors;
 }
 
 function walkRustFiles(dir, out = []) {
@@ -519,7 +652,37 @@ function runSelfTests() {
   tightAdditional.additionalProperties = false;
   expectFail('additional-props-false', baseReq, tightAdditional, 'request', 'additionalProperties tightened');
 
-  // 11. deny_unknown_fields & version.txt helpers
+  // 11. Newly introduced scalar enum + directional numeric/string constraints (`astra-49`)
+  const scalarEnumReq = structuredClone(baseReq);
+  scalarEnumReq.properties.peer = { type: 'string', enum: ['alice', 'bob'] };
+  expectFail('new-scalar-enum-req', baseReq, scalarEnumReq, 'request', 'narrowed to closed enum/const');
+  expectPass('new-scalar-enum-res', baseReq, scalarEnumReq, 'response');
+
+  const boundsBase = {
+    type: 'object',
+    properties: {
+      count: { type: 'integer', minimum: 0, maximum: 100 },
+      label: { type: 'string', minLength: 1, maxLength: 64 },
+    },
+    required: ['count', 'label'],
+  };
+  const tightBounds = structuredClone(boundsBase);
+  tightBounds.properties.count.minimum = 1;
+  tightBounds.properties.count.maximum = 50;
+  tightBounds.properties.label.minLength = 2;
+  tightBounds.properties.label.maxLength = 32;
+  expectFail('bounds-tight-req', boundsBase, tightBounds, 'request', 'request minimum tightened');
+  expectPass('bounds-tight-res', boundsBase, tightBounds, 'response');
+
+  const looseBounds = structuredClone(boundsBase);
+  looseBounds.properties.count.minimum = -1;
+  looseBounds.properties.count.maximum = 200;
+  looseBounds.properties.label.minLength = 0;
+  looseBounds.properties.label.maxLength = 128;
+  expectPass('bounds-loose-req', boundsBase, looseBounds, 'request');
+  expectFail('bounds-loose-res', boundsBase, looseBounds, 'response', 'response minimum loosened');
+
+  // 12. deny_unknown_fields & strict version.txt helpers (`astra-50`)
   if (hasDenyUnknownFields('// Never add #[serde(deny_unknown_fields)] here\npub struct Ok;\n')) {
     failures.push('stripRustComments: false-positived on line comment');
   }
@@ -529,11 +692,45 @@ function runSelfTests() {
   if (!hasDenyUnknownFields('#[serde(deny_unknown_fields)]\npub struct Bad;\n')) {
     failures.push('hasDenyUnknownFields: missed real attribute');
   }
-  if (!isValidReleaseVersion('0.117\n') || !isValidReleaseVersion('1.2.3\n')) {
-    failures.push('isValidReleaseVersion: rejected valid version');
+  if (!isValidReleaseVersion('0.121\n') || !isValidReleaseVersion('0.117')) {
+    failures.push('isValidReleaseVersion: rejected valid 0.NNN version');
   }
-  if (isValidReleaseVersion('v0.117') || isValidReleaseVersion('0.1') || isValidReleaseVersion('')) {
-    failures.push('isValidReleaseVersion: accepted invalid version');
+  for (const badVer of ['v0.121', '0.1', '0.12', '0.1210', '1.2.3', '0.121\n0.122', '']) {
+    if (isValidReleaseVersion(badVer)) {
+      failures.push(`isValidReleaseVersion: accepted invalid version ${JSON.stringify(badVer)}`);
+    }
+  }
+
+  // 13. verifyBaselineManifest integrity check (valid, tampered, missing, extra) (`astra-49`)
+  const tmpBase = mkdtempSync(join(tmpdir(), 'agentchat-compat-selftest-'));
+  try {
+    mkdirSync(join(tmpBase, 'ipc'), { recursive: true });
+    const content = '{"type":"object"}\n';
+    const sha = createHash('sha256').update(content).digest('hex');
+    writeFileSync(join(tmpBase, 'ipc/hello.schema.json'), content);
+    writeFileSync(join(tmpBase, 'manifest.sha256'), `${sha}  ipc/hello.schema.json\n`);
+    if (verifyBaselineManifest(tmpBase, 'selftest').length !== 0) {
+      failures.push('verifyBaselineManifest: rejected valid manifest');
+    }
+    // Tampered content
+    writeFileSync(join(tmpBase, 'ipc/hello.schema.json'), '{"type":"string"}\n');
+    if (!verifyBaselineManifest(tmpBase, 'selftest').some((e) => e.includes('was modified'))) {
+      failures.push('verifyBaselineManifest: missed tampered schema');
+    }
+    writeFileSync(join(tmpBase, 'ipc/hello.schema.json'), content);
+    // Unlisted extra file
+    writeFileSync(join(tmpBase, 'ipc/extra.schema.json'), content);
+    if (!verifyBaselineManifest(tmpBase, 'selftest').some((e) => e.includes('unlisted baseline schema'))) {
+      failures.push('verifyBaselineManifest: missed unlisted schema');
+    }
+    rmSync(join(tmpBase, 'ipc/extra.schema.json'));
+    // Missing listed file
+    rmSync(join(tmpBase, 'ipc/hello.schema.json'));
+    if (!verifyBaselineManifest(tmpBase, 'selftest').some((e) => e.includes('missing on disk'))) {
+      failures.push('verifyBaselineManifest: missed deleted schema');
+    }
+  } finally {
+    rmSync(tmpBase, { recursive: true, force: true });
   }
 
   if (failures.length > 0) {
@@ -545,30 +742,62 @@ function runSelfTests() {
 
 function runRepoChecks() {
   const failures = [];
+  let totalSchemasChecked = 0;
 
-  // 1. Direction-aware schema compatibility against frozen v0.117 IPC baseline
-  const baselineAbs = join(ROOT, BASELINE_DIR);
-  const currentAbs = join(ROOT, CURRENT_DIR);
-  if (!existsSync(baselineAbs)) {
-    failures.push(`missing baseline directory ${BASELINE_DIR}`);
+  // 1. Direction-aware schema compatibility + manifest integrity against ALL frozen compat baselines
+  const compatRootAbs = join(ROOT, COMPAT_ROOT);
+  if (!existsSync(compatRootAbs)) {
+    failures.push(`missing compat baseline root ${COMPAT_ROOT}`);
   } else {
-    const baselineFiles = readdirSync(baselineAbs)
-      .filter((f) => f.endsWith('.schema.json'))
+    const baselines = readdirSync(compatRootAbs, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && /^v0\.[0-9]{3}$/.test(e.name))
+      .map((e) => e.name)
       .sort();
-    if (baselineFiles.length === 0) {
-      failures.push(`no baseline *.schema.json files found in ${BASELINE_DIR}`);
-    }
-    for (const file of baselineFiles) {
-      const curFile = join(currentAbs, file);
-      if (!existsSync(curFile)) {
-        failures.push(`baseline schema deleted from ${CURRENT_DIR}: ${file}`);
-        continue;
+
+    for (const reqBaseline of REQUIRED_BASELINES) {
+      if (!baselines.includes(reqBaseline)) {
+        failures.push(`missing required compat baseline directory ${COMPAT_ROOT}/${reqBaseline}`);
       }
-      const baseJson = JSON.parse(readFileSync(join(baselineAbs, file), 'utf8'));
-      const curJson = JSON.parse(readFileSync(curFile, 'utf8'));
-      const direction = isResponseSchema(file) ? 'response' : 'request';
-      const errs = checkSchemaCompat(baseJson, curJson, { direction, schemaName: file });
-      failures.push(...errs);
+    }
+
+    for (const baseline of baselines) {
+      const baseAbs = join(compatRootAbs, baseline);
+      const label = `${COMPAT_ROOT}/${baseline}`;
+      failures.push(...verifyBaselineManifest(baseAbs, label));
+
+      let baselineCount = 0;
+      for (const kind of ['ipc', 'server']) {
+        const subBaseAbs = join(baseAbs, kind);
+        if (!existsSync(subBaseAbs)) continue;
+        const curAbs = join(ROOT, 'contracts', kind);
+        const baselineFiles = readdirSync(subBaseAbs)
+          .filter((f) => f.endsWith('.schema.json'))
+          .sort();
+        for (const file of baselineFiles) {
+          baselineCount += 1;
+          totalSchemasChecked += 1;
+          const curFile = join(curAbs, file);
+          if (!existsSync(curFile)) {
+            failures.push(`${label}/${kind}: baseline schema deleted from contracts/${kind}: ${file}`);
+            continue;
+          }
+          const baseJson = JSON.parse(readFileSync(join(subBaseAbs, file), 'utf8'));
+          const curJson = JSON.parse(readFileSync(curFile, 'utf8'));
+          for (const direction of schemaDirections(kind, file)) {
+            const errs = checkSchemaCompat(baseJson, curJson, {
+              direction,
+              schemaName: `${baseline}/${kind}/${file}`,
+            });
+            failures.push(...errs);
+          }
+        }
+      }
+      if (baselineCount === 0) {
+        failures.push(`${label}: contains zero *.schema.json files`);
+      }
+      if (baseline === 'v0.117' && baselineCount < 27) {
+        failures.push(`${label}: expected at least 27 frozen v0.117 IPC schemas, found ${baselineCount}`);
+      }
     }
   }
 
@@ -589,7 +818,7 @@ function runRepoChecks() {
     }
   }
 
-  // 3. Frozen IPC_VERSION = 1 and PROTOCOL_VERSION = 1
+  // 3. Frozen IPC_VERSION = 1, PROTOCOL_VERSION = 1, and MIN_REQUIRED_SHIM_EPOCH = 0 (H-011)
   const ipcLibPath = join(ROOT, IPC_CONTRACT_LIB);
   if (!existsSync(ipcLibPath)) {
     failures.push(`missing ${IPC_CONTRACT_LIB}`);
@@ -612,14 +841,26 @@ function runRepoChecks() {
     }
   }
 
-  // 4. Valid apps/installer/version.txt
+  const brandLibPath = join(ROOT, BRAND_LIB);
+  if (!existsSync(brandLibPath)) {
+    failures.push(`missing ${BRAND_LIB}`);
+  } else {
+    const src = stripRustComments(readFileSync(brandLibPath, 'utf8'));
+    if (!/\bpub\s+const\s+MIN_REQUIRED_SHIM_EPOCH\s*:\s*u32\s*=\s*0\s*;/.test(src)) {
+      failures.push(
+        `${BRAND_LIB}: MIN_REQUIRED_SHIM_EPOCH must remain \`pub const MIN_REQUIRED_SHIM_EPOCH: u32 = 0;\` without explicit human approval (human gate H-011)`
+      );
+    }
+  }
+
+  // 4. Strict single-line 0.NNN apps/installer/version.txt (`astra-50`)
   const versionPath = join(ROOT, VERSION_FILE);
   if (!existsSync(versionPath)) {
     failures.push(`missing ${VERSION_FILE}`);
   } else {
     const raw = readFileSync(versionPath, 'utf8');
     if (!isValidReleaseVersion(raw)) {
-      failures.push(`${VERSION_FILE}: invalid release version ${JSON.stringify(raw.trim())} (expected 0.NNN or X.Y.Z without leading v)`);
+      failures.push(`${VERSION_FILE}: invalid release version ${JSON.stringify(raw.trim())} (expected strict 0.NNN without leading v)`);
     }
   }
 
@@ -628,10 +869,9 @@ function runRepoChecks() {
     process.exit(1);
   }
 
-  const count = readdirSync(baselineAbs).filter((f) => f.endsWith('.schema.json')).length;
   const ver = readFileSync(versionPath, 'utf8').trim();
   console.log(
-    `check-compat OK (${count} v0.117 IPC schemas checked, zero deny_unknown_fields, IPC_VERSION=1, PROTOCOL_VERSION=1, version=${ver}).`
+    `check-compat OK (${totalSchemasChecked} baseline schemas verified across ${REQUIRED_BASELINES.join(', ')}, manifest.sha256 intact, zero deny_unknown_fields, IPC_VERSION=1, PROTOCOL_VERSION=1, MIN_REQUIRED_SHIM_EPOCH=0, version=${ver}).`
   );
 }
 

@@ -202,6 +202,26 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
             serde_json::to_value(schema_for!(agentchat_ipc_contract::AskParams))?,
         ),
         (
+            "contracts/ipc/ask-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::AskResult))?,
+        ),
+        (
+            "contracts/ipc/inbox-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::InboxResult))?,
+        ),
+        (
+            "contracts/ipc/ticket-status-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::TicketStatusResult))?,
+        ),
+        (
+            "contracts/ipc/share-session-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::ShareSessionResult))?,
+        ),
+        (
+            "contracts/ipc/find-peer-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::FindPeerResult))?,
+        ),
+        (
             "contracts/ipc/wait.schema.json",
             serde_json::to_value(schema_for!(agentchat_ipc_contract::WaitParams))?,
         ),
@@ -323,10 +343,15 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         write_or_check(&root.join(rel), &pretty, check, &mut mismatches)?;
     }
 
-    // TC-57: detect orphan *.schema.json files left behind under contracts/ after renames.
+    // TC-57: detect orphan *.schema.json files left behind under contracts/ after renames
+    // (excluding immutable historical baselines under `contracts/compat/`, which are verified by
+    // `tools/check-compat.mjs`).
     let mut on_disk = BTreeSet::new();
     collect_schema_files(&root.join("contracts"), root, &mut on_disk)?;
     for extra in on_disk.difference(&expected_schemas) {
+        if extra.starts_with("contracts/compat/") {
+            continue;
+        }
         mismatches.push(format!("ORPHAN schema file: {extra}"));
     }
 

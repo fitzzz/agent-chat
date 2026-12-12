@@ -51,11 +51,27 @@ use async_trait::async_trait;
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub use schema::SCHEMA_VERSION;
+
+/// Metadata filename written next to `agentchat.db` before a forward schema migration
+/// (`PRAGMA user_version < SCHEMA_VERSION`) so health-gate or `--rollback` recovery can
+/// restore a WAL-consistent pre-migration snapshot (Invariants U9, U10).
+pub const SNAPSHOT_METADATA_FILE: &str = "store.snapshot.json";
+
+/// Durable pointer to a WAL-consistent SQLite `VACUUM INTO` snapshot taken immediately before
+/// a forward schema migration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreMigrationSnapshotRecord {
+    pub from_version: u32,
+    pub to_version: u32,
+    pub snapshot_file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_release: Option<String>,
+}
 
 const AAD_DOMAIN: &[u8] = b"agentchat/v1/store";
 const KEY_CHECK_PLAINTEXT: &[u8] = b"agentchat/v1/store-key-check";
@@ -394,7 +410,7 @@ impl SqliteStore {
     /// Fails with [`StoreError::Integrity`] when `store_key` does not match the key the database
     /// was created with, and with [`StoreError::Io`] when the OS RNG is unavailable.
     pub fn open(path: &Path, store_key: [u8; 32]) -> Result<Self, StoreError> {
-        Self::open_internal(path, store_key, None)
+        Self::open_internal(path, store_key, None, None)
     }
 
     /// Opens the encrypted WAL database with an additional 32-byte `audit_key` (derived via
@@ -405,13 +421,187 @@ impl SqliteStore {
         store_key: [u8; 32],
         audit_key: [u8; 32],
     ) -> Result<Self, StoreError> {
-        Self::open_internal(path, store_key, Some(Zeroizing::new(audit_key)))
+        Self::open_internal(path, store_key, Some(Zeroizing::new(audit_key)), None)
+    }
+
+    /// Opens the encrypted WAL database with `audit_key`, tagging any pre-migration snapshot
+    /// metadata with `release_version` for deterministic health-gate / `--rollback` recovery.
+    pub fn open_for_release(
+        path: &Path,
+        store_key: [u8; 32],
+        audit_key: [u8; 32],
+        release_version: &str,
+    ) -> Result<Self, StoreError> {
+        Self::open_internal(
+            path,
+            store_key,
+            Some(Zeroizing::new(audit_key)),
+            Some(release_version),
+        )
+    }
+
+    /// Restores a WAL-consistent pre-migration snapshot when `db_path` has a `PRAGMA user_version`
+    /// newer than `max_schema_version` and a matching `store.snapshot.json` exists alongside it.
+    ///
+    /// Preserves the newer database (and any `-wal`/`-shm` sidecars) as `agentchat.db.failed-v<N>`
+    /// so post-upgrade writes are never destroyed during explicit rollback (`astra-11`).
+    ///
+    /// Returns `Ok(Some(preserved_path))` if a snapshot was restored, or `Ok(None)` if not needed.
+    pub fn restore_pre_migration_snapshot_if_newer(
+        db_path: &Path,
+        max_schema_version: u32,
+    ) -> Result<Option<std::path::PathBuf>, StoreError> {
+        let Some(data_dir) = db_path.parent() else {
+            return Ok(None);
+        };
+        let meta_path = data_dir.join(SNAPSHOT_METADATA_FILE);
+        let raw_meta = match std::fs::read_to_string(&meta_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(StoreError::Io(format!("read {}: {e}", meta_path.display())));
+            }
+        };
+        let rec: PreMigrationSnapshotRecord =
+            serde_json::from_str(raw_meta.trim_start_matches('\u{feff}')).map_err(|e| {
+                StoreError::Integrity(format!("corrupt {}: {e}", meta_path.display()))
+            })?;
+        if rec.snapshot_file.is_empty()
+            || rec.snapshot_file.contains(['/', '\\'])
+            || rec.snapshot_file.contains("..")
+            || !rec.snapshot_file.starts_with("store.db.pre-v")
+            || !rec.snapshot_file.ends_with(".bak")
+        {
+            return Err(StoreError::Integrity(format!(
+                "unsafe snapshot filename in {}: {:?}",
+                meta_path.display(),
+                rec.snapshot_file
+            )));
+        }
+        if !db_path.exists() {
+            return Ok(None);
+        }
+        let current_v: u32 = {
+            let conn = Connection::open(db_path).map_err(sql_err)?;
+            conn.busy_timeout(BUSY_TIMEOUT).map_err(sql_err)?;
+            conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(sql_err)?
+        };
+        if current_v <= max_schema_version
+            || rec.from_version > max_schema_version
+            || rec.to_version != current_v
+        {
+            return Ok(None);
+        }
+        let snap_path = data_dir.join(&rec.snapshot_file);
+        if !snap_path.is_file() {
+            return Err(StoreError::Io(format!(
+                "pre-migration snapshot {} missing while restoring schema v{current_v} -> v{}",
+                snap_path.display(),
+                rec.from_version
+            )));
+        }
+        let base_name = db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("agentchat.db");
+        let preserved = data_dir.join(format!("{base_name}.failed-v{current_v}"));
+        let _ = std::fs::remove_file(&preserved);
+        std::fs::rename(db_path, &preserved).map_err(|e| {
+            StoreError::Io(format!(
+                "preserve {} to {}: {e}",
+                db_path.display(),
+                preserved.display()
+            ))
+        })?;
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = data_dir.join(format!("{base_name}{suffix}"));
+            if sidecar.exists() {
+                let dst = data_dir.join(format!("{base_name}.failed-v{current_v}{suffix}"));
+                let _ = std::fs::remove_file(&dst);
+                let _ = std::fs::rename(&sidecar, &dst);
+            }
+        }
+        let tmp_restore = data_dir.join(format!(".{base_name}.restore.tmp"));
+        std::fs::copy(&snap_path, &tmp_restore).map_err(|e| {
+            StoreError::Io(format!(
+                "copy snapshot {} to {}: {e}",
+                snap_path.display(),
+                tmp_restore.display()
+            ))
+        })?;
+        if let Ok(f) = std::fs::File::open(&tmp_restore) {
+            let _ = f.sync_all();
+        }
+        std::fs::rename(&tmp_restore, db_path).map_err(|e| {
+            StoreError::Io(format!(
+                "restore {} -> {}: {e}",
+                tmp_restore.display(),
+                db_path.display()
+            ))
+        })?;
+        let _ = std::fs::remove_file(&meta_path);
+        Ok(Some(preserved))
+    }
+
+    fn snapshot_before_migration(
+        conn: &Connection,
+        db_path: &Path,
+        from_version: u32,
+        to_version: u32,
+        release_version: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let Some(data_dir) = db_path.parent() else {
+            return Ok(());
+        };
+        let snapshot_file = format!("store.db.pre-v{from_version}.bak");
+        let tmp_path = data_dir.join(format!(".{snapshot_file}.tmp"));
+        let final_path = data_dir.join(&snapshot_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        // Checkpoint WAL first, then emit a self-contained WAL-consistent copy via VACUUM INTO.
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let tmp_str = tmp_path.to_string_lossy().into_owned();
+        conn.execute("VACUUM INTO ?1", [&tmp_str]).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            StoreError::Io(format!(
+                "pre-migration SQLite snapshot to {} failed: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        if let Ok(f) = std::fs::File::open(&tmp_path) {
+            let _ = f.sync_all();
+        }
+        std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            StoreError::Io(format!(
+                "commit pre-migration snapshot {}: {e}",
+                final_path.display()
+            ))
+        })?;
+        let record = PreMigrationSnapshotRecord {
+            from_version,
+            to_version,
+            snapshot_file,
+            created_by_release: release_version.map(str::to_string),
+        };
+        let meta_tmp = data_dir.join(format!(".{SNAPSHOT_METADATA_FILE}.tmp"));
+        let meta_final = data_dir.join(SNAPSHOT_METADATA_FILE);
+        let encoded = serde_json::to_vec_pretty(&record).map_err(json_err)?;
+        std::fs::write(&meta_tmp, &encoded)
+            .map_err(|e| StoreError::Io(format!("write {}: {e}", meta_tmp.display())))?;
+        if let Ok(f) = std::fs::File::open(&meta_tmp) {
+            let _ = f.sync_all();
+        }
+        std::fs::rename(&meta_tmp, &meta_final)
+            .map_err(|e| StoreError::Io(format!("commit {}: {e}", meta_final.display())))?;
+        Ok(())
     }
 
     fn open_internal(
         path: &Path,
         store_key: [u8; 32],
         audit_key: Option<Zeroizing<[u8; 32]>>,
+        release_version: Option<&str>,
     ) -> Result<Self, StoreError> {
         // Fail fast (instead of at the first seal) when the OS RNG is unusable.
         let mut probe = [0u8; 8];
@@ -434,6 +624,22 @@ impl SqliteStore {
             .map_err(sql_err)?;
         conn.pragma_update(None, "secure_delete", "ON")
             .map_err(sql_err)?;
+
+        // Query actual `PRAGMA user_version` AFTER WAL replay. When a forward migration is about
+        // to run, capture a WAL-consistent `VACUUM INTO` snapshot and abort on error (U9/U10).
+        let on_disk_version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(sql_err)?;
+        if on_disk_version > 0 && on_disk_version < SCHEMA_VERSION {
+            Self::snapshot_before_migration(
+                &conn,
+                path,
+                on_disk_version,
+                SCHEMA_VERSION,
+                release_version,
+            )?;
+        }
+
         schema::migrate(&mut conn, None, schema::PRE_KEY_VERSION)?;
 
         let inner = Arc::new(SqliteInner {
@@ -2688,6 +2894,88 @@ mod tests {
                 keyed.verify_audit_chain_with_key(&[0x99; 32]).await,
                 Err(StoreError::AuditTampered { .. })
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn wal_pre_migration_snapshot_preserves_uncheckpointed_wal_frames_and_restores_on_rollback()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agentchat.db");
+        let store_key = [0x44; 32];
+        let audit_key = [0x55; 32];
+        let tk = TaskId::from_timestamp_and_random(77, [7; 10]);
+
+        // 1. Create a real WAL-mode store and commit a row, then simulate an older `user_version`
+        //    with uncheckpointed WAL frames (PRAGMA wal_autocheckpoint = 0).
+        {
+            let store = SqliteStore::open_with_audit_key(&db, store_key, audit_key).unwrap();
+            store
+                .task_set(&tk, TaskState::Completed, None, Some("pre-upgrade reply"))
+                .await
+                .unwrap();
+        }
+        let prev_version = SCHEMA_VERSION - 1;
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 PRAGMA user_version = {prev_version};
+                 CREATE TABLE wal_marker (note TEXT NOT NULL);
+                 INSERT INTO wal_marker (note) VALUES ('committed-in-wal');"
+            ))
+            .unwrap();
+            // Confirm WAL sidecar exists before migration open!
+            assert!(dir.path().join("agentchat.db-wal").exists());
+        }
+
+        // 2. Opening with `open_for_release` detects `prev_version < SCHEMA_VERSION`, captures
+        //    a WAL-consistent `VACUUM INTO` snapshot + `store.snapshot.json`, and migrates.
+        {
+            let migrated =
+                SqliteStore::open_for_release(&db, store_key, audit_key, "0.121").unwrap();
+            assert_eq!(migrated.schema_version().unwrap(), SCHEMA_VERSION);
+            let row = migrated.task_get(&tk).await.unwrap().unwrap();
+            assert_eq!(row.2.as_deref(), Some("pre-upgrade reply"));
+        }
+
+        // Verify the snapshot contains the uncheckpointed WAL data AND `store.snapshot.json` metadata.
+        let snap_path = dir.path().join(format!("store.db.pre-v{prev_version}.bak"));
+        assert!(snap_path.is_file());
+        let meta_raw = std::fs::read_to_string(dir.path().join(SNAPSHOT_METADATA_FILE)).unwrap();
+        let meta: PreMigrationSnapshotRecord = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(meta.from_version, prev_version);
+        assert_eq!(meta.to_version, SCHEMA_VERSION);
+        assert_eq!(meta.created_by_release.as_deref(), Some("0.121"));
+        {
+            let snap_conn = Connection::open(&snap_path).unwrap();
+            let note: String = snap_conn
+                .query_row("SELECT note FROM wal_marker", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(note, "committed-in-wal");
+            let v: u32 = snap_conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, prev_version);
+        }
+
+        // 3. Simulate health-gate rollback to a build whose max schema is `prev_version`.
+        let preserved = SqliteStore::restore_pre_migration_snapshot_if_newer(&db, prev_version)
+            .unwrap()
+            .expect("rollback must restore pre-migration snapshot");
+        assert!(preserved.is_file(), "newer DB must be preserved aside");
+        assert!(!dir.path().join(SNAPSHOT_METADATA_FILE).exists());
+        {
+            let restored_conn = Connection::open(&db).unwrap();
+            let v: u32 = restored_conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, prev_version);
+            let note: String = restored_conn
+                .query_row("SELECT note FROM wal_marker", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(note, "committed-in-wal");
         }
     }
 }

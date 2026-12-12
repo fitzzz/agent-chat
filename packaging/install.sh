@@ -543,7 +543,7 @@ if [ "$os" = "linux" ] && have systemctl && systemctl --user show-environment >/
   APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
   SKIP_UNITS=0
   if [ "$CUSTOM_BIN_DIR" -eq 1 ] && [ -f "$UNIT_DIR/agentchatd.service" ]; then
-    EXISTING_EXEC=$(awk -F= '/^[[:space:]]*ExecStart=/ { v = $2 } END { print v }' "$UNIT_DIR/agentchatd.service" 2>/dev/null || true)
+    EXISTING_EXEC=$(awk -F= '/^[ \t]*ExecStart=/ { v = $2 } END { print v }' "$UNIT_DIR/agentchatd.service" 2>/dev/null || true)
     case "$EXISTING_EXEC" in
       *"$BIN_DIR/agentchatd"*) ;;
       *)

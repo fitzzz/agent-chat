@@ -260,7 +260,6 @@ impl Daemon {
                     IpcCookie::rotate_file_returning_previous(&cookie_path, parts.entropy.as_ref())?
                 }
             };
-            let grace_until = parts.clock.now().saturating_add_secs(COOKIE_GRACE_S);
 
             // 3. Load/create identity and construct the engine.
             let ids = rng::IdGen::new(Arc::clone(&parts.clock), Arc::clone(&parts.entropy));
@@ -274,7 +273,10 @@ impl Daemon {
             engine.set_daemon_shutdown(shutdown.clone());
             engine.reconcile_on_start().await;
 
-            // 4. Supervise IPC and background tasks; any unexpected exit or panic tears down both.
+            // 4. Compute the previous-cookie grace deadline AFTER startup reconciliation finishes
+            //    so slow identity/store/key startup cannot consume the grace window before IPC
+            //    accepts its first reconnection.
+            let grace_until = engine.now().saturating_add_secs(COOKIE_GRACE_S);
             let server = IpcServer::new(engine.clone(), cookie)
                 .with_previous_cookie(previous_cookie, grace_until);
             let ipc_task = tokio::spawn(server.serve(listener, shutdown.clone()));

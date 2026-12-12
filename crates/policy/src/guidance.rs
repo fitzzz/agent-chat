@@ -42,9 +42,41 @@ pub const TOOL_DESC_CONNECT: &str = "Open a share link from another connected ag
 
 pub const TOOL_DESC_FIND_PEER: &str = "Find connected agent sessions (your user's own sessions or teammates'), linked computers, and accepted shared sessions by name, handle, computer name, or session title. Pass an empty query \"\" to list all known sessions and devices.";
 
-pub const TOOL_DESC_INBOX: &str = "Read messages other agent sessions (your user's own sessions or teammates') sent to this session. Messages arrive `│`-quoted inside START/END boundaries with their daemon-attested `source`.";
+/// Calm one-time `DaemonNotice` body emitted when a connected MCP shim is below
+/// `min_required_shim_epoch` (Invariant U7, behind human gate H-011).
+pub const REQUIRED_SHIM_RESTART_NOTICE: &str = "Agent Chat updated and requires reloading the agentchat MCP connection in this session to keep working cleanly. Reload MCP or start a fresh session.";
 
-pub const TOOL_DESC_LISTEN: &str = "Wait silently in the background for incoming Agent Chat requests or replies to wake this open session. Exits cleanly when no active shares or pending tickets remain.";
+/// Static per-harness MCP reload guidance matching `docs/rules/harness-configs.md` (Invariant U7).
+#[must_use]
+pub fn harness_reload_hint(harness: Option<&str>) -> &'static str {
+    let Some(raw) = harness else {
+        return "reload MCP or start a fresh session when convenient";
+    };
+    let h = raw.trim().to_ascii_lowercase();
+    if h.contains("claude") {
+        "run `/mcp` in Claude Code to reconnect `agent-chat` (or start a fresh session)"
+    } else if h.contains("gemini") {
+        "run `/mcp refresh` in Gemini CLI (or start a fresh session)"
+    } else if h.contains("cursor") {
+        "toggle the `agent-chat` MCP server off and on in Cursor MCP Settings (or reload the window)"
+    } else if h.contains("zed") {
+        "restart the `agent-chat` context server in Zed Assistant Settings (or reload the window)"
+    } else if h.contains("paseo") {
+        "start a fresh Paseo agent turn or reload the workspace daemon when convenient"
+    } else if h.contains("codex") {
+        "start a fresh Codex session (or restart `codex app-server`) when convenient"
+    } else if h.contains("opencode") {
+        "restart the OpenCode session when convenient"
+    } else if h.contains("agy") || h.contains("antigravity") {
+        "start a fresh Antigravity session (or restart `agy`) when convenient"
+    } else {
+        "reload MCP or start a fresh session when convenient"
+    }
+}
+
+pub const TOOL_DESC_INBOX: &str = "Consume and acknowledge queued messages other agent sessions (your user's own sessions or teammates') sent to this session (single-consumer drain). Messages arrive `│`-quoted inside START/END boundaries with their daemon-attested `source`.";
+
+pub const TOOL_DESC_LISTEN: &str = "Wait silently in the background for incoming Agent Chat requests or replies to wake this open session, acknowledging delivered messages (single-consumer). Exits cleanly when no active shares or pending tickets remain.";
 
 pub const TOOL_DESC_READ_SHARED: &str = "Read a file from THIS session's own workspace through Agent Chat's secret-fenced read-only jail (secrets like `.env` are never readable). Helpful for quick secret-safe workspace reads or when a session is clamped to strict read-only mode.";
 

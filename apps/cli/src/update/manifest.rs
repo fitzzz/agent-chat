@@ -2,12 +2,18 @@
 //! `release.json` parsing, and Ed25519 manifest signature verification.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use agentchat_brand::Brand;
 use agentchat_platform_api::AppPaths as _;
+pub use agentchat_server_contract::ReleaseManifest;
+use agentchat_server_contract::{
+    InstallDiscoveryManifest, canonical_release_manifest_signing_bytes,
+};
+#[cfg(test)]
+pub use agentchat_server_contract::{ReleaseSignature, ReleaseTargetRecord};
 use base64::Engine as _;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -16,15 +22,12 @@ use url::Url;
 use crate::CliError;
 use crate::ipc::Target;
 use crate::update::fetch::{
-    canonical_origin, fetch_bytes_optional, join_release_url, validate_discovered_url,
-    validate_remote_url,
+    canonical_origin, fetch_bytes_optional, join_release_url, join_same_origin_release_url,
+    validate_discovered_url, validate_remote_url,
 };
 use crate::update::report::VerificationLevel;
 use crate::update::service::DaemonRpc;
 use crate::update::{MAX_METADATA_BYTES, METADATA_TIMEOUT, UpdateOptions};
-
-/// Domain separator for Ed25519 release-manifest signatures (`SEC-FUT-06`).
-pub const RELEASE_MANIFEST_SIG_DOMAIN: &[u8] = b"agentchat/v1/release-manifest\0";
 
 /// Parsed release version supporting `0.117`, `0.117.0`, `v0.118`, `1.2.3`, and `-prerelease`.
 ///
@@ -117,47 +120,6 @@ impl PartialOrd for ReleaseVersion {
     }
 }
 
-/// Per-target artifact metadata inside `release.json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseTargetRecord {
-    pub archive: String,
-    pub sha256: String,
-    #[serde(default)]
-    pub size: u64,
-    #[serde(default)]
-    pub binaries: BTreeMap<String, String>,
-}
-
-/// Detached Ed25519 signature over canonical `release.json` bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseSignature {
-    pub key_id: String,
-    pub signature_b64: String,
-}
-
-/// Wire-compatible representation of `<releases>/release.json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseManifest {
-    pub manifest_version: u32,
-    pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sequence: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub published_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_updatable_from: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shim_epoch: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_recommended_shim_epoch: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_required_shim_epoch: Option<u32>,
-    #[serde(default)]
-    pub targets: BTreeMap<String, ReleaseTargetRecord>,
-    #[serde(default)]
-    pub signatures: Vec<ReleaseSignature>,
-}
-
 /// Trusted Ed25519 public key for verifying `release.json` signatures.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustedReleaseKey {
@@ -165,31 +127,27 @@ pub struct TrustedReleaseKey {
     pub verifying_key: [u8; 32],
 }
 
-/// Builds the canonical signing message for a `ReleaseManifest` (domain separator + JSON with
-/// `signatures` cleared and sorted `BTreeMap` keys).
+/// Builds the canonical signing message for a `ReleaseManifest` via Ring-0
+/// `agentchat_server_contract::canonical_release_manifest_signing_bytes` (preserving sorted
+/// recursive object keys regardless of `serde_json` `preserve_order`).
 ///
 /// # Errors
 /// Returns `CliError::Io` if JSON serialization fails.
+#[cfg(test)]
 pub fn canonical_release_manifest_message(manifest: &ReleaseManifest) -> Result<Vec<u8>, CliError> {
-    let mut stripped = manifest.clone();
-    stripped.signatures.clear();
-    let json = serde_json::to_vec(&stripped)
-        .map_err(|e| CliError::Io(format!("encode canonical release manifest: {e}")))?;
-    let mut msg = Vec::with_capacity(RELEASE_MANIFEST_SIG_DOMAIN.len() + json.len());
-    msg.extend_from_slice(RELEASE_MANIFEST_SIG_DOMAIN);
-    msg.extend_from_slice(&json);
-    Ok(msg)
+    let raw = serde_json::to_vec(manifest)
+        .map_err(|e| CliError::Io(format!("encode release manifest: {e}")))?;
+    canonical_release_manifest_signing_bytes(&raw)
+        .map_err(|e| CliError::Io(format!("canonicalize release manifest: {e}")))
 }
 
-/// Verifies `manifest.signatures` against `trusted_keys`.
-///
-/// When `trusted_keys` is non-empty, at least one valid strict Ed25519 signature from a trusted
-/// `key_id` is REQUIRED. When `trusted_keys` is empty (pre-`SEC-FUT-06` offline key ceremony),
-/// returns `VerificationLevel::Sha256Only`.
+/// Verifies `manifest.signatures` over the exact raw `release.json` bytes (preserving any future
+/// additive fields!) against `trusted_keys` (`fable-16`, `astra-48`).
 ///
 /// # Errors
 /// Fails if `manifest_version != 1`, or if `trusted_keys` is non-empty and no valid signature matches.
-pub fn verify_release_manifest_signatures(
+pub fn verify_release_manifest_signatures_raw(
+    raw_json: &[u8],
     manifest: &ReleaseManifest,
     trusted_keys: &[TrustedReleaseKey],
 ) -> Result<VerificationLevel, CliError> {
@@ -203,7 +161,8 @@ pub fn verify_release_manifest_signatures(
         return Ok(VerificationLevel::Sha256Only);
     }
 
-    let msg = canonical_release_manifest_message(manifest)?;
+    let msg = canonical_release_manifest_signing_bytes(raw_json)
+        .map_err(|e| CliError::Io(format!("canonicalize release manifest: {e}")))?;
     for sig in &manifest.signatures {
         let Some(trusted) = trusted_keys.iter().find(|k| k.key_id == sig.key_id) else {
             continue;
@@ -229,6 +188,20 @@ pub fn verify_release_manifest_signatures(
         "release.json signature verification failed: no valid Ed25519 signature from a trusted key"
             .into(),
     ))
+}
+
+/// Convenience wrapper for verifying an in-memory `ReleaseManifest` struct.
+///
+/// # Errors
+/// See [`verify_release_manifest_signatures_raw`].
+#[cfg(test)]
+pub fn verify_release_manifest_signatures(
+    manifest: &ReleaseManifest,
+    trusted_keys: &[TrustedReleaseKey],
+) -> Result<VerificationLevel, CliError> {
+    let raw = serde_json::to_vec(manifest)
+        .map_err(|e| CliError::Io(format!("encode release manifest: {e}")))?;
+    verify_release_manifest_signatures_raw(&raw, manifest, trusted_keys)
 }
 
 /// Local install receipt persisted at `<state_dir>/install.json` for TOFU origin pinning,
@@ -274,6 +247,8 @@ pub struct InstalledReleaseMeta {
     pub archive_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
 }
 
 /// Previous release snapshot retained for `agentchat update --rollback`.
@@ -292,14 +267,42 @@ impl InstallReceipt {
         state_dir.join("install.json")
     }
 
-    /// Loads `<state_dir>/install.json` if present and valid JSON.
-    #[must_use]
-    pub fn load(state_dir: &Path) -> Option<Self> {
-        let raw = fs::read_to_string(Self::path(state_dir)).ok()?;
-        serde_json::from_str(&raw).ok()
+    /// Loads `<state_dir>/install.json`, distinguishing `NotFound` (`Ok(None)`) from unreadable
+    /// or corrupt JSON (`Err`) so corrupt receipts fail closed instead of silently dropping TOFU
+    /// origin pins or channel guards (`astra-03`, `fable-12`, `astra-41`).
+    ///
+    /// # Errors
+    /// Returns `CliError::Io` when `install.json` exists but cannot be read or parsed.
+    pub fn load_strict(state_dir: &Path) -> Result<Option<Self>, CliError> {
+        let path = Self::path(state_dir);
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(CliError::Io(format!(
+                    "read install receipt {}: {err}",
+                    path.display()
+                )));
+            }
+        };
+        let trimmed = raw.trim_start_matches('\u{feff}');
+        let parsed: Self = serde_json::from_str(trimmed).map_err(|err| {
+            CliError::Io(format!(
+                "corrupt install receipt {} (refusing to ignore pinned origin/channel): {err}",
+                path.display()
+            ))
+        })?;
+        Ok(Some(parsed))
     }
 
-    /// Atomically writes `<state_dir>/install.json`.
+    /// Best-effort loader for tests/read-only callers (strips UTF-8 BOM).
+    #[cfg(test)]
+    #[must_use]
+    pub fn load(state_dir: &Path) -> Option<Self> {
+        Self::load_strict(state_dir).ok().flatten()
+    }
+
+    /// Atomically writes and fsyncs `<state_dir>/install.json` (`astra-09`).
     ///
     /// # Errors
     /// Returns `CliError::Io` on filesystem or encoding failures.
@@ -311,8 +314,17 @@ impl InstallReceipt {
         let mut body = serde_json::to_string_pretty(self)
             .map_err(|e| CliError::Io(format!("serialize install.json: {e}")))?;
         body.push('\n');
-        fs::write(&tmp, body.as_bytes())
+        let _ = fs::remove_file(&tmp);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| CliError::Io(format!("create {}: {e}", tmp.display())))?;
+        file.write_all(body.as_bytes())
             .map_err(|e| CliError::Io(format!("write {}: {e}", tmp.display())))?;
+        file.sync_all()
+            .map_err(|e| CliError::Io(format!("sync {}: {e}", tmp.display())))?;
+        drop(file);
         fs::rename(&tmp, &dest).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             CliError::Io(format!("rename install.json into {}: {e}", dest.display()))
@@ -347,12 +359,6 @@ impl ServerDiscoverySource {
 pub struct ResolvedServer {
     pub url: Url,
     pub source: ServerDiscoverySource,
-}
-
-#[derive(Debug, Deserialize)]
-struct InstallManifestDto {
-    contract_version: Option<u32>,
-    releases_url: Option<String>,
 }
 
 /// Resolves the enrolled server URL strictly read-only (never spawns `agentchatd`):
@@ -395,13 +401,22 @@ pub async fn resolve_server_url(
     }
 
     let persisted = target.paths.state_dir().join("server_url");
-    if let Ok(raw) = fs::read_to_string(&persisted) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Ok(ResolvedServer {
-                url: validate_remote_url(trimmed, false)?,
-                source: ServerDiscoverySource::StateFile,
-            });
+    match fs::read_to_string(&persisted) {
+        Ok(raw) => {
+            let trimmed = raw.trim_start_matches('\u{feff}').trim();
+            if !trimmed.is_empty() {
+                return Ok(ResolvedServer {
+                    url: validate_remote_url(trimmed, false)?,
+                    source: ServerDiscoverySource::StateFile,
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(CliError::Io(format!(
+                "read enrolled server_url mirror {} (refusing silent fallback to public cloud): {err}",
+                persisted.display()
+            )));
         }
     }
 
@@ -498,9 +513,22 @@ pub async fn resolve_releases_url(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // If the receipt pinned a direct releases_url without a server_url and no --server override
-    // was given, prefer the pinned releases_url directly.
-    if opts.server.is_none()
+    // Resolve active server enrollment FIRST so a post-install self-hosted enrollment
+    // (`--server`, `daemon.status`, or `<state_dir>/server_url`) is never permanently shadowed by
+    // an older standalone GitHub `install.json` (`carbon-08`).
+    let resolved_server =
+        resolve_server_url(target, bin_dir, opts.server.as_deref(), receipt, brand, rpc).await?;
+
+    let active_enrollment_overrides_standalone = matches!(
+        resolved_server.source,
+        ServerDiscoverySource::ExplicitFlag
+            | ServerDiscoverySource::DaemonIpc
+            | ServerDiscoverySource::StateFile
+    );
+
+    // If the receipt pinned a direct releases_url without a server_url and no active server
+    // enrollment overrides it, prefer the pinned releases_url directly (`astra-02`).
+    if !active_enrollment_overrides_standalone
         && let Some(r) = receipt
         && r.server_url.is_none()
         && let Some(pinned_url) = r.releases_url.as_deref().filter(|s| !s.is_empty())
@@ -513,15 +541,13 @@ pub async fn resolve_releases_url(
         });
     }
 
-    let resolved_server =
-        resolve_server_url(target, bin_dir, opts.server.as_deref(), receipt, brand, rpc).await?;
-
     // Only honor AGENTCHAT_RELEASES_URL env ahead of server discovery when no explicit server
-    // was configured (neither --server nor an enrolled self-hosted server).
+    // was configured (neither --server nor an enrolled self-hosted server). Reject `file://` in
+    // environment variables (`astra-57`): `file://` is only allowed via explicit `--releases`.
     if !resolved_server.source.is_explicitly_enrolled()
         && let Some(raw) = env_releases.as_deref()
     {
-        let url = validate_remote_url(raw, true)?;
+        let url = validate_remote_url(raw, false)?;
         let changed = enforce_tofu_pin(pinned_origin.as_deref(), &url, opts)?;
         return Ok(ResolvedReleases {
             releases_url: url,
@@ -558,7 +584,7 @@ pub async fn resolve_releases_url(
     if !resolved_server.source.is_explicitly_enrolled()
         && let Some(raw) = env_releases.as_deref()
     {
-        let url = validate_remote_url(raw, true)?;
+        let url = validate_remote_url(raw, false)?;
         let changed = enforce_tofu_pin(pinned_origin.as_deref(), &url, opts)?;
         return Ok(ResolvedReleases {
             releases_url: url,
@@ -615,20 +641,13 @@ pub async fn discover_releases_from_manifest(
     else {
         return Ok(None);
     };
-    let dto: InstallManifestDto = serde_json::from_slice(&bytes)
+    let dto: InstallDiscoveryManifest = serde_json::from_slice(&bytes)
         .map_err(|e| CliError::Io(format!("invalid JSON from {manifest_url}: {e}")))?;
-    match dto.contract_version {
-        Some(1) => {}
-        Some(other) => {
-            return Err(CliError::Io(format!(
-                "unsupported install manifest contract_version {other} from {manifest_url} (expected 1)"
-            )));
-        }
-        None => {
-            return Err(CliError::Io(format!(
-                "install manifest from {manifest_url} is missing required `contract_version: 1`"
-            )));
-        }
+    if dto.contract_version != 1 {
+        return Err(CliError::Io(format!(
+            "unsupported install manifest contract_version {} from {manifest_url} (expected 1)",
+            dto.contract_version
+        )));
     }
     let Some(raw) = dto
         .releases_url
@@ -658,24 +677,32 @@ async fn discover_releases_from_install_unix(
     Ok(Some(validate_discovered_url(&raw, server_url)?))
 }
 
-/// Attempts to fetch and parse `<releases>/release.json`. Returns `Ok(None)` on 404/missing.
+/// Attempts to fetch and parse `<releases>/release.json`. Returns `Ok(None)` on 404/missing
+/// ONLY when `trusted_keys` is empty; when signing keys are pinned, missing `release.json` fails
+/// closed (`astra-04`).
 ///
 /// # Errors
-/// Fails on transport errors, malformed JSON, unsupported `manifest_version`, or signature failure.
+/// Fails on transport errors, malformed JSON, unsupported `manifest_version`, missing signed
+/// manifest when keys are pinned, or signature failure.
 pub async fn fetch_release_manifest(
     releases_url: &Url,
     trusted_keys: &[TrustedReleaseKey],
     user_agent: &str,
 ) -> Result<Option<(ReleaseManifest, VerificationLevel)>, CliError> {
-    let url = join_release_url(releases_url, "release.json")?;
+    let url = join_same_origin_release_url(releases_url, "release.json")?;
     let Some(bytes) =
         fetch_bytes_optional(&url, MAX_METADATA_BYTES, METADATA_TIMEOUT, user_agent).await?
     else {
+        if !trusted_keys.is_empty() {
+            return Err(CliError::Io(format!(
+                "signed release.json is required at {url} when trusted release signing keys are configured"
+            )));
+        }
         return Ok(None);
     };
     let manifest: ReleaseManifest = serde_json::from_slice(&bytes)
         .map_err(|e| CliError::Io(format!("invalid release.json from {url}: {e}")))?;
-    let level = verify_release_manifest_signatures(&manifest, trusted_keys)?;
+    let level = verify_release_manifest_signatures_raw(&bytes, &manifest, trusted_keys)?;
     Ok(Some((manifest, level)))
 }
 
@@ -687,7 +714,7 @@ pub async fn fetch_remote_version(
     releases_url: &Url,
     user_agent: &str,
 ) -> Result<Option<ReleaseVersion>, CliError> {
-    let version_url = join_release_url(releases_url, "version.txt")?;
+    let version_url = join_same_origin_release_url(releases_url, "version.txt")?;
     let Some(bytes) = fetch_bytes_optional(
         &version_url,
         MAX_METADATA_BYTES,
