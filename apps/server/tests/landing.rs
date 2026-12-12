@@ -220,6 +220,19 @@ async fn unknown_revoked_and_expired_links_are_404_with_the_same_headers(app: Ap
 }
 
 #[laravel::test]
+async fn install_manifest_returns_json_without_cookies(app: Application) {
+    app.get("/install/manifest")
+        .await
+        .assert_ok()
+        .assert_header("content-type", "application/json; charset=utf-8")
+        .assert_header("cache-control", "no-cache")
+        .assert_header("x-content-type-options", "nosniff")
+        .assert_header_missing("set-cookie")
+        .assert_see("\"contract_version\":1")
+        .assert_see("\"server_url\":\"https://chat.test\"");
+}
+
+#[laravel::test]
 async fn install_scripts_have_the_server_url_prefilled(app: Application) {
     for path in ["/install/unix", "/install.sh"] {
         let resp = app.get(path).await;
@@ -229,6 +242,11 @@ async fn install_scripts_have_the_server_url_prefilled(app: Application) {
             .assert_see("DAEMON=\"agentchatd\"")
             .assert_see("URL_SCHEME=\"agentchat\"")
             .assert_see("Exec=${EXEC_CLI} open-url %u")
+            .assert_see("tar -tzf")
+            .assert_see("tar -tvzf")
+            .assert_see("install.json")
+            .assert_see("installed_at_ms")
+            .assert_see("update --help")
             .assert_header("content-type", "text/x-shellscript; charset=utf-8");
         assert!(
             !resp.text().contains("%h/.local/bin"),
@@ -239,7 +257,10 @@ async fn install_scripts_have_the_server_url_prefilled(app: Application) {
     ps1.assert_ok()
         .assert_see("'https://chat.test'")
         .assert_see("PROCESSOR_ARCHITECTURE")
+        .assert_see("SHA256SUMS")
         .assert_see("Get-FileHash -Algorithm SHA256")
+        .assert_see("UTF8Encoding($false)")
+        .assert_see("installed_at_ms")
         .assert_see("[string[]]$Parts = @(")
         .assert_see("setup --server $Server");
 
@@ -356,7 +377,7 @@ async fn piped_install_script_validates_archives_and_runs_isolated(app: Applicat
     std::fs::write(
         &curl_stub,
         format!(
-            "#!/bin/sh\nset -eu\nout=\"\"\nurl=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    -*) shift ;;\n    *) url=\"$1\"; shift ;;\n  esac\ndone\nbase=\"${{url##*/}}\"\nsrc=\"{}/$base\"\n[ -f \"$src\" ] || exit 22\nif [ -n \"$out\" ]; then cp \"$src\" \"$out\"; else cat \"$src\"; fi\n",
+            "#!/bin/sh\nset -eu\nout=\"\"\nurl=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    --proto|--proto-redir) shift 2 ;;\n    -*) shift ;;\n    *) url=\"$1\"; shift ;;\n  esac\ndone\nbase=\"${{url##*/}}\"\nsrc=\"{}/$base\"\n[ -f \"$src\" ] || exit 22\nif [ -n \"$out\" ]; then cp \"$src\" \"$out\"; else cat \"$src\"; fi\n",
             fixtures.display()
         ),
     )
@@ -457,7 +478,17 @@ async fn piped_install_script_validates_archives_and_runs_isolated(app: Applicat
     );
     let updater = std::fs::read_to_string(home.join(".local/bin/agentchat-update")).unwrap();
     assert!(updater.contains("SERVER='https://custom.example'"));
+    assert!(updater.contains("update --help"));
     assert!(!updater.contains("sh -c"));
+    // Receipt and server_url mirror live in XDG state dir on both Linux and macOS.
+    let state_dir = home.join(".local/state/agent-chat");
+    let receipt_raw = std::fs::read_to_string(state_dir.join("install.json")).unwrap();
+    let receipt: Value = serde_json::from_str(&receipt_raw).unwrap();
+    assert_eq!(receipt["receipt_version"], 1);
+    assert_eq!(receipt["server_url"], "https://custom.example");
+    assert!(receipt["installed_at_ms"].as_u64().unwrap_or(0) > 0);
+    let srv_mirror = std::fs::read_to_string(state_dir.join("server_url")).unwrap();
+    assert_eq!(srv_mirror.trim(), "https://custom.example");
     if os == "linux" {
         let desktop = std::fs::read_to_string(
             home.join(".local/share/applications/agentchat-url-handler.desktop"),

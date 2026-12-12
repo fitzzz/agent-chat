@@ -1,5 +1,5 @@
 ---
-read_when: Diagnosing verification gates, ownership checks, or CI
+read_when: Verification gates, compat/ownership checks, or CI
 paths:
   - "mise.toml"
 checks:
@@ -14,7 +14,8 @@ checks:
 
 | Task | Command | What It Verifies |
 | --- | --- | --- |
-| `docs:check` | `node tools/docs.mjs check` | Non-blank front matter, relative links across guides/rules/skills/records, symlinks, `AGENTS.md` <= 8 KB / 200 lines, zero `CLAUDE.md` / nested `AGENTS.md` (files or symlinks), zero `apps/server/.agents`, freshness. |
+| `docs:check` | `node tools/docs.mjs check` | Non-blank front matter, code-span-safe relative links across guides/rules/skills/records, symlinks, `.ai/autonomously-agent-repo.json` (`schema_version === 1`), `AGENTS.md` <= 8 KB / 200 lines, zero `CLAUDE.md` / nested `AGENTS.md` (files or symlinks), zero `apps/server/.agents`, zero `.github/workflows/`, freshness. |
+| `compat:check` | `node tools/check-compat.mjs --self-test` + `node tools/check-compat.mjs` | Self-testing synthetic breaking-change checks + direction-aware IPC/server schema compatibility against immutable baselines (`contracts/compat/v*/{ipc,server}/`), zero `deny_unknown_fields` in `ipc-contract`/`server-contract`, frozen `IPC_VERSION = 1`, `PROTOCOL_VERSION = 1`, `MIN_REQUIRED_SHIM_EPOCH = 0` (`H-011`), and strict `0.NNN` `apps/installer/version.txt`. See [self-update.md](../rules/self-update.md). |
 | `fmt:check` | `cargo fmt --all -- --check` | Canonical workspace formatting (`rustfmt.toml`, pinned `1.99.1` via `rust-toolchain.toml`). |
 | `arch:check` | `node tools/check-boundaries.mjs` + `node tools/check-ownership.mjs --self-test` + `cargo xtask arch-check --self-test` + `cargo xtask arch-check` + `cargo xtask brand check` | Rules A1–A14 across 3 target triples, zero Linux/desktop crate leakage (including GTK4/Pango/x11rb), banned crates (`mcp_agent_mail`, `trufflehog`, `agentapi`, `notify-rust`, `openssl`), reviewed OSI SPDX licenses and crates.io source provenance, zero submodules, single `libsqlite3-sys`, zero `CLAUDE.md`/nested `AGENTS.md` (including symlinks) or `apps/server/.agents`, `arch.toml`+`deny.toml` SHA-256 lock, `brand.toml` sync. |
 | `arch:wasm` | `cargo check --locked --target wasm32-unknown-unknown -p ...` | All 9 Ring-0 crates compile cleanly for WASM32 (zero hidden OS/IO/async leakage). |

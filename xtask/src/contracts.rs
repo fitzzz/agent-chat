@@ -125,6 +125,10 @@ fn generate_ts_contracts() -> String {
         agentchat_server_contract::UpdateSessionActionPolicyRequest::decl(&cfg),
         agentchat_server_contract::UpdateAccountActionPolicyRequest::decl(&cfg),
         agentchat_server_contract::UserSettingsDto::decl(&cfg),
+        agentchat_server_contract::InstallDiscoveryManifest::decl(&cfg),
+        agentchat_server_contract::ReleaseTargetRecord::decl(&cfg),
+        agentchat_server_contract::ReleaseSignature::decl(&cfg),
+        agentchat_server_contract::ReleaseManifest::decl(&cfg),
         agentchat_server_contract::web::SessionPeerDto::decl(&cfg),
         agentchat_server_contract::web::SessionWebMetaDto::decl(&cfg),
         agentchat_server_contract::web::InactiveSessionDto::decl(&cfg),
@@ -164,6 +168,34 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         (
             "contracts/ipc/hello.schema.json",
             serde_json::to_value(schema_for!(agentchat_ipc_contract::HelloParams))?,
+        ),
+        (
+            "contracts/ipc/hello-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::HelloResult))?,
+        ),
+        (
+            "contracts/ipc/daemon-status-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::DaemonStatusResult))?,
+        ),
+        (
+            "contracts/ipc/reply-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::ReplyResult))?,
+        ),
+        (
+            "contracts/ipc/guidance-bundle.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::GuidanceBundle))?,
+        ),
+        (
+            "contracts/ipc/prepare-restart-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::PrepareRestartResult))?,
+        ),
+        (
+            "contracts/ipc/daemon-shutdown.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::DaemonShutdownParams))?,
+        ),
+        (
+            "contracts/ipc/daemon-shutdown-result.schema.json",
+            serde_json::to_value(schema_for!(agentchat_ipc_contract::DaemonShutdownResult))?,
         ),
         (
             "contracts/ipc/ask.schema.json",
@@ -258,6 +290,16 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         (
             "contracts/server/relay-server.schema.json",
             serde_json::to_value(schema_for!(agentchat_server_contract::relay::ServerFrame))?,
+        ),
+        (
+            "contracts/server/install-discovery-manifest.schema.json",
+            serde_json::to_value(schema_for!(
+                agentchat_server_contract::InstallDiscoveryManifest
+            ))?,
+        ),
+        (
+            "contracts/server/release-manifest.schema.json",
+            serde_json::to_value(schema_for!(agentchat_server_contract::ReleaseManifest))?,
         ),
         (
             "contracts/view/view-snapshot.schema.json",

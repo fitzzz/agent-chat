@@ -128,6 +128,13 @@ impl Engine {
             self.inner.identity.mark_unenrolled_in_memory();
         }
         if self.is_enrolled()
+            && let Some(ref server) = server_url
+            && !server.trim().is_empty()
+            && !server.contains("unconfigured.invalid")
+        {
+            self.write_server_url_mirror(server);
+        }
+        if self.is_enrolled()
             && let Some(server) = server_url
         {
             self.inner

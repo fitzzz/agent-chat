@@ -21,6 +21,11 @@ pub const HOOK_TOTAL_DEADLINE: std::time::Duration = std::time::Duration::from_s
 /// Maximum size of a one-time popup token file written under `<runtime_dir>/popups`.
 const MAX_POPUP_TOKEN_BYTES: u64 = 256;
 
+/// Maximum time `agentchat hook` waits for a restarting daemon while `self-update.lock` is held
+/// before falling back to its fail-closed local confine marker check (Invariant U6).
+pub const HOOK_UPDATE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const HOOK_UPDATE_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Allowlisted host environment markers forwarded to the daemon's `SessionGraph`.
 pub const MARKER_ALLOWLIST: &[&str] = &[
     "HC_TERMINAL_ID",
@@ -74,6 +79,23 @@ impl Target {
             cookie,
             explicit_endpoint,
         })
+    }
+
+    /// Re-discovers the live daemon endpoint (from `state_dir/daemon.endpoint`) unless the caller
+    /// pinned an explicit `--endpoint` override.
+    #[must_use]
+    pub fn refreshed_endpoint(&self) -> Self {
+        let endpoint = if self.explicit_endpoint {
+            self.endpoint.clone()
+        } else {
+            discover_endpoint(&self.paths, None)
+        };
+        Self {
+            paths: self.paths.clone(),
+            endpoint,
+            cookie: self.cookie.clone(),
+            explicit_endpoint: self.explicit_endpoint,
+        }
     }
 }
 
@@ -166,6 +188,7 @@ async fn connect_attempt_with_json_tty(
             popup_token,
             tty: is_tty() || (json_stdout && is_stdin_tty()),
             shim: (client_kind == ClientKind::Cli).then(process_shim_context),
+            client_build: None,
         })
         .await
         .map_err(|e| match e {
@@ -323,19 +346,31 @@ pub fn hook_shim_context(
     base
 }
 
-/// Connects and handshakes as `ClientKind::Hook` for harness lifecycle callbacks within a single
-/// overall `deadline`, returning the client (already capped to the remaining budget) and the
-/// daemon's `bound_endpoint`.
+/// Returns `true` iff `<state_dir>/locks/self-update.lock` exists and is currently held
+/// exclusively by an in-progress `agentchat update`.
 ///
-/// # Errors
-/// Daemon unreachable, handshake refused, or deadline exceeded.
-pub async fn connect_hook_for(
+/// Uses a non-blocking shared lock probe so hooks never steal the exclusive lock from a
+/// concurrent `agentchat update` invocation.
+#[must_use]
+pub fn self_update_lock_active(state_dir: &std::path::Path) -> bool {
+    let lock_path = state_dir.join("locks").join("self-update.lock");
+    let Ok(file) = std::fs::OpenOptions::new().read(true).open(&lock_path) else {
+        return false;
+    };
+    matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
+}
+
+async fn connect_hook_once(
     target: &Target,
     harness: &str,
     payload: &serde_json::Value,
-    deadline: tokio::time::Instant,
+    handshake_deadline: tokio::time::Instant,
+    op_deadline: tokio::time::Instant,
 ) -> Result<(DaemonClient, Option<String>), CliError> {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let remaining = handshake_deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
         return Err(CliError::Daemon(
             "hook deadline exceeded before connect".into(),
@@ -344,7 +379,7 @@ pub async fn connect_hook_for(
     let (client, cookie) = tokio::time::timeout(remaining, connect_and_cookie(target))
         .await
         .map_err(|_| CliError::Daemon("hook connect timed out".into()))??;
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let remaining = handshake_deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
         return Err(CliError::Daemon(
             "hook deadline exceeded before hello".into(),
@@ -362,19 +397,82 @@ pub async fn connect_hook_for(
             popup_token: None,
             tty: false,
             shim: Some(shim),
+            client_build: None,
         }),
     )
     .await
     .map_err(|_| CliError::Daemon("hook handshake timed out".into()))?
     .map_err(|e| CliError::Daemon(e.to_string()))?;
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
+    let op_remaining = op_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if op_remaining.is_zero() {
         return Err(CliError::Daemon(
             "hook deadline exceeded after hello".into(),
         ));
     }
-    let client = client.with_request_timeout(remaining.min(HOOK_IPC_TIMEOUT));
+    let client = client.with_request_timeout(op_remaining.min(HOOK_IPC_TIMEOUT));
     Ok((client, hello.bound_endpoint))
+}
+
+/// Connects and handshakes as `ClientKind::Hook` for harness lifecycle callbacks within a single
+/// overall `deadline`, returning the client (already capped to the remaining budget) and the
+/// daemon's `bound_endpoint`.
+///
+/// When `<state_dir>/locks/self-update.lock` is actively held by an in-progress self-update,
+/// caps the entire connect+hello+retry handshake window to [`HOOK_UPDATE_LOCK_WAIT`] (3 s) and
+/// re-discovers the daemon endpoint/cookie between retries so a restarting daemon finishes
+/// binding cleanly before the hook falls back to fail-closed local marker checks (Invariant U6).
+///
+/// # Errors
+/// Daemon unreachable, handshake refused, or deadline exceeded.
+pub async fn connect_hook_for(
+    target: &Target,
+    harness: &str,
+    payload: &serde_json::Value,
+    deadline: tokio::time::Instant,
+) -> Result<(DaemonClient, Option<String>), CliError> {
+    let lock_active_initial = self_update_lock_active(&target.paths.state_dir());
+    let wait_deadline = deadline.min(tokio::time::Instant::now() + HOOK_UPDATE_LOCK_WAIT);
+    let initial_handshake_deadline = if lock_active_initial {
+        wait_deadline
+    } else {
+        deadline
+    };
+
+    match connect_hook_once(
+        target,
+        harness,
+        payload,
+        initial_handshake_deadline,
+        deadline,
+    )
+    .await
+    {
+        Ok(res) => Ok(res),
+        Err(first_err) => {
+            if !lock_active_initial && !self_update_lock_active(&target.paths.state_dir()) {
+                return Err(first_err);
+            }
+            let mut last_err = first_err;
+            while tokio::time::Instant::now() < wait_deadline {
+                let remaining =
+                    wait_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(HOOK_UPDATE_LOCK_POLL.min(remaining)).await;
+                if tokio::time::Instant::now() >= wait_deadline {
+                    break;
+                }
+                let refreshed = target.refreshed_endpoint();
+                match connect_hook_once(&refreshed, harness, payload, wait_deadline, deadline).await
+                {
+                    Ok(res) => return Ok(res),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        }
+    }
 }
 
 /// Validates and reads a one-time popup token file WITHOUT deleting it yet.
@@ -560,5 +658,29 @@ mod tests {
         // Must fail immediately instead of sleeping 3 seconds polling the default endpoint.
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn self_update_lock_detection_distinguishes_held_vs_idle_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("agentchat-cli-lock-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let locks_dir = dir.join("locks");
+        std::fs::create_dir_all(&locks_dir).unwrap();
+        assert!(!self_update_lock_active(&dir));
+
+        let lock_path = locks_dir.join("self-update.lock");
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        held.try_lock().unwrap();
+        assert!(self_update_lock_active(&dir));
+        drop(held);
+        assert!(!self_update_lock_active(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -738,6 +738,8 @@ impl Engine {
                 session_closed_title: None,
                 origin_evidence,
                 peer_route_grant: Some(d.grant.clone()),
+                session: Some(session_id.clone()),
+                seq: d.body.seq,
             });
             ticket_snap
         };

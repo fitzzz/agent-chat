@@ -29,6 +29,10 @@ REQUIRED="agentchat agentchatd agentchat-mcp agentchat-install"
 OPTIONAL="agentchat-tray"
 RELEASES="${AGENTCHAT_RELEASES_URL:-https://github.com/fitzzz/agent-chat/releases/latest/download}"
 BIN_DIR="${AGENTCHAT_BIN_DIR:-$HOME/.local/bin}"
+CUSTOM_BIN_DIR=0
+if [ -n "${AGENTCHAT_BIN_DIR:-}" ]; then
+  CUSTOM_BIN_DIR=1
+fi
 FROM=""
 SERVER=""
 SETUP=1
@@ -51,8 +55,8 @@ while [ $# -gt 0 ]; do
     --server=*) SERVER="${1#--server=}"; shift ;;
     --from) FROM="${2:-}"; shift 2 ;;
     --from=*) FROM="${1#--from=}"; shift ;;
-    --bin-dir) BIN_DIR="${2:-}"; shift 2 ;;
-    --bin-dir=*) BIN_DIR="${1#--bin-dir=}"; shift ;;
+    --bin-dir) BIN_DIR="${2:-}"; CUSTOM_BIN_DIR=1; shift 2 ;;
+    --bin-dir=*) BIN_DIR="${1#--bin-dir=}"; CUSTOM_BIN_DIR=1; shift ;;
     --releases) RELEASES="${2:-}"; shift 2 ;;
     --releases=*) RELEASES="${1#--releases=}"; shift ;;
     --no-setup) SETUP=0; shift ;;
@@ -124,6 +128,20 @@ sh_quote() {
       printf '%s' "$1"
       ;;
   esac
+}
+
+json_escape() {
+  printf '%s' "$1" | awk '
+    BEGIN { ORS = "" }
+    {
+      if (NR > 1) printf "\\n"
+      gsub(/\\/, "\\\\")
+      gsub(/"/, "\\\"")
+      gsub(/\t/, "\\t")
+      gsub(/\r/, "\\r")
+      printf "%s", $0
+    }
+  '
 }
 
 systemd_escape_arg() {
@@ -229,10 +247,16 @@ pause 0.25
 OS=$(uname -s 2>/dev/null || echo unknown)
 ARCH=$(uname -m 2>/dev/null || echo unknown)
 case "$OS" in
-  Linux) os="linux"; OS_NAME="Linux" ;;
-  Darwin) os="darwin"; OS_NAME="macOS" ;;
+  Linux)
+    os="linux"; OS_NAME="Linux"
+    ;;
+  Darwin)
+    os="darwin"; OS_NAME="macOS"
+    ;;
   *) fail "System" "$OS is not supported by this installer." "On Windows, use install.ps1." ;;
 esac
+# PortablePaths uses etcetera XDG strategy on both Linux and macOS.
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-chat"
 case "$ARCH" in
   x86_64|amd64) arch="x86_64" ;;
   arm64|aarch64) arch="aarch64" ;;
@@ -291,9 +315,17 @@ lookup_sum() {
   ' "$sums_file"
 }
 
+CHANNEL="script"
+ARCHIVE_SHA=""
+VERSION_STR=""
+
 if [ -n "$FROM" ]; then
+  CHANNEL="local"
   [ -d "$FROM" ] || fail "Installer" "$FROM is not a folder."
   SRC=$(CDPATH= cd -- "$FROM" && pwd)
+  if [ -f "$SRC/version.txt" ]; then
+    VERSION_STR=$(awk '{print $1; exit}' "$SRC/version.txt" 2>/dev/null || true)
+  fi
   total=0
   for bin in $REQUIRED $OPTIONAL; do
     resolve_bin "$bin"
@@ -357,6 +389,10 @@ else
   else
     fail "Verified" "The archive contains unsupported links or special files."
   fi
+  ARCHIVE_SHA="$got"
+  if fetch "$RELEASES/version.txt" "$TMP/version.txt" 2>/dev/null; then
+    VERSION_STR=$(awk '{print $1; exit}' "$TMP/version.txt" 2>/dev/null || true)
+  fi
   tar -xzf "$TMP/$ARCHIVE" -C "$SRC"
   for bin in $REQUIRED $OPTIONAL; do
     resolve_bin "$bin"
@@ -391,6 +427,7 @@ while ! mkdir "$LOCK_DIR" 2>/dev/null; do
   sleep 0.1 2>/dev/null || true
 done
 
+INSTALLED_JSON=""
 for bin in $REQUIRED $OPTIONAL; do
   [ -f "$STAGED/$bin" ] || continue
   if [ -d "$BIN_DIR/$bin" ]; then
@@ -432,7 +469,71 @@ for bin in $REQUIRED $OPTIONAL; do
   fi
   PROMOTED="$PROMOTED $bin"
   INSTALLED=1
+  if [ -n "$INSTALLED_JSON" ]; then
+    INSTALLED_JSON="$INSTALLED_JSON,\"$bin\""
+  else
+    INSTALLED_JSON="\"$bin\""
+  fi
 done
+
+# Seed state_dir/install.json receipt (and server_url when --server was passed)
+# so `agentchat update` preserves install channel, release origin, and server URL.
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+if [ -d "$STATE_DIR" ]; then
+  if [ -n "$SERVER" ]; then
+    printf '%s\n' "$SERVER" > "$STATE_DIR/.server_url.new.$$" &&
+      chmod 0600 "$STATE_DIR/.server_url.new.$$" &&
+      mv -f "$STATE_DIR/.server_url.new.$$" "$STATE_DIR/server_url" ||
+      rm -f "$STATE_DIR/.server_url.new.$$"
+  fi
+  RECEIPT_ORIGIN=""
+  RECEIPT_RELEASES=""
+  if [ "$CHANNEL" = "script" ]; then
+    RECEIPT_RELEASES="$RELEASES"
+    case "$RELEASES" in
+      file://*) RECEIPT_ORIGIN="$RELEASES" ;;
+      *://*) RECEIPT_ORIGIN=$(printf '%s' "$RELEASES" | awk -F/ '{print tolower($1 "//" $3)}') ;;
+    esac
+  fi
+  INSTALLED_AT_MS=$(( $(date +%s) * 1000 ))
+  J_CHANNEL=$(json_escape "$CHANNEL")
+  J_BIN_DIR=$(json_escape "$BIN_DIR")
+  J_SERVER=$(json_escape "$SERVER")
+  J_RELEASES=$(json_escape "$RECEIPT_RELEASES")
+  J_ORIGIN=$(json_escape "$RECEIPT_ORIGIN")
+  J_VER=$(json_escape "$VERSION_STR")
+  {
+    printf '{\n'
+    printf '  "receipt_version": 1,\n'
+    printf '  "channel": "%s",\n' "$J_CHANNEL"
+    printf '  "bin_dir": "%s",\n' "$J_BIN_DIR"
+    if [ -n "$SERVER" ]; then
+      printf '  "server_url": "%s",\n' "$J_SERVER"
+    fi
+    if [ -n "$RECEIPT_RELEASES" ]; then
+      printf '  "releases_url": "%s",\n' "$J_RELEASES"
+    fi
+    if [ -n "$RECEIPT_ORIGIN" ]; then
+      printf '  "releases_origin": "%s",\n' "$J_ORIGIN"
+    fi
+    printf '  "installed_at_ms": %s,\n' "$INSTALLED_AT_MS"
+    if [ -n "$VERSION_STR" ] || [ -n "$ARCHIVE_SHA" ]; then
+      printf '  "current": {\n'
+      printf '    "version": "%s"' "$J_VER"
+      if [ -n "$ARCHIVE_SHA" ]; then
+        printf ',\n    "archive_sha256": "%s"\n' "$ARCHIVE_SHA"
+      else
+        printf '\n'
+      fi
+      printf '  },\n'
+    fi
+    printf '  "binaries": [%s]\n' "$INSTALLED_JSON"
+    printf '}\n'
+  } > "$STATE_DIR/.install.json.new.$$" &&
+    chmod 0600 "$STATE_DIR/.install.json.new.$$" &&
+    mv -f "$STATE_DIR/.install.json.new.$$" "$STATE_DIR/install.json" ||
+    rm -f "$STATE_DIR/.install.json.new.$$"
+fi
 
 # 4. Background service. On Linux with a systemd user session the daemon gets
 # a user unit and is started now. Anywhere else the agentchat CLI starts
@@ -440,6 +541,18 @@ done
 if [ "$os" = "linux" ] && have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
   UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+  SKIP_UNITS=0
+  if [ "$CUSTOM_BIN_DIR" -eq 1 ] && [ -f "$UNIT_DIR/agentchatd.service" ]; then
+    EXISTING_EXEC=$(awk -F= '/^[[:space:]]*ExecStart=/ { v = $2 } END { print v }' "$UNIT_DIR/agentchatd.service" 2>/dev/null || true)
+    case "$EXISTING_EXEC" in
+      *"$BIN_DIR/agentchatd"*) ;;
+      *)
+        SKIP_UNITS=1
+        note "Service" "Skipped overwriting existing systemd unit pointing to another install."
+        ;;
+    esac
+  fi
+  if [ "$SKIP_UNITS" -eq 0 ]; then
   mkdir -p "$UNIT_DIR" "$APP_DIR"
 
   EXEC_DAEMON=$(systemd_escape_arg "$BIN_DIR/agentchatd")
@@ -517,6 +630,7 @@ URL_HANDLER
       warn "Links" "Could not register the agentchat:// link handler."
       more "Run: xdg-mime default agentchat-url-handler.desktop x-scheme-handler/agentchat"
     fi
+  fi
   fi
 fi
 

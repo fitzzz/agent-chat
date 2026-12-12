@@ -1404,6 +1404,8 @@ impl Engine {
                     session_closed_title: None,
                     origin_evidence: Some(evidence),
                     peer_route_grant: Some(d.grant.clone()),
+                    session: Some(session.id.clone()),
+                    seq: d.body.seq,
                 });
             }
             if self.persist_inbox_strict().await.is_err() {
@@ -1515,6 +1517,8 @@ impl Engine {
                 session_closed_title: None,
                 origin_evidence: Some(evidence),
                 peer_route_grant: Some(d.grant.clone()),
+                session: None,
+                seq: 0,
             });
             if self.persist_inbox_strict().await.is_err() {
                 self.state().inbox.retain(|e| {
@@ -1673,6 +1677,8 @@ impl Engine {
                 session_closed_title: None,
                 origin_evidence: None,
                 peer_route_grant: None,
+                session: None,
+                seq: 0,
             });
             if self.persist_inbox_strict().await.is_err() {
                 self.state().inbox.retain(|e| {
@@ -1738,6 +1744,8 @@ impl Engine {
                 session_closed_title: None,
                 origin_evidence: Some(evidence),
                 peer_route_grant: Some(d.grant.clone()),
+                session: None,
+                seq: 0,
             });
             if self.persist_inbox_strict().await.is_err() {
                 self.state().inbox.retain(|e| {

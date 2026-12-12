@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 // `node tools/docs.mjs build` regenerates AGENTS.md and .ai/rules/index.md.
 // `node tools/docs.mjs check` verifies front matter, links, symlinks, AGENTS.md cap,
-// absence of CLAUDE.md, and generated file freshness.
+// .ai/autonomously-agent-repo.json, absence of CLAUDE.md and .github/workflows/,
+// and generated file freshness.
 // Standard-library only (zero external dependencies).
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = process.cwd();
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const MAIN = '.ai/guidelines/main.md';
 const RESOLVER = '.ai/guidelines/resolver.md';
+const REPO_STAMP = '.ai/autonomously-agent-repo.json';
 const AGENTS = 'AGENTS.md';
 const RULES_INDEX = '.ai/rules/index.md';
 const MANIFEST = 'docs/manifest.json';
@@ -144,17 +147,90 @@ for (const s of skills) {
   }
 }
 
+function validateRepoStamp() {
+  const full = join(ROOT, REPO_STAMP);
+  if (!existsSync(full)) {
+    fail(REPO_STAMP, `${REPO_STAMP} is missing`);
+    return;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(full, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      fail(REPO_STAMP, 'must be a JSON object');
+      return;
+    }
+    if (parsed.schema_version !== 1) {
+      fail(REPO_STAMP, `schema_version must be 1 (got ${JSON.stringify(parsed.schema_version)})`);
+    }
+    if (typeof parsed.skill !== 'string' || !parsed.skill.trim()) {
+      fail(REPO_STAMP, 'missing non-empty "skill" string');
+    }
+  } catch (err) {
+    fail(REPO_STAMP, `invalid JSON: ${err.message}`);
+  }
+}
+
+validateRepoStamp();
+
+function stripCodeForLinkCheck(markdown) {
+  let out = markdown.replace(/^[ \t]*(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?^[ \t]*\1[ \t]*$/gm, '');
+  out = out.replace(/(`+)([\s\S]*?)\1/g, '');
+  return out;
+}
+
+function buildLinkLabels(entries) {
+  const counts = new Map();
+  for (const e of entries) {
+    const base = basename(e.path);
+    counts.set(base, (counts.get(base) || 0) + 1);
+  }
+  return (docPath) => {
+    const base = basename(docPath);
+    if ((counts.get(base) || 0) > 1) {
+      const parent = basename(dirname(docPath));
+      return `${parent}/${base}`;
+    }
+    return base;
+  };
+}
+
 function renderAgents() {
-  const byTask = docs.map((d) => `| ${d.data.read_when} | [${d.path}](${d.path}) |`);
-  const byPath = [...docs, ...traps]
-    .flatMap((d) => (d.data.paths || []).map((p) => ({ p, doc: d.path })))
-    .sort((a, b) => a.p.localeCompare(b.p) || a.doc.localeCompare(b.doc))
-    .map(({ p, doc }) => `| \`${p}\` | [${doc}](${doc}) |`);
-  const byCheck = docs
-    .flatMap((d) => (d.data.checks || []).map((c) => ({ c, doc: d.path })))
-    .sort((a, b) => a.c.localeCompare(b.c) || a.doc.localeCompare(b.doc))
-    .map(({ c, doc }) => `| \`${c}\` | [${doc}](${doc}) |`);
-  const skillRows = skills.map((s) => `| \`${s.data.name}\` | ${s.data.description} | [${s.path}](${s.path}) |`);
+  const labelOf = buildLinkLabels([...docs, ...traps]);
+  const byTask = docs.map((d) => `| ${d.data.read_when} | [${labelOf(d.path)}](${d.path}) |`);
+
+  const pathsByDoc = new Map();
+  for (const d of [...docs, ...traps]) {
+    const list = (d.data.paths || []).filter(Boolean);
+    if (list.length === 0) continue;
+    const set = pathsByDoc.get(d.path) || new Set();
+    for (const p of list) set.add(p);
+    pathsByDoc.set(d.path, set);
+  }
+  const byPath = [...pathsByDoc.entries()]
+    .map(([doc, set]) => {
+      const sorted = [...set].sort((a, b) => a.localeCompare(b));
+      return { first: sorted[0], doc, cell: sorted.map((p) => `\`${p}\``).join(', ') };
+    })
+    .sort((a, b) => a.first.localeCompare(b.first) || a.doc.localeCompare(b.doc))
+    .map(({ cell, doc }) => `| ${cell} | [${labelOf(doc)}](${doc}) |`);
+
+  const checksByDoc = new Map();
+  for (const d of docs) {
+    const list = (d.data.checks || []).filter(Boolean);
+    if (list.length === 0) continue;
+    const set = checksByDoc.get(d.path) || new Set();
+    for (const c of list) set.add(c);
+    checksByDoc.set(d.path, set);
+  }
+  const byCheck = [...checksByDoc.entries()]
+    .map(([doc, set]) => {
+      const sorted = [...set].sort((a, b) => a.localeCompare(b));
+      return { first: sorted[0], doc, cell: sorted.map((c) => `\`${c}\``).join(', ') };
+    })
+    .sort((a, b) => a.first.localeCompare(b.first) || a.doc.localeCompare(b.doc))
+    .map(({ cell, doc }) => `| ${cell} | [${labelOf(doc)}](${doc}) |`);
+
+  const skillRows = skills.map((s) => `| [\`${s.data.name}\`](${s.path}) | ${s.data.description} |`);
 
   return [
     main ? main.body : '',
@@ -181,8 +257,8 @@ function renderAgents() {
     '',
     '### Repository Skills',
     '',
-    '| Skill | Purpose | Path |',
-    '| --- | --- | --- |',
+    '| Skill | Purpose |',
+    '| --- | --- |',
     ...skillRows,
     '',
   ].join('\n');
@@ -235,6 +311,12 @@ for (const rel of [...files, ...specialEntries]) {
     fail(MAIN, `apps/server/.agents starter-kit directory is forbidden (${rel})`);
   }
 }
+if (
+  existsSync(join(ROOT, '.github/workflows')) ||
+  files.some((f) => f.startsWith('.github/workflows/'))
+) {
+  fail(MAIN, '.github/workflows/ is forbidden: verification runs locally via `mise run verify`');
+}
 for (const [linkPath, target] of [
   ['.claude/skills', '../.ai/skills'],
   ['.claude/rules', '../.ai/rules'],
@@ -262,14 +344,13 @@ if (!existsSync(join(ROOT, RULES_INDEX)) || readFileSync(join(ROOT, RULES_INDEX)
 }
 const linkCheckedDocs = [
   AGENTS,
-  ...docs.map((d) => d.path),
+  ...files.filter((f) => f.startsWith('docs/') && f.endsWith('.md')),
   ...traps.map((t) => t.path),
   ...skills.map((s) => s.path),
-  ...files.filter((f) => f.startsWith('docs/') && f.endsWith('.md') && docClassOf(f) !== 'guide'),
 ];
 for (const rel of [...new Set(linkCheckedDocs)]) {
-  const text = readFileSync(join(ROOT, rel), 'utf8');
-  for (const m of text.matchAll(/\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)/g)) {
+  const text = stripCodeForLinkCheck(readFileSync(join(ROOT, rel), 'utf8'));
+  for (const m of text.matchAll(/\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]+)?(?:\s+"[^"]*")?\)/g)) {
     const href = m[1];
     if (/^(https?:|mailto:|file:)/.test(href)) continue;
     const target = resolve(dirname(join(ROOT, rel)), href);

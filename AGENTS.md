@@ -28,68 +28,64 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 
 | You are | Read |
 | --- | --- |
-| Checking locked human build brief | [docs/architecture/BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
-| Reviewing build report, verification status, security triage, or UI handoff | [docs/architecture/BUILD-REPORT.md](docs/architecture/BUILD-REPORT.md) |
-| Implementing or reviewing the Rust monorepo architecture | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
-| Checking Rules A1-A14, clippy allowlist, or arch/deny lock hash | [docs/architecture/boundaries.md](docs/architecture/boundaries.md) |
-| Implementing connectors, SessionGraph, compat feeds, or hooks | [docs/architecture/connectors.md](docs/architecture/connectors.md) |
-| Proposing ICRs or updating Ring 0/1 contracts and schemas | [docs/architecture/contracts.md](docs/architecture/contracts.md) |
-| Implementing daemon engine, IPC, live turns, or answering | [docs/architecture/engine.md](docs/architecture/engine.md) |
-| Building platform crates, tray/notifications, or binaries (WP-5) | [docs/architecture/platform.md](docs/architecture/platform.md) |
-| Building E2EE crypto, PolicyGuard, confinement, or DLP scanner | [docs/architecture/security.md](docs/architecture/security.md) |
-| Implementing Laravel Rust web control plane, directory, or relay (WP-6) | [docs/architecture/server.md](docs/architecture/server.md) |
-| Building SQLite store, iroh LAN, WS/SSE relay, or HybridRouter | [docs/architecture/transport.md](docs/architecture/transport.md) |
-| Implementing presenter reducers, shell IPC loop, or UI fixtures (WP-5) | [docs/architecture/views.md](docs/architecture/views.md) |
-| Prioritizing work or updating OS capability status | [docs/capabilities/matrix.md](docs/capabilities/matrix.md) |
-| Auditing open/closed loops or reserved human-authority decisions | [docs/operations/human-in-the-loop.md](docs/operations/human-in-the-loop.md) |
-| Diagnosing verification gates, ownership checks, or CI | [docs/operations/verification.md](docs/operations/verification.md) |
-| Checking locked human requirements and provenance rules | [docs/product/vision-and-preferences.md](docs/product/vision-and-preferences.md) |
-| Designing modules, dependencies, or checking Laws L1-L12 | [docs/rules/architecture.md](docs/rules/architecture.md) |
-| Editing harness configs, MCP/hook setup, doctor checks, or schemas | [docs/rules/harness-configs.md](docs/rules/harness-configs.md) |
-| Checking derived protocol/policy numeric limits | [docs/rules/limits.md](docs/rules/limits.md) |
-| Domain terms, crate/API naming, or brand.toml tokens | [docs/rules/naming.md](docs/rules/naming.md) |
+| Checking locked human build brief | [BUILD-BRIEF.md](docs/architecture/BUILD-BRIEF.md) |
+| Reviewing build report, verification status, security triage, or UI handoff | [BUILD-REPORT.md](docs/architecture/BUILD-REPORT.md) |
+| Implementing or reviewing the Rust monorepo architecture | [PLAN.md](docs/architecture/PLAN.md) |
+| Checking Rules A1-A14, clippy allowlist, or arch/deny lock hash | [boundaries.md](docs/architecture/boundaries.md) |
+| Implementing connectors, SessionGraph, compat feeds, or hooks | [connectors.md](docs/architecture/connectors.md) |
+| ICRs or Ring 0/1 contracts and schemas | [contracts.md](docs/architecture/contracts.md) |
+| Daemon engine, IPC, live turns, or answering | [engine.md](docs/architecture/engine.md) |
+| Platform crates, tray/notifications, installer, or local binaries | [platform.md](docs/architecture/platform.md) |
+| E2EE crypto, PolicyGuard, confinement, or DLP scanner | [security.md](docs/architecture/security.md) |
+| Laravel Rust web control plane, directory, or relay | [server.md](docs/architecture/server.md) |
+| Building SQLite store, iroh LAN, WS/SSE relay, or HybridRouter | [transport.md](docs/architecture/transport.md) |
+| Implementing presenter reducers, shell IPC loop, or UI fixtures (WP-5) | [views.md](docs/architecture/views.md) |
+| Prioritizing work or OS capability verification status | [matrix.md](docs/capabilities/matrix.md) |
+| Open/closed loops or reserved human-authority gates | [human-in-the-loop.md](docs/operations/human-in-the-loop.md) |
+| Verification gates, compat/ownership checks, or CI | [verification.md](docs/operations/verification.md) |
+| Locked human requirements and provenance rules | [vision-and-preferences.md](docs/product/vision-and-preferences.md) |
+| Module boundaries, Laws L1-L12, or Invariants I1-I3/U1-U12 | [architecture.md](docs/rules/architecture.md) |
+| Harness configs, MCP/hook setup, reload ladder, doctor, or schemas | [harness-configs.md](docs/rules/harness-configs.md) |
+| Checking derived protocol/policy numeric limits | [limits.md](docs/rules/limits.md) |
+| Domain terms, crate/API naming, or brand.toml tokens | [naming.md](docs/rules/naming.md) |
+| Self-update, release packaging, rolling IPC compat, or MCP restarts | [self-update.md](docs/rules/self-update.md) |
 
 ### By the path you are editing
 
 | Path | Read |
 | --- | --- |
-| `**/*` | [.ai/rules/security-and-secrets.md](.ai/rules/security-and-secrets.md) |
-| `apps/**` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
-| `apps/cli/src/clients.rs` | [docs/rules/harness-configs.md](docs/rules/harness-configs.md) |
-| `apps/installer/**` | [docs/rules/harness-configs.md](docs/rules/harness-configs.md) |
-| `apps/mcp/**` | [.ai/rules/connector-gotchas.md](.ai/rules/connector-gotchas.md) |
-| `apps/server/**` | [docs/architecture/server.md](docs/architecture/server.md) |
-| `arch.toml` | [docs/architecture/boundaries.md](docs/architecture/boundaries.md) |
-| `brand.toml` | [docs/rules/naming.md](docs/rules/naming.md) |
-| `Cargo.toml` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
-| `connectors/**` | [.ai/rules/connector-gotchas.md](.ai/rules/connector-gotchas.md) |
-| `connectors/**` | [docs/architecture/connectors.md](docs/architecture/connectors.md) |
-| `connectors/upstream-schemas/**` | [docs/rules/harness-configs.md](docs/rules/harness-configs.md) |
-| `contracts/**` | [docs/architecture/contracts.md](docs/architecture/contracts.md) |
-| `crates/**` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
-| `crates/connector-host/**` | [.ai/rules/connector-gotchas.md](.ai/rules/connector-gotchas.md) |
-| `crates/crypto/**` | [docs/architecture/security.md](docs/architecture/security.md) |
-| `crates/engine/**` | [docs/architecture/engine.md](docs/architecture/engine.md) |
-| `crates/platform-*/**` | [docs/architecture/platform.md](docs/architecture/platform.md) |
-| `crates/presenter/**` | [docs/architecture/views.md](docs/architecture/views.md) |
-| `crates/store/**` | [docs/architecture/transport.md](docs/architecture/transport.md) |
-| `mise.toml` | [docs/operations/verification.md](docs/operations/verification.md) |
+| `**/*` | [security-and-secrets.md](.ai/rules/security-and-secrets.md) |
+| `apps/**`, `Cargo.toml`, `crates/**` | [PLAN.md](docs/architecture/PLAN.md) |
+| `apps/cli/src/clients.rs`, `apps/installer/**`, `connectors/upstream-schemas/**` | [harness-configs.md](docs/rules/harness-configs.md) |
+| `apps/cli/src/update/**`, `apps/installer/version.txt`, `apps/server/resources/install/**`, `contracts/compat/**`, `crates/*-contract/**`, `packaging/install.sh` | [self-update-compat.md](.ai/rules/self-update-compat.md) |
+| `apps/mcp/**`, `connectors/**`, `crates/connector-host/**` | [connector-gotchas.md](.ai/rules/connector-gotchas.md) |
+| `apps/server/**` | [server.md](docs/architecture/server.md) |
+| `arch.toml` | [boundaries.md](docs/architecture/boundaries.md) |
+| `brand.toml` | [naming.md](docs/rules/naming.md) |
+| `connectors/**` | [connectors.md](docs/architecture/connectors.md) |
+| `contracts/**` | [contracts.md](docs/architecture/contracts.md) |
+| `crates/crypto/**` | [security.md](docs/architecture/security.md) |
+| `crates/engine/**` | [engine.md](docs/architecture/engine.md) |
+| `crates/platform-*/**` | [platform.md](docs/architecture/platform.md) |
+| `crates/presenter/**` | [views.md](docs/architecture/views.md) |
+| `crates/store/**` | [transport.md](docs/architecture/transport.md) |
+| `mise.toml` | [verification.md](docs/operations/verification.md) |
 
 ### By the check that failed
 
 | Check | Read |
 | --- | --- |
-| `cargo xtask arch-check` | [docs/architecture/PLAN.md](docs/architecture/PLAN.md) |
-| `cargo xtask contracts --check` | [docs/architecture/contracts.md](docs/architecture/contracts.md) |
-| `tools/check-boundaries.mjs` | [docs/rules/architecture.md](docs/rules/architecture.md) |
-| `tools/check-ownership.mjs` | [docs/operations/verification.md](docs/operations/verification.md) |
-| `tools/docs.mjs` | [docs/operations/verification.md](docs/operations/verification.md) |
+| `cargo xtask arch-check` | [PLAN.md](docs/architecture/PLAN.md) |
+| `cargo xtask contracts --check` | [contracts.md](docs/architecture/contracts.md) |
+| `tools/check-boundaries.mjs` | [architecture.md](docs/rules/architecture.md) |
+| `tools/check-compat.mjs` | [self-update.md](docs/rules/self-update.md) |
+| `tools/check-ownership.mjs`, `tools/docs.mjs` | [verification.md](docs/operations/verification.md) |
 
 ### Repository Skills
 
-| Skill | Purpose | Path |
-| --- | --- | --- |
-| `add-connector` | Add an isolated connector crate or manifest honoring Law L6 (Doorbell-only) and Rule A9. | [.ai/skills/add-connector/SKILL.md](.ai/skills/add-connector/SKILL.md) |
-| `change-contract` | Evolve frozen Ring 0/1 contracts via ICRs and regenerate schemas and TypeScript definitions. | [.ai/skills/change-contract/SKILL.md](.ai/skills/change-contract/SKILL.md) |
-| `ddd-naming` | Enforce DDD ubiquitous language across docs, schemas, APIs, and code, and keep working brand names centralized. | [.ai/skills/ddd-naming/SKILL.md](.ai/skills/ddd-naming/SKILL.md) |
-| `upgrading-laravel-rust` | Safely upgrade laravel-rust in apps/server while keeping [lib] name = "app" and zero CLAUDE.md. | [.ai/skills/upgrading-laravel-rust/SKILL.md](.ai/skills/upgrading-laravel-rust/SKILL.md) |
+| Skill | Purpose |
+| --- | --- |
+| [`add-connector`](.ai/skills/add-connector/SKILL.md) | Add an isolated connector crate or manifest honoring Law L6 (Doorbell-only) and Rule A9. |
+| [`change-contract`](.ai/skills/change-contract/SKILL.md) | Evolve frozen Ring 0/1 contracts via ICRs and regenerate schemas and TypeScript definitions. |
+| [`ddd-naming`](.ai/skills/ddd-naming/SKILL.md) | Enforce DDD ubiquitous language across docs, schemas, APIs, and code, and keep working brand names centralized. |
+| [`upgrading-laravel-rust`](.ai/skills/upgrading-laravel-rust/SKILL.md) | Safely upgrade laravel-rust in apps/server while keeping [lib] name = "app" and zero CLAUDE.md. |

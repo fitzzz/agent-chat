@@ -25,6 +25,7 @@ struct Args {
     ui_bridge: bool,
     endpoint: Option<String>,
     conformance: bool,
+    version: bool,
     help: bool,
 }
 
@@ -36,6 +37,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--ui-bridge" => out.ui_bridge = true,
             "--conformance" => out.conformance = true,
             "--endpoint" => out.endpoint = Some(it.next().ok_or("--endpoint needs a value")?),
+            "-V" | "--version" => out.version = true,
             "-h" | "--help" => out.help = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -43,9 +45,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     Ok(out)
 }
 
-const USAGE: &str = "agentchat-tray [--ui-bridge] [--endpoint <daemon endpoint>] [--conformance]\n\
+const USAGE: &str = "agentchat-tray [--ui-bridge] [--endpoint <daemon endpoint>] [--conformance] [--version]\n\
   --ui-bridge    serve snapshots to local web views on 127.0.0.1 (details in <runtime>/ui-bridge.json)\n\
   --conformance  check the desktop tray and notifications on this session, then exit\n\
+  -V, --version  print version and exit\n\
   Left-click the tray icon for the panel; right-click for the fallback menu.";
 
 /// Lock file protecting ownership of `ui-bridge.json` when `--ui-bridge` is enabled.
@@ -185,6 +188,14 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
+        Ok(a) if a.version => {
+            println!(
+                "{} {}",
+                Brand::CURRENT.bin_tray,
+                agentchat_brand::RELEASE_VERSION
+            );
+            return ExitCode::SUCCESS;
+        }
         Ok(a) => a,
         Err(e) => {
             eprintln!("agentchat-tray: {e}\n{USAGE}");
@@ -222,6 +233,8 @@ mod tests {
         assert!(parse_args(["--endpoint".to_string()]).is_err());
         assert!(parse_args(["--bogus".to_string()]).is_err());
         assert!(parse_args(["--help".to_string()]).unwrap().help);
+        assert!(parse_args(["--version".to_string()]).unwrap().version);
+        assert!(parse_args(["-V".to_string()]).unwrap().version);
     }
 
     #[test]

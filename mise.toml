@@ -43,6 +43,13 @@ run = [
   "cargo test --locked -p agentchat-presenter --test golden",
 ]
 
+[tasks."compat:check"]
+description = "Verify rolling backwards compatibility against frozen v0.117 IPC schemas, zero deny_unknown_fields, IPC/PROTOCOL v1, and version.txt"
+run = [
+  "node tools/check-compat.mjs --self-test",
+  "node tools/check-compat.mjs",
+]
+
 [tasks.lint]
 description = "Run clippy with -D warnings and disallowed OS/time/env types across workspace"
 run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
@@ -82,6 +89,7 @@ fi"""
 description = "THE single repository verification gate. Every PR and WP branch MUST pass."
 run = [
   "mise run docs:check",
+  "mise run compat:check",
   "mise run fmt:check",
   "mise run arch:check",
   "mise run arch:wasm",

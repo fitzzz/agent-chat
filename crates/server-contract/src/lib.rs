@@ -5,6 +5,8 @@
 //!
 //! Enforces Law L7 (Server Blindness): zero message plaintext or `#fragment` secret fields.
 
+use std::collections::BTreeMap;
+
 use agentchat_protocol::{
     ActionPolicy, AnsweringMode, B64, DeviceId, DevicePublicKeys, EnvelopeId, GrantId,
     ParticipantId, ReasonCode, SealedEnvelope, ShareId, SharedSessionId, Timestamp,
@@ -372,6 +374,58 @@ pub struct ActivityEventDto {
 pub struct SignedConnectorFeedDto {
     pub index_json: String,
     pub signature: B64,
+}
+
+/// `GET /install/manifest`: server-advertised install and release discovery metadata
+/// (ICR SELF-UPDATE-001).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct InstallDiscoveryManifest {
+    pub contract_version: u32,
+    pub server_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_url: Option<String>,
+}
+
+/// Per-target archive entry inside `release.json` (ICR SELF-UPDATE-001).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ReleaseTargetRecord {
+    pub archive: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub binaries: BTreeMap<String, String>,
+}
+
+/// Detached signature entry inside `release.json` (ICR SELF-UPDATE-001).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ReleaseSignature {
+    pub key_id: String,
+    pub signature_b64: String,
+}
+
+/// Static release manifest (`<releases>/release.json`) published alongside archives and
+/// `SHA256SUMS` (ICR SELF-UPDATE-001).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ReleaseManifest {
+    pub manifest_version: u32,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_updatable_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_epoch: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_recommended_shim_epoch: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_required_shim_epoch: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub targets: BTreeMap<String, ReleaseTargetRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signatures: Vec<ReleaseSignature>,
 }
 
 /// Raw Axum WebSocket relay frames (`GET /relay/v1/ws`).
@@ -833,5 +887,33 @@ mod tests {
         assert_eq!(json["safety_number"], "123 456 789 012 345 678");
         assert_eq!(json["callback_url"], "http://127.0.0.1:45678/callback");
         assert_eq!(json["callback_state"], "0123456789abcdef");
+    }
+
+    #[test]
+    fn self_update_manifests_allow_unknown_fields_and_optional_defaults() {
+        let src = include_str!("lib.rs");
+        let forbidden_attr = concat!("deny_unknown", "_fields");
+        assert!(
+            !src.contains(forbidden_attr),
+            "server-contract must never use serde {forbidden_attr}"
+        );
+        let disc: InstallDiscoveryManifest = serde_json::from_value(serde_json::json!({
+            "contract_version": 1,
+            "server_url": "https://chat.example.com",
+            "future_field": 123
+        }))
+        .unwrap();
+        assert_eq!(disc.contract_version, 1);
+        assert_eq!(disc.releases_url, None);
+
+        let rel: ReleaseManifest = serde_json::from_value(serde_json::json!({
+            "manifest_version": 1,
+            "version": "0.118",
+            "future_field": "ignored"
+        }))
+        .unwrap();
+        assert_eq!(rel.version, "0.118");
+        assert!(rel.targets.is_empty());
+        assert!(rel.signatures.is_empty());
     }
 }

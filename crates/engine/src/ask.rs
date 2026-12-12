@@ -6,11 +6,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use agentchat_ipc_contract::{
-    AskParams, AskResult, ClientKind, DeliveryId, FindPeerResult, InboxParams, InboxResult,
-    PeerDeviceSummary, PeerSharedSessionSummary, PeerSummary, ReplyParams, ReplyResult,
-    TicketStatusParams, TicketStatusResult, WakePath,
+    AskParams, AskResult, CAP_DAEMON_GUIDANCE_V1, ClientKind, DeliveryId, FindPeerResult,
+    InboxItem, InboxParams, InboxResult, PeerDeviceSummary, PeerSharedSessionSummary, PeerSummary,
+    ReplyParams, ReplyResult, TicketStatusParams, TicketStatusResult, WakePath,
 };
-use agentchat_policy::PeerOrigin;
+use agentchat_policy::{InboxItemKind, PeerOrigin, guidance};
 use agentchat_ports::{EndpointId, ReceivedShareRecord};
 use agentchat_protocol::{
     AnsweredBy, BodyKind, DeviceId, EnvelopeBody, ParticipantId, Provenance, ReasonCode, Reply,
@@ -25,6 +25,62 @@ use crate::engine::{
 use crate::local::LocalTaskBridge;
 use crate::origin::PeerRouteKey;
 use crate::pipeline::outbound::SendOutcome;
+
+/// Computes daemon-authoritative preambles for a batch of `InboxItem`s when the caller
+/// negotiated `daemon_guidance_v1`.
+pub(crate) fn preambles_for_items(
+    caller: &Caller,
+    items: &[InboxItem],
+) -> (Option<String>, Option<String>) {
+    if !caller.has_capability(CAP_DAEMON_GUIDANCE_V1) {
+        return (None, None);
+    }
+    let mut has_own = false;
+    let mut own_open = false;
+    let mut has_peer = false;
+    let mut peer_open = false;
+    for item in items {
+        if item.item_kind == Some(InboxItemKind::DaemonNotice) {
+            continue;
+        }
+        let is_open = match item.item_kind {
+            Some(InboxItemKind::Request) => true,
+            Some(InboxItemKind::Reply | InboxItemKind::Inform | InboxItemKind::DaemonNotice) => {
+                false
+            }
+            None => item.intent != agentchat_protocol::Intent::Inform,
+        };
+        if item.source.is_own() {
+            has_own = true;
+            own_open |= is_open;
+        } else {
+            has_peer = true;
+            peer_open |= is_open;
+        }
+    }
+    let preamble_own =
+        has_own.then(|| guidance::preamble(PeerOrigin::ThisComputer, own_open).to_string());
+    let preamble_peer =
+        has_peer.then(|| guidance::preamble(PeerOrigin::Peer, peer_open).to_string());
+    (preamble_own, preamble_peer)
+}
+
+/// Computes daemon-authoritative preamble for a single reply (`AskResult` / `TicketStatusResult`)
+/// when the caller negotiated `daemon_guidance_v1`.
+pub(crate) fn preambles_for_reply(
+    caller: &Caller,
+    has_reply: bool,
+    source: PeerOrigin,
+) -> (Option<String>, Option<String>) {
+    if !has_reply || !caller.has_capability(CAP_DAEMON_GUIDANCE_V1) {
+        return (None, None);
+    }
+    if source.is_own() {
+        (Some(guidance::PREAMBLE_OWN_CLOSED.to_string()), None)
+    } else {
+        (None, Some(guidance::PREAMBLE_PEER_CLOSED.to_string()))
+    }
+}
 
 /// Default number of inbox items returned.
 pub const DEFAULT_INBOX_LIMIT: usize = 20;
@@ -661,6 +717,9 @@ impl Engine {
                 turns_remaining: Some(0),
                 reply_source: PeerOrigin::Peer,
                 reply_from: None,
+                guidance: None,
+                preamble_own: None,
+                preamble_peer: None,
             });
         };
         let wire_task = if is_local_loopback {
@@ -816,6 +875,9 @@ impl Engine {
                     turns_remaining: self.turns_remaining(&thread),
                     reply_source: PeerOrigin::Peer,
                     reply_from: None,
+                    guidance: None,
+                    preamble_own: None,
+                    preamble_peer: None,
                 });
             }
             Ok(SendOutcome::Blocked(code)) => {
@@ -848,6 +910,9 @@ impl Engine {
                     turns_remaining: self.turns_remaining(&thread),
                     reply_source: PeerOrigin::Peer,
                     reply_from: None,
+                    guidance: None,
+                    preamble_own: None,
+                    preamble_peer: None,
                 });
             }
             Err(e) => {
@@ -929,6 +994,8 @@ impl Engine {
         } else {
             (PeerOrigin::Peer, None)
         };
+        let (preamble_own, preamble_peer) =
+            preambles_for_reply(caller, ticket.reply_text.is_some(), reply_source);
         Ok(AskResult {
             ticket: task,
             thread: thread.clone(),
@@ -941,11 +1008,15 @@ impl Engine {
             turns_remaining: self.turns_remaining(&thread),
             reply_source,
             reply_from,
+            guidance: None,
+            preamble_own,
+            preamble_peer,
         })
     }
 
     /// Inline `ask` wait that also returns early when the SAME peer route's crossing request is
-    /// waiting for this session (no deadlock: the agent answers it, then checks `status`).
+    /// waiting for this session (no deadlock: the agent answers it, then checks `status`), or
+    /// when `daemon.shutdown` enters its pre-shutdown drain window (Invariant U6).
     async fn wait_settled_or_crossing(
         &self,
         task: &agentchat_protocol::TaskId,
@@ -955,7 +1026,7 @@ impl Engine {
     ) -> Option<Ticket> {
         let settled = |e: &Self| {
             let t = e.state().tickets.get(task).cloned()?;
-            if !matches!(t.state, TaskState::Submitted | TaskState::Working) {
+            if e.is_restarting() || !matches!(t.state, TaskState::Submitted | TaskState::Working) {
                 return Some(t);
             }
             endpoint
@@ -1160,6 +1231,8 @@ impl Engine {
                     redactions,
                     wake,
                     has_active_interest,
+                    guidance: (caller.kind == ClientKind::McpShim)
+                        .then(|| guidance::REPLY_GUIDANCE.to_string()),
                 })
             }
             SendOutcome::Held { worst } => Err(EngineError::HeldForOwner(format!(
@@ -1276,14 +1349,18 @@ impl Engine {
                 matched
             }
         };
-        let items = matched_entries
+        let items: Vec<InboxItem> = matched_entries
             .iter()
             .map(|entry| self.reclassify_inbox_entry_sync(entry))
             .collect();
+        let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
         InboxResult {
             items,
             wake: WakePath::NextTurn,
             has_active_interest: false,
+            guidance: None,
+            preamble_own,
+            preamble_peer,
         }
     }
 }
@@ -1696,11 +1773,15 @@ impl Engine {
                 used_bytes = used_bytes.saturating_add(item_bytes);
                 items.push(item);
             }
+            let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
             return (
                 InboxResult {
                     items,
                     wake,
                     has_active_interest,
+                    guidance: None,
+                    preamble_own,
+                    preamble_peer,
                 },
                 None,
             );
@@ -1712,6 +1793,9 @@ impl Engine {
                     items: Vec::new(),
                     wake,
                     has_active_interest,
+                    guidance: None,
+                    preamble_own: None,
+                    preamble_peer: None,
                 },
                 None,
             );
@@ -1730,11 +1814,15 @@ impl Engine {
             )
             .await;
         let delivery_opt = (!items.is_empty()).then_some(delivery);
+        let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
         (
             InboxResult {
                 items,
                 wake,
                 has_active_interest,
+                guidance: None,
+                preamble_own,
+                preamble_peer,
             },
             delivery_opt,
         )
@@ -1776,6 +1864,8 @@ impl Engine {
         } else {
             (PeerOrigin::Peer, None)
         };
+        let (preamble_own, preamble_peer) =
+            preambles_for_reply(caller, t.reply_text.is_some(), reply_source);
         Ok(TicketStatusResult {
             ticket: t.task,
             thread: t.thread,
@@ -1785,6 +1875,9 @@ impl Engine {
             reason: t.reason,
             reply_source,
             reply_from,
+            guidance: None,
+            preamble_own,
+            preamble_peer,
         })
     }
 }

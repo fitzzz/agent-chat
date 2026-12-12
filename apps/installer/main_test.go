@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -142,5 +143,22 @@ func TestShellSummariesFitEightyColumnsWithNoDashes(t *testing.T) {
 	}
 	if got := ansi.Strip(brandLine(th)); got != "  🤖 Agent Chat" {
 		t.Fatalf("brand line: %q", got)
+	}
+}
+
+func TestVersionMatchesVersionTxt(t *testing.T) {
+	raw, err := os.ReadFile("version.txt")
+	if err != nil {
+		t.Fatalf("read version.txt: %v", err)
+	}
+	want := strings.TrimSpace(string(raw))
+	if want == "" {
+		t.Fatal("version.txt is empty")
+	}
+	if version != want {
+		t.Fatalf("embedded version = %q, want %q", version, want)
+	}
+	if versionTag != "v"+want {
+		t.Fatalf("versionTag = %q, want %q", versionTag, "v"+want)
 	}
 }

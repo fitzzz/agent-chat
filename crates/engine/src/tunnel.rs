@@ -349,6 +349,7 @@ impl Engine {
                 peer_device: None,
                 bidirectional: false,
                 peer_source: PeerOrigin::Peer,
+                guidance: None,
             });
         };
         let peer_device = self.peer_device_label(&record.owner).await;
@@ -373,6 +374,7 @@ impl Engine {
             peer_display: record.owner_display,
             peer_device,
             peer_source,
+            guidance: None,
         })
     }
 
@@ -666,6 +668,8 @@ impl Engine {
                     session_closed_title: Some(safe_title.clone()),
                     origin_evidence: None,
                     peer_route_grant: None,
+                    session: None,
+                    seq: 0,
                 });
             }
         }

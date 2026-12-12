@@ -679,6 +679,8 @@ impl Engine {
                         session_closed_title: None,
                         origin_evidence: None,
                         peer_route_grant: None,
+                        session: None,
+                        seq: 0,
                     });
                     true
                 } else {

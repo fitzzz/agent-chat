@@ -289,6 +289,7 @@ impl FakeDaemon {
                 ipc_version: 1,
                 view_contract: 1,
                 bound_endpoint: None,
+                daemon_build: None,
             })
             .unwrap(),
         )

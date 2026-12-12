@@ -1,5 +1,29 @@
 {
   "$defs": {
+    "ClientBuildInfo": {
+      "description": "Client build & negotiated capability metadata sent in `daemon.hello` (ICR SELF-UPDATE-001).",
+      "properties": {
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "release": {
+          "type": "string"
+        },
+        "shim_epoch": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "release"
+      ],
+      "type": "object"
+    },
     "ClientKind": {
       "description": "Caller identity class attested by local IPC handshake + OS peer credentials (Law L9).",
       "enum": [
@@ -35,6 +59,16 @@
   "properties": {
     "client": {
       "$ref": "#/$defs/ClientKind"
+    },
+    "client_build": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ClientBuildInfo"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "cookie": {
       "type": "string"

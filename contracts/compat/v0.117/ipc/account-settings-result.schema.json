@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`account.settings` response (read-only account safety toggles on this computer).",
+  "properties": {
+    "allow_own_computer_actions": {
+      "type": "boolean"
+    },
+    "restrict_reads_to_workspace": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "allow_own_computer_actions",
+    "restrict_reads_to_workspace"
+  ],
+  "title": "AccountSettingsResult",
+  "type": "object"
+}

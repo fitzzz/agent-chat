@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -121,6 +122,7 @@ func (e *shEnv) run(args ...string) (string, error) {
 		"HOME=" + e.home,
 		"XDG_CONFIG_HOME=" + filepath.Join(e.home, ".config"),
 		"XDG_DATA_HOME=" + filepath.Join(e.home, ".local", "share"),
+		"XDG_STATE_HOME=" + filepath.Join(e.home, ".local", "state"),
 		"PATH=" + e.stubs + ":/usr/bin:/bin",
 		"NO_COLOR=1",
 	}
@@ -295,10 +297,87 @@ func TestInstallScriptUnitsMatchPackaging(t *testing.T) {
 	}
 }
 
+func TestInstallScriptUpgradesExistingInstallAndSeedsReceipt(t *testing.T) {
+	e := newShEnv(t)
+	if err := os.MkdirAll(e.bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range installBins {
+		if err := os.WriteFile(filepath.Join(e.bin, b), []byte("#!/bin/sh\necho old-"+b+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.archive()
+	if err := os.WriteFile(filepath.Join(e.release, "version.txt"), []byte("0.118\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := e.run("--releases", "file://"+e.release, "--server", "https://chat.acme.test")
+	if err != nil {
+		t.Fatalf("upgrade via install.sh failed: %v\n%s", err, out)
+	}
+	for _, b := range installBins {
+		body, err := os.ReadFile(filepath.Join(e.bin, b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), "old-"+b) || !strings.Contains(string(body), b+" ran with") {
+			t.Errorf("%s was not upgraded cleanly: %q", b, string(body))
+		}
+	}
+
+	// PortablePaths uses etcetera XDG strategy on both Linux and macOS.
+	stateDir := filepath.Join(e.home, ".local", "state", "agent-chat")
+
+	srvRaw, err := os.ReadFile(filepath.Join(stateDir, "server_url"))
+	if err != nil {
+		t.Fatalf("expected seeded server_url: %v", err)
+	}
+	if strings.TrimSpace(string(srvRaw)) != "https://chat.acme.test" {
+		t.Fatalf("unexpected server_url: %q", string(srvRaw))
+	}
+
+	receiptRaw, err := os.ReadFile(filepath.Join(stateDir, "install.json"))
+	if err != nil {
+		t.Fatalf("expected seeded install.json receipt: %v", err)
+	}
+	var receipt struct {
+		ReceiptVersion int    `json:"receipt_version"`
+		Channel        string `json:"channel"`
+		BinDir         string `json:"bin_dir"`
+		ServerURL      string `json:"server_url"`
+		ReleasesURL    string `json:"releases_url"`
+		InstalledAtMs  int64  `json:"installed_at_ms"`
+		Current        struct {
+			Version       string `json:"version"`
+			ArchiveSHA256 string `json:"archive_sha256"`
+		} `json:"current"`
+		Binaries []string `json:"binaries"`
+	}
+	if err := json.Unmarshal(receiptRaw, &receipt); err != nil {
+		t.Fatalf("invalid install.json receipt: %v\n%s", err, string(receiptRaw))
+	}
+	if receipt.ReceiptVersion != 1 || receipt.Channel != "script" || receipt.BinDir != e.bin {
+		t.Errorf("unexpected receipt header: %+v", receipt)
+	}
+	if receipt.InstalledAtMs <= 0 {
+		t.Errorf("expected positive installed_at_ms in receipt: %+v", receipt)
+	}
+	if receipt.ServerURL != "https://chat.acme.test" || receipt.Current.Version != "0.118" || len(receipt.Current.ArchiveSHA256) != 64 {
+		t.Errorf("unexpected receipt metadata: %+v", receipt)
+	}
+	if len(receipt.Binaries) != len(installBins) {
+		t.Errorf("expected %d binaries in receipt, got %v", len(installBins), receipt.Binaries)
+	}
+}
+
 func TestInstallScriptIsPlainPosixSh(t *testing.T) {
 	raw, err := os.ReadFile(installScript)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.ContainsAny(string(raw), "\u2014\u2013") {
+		t.Errorf("install.sh must not contain em or en dashes")
 	}
 	if !strings.HasPrefix(string(raw), "#!/bin/sh\n") {
 		t.Fatal("install.sh must start with #!/bin/sh")

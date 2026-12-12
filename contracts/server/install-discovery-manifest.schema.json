@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /install/manifest`: server-advertised install and release discovery metadata\n(ICR SELF-UPDATE-001).",
+  "properties": {
+    "contract_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "releases_url": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "server_url": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "contract_version",
+    "server_url"
+  ],
+  "title": "InstallDiscoveryManifest",
+  "type": "object"
+}

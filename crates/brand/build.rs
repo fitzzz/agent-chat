@@ -95,6 +95,22 @@ fn main() -> Result<(), Box<dyn Error>> {
     let brand_path = manifest_dir.join("../../brand.toml");
     println!("cargo::rerun-if-changed={}", brand_path.display());
 
+    let version_path = manifest_dir.join("../../apps/installer/version.txt");
+    println!("cargo::rerun-if-changed={}", version_path.display());
+    let release_version = fs::read_to_string(&version_path)?.trim().to_string();
+    if release_version.is_empty()
+        || !release_version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return Err(format!(
+            "invalid release version {:?} in {}",
+            release_version,
+            version_path.display()
+        )
+        .into());
+    }
+
     let raw = fs::read_to_string(&brand_path)?;
     let cfg: BrandConfig = toml::from_str(&raw)?;
     validate(&cfg)?;
@@ -128,5 +144,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     fs::write(out_dir.join("brand_generated.rs"), generated)?;
+    fs::write(
+        out_dir.join("version_generated.rs"),
+        format!(
+            "/// Single-source release version compiled from `apps/installer/version.txt`.\npub const RELEASE_VERSION: &str = {release_version:?};\n"
+        ),
+    )?;
     Ok(())
 }

@@ -3099,6 +3099,8 @@ mod tests {
                 signer_sign_pk: agentchat_protocol::B64(vec![peer; 32]),
             }),
             peer_route_grant: None,
+            session: None,
+            seq: 0,
         }
     }
 

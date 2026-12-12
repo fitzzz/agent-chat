@@ -14,6 +14,7 @@ mod ipc;
 mod jsonc;
 mod links;
 mod review;
+mod update;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -51,7 +52,7 @@ impl std::fmt::Display for CliError {
 #[derive(Debug, Parser)]
 #[command(
     name = "agentchat",
-    version,
+    version = crate::update::RELEASE_VERSION,
     about = "Let your agents talk to others' agents, safely."
 )]
 struct Cli {
@@ -159,6 +160,45 @@ enum Command {
     /// Check this machine's Agent Chat setup.
     Doctor {
         /// Emit structured machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check for, install, or roll back Agent Chat updates.
+    Update {
+        /// Check latest available version vs installed version without modifying anything.
+        #[arg(long)]
+        check: bool,
+        /// Override enrolled server URL used for release manifest discovery.
+        #[arg(long)]
+        server: Option<String>,
+        /// Override release CDN base URL.
+        #[arg(long)]
+        releases: Option<String>,
+        /// Install binaries from a local folder instead of downloading.
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Override the destination directory for binaries (defaults to the current `agentchat` directory).
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        /// Skip restarting `agentchatd` and `agentchat-tray` after swapping binaries.
+        #[arg(long)]
+        no_restart: bool,
+        /// Apply planned client harness configuration updates (`clients apply --plan-stdin --yes`) after updating.
+        #[arg(long)]
+        apply_clients: bool,
+        /// Reinstall even when already on the latest version or when version metadata is absent.
+        #[arg(long)]
+        force: bool,
+        /// Explicitly allow installing an older release version than currently installed.
+        #[arg(long)]
+        allow_downgrade: bool,
+        /// Restore the previously installed binary set from the last update transaction.
+        #[arg(long)]
+        rollback: bool,
+        /// Confirm source/destination overrides in trusted non-interactive automation.
+        #[arg(long)]
+        yes: bool,
+        /// Emit machine-readable JSON output (`contract_version: 1`).
         #[arg(long)]
         json: bool,
     },
@@ -412,6 +452,39 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             commands::approve(&target()?, &hold, decision, reply).await
         }
         Command::Doctor { json } => commands::doctor(&target()?, json).await,
+        Command::Update {
+            check,
+            server,
+            releases,
+            from,
+            bin_dir,
+            no_restart,
+            apply_clients,
+            force,
+            allow_downgrade,
+            rollback,
+            yes,
+            json,
+        } => {
+            update::run_update(
+                &target()?,
+                update::UpdateOptions {
+                    check,
+                    server,
+                    releases,
+                    from,
+                    bin_dir,
+                    no_restart,
+                    apply_clients,
+                    force,
+                    allow_downgrade,
+                    rollback,
+                    yes,
+                    json,
+                },
+            )
+            .await
+        }
         Command::Hook { harness, event } => commands::hook(&target()?, harness, event).await,
         Command::Session {
             command: SessionCommand::Policy { session, policy },
@@ -676,6 +749,56 @@ mod tests {
         assert!(matches!(
             doctor_json.command,
             Command::Doctor { json: true }
+        ));
+        let update_cmd = Cli::try_parse_from([
+            "agentchat",
+            "update",
+            "--check",
+            "--server",
+            "https://chat.example.com",
+            "--releases",
+            "https://dl.example.com",
+            "--no-restart",
+            "--apply-clients",
+            "--allow-downgrade",
+            "--yes",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            update_cmd.command,
+            Command::Update {
+                check: true,
+                ref server,
+                ref releases,
+                from: None,
+                bin_dir: None,
+                no_restart: true,
+                apply_clients: true,
+                force: false,
+                allow_downgrade: true,
+                rollback: false,
+                yes: true,
+                json: true,
+            } if server.as_deref() == Some("https://chat.example.com")
+                && releases.as_deref() == Some("https://dl.example.com")
+        ));
+        let rollback_cmd = Cli::try_parse_from([
+            "agentchat",
+            "update",
+            "--rollback",
+            "--no-restart",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rollback_cmd.command,
+            Command::Update {
+                rollback: true,
+                no_restart: true,
+                json: true,
+                ..
+            }
         ));
     }
 }

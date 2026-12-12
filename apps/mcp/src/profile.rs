@@ -68,7 +68,7 @@ impl CliOptions {
             opts.claude_channel = matches!(trimmed.as_str(), "1" | "true" | "yes" | "on");
         }
 
-        let mut iter = args.into_iter();
+        let mut iter = args.into_iter().peekable();
         while let Some(arg) = iter.next() {
             let a = arg.as_ref();
             match a {
@@ -100,7 +100,17 @@ impl CliOptions {
                     }
                 },
                 other => {
-                    return Err(format!("unknown argument: {other}"));
+                    // Rollback tolerance (Invariant U11): warn to stderr and ignore unknown
+                    // future flags so rolling back `agentchat-mcp` never breaks harness configs.
+                    eprintln!("agentchat-mcp: ignoring unknown option {other}");
+                    if other.starts_with('-')
+                        && !other.contains('=')
+                        && iter
+                            .peek()
+                            .is_some_and(|next| !next.as_ref().starts_with('-'))
+                    {
+                        let _ = iter.next();
+                    }
                 }
             }
         }
@@ -172,6 +182,20 @@ mod tests {
         assert!(USAGE.contains("--version"));
         assert!(USAGE.contains("--help"));
         assert!(CliOptions::parse(["--park", "invalid"], none).is_err());
-        assert!(CliOptions::parse(["--unknown"], none).is_err());
+        // Rollback tolerance: unknown future flags warn and are ignored rather than failing startup.
+        let parsed = CliOptions::parse(
+            [
+                "--future-flag",
+                "--future-opt",
+                "val",
+                "--future-eq=123",
+                "--park",
+                "background",
+            ],
+            none,
+        )
+        .unwrap();
+        assert!(parsed.park_background);
+        assert!(!parsed.claude_channel);
     }
 }

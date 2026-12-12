@@ -14,8 +14,8 @@
 use std::time::Duration;
 
 use agentchat_ipc_contract::{
-    AckParams, DeliveryId, InboxItem, ListenerKind, TicketStatusResult, WaitParams, WaitResult,
-    WakeNotice,
+    AckParams, CAP_DOORBELL_FALLBACK_V1, DeliveryId, InboxItem, ListenerKind, TicketStatusResult,
+    WaitParams, WaitResult, WakeNotice,
 };
 use agentchat_platform_api::Pid;
 use agentchat_policy::confine::ConfinePhase;
@@ -24,9 +24,51 @@ use agentchat_ports::ListenerWake;
 use agentchat_protocol::Intent;
 use futures_util::StreamExt as _;
 
-use crate::ask::WaitGuard;
+use crate::ask::{WaitGuard, preambles_for_items, preambles_for_reply};
 use crate::engine::{Caller, ConnId, Direction, Engine, EngineError, InboxEntry};
 use crate::live::live_entry_visible;
+
+/// Legacy `DoorbellKind` variants known to `v0.116`/`v0.117` shims before `doorbell_fallback_v1`
+/// negotiation (Invariant U3). Any future post-v0.117 variant MUST stay outside this set so
+/// un-negotiated shims receive `DoorbellKind::NoteAvailable` while preserving `WakeNotice.text`.
+#[must_use]
+pub const fn is_legacy_v0117_doorbell_kind(kind: DoorbellKind) -> bool {
+    matches!(
+        kind,
+        DoorbellKind::ReplyReady
+            | DoorbellKind::ApprovedRequest
+            | DoorbellKind::NoteAvailable
+            | DoorbellKind::LiveQuestion
+            | DoorbellKind::ActionApproved
+            | DoorbellKind::SessionClosed
+    )
+}
+
+/// Capability-gates a `DoorbellKind` for legacy shims that did not advertise
+/// `doorbell_fallback_v1`.
+#[must_use]
+pub fn gate_doorbell_kind(
+    kind: DoorbellKind,
+    supports_fallback: bool,
+    is_legacy: impl Fn(DoorbellKind) -> bool,
+) -> DoorbellKind {
+    if supports_fallback || is_legacy(kind) {
+        kind
+    } else {
+        DoorbellKind::NoteAvailable
+    }
+}
+
+/// Applies the `DoorbellKind` legacy emission gate to a `WakeNotice` while preserving `text`.
+#[must_use]
+pub fn gate_wake_notice(mut notice: WakeNotice, caller: &Caller) -> WakeNotice {
+    notice.kind = gate_doorbell_kind(
+        notice.kind,
+        caller.has_capability(CAP_DOORBELL_FALLBACK_V1),
+        is_legacy_v0117_doorbell_kind,
+    );
+    notice
+}
 
 /// Items collected for one wait response.
 type Collected = (DeliveryId, Vec<WakeNotice>, Vec<InboxItem>);
@@ -207,19 +249,25 @@ impl Engine {
                         };
                     // Law L6 (ES-36, ES-63): never leak reply text or peer-authored provenance
                     // to prompt-authority channels/hooks.
+                    let reply_text = (params.kind == ListenerKind::ToolResult)
+                        .then_some(t.reply_text)
+                        .flatten();
+                    let (preamble_own, preamble_peer) =
+                        preambles_for_reply(caller, reply_text.is_some(), reply_source);
                     let status = TicketStatusResult {
                         ticket: t.task,
                         thread: t.thread,
                         state: t.state,
-                        reply_text: (params.kind == ListenerKind::ToolResult)
-                            .then_some(t.reply_text)
-                            .flatten(),
+                        reply_text,
                         provenance: (params.kind == ListenerKind::ToolResult)
                             .then_some(t.provenance)
                             .flatten(),
                         reason: t.reason,
                         reply_source,
                         reply_from,
+                        guidance: None,
+                        preamble_own: preamble_own.clone(),
+                        preamble_peer: preamble_peer.clone(),
                     };
                     let has_active_interest = self.has_active_interest(&ep).await;
                     return Ok((
@@ -229,6 +277,9 @@ impl Engine {
                             items: Vec::new(),
                             ticket: Some(Box::new(status)),
                             has_active_interest,
+                            guidance: None,
+                            preamble_own,
+                            preamble_peer,
                         },
                         Some(delivery),
                         None,
@@ -298,6 +349,11 @@ impl Engine {
                 .await
             {
                 let has_active_interest = self.has_active_interest(&ep).await;
+                let notices = notices
+                    .into_iter()
+                    .map(|n| gate_wake_notice(n, caller))
+                    .collect();
+                let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
                 return Ok((
                     WaitResult::Ready {
                         delivery: delivery.clone(),
@@ -305,6 +361,9 @@ impl Engine {
                         items,
                         ticket: None,
                         has_active_interest,
+                        guidance: None,
+                        preamble_own,
+                        preamble_peer,
                     },
                     Some(delivery),
                     None,
@@ -344,6 +403,11 @@ impl Engine {
                             }
                         };
                         let has_active_interest = self.has_active_interest(&ep).await;
+                        let notices = notices
+                            .into_iter()
+                            .map(|n| gate_wake_notice(n, caller))
+                            .collect();
+                        let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
                         return Ok((
                             WaitResult::Ready {
                                 delivery: delivery.clone(),
@@ -351,6 +415,9 @@ impl Engine {
                                 items,
                                 ticket: None,
                                 has_active_interest,
+                                guidance: None,
+                                preamble_own,
+                                preamble_peer,
                             },
                             Some(delivery),
                             Some(guard),
@@ -684,6 +751,8 @@ mod tests {
                     session_closed_title: None,
                     origin_evidence: None,
                     peer_route_grant: None,
+                    session: None,
+                    seq: 0,
                 });
                 eng_p.bump();
             });

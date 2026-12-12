@@ -100,6 +100,7 @@ async fn hook_exits_0_on_allow_and_handshakes_as_client_kind_hook() {
                 ipc_version: IPC_VERSION,
                 view_contract: VIEW_CONTRACT_VERSION,
                 bound_endpoint: Some("claude:payments".into()),
+                daemon_build: None,
             })
             .unwrap(),
         )
@@ -161,6 +162,7 @@ async fn hook_exits_0_with_verified_deny_json_when_daemon_blocks_tool_call() {
                 ipc_version: IPC_VERSION,
                 view_contract: VIEW_CONTRACT_VERSION,
                 bound_endpoint: Some("claude:payments".into()),
+                daemon_build: None,
             })
             .unwrap(),
         )
@@ -359,6 +361,7 @@ async fn hook_strips_utf8_bom_from_stdin_json() {
                 ipc_version: IPC_VERSION,
                 view_contract: VIEW_CONTRACT_VERSION,
                 bound_endpoint: Some("ep-claude-test".into()),
+                daemon_build: None,
             })
             .unwrap(),
         )
@@ -401,6 +404,7 @@ async fn hook_accepts_empty_stdin_as_empty_json_object() {
                 ipc_version: IPC_VERSION,
                 view_contract: VIEW_CONTRACT_VERSION,
                 bound_endpoint: Some("ep-claude-test".into()),
+                daemon_build: None,
             })
             .unwrap(),
         )
@@ -455,6 +459,7 @@ async fn unbound_pretool_hook_falls_back_to_live_confine_markers() {
                 ipc_version: IPC_VERSION,
                 view_contract: VIEW_CONTRACT_VERSION,
                 bound_endpoint: None,
+                daemon_build: None,
             })
             .unwrap(),
         )

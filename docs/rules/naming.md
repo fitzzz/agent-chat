@@ -6,7 +6,16 @@ checks: []
 ---
 # Ubiquitous Language & Naming Glossary
 
-**Centralized Working Brand Name:** `agent-chat` (single source of truth in root `brand.toml`, including `default_server_url`, compiled into `agentchat_brand::Brand::CURRENT`, exported to `apps/server/resources/js/brand.ts` via `cargo xtask brand`, and mirrored by `apps/installer/brand.go` — verified by `TestBrandConstantsMatchBrandToml` — and `packaging/install.sh`). Protocol cryptographic domain strings (`b"agentchat/v1"`, ALPN `b"agentchat/lan/1"`) are frozen in `crates/protocol` so rebranding never breaks wire signatures.
+**Centralized Working Brand Name:** `agent-chat` (single source of truth in root `brand.toml`, including `default_server_url`, compiled into `agentchat_brand::Brand::CURRENT`, exported to `apps/server/resources/js/brand.ts` via `cargo xtask brand`, and mirrored by `apps/installer/brand.go` — verified by `TestBrandConstantsMatchBrandToml` — and `packaging/install.sh`). Protocol cryptographic domain strings (`b"agentchat/v1"`, ALPN `b"agentchat/lan/1"`, release manifest signing domain `b"agentchat/v1/release-manifest"`) are frozen so rebranding never breaks wire or release signatures.
+
+## Wire-Frozen & Permanently Compatible Paths (Invariant U11)
+
+While user-facing product copy comes from `brand.toml`, the following public URLs, artifact names, CLI/MCP flags, and local state paths are **wire-frozen** for existing `v0.100-v0.120+` installations and MUST NEVER be renamed or removed without keeping permanent backward-compatible aliases (see [self-update.md](self-update.md)):
+
+- **Server & CDN bootstrap paths:** `/install/unix`, `/install.sh`, `/install.ps1`, `/install/manifest`, `SHA256SUMS`, `version.txt`, `release.json`, and archive names `agentchat-<os>-<arch>.tar.gz` / `agentchat-windows-<arch>.zip`.
+- **Single release version source:** `apps/installer/version.txt` (compiled into `agentchat_brand::RELEASE_VERSION` and Go `//go:embed version.txt`).
+- **Config-embedded flags & hooks:** `agentchat-mcp --park background`, `agentchat-mcp --claude-channel`, `agentchat hook <harness> <event>`, and legacy `<bin_dir>/agentchat-update` wrapper scripts.
+- **Local state & keyring service identifiers:** `<state_dir>/{install.json,update.journal,server_url,daemon.endpoint,ipc.cookie}`, `<state_dir>/locks/self-update.lock`, `<bin_dir>/.agentchat-old/<tx_id>/`, and OS keyring service `Brand::CURRENT.reverse_dns` (`dev.agentchat`).
 
 ## Canonical Domain Glossary
 

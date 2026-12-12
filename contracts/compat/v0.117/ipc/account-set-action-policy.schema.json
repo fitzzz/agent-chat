@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`account.set_action_policy` (local human surfaces only).",
+  "properties": {
+    "allow_own_computer_actions": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "allow_own_computer_actions"
+  ],
+  "title": "AccountSetActionPolicyParams",
+  "type": "object"
+}

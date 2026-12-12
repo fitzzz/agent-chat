@@ -41,6 +41,12 @@
       },
       "type": "array"
     },
+    "guidance": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "has_active_interest": {
       "default": false,
       "type": "boolean"

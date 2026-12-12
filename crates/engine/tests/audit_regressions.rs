@@ -124,6 +124,7 @@ fn hook_caller(node: &Node) -> Caller {
         kind: ClientKind::Hook,
         tty: false,
         endpoint: Some(node.endpoint.clone()),
+        capabilities: Default::default(),
     }
 }
 
@@ -1108,6 +1109,7 @@ async fn es31_es32_es33_es43_es44_es57_action_hold_lifecycle() {
         kind: ClientKind::Cli,
         tty: true,
         endpoint: None,
+        capabilities: Default::default(),
     };
     let bad_cli = alice
         .engine
@@ -1333,6 +1335,7 @@ async fn es40_unbound_mcp_ask_and_connect_rejected() {
         kind: ClientKind::McpShim,
         tty: false,
         endpoint: None,
+        capabilities: Default::default(),
     };
 
     let ask_err = bob

@@ -7,10 +7,12 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher as _, Hasher as _};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use agentchat_ipc_contract::{AckParams, DeliveryId, ListenerKind, WaitParams, WaitResult};
+use agentchat_ipc_contract::{
+    AckParams, DaemonBuildInfo, DeliveryId, ListenerKind, WaitParams, WaitResult,
+};
 use agentchat_policy::Limits;
 use rmcp::model::{
     CustomNotification, ProgressNotificationParam, ProgressToken, ServerNotification,
@@ -25,6 +27,10 @@ use crate::daemon::{ACK_TIMEOUT, CONNECT_TIMEOUT, DaemonError, DaemonTarget, Ded
 
 /// Spec backoff schedule on daemon disconnect/restart (milliseconds).
 pub const DEFAULT_BACKOFF_MS: &[u64] = &[250, 500, 1_000, 2_000, 5_000];
+
+/// Maximum duration to keep retrying `-32000` cookie rejection during a single reconnect episode
+/// (`COOKIE_GRACE_S = 10 s` + margin) before surfacing a permanent auth failure (`fable-15`).
+const DEFAULT_COOKIE_RETRY_BUDGET: Duration = Duration::from_secs(15);
 
 /// Progress keepalive handle for backgrounded MCP tool calls (`--park background`).
 #[derive(Clone)]
@@ -81,8 +87,11 @@ pub enum WaitLoopError {
 #[derive(Clone)]
 pub struct WakeClient {
     target: DaemonTarget,
+    daemon_build: Option<Arc<StdMutex<Option<DaemonBuildInfo>>>>,
+    boot_notify: Option<Arc<Notify>>,
     backoff_ms: &'static [u64],
     progress_interval_s: u32,
+    cookie_retry_budget: Duration,
 }
 
 impl std::fmt::Debug for WakeClient {
@@ -139,9 +148,25 @@ impl WakeClient {
     pub fn new(target: DaemonTarget) -> Self {
         Self {
             target,
+            daemon_build: None,
+            boot_notify: None,
             backoff_ms: DEFAULT_BACKOFF_MS,
             progress_interval_s: Limits::default().park_progress_interval_s,
+            cookie_retry_budget: DEFAULT_COOKIE_RETRY_BUDGET,
         }
+    }
+
+    /// Attaches a shared `DaemonBuildInfo` sink + notify handle so IPC #2 reconnects also drive
+    /// daemon-authoritative guidance catalog refresh (`astra-29`).
+    #[must_use]
+    pub fn with_build_observer(
+        mut self,
+        daemon_build: Arc<StdMutex<Option<DaemonBuildInfo>>>,
+        boot_notify: Arc<Notify>,
+    ) -> Self {
+        self.daemon_build = Some(daemon_build);
+        self.boot_notify = Some(boot_notify);
+        self
     }
 
     /// Returns a cloned [`WakeClient`] pinned to an immutable per-call target with the given
@@ -150,8 +175,30 @@ impl WakeClient {
     pub fn for_codex_session(&self, codex_session_id: Option<&str>) -> Self {
         Self {
             target: self.target.with_codex_session_hint(codex_session_id),
+            daemon_build: self.daemon_build.clone(),
+            boot_notify: self.boot_notify.clone(),
             backoff_ms: self.backoff_ms,
             progress_interval_s: self.progress_interval_s,
+            cookie_retry_budget: self.cookie_retry_budget,
+        }
+    }
+
+    fn observe_daemon_build(&self, build: Option<DaemonBuildInfo>) {
+        let changed = if let Some(slot) = &self.daemon_build {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let old_key = guard
+                .as_ref()
+                .map(|b| (b.boot_id.clone(), b.guidance_rev.clone()));
+            let new_key = build
+                .as_ref()
+                .map(|b| (b.boot_id.clone(), b.guidance_rev.clone()));
+            *guard = build;
+            old_key != new_key
+        } else {
+            false
+        };
+        if changed && let Some(notify) = &self.boot_notify {
+            notify.notify_one();
         }
     }
 
@@ -159,6 +206,13 @@ impl WakeClient {
     #[must_use]
     pub fn with_backoff_ms(mut self, backoff_ms: &'static [u64]) -> Self {
         self.backoff_ms = backoff_ms;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_cookie_retry_budget(mut self, budget: Duration) -> Self {
+        self.cookie_retry_budget = budget;
         self
     }
 
@@ -272,6 +326,7 @@ impl WakeClient {
         let deadline = tokio::time::Instant::now() + total_window;
         let mut expected_endpoint: Option<String> = None;
         let mut attempt: usize = 0;
+        let mut first_cookie_reject: Option<tokio::time::Instant> = None;
         loop {
             if cancel.is_cancelled() {
                 return Err(WaitLoopError::Cancelled);
@@ -290,7 +345,55 @@ impl WakeClient {
                 res = DedicatedConnection::open_with_timeout(&self.target, open_timeout) => res,
             };
             let mut conn = match open_res {
-                Ok(c) => c,
+                Ok(c) => {
+                    attempt = 0;
+                    first_cookie_reject = None;
+                    self.observe_daemon_build(c.daemon_build().cloned());
+                    c
+                }
+                Err(DaemonError::Rejected {
+                    code: -32000,
+                    message,
+                }) => {
+                    let now = tokio::time::Instant::now();
+                    let started = *first_cookie_reject.get_or_insert(now);
+                    if now.saturating_duration_since(started) >= self.cookie_retry_budget {
+                        return Err(WaitLoopError::Daemon(DaemonError::Rejected {
+                            code: -32000,
+                            message: format!(
+                                "{message} (cookie path: {})",
+                                self.target.cookie_path.display()
+                            ),
+                        }));
+                    }
+                    tracing::debug!(attempt, %message, "wake IPC #2 hit transient -32000 cookie race; backing off");
+                    let cookie_deadline = deadline.min(started + self.cookie_retry_budget);
+                    match self
+                        .sleep_backoff_until(attempt, &cancel, cookie_deadline)
+                        .await
+                    {
+                        SleepBackoffOutcome::Ready => {
+                            attempt = attempt.saturating_add(1);
+                            continue;
+                        }
+                        SleepBackoffOutcome::Cancelled => return Err(WaitLoopError::Cancelled),
+                        SleepBackoffOutcome::DeadlineElapsed => {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Ok(WaitOutcome {
+                                    result: WaitResult::Timeout,
+                                    conn: None,
+                                });
+                            }
+                            return Err(WaitLoopError::Daemon(DaemonError::Rejected {
+                                code: -32000,
+                                message: format!(
+                                    "{message} (cookie path: {})",
+                                    self.target.cookie_path.display()
+                                ),
+                            }));
+                        }
+                    }
+                }
                 Err(err @ (DaemonError::Unsupported(_) | DaemonError::Rejected { .. })) => {
                     return Err(WaitLoopError::Daemon(err));
                 }
@@ -439,6 +542,7 @@ pub fn spawn_channel_pump(
                 match open_res {
                     Ok(c) => {
                         attempt = 0;
+                        wake.observe_daemon_build(c.daemon_build().cloned());
                         conn = Some(c);
                     }
                     Err(DaemonError::Unsupported(m)) => {
@@ -561,7 +665,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let endpoint = dir.join("d.sock").to_string_lossy().into_owned();
         let cookie_path = dir.join("ipc.cookie");
-        std::fs::write(&cookie_path, [0x11_u8; 32]).unwrap();
+        std::fs::write(&cookie_path, "aa".repeat(32)).unwrap();
         let target = DaemonTarget {
             ipc: Arc::new(PortableIpc),
             endpoint,
@@ -728,6 +832,160 @@ mod tests {
                 "01a26122-aaaa-7000-8000-000000000001"
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_loop_retries_32000_cookie_rejection_and_propagates_codex_hint() {
+        let (dir, target) = temp_target("cookie-codex");
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let cookie_path = target.cookie_path.clone();
+
+        let base = WakeClient::new(target).with_backoff_ms(&[5]);
+        let wake = base.for_codex_session(Some("01a26122-cccc-7000-8000-000000000003"));
+
+        let server = tokio::spawn(async move {
+            // Reject first 4 attempts with -32000 so both DedicatedConnection::open's inner
+            // retries AND WakeClient::wait_loop's outer -32000 retry path are exercised!
+            for attempt in 0..4usize {
+                let conn = listener.accept().await.unwrap();
+                let (r, mut w) = tokio::io::split(conn.stream);
+                let mut lines = BufReader::new(r).lines();
+                let hello: serde_json::Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(
+                    hello["params"]["shim"]["markers"][CODEX_SESSION_MARKER],
+                    "01a26122-cccc-7000-8000-000000000003"
+                );
+                if attempt == 3 {
+                    std::fs::write(&cookie_path, "cc".repeat(32)).unwrap();
+                }
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": hello["id"],
+                    "error": { "code": -32000, "message": "invalid ipc cookie" }
+                });
+                w.write_all(format!("{err}\n").as_bytes()).await.unwrap();
+                w.flush().await.unwrap();
+            }
+
+            // 5th attempt succeeds with the rotated cookie and returns Idle.
+            let conn = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(conn.stream);
+            let mut lines = BufReader::new(r).lines();
+            let hello: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(hello["params"]["cookie"], "cc".repeat(32));
+            assert_eq!(
+                hello["params"]["shim"]["markers"][CODEX_SESSION_MARKER],
+                "01a26122-cccc-7000-8000-000000000003"
+            );
+            let ok_hello = json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "result": { "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_codex_c" }
+            });
+            w.write_all(format!("{ok_hello}\n").as_bytes())
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+
+            let wait: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(wait["method"], "mcp.wait");
+            let ok_wait = json!({
+                "jsonrpc": "2.0",
+                "id": wait["id"],
+                "result": { "outcome": "idle" }
+            });
+            w.write_all(format!("{ok_wait}\n").as_bytes())
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+        });
+
+        let outcome = wake
+            .wait_loop(
+                WaitParams {
+                    ticket: None,
+                    kind: ListenerKind::ToolResult,
+                    max_wait_s: 5,
+                    include_notes: false,
+                },
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("wait_loop must survive -32000 cookie rotation race");
+        assert_eq!(outcome.result, WaitResult::Idle);
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_loop_gives_up_on_permanent_32000_cookie_rejection_within_budget() {
+        let (dir, target) = temp_target("cookie-perm-reject");
+        let expected_cookie_display = target.cookie_path.display().to_string();
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let cancel_srv = CancellationToken::new();
+        let cancel_srv_task = cancel_srv.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = cancel_srv_task.cancelled() => break,
+                    acc = listener.accept() => {
+                        let Ok(conn) = acc else { break };
+                        let (r, mut w) = tokio::io::split(conn.stream);
+                        let mut lines = BufReader::new(r).lines();
+                        if let Ok(Some(line)) = lines.next_line().await
+                            && let Ok(hello) = serde_json::from_str::<serde_json::Value>(&line)
+                        {
+                            let err = json!({
+                                "jsonrpc": "2.0",
+                                "id": hello["id"],
+                                "error": { "code": -32000, "message": "invalid ipc cookie" }
+                            });
+                            let _ = w.write_all(format!("{err}\n").as_bytes()).await;
+                            let _ = w.flush().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let wake = WakeClient::new(target)
+            .with_backoff_ms(&[10])
+            .with_cookie_retry_budget(Duration::from_millis(250));
+        let started = tokio::time::Instant::now();
+        let err = wake
+            .wait_loop(
+                WaitParams {
+                    ticket: None,
+                    kind: ListenerKind::ToolResult,
+                    max_wait_s: 10,
+                    include_notes: false,
+                },
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "permanent -32000 must fail within bounded retry budget"
+        );
+        match err {
+            WaitLoopError::Daemon(DaemonError::Rejected { code, message }) => {
+                assert_eq!(code, -32000);
+                assert!(
+                    message.contains(&expected_cookie_display),
+                    "error should include cookie path: {message}"
+                );
+            }
+            other => panic!("expected Rejected(-32000), got {other:?}"),
+        }
+        cancel_srv.cancel();
+        let _ = server.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
