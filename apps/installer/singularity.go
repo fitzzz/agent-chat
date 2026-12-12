@@ -42,13 +42,17 @@ func singPlace(w, rows, top int, knock image.Rectangle) singGeo {
 	if knock.Empty() {
 		return g
 	}
-	// Rows fully in view above the page: the clearing's top row and the one
-	// below it are the page's margin.
-	room := float64(knock.Min.Y - top - 1)
-	// The ring reaches about 1.3 radii up and down, and a row is two columns.
-	if fit := room / 1.3; room >= 6 && fit >= 3 {
+	// Header text and rule sit at rows 0..top-1 and cast a 2-row feathered
+	// halo (rows top and top+1); the page clearing begins at knock.Min.Y and
+	// casts a ~1.5-row halo above it. Fit the full upper photon ring
+	// (rs <= 1.65 -> 0.825*R rows above cy) and lower disk (~0.90*R rows
+	// below cy) cleanly inside that unclipped band.
+	yMin := float64(top) + 2.0
+	yMax := float64(knock.Min.Y) - 1.5
+	clear := yMax - yMin
+	if fit := clear / 1.72; clear >= 5.5 && fit >= 3 {
 		g.r = math.Min(base, fit)
-		g.cy = float64(top) + room/2 - 0.5
+		g.cy = yMin + clear*0.48
 	}
 	return g
 }

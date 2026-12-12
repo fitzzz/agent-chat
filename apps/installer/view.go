@@ -61,6 +61,12 @@ func (m *model) frameLines() []string {
 	w := max(1, min(page.w, cw))
 	left := mx + (cw-w)/2
 	top := (bodyH - len(page.lines)) / 2
+	if m.step == stepSignIn && bodyH > len(page.lines)+6 {
+		// Leave room above the Sign in card so the full Singularity (upper
+		// photon ring, event horizon, and front disk) sits cleanly below the
+		// header halo instead of clipping into row 2.
+		top = min(bodyH-len(page.lines)-3, (bodyH-len(page.lines))*3/4)
+	}
 	m.blockX, m.blockY = left, 2+top
 
 	pad := strings.Repeat(" ", left)

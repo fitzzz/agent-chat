@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"image"
+	"math"
 	"strings"
 	"testing"
 	"unicode"
@@ -528,6 +529,45 @@ func TestSingularityOnSignIn(t *testing.T) {
 	out := disk.paintBackdrop(lines, image.Rectangle{})
 	if !strings.ContainsAny(strings.Join(out, ""), "@%#") {
 		t.Fatal("the disk should have bright filaments near the horizon")
+	}
+}
+
+// On normal and tall terminals the full Singularity sits below the header's
+// feathered halo so the upper photon-ring arc over the event horizon is never
+// sliced flat.
+func TestSingularityUpperLobeUnclippedOnSignIn(t *testing.T) {
+	for _, sz := range [][2]int{{120, 38}, {160, 48}} {
+		f := newFake(t, func(s *fakeState) { s.SignedIn, s.Running, s.Server = false, false, "" })
+		m := newTestModel(t, f.be, sz[0], sz[1], options{noMotion: true})
+		press(m, "enter") // Sign in (signChoose)
+		raw := strings.Split(m.View().Content, "\n")
+		geo := singPlace(m.width, m.height, 2, m.knock)
+		if topEdge := geo.cy - 0.825*geo.r; topEdge < 3.8 {
+			t.Fatalf("%dx%d: upper photon ring reaches row %.2f (inside header halo); cy=%.2f r=%.2f knock=%v",
+				sz[0], sz[1], topEdge, geo.cy, geo.r, m.knock)
+		}
+		// Check that bright photon-ring glyphs actually render directly above
+		// the event-horizon shadow (rows 4..ceil(cy - r/2), centered on cx).
+		cx := int(geo.cx)
+		half := max(2, int(geo.r/2))
+		horizonTop := int(math.Ceil(geo.cy - geo.r/2))
+		upperHits := 0
+		for y := 4; y <= horizonTop && y < len(raw); y++ {
+			plain := []rune(ansi.Strip(raw[y]))
+			for x := max(0, cx-half); x <= min(len(plain)-1, cx+half); x++ {
+				if strings.ContainsRune("@%#x+*:", plain[x]) {
+					upperHits++
+				}
+			}
+		}
+		if upperHits < 3 {
+			var dump strings.Builder
+			for y := 0; y < min(22, len(raw)); y++ {
+				fmt.Fprintf(&dump, "%02d: %s\n", y, ansi.Strip(raw[y]))
+			}
+			t.Fatalf("%dx%d: expected visible upper photon ring arc above shadow (rows 4..%d, geo=%+v knock=%v), got %d glyphs:\n%s",
+				sz[0], sz[1], horizonTop, geo, m.knock, upperHits, dump.String())
+		}
 	}
 }
 
