@@ -133,6 +133,40 @@ pub fn full(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
     full_with_gen(view, 0)
 }
 
+/// Formats a concise group-chat subtitle (`"Group · Kris, Lum"` or `"Group · A, B, C, +2"`)
+/// from `SharedState::connected_peers` when 2 or more peers are connected (ICR GROUP-CHAT-001).
+#[must_use]
+pub fn format_group_subtitle(connected_peers: &[String]) -> Option<String> {
+    if connected_peers.len() < 2 {
+        return None;
+    }
+    let names: Vec<&str> = connected_peers
+        .iter()
+        .map(|entry| {
+            entry
+                .split(" · ")
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(entry.as_str())
+        })
+        .collect();
+    let visible = names.len().min(3);
+    let mut summary = names[..visible].join(", ");
+    if names.len() > 3 {
+        let extra = names.len() - 3;
+        summary.push_str(&format!(", +{extra}"));
+    }
+    Some(format!("Group · {summary}"))
+}
+
+fn session_submenu_label(title: &str, connected_peers: &[String]) -> String {
+    match format_group_subtitle(connected_peers) {
+        Some(subtitle) => format!("{title} ({subtitle})"),
+        None => title.to_string(),
+    }
+}
+
 /// The full menu keyed by snapshot generation and target identity (hold/request/session/token)
 /// so reordered lists never misdirect a stale click.
 #[must_use]
@@ -216,6 +250,10 @@ pub fn full_with_gen(
         let mut sessions = Vec::new();
         for (row, state) in &shared {
             let mut sub = Vec::new();
+            if let Some(subtitle) = format_group_subtitle(&state.connected_peers) {
+                sub.push(TrayMenuItem::Header { label: subtitle });
+                sub.push(TrayMenuItem::Separator);
+            }
             for (m, mode) in copy::ANSWERING_MODES.iter().enumerate() {
                 let id = format!("g{generation}:session:{}:mode:{m}", state.session);
                 targets.insert(
@@ -246,7 +284,7 @@ pub fn full_with_gen(
                 enabled: true,
             });
             sessions.push(TrayMenuItem::Submenu {
-                label: row.title.clone(),
+                label: session_submenu_label(&row.title, &state.connected_peers),
                 items: sub,
             });
         }
@@ -319,7 +357,12 @@ pub fn placeholder(brand: &Brand, reachable: bool) -> (TrayModel, BTreeMap<Strin
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, reason = "tests fail loudly")]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "tests fail loudly"
+    )]
 
     use agentchat_viewmodel::ConnectionState;
 
@@ -401,6 +444,130 @@ mod tests {
         }
         for label in [MENU_OPEN_PANEL, MENU_PAUSE, MENU_RESUME, MENU_OPEN_WEB] {
             assert!(!label.contains('\u{2014}'));
+        }
+    }
+
+    #[test]
+    fn group_session_submenu_formats_concise_group_label_and_overflow_count() {
+        use agentchat_protocol::{ActionPolicy, AnsweringMode, SharedSessionId};
+        use agentchat_viewmodel::{SessionRow, SharedState};
+
+        assert_eq!(format_group_subtitle(&[]), None);
+        assert_eq!(format_group_subtitle(&["Kris · kris-laptop".into()]), None);
+        assert_eq!(
+            format_group_subtitle(&["Kris · kris-laptop".into(), "Lum · lum-xps".into()])
+                .as_deref(),
+            Some("Group · Kris, Lum")
+        );
+        assert_eq!(
+            format_group_subtitle(&[
+                "Kris · kris-laptop".into(),
+                "Lum · lum-xps".into(),
+                "Sam · sam-mac".into(),
+                "Pat · pat-box".into(),
+                "Alex · alex-pc".into(),
+            ])
+            .as_deref(),
+            Some("Group · Kris, Lum, Sam, +2")
+        );
+
+        let mut v = view(false, Tone::Active);
+        v.sessions = vec![
+            SessionRow {
+                key: "s1".into(),
+                title: "Solo 1:1".into(),
+                runs_in: "Claude Code".into(),
+                shared: Some(SharedState {
+                    session: SharedSessionId::from_timestamp_and_random(1, [1; 10]),
+                    mode: AnsweringMode::AskMeFirst,
+                    share_url: None,
+                    active_grants: 1,
+                    action_policy: None,
+                    effective_action_policy: ActionPolicy::default(),
+                    connected_peers: vec!["Kris · kris-laptop".into()],
+                    is_grantee: false,
+                }),
+                wakes_by_itself: true,
+            },
+            SessionRow {
+                key: "s2".into(),
+                title: "Business Automation Plan".into(),
+                runs_in: "Claude Code".into(),
+                shared: Some(SharedState {
+                    session: SharedSessionId::from_timestamp_and_random(2, [2; 10]),
+                    mode: AnsweringMode::AskMeFirst,
+                    share_url: None,
+                    active_grants: 2,
+                    action_policy: None,
+                    effective_action_policy: ActionPolicy::default(),
+                    connected_peers: vec!["Kris · kris-laptop".into(), "Lum · lum-xps".into()],
+                    is_grantee: false,
+                }),
+                wakes_by_itself: true,
+            },
+            SessionRow {
+                key: "s3".into(),
+                title: "Big Group".into(),
+                runs_in: "Codex".into(),
+                shared: Some(SharedState {
+                    session: SharedSessionId::from_timestamp_and_random(3, [3; 10]),
+                    mode: AnsweringMode::AskMeFirst,
+                    share_url: None,
+                    active_grants: 4,
+                    action_policy: None,
+                    effective_action_policy: ActionPolicy::default(),
+                    connected_peers: vec![
+                        "Kris · kris-laptop".into(),
+                        "Lum · lum-xps".into(),
+                        "Sam · sam-mac".into(),
+                        "Pat · pat-box".into(),
+                    ],
+                    is_grantee: false,
+                }),
+                wakes_by_itself: true,
+            },
+        ];
+
+        let (model, _) = full(&v);
+        let shared_sub = model
+            .items
+            .iter()
+            .find_map(|item| match item {
+                TrayMenuItem::Submenu { label, items } if label == copy::MENU_SHARED_SESSIONS => {
+                    Some(items)
+                }
+                _ => None,
+            })
+            .expect("shared sessions submenu");
+
+        let sub_labels: Vec<&str> = shared_sub
+            .iter()
+            .filter_map(|i| match i {
+                TrayMenuItem::Submenu { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sub_labels,
+            vec![
+                "Solo 1:1",
+                "Business Automation Plan (Group · Kris, Lum)",
+                "Big Group (Group · Kris, Lum, Sam, +1)",
+            ]
+        );
+        // Group session submenus also include a crisp subtitle header without em-dashes.
+        let TrayMenuItem::Submenu {
+            items: group_items, ..
+        } = &shared_sub[1]
+        else {
+            panic!("expected submenu");
+        };
+        assert!(matches!(
+            &group_items[0],
+            TrayMenuItem::Header { label } if label == "Group · Kris, Lum"
+        ));
+        for lbl in sub_labels {
+            assert!(!lbl.contains('\u{2014}'));
         }
     }
 }

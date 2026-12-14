@@ -111,6 +111,25 @@ enum Command {
     },
     /// List agent sessions on this machine and how they are shared.
     Sessions,
+    /// Show active group chats and connected teammates.
+    Who {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a message to a connected teammate or group chat.
+    Ask {
+        /// Recipient name, handle, group title, or `everyone`.
+        peer: String,
+        /// Message text to send.
+        text: String,
+        /// Optional seconds to wait inline for a reply (0 = fire and forget).
+        #[arg(long)]
+        wait_s: Option<u32>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Share the current session with a teammate.
     Share {
         #[arg(long)]
@@ -426,6 +445,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         },
         Command::Status { json } => commands::status(&target()?, json).await,
         Command::Sessions => commands::sessions(&target()?).await,
+        Command::Who { json } => commands::who(&target()?, json).await,
+        Command::Ask {
+            peer,
+            text,
+            wait_s,
+            json,
+        } => commands::ask(&target()?, peer, text, wait_s, json).await,
         Command::Share { title, mode, paths } => {
             let mode = mode.as_deref().map(commands::parse_mode).transpose()?;
             commands::share(&target()?, title, mode, paths).await
@@ -749,6 +775,29 @@ mod tests {
         assert!(matches!(
             doctor_json.command,
             Command::Doctor { json: true }
+        ));
+        let who_cmd = Cli::try_parse_from(["agentchat", "who"]).unwrap();
+        assert!(matches!(who_cmd.command, Command::Who { json: false }));
+        let who_json = Cli::try_parse_from(["agentchat", "who", "--json"]).unwrap();
+        assert!(matches!(who_json.command, Command::Who { json: true }));
+        let ask_cmd = Cli::try_parse_from([
+            "agentchat",
+            "ask",
+            "everyone",
+            "Let's plan",
+            "--wait-s",
+            "5",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ask_cmd.command,
+            Command::Ask {
+                ref peer,
+                ref text,
+                wait_s: Some(5),
+                json: true,
+            } if peer == "everyone" && text == "Let's plan"
         ));
         let update_cmd = Cli::try_parse_from([
             "agentchat",
