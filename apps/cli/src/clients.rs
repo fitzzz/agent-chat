@@ -593,19 +593,21 @@ fn run_command_with_timeout(
         .ok()?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let out_reader = std::thread::spawn(move || {
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    let _out_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = stdout_pipe {
             let _ = p.take(MAX_PROBE_OUTPUT_BYTES).read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_reader = std::thread::spawn(move || {
+    let _err_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = stderr_pipe {
             let _ = p.take(MAX_PROBE_OUTPUT_BYTES).read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -631,8 +633,14 @@ fn run_command_with_timeout(
         // Child has been killed & reaped; let reader threads finish draining/closing without blocking caller indefinitely.
         return None;
     };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    let remaining_out = deadline.saturating_duration_since(std::time::Instant::now());
+    let Ok(stdout) = out_rx.recv_timeout(remaining_out) else {
+        return None;
+    };
+    let remaining_err = deadline.saturating_duration_since(std::time::Instant::now());
+    let Ok(stderr) = err_rx.recv_timeout(remaining_err) else {
+        return None;
+    };
     Some(std::process::Output {
         status,
         stdout,
@@ -997,8 +1005,14 @@ pub struct ClientInventoryItem {
     pub display_name: String,
     pub detected: bool,
     pub configured: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_channel: bool,
     pub hooks_supported: bool,
     pub hooks_configured: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hooks_incomplete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<ProbedBinary>,
     pub provenance: String,
@@ -3550,40 +3564,20 @@ fn apply_edits_locked(state_dir: &Path, edits: &[PlannedEdit]) -> Result<ApplyRe
                 }
             }
             Err(err) => {
-                // Transactional rollback in reverse order, capturing any compensation failure.
-                let mut rollback_failures = Vec::new();
-                for rev_idx in applied.into_iter().rev() {
-                    let prev_edit = &edits[rev_idx];
-                    if let Some(orig_bytes) = &disk_originals[rev_idx] {
-                        if let Err(rb_err) = write_atomic_with_perms(
-                            &prev_edit.real_path,
-                            orig_bytes,
-                            disk_perms[rev_idx].clone(),
-                        ) {
-                            rollback_failures
-                                .push(format!("{}: {rb_err}", prev_edit.real_path.display()));
-                        }
-                    } else if let Err(rb_err) = std::fs::remove_file(&prev_edit.real_path)
-                        && rb_err.kind() != std::io::ErrorKind::NotFound
-                    {
-                        rollback_failures
-                            .push(format!("{}: {rb_err}", prev_edit.real_path.display()));
-                    }
-                }
-                if rollback_failures.is_empty() {
-                    return Err(CliError::Io(format!(
-                        "{err} (rolled back earlier edits in transaction {tx_id})"
-                    )));
-                }
-                return Err(CliError::Io(format!(
-                    "{err}; INCOMPLETE rollback in transaction {tx_id} — manual recovery may be required (`agentchat clients rollback {tx_id}`): {}",
-                    rollback_failures.join("; ")
-                )));
+                return Err(compensate_applied_edits(
+                    edits,
+                    &applied,
+                    &disk_originals,
+                    &disk_perms,
+                    &tx_id,
+                    err,
+                ));
             }
         }
     }
 
-    // Phase 4: Update install ledger under the already-held ledger lock and propagate errors.
+    // Phase 4: Update install ledger under the already-held ledger lock; compensate all edits if
+    // persisting the ledger fails so files and ledger never diverge.
     let mut ledger = prev_ledger;
     for edit in edits {
         let key = InstallLedger::path_key(&edit.real_path);
@@ -3625,7 +3619,16 @@ fn apply_edits_locked(state_dir: &Path, edits: &[PlannedEdit]) -> Result<ApplyRe
             }
         }
     }
-    ledger.save(state_dir)?;
+    if let Err(err) = ledger.save(state_dir) {
+        return Err(compensate_applied_edits(
+            edits,
+            &applied,
+            &disk_originals,
+            &disk_perms,
+            &tx_id,
+            err,
+        ));
+    }
 
     Ok(ApplyResult {
         contract_version: CLIENTS_CONTRACT_VERSION,
@@ -3634,6 +3637,43 @@ fn apply_edits_locked(state_dir: &Path, edits: &[PlannedEdit]) -> Result<ApplyRe
         updated_paths,
         removed_paths,
     })
+}
+
+fn compensate_applied_edits(
+    edits: &[PlannedEdit],
+    applied: &[usize],
+    disk_originals: &[Option<Vec<u8>>],
+    disk_perms: &[Option<std::fs::Permissions>],
+    tx_id: &str,
+    err: CliError,
+) -> CliError {
+    let mut rollback_failures = Vec::new();
+    for &rev_idx in applied.iter().rev() {
+        let prev_edit = &edits[rev_idx];
+        if let Some(orig_bytes) = &disk_originals[rev_idx] {
+            if let Err(rb_err) = write_atomic_with_perms(
+                &prev_edit.real_path,
+                orig_bytes,
+                disk_perms[rev_idx].clone(),
+            ) {
+                rollback_failures.push(format!("{}: {rb_err}", prev_edit.real_path.display()));
+            }
+        } else if let Err(rb_err) = std::fs::remove_file(&prev_edit.real_path)
+            && rb_err.kind() != std::io::ErrorKind::NotFound
+        {
+            rollback_failures.push(format!("{}: {rb_err}", prev_edit.real_path.display()));
+        }
+    }
+    if rollback_failures.is_empty() {
+        CliError::Io(format!(
+            "{err} (rolled back earlier edits in transaction {tx_id})"
+        ))
+    } else {
+        CliError::Io(format!(
+            "{err}; INCOMPLETE rollback in transaction {tx_id} — manual recovery may be required (`agentchat clients rollback {tx_id}`): {}",
+            rollback_failures.join("; ")
+        ))
+    }
 }
 
 /// Restores all files modified in backup transaction `tx_id` after verifying under locks that
@@ -3989,60 +4029,117 @@ fn inspect_file_status(role: &str, path: &Path, format: ConfigFormat) -> ClientF
     }
 }
 
-fn is_json_mcp_configured(path: &Path, format: ConfigFormat, container_paths: &[&[&str]]) -> bool {
+#[derive(Clone, Copy, Debug, Default)]
+struct McpEntryStatus {
+    configured: bool,
+    disabled: bool,
+    claude_channel: bool,
+}
+
+fn inspect_json_mcp(
+    path: &Path,
+    format: ConfigFormat,
+    container_paths: &[&[&str]],
+) -> McpEntryStatus {
     let ConfigDocState::ParsedJson { value, .. } = read_config_doc(path, format) else {
-        return false;
+        return McpEntryStatus::default();
     };
     for container in container_paths {
         for key in legacy_server_keys() {
             let mut full: Vec<&str> = container.to_vec();
             full.push(key);
-            if lookup_nested_value(&value, &full).is_some() {
-                return true;
+            if let Some(entry) = lookup_nested_value(&value, &full) {
+                let disabled = entry.get("disabled").and_then(Value::as_bool) == Some(true)
+                    || entry.get("enabled").and_then(Value::as_bool) == Some(false);
+                let claude_channel =
+                    entry
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .is_some_and(|args| {
+                            args.iter().any(|a| a.as_str() == Some("--claude-channel"))
+                        });
+                return McpEntryStatus {
+                    configured: true,
+                    disabled,
+                    claude_channel,
+                };
             }
         }
     }
-    false
+    McpEntryStatus::default()
 }
 
-fn is_codex_mcp_configured(path: &Path) -> bool {
+fn inspect_codex_mcp(path: &Path) -> McpEntryStatus {
     let ConfigDocState::ParsedToml { doc, .. } = read_config_doc(path, ConfigFormat::Toml) else {
-        return false;
+        return McpEntryStatus::default();
     };
     let Some(servers) = doc
         .get("mcp_servers")
         .and_then(toml_edit::Item::as_table_like)
     else {
-        return false;
+        return McpEntryStatus::default();
     };
-    legacy_server_keys().iter().any(|k| servers.contains_key(k))
+    for key in legacy_server_keys() {
+        if let Some(entry) = servers.get(key) {
+            let disabled = entry.as_table_like().is_some_and(|t| {
+                t.get("enabled").and_then(toml_edit::Item::as_bool) == Some(false)
+                    || t.get("disabled").and_then(toml_edit::Item::as_bool) == Some(true)
+            });
+            return McpEntryStatus {
+                configured: true,
+                disabled,
+                claude_channel: false,
+            };
+        }
+    }
+    McpEntryStatus::default()
 }
 
-fn is_standard_hooks_configured(path: &Path, harness: &str) -> bool {
+fn inspect_standard_hooks(path: &Path, harness: &str) -> (bool, bool) {
     let ConfigDocState::ParsedJson { value, .. } = read_config_doc(path, ConfigFormat::Json) else {
-        return false;
+        return (false, false);
     };
     let Some(hooks) = value.get("hooks").and_then(Value::as_object) else {
-        return false;
+        return (false, false);
     };
-    hooks
+    let any_present = hooks
         .values()
         .filter_map(Value::as_array)
         .flatten()
-        .any(|e| is_agentchat_hook_entry(e, harness))
+        .any(|e| is_agentchat_hook_entry(e, harness));
+    if !any_present {
+        return (false, false);
+    }
+    let all_present = STANDARD_HOOK_EVENTS.iter().all(|event| {
+        hooks
+            .get(*event)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|e| is_agentchat_hook_entry(e, harness)))
+    });
+    (true, !all_present)
 }
 
-fn is_agy_hooks_configured(path: &Path) -> bool {
+fn inspect_agy_hooks(path: &Path) -> (bool, bool) {
     let ConfigDocState::ParsedJson { value, .. } = read_config_doc(path, ConfigFormat::Jsonc)
     else {
-        return false;
+        return (false, false);
     };
-    legacy_agy_owner_keys().iter().any(|owner| {
+    let any_present = legacy_agy_owner_keys().iter().any(|owner| {
+        value
+            .get(*owner)
+            .and_then(Value::as_object)
+            .is_some_and(|set| AGY_HOOK_EVENTS.iter().any(|e| set.contains_key(*e)))
+    });
+    if !any_present {
+        return (false, false);
+    }
+    let all_present = legacy_agy_owner_keys().iter().any(|owner| {
         value
             .get(*owner)
             .and_then(Value::as_object)
             .is_some_and(|set| AGY_HOOK_EVENTS.iter().all(|e| set.contains_key(*e)))
-    })
+    });
+    (true, !all_present)
 }
 
 /// Builds the full 7-harness inventory document for `agentchat clients list --json`.
@@ -4054,7 +4151,7 @@ pub fn list_clients(ctx: &ClientContext, workspace: bool) -> ClientListDocument 
         let detected = is_harness_detected(ctx, harness);
         let mut files = Vec::new();
         let mut warnings = Vec::new();
-        let (configured, hooks_configured) = match harness {
+        let (mcp_status, hooks_configured, hooks_incomplete) = match harness {
             ClientHarness::Agy => {
                 let mcp = ctx.agy_mcp_path(workspace);
                 let hooks = ctx.agy_hooks_path_for(workspace);
@@ -4065,9 +4162,11 @@ pub fn list_clients(ctx: &ClientContext, workspace: bool) -> ClientListDocument 
                 {
                     warnings.push(w);
                 }
+                let (hc, hi) = inspect_agy_hooks(&hooks);
                 (
-                    is_json_mcp_configured(&mcp, ConfigFormat::Jsonc, &[&["mcpServers"]]),
-                    is_agy_hooks_configured(&hooks),
+                    inspect_json_mcp(&mcp, ConfigFormat::Jsonc, &[&["mcpServers"]]),
+                    hc,
+                    hi,
                 )
             }
             ClientHarness::Claude => {
@@ -4075,9 +4174,11 @@ pub fn list_clients(ctx: &ClientContext, workspace: bool) -> ClientListDocument 
                 let hooks = ctx.claude_hooks_path_for(workspace);
                 files.push(inspect_file_status("mcp", &mcp, ConfigFormat::Json));
                 files.push(inspect_file_status("hooks", &hooks, ConfigFormat::Json));
+                let (hc, hi) = inspect_standard_hooks(&hooks, "claude");
                 (
-                    is_json_mcp_configured(&mcp, ConfigFormat::Json, &[&["mcpServers"]]),
-                    is_standard_hooks_configured(&hooks, "claude"),
+                    inspect_json_mcp(&mcp, ConfigFormat::Json, &[&["mcpServers"]]),
+                    hc,
+                    hi,
                 )
             }
             ClientHarness::Codex => {
@@ -4085,20 +4186,15 @@ pub fn list_clients(ctx: &ClientContext, workspace: bool) -> ClientListDocument 
                 let hooks = ctx.codex_hooks_path_for(workspace);
                 files.push(inspect_file_status("mcp", &mcp, ConfigFormat::Toml));
                 files.push(inspect_file_status("hooks", &hooks, ConfigFormat::Json));
-                (
-                    is_codex_mcp_configured(&mcp),
-                    is_standard_hooks_configured(&hooks, "codex"),
-                )
+                let (hc, hi) = inspect_standard_hooks(&hooks, "codex");
+                (inspect_codex_mcp(&mcp), hc, hi)
             }
             ClientHarness::OpenCode => {
                 let mcp = ctx.opencode_mcp_path_for(workspace);
                 files.push(inspect_file_status("mcp", &mcp, ConfigFormat::Jsonc));
                 (
-                    is_json_mcp_configured(
-                        &mcp,
-                        ConfigFormat::Jsonc,
-                        &[&["mcp", "servers"], &["mcp"]],
-                    ),
+                    inspect_json_mcp(&mcp, ConfigFormat::Jsonc, &[&["mcp", "servers"], &["mcp"]]),
+                    false,
                     false,
                 )
             }
@@ -4106,7 +4202,8 @@ pub fn list_clients(ctx: &ClientContext, workspace: bool) -> ClientListDocument 
                 let mcp = ctx.cursor_mcp_path_for(workspace);
                 files.push(inspect_file_status("mcp", &mcp, ConfigFormat::Jsonc));
                 (
-                    is_json_mcp_configured(&mcp, ConfigFormat::Jsonc, &[&["mcpServers"]]),
+                    inspect_json_mcp(&mcp, ConfigFormat::Jsonc, &[&["mcpServers"]]),
+                    false,
                     false,
                 )
             }
@@ -4114,7 +4211,8 @@ pub fn list_clients(ctx: &ClientContext, workspace: bool) -> ClientListDocument 
                 let mcp = ctx.zed_settings_path_for(workspace);
                 files.push(inspect_file_status("mcp", &mcp, ConfigFormat::Jsonc));
                 (
-                    is_json_mcp_configured(&mcp, ConfigFormat::Jsonc, &[&["context_servers"]]),
+                    inspect_json_mcp(&mcp, ConfigFormat::Jsonc, &[&["context_servers"]]),
+                    false,
                     false,
                 )
             }
@@ -4126,23 +4224,23 @@ pub fn list_clients(ctx: &ClientContext, workspace: bool) -> ClientListDocument 
                     ConfigFormat::JsoncNoTrailingComma,
                 ));
                 (
-                    is_json_mcp_configured(
-                        &mcp,
-                        ConfigFormat::JsoncNoTrailingComma,
-                        &[&["mcpServers"]],
-                    ),
+                    inspect_json_mcp(&mcp, ConfigFormat::JsoncNoTrailingComma, &[&["mcpServers"]]),
+                    false,
                     false,
                 )
             }
-            ClientHarness::Auto => (false, false),
+            ClientHarness::Auto => (McpEntryStatus::default(), false, false),
         };
         clients.push(ClientInventoryItem {
             id: harness.slug().to_string(),
             display_name: harness.display_name().to_string(),
             detected,
-            configured,
+            configured: mcp_status.configured,
+            disabled: mcp_status.disabled,
+            claude_channel: matches!(harness, ClientHarness::Claude) && mcp_status.claude_channel,
             hooks_supported: harness.hooks_supported(),
             hooks_configured,
+            hooks_incomplete,
             binary,
             provenance: harness.provenance(ctx.os).to_string(),
             files,
@@ -6488,6 +6586,199 @@ mod tests {
             updated["hooks"]["Stop"][0]["hooks"][0]["timeout"],
             HOOK_TIMEOUT_SECONDS
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(
+        clippy::disallowed_types,
+        reason = "regression test measures bounded wall-clock timeout of subprocess probe"
+    )]
+    fn t29_probe_timeout_bounds_orphaned_grandchild_holding_stdout_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (root, _ctx) = temp_ctx("probe-orphan-pipe");
+        let script = root.join("fake-probe.sh");
+        // Prints version, spawns a background `sleep 10` inheriting stdout/stderr, and exits immediately.
+        std::fs::write(&script, "#!/bin/sh\necho '1.2.3'\nsleep 10 &\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let started = std::time::Instant::now();
+        let out = run_command_with_timeout(&script, &["--version"], Duration::from_millis(300));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "probe must not block for grandchild's 10s sleep, took {elapsed:?}"
+        );
+        // Orphaned grandchild kept stdout/stderr open past the deadline -> bounded `None`, never hang!
+        assert!(out.is_none());
+
+        // Normal fast probe that closes stdout/stderr returns `Some(Output)` cleanly.
+        let fast_script = root.join("fast-probe.sh");
+        std::fs::write(&fast_script, "#!/bin/sh\necho '1.2.3'\nexit 0\n").unwrap();
+        let mut fast_perms = std::fs::metadata(&fast_script).unwrap().permissions();
+        fast_perms.set_mode(0o755);
+        std::fs::set_permissions(&fast_script, fast_perms).unwrap();
+        let fast_out =
+            run_command_with_timeout(&fast_script, &["--version"], Duration::from_secs(2))
+                .expect("normal fast probe must succeed");
+        assert_eq!(String::from_utf8_lossy(&fast_out.stdout).trim(), "1.2.3");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn t29_ledger_save_failure_compensates_applied_config_edits() {
+        let (root, ctx) = temp_ctx("ledger-save-rollback");
+        let claude_mcp = ctx.claude_mcp_path();
+        std::fs::create_dir_all(claude_mcp.parent().unwrap()).unwrap();
+        let original = "{\n  \"mcpServers\": {\n    \"other\": {\"command\": \"echo\"}\n  }\n}\n";
+        std::fs::write(&claude_mcp, original).unwrap();
+
+        let (plan_doc, _) =
+            plan_clients_delta(&ctx, &["claude".to_string()], &[], false, false).unwrap();
+        assert!(!plan_doc.edits.is_empty());
+
+        // Block `ledger.save(&ctx.state_dir)` by placing a directory at the ledger file path!
+        let ledger_path = InstallLedger::path(&ctx.state_dir);
+        std::fs::create_dir_all(&ledger_path).unwrap();
+
+        let err = apply_plan_document(&ctx, &plan_doc).unwrap_err();
+        assert!(
+            err.to_string().contains("ledger")
+                || err.to_string().contains("install-ledger")
+                || err.to_string().contains("Is a directory")
+                || err.to_string().contains("write"),
+            "{err}"
+        );
+        // The harness config file MUST be restored to its original bytes!
+        assert_eq!(std::fs::read_to_string(&claude_mcp).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn t30a_list_clients_reports_disabled_claude_channel_and_incomplete_hooks() {
+        let (root, ctx) = temp_ctx("list-clients-t30a");
+
+        // 1. Cursor disabled MCP entry (`"disabled": true`).
+        let cursor_mcp = ctx.cursor_mcp_path();
+        std::fs::create_dir_all(cursor_mcp.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cursor_mcp,
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "agent-chat": {
+                        "command": "/opt/bin/agentchat-mcp",
+                        "args": [],
+                        "disabled": true
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. Codex disabled MCP entry (`enabled = false`) + partial hooks (1 of 4 events).
+        let codex_cfg = ctx.codex_mcp_path_for(false);
+        std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_cfg,
+            "[mcp_servers.agent-chat]\ncommand = \"/opt/bin/agentchat-mcp\"\nenabled = false\n",
+        )
+        .unwrap();
+        let codex_hooks = ctx.codex_hooks_path_for(false);
+        std::fs::create_dir_all(codex_hooks.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_hooks,
+            serde_json::to_string_pretty(&json!({
+                "hooks": {
+                    "SessionStart": [{
+                        "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook codex SessionStart" }]
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 3. Claude with `--claude-channel` + complete 4/4 hooks.
+        let claude_mcp = ctx.claude_mcp_path();
+        std::fs::create_dir_all(claude_mcp.parent().unwrap()).unwrap();
+        std::fs::write(
+            &claude_mcp,
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "agent-chat": {
+                        "command": "/opt/bin/agentchat-mcp",
+                        "args": ["--claude-channel"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let claude_hooks = ctx.claude_hooks_path();
+        std::fs::create_dir_all(claude_hooks.parent().unwrap()).unwrap();
+        std::fs::write(
+            &claude_hooks,
+            serde_json::to_string_pretty(&json!({
+                "hooks": {
+                    "SessionStart": [{ "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook claude SessionStart" }] }],
+                    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook claude UserPromptSubmit" }] }],
+                    "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook claude PreToolUse" }] }],
+                    "Stop": [{ "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook claude Stop" }] }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 4. Agy with partial hooks (1 of 4 AGY_HOOK_EVENTS).
+        let agy_hooks = ctx.agy_hooks_path_for(false);
+        std::fs::create_dir_all(agy_hooks.parent().unwrap()).unwrap();
+        std::fs::write(
+            &agy_hooks,
+            serde_json::to_string_pretty(&json!({
+                "agentchat": {
+                    "SessionStart": [{ "command": "/opt/bin/agentchat hook agy SessionStart" }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let doc = list_clients(&ctx, false);
+        let find = |id: &str| doc.clients.iter().find(|c| c.id == id).unwrap();
+
+        let cursor = find("cursor");
+        assert!(cursor.configured);
+        assert!(cursor.disabled);
+        assert!(!cursor.claude_channel);
+
+        let codex = find("codex");
+        assert!(codex.configured);
+        assert!(codex.disabled);
+        assert!(codex.hooks_configured);
+        assert!(codex.hooks_incomplete);
+
+        let claude = find("claude");
+        assert!(claude.configured);
+        assert!(!claude.disabled);
+        assert!(claude.claude_channel);
+        assert!(claude.hooks_configured);
+        assert!(!claude.hooks_incomplete);
+        // False additive booleans must be omitted from JSON for backwards compatibility.
+        let claude_json = serde_json::to_value(claude).unwrap();
+        assert_eq!(claude_json.get("claude_channel"), Some(&json!(true)));
+        assert!(claude_json.get("disabled").is_none());
+        assert!(claude_json.get("hooks_incomplete").is_none());
+
+        let agy = find("agy");
+        assert!(agy.hooks_configured);
+        assert!(agy.hooks_incomplete);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

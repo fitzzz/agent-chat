@@ -16,11 +16,11 @@ use agentchat_platform_api::{
     Notification, NotificationEvent, Notifier, NotifierCapabilities, PlatformError,
 };
 use async_trait::async_trait;
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{OnceCell, RwLock, mpsc};
 use zbus::export::futures_core::Stream;
 use zbus::zvariant::Value;
 
-use crate::markup::pango_escape;
+use crate::markup::{pango_escape, strip_escapes_and_forbidden};
 
 #[zbus::proxy(
     interface = "org.freedesktop.Notifications",
@@ -141,7 +141,7 @@ fn is_unknown_notification_error(e: &zbus::Error) -> bool {
 pub struct FreedesktopNotifier {
     brand: Brand,
     conn: OnceCell<zbus::Connection>,
-    caps: OnceCell<NotifierCapabilities>,
+    caps: Arc<RwLock<Option<NotifierCapabilities>>>,
     ids: Arc<Mutex<Ids>>,
     listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -170,7 +170,7 @@ impl FreedesktopNotifier {
         Self {
             brand,
             conn: OnceCell::new(),
-            caps: OnceCell::new(),
+            caps: Arc::new(RwLock::new(None)),
             ids: Arc::new(Mutex::new(Ids::default())),
             listener: Mutex::new(None),
         }
@@ -216,26 +216,24 @@ pub fn parse_capabilities(caps: &[String]) -> NotifierCapabilities {
 }
 
 fn plain(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || *c == '\n')
-        .collect()
+    strip_escapes_and_forbidden(text, true)
 }
 
 #[async_trait]
 impl Notifier for FreedesktopNotifier {
     async fn capabilities(&self) -> NotifierCapabilities {
-        let fetched = self
-            .caps
-            .get_or_try_init(|| async {
-                let proxy = self.proxy().await?;
-                let caps = proxy
-                    .get_capabilities()
-                    .await
-                    .map_err(|e| dbus_err("GetCapabilities", &e))?;
-                Ok::<_, PlatformError>(parse_capabilities(&caps))
-            })
-            .await;
-        fetched.copied().unwrap_or_default()
+        if let Some(cached) = *self.caps.read().await {
+            return cached;
+        }
+        let Ok(proxy) = self.proxy().await else {
+            return NotifierCapabilities::default();
+        };
+        let Ok(raw_caps) = proxy.get_capabilities().await else {
+            return NotifierCapabilities::default();
+        };
+        let parsed = parse_capabilities(&raw_caps);
+        *self.caps.write().await = Some(parsed);
+        parsed
     }
 
     async fn start(&self, events: mpsc::Sender<NotificationEvent>) -> Result<(), PlatformError> {
@@ -255,6 +253,7 @@ impl Notifier for FreedesktopNotifier {
                 None
             };
         let ids = Arc::clone(&self.ids);
+        let caps = Arc::clone(&self.caps);
         let task = tokio::spawn(async move {
             loop {
                 let event = tokio::select! {
@@ -282,12 +281,18 @@ impl Notifier for FreedesktopNotifier {
                         if let Some(sig) = signal
                             && let Ok(args) = sig.args()
                             && args.name().as_str() == "org.freedesktop.Notifications"
-                            && let Ok(mut g) = ids.lock()
                         {
-                            tracing::info!("notification daemon owner changed; clearing stale notification ID map");
-                            g.clear();
+                            tracing::info!(
+                                "notification daemon owner changed; clearing stale notification ID map and cached capabilities"
+                            );
+                            if let Ok(mut g) = ids.lock() {
+                                g.clear();
+                            }
+                            *caps.write().await = None;
+                            Some(NotificationEvent::ServiceReset)
+                        } else {
+                            None
                         }
-                        None
                     }
                 };
                 if let Some(event) = event
@@ -447,5 +452,13 @@ mod tests {
         assert!(!is_unknown_notification_error(&zbus::Error::FDO(Box::new(
             zbus::fdo::Error::Failed("transient".into()),
         ))));
+    }
+
+    #[test]
+    fn plain_strips_ansi_and_bidi_controls() {
+        assert_eq!(
+            plain("Alice \u{202e}txt.exe\x1b[31m!\x1b[0m"),
+            "Alice txt.exe!"
+        );
     }
 }

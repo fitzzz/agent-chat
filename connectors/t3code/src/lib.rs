@@ -70,7 +70,7 @@ fn map_err(e: DoorError) -> ConnectorError {
             ConnectorError::Unavailable(format!("t3 code rejected ({code}): {message}"))
         }
         DoorError::Timeout => ConnectorError::Timeout,
-        DoorError::Unreachable(m) => ConnectorError::Unavailable(m),
+        DoorError::Uncertain(m) | DoorError::Unreachable(m) => ConnectorError::Unavailable(m),
         DoorError::Drift(m) => ConnectorError::Drift(m),
     }
 }
@@ -154,13 +154,13 @@ impl T3CodeConnector {
         self.require_rung()?;
         let state = Connector::state(self, session).await?;
         match state {
-            SessionState::Blocked | SessionState::HumanDrafting => {
+            SessionState::Blocked | SessionState::HumanDrafting | SessionState::Unknown => {
                 return Ok(DeliveryOutcome::Refused { state });
             }
             SessionState::Busy if options.mode == RingMode::IdleOnly => {
                 return Ok(DeliveryOutcome::Refused { state });
             }
-            _ => {}
+            SessionState::Idle | SessionState::Busy => {}
         }
         let command_id = format!("agentchat-{}", doorbell.ticket.as_str());
         let dispatch_mode = self
@@ -193,7 +193,9 @@ impl T3CodeConnector {
                         .or_else(|| s.as_u64().map(|n| n.to_string()))
                 }),
             }),
-            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+            Err(DoorError::Timeout | DoorError::Uncertain(_) | DoorError::Drift(_)) => {
+                Ok(DeliveryOutcome::Uncertain)
+            }
             Err(e) => Err(map_err(e)),
         }
     }
@@ -655,5 +657,120 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, DeliveryOutcome::Uncertain);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn unknown_state_is_refused_and_post_send_close_maps_to_uncertain() {
+        let script = r#"{"scenario":"unknown","op":"ring","expect":{}}
+{"door":"ws","method":"orchestration.getSnapshot","params":{},"result":{"threads":[{"id":"th-unk","title":"t","session":{"status":"mystery"}}]}}"#;
+        let replay = Replay::new(crate::harness::replay::ReplayScript::parse(script).unwrap());
+        let c = T3CodeConnector::with_door(
+            bundled_manifest().unwrap(),
+            Arc::new(ReplayDoor::new(replay.clone(), "ws")),
+        );
+        let out = c
+            .ring_doorbell(
+                &NativeSessionId("th-unk".into()),
+                &doorbell(),
+                RingOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            DeliveryOutcome::Refused {
+                state: SessionState::Unknown
+            }
+        );
+        assert!(
+            replay
+                .observed()
+                .iter()
+                .all(|o| o.method != "orchestration.dispatchCommand")
+        );
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // Connection 1: getSnapshot -> idle.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                s1.read_exact(&mut b).await.unwrap();
+                head.push(b[0]);
+            }
+            let req1 = String::from_utf8(head.clone()).unwrap();
+            let k1 = req1
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:"))
+                .unwrap()
+                .trim();
+            let accept1 = crate::door::ws_accept_for(k1);
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept1}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = s1.read(&mut req_buf).await.unwrap();
+            let snap = json!({
+                "id": 1,
+                "result": {
+                    "threads": [{"id": "th-1", "title": "t", "session": {"status": "idle"}}]
+                }
+            })
+            .to_string()
+            .into_bytes();
+            let mut frame = vec![0x81, u8::try_from(snap.len()).unwrap()];
+            frame.extend(snap);
+            s1.write_all(&frame).await.unwrap();
+
+            // Connection 2: dispatchCommand -> accept upgrade, read frame, immediately close socket.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            head.clear();
+            while !head.ends_with(b"\r\n\r\n") {
+                s2.read_exact(&mut b).await.unwrap();
+                head.push(b[0]);
+            }
+            let req2 = String::from_utf8(head).unwrap();
+            let k2 = req2
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:"))
+                .unwrap()
+                .trim();
+            let accept2 = crate::door::ws_accept_for(k2);
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept2}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let _ = s2.read(&mut req_buf).await;
+            drop(s2);
+        });
+
+        let door = WsDoor {
+            url: WsUrl::parse(&format!("ws://127.0.0.1:{port}/ws")).unwrap(),
+            bearer: None,
+            timeout_ms: 1_000,
+        };
+        let connector = T3CodeConnector::with_door(bundled_manifest().unwrap(), Arc::new(door));
+        let outcome = connector
+            .ring_doorbell(
+                &NativeSessionId("th-1".into()),
+                &doorbell(),
+                RingOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Uncertain);
+        server.await.unwrap();
     }
 }

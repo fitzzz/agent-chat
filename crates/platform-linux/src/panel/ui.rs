@@ -66,6 +66,8 @@ pub struct PanelUi {
     view: RefCell<Option<TrayView>>,
     completed: RefCell<BTreeMap<HoldId, &'static str>>,
     drafts: RefCell<BTreeMap<HoldId, String>>,
+    pending_reply: RefCell<BTreeMap<HoldId, Surface>>,
+    action_errors: RefCell<BTreeMap<HoldId, String>>,
     pub(crate) popover: TrayPopover,
     pub(crate) decision: DecisionWindow,
 }
@@ -91,6 +93,8 @@ pub fn install(emitter: Emitter, product: &str, layer_shell: bool) -> Rc<PanelUi
         view: RefCell::new(None),
         completed: RefCell::new(BTreeMap::new()),
         drafts: RefCell::new(BTreeMap::new()),
+        pending_reply: RefCell::new(BTreeMap::new()),
+        action_errors: RefCell::new(BTreeMap::new()),
         popover: TrayPopover::new(product, layer_shell),
         decision: DecisionWindow::new(product, layer_shell),
     });
@@ -120,6 +124,7 @@ impl PanelUi {
             PanelCommand::HidePopover => self.popover.hide(self, false),
             PanelCommand::ShowDecision(card) => self.decision.show(self, card),
             PanelCommand::HideDecision(hold) => self.decision.hide(self, &hold),
+            PanelCommand::ActionFailed { hold, message } => self.action_failed(&hold, message),
         }
     }
 
@@ -128,10 +133,40 @@ impl PanelUi {
             let live: std::collections::BTreeSet<&HoldId> =
                 view.waiting.iter().map(|c| &c.hold).collect();
             self.drafts.borrow_mut().retain(|h, _| live.contains(h));
+            self.pending_reply
+                .borrow_mut()
+                .retain(|h, _| live.contains(h));
+            self.action_errors
+                .borrow_mut()
+                .retain(|h, _| live.contains(h));
         }
         *self.view.borrow_mut() = Some(view);
         self.popover.render(self);
         self.decision.refresh(self);
+    }
+
+    fn action_failed(self: &Rc<Self>, hold: &HoldId, message: String) {
+        self.completed.borrow_mut().remove(hold);
+        self.action_errors
+            .borrow_mut()
+            .insert(hold.clone(), message);
+        let surface = self.pending_reply.borrow_mut().remove(hold);
+        if let Some(surface) = surface {
+            match surface {
+                Surface::Popover => self.popover.begin_reply(self, hold),
+                Surface::Floating => {
+                    if let Some(card) = self.latest_card(hold)
+                        && !self.decision.shown().contains(hold)
+                    {
+                        self.decision.show(self, card);
+                    }
+                    self.decision.begin_reply(self, hold);
+                }
+            }
+        } else {
+            self.popover.render(self);
+            self.decision.refresh(self);
+        }
     }
 
     /// Hides everything (the shell stopped).
@@ -171,11 +206,17 @@ impl PanelUi {
     }
 
     #[must_use]
+    pub fn action_error(&self, hold: &HoldId) -> Option<String> {
+        self.action_errors.borrow().get(hold).cloned()
+    }
+
+    #[must_use]
     pub fn draft(&self, hold: &HoldId) -> String {
         self.drafts.borrow().get(hold).cloned().unwrap_or_default()
     }
 
     pub fn save_draft(&self, hold: &HoldId, text: String) {
+        self.action_errors.borrow_mut().remove(hold);
         self.drafts.borrow_mut().insert(hold.clone(), text);
     }
 
@@ -202,6 +243,8 @@ impl PanelUi {
                     return;
                 };
                 if self.try_emit(event) {
+                    self.action_errors.borrow_mut().remove(hold);
+                    self.pending_reply.borrow_mut().remove(hold);
                     self.complete(hold, completion_text(button));
                 }
             }
@@ -212,12 +255,15 @@ impl PanelUi {
         let Some(event) = reply_event(hold, text) else {
             return;
         };
+        // Keep the draft intact until the daemon confirms via UpdateTray (removing `hold`) so
+        // an offline or failed IPC dispatch can restore the editable reply box with zero data loss.
+        self.save_draft(hold, text.to_string());
         if !self.try_emit(event) {
-            // Keep draft intact and leave reply box open when delivery to shell fails.
-            self.save_draft(hold, text.to_string());
             return;
         }
-        self.drafts.borrow_mut().remove(hold);
+        self.pending_reply
+            .borrow_mut()
+            .insert(hold.clone(), surface);
         self.end_reply(surface, hold);
         self.complete(
             hold,
@@ -253,9 +299,11 @@ impl PanelUi {
         let hold = hold.clone();
         widgets::after_ms(COMPLETION_HIDE_MS, move || {
             with(|ui| {
-                ui.completed.borrow_mut().remove(&hold);
-                ui.decision.park(ui, &hold);
-                ui.popover.render(ui);
+                // Only park if `complete` is still active; an `ActionFailed` cancels it.
+                if ui.completed.borrow_mut().remove(&hold).is_some() {
+                    ui.decision.park(ui, &hold);
+                    ui.popover.render(ui);
+                }
             });
         });
     }

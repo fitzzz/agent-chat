@@ -37,6 +37,8 @@ pub enum DoorError {
     Rejected { code: i64, message: String },
     /// The request was sent but no answer arrived in time (delivery is uncertain).
     Timeout,
+    /// Transport loss, close, or malformed reply after a mutating request was written.
+    Uncertain(String),
     /// The door could not be reached at all (nothing was sent).
     Unreachable(String),
     /// The harness answered with something that is not the expected shape.
@@ -50,7 +52,7 @@ impl From<DoorError> for ConnectorError {
                 Self::Unavailable(format!("harness rejected request ({code}): {message}"))
             }
             DoorError::Timeout => Self::Timeout,
-            DoorError::Unreachable(m) => Self::Unavailable(m),
+            DoorError::Uncertain(m) | DoorError::Unreachable(m) => Self::Unavailable(m),
             DoorError::Drift(m) => Self::Drift(m),
         }
     }
@@ -87,6 +89,17 @@ impl NdjsonRpcClient {
         params: Value,
         timeout_ms: u64,
     ) -> Result<Value, DoorError> {
+        self.call_inner(method, params, timeout_ms, false).await
+    }
+
+    async fn call_inner(
+        &self,
+        method: &str,
+        params: Value,
+        timeout_ms: u64,
+        mutating: bool,
+    ) -> Result<Value, DoorError> {
+        let mut request_sent = false;
         let exchange = async {
             let stream = self
                 .ipc
@@ -97,14 +110,23 @@ impl NdjsonRpcClient {
             let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
             let mut line = request.to_string();
             line.push('\n');
-            write
-                .write_all(line.as_bytes())
-                .await
-                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
-            write
-                .flush()
-                .await
-                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
+            request_sent = true;
+            let write_err = |e: std::io::Error| {
+                if mutating {
+                    DoorError::Uncertain(e.to_string())
+                } else {
+                    DoorError::Unreachable(e.to_string())
+                }
+            };
+            write.write_all(line.as_bytes()).await.map_err(write_err)?;
+            write.flush().await.map_err(write_err)?;
+            let post_send_err = |msg: String| {
+                if mutating {
+                    DoorError::Uncertain(msg)
+                } else {
+                    DoorError::Drift(msg)
+                }
+            };
             let mut reader = BufReader::new(read);
             loop {
                 let mut buf = Vec::new();
@@ -112,21 +134,17 @@ impl NdjsonRpcClient {
                     .take((MAX_REPLY_BYTES as u64) + 1)
                     .read_until(b'\n', &mut buf)
                     .await
-                    .map_err(|e| DoorError::Drift(e.to_string()))?;
+                    .map_err(|e| post_send_err(e.to_string()))?;
                 if n == 0 {
-                    return Err(DoorError::Drift(
-                        "connection closed before reply".to_string(),
-                    ));
+                    return Err(post_send_err("connection closed before reply".to_string()));
                 }
                 if buf.len() > MAX_REPLY_BYTES {
-                    return Err(DoorError::Drift(
-                        "RPC reply exceeded size limit".to_string(),
-                    ));
+                    return Err(post_send_err("RPC reply exceeded size limit".to_string()));
                 }
                 let text = std::str::from_utf8(&buf)
-                    .map_err(|_| DoorError::Drift("non-UTF-8 RPC line".to_string()))?;
+                    .map_err(|_| post_send_err("non-UTF-8 RPC line".to_string()))?;
                 let msg = serde_json::from_str::<Value>(text.trim()).map_err(|e| {
-                    DoorError::Drift(format!(
+                    post_send_err(format!(
                         "malformed JSON-RPC line (line {}, col {}, {} bytes)",
                         e.line(),
                         e.column(),
@@ -140,12 +158,19 @@ impl NdjsonRpcClient {
                 if msg.get("id").and_then(Value::as_u64) != Some(1) {
                     continue;
                 }
-                return rpc_result(msg);
+                return rpc_result(msg).map_err(|e| match e {
+                    DoorError::Drift(m) if mutating => DoorError::Uncertain(m),
+                    other => other,
+                });
             }
         };
-        tokio::time::timeout(Duration::from_millis(timeout_ms), exchange)
-            .await
-            .map_err(|_| DoorError::Timeout)?
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), exchange).await {
+            Ok(res) => res,
+            Err(_) if request_sent => Err(DoorError::Timeout),
+            Err(_) => Err(DoorError::Unreachable(format!(
+                "RPC connect timed out after {timeout_ms} ms"
+            ))),
+        }
     }
 }
 
@@ -233,6 +258,18 @@ impl LoopbackHttp {
         body: Option<&Value>,
         timeout_ms: u64,
     ) -> Result<Value, DoorError> {
+        self.request_inner(method, path, body, timeout_ms, false)
+            .await
+    }
+
+    async fn request_inner(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout_ms: u64,
+        mutating: bool,
+    ) -> Result<Value, DoorError> {
         if method.is_empty() || !method.chars().all(|c| c.is_ascii_uppercase()) {
             return Err(DoorError::Unreachable(format!(
                 "bad HTTP method `{method}`"
@@ -250,6 +287,7 @@ impl LoopbackHttp {
         } else {
             self.host.as_str()
         };
+        let mut request_sent = false;
         let exchange = async {
             let mut stream = tokio::net::TcpStream::connect((connect_host, self.port))
                 .await
@@ -261,35 +299,51 @@ impl LoopbackHttp {
                 self.port,
                 payload.len()
             );
-            stream
-                .write_all(head.as_bytes())
-                .await
-                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
+            request_sent = true;
+            let write_err = |e: std::io::Error| {
+                if mutating {
+                    DoorError::Uncertain(e.to_string())
+                } else {
+                    DoorError::Unreachable(e.to_string())
+                }
+            };
+            stream.write_all(head.as_bytes()).await.map_err(write_err)?;
             stream
                 .write_all(payload.as_bytes())
                 .await
-                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
-            stream
-                .flush()
-                .await
-                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
+                .map_err(write_err)?;
+            stream.flush().await.map_err(write_err)?;
             let mut raw = Vec::new();
             let mut limited = (&mut stream).take((MAX_REPLY_BYTES as u64) + 1);
-            limited
-                .read_to_end(&mut raw)
-                .await
-                .map_err(|e| DoorError::Drift(e.to_string()))?;
+            limited.read_to_end(&mut raw).await.map_err(|e| {
+                if mutating {
+                    DoorError::Uncertain(e.to_string())
+                } else {
+                    DoorError::Drift(e.to_string())
+                }
+            })?;
             if raw.len() > MAX_REPLY_BYTES {
-                return Err(DoorError::Drift(
-                    "HTTP response exceeded size limit".to_string(),
-                ));
+                return Err(if mutating {
+                    DoorError::Uncertain("HTTP response exceeded size limit".to_string())
+                } else {
+                    DoorError::Drift("HTTP response exceeded size limit".to_string())
+                });
             }
             Ok::<Vec<u8>, DoorError>(raw)
         };
-        let raw = tokio::time::timeout(Duration::from_millis(timeout_ms), exchange)
-            .await
-            .map_err(|_| DoorError::Timeout)??;
-        parse_http_response(&raw)
+        let raw = match tokio::time::timeout(Duration::from_millis(timeout_ms), exchange).await {
+            Ok(res) => res?,
+            Err(_) if request_sent => return Err(DoorError::Timeout),
+            Err(_) => {
+                return Err(DoorError::Unreachable(format!(
+                    "HTTP connect timed out after {timeout_ms} ms"
+                )));
+            }
+        };
+        parse_http_response(&raw).map_err(|e| match e {
+            DoorError::Drift(m) if mutating => DoorError::Uncertain(m),
+            other => other,
+        })
     }
 }
 
@@ -603,6 +657,7 @@ impl DescriptorConnector {
         required_cap: Capability,
         session: &str,
         text: &str,
+        mutating: bool,
     ) -> Result<Value, DoorError> {
         if !self.op_rung_enabled(op, required_cap) {
             return Err(DoorError::Unreachable(format!(
@@ -665,11 +720,16 @@ impl DescriptorConnector {
                     return Ok(Value::Null);
                 }
                 serde_json::from_str(stdout.trim()).map_err(|e| {
-                    DoorError::Drift(format!(
+                    let msg = format!(
                         "CLI output is not JSON (line {}, col {})",
                         e.line(),
                         e.column()
-                    ))
+                    );
+                    if mutating {
+                        DoorError::Uncertain(msg)
+                    } else {
+                        DoorError::Drift(msg)
+                    }
                 })
             }
             DoorKind::HostRpc => {
@@ -682,7 +742,7 @@ impl DescriptorConnector {
                 let params =
                     fill_value(op.spec.get("params").unwrap_or(&Value::Null), session, text);
                 NdjsonRpcClient::new(self.env.ipc.clone(), endpoint)
-                    .call(method, params, self.timeout_ms)
+                    .call_inner(method, params, self.timeout_ms, mutating)
                     .await
             }
             DoorKind::HttpApi => {
@@ -698,11 +758,12 @@ impl DescriptorConnector {
                     .split_once(' ')
                     .ok_or_else(|| DoorError::Unreachable(format!("bad route `{route}`")))?;
                 let body = op.spec.get("body").map(|b| fill_value(b, session, text));
-                http.request(
+                http.request_inner(
                     verb,
                     &fill_template(path, session, text),
                     body.as_ref(),
                     self.timeout_ms,
+                    mutating,
                 )
                 .await
             }
@@ -765,7 +826,7 @@ impl DescriptorConnector {
         let Some(op) = self.op("discover")? else {
             return Ok(Vec::new());
         };
-        let raw = self.exec(&op, Capability::Discover, "", "").await?;
+        let raw = self.exec(&op, Capability::Discover, "", "", false).await?;
         let items = match op.str("items") {
             Some(ptr) if !ptr.is_empty() => raw.pointer(ptr).cloned().unwrap_or(Value::Null),
             _ => raw,
@@ -816,16 +877,18 @@ impl DescriptorConnector {
         op_name: &str,
         session: &NativeSessionId,
         text: &str,
-    ) -> Result<Option<Value>, ConnectorError> {
+    ) -> Result<Option<Result<Value, DeliveryOutcome>>, ConnectorError> {
         let Some(op) = self.op(op_name)? else {
             return Ok(None);
         };
         let cap = op_capability(op_name).ok_or_else(|| {
             ConnectorError::InvalidManifest(format!("unknown operation `{op_name}`"))
         })?;
-        match self.exec(&op, cap, &session.0, text).await {
-            Ok(v) => Ok(Some(v)),
-            Err(DoorError::Timeout) => Err(ConnectorError::Timeout),
+        match self.exec(&op, cap, &session.0, text, true).await {
+            Ok(v) => Ok(Some(Ok(v))),
+            Err(DoorError::Timeout | DoorError::Uncertain(_)) => {
+                Ok(Some(Err(DeliveryOutcome::Uncertain)))
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -920,8 +983,11 @@ impl Connector for DescriptorConnector {
             .deliver("ring", session, &doorbell.get().render())
             .await
         {
-            Ok(Some(_)) if state == SessionState::Busy && !steers => Ok(DeliveryOutcome::Queued),
-            Ok(Some(v)) => Ok(DeliveryOutcome::Delivered {
+            Ok(Some(Err(outcome))) => Ok(outcome),
+            Ok(Some(Ok(_))) if state == SessionState::Busy && !steers => {
+                Ok(DeliveryOutcome::Queued)
+            }
+            Ok(Some(Ok(v))) => Ok(DeliveryOutcome::Delivered {
                 native_turn: pointer_str(&v, "/turn"),
             }),
             Ok(None) => Err(ConnectorError::Unavailable("no ring operation".to_string())),
@@ -939,7 +1005,8 @@ impl Connector for DescriptorConnector {
             return Err(ConnectorError::CeilingExceeded("note_no_wake".to_string()));
         }
         match self.deliver("note", session, &note.get().render()).await? {
-            Some(_) => Ok(DeliveryOutcome::Queued),
+            Some(Err(outcome)) => Ok(outcome),
+            Some(Ok(_)) => Ok(DeliveryOutcome::Queued),
             None => Err(ConnectorError::Unavailable("no note operation".to_string())),
         }
     }
@@ -1063,5 +1130,76 @@ mod tests {
             rpc_result(json!({"id":1})),
             Err(DoorError::Drift(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn descriptor_mutating_ring_post_write_eof_maps_to_uncertain() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // Ring POST -> read request, then immediately drop socket (EOF).
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await.unwrap();
+            drop(s);
+        });
+
+        let toml_manifest = format!(
+            r#"
+schema = 1
+id = "demo-http"
+name = "Demo HTTP"
+version = "0.1.0"
+role = "agent"
+max_capabilities = ["discover", "report_state", "wake_idle"]
+
+[runtime]
+kind = "descriptor"
+
+[[rungs]]
+id = "http"
+priority = 1
+door = "http_api"
+capabilities = ["discover", "report_state", "wake_idle"]
+
+[params]
+base_url = "http://127.0.0.1:{port}"
+timeout_ms = 2000
+
+[params.ops.discover]
+door = "http_api"
+http = "GET /sessions"
+id = "/id"
+title = "/title"
+state = "/state"
+
+[params.ops.ring]
+door = "http_api"
+http = "POST /sessions/{{session}}/ring"
+body = {{ text = "{{text}}" }}
+"#
+        );
+        let manifest: ConnectorManifest = toml::from_str(&toml_manifest).unwrap();
+        let state_dir =
+            std::env::temp_dir().join(format!("agentchat-doors-eof-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let platform = agentchat_testkit::fake_daemon_platform(state_dir.clone());
+        let env = ConnectorEnv {
+            platform: platform.caps,
+            ipc: platform.ipc,
+            processes: platform.processes,
+            spawner: Arc::new(agentchat_testkit::FakeSpawner::default()),
+            state_dir: state_dir.clone(),
+        };
+        let conn = DescriptorConnector::new(manifest, env).unwrap();
+        let outcome = conn
+            .deliver("ring", &NativeSessionId("s-1".into()), "wake")
+            .await
+            .unwrap();
+        assert_eq!(outcome, Some(Err(DeliveryOutcome::Uncertain)));
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

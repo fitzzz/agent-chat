@@ -158,6 +158,7 @@ pub fn read_cookie(state_dir: &Path) -> Result<String, ShellError> {
 
 struct WriteRequest {
     frame: String,
+    deadline: tokio::time::Instant,
     done: oneshot::Sender<Result<(), String>>,
 }
 
@@ -192,19 +193,29 @@ async fn write_loop(
     mut rx: mpsc::Receiver<WriteRequest>,
 ) {
     while let Some(req) = rx.recv().await {
-        let res = async {
+        if req.done.is_closed() || tokio::time::Instant::now() >= req.deadline {
+            let _ = req
+                .done
+                .send(Err("write timed out before send".to_string()));
+            continue;
+        }
+        let res = match tokio::time::timeout_at(req.deadline, async {
             write
                 .write_all(req.frame.as_bytes())
                 .await
                 .map_err(|e| e.to_string())?;
             write.flush().await.map_err(|e| e.to_string())?;
             Ok(())
-        }
-        .await;
+        })
+        .await
+        {
+            Ok(inner) => inner,
+            Err(_) => Err("write timed out".to_string()),
+        };
         let failed = res.is_err();
         let _ = req.done.send(res);
         if failed {
-            // Close the stream on any write failure so subsequent callers never reuse a half-written frame.
+            // Close the stream on any write failure or timeout so subsequent callers never reuse a half-written frame.
             break;
         }
     }
@@ -308,11 +319,13 @@ impl DaemonClient {
             pending: Arc::clone(&self.pending),
             id,
         };
-        let response = tokio::time::timeout(self.request_timeout, async {
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        let response = tokio::time::timeout_at(deadline, async {
             let (write_tx, write_rx) = oneshot::channel();
             self.writer_tx
                 .send(WriteRequest {
                     frame: line,
+                    deadline,
                     done: write_tx,
                 })
                 .await
@@ -638,5 +651,100 @@ mod tests {
             "unexpected error: {err:?}"
         );
         assert!(client.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn blocked_write_timeout_aborts_writer_and_never_writes_expired_queued_frame() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct BlockingWriteStream {
+            writes: Arc<Mutex<Vec<u8>>>,
+            block: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl tokio::io::AsyncRead for BlockingWriteStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl tokio::io::AsyncWrite for BlockingWriteStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.block.load(Ordering::Acquire) {
+                    Poll::Pending
+                } else {
+                    self.writes.lock().unwrap().extend_from_slice(buf);
+                    Poll::Ready(Ok(buf.len()))
+                }
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let block = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stream: Box<dyn IpcStream> = Box::new(BlockingWriteStream {
+            writes: Arc::clone(&writes),
+            block: Arc::clone(&block),
+        });
+        let (read, write) = tokio::io::split(stream);
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let notifications = Arc::new(NotificationQueue::new());
+        let (writer_tx, writer_rx) = mpsc::channel(8);
+        let reader = tokio::spawn(read_loop(
+            read,
+            Arc::clone(&pending),
+            Arc::clone(&notifications),
+        ));
+        let writer = tokio::spawn(write_loop(write, writer_rx));
+        let client = DaemonClient {
+            writer_tx,
+            pending,
+            next_id: AtomicU64::new(1),
+            notifications,
+            request_timeout: Duration::from_millis(40),
+            reader,
+            writer,
+        };
+
+        // First request blocks in write_all and times out; writer loop must break out.
+        let err = client
+            .request::<_, Value>("daemon.first", &json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, ShellError::Ipc(m) if m.contains("timed out")));
+
+        // Allow writer task to finish breaking out, then unblock stream.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        block.store(false, Ordering::Release);
+
+        // Subsequent request must fail immediately with closed writer and zero bytes written.
+        let err2 = client
+            .request::<_, Value>("daemon.second", &json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(&err2, ShellError::Ipc(m) if m.contains("writer closed")));
+        assert!(writes.lock().unwrap().is_empty());
     }
 }

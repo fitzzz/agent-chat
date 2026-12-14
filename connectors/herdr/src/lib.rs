@@ -232,13 +232,13 @@ impl HerdrConnector {
         self.require_rung()?;
         let state = Connector::state(self, session).await?;
         match state {
-            SessionState::Blocked | SessionState::HumanDrafting => {
+            SessionState::Blocked | SessionState::HumanDrafting | SessionState::Unknown => {
                 return Ok(DeliveryOutcome::Refused { state });
             }
             SessionState::Busy if options.mode == RingMode::IdleOnly => {
                 return Ok(DeliveryOutcome::Refused { state });
             }
-            SessionState::Idle | SessionState::Busy | SessionState::Unknown => {}
+            SessionState::Idle | SessionState::Busy => {}
         }
         let params = json!({
             "terminal": session.0,
@@ -261,7 +261,9 @@ impl HerdrConnector {
                 // Text went in but the answer shape is unknown: never claim or retry.
                 None => DeliveryOutcome::Uncertain,
             }),
-            Err(DoorError::Timeout | DoorError::Uncertain(_)) => Ok(DeliveryOutcome::Uncertain),
+            Err(DoorError::Timeout | DoorError::Uncertain(_) | DoorError::Drift(_)) => {
+                Ok(DeliveryOutcome::Uncertain)
+            }
             Err(DoorError::Rejected { message, .. }) => {
                 let lower = message.to_ascii_lowercase();
                 if lower.contains("draft") {
@@ -283,7 +285,6 @@ impl HerdrConnector {
                 }
             }
             Err(DoorError::Unreachable(m)) => Err(ConnectorError::Unavailable(m)),
-            Err(DoorError::Drift(m)) => Err(ConnectorError::Drift(m)),
         }
     }
 
@@ -450,7 +451,7 @@ impl Connector for HerdrConnector {
         if !any_ok && let Some(err) = last_err {
             return Err(err);
         }
-        if !new_bindings.is_empty() {
+        if any_ok {
             *self
                 .terminal_endpoints
                 .lock()
@@ -905,6 +906,114 @@ mod tests {
         assert!(
             report.available,
             "hot-patched send_method must pass probe: {report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_state_is_refused_and_post_send_drift_is_uncertain() {
+        let script = r#"{"scenario":"unknown","op":"ring","expect":{}}
+{"door":"host_rpc","method":"terminal.get","params":{"terminal":"t-unk"},"result":{"address":"t-unk","state":"live","status":{"state":"mystery"}}}"#;
+        let replay = Replay::new(crate::harness::replay::ReplayScript::parse(script).unwrap());
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let c = HerdrConnector::with_door(
+            bundled_manifest().unwrap(),
+            env,
+            Arc::new(ReplayDoor::new(replay.clone(), "host_rpc")),
+        );
+        let out = c
+            .ring_doorbell(
+                &NativeSessionId("t-unk".into()),
+                &doorbell(),
+                RingOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            DeliveryOutcome::Refused {
+                state: SessionState::Unknown
+            }
+        );
+        assert!(
+            replay
+                .observed()
+                .iter()
+                .all(|o| o.method != "terminal.send"),
+            "unknown state must refuse before sending"
+        );
+
+        struct PostSendDriftDoor;
+        #[async_trait]
+        impl Door for PostSendDriftDoor {
+            async fn call(&self, method: &str, _params: Value) -> Result<Value, DoorError> {
+                if method == "terminal.get" {
+                    Ok(json!({"address": "t-1", "state": "live", "status": {"state": "idle"}}))
+                } else {
+                    Err(DoorError::Drift("non-JSON line from hc".into()))
+                }
+            }
+        }
+        let (env2, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let c2 = HerdrConnector::with_door(
+            bundled_manifest().unwrap(),
+            env2,
+            Arc::new(PostSendDriftDoor),
+        );
+        let out2 = c2
+            .ring_doorbell(
+                &NativeSessionId("t-1".into()),
+                &doorbell(),
+                RingOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out2, DeliveryOutcome::Uncertain);
+    }
+
+    #[tokio::test]
+    async fn discover_clears_stale_terminal_bindings_when_zero_sessions_remain() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct EmptyAfterFirstDoor {
+            empty: AtomicBool,
+        }
+        #[async_trait]
+        impl Door for EmptyAfterFirstDoor {
+            async fn call(&self, _method: &str, _params: Value) -> Result<Value, DoorError> {
+                Ok(json!({"terminals": []}))
+            }
+            async fn call_endpoint(
+                &self,
+                _endpoint: &str,
+                _method: &str,
+                _params: Value,
+            ) -> Result<Value, DoorError> {
+                if self.empty.load(Ordering::Acquire) {
+                    Ok(json!({"terminals": []}))
+                } else {
+                    Ok(
+                        json!({"terminals": [{"address": "t-live", "state": "live", "status": {"state": "idle"}}]}),
+                    )
+                }
+            }
+            fn candidate_endpoints(&self) -> Vec<String> {
+                vec!["/tmp/hc-a.sock".to_string()]
+            }
+        }
+
+        let door = Arc::new(EmptyAfterFirstDoor {
+            empty: AtomicBool::new(false),
+        });
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let c = HerdrConnector::with_door(bundled_manifest().unwrap(), env, door.clone());
+        assert_eq!(Connector::discover(&c).await.unwrap().len(), 1);
+        assert!(c.terminal_endpoints.lock().unwrap().contains_key("t-live"));
+
+        door.empty.store(true, Ordering::Release);
+        assert!(Connector::discover(&c).await.unwrap().is_empty());
+        assert!(
+            c.terminal_endpoints.lock().unwrap().is_empty(),
+            "stale terminal bindings must be cleared when discovery succeeds with 0 sessions"
         );
     }
 }

@@ -3,6 +3,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher as _, Hasher as _};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,10 +11,17 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
+static MASK_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DoorError {
-    Rejected { code: i64, message: String },
+    Rejected {
+        code: i64,
+        message: String,
+    },
     Timeout,
+    /// Transport loss, close, or malformed reply after the request frame was written.
+    Uncertain(String),
     Unreachable(String),
     Drift(String),
 }
@@ -52,8 +60,11 @@ impl WsUrl {
 
 fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
-    for chunk in out.chunks_mut(8) {
+    let seq = MASK_COUNTER.fetch_add(1, Ordering::Relaxed);
+    for (idx, chunk) in out.chunks_mut(8).enumerate() {
         let mut h = RandomState::new().build_hasher();
+        h.write_u64(seq);
+        h.write_usize(idx);
         h.write_usize(chunk.as_ptr() as usize);
         let v = h.finish().to_le_bytes();
         chunk.copy_from_slice(&v[..chunk.len()]);
@@ -101,7 +112,7 @@ const MAX_FRAME: u64 = 4 * 1024 * 1024;
 
 /// Reads one (unmasked, server) frame: `(fin, opcode, payload)`.
 async fn read_frame(stream: &mut TcpStream) -> Result<(bool, u8, Vec<u8>), DoorError> {
-    let io = |e: std::io::Error| DoorError::Drift(e.to_string());
+    let io = |e: std::io::Error| DoorError::Uncertain(e.to_string());
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await.map_err(io)?;
     let fin = head[0] & 0x80 != 0;
@@ -328,13 +339,17 @@ impl Door for WsDoor {
             let mut stream = self.connect().await?;
             let request = json!({ "id": 1, "method": method, "params": params }).to_string();
             let frame = encode_text_frame(request.as_bytes(), random_bytes::<4>());
-            // Once we start writing the request frame, bytes may reach the server; any timeout
-            // from this point onward must return `DoorError::Timeout` (mapped to `Uncertain`).
+            // Once we start writing the request frame, bytes may reach the server; any I/O error,
+            // timeout, close, or malformed reply from this point onward leaves delivery uncertain.
             request_sent = true;
             stream
                 .write_all(&frame)
                 .await
-                .map_err(|e| DoorError::Unreachable(e.to_string()))?;
+                .map_err(|e| DoorError::Uncertain(e.to_string()))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| DoorError::Uncertain(e.to_string()))?;
             let mut text = Vec::new();
             loop {
                 let (fin, opcode, payload) = read_frame(&mut stream).await?;
@@ -343,6 +358,12 @@ impl Door for WsDoor {
                         if opcode == 0x1 && !text.is_empty() {
                             return Err(DoorError::Drift(
                                 "new text frame before prior fragmented message finished"
+                                    .to_string(),
+                            ));
+                        }
+                        if opcode == 0x0 && text.is_empty() {
+                            return Err(DoorError::Drift(
+                                "unexpected continuation frame without initial text frame"
                                     .to_string(),
                             ));
                         }
@@ -380,11 +401,14 @@ impl Door for WsDoor {
                             DoorError::Drift("response without result".to_string())
                         });
                     }
-                    0x8 => return Err(DoorError::Drift("server closed the socket".to_string())),
+                    0x8 => {
+                        return Err(DoorError::Uncertain("server closed the socket".to_string()));
+                    }
                     0x9 => {
                         let mut pong = encode_text_frame(&payload, random_bytes::<4>());
                         pong[0] = 0x8A;
                         let _ = stream.write_all(&pong).await;
+                        let _ = stream.flush().await;
                     }
                     _ => {}
                 }

@@ -577,6 +577,18 @@ pub fn spawn_channel_pump(
                 };
                 match open_res {
                     Ok(c) => {
+                        if c.bound_endpoint().is_none() {
+                            tracing::debug!(
+                                attempt,
+                                "claude channel IPC #2 handshake returned unbound endpoint; retrying"
+                            );
+                            drop(c);
+                            if !wake.sleep_backoff(attempt, &cancel).await {
+                                break;
+                            }
+                            attempt = attempt.saturating_add(1);
+                            continue;
+                        }
                         attempt = 0;
                         wake.observe_daemon_build(c.daemon_build().cloned());
                         conn = Some(c);
@@ -659,7 +671,7 @@ pub fn spawn_channel_pump(
                 }
                 Err(WaitLoopError::Daemon(DaemonError::Rejected { code, message })) => {
                     tracing::debug!(code, %message, "claude channel mcp.wait rejected; backing off");
-                    if code == DAEMON_RESTARTING_CODE {
+                    if code == -32001 || code == DAEMON_RESTARTING_CODE {
                         conn = None;
                     }
                     if !wake.sleep_backoff(attempt, &cancel).await {

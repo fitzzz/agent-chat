@@ -264,6 +264,20 @@ impl FakeDaemon {
         .await;
     }
 
+    async fn reply_err(&mut self, id: u64, code: i32, message: &str) {
+        self.send(&JsonRpcResponse {
+            jsonrpc: "2.0".into(),
+            id,
+            result: None,
+            error: Some(agentchat_ipc_contract::JsonRpcError {
+                code,
+                message: message.to_string(),
+                data: None,
+            }),
+        })
+        .await;
+    }
+
     async fn push(&mut self, snapshot: &ViewSnapshot) {
         self.send(&JsonRpcNotification {
             jsonrpc: "2.0".into(),
@@ -1300,6 +1314,83 @@ async fn stale_menu_id_is_ignored_and_bridge_returns_503_offline() {
 
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(2), shell)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn panel_dispatch_failure_emits_action_failed_and_service_reset_reposts_alerts() {
+    let h = panel_harness();
+    let listener = h.ipc.bind(ENDPOINT).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let shell = tokio::spawn(run_shell(h.platform.clone(), config(), shutdown.clone()));
+
+    let mut daemon = FakeDaemon::new(listener.accept().await.unwrap());
+    let needs_you = fixture("tray-needs-you");
+    let view = tray_view(&needs_you);
+    let hold_id = view.waiting[0].hold.clone();
+    daemon
+        .handshake_with(1, json!({ "snapshots": [&needs_you] }))
+        .await;
+    eventually("card shown", || {
+        h.panel.has(|c| matches!(c, PanelCommand::ShowDecision(_)))
+    })
+    .await;
+
+    let panel_events = h.panel.events.lock().unwrap().clone().unwrap();
+    panel_events
+        .send(PanelEvent::Intent(ViewIntent::Decide {
+            hold: hold_id.clone(),
+            decision: agentchat_policy::OwnerDecision::SendEditedReply,
+            edited_reply: Some("Keep my draft".into()),
+        }))
+        .await
+        .unwrap();
+    let req = daemon.next_request().await;
+    assert_eq!(req.method, "view.dispatch");
+    daemon
+        .reply_err(req.id, -32000, "temporary store busy")
+        .await;
+    eventually("action failed command sent", || {
+        h.panel
+            .has(|c| matches!(c, PanelCommand::ActionFailed { hold, .. } if *hold == hold_id))
+    })
+    .await;
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), shell)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // NotificationEvent::ServiceReset clears AlertTracker and reposts active holds.
+    let h2 = harness();
+    let listener2 = h2.ipc.bind(ENDPOINT).await.unwrap();
+    let shutdown2 = CancellationToken::new();
+    let shell2 = tokio::spawn(run_shell(h2.platform.clone(), config(), shutdown2.clone()));
+
+    let mut daemon2 = FakeDaemon::new(listener2.accept().await.unwrap());
+    daemon2.handshake(1).await;
+    daemon2.push(&fixture("tray-needs-you")).await;
+    eventually("initial alerts posted", || {
+        h2.notifier.shown.lock().unwrap().len() == 2
+    })
+    .await;
+    let note_events = h2.notifier.events.lock().unwrap().clone().unwrap();
+    note_events
+        .send(NotificationEvent::ServiceReset)
+        .await
+        .unwrap();
+    eventually("alerts reposted after service reset", || {
+        h2.notifier.shown.lock().unwrap().len() == 4
+    })
+    .await;
+
+    shutdown2.cancel();
+    tokio::time::timeout(Duration::from_secs(2), shell2)
         .await
         .unwrap()
         .unwrap()

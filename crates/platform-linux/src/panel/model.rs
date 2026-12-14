@@ -117,12 +117,23 @@ pub enum CardLayout {
     Inline,
 }
 
-/// Strips control characters, folds whitespace runs, and caps length with an ellipsis.
+/// Strips terminal escapes, forbidden Unicode format/BiDi/tag code points, and control
+/// characters, folds whitespace runs, and caps length with an ellipsis.
 #[must_use]
 pub fn clean_text(raw: &str, max_chars: usize) -> String {
+    let stripped = crate::markup::strip_terminal_escapes(raw);
     let mut out = String::new();
     let mut last_space = true;
-    for ch in raw.chars() {
+    for ch in stripped.chars() {
+        if agentchat_policy::is_forbidden_code_point(ch) {
+            if matches!(ch, '\r' | '\u{2028}' | '\u{2029}') {
+                if !last_space {
+                    out.push(' ');
+                }
+                last_space = true;
+            }
+            continue;
+        }
         let ch = if ch.is_whitespace() || ch.is_control() {
             ' '
         } else {
@@ -148,13 +159,16 @@ pub fn clean_text(raw: &str, max_chars: usize) -> String {
     cut
 }
 
-/// Strips control characters (preserving line breaks for scrollable card bodies), normalizes
-/// line endings, collapses excess blank lines, and breaks inline sequential numbered lists
-/// (`1. ... 2. ...`) onto separate lines so multi-part requests stay scannable without
-/// truncating any content.
+/// Strips terminal escapes, forbidden Unicode format/BiDi/tag code points, and control
+/// characters (preserving line breaks for scrollable card bodies), normalizes line endings,
+/// collapses excess blank lines, and breaks inline sequential numbered lists (`1. ... 2. ...`)
+/// onto separate lines so multi-part requests stay scannable without truncating any content.
 #[must_use]
 pub fn clean_multiline(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let stripped = crate::markup::strip_terminal_escapes(raw);
+    let normalized = stripped
+        .replace("\r\n", "\n")
+        .replace(['\r', '\u{2028}', '\u{2029}'], "\n");
     let mut lines: Vec<String> = Vec::new();
     let mut blank_run = 0usize;
     for raw_line in normalized.split('\n') {
@@ -176,7 +190,7 @@ pub fn clean_multiline(raw: &str) -> String {
                 }
                 continue;
             }
-            if ch.is_control() {
+            if agentchat_policy::is_forbidden_code_point(ch) || ch.is_control() {
                 continue;
             }
             if ch.is_whitespace() {
@@ -1387,7 +1401,7 @@ mod tests {
 
     #[test]
     fn clean_text_folds_and_truncates() {
-        assert_eq!(clean_text("a\n\n b\u{1b}[31m c", 100), "a b [31m c");
+        assert_eq!(clean_text("a\n\n b\u{1b}[31m c", 100), "a b c");
         assert_eq!(clean_text("abcdef", 4), "abc…");
         assert_eq!(clean_text("ab  cdef", 4), "ab…");
         assert_eq!(clean_text("   ", 4), "");
@@ -1497,6 +1511,18 @@ mod tests {
         assert_eq!(
             cautions,
             "Wants an action, not just an answer · Destructive git command"
+        );
+    }
+
+    #[test]
+    fn clean_text_and_multiline_strip_bidi_and_ansi_sequences() {
+        assert_eq!(
+            clean_text("Alice \u{202e}txt.exe\x1b[31m!\x1b[0m", 100),
+            "Alice txt.exe!"
+        );
+        assert_eq!(
+            clean_multiline("Line1\u{202e}\x1b]52;c;ZGF0YQ==\x07\n\u{200b}Line2\x1b[31m!\x1b[0m"),
+            "Line1\nLine2!"
         );
     }
 }

@@ -25,6 +25,10 @@ struct ClientEntryDto {
     id: String,
     configured: bool,
     #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    claude_channel: bool,
+    #[serde(default)]
     files: Vec<ClientFileDto>,
 }
 
@@ -318,9 +322,15 @@ fn derive_change_reasons(edits: &[&PlannedEditDto], brand: &Brand) -> Vec<String
 /// (`brand.product_name` = `"agent-chat"`, `brand.slug` = `"agentchat"`, plus explicit fallbacks)
 /// matching `apps/cli/src/clients.rs` (`fable-01`, `astra-16`, `carbon-03`).
 fn detect_claude_channel_opt_in(clients: &[ClientEntryDto], brand: &Brand) -> bool {
-    let Some(claude) = clients.iter().find(|c| c.id == "claude" && c.configured) else {
+    let Some(claude) = clients
+        .iter()
+        .find(|c| c.id == "claude" && c.configured && !c.disabled)
+    else {
         return false;
     };
+    if claude.claude_channel {
+        return true;
+    }
     let candidate_keys = [brand.product_name, brand.slug, "agent-chat", "agentchat"];
     for file in &claude.files {
         if file.role != "mcp" || !file.exists {
@@ -410,7 +420,7 @@ pub(crate) async fn inspect_client_drift(
     let configured_ids: Vec<String> = parsed
         .clients
         .into_iter()
-        .filter(|c| c.configured)
+        .filter(|c| c.configured && !c.disabled)
         .map(|c| c.id)
         .collect();
 
@@ -457,8 +467,16 @@ pub(crate) async fn inspect_client_drift(
         return Ok((ConfigDriftSummary::default(), None));
     }
 
-    let plan_doc: ClientPlanDto = serde_json::from_str(&plan_out.stdout)
-        .map_err(|e| CliError::Io(format!("parse `clients plan --json`: {e}")))?;
+    let plan_doc: ClientPlanDto = match serde_json::from_str(&plan_out.stdout) {
+        Ok(doc) => doc,
+        Err(e) => {
+            if strict_errors {
+                return Err(CliError::Io(format!("parse `clients plan --json`: {e}")));
+            }
+            notes.push(format!("Skipped client drift check ({e})."));
+            return Ok((ConfigDriftSummary::default(), None));
+        }
+    };
 
     let mut drifted_set = BTreeSet::new();
     let mut blocked_harnesses = BTreeSet::new();

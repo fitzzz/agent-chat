@@ -284,8 +284,16 @@ pub struct Notification {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum NotificationEvent {
-    ActionInvoked { key: String, action_id: String },
-    Closed { key: String },
+    ActionInvoked {
+        key: String,
+        action_id: String,
+    },
+    Closed {
+        key: String,
+    },
+    /// Notification service changed owner or restarted; callers should drop cached notification
+    /// tracking and re-post any still-active alerts.
+    ServiceReset,
 }
 
 #[async_trait]
@@ -355,6 +363,12 @@ pub enum PanelCommand {
     HidePopover,
     ShowDecision(agentchat_viewmodel::ApprovalCard),
     HideDecision(HoldId),
+    /// The shell failed to deliver an action for `hold` to the daemon; restore the editable card
+    /// (and any reply draft) and display `message` for retry.
+    ActionFailed {
+        hold: HoldId,
+        message: String,
+    },
 }
 
 /// Events a native desktop panel reports back to the shell.

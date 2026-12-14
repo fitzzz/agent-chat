@@ -345,11 +345,12 @@ fn real_update_apply_clients_preserves_claude_channel_and_runs_when_up_to_date()
     )
     .unwrap();
 
-    // Use `bin_dir/agentchat`? Even running `cli_bin()` with matching `version.txt` = current CLI version
-    // tests the `up_to_date` + `--apply-clients` path cleanly!
+    // Use matching `version.txt` = `9.999` (the installed receipt version) so `AST-014`
+    // compares against the installed receipt (`9.999`) rather than the invoking binary's
+    // compiled `RELEASE_VERSION`, exercising the `up_to_date` + `--apply-clients` path cleanly!
     let same_ver_src = tmp.path().join("release-same");
     fs::create_dir_all(&same_ver_src).unwrap();
-    let current_ver = agentchat_brand::RELEASE_VERSION;
+    let current_ver = "9.999";
     let same_cli_wrapper = format!(
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agentchat {current_ver}'; exit 0; fi\nexec '{}' \"$@\"\n",
         cli_bin()

@@ -197,6 +197,85 @@ pub fn format_room_peer_frame(
     )
 }
 
+/// Frames a peer message using [`format_room_peer_frame`] when `meta` carries a non-empty group
+/// room title, or Ring-0 [`agentchat_policy::frame_peer_message`] for 1:1 messages.
+#[must_use]
+pub fn frame_with_room(frame: &PeerFrame<'_>, meta: Option<&RoomInboxMeta>) -> String {
+    if let Some(room_meta) = meta
+        && let Some(room) = room_meta
+            .room
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+    {
+        format_room_peer_frame(
+            frame,
+            room,
+            room_meta.to.as_deref(),
+            &room_meta.participants,
+        )
+    } else {
+        agentchat_policy::frame_peer_message(frame)
+    }
+}
+
+/// Sanitizes and stamps group-chat metadata (`room`, optional `room_title`, `to`, `participants`,
+/// `reply_expected`) onto a structured JSON object so reply, typed-inbox, and raw-fallback paths
+/// apply identical Ring-0 sanitization and never leave unsanitized or empty room fields behind.
+pub fn stamp_room_metadata(
+    obj: &mut serde_json::Map<String, Value>,
+    meta: &RoomInboxMeta,
+    include_reply_expected: bool,
+) {
+    let room = meta
+        .room
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    if let Some(room) = room {
+        let safe_room = SafeLabel::new(room).as_str().to_string();
+        let had_room_title = obj.contains_key("room_title");
+        let had_room = obj.contains_key("room");
+        if had_room_title {
+            obj.insert("room_title".into(), Value::String(safe_room.clone()));
+            if had_room {
+                obj.insert("room".into(), Value::String(safe_room));
+            }
+        } else {
+            obj.insert("room".into(), Value::String(safe_room));
+        }
+        if include_reply_expected || obj.contains_key("to") || meta.to.is_some() {
+            obj.insert(
+                "to".into(),
+                Value::String(sanitize_room_to(meta.to.as_deref())),
+            );
+        }
+    } else {
+        obj.remove("room");
+        if meta.to.is_some() {
+            obj.insert(
+                "to".into(),
+                Value::String(sanitize_room_to(meta.to.as_deref())),
+            );
+        } else {
+            obj.remove("to");
+        }
+    }
+    let safe_participants = sanitize_room_participants(&meta.participants);
+    if !safe_participants.is_empty() {
+        obj.insert("participants".into(), serde_json::json!(safe_participants));
+    } else {
+        obj.remove("participants");
+    }
+    if include_reply_expected {
+        if let Some(reply_expected) = meta.reply_expected {
+            obj.insert("reply_expected".into(), Value::Bool(reply_expected));
+        } else {
+            obj.remove("reply_expected");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, reason = "tests fail loudly")]

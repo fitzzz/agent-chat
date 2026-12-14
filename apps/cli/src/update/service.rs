@@ -471,6 +471,63 @@ pub fn build_restart_advisory(
 /// systemd drop-in reset semantics (`ExecStart=` with empty value clears all earlier entries,
 /// `astra-14`).
 #[must_use]
+/// Parses the first argument token from a systemd `ExecStart=` value, honoring prefix modifiers
+/// (`-`, `@`, `+`, `!`, `:`), single/double quotes (paths with spaces), and backslash escapes.
+fn parse_systemd_first_token(rhs: &str) -> String {
+    let s = rhs
+        .trim_start_matches(['-', '@', '+', '!', ':'])
+        .trim_start();
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if first == '"' || first == '\'' {
+        let quote = first;
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else if c == quote {
+                break;
+            } else {
+                out.push(c);
+            }
+        }
+    } else {
+        if first == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(first);
+        }
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else if c.is_whitespace() {
+                break;
+            } else {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// Expands leading `%h/` (without touching escaped `%%h/`) and unescapes systemd `%%` -> `%`.
+fn expand_systemd_specifiers(token: &str, home_dir: Option<&str>) -> PathBuf {
+    if let Some(tail) = token.strip_prefix("%h/")
+        && let Some(home) = home_dir
+    {
+        return PathBuf::from(home).join(tail.replace("%%", "%"));
+    }
+    PathBuf::from(token.replace("%%", "%"))
+}
+
 pub fn effective_systemd_exec_starts(unit_text: &str, home_dir: Option<&str>) -> Vec<PathBuf> {
     let mut effective: Vec<PathBuf> = Vec::new();
     for line in unit_text.lines() {
@@ -483,23 +540,11 @@ pub fn effective_systemd_exec_starts(unit_text: &str, home_dir: Option<&str>) ->
             effective.clear();
             continue;
         }
-        let cmd_token = rhs
-            .trim_start_matches(['-', '@', '+', '!', ':'])
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .trim_matches('"');
+        let cmd_token = parse_systemd_first_token(rhs);
         if cmd_token.is_empty() {
             continue;
         }
-        let expanded = if let Some(tail) = cmd_token.strip_prefix("%h/")
-            && let Some(home) = home_dir
-        {
-            PathBuf::from(home).join(tail)
-        } else {
-            PathBuf::from(cmd_token)
-        };
-        effective.push(expanded);
+        effective.push(expand_systemd_specifiers(&cmd_token, home_dir));
     }
     effective
 }
@@ -654,28 +699,95 @@ pub struct ServiceRestartResult {
     pub daemon_outcome: Option<DaemonRestartOutcome>,
 }
 
-/// Requests graceful `daemon.shutdown` and waits for the pre-shutdown drain + process exit
-/// BEFORE supervisor/unmanaged restart (`carbon-06`, `fable-09`, `astra-14`).
-async fn request_shutdown_and_wait_drain(rpc: &dyn DaemonRpc) -> Result<(), RpcError> {
-    let val = rpc.shutdown("self-update", 500).await?;
+/// Typed outcome for requesting graceful `daemon.shutdown` and waiting for drain + lock release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ShutdownDrainOutcome {
+    Exited,
+    TimedOut,
+    MethodNotFound,
+    Unavailable(String),
+    Other(String),
+}
+
+fn daemon_lock_released(lock_path: &Path) -> bool {
+    if !lock_path.is_file() {
+        return true;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+    else {
+        return true;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            true
+        }
+        Err(std::fs::TryLockError::WouldBlock) => false,
+        Err(_) => true,
+    }
+}
+
+/// Requests graceful `daemon.shutdown` and waits for the pre-shutdown drain + process exit (and
+/// optional `daemon.lock` release) BEFORE supervisor/unmanaged restart (`carbon-06`, `fable-09`,
+/// `astra-14`, `AST-052`).
+pub(crate) async fn request_shutdown_and_wait_drain_with_grace(
+    rpc: &dyn DaemonRpc,
+    daemon_lock: Option<&Path>,
+    extra_grace: Duration,
+) -> ShutdownDrainOutcome {
+    let val = match rpc.shutdown("self-update", 500).await {
+        Ok(v) => v,
+        Err(RpcError::MethodNotFound) => return ShutdownDrainOutcome::MethodNotFound,
+        Err(RpcError::Unavailable(m)) => {
+            if let Some(lock_path) = daemon_lock {
+                let deadline = tokio::time::Instant::now() + extra_grace;
+                loop {
+                    if daemon_lock_released(lock_path) {
+                        return ShutdownDrainOutcome::Unavailable(m);
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return ShutdownDrainOutcome::TimedOut;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            return ShutdownDrainOutcome::Unavailable(m);
+        }
+        Err(RpcError::Other(m)) => return ShutdownDrainOutcome::Other(m),
+    };
     let draining_ms = val
         .get("draining_ms")
         .and_then(Value::as_u64)
         .unwrap_or(500)
         .min(5_000);
-    // Wait for the drain window + up to 3.5s clean exit before kicking supervisor or spawning.
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_millis(draining_ms.saturating_add(3_500));
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(draining_ms) + extra_grace;
     while tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
         if rpc.status().await.is_err() {
-            break;
+            if let Some(lock_path) = daemon_lock {
+                if daemon_lock_released(lock_path) {
+                    return ShutdownDrainOutcome::Exited;
+                }
+            } else {
+                return ShutdownDrainOutcome::Exited;
+            }
         }
     }
-    Ok(())
+    ShutdownDrainOutcome::TimedOut
+}
+
+async fn request_shutdown_and_wait_drain(
+    rpc: &dyn DaemonRpc,
+    daemon_lock: Option<&Path>,
+) -> ShutdownDrainOutcome {
+    request_shutdown_and_wait_drain_with_grace(rpc, daemon_lock, Duration::from_millis(3_500)).await
 }
 
 /// Stops a running daemon cleanly prior to SQLite pre-migration snapshot restoration & rollback.
+#[allow(dead_code, reason = "kept as lockless convenience wrapper")]
 pub async fn stop_daemon_gracefully(
     bin_dir: &Path,
     platform: PlatformTarget,
@@ -683,7 +795,22 @@ pub async fn stop_daemon_gracefully(
     runner: &dyn CommandRunner,
     rpc: &dyn DaemonRpc,
 ) {
-    if request_shutdown_and_wait_drain(rpc).await.is_ok() {
+    stop_daemon_gracefully_with_lock(bin_dir, platform, brand, runner, rpc, None).await;
+}
+
+/// Stops a running daemon cleanly, verifying optional `daemon.lock` release.
+pub async fn stop_daemon_gracefully_with_lock(
+    bin_dir: &Path,
+    platform: PlatformTarget,
+    brand: &Brand,
+    runner: &dyn CommandRunner,
+    rpc: &dyn DaemonRpc,
+    daemon_lock: Option<&Path>,
+) {
+    if matches!(
+        request_shutdown_and_wait_drain(rpc, daemon_lock).await,
+        ShutdownDrainOutcome::Exited | ShutdownDrainOutcome::Unavailable(_)
+    ) {
         return;
     }
     let daemon_exe = format!("{}{}", brand.bin_daemon, platform.exe_suffix);
@@ -718,6 +845,7 @@ pub async fn stop_daemon_gracefully(
 /// `taskkill /F`, never starting a stopped daemon, waiting for graceful drain before kicking
 /// supervisors, and refusing to fall through on split installs (`fable-07`, `fable-09`,
 /// `astra-12`, `astra-14`, `carbon-06`).
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "service restart takes explicit platform, brand, pre-state, and injectable runner/RPC adapters"
@@ -731,6 +859,37 @@ pub async fn restart_services(
     notes: &mut Vec<String>,
     runner: &dyn CommandRunner,
     rpc: &dyn DaemonRpc,
+) -> ServiceRestartResult {
+    restart_services_with_lock(
+        bin_dir,
+        platform,
+        brand,
+        installed_binaries,
+        pre_state,
+        notes,
+        runner,
+        rpc,
+        None,
+    )
+    .await
+}
+
+/// Restarts `agentchatd` (and `agentchat-tray` when supervised) gracefully, checking optional
+/// `daemon.lock` release before unmanaged restarts (`AST-052`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "service restart takes explicit platform, brand, pre-state, lock path, and injectable runner/RPC adapters"
+)]
+pub async fn restart_services_with_lock(
+    bin_dir: &Path,
+    platform: PlatformTarget,
+    brand: &Brand,
+    installed_binaries: &[String],
+    pre_state: &PreUpdateDaemonState,
+    notes: &mut Vec<String>,
+    runner: &dyn CommandRunner,
+    rpc: &dyn DaemonRpc,
+    daemon_lock: Option<&Path>,
 ) -> ServiceRestartResult {
     let mut result = ServiceRestartResult::default();
     let daemon_exe = format!("{}{}", brand.bin_daemon, platform.exe_suffix);
@@ -777,7 +936,7 @@ pub async fn restart_services(
                         )
                     {
                         daemon_handled_by_systemd = true;
-                        let _ = request_shutdown_and_wait_drain(rpc).await;
+                        let _ = request_shutdown_and_wait_drain(rpc, daemon_lock).await;
                         let res = runner
                             .run(
                                 "systemctl",
@@ -860,8 +1019,16 @@ pub async fn restart_services(
             }
 
             if !daemon_handled_by_systemd && has_daemon && pre_state.running {
-                restart_unmanaged_daemon(&daemon_path, brand, notes, runner, rpc, &mut result)
-                    .await;
+                restart_unmanaged_daemon(
+                    &daemon_path,
+                    brand,
+                    notes,
+                    runner,
+                    rpc,
+                    daemon_lock,
+                    &mut result,
+                )
+                .await;
             }
         }
         "darwin" => {
@@ -895,7 +1062,7 @@ pub async fn restart_services(
                         {
                             if bin_name == brand.bin_daemon {
                                 daemon_handled_by_launchd = true;
-                                let _ = request_shutdown_and_wait_drain(rpc).await;
+                                let _ = request_shutdown_and_wait_drain(rpc, daemon_lock).await;
                             }
                             let res = runner
                                 .run(
@@ -936,12 +1103,29 @@ pub async fn restart_services(
             }
 
             if !daemon_handled_by_launchd && has_daemon && pre_state.running {
-                restart_unmanaged_daemon(&daemon_path, brand, notes, runner, rpc, &mut result)
-                    .await;
+                restart_unmanaged_daemon(
+                    &daemon_path,
+                    brand,
+                    notes,
+                    runner,
+                    rpc,
+                    daemon_lock,
+                    &mut result,
+                )
+                .await;
             }
         }
         "windows" if has_daemon && pre_state.running => {
-            restart_unmanaged_daemon(&daemon_path, brand, notes, runner, rpc, &mut result).await;
+            restart_unmanaged_daemon(
+                &daemon_path,
+                brand,
+                notes,
+                runner,
+                rpc,
+                daemon_lock,
+                &mut result,
+            )
+            .await;
         }
         _ => {}
     }
@@ -955,11 +1139,39 @@ async fn restart_unmanaged_daemon(
     notes: &mut Vec<String>,
     runner: &dyn CommandRunner,
     rpc: &dyn DaemonRpc,
+    daemon_lock: Option<&Path>,
     result: &mut ServiceRestartResult,
 ) {
-    match request_shutdown_and_wait_drain(rpc).await {
-        Ok(()) => {}
-        Err(RpcError::MethodNotFound) => {
+    restart_unmanaged_daemon_with_grace(
+        daemon_path,
+        brand,
+        notes,
+        runner,
+        rpc,
+        daemon_lock,
+        Duration::from_millis(3_500),
+        result,
+    )
+    .await;
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "injectable grace duration allows fast deterministic timeout tests"
+)]
+pub(crate) async fn restart_unmanaged_daemon_with_grace(
+    daemon_path: &Path,
+    brand: &Brand,
+    notes: &mut Vec<String>,
+    runner: &dyn CommandRunner,
+    rpc: &dyn DaemonRpc,
+    daemon_lock: Option<&Path>,
+    extra_grace: Duration,
+    result: &mut ServiceRestartResult,
+) {
+    match request_shutdown_and_wait_drain_with_grace(rpc, daemon_lock, extra_grace).await {
+        ShutdownDrainOutcome::Exited | ShutdownDrainOutcome::Unavailable(_) => {}
+        ShutdownDrainOutcome::MethodNotFound => {
             // Older <= v0.120 daemon does not implement `daemon.shutdown`. Never blind-kill via
             // `taskkill /IM`; mark `restart_pending` with calm instructions (`fable-07`, `fable-09`).
             let msg = format!(
@@ -971,9 +1183,25 @@ async fn restart_unmanaged_daemon(
             result.daemon_outcome = Some(DaemonRestartOutcome::RestartPending(msg));
             return;
         }
-        Err(RpcError::Unavailable(_)) => {}
-        Err(RpcError::Other(err)) => {
-            notes.push(format!("`daemon.shutdown` returned an error: {err}"));
+        ShutdownDrainOutcome::TimedOut => {
+            let msg = format!(
+                "Running {} did not finish shutting down within the drain window; restart it manually to load the update.",
+                brand.bin_daemon
+            );
+            notes.push(msg.clone());
+            result.restart_pending.push(brand.bin_daemon.to_string());
+            result.daemon_outcome = Some(DaemonRestartOutcome::RestartPending(msg));
+            return;
+        }
+        ShutdownDrainOutcome::Other(err) => {
+            let msg = format!(
+                "`daemon.shutdown` returned an error ({err}); restart {} manually to load the update.",
+                brand.bin_daemon
+            );
+            notes.push(msg.clone());
+            result.restart_pending.push(brand.bin_daemon.to_string());
+            result.daemon_outcome = Some(DaemonRestartOutcome::RestartPending(msg));
+            return;
         }
     }
 

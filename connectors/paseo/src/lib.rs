@@ -306,13 +306,13 @@ impl PaseoConnector {
         }
         let state = Connector::state(self, session).await?;
         match state {
-            SessionState::Blocked | SessionState::HumanDrafting => {
+            SessionState::Blocked | SessionState::HumanDrafting | SessionState::Unknown => {
                 return Ok(DeliveryOutcome::Refused { state });
             }
             SessionState::Busy if options.mode == RingMode::IdleOnly => {
                 return Ok(DeliveryOutcome::Refused { state });
             }
-            _ => {}
+            SessionState::Idle | SessionState::Busy => {}
         }
         let text = doorbell.render();
         // ALWAYS explicit steer + --no-wait: external callers without `PASEO_AGENT_ID` default to
@@ -808,6 +808,40 @@ mod tests {
         assert_eq!(
             expand_home_path_with("/abs/path", |_| None),
             PathBuf::from("/abs/path")
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_state_is_refused_without_sending() {
+        let script = r#"{"scenario":"unknown","op":"ring","expect":{}}
+{"door":"cli","method":"ls","params":{"args":["ls","-g","--json"]},"result":[{"id":"ag-unk","title":"t","status":"mystery"}]}"#;
+        let replay = Replay::new(crate::harness::replay::ReplayScript::parse(script).unwrap());
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let c = PaseoConnector::with_door(
+            bundled_manifest().unwrap(),
+            env,
+            Arc::new(ReplayDoor::new(replay.clone(), "cli")),
+        );
+        let out = c
+            .ring_doorbell(
+                &NativeSessionId("ag-unk".into()),
+                &doorbell(),
+                RingOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            DeliveryOutcome::Refused {
+                state: SessionState::Unknown
+            }
+        );
+        assert!(
+            replay
+                .observed()
+                .iter()
+                .all(|o| !o.method.starts_with("send")),
+            "unknown state must refuse before calling paseo send"
         );
     }
 }

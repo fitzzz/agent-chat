@@ -395,12 +395,53 @@ impl Shell {
                 }
             }
             NotificationEvent::Closed { .. } => false,
+            NotificationEvent::ServiceReset => {
+                let had_alerts = !self.alerts.clear().is_empty();
+                if (!self.panel() || had_alerts)
+                    && let Some(view) = self.tray_view.clone()
+                {
+                    self.show_notifications(&view.waiting).await;
+                }
+                false
+            }
+        }
+    }
+
+    fn intent_hold_id(&self, intent: &ViewIntent) -> Option<agentchat_protocol::HoldId> {
+        match intent {
+            ViewIntent::Decide { hold, .. } => Some(hold.clone()),
+            ViewIntent::InvokeToken { token } => self.tray_view.as_ref().and_then(|v| {
+                v.waiting
+                    .iter()
+                    .find(|card| card.choices.iter().any(|c| &c.token == token))
+                    .map(|card| card.hold.clone())
+            }),
+            _ => None,
         }
     }
 
     async fn on_panel(&mut self, event: PanelEvent, client: Option<&DaemonClient>) -> bool {
         match event {
-            PanelEvent::Intent(intent) => self.act(MenuTarget::Dispatch(intent), client).await,
+            PanelEvent::Intent(intent) => {
+                let hold = self.intent_hold_id(&intent);
+                match dispatch_result(client, intent).await {
+                    Ok(resp) => {
+                        if let Some(url) = openable_web_url(&resp) {
+                            self.open(SurfaceRequest::Web { url }).await;
+                        } else if let Ok(snapshot) = serde_json::from_value::<ViewSnapshot>(resp) {
+                            self.open_screen_surface(snapshot.state, client).await;
+                        }
+                    }
+                    Err(message) => {
+                        if let Some(hold) = hold {
+                            let _ = self
+                                .panel_send(PanelCommand::ActionFailed { hold, message })
+                                .await;
+                        }
+                    }
+                }
+                false
+            }
             PanelEvent::OpenWeb(path) => {
                 self.open_web_or(&path, client, None).await;
                 false
@@ -492,21 +533,28 @@ impl Shell {
     }
 }
 
-async fn dispatch(client: Option<&DaemonClient>, intent: ViewIntent) -> Option<serde_json::Value> {
+async fn dispatch_result(
+    client: Option<&DaemonClient>,
+    intent: ViewIntent,
+) -> Result<serde_json::Value, String> {
     let Some(client) = client else {
         tracing::info!("daemon offline; view intent dropped");
-        return None;
+        return Err("Offline. Try again when connected.".to_string());
     };
     match client
         .request::<_, serde_json::Value>("view.dispatch", &ViewDispatchParams { intent })
         .await
     {
-        Ok(val) => Some(val),
+        Ok(val) => Ok(val),
         Err(e) => {
             tracing::warn!(error = %e, "view.dispatch failed");
-            None
+            Err("Action did not go through. Try again.".to_string())
         }
     }
+}
+
+async fn dispatch(client: Option<&DaemonClient>, intent: ViewIntent) -> Option<serde_json::Value> {
+    dispatch_result(client, intent).await.ok()
 }
 
 fn openable_web_url(resp: &serde_json::Value) -> Option<String> {
