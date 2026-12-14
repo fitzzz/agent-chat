@@ -281,6 +281,7 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
             max_redemptions: 5,
             expires_at: now.saturating_add_secs(3_600),
             public_meta: SharePublicMeta::default(),
+            group: false,
         })
         .await
         .unwrap();

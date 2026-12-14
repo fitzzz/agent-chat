@@ -187,6 +187,7 @@ async fn rfc8628_device_login_enrolls_and_authorizes_directory_calls() {
             max_redemptions: 1,
             expires_at: Timestamp(NOW + 86_400_000),
             public_meta: SharePublicMeta::default(),
+            group: false,
         })
         .await
         .unwrap();
@@ -498,6 +499,7 @@ async fn create_share_with_id_public_descriptor_and_list_sessions() {
                 max_redemptions: 100,
                 expires_at: Timestamp(NOW + 3_600_000),
                 public_meta: SharePublicMeta::default(),
+                group: false,
             },
         )
         .await

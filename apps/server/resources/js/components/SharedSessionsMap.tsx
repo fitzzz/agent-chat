@@ -119,8 +119,18 @@ function sameTitle(a: string | null | undefined, b: string | null | undefined): 
   return (a ?? '').trim().toLowerCase() === (b ?? '').trim().toLowerCase();
 }
 
+/** True when a session renders as a multi-member group fan-out block (ICR GROUP-CHAT-001). */
+function isGroupBlock(meta: SessionWebMetaDto | undefined, peers: SessionPeerDto[]): boolean {
+  return Boolean(meta?.group && peers.length >= 2);
+}
+
 /** The recipient a row is drawn to (and grouped by): mirrors `dashboard::map_recipient`. */
-function recipientKey(session: ManagedSessionDto, primary: SessionPeerDto | undefined): string {
+function recipientKey(
+  session: ManagedSessionDto,
+  primary: SessionPeerDto | undefined,
+  isGroup: boolean,
+): string {
+  if (isGroup) return `group:${session.id}`;
   if (!primary) return `session:${session.id}`;
   if (!primary.own_device) return `participant:${primary.participant}`;
   return `device:${primary.participant}:${primary.device_name}`;
@@ -136,17 +146,30 @@ type MapRow = {
   waiting: boolean;
   key: string;
   deviceOnline: boolean;
+  isGroup: boolean;
+  memberCount: number;
+  visiblePeers: SessionPeerDto[];
+  overflowCount: number;
+  gridSpan: number;
 };
 
-type RecipientGroup = { key: string; start: number; rows: MapRow[] };
+type PlacedMapRow = MapRow & { gridStart: number };
+
+type RecipientGroup = {
+  key: string;
+  gridStart: number;
+  totalSpan: number;
+  rows: PlacedMapRow[];
+};
 
 /** All rows hosted on one of your own computers, drawn under one left node and bracket. */
 type DeviceGroup = {
   key: string;
   name: string;
   online: boolean;
-  start: number;
-  rows: MapRow[];
+  gridStart: number;
+  totalSpan: number;
+  rows: PlacedMapRow[];
   recipients: RecipientGroup[];
 };
 
@@ -164,8 +187,13 @@ function buildRows(
   return sessions.map((session) => {
     const meta = sessionMeta[session.id];
     const peers = meta?.peers ?? [];
-    // The server lists teammates first; keep the same rule if an older payload does not.
+    // The server lists host/teammates first; keep the same rule if an older payload does not.
     const primary = peers.find((p) => !p.own_device) ?? peers[0];
+    const isGroup = isGroupBlock(meta, peers);
+    const visiblePeers = isGroup ? (peers.length <= 4 ? peers : peers.slice(0, 3)) : [];
+    const overflowCount = isGroup && peers.length > 4 ? peers.length - 3 : 0;
+    const gridSpan = isGroup ? visiblePeers.length + (overflowCount > 0 ? 1 : 0) : 1;
+    const memberCount = isGroup ? meta?.member_count || peers.length + 1 : 0;
     return {
       session,
       peers,
@@ -174,33 +202,53 @@ function buildRows(
       received: meta?.received_count ?? 0,
       needsYou: meta?.needs_you_count ?? pendingSettingsCount(session),
       waiting: session.active_grants === 0 && peers.length === 0,
-      key: recipientKey(session, primary),
+      key: recipientKey(session, primary, isGroup),
       deviceOnline: meta?.device_online ?? false,
+      isGroup,
+      memberCount,
+      visiblePeers,
+      overflowCount,
+      gridSpan,
     };
   });
 }
 
 // `order_for_map` keeps each of your computers' rows contiguous, and within it every recipient's
 // rows, so consecutive rows form the left (per computer) and right (per recipient) groups.
+// Group chats occupy `gridSpan` rows (`2..=4`) inside the same shared 4-column grid.
 function groupRows(rows: MapRow[]): DeviceGroup[] {
   const devices: DeviceGroup[] = [];
-  rows.forEach((row, index) => {
+  let cursor = 2; // Grid row 1 holds column headers.
+  rows.forEach((row) => {
+    const placed: PlacedMapRow = { ...row, gridStart: cursor };
+    cursor += row.gridSpan;
     let device = devices[devices.length - 1];
     if (!device || device.key !== row.session.device_id) {
       device = {
         key: row.session.device_id,
         name: row.session.device_name,
         online: row.deviceOnline,
-        start: index,
+        gridStart: placed.gridStart,
+        totalSpan: 0,
         rows: [],
         recipients: [],
       };
       devices.push(device);
     }
-    device.rows.push(row);
+    device.rows.push(placed);
+    device.totalSpan += row.gridSpan;
     const last = device.recipients[device.recipients.length - 1];
-    if (last && last.key === `${device.key}|${row.key}`) last.rows.push(row);
-    else device.recipients.push({ key: `${device.key}|${row.key}`, start: index, rows: [row] });
+    if (last && last.key === `${device.key}|${row.key}`) {
+      last.rows.push(placed);
+      last.totalSpan += row.gridSpan;
+    } else {
+      device.recipients.push({
+        key: `${device.key}|${row.key}`,
+        gridStart: placed.gridStart,
+        totalSpan: row.gridSpan,
+        rows: [placed],
+      });
+    }
   });
   return devices;
 }
@@ -276,6 +324,39 @@ function TheirSession({ row }: { row: MapRow }) {
   );
 }
 
+function GroupPeerSessionCard({
+  peer,
+  sessionTitle,
+}: {
+  peer: SessionPeerDto;
+  sessionTitle: string;
+}) {
+  const isHost = peer.role === 'host';
+  if (!peer.session_title && !peer.session_runs_in) {
+    return (
+      <>
+        {isHost && <span className="pill group-role-pill">Host</span>}
+        <span className="session-card-title placeholder">Session not paired yet</span>
+        <span className="session-card-note">
+          {peer.device_name ? `Joined on ${peer.device_name}` : 'Joined, waiting for their agent'}
+        </span>
+      </>
+    );
+  }
+  const showTitle = peer.session_title && !sameTitle(peer.session_title, sessionTitle);
+  return (
+    <>
+      {(showTitle || isHost) && (
+        <span className="group-peer-card-head">
+          {showTitle && <span className="session-card-title">{peer.session_title}</span>}
+          {isHost && <span className="pill group-role-pill">Host</span>}
+        </span>
+      )}
+      <RunsIn value={peer.session_runs_in} />
+    </>
+  );
+}
+
 function InactiveSessionsSection({
   sessions,
   open,
@@ -317,9 +398,11 @@ function InactiveSessionsSection({
             </thead>
             <tbody>
               {sessions.map((session) => {
+                const isMultiPeer = session.peers.length >= 2;
                 const primary =
                   session.peers.find((peer) => !peer.own_device) ?? session.peers[0];
-                const extraPeers = session.peers.length > 1 ? session.peers.length - 1 : 0;
+                const shownPeers = isMultiPeer ? session.peers.slice(0, 3) : [];
+                const extraPeers = isMultiPeer ? Math.max(0, session.peers.length - 3) : 0;
                 const peerTitle = primary ? peerLabel(primary) : null;
                 const peerDeviceSub =
                   primary && !primary.own_device && primary.device_name
@@ -346,12 +429,18 @@ function InactiveSessionsSection({
                     </td>
 
                     <td className="inactive-td-peer" data-label="Connected to">
-                      {primary && peerTitle ? (
+                      {isMultiPeer ? (
+                        <span className="inactive-inline">
+                          <span className="inactive-peer-name">
+                            {shownPeers.map((peer) => peerLabel(peer)).join(' \u00B7 ')}
+                          </span>
+                          {extraPeers > 0 && (
+                            <span className="more-peers tabular">+{extraPeers}</span>
+                          )}
+                        </span>
+                      ) : primary && peerTitle ? (
                         <span className="inactive-inline">
                           <span className="inactive-peer-name">{peerTitle}</span>
-                          {extraPeers > 0 && (
-                            <span className="more-peers tabular">+{extraPeers} more</span>
-                          )}
                           {primary.session_runs_in && (
                             <>
                               <span className="inactive-dot" aria-hidden="true">{'\u00B7'}</span>
@@ -414,6 +503,10 @@ export function SharedSessionsMap({
   const selectedPendingHolds = selectedSession
     ? Math.max(0, (selectedMeta?.needs_you_count ?? 0) - selectedPendingSettings)
     : 0;
+  const selectedIsGroup = Boolean(selectedMeta && isGroupBlock(selectedMeta, selectedMeta.peers));
+  const selectedMemberCount = selectedIsGroup
+    ? selectedMeta?.member_count || (selectedMeta ? selectedMeta.peers.length + 1 : 0)
+    : 0;
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -443,6 +536,14 @@ export function SharedSessionsMap({
         preserveScroll: true,
         onSuccess: () => setSelectedId(null),
       },
+    );
+  };
+
+  const removeMember = (session: ManagedSessionDto, peer: SessionPeerDto) => {
+    router.post(
+      `/sessions/${session.id}/members/${peer.participant}/remove`,
+      {},
+      { preserveScroll: true },
     );
   };
 
@@ -488,11 +589,12 @@ export function SharedSessionsMap({
 
           {devices.map((device) => {
             const deviceName = device.name || 'This computer';
+            let deviceSessionOffset = 0;
             return (
               <div key={device.key} className="map-device">
                 <div
                   className="owner-node"
-                  style={{ gridRow: `${device.start + 2} / span ${device.rows.length}` }}
+                  style={{ gridRow: `${device.gridStart} / span ${device.totalSpan}` }}
                 >
                   <TerminalComputerIcon size={40} />
                   <span className="owner-node-text">
@@ -503,13 +605,153 @@ export function SharedSessionsMap({
                 </div>
 
                 {device.recipients.map((group) => {
+                  const firstRow = group.rows[0];
+                  if (firstRow?.isGroup) {
+                    const row = firstRow;
+                    const { session } = row;
+                    const sessionIndex = deviceSessionOffset;
+                    deviceSessionOffset += 1;
+                    const deviceBracket = bracketClasses('device', sessionIndex, device.rows.length);
+                    const rowSpanStyle = { gridRow: `${row.gridStart} / span ${row.gridSpan}` };
+                    return (
+                      <div key={group.key} className="map-group map-group-chat">
+                        <div
+                          className={['wire-left', 'group-wire-left', ...deviceBracket]
+                            .filter(Boolean)
+                            .join(' ')}
+                          style={rowSpanStyle}
+                          aria-hidden="true"
+                        />
+
+                        <button
+                          type="button"
+                          className={`session-card group-your-card${selectedId === session.id ? ' selected' : ''}`}
+                          style={rowSpanStyle}
+                          onClick={() => setSelectedId(session.id)}
+                        >
+                          {row.needsYou > 0 && (
+                            <span className="pill pill-needs-you corner-needs-you tabular">
+                              {row.needsYou === 1 ? 'Needs you' : `${row.needsYou} Needs you`}
+                            </span>
+                          )}
+                          <span className="session-card-title">{session.title}</span>
+                          <RunsIn value={session.runs_in} />
+                          <span className="group-card-pills">
+                            <span className="pill group-pill tabular">
+                              Group {'\u00B7'} {row.memberCount} people
+                            </span>
+                            {(row.sent > 0 || row.received > 0) && (
+                              <EdgeLabel text={trafficLabel(row.sent, row.received)} />
+                            )}
+                          </span>
+                        </button>
+
+                        <div className="group-fan-trunk" style={rowSpanStyle} aria-hidden="true" />
+
+                        {row.visiblePeers.map((peer, subIndex) => {
+                          const subGridRow = row.gridStart + subIndex;
+                          const isFirstSub = subIndex === 0;
+                          const isLastSub = subIndex === row.gridSpan - 1;
+                          const subLabel = peer.own_device
+                            ? `${peer.device_name || 'Other computer'} · ${onlineLabel(peer.online)}`
+                            : onlineLabel(peer.online);
+                          return (
+                            <div
+                              key={`${peer.participant}:${peer.device_name}:${peer.session_title ?? ''}:${subIndex}`}
+                              className="group-peer-subrow"
+                            >
+                              <div
+                                className={`group-fan-branch${isFirstSub ? ' fan-first' : ''}${isLastSub ? ' fan-last' : ''}`}
+                                style={{ gridRow: subGridRow }}
+                                aria-hidden="true"
+                              />
+
+                              <button
+                                type="button"
+                                className={`session-card their-card group-their-card${selectedId === session.id ? ' selected' : ''}`}
+                                style={{ gridRow: subGridRow }}
+                                aria-label={`${session.title}: ${peer.display_name}`}
+                                onClick={() => setSelectedId(session.id)}
+                              >
+                                <GroupPeerSessionCard peer={peer} sessionTitle={session.title} />
+                              </button>
+
+                              <div
+                                className="wire-right group-wire-right"
+                                style={{ gridRow: subGridRow }}
+                                aria-hidden="true"
+                              />
+
+                              <div
+                                className="peer-node group-peer-node"
+                                style={{ gridRow: subGridRow }}
+                              >
+                                <LaptopNodeIcon size={36} />
+                                <span className="peer-node-text">
+                                  <span className="node-name" title={peer.display_name}>
+                                    {peer.display_name}
+                                  </span>
+                                  <span className="node-sub" title={subLabel}>
+                                    <DotParts text={subLabel} />
+                                  </span>
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+
+                        {row.overflowCount > 0 && (
+                          <div className="group-peer-subrow">
+                            <div
+                              className="group-fan-branch fan-last"
+                              style={{ gridRow: row.gridStart + row.visiblePeers.length }}
+                              aria-hidden="true"
+                            />
+
+                            <button
+                              type="button"
+                              className={`session-card their-card group-their-card group-overflow-card${selectedId === session.id ? ' selected' : ''}`}
+                              style={{ gridRow: row.gridStart + row.visiblePeers.length }}
+                              aria-label={`${session.title}: +${row.overflowCount} more people`}
+                              onClick={() => setSelectedId(session.id)}
+                            >
+                              <span className="more-peers tabular">
+                                +{row.overflowCount} more
+                              </span>
+                              <span className="session-card-note">
+                                Open details to see all {row.memberCount} people
+                              </span>
+                            </button>
+
+                            <div
+                              className="wire-right group-wire-right dashed"
+                              style={{ gridRow: row.gridStart + row.visiblePeers.length }}
+                              aria-hidden="true"
+                            />
+
+                            <div
+                              className="peer-node group-peer-node waiting"
+                              style={{ gridRow: row.gridStart + row.visiblePeers.length }}
+                            >
+                              <LaptopNodeIcon size={36} />
+                              <span className="peer-node-text">
+                                <span className="node-name">+{row.overflowCount} more</span>
+                                <span className="node-sub">In this chat</span>
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+
                   const recipient = recipientText(group);
                   const span = group.rows.length;
                   return (
                     <div key={group.key} className="map-group">
                       <div
                         className={`peer-node${recipient.muted ? ' waiting' : ''}`}
-                        style={{ gridRow: `${group.start + 2} / span ${span}` }}
+                        style={{ gridRow: `${group.gridStart} / span ${group.totalSpan}` }}
                       >
                         <LaptopNodeIcon size={36} />
                         <span className="peer-node-text">
@@ -521,17 +763,18 @@ export function SharedSessionsMap({
                       </div>
 
                       {group.rows.map((row, offset) => {
-                        const index = group.start + offset;
+                        const sessionIndex = deviceSessionOffset;
+                        deviceSessionOffset += 1;
                         const { session } = row;
                         const rowClass = [
                           'map-row',
-                          ...bracketClasses('device', index - device.start, device.rows.length),
+                          ...bracketClasses('device', sessionIndex, device.rows.length),
                           ...bracketClasses('group', offset, span),
                         ]
                           .filter(Boolean)
                           .join(' ');
                         return (
-                          <div key={session.id} className={rowClass} style={{ gridRow: index + 2 }}>
+                          <div key={session.id} className={rowClass} style={{ gridRow: row.gridStart }}>
                             <div className="wire-left" aria-hidden="true" />
 
                             <button
@@ -599,7 +842,11 @@ export function SharedSessionsMap({
           <aside className="drawer-panel" role="dialog" aria-label={selectedSession.title}>
             <div className="drawer-top">
               <span className="micro">
-                {isGrantee(selectedSession) ? 'Connected session' : 'Shared session'}
+                {selectedIsGroup
+                  ? 'Group chat'
+                  : isGrantee(selectedSession)
+                    ? 'Connected session'
+                    : 'Shared session'}
               </span>
               <button
                 type="button"
@@ -646,8 +893,85 @@ export function SharedSessionsMap({
             )}
 
             <section className="drawer-section">
-              <span className="micro">Connected</span>
-              {selectedMeta && selectedMeta.peers.length > 0 ? (
+              <span className="micro">
+                {selectedIsGroup ? `People in this chat (${selectedMemberCount})` : 'Connected'}
+              </span>
+              {selectedIsGroup && selectedMeta ? (
+                <div className="peer-conn-list">
+                  <div className="peer-conn-row">
+                    <span className="peer-conn-name">
+                      <span className="peer-conn-title-row">
+                        <span>{ownerName}</span>
+                        <span className="pill pill-you">You</span>
+                        {!isGrantee(selectedSession) && (
+                          <span className="pill group-role-pill">Host</span>
+                        )}
+                      </span>
+                      {selectedSession.device_name && (
+                        <span className="peer-conn-sub">{selectedSession.device_name}</span>
+                      )}
+                      {selectedSession.runs_in && (
+                        <span className="peer-conn-sub">
+                          <RunsIn value={selectedSession.runs_in} />
+                        </span>
+                      )}
+                    </span>
+                    <span className="peer-conn-actions">
+                      <span className="online-indicator">
+                        <span
+                          className={`status-dot${selectedMeta.device_online ? ' online' : ''}`}
+                        />
+                        <span>{onlineLabel(selectedMeta.device_online)}</span>
+                      </span>
+                    </span>
+                  </div>
+                  {selectedMeta.peers.map((peer, peerIndex) => (
+                    <div
+                      key={`${peer.participant}:${peer.device_name}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
+                      className="peer-conn-row"
+                    >
+                      <span className="peer-conn-name">
+                        <span className="peer-conn-title-row">
+                          <span>{peer.display_name}</span>
+                          {peer.handle && (
+                            <span className="peer-conn-handle">@{peer.handle}</span>
+                          )}
+                          {peer.role === 'host' && (
+                            <span className="pill group-role-pill">Host</span>
+                          )}
+                        </span>
+                        {(peer.device_name || peer.session_title) && (
+                          <span className="peer-conn-sub">
+                            {[peer.device_name, peer.session_title].filter(Boolean).join(' \u00B7 ')}
+                          </span>
+                        )}
+                        {peer.session_runs_in && (
+                          <span className="peer-conn-sub">
+                            <RunsIn value={peer.session_runs_in} />
+                          </span>
+                        )}
+                      </span>
+                      <span className="peer-conn-actions">
+                        <span className="online-indicator">
+                          <span className={`status-dot${peer.online ? ' online' : ''}`} />
+                          <span>{onlineLabel(peer.online)}</span>
+                        </span>
+                        {!isGrantee(selectedSession) &&
+                          !peer.own_device &&
+                          peer.role !== 'host' && (
+                            <button
+                              type="button"
+                              className="btn small danger-outline"
+                              onClick={() => removeMember(selectedSession, peer)}
+                            >
+                              Remove
+                            </button>
+                          )}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : selectedMeta && selectedMeta.peers.length > 0 ? (
                 <div className="peer-conn-list">
                   {selectedMeta.peers.map((peer, peerIndex) => (
                     <div
@@ -777,7 +1101,13 @@ export function SharedSessionsMap({
                   className="btn danger-outline"
                   onClick={() => stopSharing(selectedSession)}
                 >
-                  {isGrantee(selectedSession) ? 'Disconnect session' : 'Stop sharing session'}
+                  {selectedIsGroup
+                    ? isGrantee(selectedSession)
+                      ? 'Leave chat'
+                      : 'End chat for everyone'
+                    : isGrantee(selectedSession)
+                      ? 'Disconnect session'
+                      : 'Stop sharing session'}
                 </button>
               </div>
             </section>

@@ -179,6 +179,9 @@ pub struct CreateShareRequest {
     pub expires_at: Timestamp,
     #[serde(default)]
     pub public_meta: SharePublicMeta,
+    /// Whether multiple guests redeeming this share join a shared group chat (ICR GROUP-CHAT-001).
+    #[serde(default)]
+    pub group: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -616,6 +619,10 @@ pub mod web {
         /// paired (ICR MAP-V2-001, additive).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session_runs_in: Option<String>,
+        /// `"host"` or `"member"` on group chats; `None` on 1:1 sessions (ICR GROUP-CHAT-001,
+        /// additive).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub role: Option<String>,
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -634,6 +641,13 @@ pub mod web {
         /// additive), so the map's left column can group rows per own computer with its status.
         #[serde(default)]
         pub device_online: bool,
+        /// Whether this session belongs to a group chat (ICR GROUP-CHAT-001, additive).
+        #[serde(default)]
+        pub group: bool,
+        /// Total connected members in this group chat including the viewer, or `0` for 1:1
+        /// sessions (ICR GROUP-CHAT-001, additive).
+        #[serde(default)]
+        pub member_count: u32,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -903,8 +917,24 @@ mod tests {
         .unwrap();
         assert!(!peer.own_device);
         assert!(peer.device_name.is_empty());
+        assert_eq!(peer.role, None);
+        assert!(serde_json::to_value(&peer).unwrap().get("role").is_none());
         let meta: web::SessionWebMetaDto = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!((meta.sent_count, meta.received_count), (0, 0));
+        assert!(!meta.group);
+        assert_eq!(meta.member_count, 0);
+        // Old clients omit `group` on CreateShareRequest.
+        let req: CreateShareRequest = serde_json::from_value(serde_json::json!({
+            "shared_session": SharedSessionId::from_timestamp_and_random(1, [2; 10]),
+            "title": "Plan",
+            "runs_in": "Codex",
+            "answering_mode": "live_read_only",
+            "sealed_descriptor": B64(vec![1; 32]),
+            "redeem_verifier": B64(vec![2; 32]),
+            "expires_at": 1_700_000_000_000u64,
+        }))
+        .unwrap();
+        assert!(!req.group);
         let reset = UpdateSessionActionPolicyRequest {
             action_policy: None,
         };

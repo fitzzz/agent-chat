@@ -479,3 +479,84 @@ async fn single_use_share_binds_to_first_redeeming_device_and_revocation_retry_c
     )
     .await;
 }
+
+#[laravel::test]
+async fn reusable_group_share_grants_distinct_grants_per_device_for_same_user(app: Application) {
+    let fitz_user = user("fitz").await;
+    let kris_user = user("kris").await;
+    let fitz = enroll(&app, &fitz_user, "fitz-desktop", 70).await;
+    let kris_laptop = enroll(&app, &kris_user, "kris-laptop", 71).await;
+    let kris_desktop = enroll(&app, &kris_user, "kris-desktop", 72).await;
+
+    let (mut body, mut share) = share_request(
+        &fitz,
+        &ShareOptions {
+            max_redemptions: 100,
+            ..ShareOptions::default()
+        },
+        73,
+    );
+    body["group"] = json!(true);
+    let created = app
+        .post("/api/v1/shares")
+        .token(&fitz.token)
+        .json(body)
+        .await;
+    created.assert_created();
+    share.record = created.json();
+
+    // Device 1 redeems and gets grant g1; repeating on device 1 is idempotent.
+    let g1 = redeem(&app, &kris_laptop, &share).await;
+    assert_eq!(redeem(&app, &kris_laptop, &share).await, g1);
+    app.assert_database_has(
+        "shares",
+        json!({ "public_id": share.id.as_str(), "redeemed_count": 1 }),
+    )
+    .await;
+
+    // Device 2 of the same user gets a DISTINCT grant g2 (no collision with device 1).
+    let g2 = redeem(&app, &kris_desktop, &share).await;
+    assert_ne!(g1, g2);
+    assert_eq!(redeem(&app, &kris_desktop, &share).await, g2);
+    app.assert_database_has(
+        "shares",
+        json!({ "public_id": share.id.as_str(), "redeemed_count": 2 }),
+    )
+    .await;
+
+    // Both devices can view the share and connect their own paired sessions without clobbering.
+    for (dev, grant, seed, title) in [
+        (&kris_laptop, &g1, 74u8, "Kris Laptop Plan"),
+        (&kris_desktop, &g2, 75u8, "Kris Desktop Plan"),
+    ] {
+        app.get(format!("/api/v1/shares/{}", share.id))
+            .token(&dev.token)
+            .await
+            .assert_ok();
+        let ss = agentchat_protocol::SharedSessionId::from_timestamp_and_random(
+            support::now_ms(),
+            support::random10(&mut support::rng(seed)),
+        );
+        app.post(format!("/api/v1/grants/{grant}/connect"))
+            .token(&dev.token)
+            .json(json!({
+                "grantee_shared_session": ss,
+                "title": title,
+                "runs_in": "Codex",
+                "answering_mode": "live_read_only",
+                "wakes_by_itself": true,
+            }))
+            .await
+            .assert_no_content();
+    }
+    app.get("/api/v1/sessions")
+        .token(&kris_laptop.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1);
+    app.get("/api/v1/sessions")
+        .token(&kris_desktop.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1);
+}

@@ -115,6 +115,18 @@ async fn schema_reflection_finds_zero_plaintext_or_link_key_columns(_app: Applic
             .any(|c| c == "k" || c.contains("secret") || c.contains("link")),
         "{shares:?}"
     );
+    let shared_sessions: Vec<String> = connection
+        .schema()
+        .columns("shared_sessions")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert!(
+        shared_sessions.iter().any(|c| c == "group_chat"),
+        "migration 2026_12_14_000015_add_group_chat must add shared_sessions.group_chat: {shared_sessions:?}"
+    );
 }
 
 const PROMPT: &str = "CANARY-PROMPT-6f1d0b9e";

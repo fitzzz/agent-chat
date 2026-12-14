@@ -665,7 +665,8 @@ svg {
 }
 
 .map-device,
-.map-group {
+.map-group,
+.group-peer-subrow {
   display: contents;
 }
 
@@ -807,7 +808,8 @@ svg {
 
 /* Left bracket, one per computer you share from: the full row height, overlapping the next row
    by 1px so no seam appears, starting and ending at the first and last rows' midpoints. */
-.map-row.in-device .wire-left::after {
+.map-row.in-device .wire-left::after,
+.wire-left.group-wire-left.in-device::after {
   content: "";
   position: absolute;
   left: 0;
@@ -817,12 +819,149 @@ svg {
   background: var(--map-wire);
 }
 
-.map-row.device-first .wire-left::after {
+.map-row.device-first .wire-left::after,
+.wire-left.group-wire-left.device-first::after {
   top: 50%;
 }
 
-.map-row.device-last .wire-left::after {
+.map-row.device-last .wire-left::after,
+.wire-left.group-wire-left.device-last::after {
   bottom: 50%;
+}
+
+/* Group-chat fan-out block ("One Chat, One Fan-Out Block", ICR GROUP-CHAT-001). */
+.group-wire-left {
+  grid-column: 2;
+  align-self: stretch;
+}
+
+.group-your-card {
+  grid-column: 3;
+  align-self: center;
+}
+
+.group-card-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.group-pill {
+  border-color: var(--line-strong);
+  background: var(--subtle);
+  color: var(--ink);
+}
+
+.group-role-pill {
+  padding: 2px 6px;
+  border-color: var(--line);
+  background: var(--subtle);
+  color: var(--muted);
+}
+
+.group-peer-card-head {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.group-fan-trunk {
+  grid-column: 4;
+  position: relative;
+  align-self: stretch;
+  pointer-events: none;
+}
+
+/* Horizontal stem leaving Your session's right midpoint to the vertical fan-out spine at 50%. */
+.group-fan-trunk::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 50%;
+  top: 50%;
+  height: 1px;
+  background: var(--map-wire);
+}
+
+.group-fan-branch {
+  grid-column: 4;
+  position: relative;
+  align-self: stretch;
+  pointer-events: none;
+}
+
+/* Horizontal branch from the fan-out spine at 50% to each peer's Their session card. */
+.group-fan-branch::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  right: 0;
+  top: 50%;
+  height: 1px;
+  background: var(--map-wire);
+}
+
+/* Vertical spine connecting the first and last peer branches (1px overlap prevents seams). */
+.group-fan-branch::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: -1px;
+  width: 1px;
+  background: var(--map-wire);
+}
+
+.group-fan-branch.fan-first::after {
+  top: 50%;
+}
+
+.group-fan-branch.fan-last::after {
+  bottom: 50%;
+}
+
+.group-their-card {
+  grid-column: 5;
+}
+
+.group-overflow-card {
+  border-style: dashed;
+  border-color: var(--line-strong);
+}
+
+.group-wire-right {
+  grid-column: 6;
+  align-self: stretch;
+}
+
+.group-peer-node {
+  grid-column: 7;
+}
+
+.peer-conn-title-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.peer-conn-handle {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.peer-conn-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
 }
 
 /* Right bracket: the exact mirror of the left spine, scoped to one recipient group. */
@@ -2038,9 +2177,27 @@ svg {
 
   .wire-left,
   .wire-right,
+  .group-fan-trunk,
+  .group-fan-branch,
   .owner-node::after,
   .peer-node::before {
     display: none;
+  }
+
+  .group-peer-subrow {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--subtle);
+  }
+
+  .group-peer-subrow .session-card {
+    margin: 0;
+    width: 100%;
+    background: var(--bg);
   }
 
   .map-group {
@@ -2176,9 +2333,21 @@ svg {
 
   .wire-left,
   .wire-right,
+  .group-fan-trunk,
+  .group-fan-branch,
   .owner-node::after,
   .peer-node::before {
     display: none;
+  }
+
+  .group-peer-subrow {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 8px;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--subtle);
   }
 
   .peer-node {

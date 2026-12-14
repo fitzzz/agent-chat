@@ -11,12 +11,14 @@ import {
   b64urlEncode,
   describeMode,
   downloadButtonLabel,
+  formatInviteHeader,
   handoffUrl,
   openDescriptor,
   openDescriptorBytes,
   orderInstallCommands,
   parseFragment,
   shareLink,
+  DESCRIPTOR_AAD_PREFIX,
   DESCRIPTOR_INFO,
 } from './landing.js';
 
@@ -130,4 +132,66 @@ test('install commands are ordered for the visitor OS', () => {
   assert.equal(downloadButtonLabel('linux'), 'Download for Linux / Omarchy');
   assert.equal(downloadButtonLabel('windows'), 'Download for Windows');
   assert.equal(downloadButtonLabel('macos'), 'Download for Mac');
+});
+
+test('group-chat descriptor renders group headline and calm note locally (server blind)', async () => {
+  const secret = new Uint8Array(32).fill(0x33);
+  const shareId = 'sh_01HF7YAT00144GJ289144GJ299';
+  const payload = {
+    session_label: 'Business Automation Plan',
+    owner_display: 'Fitz',
+    harness: 'claude-code',
+    answering_hint: 'live_read_only',
+    created_at: 1800000000000,
+    group: true,
+  };
+  const base = await subtle.importKey('raw', secret, 'HKDF', false, ['deriveKey']);
+  const encKey = await subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: new TextEncoder().encode(shareId),
+      info: new TextEncoder().encode(DESCRIPTOR_INFO),
+    },
+    base,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt'],
+  );
+  const iv = new Uint8Array(12).fill(0x5a);
+  const ct = new Uint8Array(
+    await subtle.encrypt(
+      {
+        name: 'AES-GCM',
+        iv,
+        additionalData: new TextEncoder().encode(DESCRIPTOR_AAD_PREFIX + shareId),
+        tagLength: 128,
+      },
+      encKey,
+      new TextEncoder().encode(JSON.stringify(payload)),
+    ),
+  );
+  const sealed = new Uint8Array(iv.length + ct.length);
+  sealed.set(iv, 0);
+  sealed.set(ct, iv.length);
+
+  const decrypted = await openDescriptor(subtle, secret, shareId, sealed);
+  assert.deepEqual(formatInviteHeader('Fitz', decrypted), {
+    headline: 'Fitz invited you to a group chat: Business Automation Plan',
+    subtitle: 'Others who open this link join the same chat.',
+  });
+
+  // Non-group descriptors (false or omitted) preserve the existing 1:1 invite copy verbatim.
+  assert.deepEqual(
+    formatInviteHeader('Fitz', { ...payload, group: false }),
+    {
+      headline: 'Business Automation Plan',
+      subtitle: 'Fitz shared this session with you.',
+    },
+  );
+  const { group: _omitted, ...legacyPayload } = payload;
+  assert.deepEqual(formatInviteHeader('Fitz', legacyPayload), {
+    headline: 'Business Automation Plan',
+    subtitle: 'Fitz shared this session with you.',
+  });
 });

@@ -29,7 +29,7 @@ use crate::domain::limits::{
 };
 use crate::domain::secrets::normalize_user_code;
 use crate::domain::settings::{
-    ModeChange, ROLE_GRANTEE, classify_mode_change, parse_mode, parse_policy_choice,
+    ModeChange, ROLE_GRANTEE, ROLE_OWNER, classify_mode_change, parse_mode, parse_policy_choice,
 };
 use crate::domain::{
     clean_label, is_valid_email, is_valid_handle, now_ms, to_ts, validate_password,
@@ -136,13 +136,15 @@ fn map_peer_rows(
                     session_title: row.session_title.clone(),
                     own_device: row.user_id == viewer_user_id,
                     session_runs_in: row.session_runs_in.clone(),
+                    role: row.role.clone(),
                 });
             }
         }
     }
-    // Teammates first (stable, so the query's name order holds within each kind): `peers[0]`
-    // is the primary recipient the map draws and groups by.
-    peers.sort_by_key(|peer| peer.own_device);
+    // Host first on group chats, then teammates, then own devices (stable so the query's name
+    // order holds within each bucket). For 1:1 sessions (`role == None`) this matches
+    // `own_device` order identically.
+    peers.sort_by_key(|peer| (peer.role.as_deref() != Some("host"), peer.own_device));
     peers
 }
 
@@ -198,6 +200,12 @@ async fn session_web_data(
                 .get(session.public_id.as_str())
                 .copied()
                 .unwrap_or(0);
+            let is_group = session.group_chat || peers.iter().any(|p| p.role.is_some());
+            let member_count = if is_group {
+                u32::try_from(peers.len().saturating_add(1)).unwrap_or(u32::MAX)
+            } else {
+                0
+            };
             out.insert(
                 session.public_id.clone(),
                 SessionWebMetaDto {
@@ -209,6 +217,8 @@ async fn session_web_data(
                     device_online: devices_by_id
                         .get(&session.device_id)
                         .is_some_and(|device| device.is_online(now)),
+                    group: is_group,
+                    member_count,
                 },
             );
         }
@@ -300,6 +310,9 @@ fn map_recipient(
     session: &ManagedSessionDto,
     meta: Option<&SessionWebMetaDto>,
 ) -> (MapGroup, String) {
+    if meta.is_some_and(|m| m.group && m.peers.len() >= 2) {
+        return (MapGroup::Teammate, format!("group:{}", session.id.as_str()));
+    }
     let peers = meta.map_or(&[][..], |m| m.peers.as_slice());
     let primary = peers
         .iter()
@@ -913,6 +926,47 @@ pub async fn stop_session(
     Ok(Redirect::back().with("status", status))
 }
 
+/// `POST /sessions/{id}/members/{participant}/remove`: host-only tightening (Law L8) revoking one
+/// participant's grant(s) on a `group_chat = TRUE` session and notifying everyone live.
+pub async fn remove_group_member(
+    Authenticated(user): Authenticated<UserRow>,
+    hub: Inject<Hub>,
+    Params((id, participant_id)): Params<(String, String)>,
+) -> laravel::Result<Redirect> {
+    let session = shares::find_session_by_public_id(&id)
+        .await?
+        .filter(|session| session.role() == ROLE_OWNER && session.group_chat)
+        .ok_or_else(|| laravel::abort(404))?;
+    let device = devices::find(session.device_id)
+        .await?
+        .filter(|device| device.user_id == user.id)
+        .ok_or_else(|| laravel::abort(404))?;
+    if session.stopped_at.is_some() {
+        return Err(laravel::abort_with(409, "that session is no longer shared"));
+    }
+    let target = users::find_by_public_id(&participant_id)
+        .await?
+        .ok_or_else(|| laravel::abort(404))?;
+    let outcome = shares::revoke_group_member(session.id, target.id).await?;
+    if !outcome.revoked {
+        return Err(laravel::abort(404));
+    }
+    notify_device(&hub, device.id, "grants").await;
+    notify_device(&hub, device.id, "sessions").await;
+    notify_user(&hub, target.id, "grants").await?;
+    notify_user(&hub, target.id, "sessions").await?;
+    for retired in &outcome.retired_grantee_devices {
+        notify_device(&hub, *retired, "sessions").await;
+        notify_device(&hub, *retired, "setting_requests").await;
+    }
+    for co_member in &outcome.remaining_co_members {
+        if *co_member != target.id {
+            notify_user(&hub, *co_member, "sessions").await?;
+        }
+    }
+    Ok(Redirect::back().with("status", format!("Removed {} from the chat.", target.name)))
+}
+
 /// `GET /activity`
 pub async fn activity_page(Authenticated(user): Authenticated<UserRow>) -> laravel::Result<Page> {
     let events = activity::recent(user.id, 100).await?;
@@ -1329,6 +1383,7 @@ mod tests {
             stopped_at: None,
             action_policy: None,
             role: "owner".to_owned(),
+            group_chat: false,
         };
         (dto, row)
     }
@@ -1351,6 +1406,7 @@ mod tests {
             session_title: None,
             own_device,
             session_runs_in: None,
+            role: None,
         }
     }
 
@@ -1362,6 +1418,8 @@ mod tests {
             sent_count: sent,
             received_count: received,
             device_online: false,
+            group: false,
+            member_count: 0,
         }
     }
 
@@ -1574,5 +1632,41 @@ mod tests {
         order_for_map(&mut managed, &metas, &[row_a, row_b]);
         assert_eq!(managed[0].title, "Alpha");
         assert_eq!(managed[1].title, "beta");
+    }
+
+    #[test]
+    fn map_recipient_keys_group_sessions_separately_from_one_to_one_rows() {
+        let mut lum = peer_at(7, "Alex Chen", "lum-laptop", false);
+        lum.role = Some("member".to_owned());
+        let mut kris = peer_at(8, "Kris", "kris-laptop", false);
+        kris.role = Some("member".to_owned());
+        let (group_dto, group_row) = session(1, "Business Automation Plan", 2);
+        let (dm_dto, dm_row) = session(2, "Lum 1:1", 1);
+        let mut group_meta = meta(vec![kris, lum.clone()], 4, 2);
+        group_meta.group = true;
+        group_meta.member_count = 3;
+        let mut lum_dm = lum;
+        lum_dm.role = None;
+        let dm_meta = meta(vec![lum_dm], 1, 0);
+
+        assert_eq!(
+            map_recipient(&group_dto, Some(&group_meta)),
+            (
+                MapGroup::Teammate,
+                format!("group:{}", group_dto.id.as_str())
+            )
+        );
+        assert_ne!(
+            map_recipient(&group_dto, Some(&group_meta)).1,
+            map_recipient(&dm_dto, Some(&dm_meta)).1
+        );
+
+        let mut metas = BTreeMap::new();
+        metas.insert(group_dto.id.as_str().to_owned(), group_meta);
+        metas.insert(dm_dto.id.as_str().to_owned(), dm_meta);
+        let mut managed = vec![dm_dto, group_dto];
+        order_for_map(&mut managed, &metas, &[dm_row, group_row]);
+        assert_eq!(managed[0].title, "Business Automation Plan");
+        assert_eq!(managed[1].title, "Lum 1:1");
     }
 }

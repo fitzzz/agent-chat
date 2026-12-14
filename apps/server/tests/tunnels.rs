@@ -936,3 +936,164 @@ async fn peer_activity_cannot_distort_owners_hold_counters_and_distinct_peers_st
         .await
         .assert_unprocessable();
 }
+
+#[laravel::test]
+async fn group_chat_host_remove_member_tightening_and_changed_sessions_fanout(app: Application) {
+    use std::sync::Arc;
+
+    use app::relay::hub::{Hub, Signal};
+
+    let fitz_user = user("fitz").await;
+    let kris_user = user("kris").await;
+    let lum_user = user("lum").await;
+    let fitz = enroll(&app, &fitz_user, "fitz-threadripper", 110).await;
+    let kris = enroll(&app, &kris_user, "kris-laptop", 111).await;
+    let lum = enroll(&app, &lum_user, "lum-laptop", 112).await;
+
+    let hub: Arc<Hub> = laravel::resolve::<Hub>().await.unwrap().into();
+    let mut rx = hub.subscribe();
+    let drain_sessions_changed =
+        |rx: &mut tokio::sync::broadcast::Receiver<app::relay::hub::HubEvent>| -> Vec<i64> {
+            let mut devs = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev.signal, Signal::Changed { ref what } if what == "sessions") {
+                    devs.push(ev.device);
+                }
+            }
+            devs
+        };
+
+    // Host creates a group share (`group: true, max_redemptions: 100`).
+    let (mut body, mut share) = support::share_request(
+        &fitz,
+        &ShareOptions {
+            max_redemptions: 100,
+            ..ShareOptions::default()
+        },
+        113,
+    );
+    body["group"] = json!(true);
+    body["title"] = json!("Business Automation Plan");
+    let created = app
+        .post("/api/v1/shares")
+        .token(&fitz.token)
+        .json(body)
+        .await;
+    created.assert_created();
+    share.record = created.json();
+
+    // Kris joins and connects.
+    let g_kris = redeem(&app, &kris, &share).await;
+    let s_kris = grantee_session_id(114);
+    connect(&app, &kris, &g_kris, &s_kris, "Kris Plan")
+        .await
+        .assert_no_content();
+    let _ = drain_sessions_changed(&mut rx);
+
+    // Lum joins and connects -> Changed { what: "sessions" } MUST fan out to Fitz AND Kris!
+    let g_lum = redeem(&app, &lum, &share).await;
+    let on_join = drain_sessions_changed(&mut rx);
+    assert!(
+        on_join.contains(&fitz.device_pk) && on_join.contains(&kris.device_pk),
+        "redeeming a group share must fan out sessions refresh to host + existing co-members: {on_join:?}"
+    );
+    let s_lum = grantee_session_id(115);
+    connect(&app, &lum, &g_lum, &s_lum, "Lum Plan")
+        .await
+        .assert_no_content();
+    let on_connect = drain_sessions_changed(&mut rx);
+    assert!(
+        on_connect.contains(&fitz.device_pk)
+            && on_connect.contains(&kris.device_pk)
+            && on_connect.contains(&lum.device_pk),
+        "connecting a group member must fan out sessions refresh to all members: {on_connect:?}"
+    );
+
+    // Guests CANNOT remove other members or the host (404).
+    app.post(format!(
+        "/sessions/{}/members/{}/remove",
+        share.session, lum.participant
+    ))
+    .acting_as(&kris_user)
+    .await
+    .assert_not_found();
+    app.post(format!(
+        "/sessions/{s_kris}/members/{}/remove",
+        lum.participant
+    ))
+    .acting_as(&kris_user)
+    .await
+    .assert_not_found();
+
+    // Host removes Kris (tightening-only, applies immediately, notifies Fitz + Kris + Lum).
+    let _ = drain_sessions_changed(&mut rx);
+    app.post(format!(
+        "/sessions/{}/members/{}/remove",
+        share.session, kris.participant
+    ))
+    .acting_as(&fitz_user)
+    .await
+    .assert_redirect()
+    .assert_session_has("status", "Removed Kris from the chat.");
+
+    let on_remove = drain_sessions_changed(&mut rx);
+    assert!(
+        on_remove.contains(&fitz.device_pk)
+            && on_remove.contains(&kris.device_pk)
+            && on_remove.contains(&lum.device_pk),
+        "removing a group member must fan out sessions refresh to host, removed member, and remaining co-members: {on_remove:?}"
+    );
+
+    // Kris's grant is revoked and orphaned grantee session retired; Lum remains connected.
+    connect(&app, &kris, &g_kris, &s_kris, "Kris Plan")
+        .await
+        .assert_status(410);
+    assert_eq!(device_sessions(&app, &kris).await, json!([]));
+    assert_eq!(
+        device_sessions(&app, &lum).await.as_array().unwrap().len(),
+        1
+    );
+    let fitz_meta = format!("session_meta.{}", share.session);
+    app.get("/")
+        .acting_as(&fitz_user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals(format!("{fitz_meta}.member_count").as_str(), 2)
+        .has_count(format!("{fitz_meta}.peers").as_str(), 1)
+        .equals(format!("{fitz_meta}.peers.0.display_name").as_str(), "Lum");
+
+    // Re-add another member (Erin) to verify guest leave fans out to remaining co-members + host.
+    let erin_user = user("erin").await;
+    let erin = enroll(&app, &erin_user, "erin-laptop", 116).await;
+    let g_erin = redeem(&app, &erin, &share).await;
+    let s_erin = grantee_session_id(117);
+    connect(&app, &erin, &g_erin, &s_erin, "Erin Plan")
+        .await
+        .assert_no_content();
+    let _ = drain_sessions_changed(&mut rx);
+
+    // Erin leaves via DELETE /api/v1/sessions/{s_erin} -> Fitz AND Lum both get Changed("sessions").
+    app.delete(format!("/api/v1/sessions/{s_erin}"))
+        .token(&erin.token)
+        .await
+        .assert_no_content();
+    let on_leave = drain_sessions_changed(&mut rx);
+    assert!(
+        on_leave.contains(&fitz.device_pk) && on_leave.contains(&lum.device_pk),
+        "guest leaving a group chat must fan out sessions refresh to host and remaining co-members: {on_leave:?}"
+    );
+
+    // Host stops the chat -> Lum gets Changed("sessions") and Lum's grantee session retires.
+    let _ = drain_sessions_changed(&mut rx);
+    app.delete(format!("/api/v1/sessions/{}", share.session))
+        .token(&fitz.token)
+        .await
+        .assert_no_content();
+    let on_host_stop = drain_sessions_changed(&mut rx);
+    assert!(
+        on_host_stop.contains(&lum.device_pk),
+        "host stopping a group chat must notify remaining members: {on_host_stop:?}"
+    );
+    assert_eq!(device_sessions(&app, &lum).await, json!([]));
+}
