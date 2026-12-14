@@ -85,6 +85,16 @@ pub fn format_next(label: &str, value: &str, color: bool) -> String {
     format_row("→", style::VIOLET, label, value, color)
 }
 
+/// Formats a secondary detail line aligned beneath the value column of status rows.
+#[must_use]
+pub fn format_detail(text: &str, color: bool) -> String {
+    if color {
+        format!("               {}·{} {text}", style::MUTED, style::RESET)
+    } else {
+        format!("               · {text}")
+    }
+}
+
 /// Formats a single animated spinner frame line (without trailing newline).
 #[must_use]
 pub fn format_spinner_frame(tick: usize, label: &str, detail: &str, color: bool) -> String {
@@ -295,6 +305,12 @@ mod tests {
 
         let next = format_next("Next step", "agentchat update --apply-clients", false);
         assert_eq!(next, "  → Next step  agentchat update --apply-clients");
+
+        let detail = format_detail("Raise Agent Chat hook timeout to 35s", false);
+        assert_eq!(
+            detail,
+            "               · Raise Agent Chat hook timeout to 35s"
+        );
 
         let frame0 = format_spinner_frame(0, "Download", "Downloading v0.127 (25 MB)...", true);
         assert!(frame0.contains('⠋') && frame0.contains(style::VIOLET));

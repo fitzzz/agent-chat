@@ -32,6 +32,8 @@ pub struct ConfigDriftSummary {
     pub claude_channel_preserved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apply_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub change_reasons: Vec<String>,
 }
 
 /// Summary of a live MCP shim session observed via `daemon.status`.
@@ -194,7 +196,7 @@ pub fn format_human_report(
         if !streamed_core {
             lines.push(format_ok("Up to date", &cur, color));
         }
-        append_post_update_rows(&mut lines, report, color);
+        append_post_update_rows(&mut lines, report, color, false);
         lines.push(String::new());
         return lines.join("\n");
     }
@@ -248,12 +250,57 @@ pub fn format_human_report(
         }
     }
 
-    append_post_update_rows(&mut lines, report, color);
+    append_post_update_rows(&mut lines, report, color, false);
     lines.push(String::new());
     lines.join("\n")
 }
 
-fn append_post_update_rows(lines: &mut Vec<String>, report: &UpdateReport, color: bool) {
+/// Formats the `! Clients` drift line and its plain-English change reasons directly beneath it.
+#[must_use]
+pub fn format_client_drift_lines(drift: &ConfigDriftSummary, color: bool) -> Vec<String> {
+    use crate::update::progress::{format_detail, format_warn};
+
+    let noun = if drift.planned_edits == 1 {
+        "edit"
+    } else {
+        "edits"
+    };
+    let mut lines = vec![format_warn(
+        "Clients",
+        &format!(
+            "{} config {noun} available ({})",
+            drift.planned_edits,
+            drift.drifted_clients.join(", ")
+        ),
+        color,
+    )];
+    for reason in &drift.change_reasons {
+        lines.push(format_detail(reason, color));
+    }
+    lines
+}
+
+/// Formats post-update tail rows (`Clients` result / `Next step`, `Sessions`, `Note`) with a
+/// trailing newline, omitting the `! Clients` + reason block when already displayed before an
+/// inline prompt.
+#[must_use]
+pub fn format_post_update_tail(
+    report: &UpdateReport,
+    color: bool,
+    clients_header_already_printed: bool,
+) -> String {
+    let mut lines = Vec::new();
+    append_post_update_rows(&mut lines, report, color, clients_header_already_printed);
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+fn append_post_update_rows(
+    lines: &mut Vec<String>,
+    report: &UpdateReport,
+    color: bool,
+    clients_header_already_printed: bool,
+) {
     use crate::update::progress::{format_next, format_ok, format_warn};
 
     if report.clients_applied {
@@ -263,25 +310,14 @@ fn append_post_update_rows(lines: &mut Vec<String>, report: &UpdateReport, color
             color,
         ));
     } else if report.config_drift.planned_edits > 0 {
+        if !clients_header_already_printed {
+            lines.extend(format_client_drift_lines(&report.config_drift, color));
+        }
         let cmd = report
             .config_drift
             .apply_command
             .as_deref()
             .unwrap_or("agentchat update --apply-clients");
-        let noun = if report.config_drift.planned_edits == 1 {
-            "edit"
-        } else {
-            "edits"
-        };
-        lines.push(format_warn(
-            "Clients",
-            &format!(
-                "{} config {noun} available ({})",
-                report.config_drift.planned_edits,
-                report.config_drift.drifted_clients.join(", ")
-            ),
-            color,
-        ));
         lines.push(format_next("Next step", cmd, color));
     }
     if let Some(msg) = &report.restart_advisory.message {
@@ -355,5 +391,31 @@ mod tests {
         assert!(!tail.contains("🤖 Agent Chat"));
         assert!(!tail.contains("✓ Verified"));
         assert!(tail.contains("! Clients    2 config edits available (agy, claude)"));
+
+        // Plain-English change reasons render right below `! Clients` and serialize additively.
+        let empty_json = serde_json::to_string(&r.config_drift).unwrap();
+        assert!(
+            !empty_json.contains("change_reasons"),
+            "empty change_reasons should be omitted for backwards compatibility: {empty_json}"
+        );
+        r.config_drift.change_reasons = vec![
+            "Raise Agent Chat hook timeout to 35s so harnesses don't cut off 30s approval waits"
+                .into(),
+        ];
+        let with_reasons = format_human_report(&r, false, false, true, true);
+        assert!(with_reasons.contains(
+            "  ! Clients    2 config edits available (agy, claude)\n               · Raise Agent Chat hook timeout to 35s so harnesses don't cut off 30s approval waits\n  → Next step  agentchat update --apply-clients"
+        ));
+
+        // After an inline prompt declines, `! Clients` is not duplicated and `→ Next step` prints.
+        let declined_tail = format_post_update_tail(&r, false, true);
+        assert!(!declined_tail.contains("! Clients"));
+        assert!(declined_tail.contains("→ Next step  agentchat update --apply-clients"));
+
+        // After an inline prompt accepts, `✓ Clients` prints without `→ Next step`.
+        r.clients_applied = true;
+        let accepted_tail = format_post_update_tail(&r, false, true);
+        assert!(accepted_tail.contains("✓ Clients    Applied planned harness config updates"));
+        assert!(!accepted_tail.contains("Next step"));
     }
 }

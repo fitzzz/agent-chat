@@ -21,7 +21,7 @@ use crate::update::archive::{
     crc32_ieee, extract_release_archive, extract_release_archive_with_limit, gunzip_bounded,
     parse_pax_path,
 };
-use crate::update::drift::check_and_optionally_apply_client_drift;
+use crate::update::drift::resolve_client_drift;
 use crate::update::fetch::{
     canonical_origin, check_redirect_hop, join_same_origin_release_url, sha256_hex,
     validate_archive_filename, validate_discovered_url, validate_remote_url,
@@ -1392,7 +1392,7 @@ async fn drift_check_preserves_claude_channel_and_applies_via_plan_stdin() {
     let mut notes = Vec::new();
 
     // 1. Read-only drift check (apply_clients = false) does NOT invoke `clients apply`.
-    let (drift, applied) = check_and_optionally_apply_client_drift(
+    let (drift, applied, pending) = resolve_client_drift(
         tmp.path(),
         linux,
         &Brand::CURRENT,
@@ -1407,10 +1407,11 @@ async fn drift_check_preserves_claude_channel_and_applies_via_plan_stdin() {
     assert_eq!(drift.drifted_clients, vec!["claude"]);
     assert!(drift.claude_channel_preserved);
     assert!(!applied);
+    assert!(pending.is_some());
     assert_eq!(seen_calls.lock().unwrap().len(), 2);
 
     // 2. With apply_clients = true, pipes exact plan JSON to `clients apply --plan-stdin --yes --json`.
-    let (drift2, applied2) = check_and_optionally_apply_client_drift(
+    let (drift2, applied2, pending2) = resolve_client_drift(
         tmp.path(),
         linux,
         &Brand::CURRENT,
@@ -1422,6 +1423,7 @@ async fn drift_check_preserves_claude_channel_and_applies_via_plan_stdin() {
     .unwrap();
     assert!(drift2.claude_channel_preserved);
     assert!(applied2);
+    assert!(pending2.is_none());
     assert_eq!(seen_calls.lock().unwrap().len(), 5);
 }
 
@@ -2167,4 +2169,339 @@ async fn historical_010_binaries_allowed_only_on_verified_legacy_downgrade() {
         swapped.observed_version,
         Some(ReleaseVersion::parse("0.117").unwrap())
     );
+}
+
+#[tokio::test]
+async fn client_drift_derives_plain_english_change_reasons_without_raw_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let list_json = json!({
+        "contract_version": 1,
+        "clients": [
+            { "id": "agy", "configured": true, "files": [] },
+            { "id": "claude", "configured": true, "files": [] },
+            { "id": "opencode", "configured": true, "files": [] }
+        ]
+    })
+    .to_string();
+    let plan_json = json!({
+        "contract_version": 1,
+        "has_blocked": false,
+        "edits": [
+            {
+                "harness": "agy",
+                "action": "update",
+                "before_sha256": "a1",
+                "after_sha256": "a2",
+                "deltas": [{
+                    "op": "update",
+                    "key_path": "agentchat",
+                    "before": {
+                        "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/old/agentchat", "timeout": 20 }] }],
+                        "Stop": [{ "type": "command", "command": "/old/agentchat" }]
+                    },
+                    "after": {
+                        "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/opt/bin/agentchat", "timeout": 35 }] }],
+                        "Stop": [{ "type": "command", "command": "/opt/bin/agentchat", "timeout": 35 }]
+                    }
+                }]
+            },
+            {
+                "harness": "claude",
+                "action": "update",
+                "before_sha256": "c1",
+                "after_sha256": "c2",
+                "deltas": [{
+                    "op": "update",
+                    "key_path": "hooks.PreToolUse",
+                    "before": { "type": "command", "command": "/opt/bin/agentchat" },
+                    "after": { "type": "command", "command": "/opt/bin/agentchat", "timeout": 35 }
+                }]
+            },
+            {
+                "harness": "opencode",
+                "action": "update",
+                "before_sha256": "o1",
+                "after_sha256": "o2",
+                "deltas": [{
+                    "op": "update",
+                    "key_path": "mcp.servers.agent-chat",
+                    "before": { "type": "local", "command": ["/opt/bin/agentchat-mcp"], "enabled": true, "timeout": 5000 },
+                    "after": { "type": "local", "command": ["/opt/bin/agentchat-mcp"], "enabled": true, "timeout": 60000 }
+                }]
+            }
+        ]
+    })
+    .to_string();
+
+    let runner = StubRunner::new(move |_prog, args, _stdin| {
+        if args.starts_with(&["clients", "list"]) {
+            CommandOutcome {
+                available: true,
+                success: true,
+                stdout: list_json.clone(),
+                stderr: String::new(),
+            }
+        } else if args.starts_with(&["clients", "plan"]) {
+            CommandOutcome {
+                available: true,
+                success: true,
+                stdout: plan_json.clone(),
+                stderr: String::new(),
+            }
+        } else {
+            panic!("unexpected args: {args:?}");
+        }
+    });
+
+    let linux = PlatformTarget::from_env_consts("linux", "x86_64").unwrap();
+    let mut notes = Vec::new();
+    let (drift, applied, _) = resolve_client_drift(
+        tmp.path(),
+        linux,
+        &Brand::CURRENT,
+        false,
+        &mut notes,
+        &runner,
+    )
+    .await
+    .unwrap();
+
+    assert!(!applied);
+    assert_eq!(drift.planned_edits, 3);
+    assert_eq!(
+        drift.change_reasons,
+        vec![
+            "Raise Agent Chat hook timeout to 35s so harnesses don't cut off 30s approval waits",
+            "Update Agent Chat command path in harness configs",
+            "Raise OpenCode MCP timeout to 60s so 25s asks don't time out",
+        ]
+    );
+    for reason in &drift.change_reasons {
+        assert!(!reason.contains('{') && !reason.contains("/old/"));
+    }
+}
+
+#[test]
+fn interactive_client_prompt_gating_and_answer_parsing_are_fail_closed() {
+    let mut report = super::report::UpdateReport::new(
+        "updated",
+        "0.128",
+        Some("0.129".into()),
+        "https://releases.example",
+        "/home/u/.local/bin",
+    );
+    report.config_drift.planned_edits = 2;
+    let base_opts = UpdateOptions::default();
+
+    // Prompts ONLY when stdin + stdout + stderr are TTY and no non-interactive flags are set.
+    assert!(super::should_prompt_apply_clients(
+        &base_opts, &report, true, true, true
+    ));
+    assert!(!super::should_prompt_apply_clients(
+        &base_opts, &report, false, true, true
+    ));
+    assert!(!super::should_prompt_apply_clients(
+        &base_opts, &report, true, false, true
+    ));
+    assert!(!super::should_prompt_apply_clients(
+        &base_opts, &report, true, true, false
+    ));
+    assert!(!super::should_prompt_apply_clients(
+        &UpdateOptions {
+            json: true,
+            ..Default::default()
+        },
+        &report,
+        true,
+        true,
+        true
+    ));
+    assert!(!super::should_prompt_apply_clients(
+        &UpdateOptions {
+            check: true,
+            ..Default::default()
+        },
+        &report,
+        true,
+        true,
+        true
+    ));
+    assert!(!super::should_prompt_apply_clients(
+        &UpdateOptions {
+            yes: true,
+            ..Default::default()
+        },
+        &report,
+        true,
+        true,
+        true
+    ));
+    assert!(!super::should_prompt_apply_clients(
+        &UpdateOptions {
+            apply_clients: true,
+            ..Default::default()
+        },
+        &report,
+        true,
+        true,
+        true
+    ));
+    report.config_drift.planned_edits = 0;
+    assert!(!super::should_prompt_apply_clients(
+        &base_opts, &report, true, true, true
+    ));
+
+    // `[Y/n]` answer parser: Enter/y/yes accept; n/no/EOF/garbage decline.
+    assert!(super::parse_yes_default_answer(1, "\n"));
+    assert!(super::parse_yes_default_answer(2, "\r\n"));
+    assert!(super::parse_yes_default_answer(2, "y\n"));
+    assert!(super::parse_yes_default_answer(2, "Y\n"));
+    assert!(super::parse_yes_default_answer(4, "YES\n"));
+    assert!(!super::parse_yes_default_answer(2, "n\n"));
+    assert!(!super::parse_yes_default_answer(3, "No\n"));
+    assert!(!super::parse_yes_default_answer(0, ""));
+    assert!(!super::parse_yes_default_answer(6, "maybe\n"));
+}
+
+#[tokio::test]
+async fn inline_client_prompt_applies_on_enter_and_skips_on_decline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = test_target(tmp.path());
+    let linux = PlatformTarget::from_env_consts("linux", "x86_64").unwrap();
+
+    let list_json = json!({
+        "contract_version": 1,
+        "clients": [
+            { "id": "claude", "configured": true, "files": [] }
+        ]
+    })
+    .to_string();
+    let plan_json = json!({
+        "contract_version": 1,
+        "has_blocked": false,
+        "edits": [{
+            "harness": "claude",
+            "action": "update",
+            "before_sha256": "aaa",
+            "after_sha256": "bbb",
+            "deltas": [{
+                "op": "update",
+                "key_path": "hooks.PreToolUse",
+                "before": { "type": "command", "command": "/opt/bin/agentchat", "timeout": 20 },
+                "after": { "type": "command", "command": "/opt/bin/agentchat", "timeout": 35 }
+            }]
+        }]
+    })
+    .to_string();
+
+    let apply_count = Arc::new(AtomicUsize::new(0));
+    let apply_count_c = Arc::clone(&apply_count);
+    let expected_plan = plan_json.clone();
+    let runner = StubRunner::new(move |_prog, args, stdin| {
+        if args.starts_with(&["clients", "list"]) {
+            CommandOutcome {
+                available: true,
+                success: true,
+                stdout: list_json.clone(),
+                stderr: String::new(),
+            }
+        } else if args.starts_with(&["clients", "plan"]) {
+            CommandOutcome {
+                available: true,
+                success: true,
+                stdout: plan_json.clone(),
+                stderr: String::new(),
+            }
+        } else if args == ["clients", "apply", "--plan-stdin", "--yes", "--json"] {
+            assert_eq!(
+                stdin.map(|b| String::from_utf8_lossy(b).into_owned()),
+                Some(expected_plan.clone())
+            );
+            apply_count_c.fetch_add(1, Ordering::SeqCst);
+            CommandOutcome {
+                available: true,
+                success: true,
+                stdout: r#"{"contract_version":1}"#.into(),
+                stderr: String::new(),
+            }
+        } else {
+            panic!("unexpected args: {args:?}");
+        }
+    });
+
+    let mut notes = Vec::new();
+    let (drift, applied, pending) = super::drift::resolve_client_drift(
+        tmp.path(),
+        linux,
+        &Brand::CURRENT,
+        false,
+        &mut notes,
+        &runner,
+    )
+    .await
+    .unwrap();
+    assert!(!applied);
+    let pending = pending.expect("writable drift must yield PendingClientPlan");
+
+    // 1. Declining (`n`) keeps `clients_applied = false`, prints reason once + `→ Next step`.
+    let mut declined_report = super::report::UpdateReport::new(
+        "up_to_date",
+        "0.129",
+        Some("0.129".into()),
+        "https://releases.example",
+        "/home/u/.local/bin",
+    );
+    declined_report.config_drift = drift.clone();
+    let mut decline_out = Vec::new();
+    super::handle_interactive_client_prompt(
+        &target,
+        linux,
+        &Brand::CURRENT,
+        &mut declined_report,
+        &pending,
+        false,
+        &runner,
+        &mut std::io::Cursor::new(b"n\n"),
+        &mut decline_out,
+    )
+    .await
+    .unwrap();
+    let decline_text = String::from_utf8(decline_out).unwrap();
+    assert!(!declined_report.clients_applied);
+    assert_eq!(apply_count.load(Ordering::SeqCst), 0);
+    assert_eq!(decline_text.matches("! Clients").count(), 1);
+    assert!(decline_text.contains(
+        "Raise Agent Chat hook timeout to 35s so harnesses don't cut off 30s approval waits"
+    ));
+    assert!(decline_text.contains("Apply these harness config updates now? [Y/n] "));
+    assert!(decline_text.contains("→ Next step  agentchat update --apply-clients"));
+
+    // 2. Pressing Enter (`\n`) applies the cached plan and renders `✓ Clients`.
+    let mut accepted_report = super::report::UpdateReport::new(
+        "up_to_date",
+        "0.129",
+        Some("0.129".into()),
+        "https://releases.example",
+        "/home/u/.local/bin",
+    );
+    accepted_report.config_drift = drift;
+    let mut accept_out = Vec::new();
+    super::handle_interactive_client_prompt(
+        &target,
+        linux,
+        &Brand::CURRENT,
+        &mut accepted_report,
+        &pending,
+        false,
+        &runner,
+        &mut std::io::Cursor::new(b"\n"),
+        &mut accept_out,
+    )
+    .await
+    .unwrap();
+    let accept_text = String::from_utf8(accept_out).unwrap();
+    assert!(accepted_report.clients_applied);
+    assert_eq!(apply_count.load(Ordering::SeqCst), 1);
+    assert!(accept_text.contains("✓ Clients    Applied planned harness config updates"));
+    assert!(!accept_text.contains("→ Next step"));
 }

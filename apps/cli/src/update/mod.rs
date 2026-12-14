@@ -28,7 +28,7 @@ pub mod service;
 pub mod swap;
 
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{BufRead, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -39,7 +39,7 @@ use serde::Deserialize;
 use crate::CliError;
 use crate::ipc::{Target, is_stdin_tty, is_tty};
 use crate::update::archive::extract_release_archive;
-use crate::update::drift::check_and_optionally_apply_client_drift;
+use crate::update::drift::{PendingClientPlan, apply_pending_client_plan, resolve_client_drift};
 use crate::update::fetch::{
     canonical_origin, fetch_bytes, join_same_origin_release_url, sha256_hex,
     validate_archive_filename, validate_remote_url,
@@ -50,7 +50,10 @@ use crate::update::manifest::{
     wall_clock_ms,
 };
 use crate::update::progress::{UpdateProgress, format_size, use_color};
-use crate::update::report::{UpdateReport, VerificationLevel, print_human_report, short_sha256};
+use crate::update::report::{
+    UpdateReport, VerificationLevel, format_client_drift_lines, format_post_update_tail,
+    print_human_report, short_sha256,
+};
 use crate::update::service::{
     CommandRunner, DaemonRpc, IpcDaemonRpc, PreUpdateDaemonState, RealCommandRunner,
     build_restart_advisory, check_split_install_supervisor, merge_observed_shims, preflight_daemon,
@@ -228,6 +231,111 @@ impl std::fmt::Debug for UpdateEnv<'_> {
     }
 }
 
+/// Returns `true` when `agentchat update` should prompt inline to apply planned client config
+/// updates (strictly interactive TTY across stdin/stdout/stderr, human output, non-check, non-yes,
+/// and not already applied).
+#[must_use]
+pub(crate) fn should_prompt_apply_clients(
+    opts: &UpdateOptions,
+    report: &UpdateReport,
+    stdin_tty: bool,
+    stdout_tty: bool,
+    stderr_tty: bool,
+) -> bool {
+    !opts.json
+        && !opts.check
+        && !opts.yes
+        && !opts.apply_clients
+        && !report.clients_applied
+        && report.config_drift.planned_edits > 0
+        && stdin_tty
+        && stdout_tty
+        && stderr_tty
+}
+
+/// Parses a `[Y/n]` prompt answer line.
+///
+/// Empty line (`Enter`) or `y` / `yes` (case-insensitive) accepts; EOF (`read_bytes == 0`),
+/// `n` / `no`, or any unrecognized input declines (fail closed).
+#[must_use]
+pub(crate) fn parse_yes_default_answer(read_bytes: usize, line: &str) -> bool {
+    if read_bytes == 0 {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
+}
+
+/// Renders the `! Clients` drift summary + plain-English reasons, prompts inline with `[Y/n]`,
+/// optionally runs the safe `apply_pending_client_plan` path on confirmation, and writes the
+/// post-update tail rows (`✓ Clients` if applied, or `→ Next step` if declined).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "injectable reader/writer/runner/target allow deterministic end-to-end prompt tests"
+)]
+pub(crate) async fn handle_interactive_client_prompt(
+    target: &Target,
+    platform: PlatformTarget,
+    brand: &Brand,
+    report: &mut UpdateReport,
+    pending: &PendingClientPlan,
+    color: bool,
+    runner: &dyn CommandRunner,
+    reader: &mut impl BufRead,
+    writer: &mut impl std::io::Write,
+) -> Result<(), CliError> {
+    for line in format_client_drift_lines(&report.config_drift, color) {
+        writeln!(writer, "{line}").map_err(|e| CliError::Io(format!("write client drift: {e}")))?;
+    }
+    if color {
+        write!(
+            writer,
+            "  {}Apply these harness config updates now?{} {}[Y/n]{} ",
+            progress::style::BOLD,
+            progress::style::RESET,
+            progress::style::MUTED,
+            progress::style::RESET,
+        )
+        .map_err(|e| CliError::Io(format!("write prompt: {e}")))?;
+    } else {
+        write!(writer, "  Apply these harness config updates now? [Y/n] ")
+            .map_err(|e| CliError::Io(format!("write prompt: {e}")))?;
+    }
+    writer
+        .flush()
+        .map_err(|e| CliError::Io(format!("flush prompt: {e}")))?;
+
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| CliError::Io(format!("read prompt response: {e}")))?;
+    if parse_yes_default_answer(n, &line) {
+        refuse_if_confined(target, wall_clock_ms())?;
+        let applied = apply_pending_client_plan(pending, platform, brand, runner)
+            .await
+            .map_err(|err| {
+                if report.applied {
+                    CliError::Io(format!(
+                        "binaries updated, but applying harness config updates failed: {err} (re-run `{} update --apply-clients` to retry)",
+                        brand.bin_cli
+                    ))
+                } else {
+                    CliError::Io(format!(
+                        "applying harness config updates failed: {err} (re-run `{} update --apply-clients` to retry)",
+                        brand.bin_cli
+                    ))
+                }
+            })?;
+        report.clients_applied = applied;
+    }
+
+    write!(writer, "{}", format_post_update_tail(report, color, true))
+        .map_err(|e| CliError::Io(format!("write report tail: {e}")))?;
+    writer
+        .flush()
+        .map_err(|e| CliError::Io(format!("flush report tail: {e}")))?;
+    Ok(())
+}
+
 /// Entrypoint for `agentchat update`.
 ///
 /// # Errors
@@ -260,22 +368,47 @@ pub async fn run_update(target: &Target, opts: UpdateOptions) -> Result<(), CliE
     };
 
     let result = execute_update_with_progress(target, &opts, &env, &progress).await;
+    let header_printed = progress.is_interactive();
+    let streamed_core = progress.streamed_core();
     progress.finish();
-    let report = result?;
+    drop(progress);
+    let (mut report, pending_clients) = result?;
 
     if opts.json {
         let text =
             serde_json::to_string_pretty(&report).map_err(|e| CliError::Io(e.to_string()))?;
         println!("{text}");
-    } else {
-        print_human_report(
-            &report,
-            opts.check,
-            use_color(is_tty()),
-            progress.is_interactive(),
-            progress.streamed_core(),
-        );
+        return Ok(());
     }
+
+    let stdin_tty = std::io::stdin().is_terminal();
+    let stdout_tty = std::io::stdout().is_terminal();
+    let stderr_tty = std::io::stderr().is_terminal();
+    let color = use_color(is_tty());
+
+    if let Some(pending) = pending_clients
+        && should_prompt_apply_clients(&opts, &report, stdin_tty, stdout_tty, stderr_tty)
+    {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let mut reader = stdin.lock();
+        let mut writer = stdout.lock();
+        handle_interactive_client_prompt(
+            target,
+            platform,
+            &Brand::CURRENT,
+            &mut report,
+            &pending,
+            color,
+            &runner,
+            &mut reader,
+            &mut writer,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    print_human_report(&report, opts.check, color, header_printed, streamed_core);
     Ok(())
 }
 
@@ -290,7 +423,8 @@ pub async fn execute_update(
     env: &UpdateEnv<'_>,
 ) -> Result<UpdateReport, CliError> {
     let silent = UpdateProgress::silent();
-    execute_update_with_progress(target, opts, env, &silent).await
+    let (report, _pending) = execute_update_with_progress(target, opts, env, &silent).await?;
+    Ok(report)
 }
 
 async fn execute_update_with_progress(
@@ -298,7 +432,7 @@ async fn execute_update_with_progress(
     opts: &UpdateOptions,
     env: &UpdateEnv<'_>,
     progress: &UpdateProgress,
-) -> Result<UpdateReport, CliError> {
+) -> Result<(UpdateReport, Option<PendingClientPlan>), CliError> {
     let brand = Brand::CURRENT;
     let current = ReleaseVersion::parse(env.current_version)?;
     let explicit_bin_dir = opts.bin_dir.is_some();
@@ -320,7 +454,7 @@ async fn execute_update_with_progress(
                 "`--rollback` cannot be combined with `--check`".into(),
             ));
         }
-        return execute_rollback(
+        let report = execute_rollback(
             target,
             &state_dir,
             &bin_dir,
@@ -332,7 +466,8 @@ async fn execute_update_with_progress(
             env,
             progress,
         )
-        .await;
+        .await?;
+        return Ok((report, None));
     }
 
     if let Some(from_dir) = &opts.from {
@@ -539,7 +674,7 @@ async fn execute_update_with_progress(
         report.archive = Some(archive_name);
         report.sha256 = check_sha;
         report.notes = notes;
-        return Ok(report);
+        return Ok((report, None));
     }
 
     // Enforce anti-downgrade (separate from `--force`!).
@@ -558,10 +693,17 @@ async fn execute_update_with_progress(
             ));
         }
         progress.done("Up to date", format!("v{}", current.as_str()));
-        progress.step("Clients", "Checking harness configs...");
+        progress.step(
+            "Clients",
+            if opts.apply_clients {
+                "Applying harness config updates..."
+            } else {
+                "Checking harness configs..."
+            },
+        );
         // Even when binaries are already up to date, run read-only drift check and honor
         // `--apply-clients` without swapping binaries or restarting services (`fable-21`, `astra-17`).
-        let (config_drift, clients_applied) = check_and_optionally_apply_client_drift(
+        let (config_drift, clients_applied, pending_out) = resolve_client_drift(
             &bin_dir,
             env.platform,
             &brand,
@@ -581,7 +723,7 @@ async fn execute_update_with_progress(
         report.clients_applied = clients_applied;
         report.config_drift = config_drift;
         report.notes = notes;
-        return Ok(report);
+        return Ok((report, pending_out));
     }
 
     validate_install_dir(&bin_dir, explicit_bin_dir, existing_receipt.as_ref())?;
@@ -786,7 +928,7 @@ async fn execute_update_with_progress(
             "Checking harness configs..."
         },
     );
-    let (config_drift, clients_applied) = match check_and_optionally_apply_client_drift(
+    let (config_drift, clients_applied, pending_clients) = match resolve_client_drift(
         &bin_dir,
         env.platform,
         &brand,
@@ -836,7 +978,7 @@ async fn execute_update_with_progress(
     report.connected_shims = connected_shims;
     report.restart_advisory = restart_advisory;
     report.notes = notes;
-    Ok(report)
+    Ok((report, pending_clients))
 }
 
 #[allow(
@@ -855,7 +997,7 @@ async fn execute_local_update(
     brand: &Brand,
     env: &UpdateEnv<'_>,
     progress: &UpdateProgress,
-) -> Result<UpdateReport, CliError> {
+) -> Result<(UpdateReport, Option<PendingClientPlan>), CliError> {
     if !from_dir.is_dir() {
         return Err(CliError::Usage(format!(
             "`--from` path is not a directory: {}",
@@ -967,7 +1109,7 @@ async fn execute_local_update(
         report.update_available = update_available;
         report.verification_level = verification_level;
         report.sha256 = verified_sha;
-        return Ok(report);
+        return Ok((report, None));
     }
 
     if is_downgrade && !opts.allow_downgrade {
@@ -983,7 +1125,16 @@ async fn execute_local_update(
                 "local update folder has no version.txt (pass `--force` to install anyway)".into(),
             ));
         }
-        let (config_drift, clients_applied) = check_and_optionally_apply_client_drift(
+        progress.done("Up to date", format!("v{}", current.as_str()));
+        progress.step(
+            "Clients",
+            if opts.apply_clients {
+                "Applying harness config updates..."
+            } else {
+                "Checking harness configs..."
+            },
+        );
+        let (config_drift, clients_applied, pending_out) = resolve_client_drift(
             bin_dir,
             env.platform,
             brand,
@@ -1004,7 +1155,7 @@ async fn execute_local_update(
         report.clients_applied = clients_applied;
         report.config_drift = config_drift;
         report.notes = notes;
-        return Ok(report);
+        return Ok((report, pending_out));
     }
 
     validate_install_dir(bin_dir, explicit_bin_dir, existing_receipt.as_ref())?;
@@ -1114,7 +1265,7 @@ async fn execute_local_update(
             "Checking harness configs..."
         },
     );
-    let (config_drift, clients_applied) = match check_and_optionally_apply_client_drift(
+    let (config_drift, clients_applied, pending_clients) = match resolve_client_drift(
         bin_dir,
         env.platform,
         brand,
@@ -1161,7 +1312,7 @@ async fn execute_local_update(
     report.connected_shims = connected_shims;
     report.restart_advisory = restart_advisory;
     report.notes = notes;
-    Ok(report)
+    Ok((report, pending_clients))
 }
 
 #[allow(

@@ -2072,6 +2072,41 @@ fn plan_zed_edit(
     )
 }
 
+/// Finds the first existing Agent Chat hook command spec for `harness` in a hook event array
+/// (either a direct command entry or nested inside a matcher group's `hooks` array).
+fn find_existing_hook_spec<'a>(entries: &'a [Value], harness: &str) -> Option<&'a Value> {
+    for entry in entries {
+        if entry
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| is_agentchat_hook_command(c, harness))
+        {
+            return Some(entry);
+        }
+        if let Some(inner) = entry.get("hooks").and_then(Value::as_array) {
+            for h in inner {
+                if h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| is_agentchat_hook_command(c, harness))
+                {
+                    return Some(h);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Preserves any user-configured integer hook timeout `>= HOOK_TIMEOUT_SECONDS`, bumping only
+/// missing or lower timeouts up to `HOOK_TIMEOUT_SECONDS`.
+fn preserved_hook_timeout(existing: Option<&Value>) -> u64 {
+    existing
+        .and_then(|v| v.get("timeout"))
+        .and_then(Value::as_u64)
+        .filter(|&t| t >= HOOK_TIMEOUT_SECONDS)
+        .unwrap_or(HOOK_TIMEOUT_SECONDS)
+}
+
 fn upsert_hook_file(
     path: PathBuf,
     harness: &str,
@@ -2243,11 +2278,27 @@ fn upsert_hook_file(
     let mut snippet_hooks = Map::new();
 
     for event in events {
+        let existing_list = match root
+            .get("hooks")
+            .and_then(Value::as_object)
+            .and_then(|h| h.get(*event))
+        {
+            Some(Value::Array(arr)) => arr.clone(),
+            Some(_) => {
+                return Err(CliError::Usage(format!(
+                    "expected JSON array for hooks.{event} in {}",
+                    path.display()
+                )));
+            }
+            None => Vec::new(),
+        };
+
+        let timeout = preserved_hook_timeout(find_existing_hook_spec(&existing_list, harness));
         let cmd = format!("{quoted} hook {harness} {event}");
         let mut hook_spec = json!({
             "type": "command",
             "command": cmd,
-            "timeout": HOOK_TIMEOUT_SECONDS,
+            "timeout": timeout,
         });
         if harness == "codex"
             && let Some(spec_obj) = hook_spec.as_object_mut()
@@ -2264,21 +2315,6 @@ fn upsert_hook_file(
             obj.insert("matcher".to_string(), json!("*"));
         }
         snippet_hooks.insert((*event).to_string(), Value::Array(vec![new_group.clone()]));
-
-        let existing_list = match root
-            .get("hooks")
-            .and_then(Value::as_object)
-            .and_then(|h| h.get(*event))
-        {
-            Some(Value::Array(arr)) => arr.clone(),
-            Some(_) => {
-                return Err(CliError::Usage(format!(
-                    "expected JSON array for hooks.{event} in {}",
-                    path.display()
-                )));
-            }
-            None => Vec::new(),
-        };
 
         let mut updated_list = existing_list.clone();
         let mut found_in_place = false;
@@ -2545,25 +2581,37 @@ fn upsert_agy_hook_file(
         ));
     }
 
+    let existing = current_root.get(owner).cloned();
+    let legacy_hooks = root.get("hooks").and_then(Value::as_object);
     let quoted = quote_hook_bin(cli_bin, os)?;
-    let command = |event: &str| {
-        json!({
-            "type": "command",
-            "command": format!("{quoted} hook agy {event}"),
-            "timeout": HOOK_TIMEOUT_SECONDS,
-        })
-    };
     let mut set = Map::new();
     for event in AGY_HOOK_EVENTS {
+        let existing_spec = existing
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get(event))
+            .and_then(Value::as_array)
+            .and_then(|arr| find_existing_hook_spec(arr, "agy"))
+            .or_else(|| {
+                legacy_hooks
+                    .and_then(|h| h.get(event))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| find_existing_hook_spec(arr, "agy"))
+            });
+        let timeout = preserved_hook_timeout(existing_spec);
+        let cmd_obj = json!({
+            "type": "command",
+            "command": format!("{quoted} hook agy {event}"),
+            "timeout": timeout,
+        });
         let entry = if event == "PreToolUse" {
-            json!([{ "matcher": "*", "hooks": [command(event)] }])
+            json!([{ "matcher": "*", "hooks": [cmd_obj] }])
         } else {
-            json!([command(event)])
+            json!([cmd_obj])
         };
         set.insert(event.to_string(), entry);
     }
     let desired = Value::Object(set);
-    let existing = current_root.get(owner).cloned();
     if existing.as_ref() != Some(&desired) {
         current_raw =
             surgical_upsert_object_entry(&current_raw, &[owner], &desired, ConfigFormat::Jsonc)
@@ -6150,6 +6198,295 @@ mod tests {
             checks
                 .iter()
                 .any(|c| c.harness == "gemini" && c.code == "invalid_syntax" && !c.ok)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hooks_preserve_higher_user_timeout_and_bump_lower_or_missing_for_agy_claude_codex() {
+        let (root, ctx) = temp_ctx("hook-timeout-preserve");
+        let ledger = InstallLedger::default();
+
+        // 1. Antigravity (`agy`): all 4 events at timeout 60 with current binary -> zero drift.
+        let agy_hooks = ctx.agy_hooks_path();
+        std::fs::create_dir_all(agy_hooks.parent().unwrap()).unwrap();
+        std::fs::write(
+            &agy_hooks,
+            serde_json::to_string_pretty(&json!({
+                "agentchat": {
+                    "SessionStart": [{ "type": "command", "command": "/opt/bin/agentchat hook agy SessionStart", "timeout": 60 }],
+                    "PreInvocation": [{ "type": "command", "command": "/opt/bin/agentchat hook agy PreInvocation", "timeout": 60 }],
+                    "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook agy PreToolUse", "timeout": 60 }] }],
+                    "Stop": [{ "type": "command", "command": "/opt/bin/agentchat hook agy Stop", "timeout": 60 }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            upsert_agy_hook_file(
+                agy_hooks.clone(),
+                "/opt/bin/agentchat",
+                Os::Linux,
+                false,
+                &ledger,
+            )
+            .unwrap()
+            .is_none(),
+            "agy hooks with timeout 60 and matching binary must report zero drift"
+        );
+
+        // Agy with binary path update: higher timeout (60) preserved, lower (20) & missing bumped to 35.
+        std::fs::write(
+            &agy_hooks,
+            serde_json::to_string_pretty(&json!({
+                "agentchat": {
+                    "SessionStart": [{ "type": "command", "command": "/old/agentchat hook agy SessionStart", "timeout": 60 }],
+                    "PreInvocation": [{ "type": "command", "command": "/old/agentchat hook agy PreInvocation", "timeout": 20 }],
+                    "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/old/agentchat hook agy PreToolUse", "timeout": 75 }] }],
+                    "Stop": [{ "type": "command", "command": "/old/agentchat hook agy Stop" }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let agy_edit = upsert_agy_hook_file(
+            agy_hooks.clone(),
+            "/opt/bin/agentchat",
+            Os::Linux,
+            false,
+            &ledger,
+        )
+        .unwrap()
+        .unwrap();
+        let agy_parsed: Value = serde_json::from_str(&agy_edit.after).unwrap();
+        assert_eq!(agy_parsed["agentchat"]["SessionStart"][0]["timeout"], 60);
+        assert_eq!(
+            agy_parsed["agentchat"]["SessionStart"][0]["command"],
+            "/opt/bin/agentchat hook agy SessionStart"
+        );
+        assert_eq!(
+            agy_parsed["agentchat"]["PreInvocation"][0]["timeout"],
+            HOOK_TIMEOUT_SECONDS
+        );
+        assert_eq!(
+            agy_parsed["agentchat"]["PreToolUse"][0]["hooks"][0]["timeout"],
+            75
+        );
+        assert_eq!(
+            agy_parsed["agentchat"]["Stop"][0]["timeout"],
+            HOOK_TIMEOUT_SECONDS
+        );
+
+        // 2. Claude Code (`claude`): all 4 events at timeout 60 with current binary -> zero drift.
+        let claude_hooks = ctx.claude_hooks_path();
+        std::fs::create_dir_all(claude_hooks.parent().unwrap()).unwrap();
+        std::fs::write(
+            &claude_hooks,
+            serde_json::to_string_pretty(&json!({
+                "hooks": {
+                    "SessionStart": [{ "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook claude SessionStart", "timeout": 60 }] }],
+                    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook claude UserPromptSubmit", "timeout": 60 }] }],
+                    "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook claude PreToolUse", "timeout": 60 }] }],
+                    "Stop": [{ "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook claude Stop", "timeout": 60 }] }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            upsert_hook_file(
+                claude_hooks.clone(),
+                "claude",
+                "/opt/bin/agentchat",
+                Os::Linux,
+                &STANDARD_HOOK_EVENTS,
+                false,
+                &ledger,
+            )
+            .unwrap()
+            .is_none(),
+            "claude hooks with timeout 60 and matching binary must report zero drift"
+        );
+
+        // Claude with binary update + mixed timeouts (60 preserved, 20 & missing bumped to 35).
+        std::fs::write(
+            &claude_hooks,
+            serde_json::to_string_pretty(&json!({
+                "hooks": {
+                    "SessionStart": [{ "hooks": [{ "type": "command", "command": "/old/agentchat hook claude SessionStart", "timeout": 60 }] }],
+                    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/old/agentchat hook claude UserPromptSubmit", "timeout": 20 }] }],
+                    "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/old/agentchat hook claude PreToolUse", "timeout": 90 }] }],
+                    "Stop": [{ "hooks": [{ "type": "command", "command": "/old/agentchat hook claude Stop" }] }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let claude_edit = upsert_hook_file(
+            claude_hooks.clone(),
+            "claude",
+            "/opt/bin/agentchat",
+            Os::Linux,
+            &STANDARD_HOOK_EVENTS,
+            false,
+            &ledger,
+        )
+        .unwrap()
+        .unwrap();
+        let claude_parsed: Value = serde_json::from_str(&claude_edit.after).unwrap();
+        assert_eq!(
+            claude_parsed["hooks"]["SessionStart"][0]["hooks"][0]["timeout"],
+            60
+        );
+        assert_eq!(
+            claude_parsed["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            "/opt/bin/agentchat hook claude SessionStart"
+        );
+        assert_eq!(
+            claude_parsed["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+            HOOK_TIMEOUT_SECONDS
+        );
+        assert_eq!(
+            claude_parsed["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"],
+            90
+        );
+        assert_eq!(
+            claude_parsed["hooks"]["Stop"][0]["hooks"][0]["timeout"],
+            HOOK_TIMEOUT_SECONDS
+        );
+
+        // 3. Codex (`codex`): all 4 events at timeout 60 with current binary -> zero drift.
+        let codex_hooks = ctx.codex_hooks_path_for(false);
+        std::fs::create_dir_all(codex_hooks.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_hooks,
+            serde_json::to_string_pretty(&json!({
+                "hooks": {
+                    "SessionStart": [{ "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook codex SessionStart", "timeout": 60, "statusMessage": "agent-chat-hook" }] }],
+                    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook codex UserPromptSubmit", "timeout": 60, "statusMessage": "agent-chat-hook" }] }],
+                    "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook codex PreToolUse", "timeout": 60, "statusMessage": "agent-chat-hook" }] }],
+                    "Stop": [{ "hooks": [{ "type": "command", "command": "/opt/bin/agentchat hook codex Stop", "timeout": 60, "statusMessage": "agent-chat-hook" }] }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            upsert_hook_file(
+                codex_hooks.clone(),
+                "codex",
+                "/opt/bin/agentchat",
+                Os::Linux,
+                &STANDARD_HOOK_EVENTS,
+                false,
+                &ledger,
+            )
+            .unwrap()
+            .is_none(),
+            "codex hooks with timeout 60 and matching binary must report zero drift"
+        );
+
+        // Codex with binary update + mixed timeouts (60 preserved, 20 & missing bumped to 35).
+        std::fs::write(
+            &codex_hooks,
+            serde_json::to_string_pretty(&json!({
+                "hooks": {
+                    "SessionStart": [{ "hooks": [{ "type": "command", "command": "/old/agentchat hook codex SessionStart", "timeout": 60, "statusMessage": "agent-chat-hook" }] }],
+                    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/old/agentchat hook codex UserPromptSubmit", "timeout": 20, "statusMessage": "agent-chat-hook" }] }],
+                    "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/old/agentchat hook codex PreToolUse", "timeout": 120, "statusMessage": "agent-chat-hook" }] }],
+                    "Stop": [{ "hooks": [{ "type": "command", "command": "/old/agentchat hook codex Stop", "statusMessage": "agent-chat-hook" }] }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let codex_edit = upsert_hook_file(
+            codex_hooks.clone(),
+            "codex",
+            "/opt/bin/agentchat",
+            Os::Linux,
+            &STANDARD_HOOK_EVENTS,
+            false,
+            &ledger,
+        )
+        .unwrap()
+        .unwrap();
+        let codex_parsed: Value = serde_json::from_str(&codex_edit.after).unwrap();
+        assert_eq!(
+            codex_parsed["hooks"]["SessionStart"][0]["hooks"][0]["timeout"],
+            60
+        );
+        assert_eq!(
+            codex_parsed["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            "/opt/bin/agentchat hook codex SessionStart"
+        );
+        assert_eq!(
+            codex_parsed["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+            HOOK_TIMEOUT_SECONDS
+        );
+        assert_eq!(
+            codex_parsed["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"],
+            120
+        );
+        assert_eq!(
+            codex_parsed["hooks"]["Stop"][0]["hooks"][0]["timeout"],
+            HOOK_TIMEOUT_SECONDS
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_hooks_file_preserves_symlink_and_higher_timeout() {
+        let (root, ctx) = temp_ctx("hook-timeout-symlink");
+        let dotfiles = root.join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let real_hooks = dotfiles.join("settings.json");
+        std::fs::write(
+            &real_hooks,
+            serde_json::to_string_pretty(&json!({
+                "hooks": {
+                    "SessionStart": [{ "hooks": [{ "type": "command", "command": "/old/agentchat hook claude SessionStart", "timeout": 60 }] }],
+                    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/old/agentchat hook claude UserPromptSubmit", "timeout": 20 }] }],
+                    "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/old/agentchat hook claude PreToolUse", "timeout": 60 }] }],
+                    "Stop": [{ "hooks": [{ "type": "command", "command": "/old/agentchat hook claude Stop" }] }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let claude_hooks = ctx.claude_hooks_path();
+        std::fs::create_dir_all(claude_hooks.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real_hooks, &claude_hooks).unwrap();
+
+        let (plan_doc, _) =
+            plan_clients_delta(&ctx, &["claude".to_string()], &[], false, false).unwrap();
+        apply_plan_document(&ctx, &plan_doc).unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&claude_hooks)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink at settings.json must remain a symlink"
+        );
+        let updated: Value =
+            serde_json::from_str(&std::fs::read_to_string(&real_hooks).unwrap()).unwrap();
+        assert_eq!(
+            updated["hooks"]["SessionStart"][0]["hooks"][0]["timeout"],
+            60
+        );
+        assert_eq!(
+            updated["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+            HOOK_TIMEOUT_SECONDS
+        );
+        assert_eq!(updated["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 60);
+        assert_eq!(
+            updated["hooks"]["Stop"][0]["hooks"][0]["timeout"],
+            HOOK_TIMEOUT_SECONDS
         );
         let _ = std::fs::remove_dir_all(&root);
     }
