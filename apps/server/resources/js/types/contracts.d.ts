@@ -265,7 +265,17 @@ device_id?: DeviceId | null,
  * grants on this session only; never `true` for foreign co-members on dual-role
  * sessions).
  */
-removable: boolean, };
+removable: boolean, 
+/**
+ * Public `ss_` id of the group host session this peer belongs to (`None` for 1:1 peers),
+ * allowing dual-role drawers to partition group rooms from direct 1:1 contacts (additive).
+ */
+room_session_id?: SharedSessionId | null, 
+/**
+ * Display title of the group host session this peer belongs to (`None` for 1:1 peers,
+ * additive).
+ */
+room_title?: string | null, };
 
 export type SessionWebMetaDto = { peers: Array<SessionPeerDto>, answered_count: number, needs_you_count: number, sent_count: number, received_count: number, 
 /**

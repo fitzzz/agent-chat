@@ -1220,6 +1220,10 @@ pub struct SessionPeerRow {
     /// `true` ONLY for active owner-side group member grants on this session (never for hosts,
     /// inactive rows, or foreign co-members on dual-role sessions).
     pub removable: bool,
+    /// Public `ss_` id of the group host session this peer belongs to (`None` for 1:1 peers).
+    pub room_session_public_id: Option<String>,
+    /// Title of the group host session this peer belongs to (`None` for 1:1 peers).
+    pub room_title: Option<String>,
 }
 
 impl SessionPeerRow {
@@ -1266,7 +1270,9 @@ pub async fn session_peers(
          gs.public_id AS peer_session_public_id, gs.title AS session_title, \
          gs.runs_in AS session_runs_in, \
          CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN 'member' ELSE NULL END AS role, \
-         CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN TRUE ELSE FALSE END AS removable \
+         CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN TRUE ELSE FALSE END AS removable, \
+         CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN s.public_id ELSE NULL END AS room_session_public_id, \
+         CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN s.title ELSE NULL END AS room_title \
          FROM grants g JOIN shared_sessions s ON s.id = g.shared_session_id \
          LEFT JOIN shares sh ON sh.id = g.share_id \
          JOIN users u ON u.id = g.grantee_user_id \
@@ -1290,7 +1296,9 @@ pub async fn session_peers(
          s.public_id AS peer_session_public_id, s.title AS session_title, \
          s.runs_in AS session_runs_in, \
          CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN 'host' ELSE NULL END AS role, \
-         FALSE AS removable \
+         FALSE AS removable, \
+         CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN s.public_id ELSE NULL END AS room_session_public_id, \
+         CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN s.title ELSE NULL END AS room_title \
          FROM grants g JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
          JOIN shared_sessions s ON s.id = g.shared_session_id \
          LEFT JOIN shares sh ON sh.id = g.share_id \
@@ -1309,7 +1317,8 @@ pub async fn session_peers(
          EXISTS(SELECT 1 FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL \
                 AND d.last_seen_at >= {cutoff}) AS any_online, \
          ps.public_id AS peer_session_public_id, ps.title AS session_title, \
-         ps.runs_in AS session_runs_in, 'member' AS role, FALSE AS removable \
+         ps.runs_in AS session_runs_in, 'member' AS role, FALSE AS removable, \
+         s.public_id AS room_session_public_id, s.title AS room_title \
          FROM grants g_self \
          JOIN shares sh_self ON sh_self.id = g_self.share_id AND sh_self.group_chat = TRUE \
          JOIN shared_sessions gs ON gs.public_id = g_self.grantee_shared_session_id \
@@ -1342,6 +1351,7 @@ pub async fn session_peers(
             seen.user_id == row.user_id
                 && seen.device_public_id == row.device_public_id
                 && seen.peer_session_public_id == row.peer_session_public_id
+                && seen.room_session_public_id == row.room_session_public_id
         });
         if !duplicate {
             list.push(row);
@@ -1369,7 +1379,9 @@ pub async fn inactive_session_peers(
          gs.public_id AS peer_session_public_id, gs.title AS session_title, \
          gs.runs_in AS session_runs_in, \
          CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN 'member' ELSE NULL END AS role, \
-         FALSE AS removable \
+         FALSE AS removable, \
+         CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN s.public_id ELSE NULL END AS room_session_public_id, \
+         CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN s.title ELSE NULL END AS room_title \
          FROM grants g JOIN shared_sessions s ON s.id = g.shared_session_id \
          LEFT JOIN shares sh ON sh.id = g.share_id \
          JOIN users u ON u.id = g.grantee_user_id \
@@ -1389,7 +1401,9 @@ pub async fn inactive_session_peers(
          s.public_id AS peer_session_public_id, s.title AS session_title, \
          s.runs_in AS session_runs_in, \
          CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN 'host' ELSE NULL END AS role, \
-         FALSE AS removable \
+         FALSE AS removable, \
+         CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN s.public_id ELSE NULL END AS room_session_public_id, \
+         CASE WHEN s.group_chat = TRUE AND sh.group_chat = TRUE THEN s.title ELSE NULL END AS room_title \
          FROM grants g JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
          JOIN shared_sessions s ON s.id = g.shared_session_id \
          LEFT JOIN shares sh ON sh.id = g.share_id \
@@ -1406,7 +1420,8 @@ pub async fn inactive_session_peers(
          pd.revoked_at AS device_revoked_at, \
          FALSE AS any_online, \
          ps.public_id AS peer_session_public_id, ps.title AS session_title, \
-         ps.runs_in AS session_runs_in, 'member' AS role, FALSE AS removable \
+         ps.runs_in AS session_runs_in, 'member' AS role, FALSE AS removable, \
+         s.public_id AS room_session_public_id, s.title AS room_title \
          FROM grants g_self \
          JOIN shares sh_self ON sh_self.id = g_self.share_id AND sh_self.group_chat = TRUE \
          JOIN shared_sessions gs ON gs.public_id = g_self.grantee_shared_session_id \
@@ -1437,6 +1452,7 @@ pub async fn inactive_session_peers(
             seen.user_id == row.user_id
                 && seen.device_public_id == row.device_public_id
                 && seen.peer_session_public_id == row.peer_session_public_id
+                && seen.room_session_public_id == row.room_session_public_id
         });
         if !duplicate {
             list.push(row);
@@ -1492,6 +1508,7 @@ pub async fn revoke_group_member(
                 db::query!(
                     "SELECT DISTINCT grantee_shared_session_id FROM grants \
                      WHERE shared_session_id = {owner_session_id} \
+                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
                        AND grantee_user_id = {participant_user_id} \
                        AND grantee_device_id = {dev} \
                        AND revoked_at IS NULL AND grantee_shared_session_id IS NOT NULL"
@@ -1503,6 +1520,7 @@ pub async fn revoke_group_member(
                 db::query!(
                     "SELECT DISTINCT grantee_shared_session_id FROM grants \
                      WHERE shared_session_id = {owner_session_id} \
+                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
                        AND grantee_user_id = {participant_user_id} \
                        AND revoked_at IS NULL AND grantee_shared_session_id IS NOT NULL"
                 )
@@ -1515,6 +1533,7 @@ pub async fn revoke_group_member(
                 db::query!(
                     "UPDATE grants SET revoked_at = {now} \
                      WHERE shared_session_id = {owner_session_id} \
+                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
                        AND grantee_user_id = {participant_user_id} \
                        AND grantee_device_id = {dev} AND revoked_at IS NULL"
                 )
@@ -1525,6 +1544,7 @@ pub async fn revoke_group_member(
                 db::query!(
                     "UPDATE grants SET revoked_at = {now} \
                      WHERE shared_session_id = {owner_session_id} \
+                       AND share_id IN (SELECT id FROM shares WHERE shared_session_id = {owner_session_id} AND group_chat = TRUE) \
                        AND grantee_user_id = {participant_user_id} AND revoked_at IS NULL"
                 )
                 .update()
@@ -1555,11 +1575,19 @@ pub async fn revoke_group_member(
     .await
 }
 
-/// Whether `user_id` holds (or held) a grant for `session_id`.
+/// Whether `user_id` holds an active (unrevoked, unexpired) grant on an active (non-stopped)
+/// `session_id` (and non-revoked grantee device when bound).
 pub async fn user_has_grant_for_session(session_id: i64, user_id: i64) -> laravel::Result<bool> {
+    let now = now_ms();
     let count = db::query!(
-        "SELECT COUNT(*) FROM grants WHERE shared_session_id = {session_id} \
-         AND grantee_user_id = {user_id}"
+        "SELECT COUNT(*) FROM grants g \
+         JOIN shared_sessions ss ON ss.id = g.shared_session_id \
+         LEFT JOIN devices gd ON gd.public_id = g.grantee_device_id \
+         WHERE g.shared_session_id = {session_id} \
+           AND g.grantee_user_id = {user_id} \
+           AND g.revoked_at IS NULL AND g.expires_at > {now} \
+           AND ss.stopped_at IS NULL \
+           AND (g.grantee_device_id IS NULL OR (gd.id IS NOT NULL AND gd.revoked_at IS NULL))"
     )
     .scalar::<i64>()
     .await?
@@ -1567,15 +1595,23 @@ pub async fn user_has_grant_for_session(session_id: i64, user_id: i64) -> larave
     Ok(count > 0)
 }
 
-/// Whether `user_id` holds (or held) a `shares.group_chat = TRUE` grant for `session_id`.
+/// Whether `user_id` holds an active (unrevoked, unexpired) `shares.group_chat = TRUE` grant on an
+/// active (non-stopped) `session_id` (and non-revoked grantee device when bound).
 pub async fn user_has_group_grant_for_session(
     session_id: i64,
     user_id: i64,
 ) -> laravel::Result<bool> {
+    let now = now_ms();
     let count = db::query!(
         "SELECT COUNT(*) FROM grants g \
+         JOIN shared_sessions ss ON ss.id = g.shared_session_id \
          JOIN shares sh ON sh.id = g.share_id AND sh.group_chat = TRUE \
-         WHERE g.shared_session_id = {session_id} AND g.grantee_user_id = {user_id}"
+         LEFT JOIN devices gd ON gd.public_id = g.grantee_device_id \
+         WHERE g.shared_session_id = {session_id} \
+           AND g.grantee_user_id = {user_id} \
+           AND g.revoked_at IS NULL AND g.expires_at > {now} \
+           AND ss.stopped_at IS NULL \
+           AND (g.grantee_device_id IS NULL OR (gd.id IS NOT NULL AND gd.revoked_at IS NULL))"
     )
     .scalar::<i64>()
     .await?

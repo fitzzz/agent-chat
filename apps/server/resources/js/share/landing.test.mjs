@@ -9,6 +9,7 @@ import {
   agentPrompt,
   b64urlDecode,
   b64urlEncode,
+  copyWithFallback,
   describeMode,
   downloadButtonLabel,
   formatInviteHeader,
@@ -194,4 +195,53 @@ test('group-chat descriptor renders group headline and calm note locally (server
     headline: 'Business Automation Plan',
     subtitle: 'Fitz shared this session with you.',
   });
+});
+
+test('copyWithFallback copies via clipboard and degrades cleanly on absent or rejecting clipboard', async () => {
+  const button = { textContent: 'Copy message for your agent' };
+  let written = '';
+  let fallbackText = '';
+  const ok = await copyWithFallback('secret prompt', button, 'Copied for your agent', {
+    clipboard: {
+      writeText: async (text) => {
+        written = text;
+      },
+    },
+    onFallback: (text) => {
+      fallbackText = text;
+    },
+  });
+  assert.equal(ok, true);
+  assert.equal(written, 'secret prompt');
+  assert.equal(button.textContent, 'Copied for your agent');
+  assert.equal(fallbackText, '');
+
+  // Rejecting clipboard permission must not throw and must trigger local fallback.
+  const buttonReject = { textContent: 'Copy message for your agent' };
+  const okReject = await copyWithFallback('secret prompt 2', buttonReject, 'Copied for your agent', {
+    clipboard: {
+      writeText: async () => {
+        throw new Error('NotAllowedError');
+      },
+    },
+    onFallback: (text) => {
+      fallbackText = text;
+    },
+  });
+  assert.equal(okReject, false);
+  assert.equal(fallbackText, 'secret prompt 2');
+  assert.equal(buttonReject.textContent, 'Select text below to copy');
+
+  // Absent clipboard (non-secure HTTP context) must also degrade cleanly.
+  fallbackText = '';
+  const buttonAbsent = { textContent: 'Copy server' };
+  const okAbsent = await copyWithFallback('https://chat.example.com', buttonAbsent, 'Copied', {
+    clipboard: null,
+    onFallback: (text) => {
+      fallbackText = text;
+    },
+  });
+  assert.equal(okAbsent, false);
+  assert.equal(fallbackText, 'https://chat.example.com');
+  assert.equal(buttonAbsent.textContent, 'Select text below to copy');
 });

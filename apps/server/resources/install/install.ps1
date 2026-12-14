@@ -134,21 +134,67 @@ if ($Releases) {
 
     New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 
+    # Stage verified binaries flat with version.txt so `update --from` works for nested and flat archives.
+    $StageDir = Join-Path $Tmp 'stage'
+    New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+    foreach ($bin in $AllowedBins) {
+      if ($StagedMap.ContainsKey($bin)) {
+        Copy-Item -Force -Path $StagedMap[$bin] -Destination (Join-Path $StageDir $bin)
+      }
+    }
+    $NormalizedVersion = if ($Version) { $Version.TrimStart('v') } else { '' }
+    if ($NormalizedVersion) {
+      [IO.File]::WriteAllText((Join-Path $StageDir 'version.txt'), "$NormalizedVersion`n", $Utf8NoBom)
+    }
+
     $Delegated = $false
     if ($IsUpgrade) {
-      $UnpackedCli = $StagedMap["$Cli.exe"]
-      $null = & $UnpackedCli update --help 2>$null
-      if ($LASTEXITCODE -eq 0) {
-        & $UnpackedCli update --from $UnpackDir --bin-dir $Dest --yes
-        if ($LASTEXITCODE -eq 0) {
-          $Delegated = $true
+      $UnpackedCli = Join-Path $StageDir "$Cli.exe"
+      $HelpOut = (& $UnpackedCli update --help 2>&1 | Out-String)
+      if ($LASTEXITCODE -eq 0 -and $HelpOut -match '--from') {
+        $UpdateOut = (& $UnpackedCli update --from $StageDir --bin-dir $Dest --force --yes --json 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0) {
+          throw "Upgrade refused or rolled back (exit $LASTEXITCODE): $($UpdateOut.Trim())"
         }
+        $Delegated = $true
+        New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+        if ($Server) {
+          [IO.File]::WriteAllText((Join-Path $StateDir 'server_url'), "$Server`n", $Utf8NoBom)
+        }
+        if (Test-Path $ReceiptPath) {
+          try {
+            $Merged = [IO.File]::ReadAllText($ReceiptPath, $Utf8NoBom).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            $Merged | Add-Member -NotePropertyName 'channel' -NotePropertyValue 'script' -Force
+            if ($Server) {
+              $Merged | Add-Member -NotePropertyName 'server_url' -NotePropertyValue $Server -Force
+            }
+            $Merged | Add-Member -NotePropertyName 'releases_url' -NotePropertyValue $Releases -Force
+            $Merged | Add-Member -NotePropertyName 'releases_origin' -NotePropertyValue $ReleasesOrigin -Force
+            [IO.File]::WriteAllText($ReceiptPath, (($Merged | ConvertTo-Json -Depth 6) + "`n"), $Utf8NoBom)
+          } catch {}
+        }
+        try {
+          $Report = $UpdateOut | ConvertFrom-Json
+          if ($Report.status -eq 'restart_pending' -or ($Report.restart_pending -and $Report.restart_pending.Count -gt 0)) {
+            Write-Warning "Restart pending for __DAEMON_BIN__.exe; restart it when ready."
+          }
+        } catch {}
       }
     }
 
     if (-not $Delegated) {
+      $PrevVersion = ''
+      if (Test-Path $ReceiptPath) {
+        try {
+          $OldRec = [IO.File]::ReadAllText($ReceiptPath, $Utf8NoBom).TrimStart([char]0xFEFF) | ConvertFrom-Json
+          if ($OldRec.current -and $OldRec.current.version) {
+            $PrevVersion = [string]$OldRec.current.version
+          }
+        } catch {}
+      }
       $TxId = "tx-" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
       $OldDir = Join-Path (Join-Path $Dest '.agentchat-old') $TxId
+      $OldDirCreated = $false
       $MovedOld = @()
       $CopiedNew = @()
       try {
@@ -156,7 +202,11 @@ if ($Releases) {
           if (-not $StagedMap.ContainsKey($bin)) { continue }
           $targetPath = Join-Path $Dest $bin
           if (Test-Path $targetPath) {
-            New-Item -ItemType Directory -Force -Path $OldDir | Out-Null
+            if (-not $OldDirCreated) {
+              New-Item -ItemType Directory -Force -Path $OldDir | Out-Null
+              [IO.File]::WriteAllText((Join-Path $OldDir '.agentchat-tx'), "$TxId`n", $Utf8NoBom)
+              $OldDirCreated = $true
+            }
             Move-Item -Force -Path $targetPath -Destination (Join-Path $OldDir $bin)
             $MovedOld += $bin
           }
@@ -164,7 +214,7 @@ if ($Releases) {
         foreach ($bin in $AllowedBins) {
           if (-not $StagedMap.ContainsKey($bin)) { continue }
           $targetPath = Join-Path $Dest $bin
-          Copy-Item -Force -Path $StagedMap[$bin] -Destination $targetPath
+          Copy-Item -Force -Path (Join-Path $StageDir $bin) -Destination $targetPath
           $CopiedNew += $bin
         }
       } catch {
@@ -194,13 +244,21 @@ if ($Releases) {
         releases_origin = $ReleasesOrigin
         installed_at_ms = $InstalledAtMs
         current = [ordered]@{
-          version = $Version
+          version = $NormalizedVersion
           archive_sha256 = $ActualHash
           tx_id = $TxId
         }
         binaries = @($CopiedNew)
       }
-      $ReceiptJson = ($Receipt | ConvertTo-Json -Depth 4) + "`n"
+      if ($MovedOld.Count -gt 0) {
+        $Receipt['previous'] = [ordered]@{
+          version = $PrevVersion
+          tx_id = $TxId
+          quarantine_dir = $OldDir
+          binaries = @($MovedOld)
+        }
+      }
+      $ReceiptJson = ($Receipt | ConvertTo-Json -Depth 6) + "`n"
       [IO.File]::WriteAllText($ReceiptPath, $ReceiptJson, $Utf8NoBom)
 
       if ($IsUpgrade) {

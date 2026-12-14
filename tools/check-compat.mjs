@@ -155,6 +155,33 @@ function extractTaggedObjectUnion(node, root) {
   return null;
 }
 
+const INTEGER_FORMAT_BOUNDS = Object.freeze({
+  uint8: { min: 0n, max: 255n },
+  uint16: { min: 0n, max: 65535n },
+  uint32: { min: 0n, max: 4294967295n },
+  uint64: { min: 0n, max: 18446744073709551615n },
+  int8: { min: -128n, max: 127n },
+  int16: { min: -32768n, max: 32767n },
+  int32: { min: -2147483648n, max: 2147483647n },
+  int64: { min: -9223372036854775808n, max: 9223372036854775807n },
+  uint: { min: 0n, max: null },
+});
+
+function effectiveIntegerBounds(node) {
+  const fmt = typeof node.format === 'string' ? INTEGER_FORMAT_BOUNDS[node.format] : null;
+  let min = fmt ? fmt.min : null;
+  let max = fmt ? fmt.max : null;
+  if (typeof node.minimum === 'number' && Number.isFinite(node.minimum)) {
+    const explicitMin = BigInt(Math.ceil(node.minimum));
+    min = min === null || explicitMin > min ? explicitMin : min;
+  }
+  if (typeof node.maximum === 'number' && Number.isFinite(node.maximum)) {
+    const explicitMax = BigInt(Math.floor(node.maximum));
+    max = max === null || explicitMax < max ? explicitMax : max;
+  }
+  return { min, max };
+}
+
 function typeSignature(node) {
   if (!node || typeof node !== 'object') return 'any';
   if (Array.isArray(node.type)) return [...node.type].sort().join('|');
@@ -264,10 +291,26 @@ export function checkSchemaCompat(baselineRoot, currentRoot, { direction, schema
       return;
     }
 
-    // Directional numeric and string bounds (`astra-49`):
+    // Directional numeric and string bounds (`astra-49`, `AST-043`):
     // - Request: tightening bounds (higher min / lower max / adding bound) rejects old client payloads.
     // - Response: loosening bounds (lower min / higher max / removing bound) produces values old clients reject.
-    if (baseType === 'integer' || baseType === 'number') {
+    if (baseType === 'integer') {
+      const baseBounds = effectiveIntegerBounds(base);
+      const curBounds = effectiveIntegerBounds(cur);
+      if (!isResponse && curBounds.min !== null && (baseBounds.min === null || curBounds.min > baseBounds.min)) {
+        errors.push(`${schemaName} ${path}: request minimum tightened (${baseBounds.min ?? 'none'} -> ${curBounds.min})`);
+      }
+      if (isResponse && baseBounds.min !== null && (curBounds.min === null || curBounds.min < baseBounds.min)) {
+        errors.push(`${schemaName} ${path}: response minimum loosened (${baseBounds.min} -> ${curBounds.min ?? 'none'})`);
+      }
+
+      if (!isResponse && curBounds.max !== null && (baseBounds.max === null || curBounds.max < baseBounds.max)) {
+        errors.push(`${schemaName} ${path}: request maximum tightened (${baseBounds.max ?? 'none'} -> ${curBounds.max})`);
+      }
+      if (isResponse && baseBounds.max !== null && (curBounds.max === null || curBounds.max > baseBounds.max)) {
+        errors.push(`${schemaName} ${path}: response maximum loosened (${baseBounds.max} -> ${curBounds.max ?? 'none'})`);
+      }
+    } else if (baseType === 'number') {
       const baseMin = typeof base.minimum === 'number' ? base.minimum : null;
       const curMin = typeof cur.minimum === 'number' ? cur.minimum : null;
       if (!isResponse && curMin !== null && (baseMin === null || curMin > baseMin)) {
@@ -354,6 +397,24 @@ export function checkSchemaCompat(baselineRoot, currentRoot, { direction, schema
 
     // Arrays & tuples
     if (baseType === 'array') {
+      const baseMinItems = typeof base.minItems === 'number' ? base.minItems : null;
+      const curMinItems = typeof cur.minItems === 'number' ? cur.minItems : null;
+      if (!isResponse && curMinItems !== null && (baseMinItems === null || curMinItems > baseMinItems)) {
+        errors.push(`${schemaName} ${path}: request minItems tightened (${baseMinItems ?? 'none'} -> ${curMinItems})`);
+      }
+      if (isResponse && baseMinItems !== null && (curMinItems === null || curMinItems < baseMinItems)) {
+        errors.push(`${schemaName} ${path}: response minItems loosened (${baseMinItems} -> ${curMinItems ?? 'none'})`);
+      }
+
+      const baseMaxItems = typeof base.maxItems === 'number' ? base.maxItems : null;
+      const curMaxItems = typeof cur.maxItems === 'number' ? cur.maxItems : null;
+      if (!isResponse && curMaxItems !== null && (baseMaxItems === null || curMaxItems < baseMaxItems)) {
+        errors.push(`${schemaName} ${path}: request maxItems tightened (${baseMaxItems ?? 'none'} -> ${curMaxItems})`);
+      }
+      if (isResponse && baseMaxItems !== null && (curMaxItems === null || curMaxItems > baseMaxItems)) {
+        errors.push(`${schemaName} ${path}: response maxItems loosened (${baseMaxItems} -> ${curMaxItems ?? 'none'})`);
+      }
+
       if (base.items && cur.items) {
         compare(base.items, cur.items, `${path}[]`);
       } else if (base.items && !cur.items) {
@@ -681,6 +742,62 @@ function runSelfTests() {
   looseBounds.properties.label.maxLength = 128;
   expectPass('bounds-loose-req', boundsBase, looseBounds, 'request');
   expectFail('bounds-loose-res', boundsBase, looseBounds, 'response', 'response minimum loosened');
+
+  // 11b. Schemars integer format widths (BigInt lossless) & array minItems/maxItems (`AST-043`)
+  const fmtBase = {
+    type: 'object',
+    properties: {
+      u32: { type: 'integer', format: 'uint32' },
+      u64: { type: 'integer', format: 'uint64' },
+      i64: { type: 'integer', format: 'int64' },
+      tags: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 10 },
+    },
+    required: ['u32', 'u64', 'i64', 'tags'],
+  };
+  // Request narrowing uint64 -> uint32 (tighter max) and int64 -> uint64 (tighter min)
+  const fmtNarrowReq = structuredClone(fmtBase);
+  fmtNarrowReq.properties.u64.format = 'uint32';
+  expectFail('int-fmt-u64-to-u32-req', fmtBase, fmtNarrowReq, 'request', 'request maximum tightened');
+  expectPass('int-fmt-u64-to-u32-res', fmtBase, fmtNarrowReq, 'response');
+
+  const fmtSignNarrow = structuredClone(fmtBase);
+  fmtSignNarrow.properties.i64.format = 'uint64';
+  expectFail('int-fmt-i64-to-u64-req', fmtBase, fmtSignNarrow, 'request', 'request minimum tightened');
+  expectFail('int-fmt-i64-to-u64-res', fmtBase, fmtSignNarrow, 'response', 'response maximum loosened');
+
+  // Response widening uint32 -> uint64 (looser max) and uint64 -> int64 (looser min)
+  const fmtWidenRes = structuredClone(fmtBase);
+  fmtWidenRes.properties.u32.format = 'uint64';
+  expectPass('int-fmt-u32-to-u64-req', fmtBase, fmtWidenRes, 'request');
+  expectFail('int-fmt-u32-to-u64-res', fmtBase, fmtWidenRes, 'response', 'response maximum loosened');
+
+  const fmtU64ToI64 = structuredClone(fmtBase);
+  fmtU64ToI64.properties.u64.format = 'int64';
+  expectFail('int-fmt-u64-to-i64-req', fmtBase, fmtU64ToI64, 'request', 'request maximum tightened');
+  expectFail('int-fmt-u64-to-i64-res', fmtBase, fmtU64ToI64, 'response', 'response minimum loosened');
+
+  // Array minItems / maxItems directional checks
+  const arrTight = structuredClone(fmtBase);
+  arrTight.properties.tags.minItems = 2;
+  arrTight.properties.tags.maxItems = 5;
+  expectFail('array-bounds-tight-req', fmtBase, arrTight, 'request', 'request minItems tightened');
+  expectPass('array-bounds-tight-res', fmtBase, arrTight, 'response');
+
+  const arrLoose = structuredClone(fmtBase);
+  arrLoose.properties.tags.minItems = 0;
+  arrLoose.properties.tags.maxItems = 20;
+  expectPass('array-bounds-loose-req', fmtBase, arrLoose, 'request');
+  expectFail('array-bounds-loose-res', fmtBase, arrLoose, 'response', 'response minItems loosened');
+
+  const arrMaxTight = structuredClone(fmtBase);
+  arrMaxTight.properties.tags.maxItems = 8;
+  expectFail('array-max-tight-req', fmtBase, arrMaxTight, 'request', 'request maxItems tightened');
+  expectPass('array-max-tight-res', fmtBase, arrMaxTight, 'response');
+
+  const arrMaxLoose = structuredClone(fmtBase);
+  arrMaxLoose.properties.tags.maxItems = 16;
+  expectPass('array-max-loose-req', fmtBase, arrMaxLoose, 'request');
+  expectFail('array-max-loose-res', fmtBase, arrMaxLoose, 'response', 'response maxItems loosened');
 
   // 12. deny_unknown_fields & strict version.txt helpers (`astra-50`)
   if (hasDenyUnknownFields('// Never add #[serde(deny_unknown_fields)] here\npub struct Ok;\n')) {

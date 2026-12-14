@@ -641,6 +641,14 @@ pub mod web {
         /// sessions).
         #[serde(default)]
         pub removable: bool,
+        /// Public `ss_` id of the group host session this peer belongs to (`None` for 1:1 peers),
+        /// allowing dual-role drawers to partition group rooms from direct 1:1 contacts (additive).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub room_session_id: Option<SharedSessionId>,
+        /// Display title of the group host session this peer belongs to (`None` for 1:1 peers,
+        /// additive).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub room_title: Option<String>,
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]

@@ -285,6 +285,80 @@ function takeSecret(shareId) {
   }
 }
 
+/**
+ * Copies `text` to the clipboard when available and updates `button.textContent`.
+ * When `navigator.clipboard.writeText` is absent or rejects, catches the failure cleanly and
+ * invokes `onFallback(text)` so a local selectable text fallback can be shown with zero
+ * unhandled rejections and zero server traffic.
+ *
+ * @param {string} text
+ * @param {{ textContent: string | null }} button
+ * @param {string} copiedLabel
+ * @param {{
+ *   clipboard?: { writeText?: (value: string) => Promise<void> } | null,
+ *   onFallback?: (value: string) => void,
+ *   fallbackLabel?: string,
+ * }} [options]
+ * @returns {Promise<boolean>}
+ */
+export async function copyWithFallback(text, button, copiedLabel, options = {}) {
+  const clipboard =
+    'clipboard' in options
+      ? options.clipboard
+      : typeof navigator !== 'undefined'
+        ? navigator.clipboard
+        : null;
+  if (clipboard && typeof clipboard.writeText === 'function') {
+    try {
+      await clipboard.writeText(text);
+      button.textContent = copiedLabel;
+      return true;
+    } catch {
+      // Fall through to local selectable text fallback.
+    }
+  }
+  button.textContent = options.fallbackLabel ?? 'Select text below to copy';
+  if (typeof options.onFallback === 'function') {
+    options.onFallback(text);
+  }
+  return false;
+}
+
+/**
+ * Reveals or updates a local selectable readonly fallback box inside `container`.
+ * @param {HTMLElement} container
+ * @param {string} fallbackId
+ * @param {string} text
+ */
+function showCopyFallback(container, fallbackId, text) {
+  let box = document.getElementById(fallbackId);
+  /** @type {HTMLTextAreaElement | null} */
+  let field = null;
+  if (!box) {
+    box = document.createElement('div');
+    box.id = fallbackId;
+    box.className = 'command-box copy-fallback';
+    const label = document.createElement('span');
+    label.className = 'meta-label';
+    label.textContent = 'Clipboard unavailable. Select and copy this text locally:';
+    field = document.createElement('textarea');
+    field.className = 'command-text copy-fallback-field';
+    field.readOnly = true;
+    field.rows = 3;
+    field.setAttribute('aria-label', 'Selectable copy fallback');
+    box.append(label, field);
+    container.append(box);
+  } else {
+    field = box.querySelector('textarea');
+  }
+  box.hidden = false;
+  if (field) {
+    field.value = text;
+    field.focus();
+    field.select();
+  }
+}
+
 /** @param {string} id */
 function byId(id) {
   const element = document.getElementById(id);
@@ -360,7 +434,8 @@ async function main() {
   open.href = handoffUrl(scheme, props.server_url, props.share_id, secret);
   // Keep the tab-scoped sessionStorage secret so the user can retry if the OS handler prompt is
   // canceled; sessionStorage never leaves this browser tab.
-  byId('copy-prompt').addEventListener('click', async () => {
+  const copyPromptBtn = byId('copy-prompt');
+  copyPromptBtn.addEventListener('click', () => {
     const prompt = agentPrompt(
       root.dataset.product ?? 'agent-chat',
       scheme,
@@ -368,8 +443,9 @@ async function main() {
       props.share_id,
       secret,
     );
-    await navigator.clipboard.writeText(prompt);
-    byId('copy-prompt').textContent = 'Copied for your agent';
+    void copyWithFallback(prompt, copyPromptBtn, 'Copied for your agent', {
+      onFallback: (value) => showCopyFallback(panelInstalled, 'copy-prompt-fallback', value),
+    });
   });
 
   // Step 1: Three direct OS download buttons (no OS dropdown).
@@ -395,29 +471,31 @@ async function main() {
     btn.type = 'button';
     btn.className = index === 0 ? 'button' : 'button secondary';
     btn.textContent = downloadButtonLabel(command.os);
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', () => {
       selectCommand(command);
-      try {
-        await navigator.clipboard.writeText(command.command);
-        copyCmdBtn.textContent = 'Copied';
-      } catch {
-        // User can click Copy command manually.
-      }
+      void copyWithFallback(command.command, copyCmdBtn, 'Copied', {
+        fallbackLabel: 'Copy command',
+      });
     });
     buttonsWrap.append(btn);
   }
-  copyCmdBtn.addEventListener('click', async () => {
+  copyCmdBtn.addEventListener('click', () => {
     if (!activeCommand) return;
-    await navigator.clipboard.writeText(activeCommand);
-    copyCmdBtn.textContent = 'Copied';
+    void copyWithFallback(activeCommand, copyCmdBtn, 'Copied', {
+      onFallback: (value) => showCopyFallback(cmdWrap, 'copy-command-fallback', value),
+    });
   });
 
   // Step 2: Read-only copyable company server URL.
   byId('server-url-value').textContent = props.server_url;
   const copyServerBtn = byId('copy-server');
-  copyServerBtn.addEventListener('click', async () => {
-    await navigator.clipboard.writeText(props.server_url);
-    copyServerBtn.textContent = 'Copied';
+  copyServerBtn.addEventListener('click', () => {
+    void copyWithFallback(props.server_url, copyServerBtn, 'Copied', {
+      onFallback: (value) => {
+        const step = copyServerBtn.closest('.step-block') ?? panelNeedApp;
+        showCopyFallback(/** @type {HTMLElement} */ (step), 'copy-server-fallback', value);
+      },
+    });
   });
 
   root.dataset.state = 'ready';
