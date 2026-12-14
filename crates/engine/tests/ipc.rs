@@ -1205,3 +1205,378 @@ async fn mcp_guidance_serves_legacy_intent_copy_only_when_message_v1_absent() {
         json!(agentchat_policy::guidance::TOOL_DESC_ASK)
     );
 }
+
+#[tokio::test]
+async fn t40_lazy_view_subscription_zero_receivers_for_non_subscribers() {
+    let f = fixture().await;
+    assert_eq!(f.alice.engine.views().receiver_count(), 0);
+
+    let mut shim = connect(&f.server, peer(4101));
+    assert!(
+        shim.call(
+            "daemon.hello",
+            hello(ClientKind::McpShim, false, &f.cookie, None)
+        )
+        .await
+        .unwrap()
+        .error
+        .is_none()
+    );
+    let mut cli = connect(&f.server, peer(4102));
+    assert!(
+        cli.call(
+            "daemon.hello",
+            hello(ClientKind::Cli, true, &f.cookie, None)
+        )
+        .await
+        .unwrap()
+        .error
+        .is_none()
+    );
+    assert_eq!(
+        f.alice.engine.views().receiver_count(),
+        0,
+        "McpShim and Cli must not subscribe to views() until view.subscribe"
+    );
+
+    let mut shell = connect(&f.server, peer(4103));
+    assert!(
+        shell
+            .call(
+                "daemon.hello",
+                hello(ClientKind::Shell, false, &f.cookie, None)
+            )
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+    assert_eq!(
+        f.alice.engine.views().receiver_count(),
+        0,
+        "Shell must not subscribe before calling view.subscribe"
+    );
+    assert!(
+        shell
+            .call("view.subscribe", json!({"screens": ["tray"]}))
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+    assert_eq!(
+        f.alice.engine.views().receiver_count(),
+        1,
+        "view.subscribe lazily creates a single broadcast receiver"
+    );
+}
+
+#[tokio::test]
+async fn t18_confine_rollback_on_ipc_write_io_failure_for_inbox_and_wait() {
+    let world = World::new();
+    let root = std::env::temp_dir().join(format!("agentchat-ipc-t18-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg = DaemonConfig {
+        write_private_file: Some(Arc::new(|path: &std::path::Path, bytes: &[u8]| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(path, bytes).map_err(|e| e.to_string())
+        })),
+        ..DaemonConfig::default()
+    };
+    let alice = world
+        .node_with_root("Alice", cfg, None, None, root.clone())
+        .await;
+    let bob = world.node("Bob").await;
+    let ep = alice.endpoint.clone();
+    for pid in [HOOK_PID, 4201, 4202, 4203] {
+        alice
+            .endpoints
+            .pid_bindings
+            .lock()
+            .unwrap()
+            .insert(Pid(pid), ep.clone());
+    }
+    alice
+        .engine
+        .hook_event_async(
+            &agentchat_engine::Caller {
+                kind: ClientKind::Hook,
+                endpoint: Some(ep.clone()),
+                tty: false,
+                capabilities: Default::default(),
+            },
+            &agentchat_ipc_contract::HookEventParams {
+                harness: "claude".into(),
+                event: "SessionStart".into(),
+                payload: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    let ask_res = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            agentchat_ipc_contract::AskParams {
+                peer: share.title.clone(),
+                text: "Need a live check on src/lib.rs".into(),
+                intent: Intent::Ask,
+                thread: None,
+                wait_s: Some(0),
+                turn_budget: None,
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(eventually(2_000, || alice.engine.ticket(&ask_res.ticket).is_some()).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Prove the confine marker path exists on disk ONLY while a confined turn is active.
+    let marker_dir = alice.paths_root.join("confined");
+
+    let cookie = IpcCookie::from_bytes([0x18; 32]);
+    let cookie_hex = cookie.to_hex().to_string();
+    let server = IpcServer::new(alice.engine.clone(), cookie);
+
+    // 1. Force broken pipe on `mcp.inbox` write: send request, drop client reader immediately.
+    let (client_io, srv_io) = tokio::io::duplex(64);
+    let srv_handle = {
+        let srv = server.clone();
+        tokio::spawn(async move {
+            srv.serve_connection(IpcConnection {
+                stream: Box::new(srv_io),
+                peer: peer(4201),
+            })
+            .await;
+        })
+    };
+    let (r, mut w) = tokio::io::split(client_io);
+    let mut br = BufReader::new(r);
+    let h = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "daemon.hello",
+        "params": hello(ClientKind::McpShim, false, &cookie_hex, None)
+    });
+    w.write_all(format!("{h}\n").as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+    let mut line = String::new();
+    br.read_line(&mut line).await.unwrap();
+    assert!(line.contains("\"result\""), "hello ok: {line}");
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "mcp.inbox",
+        "params": {}
+    });
+    w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+    drop(br);
+    drop(w);
+    let _ = tokio::time::timeout(Duration::from_secs(3), srv_handle).await;
+
+    assert!(
+        eventually(2_000, || alice.engine.confined_turn(&ep).is_none()).await,
+        "broken pipe during mcp.inbox must roll back ConfinedTurn"
+    );
+
+    // 2. Force broken pipe on `mcp.wait` write as well.
+    let (client_io2, srv_io2) = tokio::io::duplex(64);
+    let srv_handle2 = {
+        let srv = server.clone();
+        tokio::spawn(async move {
+            srv.serve_connection(IpcConnection {
+                stream: Box::new(srv_io2),
+                peer: peer(4202),
+            })
+            .await;
+        })
+    };
+    let (r2, mut w2) = tokio::io::split(client_io2);
+    let mut br2 = BufReader::new(r2);
+    let h2 = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "daemon.hello",
+        "params": hello(ClientKind::McpShim, false, &cookie_hex, None)
+    });
+    w2.write_all(format!("{h2}\n").as_bytes()).await.unwrap();
+    w2.flush().await.unwrap();
+    let mut line2 = String::new();
+    br2.read_line(&mut line2).await.unwrap();
+    let wait_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "mcp.wait",
+        "params": {"timeout_s": 1}
+    });
+    w2.write_all(format!("{wait_req}\n").as_bytes())
+        .await
+        .unwrap();
+    w2.flush().await.unwrap();
+    drop(br2);
+    drop(w2);
+    let _ = tokio::time::timeout(Duration::from_secs(3), srv_handle2).await;
+
+    assert!(
+        eventually(2_000, || alice.engine.confined_turn(&ep).is_none()).await,
+        "broken pipe during mcp.wait must roll back ConfinedTurn"
+    );
+    let markers_after_rollback = std::fs::read_dir(&marker_dir)
+        .map(|it| it.count())
+        .unwrap_or(0);
+    assert_eq!(
+        markers_after_rollback, 0,
+        "confine marker file must be removed after IPC write failure rollback"
+    );
+
+    // 3. A healthy reconnected McpShim still receives the live item!
+    let mut good = connect(&server, peer(4203));
+    assert!(
+        good.call(
+            "daemon.hello",
+            hello(ClientKind::McpShim, false, &cookie_hex, None)
+        )
+        .await
+        .unwrap()
+        .error
+        .is_none()
+    );
+    let res = good
+        .call("mcp.inbox", json!({}))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let items = res["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["ticket"].as_str(), Some(ask_res.ticket.as_str()));
+    assert!(
+        alice.engine.confined_turn(&ep).is_some(),
+        "healthy mcp.inbox write preserves ConfinedTurn"
+    );
+}
+
+#[tokio::test]
+async fn t20_ipc_inline_ask_disconnect_preserves_reply_for_inbox() {
+    let world = World::new();
+    let alice = world.node("Alice").await;
+    let bob = world.node("Bob").await;
+    for pid in [4301, 4302] {
+        bob.endpoints
+            .pid_bindings
+            .lock()
+            .unwrap()
+            .insert(Pid(pid), bob.endpoint.clone());
+    }
+    let share = share_between(&alice, &bob, None).await;
+    world.net.set_offline(&alice.addr, true);
+
+    let cookie = IpcCookie::from_bytes([0x20; 32]);
+    let cookie_hex = cookie.to_hex().to_string();
+    let server = IpcServer::new(bob.engine.clone(), cookie);
+    let (client_io, srv_io) = tokio::io::duplex(4 << 20);
+    let srv_handle = {
+        let srv = server.clone();
+        tokio::spawn(async move {
+            srv.serve_connection(IpcConnection {
+                stream: Box::new(srv_io),
+                peer: peer(4301),
+            })
+            .await;
+        })
+    };
+    let (r, mut w) = tokio::io::split(client_io);
+    let mut br = BufReader::new(r);
+    let h = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "daemon.hello",
+        "params": hello(ClientKind::McpShim, false, &cookie_hex, None)
+    });
+    w.write_all(format!("{h}\n").as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+    let mut line = String::new();
+    br.read_line(&mut line).await.unwrap();
+
+    let ask_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "mcp.ask",
+        "params": {
+            "peer": share.title,
+            "text": "Will my reply survive a disconnect?",
+            "wait_s": 5
+        }
+    });
+    w.write_all(format!("{ask_req}\n").as_bytes())
+        .await
+        .unwrap();
+    w.flush().await.unwrap();
+    assert!(eventually(2_000, || !bob.link.sent.lock().unwrap().is_empty()).await);
+    // Drop client socket BEFORE Alice replies, then bring Alice online.
+    drop(br);
+    drop(w);
+    world.net.set_offline(&alice.addr, false);
+    let _ = bob.engine.retry_outbox().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), srv_handle).await;
+
+    assert!(eventually(3_000, || alice.m1.calls() >= 1).await);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Reconnect a fresh McpShim and verify the reply is still unread in Bob's inbox!
+    let mut good = connect(&server, peer(4302));
+    assert!(
+        good.call(
+            "daemon.hello",
+            hello(ClientKind::McpShim, false, &cookie_hex, None)
+        )
+        .await
+        .unwrap()
+        .error
+        .is_none()
+    );
+    let inbox_res = good
+        .call("mcp.inbox", json!({}))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let items = inbox_res["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        1,
+        "reply from disconnected inline mcp.ask must remain unread in inbox: {items:?}"
+    );
+
+    // Conversely, a healthy inline `mcp.ask(wait_s: 5)` consumes the reply upon WriteJsonOutcome::Ok.
+    let ok_ask = good
+        .call(
+            "mcp.ask",
+            json!({
+                "peer": share.title,
+                "text": "Healthy inline ask",
+                "wait_s": 5
+            }),
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(ok_ask["state"], json!("completed"));
+    let inbox_after = good
+        .call("mcp.inbox", json!({}))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert!(
+        inbox_after["items"].as_array().unwrap().is_empty(),
+        "healthy inline mcp.ask must consume its reply after WriteJsonOutcome::Ok"
+    );
+}

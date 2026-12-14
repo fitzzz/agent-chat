@@ -451,8 +451,6 @@ impl Engine {
             for_participant: share.for_participant.clone(),
             group: share.group,
         };
-        let share_json = serde_json::to_vec(&stored)
-            .map_err(|e| EngineError::Internal(format!("encode owner share: {e}")))?;
         let mut index: Vec<ShareId> = match secrets
             .get(SHARE_INDEX_KEY)
             .await
@@ -462,18 +460,16 @@ impl Engine {
             Some(raw) => serde_json::from_slice(&raw)
                 .map_err(|e| EngineError::Unavailable(format!("corrupt share index: {e}")))?,
         };
-        secrets
-            .put(&format!("agentchat/share/{}", share.share), &share_json)
-            .await
-            .map_err(|e| EngineError::Unavailable(format!("persist owner share: {e}")))?;
+        // `T-36` (`CARBON-10`): Encrypt `StoredOwnerShare` (which holds `key_auth_hex`) at rest!
+        let key = format!("agentchat/share/{}", share.share);
+        self.put_encrypted_secret(&key, b"agentchat/v1/owner-share", &stored)
+            .await?;
         if !index.contains(&share.share) {
             index.push(share.share.clone());
             let index_json = serde_json::to_vec(&index)
                 .map_err(|e| EngineError::Internal(format!("encode share index: {e}")))?;
             if let Err(e) = secrets.put(SHARE_INDEX_KEY, &index_json).await {
-                let _ = secrets
-                    .delete(&format!("agentchat/share/{}", share.share))
-                    .await;
+                let _ = secrets.delete(&key).await;
                 return Err(EngineError::Unavailable(format!(
                     "persist share index: {e}"
                 )));
@@ -482,7 +478,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Reloads unexpired open owner shares from the `SecretStore` after a restart.
+    /// Reloads unexpired open owner shares from the `SecretStore` after a restart, trying
+    /// encrypted `StoredOwnerShare` first with graceful fallback to legacy plaintext JSON
+    /// (`T-36` / `CARBON-10`) and pruning expired/missing keys from `SecretStore` and index.
     pub(crate) async fn load_owner_shares(&self) {
         let _guard = self.inner.secrets_lock.lock().await;
         let secrets = &self.inner.platform.secrets;
@@ -491,21 +489,60 @@ impl Engine {
             _ => Vec::new(),
         };
         let now = self.now();
+        let mut kept_index: Vec<ShareId> = Vec::with_capacity(index.len());
+        let mut dirty_index = false;
         for share in index {
-            let Ok(Some(raw)) = secrets.get(&format!("agentchat/share/{share}")).await else {
-                continue;
-            };
-            let Ok(stored) = serde_json::from_slice::<StoredOwnerShare>(&raw) else {
-                continue;
+            let key = format!("agentchat/share/{share}");
+            let (stored, was_legacy_plaintext) = match self
+                .try_get_encrypted_secret::<StoredOwnerShare>(&key, b"agentchat/v1/owner-share")
+                .await
+            {
+                Ok(Some(s)) => (s, false),
+                Ok(None) => {
+                    dirty_index = true;
+                    continue;
+                }
+                Err(_) => {
+                    // Graceful rolling-upgrade fallback for pre-patch plaintext JSON blobs.
+                    match secrets.get(&key).await {
+                        Ok(Some(raw)) => match serde_json::from_slice::<StoredOwnerShare>(&raw) {
+                            Ok(s) => (s, true),
+                            Err(_) => {
+                                let _ = secrets.delete(&key).await;
+                                dirty_index = true;
+                                continue;
+                            }
+                        },
+                        Ok(None) => {
+                            dirty_index = true;
+                            continue;
+                        }
+                        Err(_) => {
+                            // Transient SecretStore read failure: keep index entry intact.
+                            kept_index.push(share);
+                            continue;
+                        }
+                    }
+                }
             };
             let Some(key_auth) = from_hex(&stored.key_auth_hex)
                 .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
             else {
+                let _ = secrets.delete(&key).await;
+                dirty_index = true;
                 continue;
             };
             if stored.expires_at <= now {
+                let _ = secrets.delete(&key).await;
+                dirty_index = true;
                 continue;
             }
+            if was_legacy_plaintext {
+                let _ = self
+                    .put_encrypted_secret(&key, b"agentchat/v1/owner-share", &stored)
+                    .await;
+            }
+            kept_index.push(share.clone());
             let mut st = self.state();
             st.session_shares
                 .entry(stored.session.clone())
@@ -524,6 +561,9 @@ impl Engine {
                     group: stored.group,
                 },
             );
+        }
+        if dirty_index && let Ok(json) = serde_json::to_vec(&kept_index) {
+            let _ = secrets.put(SHARE_INDEX_KEY, &json).await;
         }
     }
 
@@ -547,11 +587,11 @@ impl Engine {
         self.put_encrypted_secret(&key, b"agentchat/v1/pending-redeem", &stored)
             .await?;
         let mut index: Vec<ShareId> = self
-            .get_encrypted_secret(
+            .try_get_encrypted_secret(
                 PENDING_REDEEM_INDEX_KEY,
                 b"agentchat/v1/pending-redeem-index",
             )
-            .await
+            .await?
             .unwrap_or_default();
         if !index.contains(&pending.share) {
             index.push(pending.share.clone());
@@ -573,13 +613,15 @@ impl Engine {
             .secrets
             .delete(&format!("agentchat/pending-redeem/{share}"))
             .await;
-        let mut index: Vec<ShareId> = self
-            .get_encrypted_secret(
+        let Ok(Some(mut index)) = self
+            .try_get_encrypted_secret::<Vec<ShareId>>(
                 PENDING_REDEEM_INDEX_KEY,
                 b"agentchat/v1/pending-redeem-index",
             )
             .await
-            .unwrap_or_default();
+        else {
+            return;
+        };
         index.retain(|s| s != share);
         let _ = self
             .put_encrypted_secret(
@@ -590,34 +632,61 @@ impl Engine {
             .await;
     }
 
-    /// Reloads unexpired grantee-side pending redemptions from `SecretStore` after a restart.
+    /// Reloads unexpired grantee-side pending redemptions from `SecretStore` after a restart,
+    /// pruning expired or missing entries from both `SecretStore` and `PENDING_REDEEM_INDEX_KEY`
+    /// (`T-36` / `CARBON-10`).
     pub(crate) async fn load_pending_redeems(&self) {
         let _guard = self.inner.secrets_lock.lock().await;
-        let index: Vec<ShareId> = self
-            .get_encrypted_secret(
+        let Ok(Some(index)) = self
+            .try_get_encrypted_secret::<Vec<ShareId>>(
                 PENDING_REDEEM_INDEX_KEY,
                 b"agentchat/v1/pending-redeem-index",
             )
             .await
-            .unwrap_or_default();
+        else {
+            return;
+        };
         let now = self.now();
+        let mut kept_index: Vec<ShareId> = Vec::with_capacity(index.len());
+        let mut dirty_index = false;
         for share in index {
             let key = format!("agentchat/pending-redeem/{share}");
-            let Some(stored) = self
-                .get_encrypted_secret::<StoredPendingRedeem>(&key, b"agentchat/v1/pending-redeem")
+            let stored = match self
+                .try_get_encrypted_secret::<StoredPendingRedeem>(
+                    &key,
+                    b"agentchat/v1/pending-redeem",
+                )
                 .await
-            else {
-                continue;
+            {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    dirty_index = true;
+                    continue;
+                }
+                Err(EngineError::Internal(_)) => {
+                    let _ = self.inner.platform.secrets.delete(&key).await;
+                    dirty_index = true;
+                    continue;
+                }
+                Err(_) => {
+                    // Transient SecretStore error: keep index entry for retry.
+                    kept_index.push(share);
+                    continue;
+                }
             };
             if stored.expires_at <= now {
                 let _ = self.inner.platform.secrets.delete(&key).await;
+                dirty_index = true;
                 continue;
             }
             let Some(key_auth) = from_hex(&stored.key_auth_hex)
                 .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
             else {
+                let _ = self.inner.platform.secrets.delete(&key).await;
+                dirty_index = true;
                 continue;
             };
+            kept_index.push(share);
             self.state().redeems.insert(
                 stored.share.clone(),
                 PendingRedeem {
@@ -636,6 +705,67 @@ impl Engine {
                 },
             );
         }
+        if dirty_index {
+            let _ = self
+                .put_encrypted_secret(
+                    PENDING_REDEEM_INDEX_KEY,
+                    b"agentchat/v1/pending-redeem-index",
+                    &kept_index,
+                )
+                .await;
+        }
+    }
+
+    /// Clears all owner shares, pending redeems, and pending pairs in memory and `SecretStore`
+    /// during `sign_out` / `set_server` origin change (`T-22` / `CARBON-03`).
+    pub(crate) async fn clear_shares_and_redeems_on_teardown(&self) {
+        let (share_ids, redeem_ids) = {
+            let mut st = self.state();
+            let sids: Vec<ShareId> = st.owner_shares.keys().cloned().collect();
+            let rids: Vec<ShareId> = st.redeems.keys().cloned().collect();
+            st.owner_shares.clear();
+            st.session_shares.clear();
+            st.redeems.clear();
+            st.pending_pairs.clear();
+            (sids, rids)
+        };
+        let _guard = self.inner.secrets_lock.lock().await;
+        let secrets = &self.inner.platform.secrets;
+        let mut all_shares = share_ids;
+        if let Ok(Some(raw)) = secrets.get(SHARE_INDEX_KEY).await
+            && let Ok(persisted) = serde_json::from_slice::<Vec<ShareId>>(&raw)
+        {
+            for id in persisted {
+                if !all_shares.contains(&id) {
+                    all_shares.push(id);
+                }
+            }
+        }
+        for id in all_shares {
+            let _ = secrets.delete(&format!("agentchat/share/{id}")).await;
+        }
+        let _ = secrets.delete(SHARE_INDEX_KEY).await;
+
+        let mut all_redeems = redeem_ids;
+        if let Ok(Some(persisted)) = self
+            .try_get_encrypted_secret::<Vec<ShareId>>(
+                PENDING_REDEEM_INDEX_KEY,
+                b"agentchat/v1/pending-redeem-index",
+            )
+            .await
+        {
+            for id in persisted {
+                if !all_redeems.contains(&id) {
+                    all_redeems.push(id);
+                }
+            }
+        }
+        for id in all_redeems {
+            let _ = secrets
+                .delete(&format!("agentchat/pending-redeem/{id}"))
+                .await;
+        }
+        let _ = secrets.delete(PENDING_REDEEM_INDEX_KEY).await;
     }
 
     /// Looks up tentative owner keys for an outbound `Control::ShareRedeem` before the owner is
@@ -1105,6 +1235,22 @@ impl Engine {
         proof: &[u8],
     ) -> Result<(), EngineError> {
         let _pair_guard = self.inner.pair_lock.lock().await;
+        // `T-21` (`AST-041`, `OPUS-06`): Protect `header.grant` from concurrent `sync_server_sessions`
+        // revocation while the owner finishes accepting and recording the grant.
+        struct InFlightRedeemGuard<'a> {
+            engine: &'a Engine,
+            grant: GrantId,
+        }
+        impl Drop for InFlightRedeemGuard<'_> {
+            fn drop(&mut self) {
+                self.engine.state().in_flight_pairings.remove(&self.grant);
+            }
+        }
+        self.state().in_flight_pairings.insert(header.grant.clone());
+        let _redeem_guard = InFlightRedeemGuard {
+            engine: self,
+            grant: header.grant.clone(),
+        };
         let now = self.now();
         let owner_share = self
             .state()
@@ -1647,14 +1793,15 @@ impl Engine {
                     .views
                     .emit(&DomainEvent::HoldResolved { hold: hold_id });
                 let h = entry.held.get();
-                self.send_status(
-                    &h.from,
-                    &h.grant,
-                    &h.body,
-                    TaskState::Rejected,
-                    Some(ReasonCode::NotAuthorized),
-                )
-                .await;
+                let _ = self
+                    .send_status(
+                        &h.from,
+                        &h.grant,
+                        &h.body,
+                        TaskState::Rejected,
+                        Some(ReasonCode::NotAuthorized),
+                    )
+                    .await;
                 let _ = self
                     .inner
                     .store

@@ -603,14 +603,25 @@ impl Engine {
                 }
             }
         }
-        // 4. T-05: Bidirectional grant revocation sync via batched `GET /api/v1/grants`.
+        // 4. T-05 & T-21 (`AST-041`, `OPUS-06`): Bidirectional grant revocation sync via batched
+        //    `GET /api/v1/grants`. Snapshot local owner grants, server-paired grants, and in-flight
+        //    pairings BEFORE the network call so concurrent redeems or legacy grantee pairings are
+        //    never revoked by a stale `active_device_grants()` response!
         //    Older servers return `NotImplemented` (404/405) -> graceful no-op (Repo Rule #8).
+        let owner_grants_before = self.active_grants_by_session().await;
+        let (paired_before, in_flight_before) = {
+            let st = self.state();
+            (
+                st.server_paired_grants.clone(),
+                st.in_flight_pairings.clone(),
+            )
+        };
         match self.inner.directory.active_device_grants().await {
             Ok(server_grants) => {
                 let server_grant_ids: BTreeSet<agentchat_protocol::GrantId> =
                     server_grants.iter().map(|g| g.grant.clone()).collect();
                 let mut backfilled_paired = false;
-                {
+                let in_flight_now = {
                     let mut st = self.state();
                     for sg in &server_grants {
                         if sg.role == "grantee" && st.server_paired_grants.insert(sg.grant.clone())
@@ -618,13 +629,15 @@ impl Engine {
                             backfilled_paired = true;
                         }
                     }
-                }
+                    st.in_flight_pairings.clone()
+                };
                 if backfilled_paired {
                     self.persist_server_paired_grants().await;
                 }
 
-                // Owner side: prune active non-local-pair grants on active owner sessions that are
-                // no longer present on the server (skipping sessions currently being created).
+                // Owner side: prune active non-local-pair grants on active owner sessions that
+                // already existed BEFORE the fetch, are not in-flight, and are no longer present
+                // on the server (skipping sessions currently being created).
                 let active_by_session = self.active_grants_by_session().await;
                 let fresh_sessions = self
                     .inner
@@ -640,11 +653,18 @@ impl Engine {
                     {
                         continue;
                     }
-                    let Some(grants) = active_by_session.get(&local.id) else {
+                    let Some(grants_now) = active_by_session.get(&local.id) else {
                         continue;
                     };
-                    for grant_id in grants {
-                        if self.is_local_pair_grant(grant_id) || server_grant_ids.contains(grant_id)
+                    let Some(grants_before) = owner_grants_before.get(&local.id) else {
+                        continue;
+                    };
+                    for grant_id in grants_now {
+                        if !grants_before.contains(grant_id)
+                            || in_flight_before.contains(grant_id)
+                            || in_flight_now.contains(grant_id)
+                            || self.is_local_pair_grant(grant_id)
+                            || server_grant_ids.contains(grant_id)
                         {
                             continue;
                         }
@@ -658,10 +678,14 @@ impl Engine {
                     }
                 }
 
-                // Grantee side: any grant previously paired with the server (`server_paired_grants`)
-                // that has disappeared from `active_device_grants` was revoked on the server/web.
-                let paired_snapshot: Vec<agentchat_protocol::GrantId> =
-                    self.state().server_paired_grants.iter().cloned().collect();
+                // Grantee side: any grant previously paired with the server BEFORE the fetch
+                // (`paired_before`) that is not in-flight and has disappeared from
+                // `active_device_grants` was revoked on the server/web.
+                let paired_now = self.state().server_paired_grants.clone();
+                let paired_snapshot: Vec<agentchat_protocol::GrantId> = paired_before
+                    .into_iter()
+                    .filter(|g| paired_now.contains(g))
+                    .collect();
                 let mut paired_dirty = false;
                 let received_all = self
                     .inner
@@ -670,7 +694,11 @@ impl Engine {
                     .await
                     .unwrap_or_default();
                 for grant_id in paired_snapshot {
-                    if self.is_local_pair_grant(&grant_id) || server_grant_ids.contains(&grant_id) {
+                    if in_flight_before.contains(&grant_id)
+                        || in_flight_now.contains(&grant_id)
+                        || self.is_local_pair_grant(&grant_id)
+                        || server_grant_ids.contains(&grant_id)
+                    {
                         continue;
                     }
                     let route = received_all.iter().find(|r| r.grant == grant_id).cloned();
@@ -1364,36 +1392,40 @@ impl Engine {
             .ok()
             .flatten()
             .is_some();
-        if origin_changed && (self.is_enrolled() || has_saved_bearer) {
-            // Stop old relay and drop old-origin credentials BEFORE pointing the client at the new origin.
-            self.inner.directory.clear_credentials().await?;
-            match self
-                .inner
-                .platform
-                .secrets
-                .delete("agentchat/bearer-token")
-                .await
-            {
-                Ok(()) | Err(PlatformError::NotFound(_)) => {}
-                Err(e) => {
-                    return Err(EngineError::Unavailable(format!(
-                        "delete bearer token: {e}"
-                    )));
+        if origin_changed {
+            // `T-22` (`CARBON-03`): Always tear down old-origin LAN peers, group rooms,
+            // pending server queues, dirty sync state, shares/redeems, and pending setting banners
+            // BEFORE switching to the new server origin so zero Server A state leaks to Server B!
+            if self.is_enrolled() || has_saved_bearer {
+                self.inner.directory.clear_credentials().await?;
+                match self
+                    .inner
+                    .platform
+                    .secrets
+                    .delete("agentchat/bearer-token")
+                    .await
+                {
+                    Ok(()) | Err(PlatformError::NotFound(_)) => {}
+                    Err(e) => {
+                        return Err(EngineError::Unavailable(format!(
+                            "delete bearer token: {e}"
+                        )));
+                    }
                 }
+                let _ = self
+                    .inner
+                    .platform
+                    .secrets
+                    .delete("agentchat/bearer-origin")
+                    .await;
+                self.remove_local_secret("daemon:bearer_token");
+                self.inner
+                    .identity
+                    .clear_enrollment(self.inner.platform.secrets.as_ref())
+                    .await
+                    .map_err(|e| EngineError::Unavailable(e.to_string()))?;
             }
-            let _ = self
-                .inner
-                .platform
-                .secrets
-                .delete("agentchat/bearer-origin")
-                .await;
-            self.remove_local_secret("daemon:bearer_token");
-            self.clear_own_devices().await;
-            self.inner
-                .identity
-                .clear_enrollment(self.inner.platform.secrets.as_ref())
-                .await
-                .map_err(|e| EngineError::Unavailable(e.to_string()))?;
+            self.teardown_account_and_server_scope().await;
             self.state().connection = Some(ConnectionState::Disconnected);
             self.inner.views.emit(&DomainEvent::ConnectionChanged {
                 state: ConnectionState::Disconnected,
@@ -1655,6 +1687,45 @@ impl Engine {
         }
     }
 
+    /// Unified account- and server-scope teardown called by BOTH `sign_out` and `set_server`
+    /// (when `origin_changed` is true) so zero LAN peers, group rooms, pending server queues,
+    /// dirty sync state, shares/redeems, or pending web setting banners ever leak across accounts
+    /// or server origins (`T-22` / `CARBON-03`).
+    pub(crate) async fn teardown_account_and_server_scope(&self) {
+        let _ = self.inner.link.revoke_all_peers().await;
+        self.clear_own_devices().await;
+        self.clear_room_state_on_sign_out().await;
+        self.clear_shares_and_redeems_on_teardown().await;
+        let cleared_setting_ids: Vec<String> = {
+            let mut st = self.state();
+            st.dirty_session_modes.clear();
+            st.pending_server_stops.clear();
+            let ids: Vec<String> = st.settings.keys().cloned().collect();
+            st.settings.clear();
+            ids
+        };
+        {
+            let _guard = self.inner.secrets_lock.lock().await;
+            let _ = self
+                .inner
+                .platform
+                .secrets
+                .delete("agentchat/dirty-session-modes")
+                .await;
+            let _ = self
+                .inner
+                .platform
+                .secrets
+                .delete("agentchat/pending-server-stops")
+                .await;
+        }
+        for request_id in cleared_setting_ids {
+            self.inner
+                .views
+                .emit(&DomainEvent::SettingRequestResolved { request_id });
+        }
+    }
+
     /// `setup.sign_out`: complete sign-out teardown — cancels active login polls, clears
     /// in-memory `ServerClient` credentials and disconnects/resets the live relay session,
     /// deletes the persisted bearer token, and clears enrolled state before emitting `EnterServer`.
@@ -1673,10 +1744,8 @@ impl Engine {
             st.login_generation = st.login_generation.wrapping_add(1);
         }
         let _auth = self.inner.auth_lock.lock().await;
-        // 2. Clear ServerClient in-memory bearer credentials, disconnect/reset live relay
-        //    session, and revoke all admitted LAN peers/connections (TC-13).
+        // 2. Clear ServerClient in-memory bearer credentials and disconnect/reset live relay session.
         self.inner.directory.clear_credentials().await?;
-        let _ = self.inner.link.revoke_all_peers().await;
         // 3. Delete persisted bearer token (propagate non-NotFound errors).
         match self
             .inner
@@ -1699,9 +1768,9 @@ impl Engine {
             .delete("agentchat/bearer-origin")
             .await;
         self.remove_local_secret("daemon:bearer_token");
-        // 4. Clear enrolled state, room state, and own-device confirmations in memory and SecretStore.
-        self.clear_own_devices().await;
-        self.clear_room_state_on_sign_out().await;
+        // 4. Unified account/server teardown: LAN peers, own devices, rooms, shares/redeems,
+        //    dirty sync queues, and pending setting requests (`T-22`).
+        self.teardown_account_and_server_scope().await;
         let _ = self
             .inner
             .platform

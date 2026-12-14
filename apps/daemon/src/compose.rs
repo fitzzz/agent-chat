@@ -468,6 +468,36 @@ pub struct ComposedDaemon {
     _instance_lock: std::fs::File,
 }
 
+fn open_daemon_store(
+    db_path: &Path,
+    store_key: [u8; 32],
+    audit_key: [u8; 32],
+) -> Result<SqliteStore, String> {
+    platform_select::create_private_file_if_missing(db_path)
+        .map_err(|e| format!("create {}: {e}", db_path.display()))?;
+    if let Some(preserved) = SqliteStore::restore_pre_migration_snapshot_if_newer(
+        db_path,
+        agentchat_store::SCHEMA_VERSION,
+    )
+    .map_err(|e| format!("restore pre-migration store snapshot: {e}"))?
+    {
+        tracing::warn!(
+            preserved = %preserved.display(),
+            "restored pre-migration SQLite snapshot after downgrade to older schema version"
+        );
+    }
+    let store = SqliteStore::open_for_release(
+        db_path,
+        store_key,
+        audit_key,
+        agentchat_brand::RELEASE_VERSION,
+    )
+    .map_err(|e| format!("open store: {e}"))?;
+    platform_select::restrict_private_file(db_path)
+        .map_err(|e| format!("restrict {}: {e}", db_path.display()))?;
+    Ok(store)
+}
+
 /// Builds every daemon part from the selected platform, loading saved server URL, bearer token,
 /// enrolled device id, jailed repo opener, DLP secrets, model runtime, and LAN allowlist.
 ///
@@ -496,26 +526,7 @@ pub async fn compose(
     .await?;
     let audit_key = agentchat_crypto::DeviceSecret::from_bytes(device_secret).derive_audit_key();
     let db_path = data_dir.join(DB_FILE);
-    platform_select::create_private_file_if_missing(&db_path)
-        .map_err(|e| format!("create {}: {e}", db_path.display()))?;
-    if let Ok(Some(preserved)) = SqliteStore::restore_pre_migration_snapshot_if_newer(
-        &db_path,
-        agentchat_store::SCHEMA_VERSION,
-    ) {
-        tracing::warn!(
-            preserved = %preserved.display(),
-            "restored pre-migration SQLite snapshot after downgrade to older schema version"
-        );
-    }
-    let store = SqliteStore::open_for_release(
-        &db_path,
-        store_key,
-        *audit_key,
-        agentchat_brand::RELEASE_VERSION,
-    )
-    .map_err(|e| format!("open store: {e}"))?;
-    platform_select::restrict_private_file(&db_path)
-        .map_err(|e| format!("restrict {}: {e}", db_path.display()))?;
+    let store = open_daemon_store(&db_path, store_key, *audit_key)?;
     restrict_pre_migration_snapshot_files(&data_dir);
 
     // Load saved server URL, enrolled DeviceId, and bearer token from SecretStore.
@@ -858,6 +869,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn t11_open_daemon_store_aborts_on_restore_error_instead_of_opening_empty_db() {
+        let dir =
+            std::env::temp_dir().join(format!("agentchatd-restore-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join(DB_FILE);
+        // Create a valid DB first, then write corrupt `store.snapshot.json` metadata.
+        {
+            let _ = SqliteStore::open(&db_path, [7u8; 32]).unwrap();
+        }
+        let orig_bytes = std::fs::read(&db_path).unwrap();
+        std::fs::write(dir.join("store.snapshot.json"), b"{not-valid-json").unwrap();
+
+        let err = match open_daemon_store(&db_path, [7u8; 32], [8u8; 32]) {
+            Ok(_) => panic!("corrupt snapshot metadata must abort daemon startup"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("restore pre-migration store snapshot"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&db_path).unwrap(),
+            orig_bytes,
+            "original DB must remain untouched on restore error"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Live-on-metal standalone Codex verification driven by an external isolated PTY harness
     /// (`AGENTCHAT_LIVE_CODEX_CWD`, `AGENTCHAT_LIVE_CODEX_EXPECT=delivered|queued|refused`).
     /// Exercises the REAL production `DaemonPlatform`, `SqliteStore`, `ConnectorHost`,
@@ -1018,6 +1059,7 @@ mod tests {
                 intent: Intent::Ask,
                 created_at: now,
                 room: Default::default(),
+                reply_from: None,
             },
         );
         let pt = serde_json::to_vec(&outbound).unwrap();

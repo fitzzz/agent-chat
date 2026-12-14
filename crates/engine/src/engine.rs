@@ -349,6 +349,9 @@ pub struct InboxEntry {
     /// this capability (AUTO-LIVE-001 "lease at content release").
     #[serde(default)]
     pub live_capability: Option<agentchat_policy::confine::ConfineCapability>,
+    /// `true` iff the local owner explicitly approved this request via `approve_live` (`T-04`).
+    #[serde(default)]
+    pub owner_approved: bool,
     /// Set for daemon-authored session-closed notices (carries the sanitized session title so
     /// `DoorbellKind::SessionClosed` renders accurately on catchup and hooks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -477,6 +480,10 @@ pub struct OutboxMeta {
     pub expires_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskId>,
+    /// `true` iff this outbox envelope carries a `BodyKind::Control(_)` payload (`T-02`).
+    /// Pre-patch persisted records default to `false` (fail-closed on grant revocation).
+    #[serde(default)]
+    pub is_control: bool,
 }
 
 /// Durable inbound ticket metadata for unread queued auto-live and owner-approved live requests
@@ -509,6 +516,9 @@ pub struct StoredOutboundTicket {
     pub endpoint: Option<EndpointId>,
     pub intent: Intent,
     pub created_at: Timestamp,
+    /// Persisted display label of the answering member (preserves guest reply attribution across restart, `T-24`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_from: Option<String>,
     #[serde(flatten, default)]
     pub room: crate::room::RoomTicketMeta,
 }
@@ -689,6 +699,12 @@ pub struct State {
     /// Per-speaker directed room auto-turn counters for G9 (`T-09`).
     pub room_directed_auto_turns: BTreeMap<(GrantId, ThreadId, ParticipantId), u32>,
     pub room_directed_auto_turns_order: VecDeque<(GrantId, ThreadId, ParticipantId)>,
+    /// Grants currently mid-pairing/redemption so `sync_server_sessions` never revokes them (`T-21`).
+    pub in_flight_pairings: BTreeSet<GrantId>,
+    /// Already-fanned-out member grants keyed by source `EnvelopeId` for crash/persist-failure retry dedup (`T-23`).
+    pub fanout_sent_by_envelope: BTreeMap<EnvelopeId, BTreeSet<GrantId>>,
+    /// Per-grant alternating-epoch `RoomState` notice rate limiter (`(window_start, count)`, `T-35`).
+    pub room_state_epoch_rate: BTreeMap<GrantId, (Timestamp, u32)>,
 }
 
 /// Shared engine internals (all ports are injected; zero concrete adapters, Law L4).
@@ -712,6 +728,9 @@ pub struct Inner {
     pub pair_lock: AsyncMutex<()>,
     pub auth_lock: AsyncMutex<()>,
     pub session_create_lock: AsyncMutex<()>,
+    /// Per-room async send lock serializing member `next_seq_by_member` allocation through durable
+    /// `send_body` outbox reservation (`T-23` / `AST-003`).
+    pub room_send_locks: Mutex<BTreeMap<SharedSessionId, Arc<AsyncMutex<()>>>>,
     pub views: ViewHost,
     pub answer_slots: Arc<Semaphore>,
     pub progress: Notify,
@@ -808,6 +827,7 @@ impl Engine {
                 pair_lock: AsyncMutex::new(()),
                 auth_lock: AsyncMutex::new(()),
                 session_create_lock: AsyncMutex::new(()),
+                room_send_locks: Mutex::new(BTreeMap::new()),
                 views,
                 answer_slots: Arc::new(Semaphore::new(slots)),
                 progress: Notify::new(),
@@ -1243,6 +1263,7 @@ impl Engine {
             last_ring_floor: false,
             peer: None,
             live_capability: None,
+            owner_approved: false,
             session_closed_title: None,
             origin_evidence: None,
             peer_route_grant: None,
@@ -2006,41 +2027,54 @@ impl Engine {
             .map_err(|e| EngineError::Unavailable(format!("secret store put {key}: {e}")))
     }
 
+    /// Fallible encrypted secret read returning `Ok(None)` ONLY when the key is absent, and
+    /// propagating transient `SecretStore` / AEAD / decode failures as `Err` so read-modify-write
+    /// callers never overwrite durable indexes with empty lists (`T-25` / `AST-051`).
+    pub(crate) async fn try_get_encrypted_secret<T: for<'de> Deserialize<'de>>(
+        &self,
+        key: &str,
+        aad: &[u8],
+    ) -> Result<Option<T>, EngineError> {
+        let raw = match self.inner.platform.secrets.get(key).await {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Ok(None),
+            Err(agentchat_platform_api::PlatformError::NotFound(_)) => return Ok(None),
+            Err(err) => {
+                return Err(EngineError::Unavailable(format!(
+                    "secret store get {key}: {err}"
+                )));
+            }
+        };
+        if raw.len() <= 24 {
+            return Err(EngineError::Internal(format!(
+                "encrypted recovery blob {key} is truncated ({} bytes)",
+                raw.len()
+            )));
+        }
+        let nonce = <[u8; 24]>::try_from(&raw[..24]).map_err(|_| {
+            EngineError::Internal(format!("encrypted recovery blob {key} has invalid nonce"))
+        })?;
+        let pt = open_at_rest(&self.inner.identity.view_key, aad, &raw[24..], &nonce).map_err(
+            |err| {
+                EngineError::Internal(format!("encrypted recovery blob {key} AEAD failed: {err}"))
+            },
+        )?;
+        serde_json::from_slice(&pt).map(Some).map_err(|err| {
+            EngineError::Internal(format!(
+                "encrypted recovery blob {key} JSON decode failed: {err}"
+            ))
+        })
+    }
+
     pub(crate) async fn get_encrypted_secret<T: for<'de> Deserialize<'de>>(
         &self,
         key: &str,
         aad: &[u8],
     ) -> Option<T> {
-        let raw = match self.inner.platform.secrets.get(key).await {
-            Ok(Some(raw)) => raw,
-            Ok(None) => return None,
+        match self.try_get_encrypted_secret(key, aad).await {
+            Ok(val) => val,
             Err(err) => {
                 tracing::error!(target: "agentchat::recovery", key, %err, "secret store read failed during recovery");
-                self.state().degraded_recovery_keys.insert(key.to_string());
-                return None;
-            }
-        };
-        if raw.len() <= 24 {
-            tracing::error!(target: "agentchat::recovery", key, len = raw.len(), "encrypted recovery blob is truncated");
-            self.state().degraded_recovery_keys.insert(key.to_string());
-            return None;
-        }
-        let Ok(nonce) = <[u8; 24]>::try_from(&raw[..24]) else {
-            self.state().degraded_recovery_keys.insert(key.to_string());
-            return None;
-        };
-        let pt = match open_at_rest(&self.inner.identity.view_key, aad, &raw[24..], &nonce) {
-            Ok(pt) => pt,
-            Err(err) => {
-                tracing::error!(target: "agentchat::recovery", key, %err, "encrypted recovery blob failed AEAD verification");
-                self.state().degraded_recovery_keys.insert(key.to_string());
-                return None;
-            }
-        };
-        match serde_json::from_slice(&pt) {
-            Ok(val) => Some(val),
-            Err(err) => {
-                tracing::error!(target: "agentchat::recovery", key, %err, "encrypted recovery blob failed JSON decode");
                 self.state().degraded_recovery_keys.insert(key.to_string());
                 None
             }
@@ -2211,12 +2245,9 @@ impl Engine {
 
     pub(crate) async fn persist_outbox_meta(&self) {
         let _guard = self.inner.secrets_lock.lock().await;
-        let now = self.now();
-        let snapshot: BTreeMap<EnvelopeId, OutboxMeta> = {
-            let mut st = self.state();
-            st.outbox_meta.retain(|_, m| m.expires_at > now);
-            st.outbox_meta.clone()
-        };
+        // Keep expired entries intact until `retry_outbox` explicitly settles their outbound
+        // tickets via `fail_outbound_task` (`T-25` / `AST-025`).
+        let snapshot: BTreeMap<EnvelopeId, OutboxMeta> = self.state().outbox_meta.clone();
         let _ = self
             .put_encrypted_secret(
                 OUTBOX_META_SECRET_KEY,
@@ -2237,12 +2268,11 @@ impl Engine {
         else {
             return;
         };
-        let now = self.now();
+        // Retain even expired entries so startup `retry_outbox` settles any offline-expired tasks
+        // via `fail_outbound_task` after `load_outbound_tickets` hydrates them (`T-25` / `AST-025`).
         let mut st = self.state();
         for (id, meta) in loaded {
-            if meta.expires_at > now {
-                st.outbox_meta.insert(id, meta);
-            }
+            st.outbox_meta.insert(id, meta);
         }
     }
 
@@ -2320,7 +2350,7 @@ impl Engine {
                 reply_text,
                 provenance: None,
                 reply_source: PeerOrigin::Peer,
-                reply_from: None,
+                reply_from: rec.reply_from,
                 origin_evidence: None,
                 seq: 0,
                 created_at: rec.created_at,
@@ -2552,8 +2582,8 @@ impl Engine {
         for tk in st.room_relays.keys() {
             pinned.insert(tk.clone());
         }
-        // `T-03`: Expire orphaned open inbound `reply_optional` tickets older than `max_ttl_s`
-        // with no remaining inbox entry and clean up their `StoredInboundTicket` rows.
+        // `T-03` & `T-23`: Expire orphaned open inbound AND outbound `reply_optional` tickets
+        // older than `max_ttl_s` with no remaining inbox entry and clean up their stored rows.
         let optional_ttl_cutoff = now.saturating_sub_secs(u64::from(self.limits().max_ttl_s));
         let inbox_tickets: BTreeSet<TaskId> =
             st.inbox.iter().map(|e| e.item.ticket.clone()).collect();
@@ -2561,8 +2591,7 @@ impl Engine {
             .tickets
             .iter()
             .filter(|(tk, t)| {
-                t.direction == Direction::Inbound
-                    && t.room.reply_optional
+                t.room.reply_optional
                     && t.is_open()
                     && t.created_at < optional_ttl_cutoff
                     && !inbox_tickets.contains(*tk)
@@ -2576,6 +2605,7 @@ impl Engine {
                 t.reason = None;
             }
             st.inbound_tickets.remove(tk);
+            st.outbound_tickets.remove(tk);
             st.live_deliveries.remove(tk);
         }
         // First drop old terminal tickets past the retention threshold.
@@ -2674,6 +2704,7 @@ impl Engine {
                             room_session: entry.room_session.clone(),
                             room_host: entry.room_host.clone(),
                             room_author_label: None,
+                            room_to_label: entry.item.to.clone(),
                         },
                     });
                 }
@@ -2833,6 +2864,7 @@ impl Engine {
                         .room
                         .as_ref()
                         .map(|_| entry.item.from_display.clone()),
+                    room_to_label: entry.item.to.clone(),
                 },
             });
             kept_entries.push(entry);
@@ -2845,18 +2877,22 @@ impl Engine {
                         v.insert(ticket);
                     }
                     std::collections::btree_map::Entry::Occupied(mut o) => {
-                        if ticket.direction == Direction::Outbound
-                            && ticket.reply_text.is_some()
-                            && o.get().reply_text.is_none()
-                        {
+                        if ticket.direction == Direction::Outbound {
                             let existing = o.get_mut();
-                            existing.state = ticket.state;
-                            existing.reason = ticket.reason;
-                            existing.reply_text = ticket.reply_text;
-                            existing.reply_source = ticket.reply_source;
-                            existing.reply_from = ticket.reply_from;
-                            if existing.origin_evidence.is_none() {
-                                existing.origin_evidence = ticket.origin_evidence;
+                            if ticket.reply_text.is_some() && existing.reply_text.is_none() {
+                                existing.state = ticket.state;
+                                existing.reason = ticket.reason;
+                                existing.reply_text = ticket.reply_text;
+                                existing.reply_source = ticket.reply_source;
+                                if existing.origin_evidence.is_none() {
+                                    existing.origin_evidence = ticket.origin_evidence;
+                                }
+                            }
+                            // Merge `reply_from` and `reply_source` independently of `reply_text`
+                            // so restored outbound tickets preserve the answering group member (`T-24`).
+                            if existing.reply_from.is_none() && ticket.reply_from.is_some() {
+                                existing.reply_from = ticket.reply_from;
+                                existing.reply_source = ticket.reply_source;
                             }
                         }
                     }

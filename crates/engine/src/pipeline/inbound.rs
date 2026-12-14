@@ -152,21 +152,39 @@ impl Engine {
             }
         };
         if accepted == Accepted::Duplicate {
-            if let Some(tok) = ack_token.take() {
-                let _ = self.inner.link.ack(tok).await;
-            }
             let already_pending = self.state().pending_inbox_ids.contains(&header.id);
             if !already_pending {
-                self.clear_pending_inbox(&header.id).await;
-                let Ok(body) = serde_json::from_slice::<EnvelopeBody>(opened.body()) else {
-                    return InboundOutcome::Duplicate;
-                };
-                // G2: drop, but resend the receipt so the sender stops retrying.
-                if sender_pinned && needs_receipt(&body) {
-                    self.send_receipt(&header.from, &header.grant, &body, &header.id)
-                        .await;
+                // `T-25` (`AST-062`): Only resend a receipt for a Duplicate when SQLite confirms
+                // the envelope is NOT still pending (`processed_at IS NULL` -> `Ok(Some(false))`).
+                // `Ok(None)` occurs for stores without `inbox_is_processed` (default impl) or
+                // pruned historical rows still in `seen_envelopes`.
+                match self.inner.store.inbox_is_processed(&header.id).await {
+                    Ok(Some(true) | None) => {
+                        if let Some(tok) = ack_token.take() {
+                            let _ = self.inner.link.ack(tok).await;
+                        }
+                        self.clear_pending_inbox(&header.id).await;
+                        let Ok(body) = serde_json::from_slice::<EnvelopeBody>(opened.body()) else {
+                            return InboundOutcome::Duplicate;
+                        };
+                        // G2: drop, but resend the receipt so the sender stops retrying.
+                        if sender_pinned && needs_receipt(&body) {
+                            self.send_receipt(&header.from, &header.grant, &body, &header.id)
+                                .await;
+                        }
+                        return InboundOutcome::Duplicate;
+                    }
+                    Ok(Some(false)) => {
+                        // Previously accepted into SQLite `inbox` with `processed_at IS NULL`
+                        // (transient Retry) — fall through to re-process instead of acking!
+                    }
+                    Err(_) => {
+                        if let Some(tok) = ack_token.take() {
+                            let _ = self.inner.link.nack(tok).await;
+                        }
+                        return InboundOutcome::Retry;
+                    }
                 }
-                return InboundOutcome::Duplicate;
             }
         }
         self.state().pending_inbox_ids.insert(header.id.clone());
@@ -178,13 +196,15 @@ impl Engine {
         let outcome = self
             .process_accepted_envelope(opened, sender_pinned, evidence)
             .await;
-        if outcome != InboundOutcome::Retry {
-            self.clear_pending_inbox(&header.id).await;
-            let _ = self
+        if outcome != InboundOutcome::Retry
+            && self
                 .inner
                 .store
                 .inbox_mark_processed(&header.id, self.now())
-                .await;
+                .await
+                .is_ok()
+        {
+            self.clear_pending_inbox(&header.id).await;
         }
         outcome
     }
@@ -329,9 +349,11 @@ impl Engine {
         let key = format!("agentchat/pending-inbox/{envelope_id}");
         self.put_encrypted_secret(&key, b"agentchat/v1/pending-inbox", &row)
             .await?;
+        // `T-25` (`AST-051`): Use fallible `try_get_encrypted_secret` so transient store read
+        // errors propagate instead of overwriting the index with an empty list!
         let mut index: Vec<EnvelopeId> = self
-            .get_encrypted_secret(PENDING_INBOX_INDEX_KEY, b"agentchat/v1/pending-inbox-index")
-            .await
+            .try_get_encrypted_secret(PENDING_INBOX_INDEX_KEY, b"agentchat/v1/pending-inbox-index")
+            .await?
             .unwrap_or_default();
         if !index.contains(envelope_id) {
             index.push(envelope_id.clone());
@@ -353,10 +375,15 @@ impl Engine {
             .secrets
             .delete(&format!("agentchat/pending-inbox/{envelope_id}"))
             .await;
-        let mut index: Vec<EnvelopeId> = self
-            .get_encrypted_secret(PENDING_INBOX_INDEX_KEY, b"agentchat/v1/pending-inbox-index")
+        let Ok(Some(mut index)) = self
+            .try_get_encrypted_secret::<Vec<EnvelopeId>>(
+                PENDING_INBOX_INDEX_KEY,
+                b"agentchat/v1/pending-inbox-index",
+            )
             .await
-            .unwrap_or_default();
+        else {
+            return;
+        };
         index.retain(|id| id != envelope_id);
         let _ = self
             .put_encrypted_secret(
@@ -368,27 +395,55 @@ impl Engine {
     }
 
     /// Resumes any accepted-but-unprocessed inbox envelopes that were interrupted by a crash
-    /// after `inbox_accept` + `link.ack` and before routing finished.
+    /// after `record_pending_inbox` / `inbox_accept` + `link.ack` and before routing finished.
     pub(crate) async fn resume_pending_inbox(&self) -> usize {
         let index: Vec<EnvelopeId> = {
             let _guard = self.inner.secrets_lock.lock().await;
-            self.get_encrypted_secret(PENDING_INBOX_INDEX_KEY, b"agentchat/v1/pending-inbox-index")
-                .await
-                .unwrap_or_default()
-        };
-        let mut resumed = 0usize;
-        for envelope_id in index {
-            let row: Option<PendingInboxRow> = {
-                let _guard = self.inner.secrets_lock.lock().await;
-                self.get_encrypted_secret(
-                    &format!("agentchat/pending-inbox/{envelope_id}"),
-                    b"agentchat/v1/pending-inbox",
+            match self
+                .try_get_encrypted_secret(
+                    PENDING_INBOX_INDEX_KEY,
+                    b"agentchat/v1/pending-inbox-index",
                 )
                 .await
-            };
-            let Some(row) = row else {
-                self.clear_pending_inbox(&envelope_id).await;
-                continue;
+            {
+                Ok(Some(list)) => list,
+                Ok(None) => return 0,
+                Err(err) => {
+                    tracing::warn!(target: "agentchat::recovery", %err, "deferring pending-inbox resume on transient secret read error");
+                    return 0;
+                }
+            }
+        };
+        // `T-25` (`AST-040`): Rehydrate `st.pending_inbox_ids` up front so periodic ticks retry
+        // any entries that stay pending across transient failures!
+        if !index.is_empty() {
+            let mut st = self.state();
+            for id in &index {
+                st.pending_inbox_ids.insert(id.clone());
+            }
+        }
+        let mut resumed = 0usize;
+        for envelope_id in index {
+            let row: PendingInboxRow = {
+                let _guard = self.inner.secrets_lock.lock().await;
+                match self
+                    .try_get_encrypted_secret(
+                        &format!("agentchat/pending-inbox/{envelope_id}"),
+                        b"agentchat/v1/pending-inbox",
+                    )
+                    .await
+                {
+                    Ok(Some(row)) => row,
+                    Ok(None) => {
+                        drop(_guard);
+                        self.clear_pending_inbox(&envelope_id).await;
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!(target: "agentchat::recovery", %envelope_id, %err, "deferring pending-inbox entry on transient read error");
+                        continue;
+                    }
+                }
             };
             let Ok(header) = serde_json::from_slice::<EnvelopeHeader>(row.sealed.hdr.as_bytes())
             else {
@@ -426,16 +481,46 @@ impl Engine {
                 self.clear_pending_inbox(&envelope_id).await;
                 continue;
             };
+            // `T-25` (`AST-039`): Check `inbox_is_processed` and ensure `inbox_accept` has
+            // recorded `seen_envelopes` BEFORE calling `process_accepted_envelope` so a crash
+            // between `record_pending_inbox` and `inbox_accept` can never process an envelope twice!
+            match self.inner.store.inbox_is_processed(&envelope_id).await {
+                Ok(Some(true)) => {
+                    if (sender_pinned || row.sender_pinned)
+                        && let Ok(body) = serde_json::from_slice::<EnvelopeBody>(opened.body())
+                        && needs_receipt(&body)
+                    {
+                        self.send_receipt(&header.from, &header.grant, &body, &header.id)
+                            .await;
+                    }
+                    self.clear_pending_inbox(&envelope_id).await;
+                    continue;
+                }
+                Ok(Some(false) | None) => {
+                    if self
+                        .inner
+                        .store
+                        .inbox_accept(&row.sealed, &envelope_id, self.now())
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                }
+                Err(_) => continue,
+            }
             let outcome = self
                 .process_accepted_envelope(opened, sender_pinned || row.sender_pinned, evidence)
                 .await;
-            if outcome != InboundOutcome::Retry {
-                self.clear_pending_inbox(&envelope_id).await;
-                let _ = self
+            if outcome != InboundOutcome::Retry
+                && self
                     .inner
                     .store
                     .inbox_mark_processed(&envelope_id, self.now())
-                    .await;
+                    .await
+                    .is_ok()
+            {
+                self.clear_pending_inbox(&envelope_id).await;
                 if outcome == InboundOutcome::Processed {
                     resumed += 1;
                 }
@@ -511,7 +596,7 @@ impl Engine {
         request: &EnvelopeBody,
         state: TaskState,
         reason: Option<ReasonCode>,
-    ) {
+    ) -> Result<crate::pipeline::outbound::SendOutcome, crate::engine::EngineError> {
         let wire_task = self
             .bridge_receiver_to_asker(&request.task)
             .unwrap_or_else(|| request.task.clone());
@@ -524,13 +609,26 @@ impl Engine {
             binding_generation: request.binding_generation,
             kind: BodyKind::Status(StatusUpdate { state, reason }),
         };
-        let _ = self.send_body(to, grant, status, false).await;
-        if matches!(
-            state,
-            TaskState::Completed | TaskState::Rejected | TaskState::Canceled | TaskState::Failed
-        ) {
+        let res = self.send_body(to, grant, status, false).await;
+        let settled = matches!(
+            res,
+            Ok(crate::pipeline::outbound::SendOutcome::Sent { .. })
+                | Ok(crate::pipeline::outbound::SendOutcome::Blocked(
+                    ReasonCode::NotAuthorized | ReasonCode::Expired
+                ))
+        );
+        if settled
+            && matches!(
+                state,
+                TaskState::Completed
+                    | TaskState::Rejected
+                    | TaskState::Canceled
+                    | TaskState::Failed
+            )
+        {
             self.remove_local_task_bridge(&request.task).await;
         }
+        res
     }
 
     async fn handle_control(
@@ -746,6 +844,10 @@ impl Engine {
                     .await
                 {
                     Ok(()) => InboundOutcome::Processed,
+                    Err(
+                        crate::engine::EngineError::Internal(_)
+                        | crate::engine::EngineError::Unavailable(_),
+                    ) => InboundOutcome::Retry,
                     Err(e) => {
                         tracing::warn!(target: "agentchat::tunnel", %e, "session connect rejected");
                         InboundOutcome::Dropped("session connect rejected")
@@ -758,6 +860,10 @@ impl Engine {
                     .await
                 {
                     Ok(()) => InboundOutcome::Processed,
+                    Err(
+                        crate::engine::EngineError::Internal(_)
+                        | crate::engine::EngineError::Unavailable(_),
+                    ) => InboundOutcome::Retry,
                     Err(e) => {
                         tracing::warn!(target: "agentchat::tunnel", %e, "session disconnect rejected");
                         InboundOutcome::Dropped("session disconnect rejected")
@@ -785,6 +891,10 @@ impl Engine {
                     .await
                 {
                     Ok(()) => InboundOutcome::Processed,
+                    Err(
+                        crate::engine::EngineError::Internal(_)
+                        | crate::engine::EngineError::Unavailable(_),
+                    ) => InboundOutcome::Retry,
                     Err(e) => {
                         tracing::warn!(target: "agentchat::room", %e, "room state rejected");
                         InboundOutcome::Dropped("room state rejected")
@@ -1165,9 +1275,10 @@ impl Engine {
         };
         let has_valid_grant = effective_grant.is_some();
 
-        // `T-15`: Intercept hub auto-streak pause notice (`RoomTag.auto_paused_notice` or v0.128
-        // static string) from a verified `GuestRoom` host BEFORE policy/AutoAnswer/Hold/G9-repeat
-        // checks and emit the local Ring-0 count-neutral `GROUP_AUTO_PAUSED_NOTICE`.
+        // `T-15` & `T-35` (`FABLE-13`, `OPUS-05`): Intercept hub auto-streak pause notice
+        // (`RoomTag.auto_paused_notice` or v0.128 static string) from a verified `GuestRoom` host
+        // AFTER header/TTL validation, per-grant rate accounting, fail-closed `audit_append`, and
+        // per-room epoch/non-auto debounce.
         if has_valid_grant
             && let BodyKind::Request(req) = &body.kind
             && let Some(rt) = &req.room
@@ -1176,10 +1287,14 @@ impl Engine {
             && (rt.auto_paused_notice
                 || req.text == agentchat_policy::guidance::GROUP_AUTO_PAUSED_NOTICE
                 || req.text == agentchat_policy::guidance::GROUP_AUTO_PAUSED_NOTICE_V0128)
-            && self
-                .room_binding_for_inbound(&header, &rt.session)
-                .is_some()
+            && let Some(gk) = self.room_binding_for_inbound(&header, &rt.session)
         {
+            let now = self.now();
+            if let Err((_, note, _)) =
+                agentchat_policy::validate_control_envelope(&opened, &body, now, self.limits())
+            {
+                return InboundOutcome::Dropped(note);
+            }
             let sender_ok = matches!(evidence, OriginEvidence::LocalLoopback { .. })
                 || self.is_pinned(&header.from).await;
             if sender_ok
@@ -1188,11 +1303,59 @@ impl Engine {
                 && let Ok(session) = self.session_record(&g.session).await
                 && !session.stopped
             {
-                let (room_title, _, _, participants, host_addr, needs_persist) =
-                    self.guest_room_inbound_meta(&header, &body.thread, rt);
-                if needs_persist {
-                    self.persist_rooms().await;
+                let rate_limited = {
+                    let window_start =
+                        now.saturating_sub_secs(u64::from(self.limits().rate_window_s));
+                    let max_per_window = self.limits().grant_requests_per_window as usize;
+                    let mut st = self.state();
+                    let q = st.rate.entry(header.grant.clone()).or_default();
+                    while q.front().is_some_and(|t| *t < window_start) {
+                        q.pop_front();
+                    }
+                    if q.len() >= max_per_window {
+                        true
+                    } else {
+                        q.push_back(now);
+                        false
+                    }
+                };
+                if rate_limited {
+                    return InboundOutcome::Dropped("guest auto_paused_notice rate limited");
                 }
+                let receipt = agentchat_policy::Receipt {
+                    envelope_id: header.id.clone(),
+                    evaluated_at: now,
+                    stages: Vec::new(),
+                    redactions: 0,
+                };
+                if let Err(err) = self.inner.store.audit_append(&receipt).await {
+                    tracing::error!(
+                        target: "agentchat::inbound",
+                        %err,
+                        envelope = %header.id,
+                        "audit_append failed on auto_paused_notice; failing closed"
+                    );
+                    return InboundOutcome::Retry;
+                }
+                let should_emit = {
+                    let mut st = self.state();
+                    if let Some(gr) = st.guest_rooms.get_mut(&gk) {
+                        if gr.last_pause_notice_epoch == Some(gr.epoch) {
+                            false
+                        } else {
+                            gr.last_pause_notice_epoch = Some(gr.epoch);
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if !should_emit {
+                    return InboundOutcome::Processed;
+                }
+                let (room_title, _, _, participants, host_addr, _) =
+                    self.guest_room_inbound_meta(&header, &body.thread, rt);
+                self.persist_rooms().await;
                 self.emit_room_daemon_notice(
                     &session.endpoint,
                     &room_title,
@@ -1322,7 +1485,7 @@ impl Engine {
                         agentchat_policy::OwnerDecision::ApproveLive,
                         self.now(),
                     )
-                    && let Some(ok) = self.hub_handle_room_request(&opened, &delivery).await
+                    && let Some(ok) = self.hub_handle_room_request(&delivery, false).await
                 {
                     return if ok {
                         InboundOutcome::Processed
@@ -1362,14 +1525,15 @@ impl Engine {
                 code, send_receipt, ..
             } => {
                 if send_receipt && matches!(body.kind, BodyKind::Request(_)) {
-                    self.send_status(
-                        &header.from,
-                        &header.grant,
-                        &body,
-                        TaskState::Rejected,
-                        Some(code),
-                    )
-                    .await;
+                    let _ = self
+                        .send_status(
+                            &header.from,
+                            &header.grant,
+                            &body,
+                            TaskState::Rejected,
+                            Some(code),
+                        )
+                        .await;
                 }
                 // `T-16`: Skip recording noisy `BlockedByPolicy` activity for late/unsolicited `Status` frames.
                 if !matches!(body.kind, BodyKind::Status(_)) {
@@ -1481,6 +1645,7 @@ impl Engine {
                 room_session,
                 room_host,
                 room_author_label: None,
+                room_to_label: None,
             },
         };
         let _ = self
@@ -1507,7 +1672,7 @@ impl Engine {
                 _ => true,
             },
             Route::AutoAnswer(mode) => {
-                if let Some(ok) = self.hub_handle_room_request(&opened, &delivery).await {
+                if let Some(ok) = self.hub_handle_room_request(&delivery, false).await {
                     return ok;
                 }
                 if let BodyKind::Request(req) = &delivery.get().body.kind
@@ -1565,6 +1730,7 @@ impl Engine {
                             last_ring_floor: false,
                             peer: Some(header.from.clone()),
                             live_capability: None,
+                            owner_approved: false,
                             session_closed_title: None,
                             origin_evidence: None,
                             peer_route_grant: Some(header.grant.clone()),
@@ -1624,13 +1790,13 @@ impl Engine {
                 true
             }
             Route::AutoLiveReadOnly => {
-                if let Some(ok) = self.hub_handle_room_request(&opened, &delivery).await {
+                if let Some(ok) = self.hub_handle_room_request(&delivery, false).await {
                     return ok;
                 }
                 self.on_auto_live(&opened, delivery, false, evidence).await
             }
             Route::AutoLiveAct => {
-                if let Some(ok) = self.hub_handle_room_request(&opened, &delivery).await {
+                if let Some(ok) = self.hub_handle_room_request(&delivery, false).await {
                     return ok;
                 }
                 self.on_auto_live(&opened, delivery, true, evidence).await
@@ -1910,6 +2076,7 @@ impl Engine {
                     last_ring_floor: false,
                     peer: Some(d.from.clone()),
                     live_capability: Some(capability),
+                    owner_approved: false,
                     session_closed_title: None,
                     origin_evidence: effective_evidence,
                     peer_route_grant: Some(d.grant.clone()),
@@ -2141,6 +2308,7 @@ impl Engine {
                 last_ring_floor: false,
                 peer: Some(d.from.clone()),
                 live_capability: None,
+                owner_approved: false,
                 session_closed_title: None,
                 origin_evidence: effective_evidence.clone(),
                 peer_route_grant: Some(d.grant.clone()),
@@ -2173,6 +2341,11 @@ impl Engine {
                 t.reply_source = source;
                 t.reply_from = Some(from_display.clone());
                 t.origin_evidence = effective_evidence;
+            }
+            // `T-24` (`AST-023`): Persist `reply_from` on `StoredOutboundTicket` so daemon
+            // restarts preserve guest reply attribution!
+            if let Some(out) = st.outbound_tickets.get_mut(&task) {
+                out.reply_from = Some(from_display.clone());
             }
         }
         self.persist_outbound_tickets().await;
@@ -2365,6 +2538,7 @@ impl Engine {
                 last_ring_floor: false,
                 peer: Some(d.from.clone()),
                 live_capability: None,
+                owner_approved: false,
                 session_closed_title: None,
                 origin_evidence: None,
                 peer_route_grant: None,

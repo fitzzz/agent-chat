@@ -92,7 +92,8 @@ impl Engine {
         self.load_pending_redeems().await;
         self.load_session_grants().await;
         self.load_revoked_received().await;
-        self.prune_stale_rooms_and_members().await;
+        // Phase 1: Complete full state hydration BEFORE any side-effectful cleanup (`T-06` / `AST-061`)
+        // so `prune_stale_rooms_and_members` never persists an empty inbox or outbox_meta!
         self.load_leases().await;
         self.load_rate_state().await;
         self.load_outbox_meta().await;
@@ -105,6 +106,8 @@ impl Engine {
         self.load_session_anchors().await;
         self.load_hook_proofs().await;
         self.load_confined_turns().await;
+        // Phase 2: Side-effectful startup pruning & reconciliation after full hydration.
+        self.prune_stale_rooms_and_members().await;
         self.reap_dead_sessions().await;
         let _ = self.inner.store.prune(self.now()).await;
         let server_url = self.state().server_url.clone();
@@ -175,6 +178,7 @@ impl Engine {
         report.resumed_envelopes = self.resume_pending_inbox().await;
         report.resumed_envelopes += self.resume_pending_loopback().await;
         report.resumed_envelopes += self.resume_pending_answer_jobs().await;
+        self.resume_pending_room_relays().await;
         report.resent_envelopes = self.retry_outbox().await;
         self.refresh_own_identity_cache().await;
         self.reannounce_room_caps().await;
@@ -365,6 +369,8 @@ impl Engine {
                             if self.inner.identity.keys_unpublished() {
                                 self.publish_device_keys().await;
                             }
+                            self.expire_confined_turns().await;
+                            self.resume_pending_room_relays().await;
                             self.retry_outbox().await;
                             if !self.state().pending_inbox_ids.is_empty() {
                                 let _ = self.resume_pending_inbox().await;
@@ -379,6 +385,7 @@ impl Engine {
                 _ = tick.tick() => {
                     n = n.wrapping_add(1);
                     self.expire_confined_turns().await;
+                    self.resume_pending_room_relays().await;
                     self.retry_outbox().await;
                     if !self.state().pending_inbox_ids.is_empty() {
                         let _ = self.resume_pending_inbox().await;

@@ -505,41 +505,99 @@ impl SqliteStore {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("agentchat.db");
+        let tmp_restore = data_dir.join(format!(".{base_name}.restore.tmp"));
+        let _ = std::fs::remove_file(&tmp_restore);
+
+        // Stage, fsync, and verify the snapshot BEFORE moving the live database or its sidecars
+        // so any copy/corrupt/mismatch failure leaves `db_path` untouched (T-11 / AST-008).
+        if let Err(e) = std::fs::copy(&snap_path, &tmp_restore) {
+            let _ = std::fs::remove_file(&tmp_restore);
+            return Err(StoreError::Io(format!(
+                "copy snapshot {} to {}: {e}",
+                snap_path.display(),
+                tmp_restore.display()
+            )));
+        }
+        if let Err(e) = std::fs::File::open(&tmp_restore).and_then(|f| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_restore);
+            return Err(StoreError::Io(format!(
+                "fsync staged snapshot {}: {e}",
+                tmp_restore.display()
+            )));
+        }
+        let staged_v: u32 = {
+            let open_res = Connection::open_with_flags(
+                &tmp_restore,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .and_then(|conn| {
+                conn.busy_timeout(BUSY_TIMEOUT)?;
+                conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+            });
+            match open_res {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_restore);
+                    return Err(StoreError::Integrity(format!(
+                        "staged pre-migration snapshot {} unreadable: {e}",
+                        tmp_restore.display()
+                    )));
+                }
+            }
+        };
+        if staged_v != rec.from_version {
+            let _ = std::fs::remove_file(&tmp_restore);
+            return Err(StoreError::Integrity(format!(
+                "staged pre-migration snapshot {} has schema v{staged_v}, expected v{}",
+                tmp_restore.display(),
+                rec.from_version
+            )));
+        }
+
         let preserved = data_dir.join(format!("{base_name}.failed-v{current_v}"));
         let _ = std::fs::remove_file(&preserved);
-        std::fs::rename(db_path, &preserved).map_err(|e| {
-            StoreError::Io(format!(
+        if let Err(e) = std::fs::rename(db_path, &preserved) {
+            let _ = std::fs::remove_file(&tmp_restore);
+            return Err(StoreError::Io(format!(
                 "preserve {} to {}: {e}",
                 db_path.display(),
                 preserved.display()
-            ))
-        })?;
+            )));
+        }
+        let mut moved_sidecars: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
         for suffix in ["-wal", "-shm"] {
             let sidecar = data_dir.join(format!("{base_name}{suffix}"));
             if sidecar.exists() {
                 let dst = data_dir.join(format!("{base_name}.failed-v{current_v}{suffix}"));
                 let _ = std::fs::remove_file(&dst);
-                let _ = std::fs::rename(&sidecar, &dst);
+                if let Err(e) = std::fs::rename(&sidecar, &dst) {
+                    // Compensate: move already-moved sidecars and main DB back.
+                    for (orig, moved) in moved_sidecars.drain(..).rev() {
+                        let _ = std::fs::rename(&moved, &orig);
+                    }
+                    let _ = std::fs::rename(&preserved, db_path);
+                    let _ = std::fs::remove_file(&tmp_restore);
+                    return Err(StoreError::Io(format!(
+                        "preserve sidecar {} to {}: {e}",
+                        sidecar.display(),
+                        dst.display()
+                    )));
+                }
+                moved_sidecars.push((sidecar, dst));
             }
         }
-        let tmp_restore = data_dir.join(format!(".{base_name}.restore.tmp"));
-        std::fs::copy(&snap_path, &tmp_restore).map_err(|e| {
-            StoreError::Io(format!(
-                "copy snapshot {} to {}: {e}",
-                snap_path.display(),
-                tmp_restore.display()
-            ))
-        })?;
-        if let Ok(f) = std::fs::File::open(&tmp_restore) {
-            let _ = f.sync_all();
-        }
-        std::fs::rename(&tmp_restore, db_path).map_err(|e| {
-            StoreError::Io(format!(
+        if let Err(e) = std::fs::rename(&tmp_restore, db_path) {
+            for (orig, moved) in moved_sidecars.into_iter().rev() {
+                let _ = std::fs::rename(&moved, &orig);
+            }
+            let _ = std::fs::rename(&preserved, db_path);
+            let _ = std::fs::remove_file(&tmp_restore);
+            return Err(StoreError::Io(format!(
                 "restore {} -> {}: {e}",
                 tmp_restore.display(),
                 db_path.display()
-            ))
-        })?;
+            )));
+        }
         let _ = std::fs::remove_file(&meta_path);
         Ok(Some(preserved))
     }
@@ -2978,5 +3036,76 @@ mod tests {
                 .unwrap();
             assert_eq!(note, "committed-in-wal");
         }
+    }
+
+    #[test]
+    fn t11_corrupt_or_mismatched_snapshot_leaves_live_db_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agentchat.db");
+        let newer_v = SCHEMA_VERSION + 1;
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA user_version = {newer_v};
+                 CREATE TABLE sentinel (v TEXT NOT NULL);
+                 INSERT INTO sentinel (v) VALUES ('must-survive');"
+            ))
+            .unwrap();
+        }
+
+        // Case 1: corrupt non-SQLite snapshot file.
+        let snap_name = format!("store.db.pre-v{SCHEMA_VERSION}.bak");
+        let snap_path = dir.path().join(&snap_name);
+        std::fs::write(&snap_path, b"not-a-sqlite-database").unwrap();
+        let rec = PreMigrationSnapshotRecord {
+            from_version: SCHEMA_VERSION,
+            to_version: newer_v,
+            snapshot_file: snap_name.clone(),
+            created_by_release: Some("0.132".to_string()),
+        };
+        std::fs::write(
+            dir.path().join(SNAPSHOT_METADATA_FILE),
+            serde_json::to_vec(&rec).unwrap(),
+        )
+        .unwrap();
+
+        let err = SqliteStore::restore_pre_migration_snapshot_if_newer(&db, SCHEMA_VERSION)
+            .expect_err("corrupt snapshot must error");
+        assert!(matches!(err, StoreError::Integrity(_)), "{err:?}");
+        assert!(db.is_file(), "original DB must remain in place");
+        assert!(
+            !dir.path()
+                .join(format!("agentchat.db.failed-v{newer_v}"))
+                .exists(),
+            "original DB must NOT be moved aside before snapshot validation"
+        );
+        assert!(
+            !dir.path().join(".agentchat.db.restore.tmp").exists(),
+            "staged tmp file must be cleaned up"
+        );
+        {
+            let conn = Connection::open(&db).unwrap();
+            let v: String = conn
+                .query_row("SELECT v FROM sentinel", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, "must-survive");
+        }
+
+        // Case 2: valid SQLite snapshot with wrong user_version.
+        let _ = std::fs::remove_file(&snap_path);
+        {
+            let conn = Connection::open(&snap_path).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION - 1))
+                .unwrap();
+        }
+        let err = SqliteStore::restore_pre_migration_snapshot_if_newer(&db, SCHEMA_VERSION)
+            .expect_err("mismatched snapshot user_version must error");
+        assert!(matches!(err, StoreError::Integrity(_)), "{err:?}");
+        assert!(db.is_file(), "original DB must still remain intact");
+        assert!(
+            !dir.path()
+                .join(format!("agentchat.db.failed-v{newer_v}"))
+                .exists()
+        );
     }
 }

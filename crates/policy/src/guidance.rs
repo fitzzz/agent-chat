@@ -61,6 +61,11 @@ pub const GROUP_POSTED_GUIDANCE: &str =
 /// Advisory returned on `AskResult.guidance` when a guest posts while the chat host is offline.
 pub const GROUP_HOST_OFFLINE_GUIDANCE: &str = "The chat host's computer is offline. Your message is queued and reaches everyone when it reconnects.";
 
+/// Advisory returned on `AskResult.guidance` when a guest sends a directed (reply-expected)
+/// group message while the chat host is offline. Kept distinct from [`GROUP_HOST_OFFLINE_GUIDANCE`]
+/// so MCP shims park directed asks waiting for a reply without parking optional broadcasts.
+pub const GROUP_DIRECTED_HOST_OFFLINE_GUIDANCE: &str = "The chat host's computer is offline. Your directed message is queued and will be delivered when it reconnects.";
+
 /// Daemon-authored notice emitted once per trip when the hub auto-streak breaker pauses automatic chatter.
 pub const GROUP_AUTO_PAUSED_NOTICE: &str = "Automatic back-and-forth paused after a run of agent-only messages; it resumes when a person sends the next message.";
 
@@ -232,6 +237,7 @@ pub fn guidance_rev() -> String {
         PREAMBLE_GROUP_OPTIONAL_LEGACY,
         GROUP_POSTED_GUIDANCE,
         GROUP_HOST_OFFLINE_GUIDANCE,
+        GROUP_DIRECTED_HOST_OFFLINE_GUIDANCE,
         GROUP_AUTO_PAUSED_NOTICE,
         GROUP_AUTO_PAUSED_NOTICE_V0128,
         GROUP_EMPTY_ROOM_GUIDANCE,
@@ -279,6 +285,10 @@ mod tests {
             ),
             ("GROUP_POSTED_GUIDANCE", GROUP_POSTED_GUIDANCE),
             ("GROUP_HOST_OFFLINE_GUIDANCE", GROUP_HOST_OFFLINE_GUIDANCE),
+            (
+                "GROUP_DIRECTED_HOST_OFFLINE_GUIDANCE",
+                GROUP_DIRECTED_HOST_OFFLINE_GUIDANCE,
+            ),
             ("GROUP_AUTO_PAUSED_NOTICE", GROUP_AUTO_PAUSED_NOTICE),
             (
                 "GROUP_AUTO_PAUSED_NOTICE_V0128",

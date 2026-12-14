@@ -1997,6 +1997,7 @@ impl Engine {
                                         room_session: turn.room_session.clone(),
                                         room_host: turn.room_host.clone(),
                                         room_author_label: None,
+                                        room_to_label: None,
                                     },
                                 });
                         }
@@ -2105,18 +2106,85 @@ impl Engine {
             None => ConfineCapability::ReadOnly,
         }
     }
+}
 
+/// ES-30-preserving rollback token returned by `begin_confined_turns` so IPC can create the
+/// `0600` confine marker BEFORE writing peer content to the socket AND roll it back cleanly if
+/// `write_json_bounded` fails with `Io` or `TooLarge` (`T-18` / `NEON-005`).
+#[derive(Clone, Debug)]
+pub struct ConfineRollback {
+    pub endpoint: EndpointId,
+    pub prior_turn: Option<ConfinedTurn>,
+    pub added_tickets: Vec<TaskId>,
+    pub appended_only: bool,
+}
+
+impl Engine {
+    /// Rolls back confinement state created by `begin_confined_turns` when IPC write failed
+    /// before delivering content to the client (`T-18` / `NEON-005`).
+    pub async fn rollback_confined_turns(&self, rollback: ConfineRollback) {
+        let restored = {
+            let mut st = self.state();
+            if rollback.appended_only {
+                if let Some(turn) = st.turns.get_mut(&rollback.endpoint) {
+                    for tk in &rollback.added_tickets {
+                        turn.released_tickets.remove(tk);
+                    }
+                    Some(turn.clone())
+                } else {
+                    None
+                }
+            } else {
+                match rollback.prior_turn {
+                    Some(old) => {
+                        st.turns.insert(rollback.endpoint.clone(), old.clone());
+                        Some(old)
+                    }
+                    None => {
+                        st.turns.remove(&rollback.endpoint);
+                        None
+                    }
+                }
+            }
+        };
+        match restored {
+            Some(ref turn) => {
+                let _ = self.write_marker(turn).await;
+                if let Some(session) = turn.session.clone() {
+                    let (peer_display, _) = self.peer_display(&turn.peer).await;
+                    self.inner.views.emit(&DomainEvent::ActiveTurnChanged(Some(
+                        ActiveTurnBanner {
+                            session,
+                            peer_display,
+                            read_only: turn.capability == ConfineCapability::ReadOnly,
+                            started_at: turn.started_at,
+                        },
+                    )));
+                }
+            }
+            None => {
+                self.remove_marker(&rollback.endpoint);
+                self.inner.views.emit(&DomainEvent::ActiveTurnChanged(None));
+            }
+        }
+        self.persist_confined_turns().await;
+        self.bump();
+    }
+}
+
+impl Engine {
     /// Mints (or advances) the confined turn when live peer content is released to the agent.
     /// Fails closed if the private confine marker or encrypted turn state cannot be persisted
     /// (ES-30), isolates per-ticket resume failures (`T-18`), and resumes `DeliveryUncertain`
     /// inbound tickets to `Working` on content pull (ES-66).
+    /// Returns a [`ConfineRollback`] token so IPC can undo confinement if the socket write fails.
     pub(crate) async fn begin_confined_turns(
         &self,
         endpoint: &EndpointId,
         released: Vec<(TaskId, ConfineCapability)>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<Option<ConfineRollback>, EngineError> {
         if released.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // Isolate per-ticket resume failures (`T-18`) so one vanished/closed ticket in a coalesced
         // batch never drops confinement for the healthy tickets!
@@ -2137,7 +2205,7 @@ impl Engine {
         // If an active `Cooling` turn is already running for this endpoint and ALL newly released
         // items are `reply_optional` in the same room, append them to `released_tickets` (`T-03`).
         let all_optional = resolved.iter().all(|(t, _)| t.room.reply_optional);
-        let appended_existing_cooling = if all_optional {
+        let appended_rollback = if all_optional {
             let mut st = self.state();
             if let Some(existing) = st.turns.get_mut(endpoint)
                 && existing.phase == ConfinePhase::Cooling
@@ -2146,18 +2214,27 @@ impl Engine {
                     .iter()
                     .all(|(t, _)| t.room.room_session == existing.room_session)
             {
+                let prior_turn = existing.clone();
+                let mut added_tickets = Vec::new();
                 for (t, _) in &resolved {
-                    existing.released_tickets.insert(t.task.clone());
+                    if existing.released_tickets.insert(t.task.clone()) {
+                        added_tickets.push(t.task.clone());
+                    }
                 }
                 st.live_turn_reservations.remove(endpoint);
-                true
+                Some(ConfineRollback {
+                    endpoint: endpoint.clone(),
+                    prior_turn: Some(prior_turn),
+                    added_tickets,
+                    appended_only: true,
+                })
             } else {
-                false
+                None
             }
         } else {
-            false
+            None
         };
-        if appended_existing_cooling {
+        if let Some(rollback) = appended_rollback {
             self.persist_confined_turns_strict().await?;
             for (t, _) in &resolved {
                 if t.state == TaskState::DeliveryUncertain {
@@ -2170,7 +2247,7 @@ impl Engine {
                 }
             }
             self.bump();
-            return Ok(());
+            return Ok(Some(rollback));
         }
 
         let primary_idx = resolved
@@ -2198,6 +2275,7 @@ impl Engine {
         let now = self.now();
         let released_tickets: BTreeSet<TaskId> =
             resolved.iter().map(|(t, _)| t.task.clone()).collect();
+        let added_tickets: Vec<TaskId> = released_tickets.iter().cloned().collect();
         let turn = ConfinedTurn {
             endpoint: endpoint.clone(),
             ticket: primary_ticket.task.clone(),
@@ -2281,7 +2359,12 @@ impl Engine {
                 })));
         }
         self.bump();
-        Ok(())
+        Ok(Some(ConfineRollback {
+            endpoint: endpoint.clone(),
+            prior_turn: prev_turn,
+            added_tickets,
+            appended_only: false,
+        }))
     }
 
     /// Human device label for a peer (from paired routes, then the directory).
@@ -3415,6 +3498,7 @@ mod tests {
                 device: DeviceId::from_timestamp_and_random(1, [peer; 10]),
             }),
             live_capability: live.then_some(ConfineCapability::ReadOnly),
+            owner_approved: false,
             session_closed_title: None,
             origin_evidence: Some(crate::origin::OriginEvidence::Remote {
                 signer_sign_pk: agentchat_protocol::B64(vec![peer; 32]),

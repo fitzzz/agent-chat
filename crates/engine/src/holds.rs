@@ -151,14 +151,15 @@ impl Engine {
             TaskState::InputRequired,
             Some(ReasonCode::HeldForOwner),
         );
-        self.send_status(
-            &from,
-            &grant,
-            &body,
-            TaskState::InputRequired,
-            Some(ReasonCode::HeldForOwner),
-        )
-        .await;
+        let _ = self
+            .send_status(
+                &from,
+                &grant,
+                &body,
+                TaskState::InputRequired,
+                Some(ReasonCode::HeldForOwner),
+            )
+            .await;
         self.record_activity(
             ActivityEventKind::HeldForOwner,
             format!("Held a request for your review ({reason:?})."),
@@ -380,6 +381,7 @@ impl Engine {
                                     room_session: Some(rt.session.clone()),
                                     room_host: Some(gr.host.clone()),
                                     room_author_label: Some(entry.card.from_display.clone()),
+                                    room_to_label: None,
                                 });
                             }
                             if let Some(hr) = st.host_rooms.get(&rt.session)
@@ -391,6 +393,7 @@ impl Engine {
                                     room_session: Some(rt.session.clone()),
                                     room_host: Some(self.me()),
                                     room_author_label: Some(entry.card.from_display.clone()),
+                                    room_to_label: None,
                                 });
                             }
                             None
@@ -491,11 +494,55 @@ impl Engine {
                 | OwnerDecision::AllowActionForTurn
                 | OwnerDecision::AllowActionForSession
         );
+        // Classify group-chat hold provenance up front (`T-03`, `T-40`):
+        // - `is_hub_room_hold`: held on an active host room's member grant.
+        // - `is_host_local_room_hold`: already passed hub intake and was rebound inside
+        //   `deliver_room_entry_to_host_endpoint` (`room.author.is_some()`), so bystanders
+        //   already received ride-alongs and approval goes directly to `approve_live`.
+        // - `is_hub_transit_hold`: held BEFORE hub intake (`Paused`/`SensitiveContent`,
+        //   `room.author.is_none()`), so approval re-enters `hub_handle_room_request`.
+        let (is_hub_room_hold, is_host_local_room_hold, is_guest_room_hold) = {
+            let h = entry.held.get();
+            match &h.body.kind {
+                BodyKind::Request(r) => {
+                    let st = self.state();
+                    let hub = r.room.as_ref().is_some_and(|rt| {
+                        st.host_rooms
+                            .get(&rt.session)
+                            .is_some_and(|hr| hr.active && hr.members.contains_key(&h.grant))
+                    });
+                    let host_local = hub && r.room.as_ref().is_some_and(|rt| rt.author.is_some());
+                    let guest = r.room.as_ref().is_some_and(|rt| {
+                        Self::guest_room_key_for_grant(&st, &h.grant)
+                            .and_then(|k| st.guest_rooms.get(&k))
+                            .is_some_and(|gr| gr.host == h.from && gr.host_session == rt.session)
+                    });
+                    (hub, host_local, guest)
+                }
+                _ => (false, false, false),
+            }
+        };
+        let is_hub_transit_hold = is_hub_room_hold && !is_host_local_room_hold;
+        // `T-40` (`NEON-020`): Reject `AllowActionForSession` on group holds BEFORE calling
+        // `validate_session_action_policy` or `UserPresence::verify`.
+        if decision == OwnerDecision::AllowActionForSession
+            && (is_hub_room_hold || is_guest_room_hold)
+        {
+            return reinsert(
+                self,
+                entry,
+                EngineError::Forbidden(
+                    "group chats stay read-only and cannot widen session action policy".to_string(),
+                ),
+            );
+        }
+        let mut live_reservation: Option<crate::ask::LiveTurnReservationGuard<'_>> = None;
         if live_release {
             // Serialize overlapping live approvals (both tainted leases and active/reserved
             // automatic confined turns, ES-34) per endpoint BEFORE verifying presence or taking
             // the hold so the hold stays intact if another live turn is still active.
-            if let Some(session_id) = &entry.session
+            if !is_hub_transit_hold
+                && let Some(session_id) = &entry.session
                 && let Ok(record) = self.session_record(session_id).await
                 && self.endpoint_has_active_live_turn(&record.endpoint)
             {
@@ -560,24 +607,54 @@ impl Engine {
                     ),
                 );
             }
-            // Re-check atomically right after async presence verification in case a concurrent
-            // approval or automatic turn claimed the endpoint while the user was confirming (ES-34).
-            if let Some(session_id) = &entry.session
+            // `T-05` (`AST-066`): Atomically check + reserve `st.live_turn_reservations` under
+            // a single `self.state()` lock BEFORE calling `store.hold_take(hold)` so two
+            // concurrent live approvals for different holds on the same endpoint can NEVER both
+            // delete their holds from SQLite.
+            if !is_hub_transit_hold
+                && let Some(session_id) = &entry.session
                 && let Ok(record) = self.session_record(session_id).await
-                && self.endpoint_has_active_live_turn(&record.endpoint)
             {
-                return reinsert(
+                let delivery_id = self.next_delivery_id();
+                let task_id = entry.held.get().body.task.clone();
+                let now = self.now();
+                let mut st = self.state();
+                let busy =
+                    st.leases.get(&record.endpoint).is_some_and(|l| {
+                        l.expires_at > now && l.turns_left > 0 && l.ticket != task_id
+                    }) || st
+                        .turns
+                        .get(&record.endpoint)
+                        .is_some_and(|t| t.ticket != task_id)
+                        || st
+                            .live_turn_reservations
+                            .get(&record.endpoint)
+                            .is_some_and(|(_, tk)| tk != &task_id);
+                if busy {
+                    drop(st);
+                    return reinsert(
+                        self,
+                        entry,
+                        EngineError::Unavailable(
+                            "another live request is already active in this session; wait for it to finish before approving another"
+                                .to_string(),
+                        ),
+                    );
+                }
+                st.live_turn_reservations
+                    .insert(record.endpoint.clone(), (delivery_id.clone(), task_id));
+                drop(st);
+                live_reservation = Some(crate::ask::LiveTurnReservationGuard::new(
                     self,
-                    entry,
-                    EngineError::Unavailable(
-                        "another live request is already active in this session; wait for it to finish before approving another"
-                            .to_string(),
-                    ),
-                );
+                    record.endpoint,
+                    delivery_id,
+                ));
             }
         }
         if decision == OwnerDecision::SendEditedReply {
-            return self.send_edited_reply(hold, entry, edited_reply).await;
+            return self
+                .send_edited_reply(caller, hold, entry, edited_reply)
+                .await;
         }
         // Propagate store failure on hold removal (ES-46): if durable removal fails, keep the
         // hold actionable in memory and return an error rather than claiming resolved.
@@ -587,9 +664,6 @@ impl Engine {
         self.persist_hold_draft(hold, None).await;
         self.persist_hold_origin(hold, None).await;
         self.clear_hold_popup_token(hold);
-        self.inner
-            .views
-            .emit(&DomainEvent::HoldResolved { hold: hold.clone() });
         let HoldEntry {
             held,
             opened,
@@ -615,14 +689,15 @@ impl Engine {
         let now = self.now();
         let outcome = match decision {
             OwnerDecision::Decline | OwnerDecision::SendEditedReply => {
-                self.send_status(
-                    &from,
-                    &grant,
-                    &body,
-                    TaskState::Rejected,
-                    Some(ReasonCode::PolicyDenied),
-                )
-                .await;
+                let _ = self
+                    .send_status(
+                        &from,
+                        &grant,
+                        &body,
+                        TaskState::Rejected,
+                        Some(ReasonCode::PolicyDenied),
+                    )
+                    .await;
                 let _ = self
                     .inner
                     .store
@@ -714,30 +789,17 @@ impl Engine {
                 let Some(delivery) = release(held, decision, now) else {
                     return Err(EngineError::Internal("release refused".to_string()));
                 };
-                let is_hub_room_hold = match &delivery.get().body.kind {
-                    BodyKind::Request(r) => r.room.as_ref().is_some_and(|rt| {
-                        self.state()
-                            .host_rooms
-                            .get(&rt.session)
-                            .is_some_and(|hr| hr.active && hr.members.contains_key(&grant))
-                    }),
-                    _ => false,
-                };
-                let is_guest_room_hold = match &delivery.get().body.kind {
-                    BodyKind::Request(r) => r.room.as_ref().is_some_and(|rt| {
-                        let st = self.state();
-                        Self::guest_room_key_for_grant(&st, &grant)
-                            .and_then(|k| st.guest_rooms.get(&k))
-                            .is_some_and(|gr| gr.host == from && gr.host_session == rt.session)
-                    }),
-                    _ => false,
-                };
-                // `T-08`: On owner `ApproveLive` for a hub `Paused`/`SensitiveContent` hold,
-                // re-enter `hub_handle_room_request` so it relays to the intended target/bystanders
-                // instead of dumping into host 1:1 inbox!
-                if is_hub_room_hold
-                    && let Some(opened_env) = opened
-                    && let Some(ok) = self.hub_handle_room_request(&opened_env, &delivery).await
+                // `T-03` (`NEON-004`, `AST-033`, `AST-050`):
+                // - Hub transit holds (held at hub intake BEFORE fan-out, e.g. `Paused` /
+                //   `SensitiveContent`, even after restart when `opened == None`) re-enter
+                //   `hub_handle_room_request(&delivery, true)` so guest-to-guest traffic relays
+                //   to the target and host-directed traffic delivers directly via `approve_live`
+                //   without re-holding in `AskMeFirst`.
+                // - Host-local endpoint holds (already rebound inside
+                //   `deliver_room_entry_to_host_endpoint` with `room.author.is_some()`) go
+                //   directly to `approve_live` without re-running hub fan-out!
+                if is_hub_transit_hold
+                    && let Some(ok) = self.hub_handle_room_request(&delivery, true).await
                 {
                     self.record_activity(
                         ActivityEventKind::OwnerApproved,
@@ -767,16 +829,25 @@ impl Engine {
                             )
                             .await;
                     }
-                    self.approve_live(delivery, session.as_ref(), origin_evidence)
-                        .await?
+                    let res = self
+                        .approve_live(delivery, session.as_ref(), origin_evidence)
+                        .await?;
+                    if let Some(ref mut guard) = live_reservation {
+                        guard.disarm();
+                    }
+                    res
                 }
             }
         };
+        // `T-05` (`AST-066`): Emit `HoldResolved` only after durable handoff succeeds.
+        self.inner
+            .views
+            .emit(&DomainEvent::HoldResolved { hold: hold.clone() });
         self.bump();
         Ok(outcome)
     }
 
-    async fn approve_live(
+    pub(crate) async fn approve_live(
         &self,
         delivery: Cleared<InboundDelivery>,
         session: Option<&agentchat_protocol::SharedSessionId>,
@@ -796,9 +867,18 @@ impl Engine {
         }
         let task = d.body.task.clone();
         let now = self.now();
-        // `T-08`: Check if this delivery is a verified group-chat request; if so, clamp
-        // `source = PeerOrigin::Peer`, `origin_evidence = None`, and preserve full room metadata!
-        let verified_room_info = match &d.body.kind {
+        // `T-03` (`AST-033`): Snapshot room state and drop `self.state()` BEFORE calling
+        // `host_room_roster_members`, `guest_room_author_label`, or `display_name` (which lock
+        // `self.state()` internally — holding `st` across them causes a guaranteed mutex deadlock).
+        enum RoomHoldSnap {
+            Guest(agentchat_protocol::RoomTag, crate::room::GuestRoom),
+            Host(
+                agentchat_protocol::RoomTag,
+                crate::room::HostRoom,
+                crate::room::HostRoomMember,
+            ),
+        }
+        let room_snap = match &d.body.kind {
             BodyKind::Request(req) => req.room.as_ref().and_then(|rt| {
                 let st = self.state();
                 if let Some(gk) = Self::guest_room_key_for_grant(&st, &d.grant)
@@ -806,53 +886,54 @@ impl Engine {
                     && gr.host == d.from
                     && gr.host_session == rt.session
                 {
-                    let from_label = match &rt.author {
-                        Some(author) => self.guest_room_author_label(author, &gr.members),
-                        None => gr
-                            .members
-                            .iter()
-                            .find(|m| m.host)
-                            .map(|m| {
-                                crate::room::format_safe_peer_member_label(
-                                    &m.handle,
-                                    &m.display_name,
-                                    crate::room::member_disambiguator(m, &gr.members),
-                                    &self.display_name(),
-                                )
-                            })
-                            .unwrap_or_else(|| "host".to_string()),
-                    };
-                    let to_label =
-                        crate::room::resolve_to_label(&rt.to, &rt.to_sessions, &gr.members);
-                    let participants = crate::room::roster_participant_labels(&gr.members);
-                    return Some((
-                        rt.clone(),
-                        gr.title.clone(),
-                        from_label,
-                        to_label,
-                        participants,
-                        gr.host.clone(),
-                    ));
+                    return Some(RoomHoldSnap::Guest(rt.clone(), gr.clone()));
                 }
                 if let Some(hr) = st.host_rooms.get(&rt.session)
                     && hr.active
                     && let Some(member) = hr.members.get(&d.grant)
                 {
-                    let roster = self.host_room_roster_members(hr);
-                    let to_label = crate::room::resolve_to_label(&rt.to, &rt.to_sessions, &roster);
-                    let participants = crate::room::roster_participant_labels(&roster);
-                    return Some((
-                        rt.clone(),
-                        hr.title.clone(),
-                        member.label(),
-                        to_label,
-                        participants,
-                        self.me(),
-                    ));
+                    return Some(RoomHoldSnap::Host(rt.clone(), hr.clone(), member.clone()));
                 }
                 None
             }),
             _ => None,
+        };
+        let verified_room_info = match room_snap {
+            Some(RoomHoldSnap::Guest(rt, gr)) => {
+                let from_label = match &rt.author {
+                    Some(author) => self.guest_room_author_label(author, &gr.members),
+                    None => gr
+                        .members
+                        .iter()
+                        .find(|m| m.host)
+                        .map(|m| {
+                            crate::room::format_safe_peer_member_label(
+                                &m.handle,
+                                &m.display_name,
+                                crate::room::member_disambiguator(m, &gr.members),
+                                &self.display_name(),
+                            )
+                        })
+                        .unwrap_or_else(|| "host".to_string()),
+                };
+                let to_label = crate::room::resolve_to_label(&rt.to, &rt.to_sessions, &gr.members);
+                let participants = crate::room::roster_participant_labels(&gr.members);
+                Some((rt, gr.title, from_label, to_label, participants, gr.host))
+            }
+            Some(RoomHoldSnap::Host(rt, hr, member)) => {
+                let roster = self.host_room_roster_members(&hr);
+                let to_label = crate::room::resolve_to_label(&rt.to, &rt.to_sessions, &roster);
+                let participants = crate::room::roster_participant_labels(&roster);
+                Some((
+                    rt,
+                    hr.title,
+                    member.label(),
+                    to_label,
+                    participants,
+                    self.me(),
+                ))
+            }
+            None => None,
         };
         let (
             source,
@@ -941,11 +1022,20 @@ impl Engine {
                     turns_left: 1,
                 },
             );
+            // Replace any hold-decision reservation atomically with the lease (`T-05`).
+            if st
+                .live_turn_reservations
+                .get(&record.endpoint)
+                .is_some_and(|(_, tk)| tk == &task)
+            {
+                st.live_turn_reservations.remove(&record.endpoint);
+            }
             let room_meta = crate::room::RoomTicketMeta {
                 reply_optional,
                 room_session: room_session_opt.clone(),
                 room_host: room_host_opt.clone(),
                 room_author_label: room_author_opt,
+                room_to_label: to_opt.clone(),
             };
             let ticket = st.tickets.entry(task.clone()).or_insert_with(|| Ticket {
                 task: task.clone(),
@@ -1006,6 +1096,7 @@ impl Engine {
                 nudged: false,
                 last_ring_floor: false,
                 live_capability: live_cap_for_room,
+                owner_approved: true,
                 peer: Some(d.from.clone()),
                 session_closed_title: None,
                 origin_evidence: eff_origin,
@@ -1066,6 +1157,7 @@ impl Engine {
 
     async fn send_edited_reply(
         &self,
+        caller: &Caller,
         hold: &HoldId,
         entry: HoldEntry,
         edited_reply: Option<String>,
@@ -1088,12 +1180,63 @@ impl Engine {
                 return Err(err);
             }
         };
-        if self
-            .ticket(&body.task)
+        let ticket_snap = self.ticket(&body.task);
+        if ticket_snap
+            .as_ref()
             .is_some_and(|t| !t.can_resume_inbound())
         {
             self.state().holds.insert(hold.clone(), entry);
             return Err(EngineError::Invalid("ticket is already closed".to_string()));
+        }
+        // `T-24` (`AST-034`): If this held ticket is a `reply_optional` group post, route human
+        // edited reply through `reply_optional_group` (posting a new reply-optional group message
+        // with `in_reply_to` and `auto = false`) instead of sending `BodyKind::Reply` (which would
+        // misclassify a modern guest as rolled back to legacy v0.127 on the hub!).
+        if let Some(ref tk) = ticket_snap
+            && tk.room.reply_optional
+            && tk.room.room_session.is_some()
+        {
+            return match self
+                .reply_optional_group(caller, tk, text, Vec::new(), Some(false))
+                .await
+            {
+                Ok(res) => {
+                    if let Err(err) = self.inner.store.hold_take(hold).await {
+                        tracing::warn!(target: "agentchat::holds", %hold, %err, "hold_take failed after optional group edited reply; terminal task prevents resurrection");
+                    }
+                    self.persist_hold_draft(hold, None).await;
+                    self.persist_hold_origin(hold, None).await;
+                    self.clear_hold_popup_token(hold);
+                    self.remove_local_task_bridge(&body.task).await;
+                    let reset_turns = {
+                        let key = (grant.clone(), body.thread.clone());
+                        let mut st = self.state();
+                        st.thread_auto_turns_order.retain(|k| k != &key);
+                        st.thread_auto_turns.remove(&key).is_some()
+                    };
+                    if reset_turns {
+                        self.persist_rate_state().await;
+                    }
+                    self.inner
+                        .views
+                        .emit(&DomainEvent::HoldResolved { hold: hold.clone() });
+                    self.record_activity(
+                        ActivityEventKind::OwnerApproved,
+                        "Sent your reply.",
+                        None,
+                        res.redactions,
+                        Some(&from),
+                        entry.session.as_ref(),
+                    );
+                    Ok(DecideOutcome::ReplySent {
+                        redactions: res.redactions,
+                    })
+                }
+                Err(e) => {
+                    self.state().holds.insert(hold.clone(), entry);
+                    Err(e)
+                }
+            };
         }
         let wire_task = self
             .bridge_receiver_to_asker(&body.task)

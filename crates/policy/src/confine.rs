@@ -205,22 +205,21 @@ const WRITE_TOOLS: &[&str] = &[
 
 const PATH_KEYS: &[&str] = &[
     "file_path",
-    "filePath",
+    "filepath",
     "path",
-    "Path",
     "notebook_path",
-    "AbsolutePath",
-    "TargetFile",
+    "absolutepath",
+    "targetfile",
     "target_file",
-    "DirectoryPath",
-    "SearchPath",
-    "SearchDirectory",
-    "Directory",
+    "directorypath",
+    "searchpath",
+    "searchdirectory",
     "directory",
     "dir",
     "file",
 ];
-const PATH_LIST_KEYS: &[&str] = &["paths", "files", "file_paths"];
+const PATH_LIST_KEYS: &[&str] = &["paths", "files", "file_paths", "filepaths"];
+const PATTERN_PATH_KEYS: &[&str] = &["pattern", "glob"];
 const COMMAND_KEYS: &[&str] = &["command", "cmd", "CommandLine", "script", "chars"];
 const PATCH_KEYS: &[&str] = &["patch", "input"];
 const PATCH_PATH_MARKERS: &[&str] = &[
@@ -420,24 +419,33 @@ fn contains_repo_skill_or_rule_subpath(comps: &[String]) -> bool {
     })
 }
 
-/// `true` when `path` is strictly an Antigravity CLI tool-output spill file
-/// (`.../.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/steps/<step>/output.txt`).
+/// `true` when `path` is strictly an Antigravity tool-output spill file
+/// (`.../.gemini/(antigravity|antigravity-cli*)/brain/<conversation-id>/.system_generated/steps/<step>/output.txt`).
 ///
 /// Antigravity writes truncated MCP tool outputs (including Agent Chat `inbox` responses) to this
 /// exact path. Allowing read-only access to it prevents truncated peer messages from stalling
 /// confined turns while keeping writes and all other `.gemini/` files hard-denied.
 #[must_use]
 pub fn is_harness_spill_read_path(path: &str) -> bool {
+    let unified = path.replace('\\', "/");
+    if unified.split('/').any(|raw| raw.trim() == "..") {
+        return false;
+    }
     let comps = normalized_components(path);
     let len = comps.len();
     if len < 8 {
         return false;
     }
     let tail = &comps[len - 8..];
+    let valid_app_dir = tail[1] == "antigravity" || tail[1].starts_with("antigravity-cli");
+    let valid_conv_id = !tail[3].is_empty()
+        && tail[3]
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
     tail[0] == ".gemini"
-        && tail[1] == "antigravity-cli"
+        && valid_app_dir
         && tail[2] == "brain"
-        && !tail[3].is_empty()
+        && valid_conv_id
         && tail[4] == ".system_generated"
         && tail[5] == "steps"
         && !tail[6].is_empty()
@@ -711,11 +719,135 @@ struct ShellWord {
     redirect: bool,
 }
 
+#[derive(Clone, Debug)]
+struct RawShellSegment {
+    words: Vec<ShellWord>,
+    after_pipe: bool,
+}
+
+/// One normalized command invocation extracted by [`parse_shell_commands`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedShellSegment {
+    pub wrappers: Vec<String>,
+    pub cmd_base: String,
+    pub args: Vec<String>,
+    pub after_pipe: bool,
+}
+
+/// Result of [`parse_shell_commands`] across top-level segments, nested shells, and command
+/// substitutions (`$(...)` / `` `...` ``).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedShellCommand {
+    pub segments: Vec<ParsedShellSegment>,
+    pub depth_exceeded: bool,
+}
+
+fn extract_dollar_paren(chars: &[char], start: usize) -> (String, usize) {
+    // Caller guarantees chars[start] == '$' and chars[start + 1] == '('.
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut inner = String::new();
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            inner.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' && i + 1 < chars.len() {
+                inner.push(ch);
+                inner.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            inner.push(ch);
+            if ch == '"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && i + 1 < chars.len() {
+            inner.push(ch);
+            inner.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                inner.push(ch);
+                i += 1;
+            }
+            '"' => {
+                in_double = true;
+                inner.push(ch);
+                i += 1;
+            }
+            '(' => {
+                depth += 1;
+                inner.push(ch);
+                i += 1;
+            }
+            ')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+                inner.push(ch);
+            }
+            _ => {
+                inner.push(ch);
+                i += 1;
+            }
+        }
+    }
+    (inner, i)
+}
+
+fn extract_backtick(chars: &[char], start: usize, in_double_quote: bool) -> (String, usize) {
+    // Caller guarantees chars[start] == '`'.
+    let mut i = start + 1;
+    let mut inner = String::new();
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if matches!(next, '$' | '`' | '\\') || (in_double_quote && next == '"') {
+                inner.push(next);
+            } else {
+                inner.push('\\');
+                inner.push(next);
+            }
+            i += 2;
+            continue;
+        }
+        if ch == '`' {
+            i += 1;
+            break;
+        }
+        inner.push(ch);
+        i += 1;
+    }
+    (inner, i)
+}
+
 /// Quote-aware shell segment & word splitter (splits unquoted `;`, `|`, `&`, `\n`, `\r`, `(`, `)`
-/// into separate command segments while preserving quoted strings and tracking redirection targets).
-fn split_shell_segments(cmd: &str) -> Vec<Vec<ShellWord>> {
-    let mut segments: Vec<Vec<ShellWord>> = Vec::new();
+/// into separate command segments while preserving quoted strings, tracking redirection targets,
+/// and extracting `$(...)` and `` `...` `` command substitutions both unquoted and inside double
+/// quotes).
+fn split_shell_segments_with_subs(cmd: &str) -> (Vec<RawShellSegment>, Vec<String>) {
+    let mut segments: Vec<RawShellSegment> = Vec::new();
+    let mut sub_commands: Vec<String> = Vec::new();
     let mut current_seg: Vec<ShellWord> = Vec::new();
+    let mut current_after_pipe = false;
     let mut raw = String::new();
     let mut unquoted = String::new();
     let mut in_single = false;
@@ -751,9 +883,9 @@ fn split_shell_segments(cmd: &str) -> Vec<Vec<ShellWord>> {
             continue;
         }
         if in_double {
-            raw.push(ch);
             if ch == '\\' && i + 1 < chars.len() {
                 let next = chars[i + 1];
+                raw.push(ch);
                 raw.push(next);
                 if matches!(next, '"' | '\\' | '$' | '`') {
                     unquoted.push(next);
@@ -764,6 +896,31 @@ fn split_shell_segments(cmd: &str) -> Vec<Vec<ShellWord>> {
                 i += 2;
                 continue;
             }
+            if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+                let (inner, next_i) = extract_dollar_paren(&chars, i);
+                for &c in &chars[i..next_i] {
+                    raw.push(c);
+                    unquoted.push(c);
+                }
+                if !inner.trim().is_empty() {
+                    sub_commands.push(inner);
+                }
+                i = next_i;
+                continue;
+            }
+            if ch == '`' {
+                let (inner, next_i) = extract_backtick(&chars, i, true);
+                for &c in &chars[i..next_i] {
+                    raw.push(c);
+                    unquoted.push(c);
+                }
+                if !inner.trim().is_empty() {
+                    sub_commands.push(inner);
+                }
+                i = next_i;
+                continue;
+            }
+            raw.push(ch);
             if ch == '"' {
                 in_double = false;
             } else {
@@ -790,14 +947,39 @@ fn split_shell_segments(cmd: &str) -> Vec<Vec<ShellWord>> {
                 raw.push(ch);
                 raw.push(next);
                 // Preserve Windows-style path backslashes when followed by path chars (`\Users\`),
-                // while unescaping quote/whitespace escapes (`\"`, `\ `).
-                if matches!(next, ' ' | '\t' | '"' | '\'' | ';' | '|' | '&' | '>' | '<') {
+                // while unescaping quote/whitespace/shell-operator escapes (`\"`, `\ `, `\$`, `` \` ``).
+                if matches!(
+                    next,
+                    ' ' | '\t' | '"' | '\'' | ';' | '|' | '&' | '>' | '<' | '$' | '`'
+                ) {
                     unquoted.push(next);
                 } else {
                     unquoted.push('\\');
                     unquoted.push(next);
                 }
                 i += 2;
+            }
+            '$' if i + 1 < chars.len() && chars[i + 1] == '(' => {
+                let (inner, next_i) = extract_dollar_paren(&chars, i);
+                for &c in &chars[i..next_i] {
+                    raw.push(c);
+                    unquoted.push(c);
+                }
+                if !inner.trim().is_empty() {
+                    sub_commands.push(inner);
+                }
+                i = next_i;
+            }
+            '`' => {
+                let (inner, next_i) = extract_backtick(&chars, i, false);
+                for &c in &chars[i..next_i] {
+                    raw.push(c);
+                    unquoted.push(c);
+                }
+                if !inner.trim().is_empty() {
+                    sub_commands.push(inner);
+                }
+                i = next_i;
             }
             ';' | '|' | '&' | '\n' | '\r' | '(' | ')' => {
                 flush_word(
@@ -807,9 +989,24 @@ fn split_shell_segments(cmd: &str) -> Vec<Vec<ShellWord>> {
                     &mut pending_redirect,
                 );
                 if !current_seg.is_empty() {
-                    segments.push(std::mem::take(&mut current_seg));
+                    segments.push(RawShellSegment {
+                        words: std::mem::take(&mut current_seg),
+                        after_pipe: current_after_pipe,
+                    });
                 }
-                i += 1;
+                // `||` is logical OR, not a pipe; single `|` pipes stdout into the next segment.
+                if ch == '|' {
+                    if i + 1 < chars.len() && chars[i + 1] == '|' {
+                        current_after_pipe = false;
+                        i += 2;
+                    } else {
+                        current_after_pipe = true;
+                        i += 1;
+                    }
+                } else {
+                    current_after_pipe = false;
+                    i += 1;
+                }
             }
             '>' => {
                 // Separate redirection operator from preceding/following words.
@@ -856,9 +1053,12 @@ fn split_shell_segments(cmd: &str) -> Vec<Vec<ShellWord>> {
         &mut pending_redirect,
     );
     if !current_seg.is_empty() {
-        segments.push(current_seg);
+        segments.push(RawShellSegment {
+            words: current_seg,
+            after_pipe: current_after_pipe,
+        });
     }
-    segments
+    (segments, sub_commands)
 }
 
 fn has_shell_expansion(raw: &str) -> bool {
@@ -951,15 +1151,232 @@ fn is_wrapper_cmd(cmd_base: &str) -> bool {
     )
 }
 
+fn wrapper_option_takes_value(wrapper: &str, flag: &str) -> bool {
+    match wrapper {
+        "env" => matches!(
+            flag,
+            "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"
+        ),
+        "nice" => matches!(flag, "-n" | "--adjustment"),
+        "sudo" => matches!(
+            flag,
+            "-u" | "-g"
+                | "-C"
+                | "-h"
+                | "-p"
+                | "-t"
+                | "-r"
+                | "-D"
+                | "-R"
+                | "-T"
+                | "-U"
+                | "--user"
+                | "--group"
+                | "--close-from"
+                | "--host"
+                | "--prompt"
+                | "--type"
+                | "--role"
+                | "--chdir"
+                | "--chroot"
+                | "--command-timeout"
+                | "--other-user"
+        ),
+        "timeout" => matches!(flag, "-k" | "-s" | "--kill-after" | "--signal"),
+        "exec" => matches!(flag, "-a"),
+        _ => false,
+    }
+}
+
+/// Strips leading wrapper commands (`env`, `sudo`, `nice`, `timeout`, `command`, `exec`, `nohup`,
+/// `time`) and their options/assignments, returning `(new_idx, wrappers_seen, env_split_strings)`.
+fn strip_wrapper_prefix(seg: &[ShellWord], mut idx: usize) -> (usize, Vec<String>, Vec<String>) {
+    let mut wrappers = Vec::new();
+    let mut split_strings = Vec::new();
+    while idx < seg.len() {
+        let base = word_basename(&seg[idx].unquoted);
+        if !is_wrapper_cmd(&base) {
+            break;
+        }
+        wrappers.push(base.clone());
+        idx += 1;
+        while idx < seg.len() {
+            let tok = seg[idx].unquoted.as_str();
+            if tok == "--" {
+                idx += 1;
+                break;
+            }
+            if matches!(base.as_str(), "env" | "sudo") && is_env_assignment(tok).is_some() {
+                idx += 1;
+                continue;
+            }
+            if tok.starts_with('-') && tok.len() > 1 {
+                if base == "env" {
+                    if let Some(rest) = tok.strip_prefix("--split-string=") {
+                        if !rest.trim().is_empty() {
+                            split_strings.push(rest.to_string());
+                        }
+                    } else if matches!(tok, "-S" | "--split-string") && idx + 1 < seg.len() {
+                        let rest = seg[idx + 1].unquoted.trim();
+                        if !rest.is_empty() {
+                            split_strings.push(rest.to_string());
+                        }
+                    }
+                }
+                if wrapper_option_takes_value(&base, tok) && idx + 1 < seg.len() {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if base == "timeout" && idx < seg.len() {
+            // Skip the single duration positional operand AFTER timeout flags.
+            idx += 1;
+        }
+        while idx < seg.len() && is_env_assignment(&seg[idx].unquoted).is_some() {
+            idx += 1;
+        }
+    }
+    (idx, wrappers, split_strings)
+}
+
+fn is_posix_shell(cmd_base: &str) -> bool {
+    matches!(
+        cmd_base,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish"
+    )
+}
+
+fn is_posix_shell_c_flag(flag_lower: &str) -> bool {
+    if flag_lower == "--command" {
+        return true;
+    }
+    flag_lower.starts_with('-')
+        && !flag_lower.starts_with("--")
+        && flag_lower.len() >= 2
+        && flag_lower[1..].bytes().all(|b| b.is_ascii_alphabetic())
+        && flag_lower[1..].contains('c')
+}
+
+/// Extracts candidate inner shell scripts from a nested shell invocation (`sh -c ...`, `sh -ec ...`,
+/// `bash -xeuc ...`, `pwsh -Command ...`, `cmd /c ...`, and argv-joined forms like Codex's
+/// `bash -lc agentchat update`).
+fn nested_shell_scripts(cmd_base: &str, args: &[ShellWord]) -> Vec<String> {
+    let is_posix = is_posix_shell(cmd_base);
+    let is_pwsh = matches!(cmd_base, "pwsh" | "powershell");
+    let is_cmd = cmd_base == "cmd";
+    if !is_posix && !is_pwsh && !is_cmd {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut j = 0usize;
+    while j + 1 < args.len() {
+        let flag = args[j].unquoted.to_ascii_lowercase();
+        let matched = (is_posix && is_posix_shell_c_flag(&flag))
+            || (is_pwsh && matches!(flag.as_str(), "-command" | "-c"))
+            || (is_cmd && matches!(flag.as_str(), "/c" | "/k"));
+        if matched {
+            let direct = args[j + 1].unquoted.clone();
+            if !direct.trim().is_empty() {
+                out.push(direct);
+            }
+            if j + 2 < args.len() {
+                let joined = args[j + 1..]
+                    .iter()
+                    .map(|w| w.raw.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !joined.trim().is_empty() {
+                    out.push(joined);
+                }
+            }
+            break;
+        }
+        j += 1;
+    }
+    out
+}
+
+fn parse_shell_commands_inner(cmd: &str, depth: usize, out: &mut ParsedShellCommand) {
+    if depth > 3 {
+        out.depth_exceeded = true;
+        return;
+    }
+    let (segments, subs) = split_shell_segments_with_subs(cmd);
+    for sub in subs {
+        parse_shell_commands_inner(&sub, depth + 1, out);
+    }
+    for raw_seg in &segments {
+        let seg = &raw_seg.words;
+        let mut idx = 0usize;
+        while idx < seg.len() && is_env_assignment(&seg[idx].unquoted).is_some() {
+            idx += 1;
+        }
+        let (idx, wrappers, split_strings) = strip_wrapper_prefix(seg, idx);
+        for split_inner in split_strings {
+            parse_shell_commands_inner(&split_inner, depth + 1, out);
+        }
+        if idx >= seg.len() {
+            if !wrappers.is_empty() {
+                out.segments.push(ParsedShellSegment {
+                    wrappers,
+                    cmd_base: String::new(),
+                    args: Vec::new(),
+                    after_pipe: raw_seg.after_pipe,
+                });
+            }
+            continue;
+        }
+        let cmd_base = word_basename(&seg[idx].unquoted);
+        let arg_words = &seg[idx + 1..];
+        let args: Vec<String> = arg_words
+            .iter()
+            .filter(|w| !w.redirect)
+            .map(|w| w.unquoted.clone())
+            .collect();
+        out.segments.push(ParsedShellSegment {
+            wrappers,
+            cmd_base: cmd_base.clone(),
+            args,
+            after_pipe: raw_seg.after_pipe,
+        });
+        for inner in nested_shell_scripts(&cmd_base, arg_words) {
+            parse_shell_commands_inner(&inner, depth + 1, out);
+        }
+    }
+}
+
+/// Parses a shell command string into normalized command segments across pipes, logical operators,
+/// wrappers (`env`, `sudo`, `nice`, `timeout`, ...), nested shells (`sh -ec`, `bash -lc`, ...),
+/// and command substitutions (`$(...)`, `` `...` ``). Sets `depth_exceeded = true` if recursion
+/// exceeds depth 3 (so callers can fail closed).
+#[must_use]
+pub fn parse_shell_commands(cmd: &str) -> ParsedShellCommand {
+    let mut out = ParsedShellCommand {
+        segments: Vec::new(),
+        depth_exceeded: false,
+    };
+    parse_shell_commands_inner(cmd, 0, &mut out);
+    out
+}
+
 fn check_parsed_segments(cmd: &str, depth: usize) -> bool {
     if depth > 3 {
-        return false;
+        return true;
     }
-    let segments = split_shell_segments(cmd);
+    let (segments, subs) = split_shell_segments_with_subs(cmd);
+    for sub in &subs {
+        if is_self_protected_command_inner(sub, depth + 1) {
+            return true;
+        }
+    }
     let mut var_holds_brand_binary = false;
     let mut var_holds_protected_subcmd = false;
-    for seg in &segments {
-        for word in seg {
+    for raw_seg in &segments {
+        for word in &raw_seg.words {
             if let Some((_, val)) = is_env_assignment(&word.unquoted) {
                 let lower = val.to_ascii_lowercase();
                 let base = word_basename(&lower);
@@ -973,7 +1390,8 @@ fn check_parsed_segments(cmd: &str, depth: usize) -> bool {
         }
     }
 
-    for seg in &segments {
+    for raw_seg in &segments {
+        let seg = &raw_seg.words;
         // Track shell variable assignments like `a=agentchat` or `a=update` across segments.
         let mut idx = 0usize;
         while idx < seg.len() {
@@ -991,22 +1409,12 @@ fn check_parsed_segments(cmd: &str, depth: usize) -> bool {
                 break;
             }
         }
-        // Skip wrapper commands (`env FOO=1 ...`, `sudo ...`, `command ...`, `exec ...`, `nohup ...`).
-        while idx < seg.len() {
-            let base = word_basename(&seg[idx].unquoted);
-            if !is_wrapper_cmd(&base) {
-                break;
-            }
-            idx += 1;
-            if base == "timeout" && idx < seg.len() {
-                // Skip duration operand of `timeout`.
-                idx += 1;
-            }
-            while idx < seg.len()
-                && (seg[idx].unquoted.starts_with('-')
-                    || is_env_assignment(&seg[idx].unquoted).is_some())
-            {
-                idx += 1;
+        // Skip wrapper commands (`env -u FOO ...`, `sudo -u root ...`, `nice -n 5 ...`,
+        // `timeout -s KILL 5 ...`, `command ...`, `exec ...`, `nohup ...`).
+        let (idx, _, split_strings) = strip_wrapper_prefix(seg, idx);
+        for split_inner in split_strings {
+            if is_self_protected_command_inner(&split_inner, depth + 1) {
+                return true;
             }
         }
 
@@ -1144,31 +1552,11 @@ fn check_parsed_segments(cmd: &str, depth: usize) -> bool {
             }
         }
 
-        // 6. Nested shell invocation (`sh -c '...'`, `bash -lc "..."`, `pwsh -Command "..."`,
-        //    and argv-joined forms like Codex's `bash -lc agentchat update`).
-        if matches!(
-            cmd_base.as_str(),
-            "sh" | "bash" | "zsh" | "dash" | "pwsh" | "powershell" | "cmd"
-        ) {
-            let mut j = 0usize;
-            while j + 1 < args.len() {
-                let flag = args[j].unquoted.to_ascii_lowercase();
-                if matches!(flag.as_str(), "-c" | "-lc" | "-cl" | "/c" | "-command") {
-                    let inner = if j + 2 == args.len() {
-                        args[j + 1].unquoted.clone()
-                    } else {
-                        args[j + 1..]
-                            .iter()
-                            .map(|w| w.raw.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    };
-                    if is_self_protected_command_inner(&inner, depth + 1) {
-                        return true;
-                    }
-                    break;
-                }
-                j += 1;
+        // 6. Nested shell invocation (`sh -c '...'`, `sh -ec '...'`, `bash -xeuc "..."`,
+        //    `pwsh -Command "..."`, `cmd /c ...`, and argv-joined forms).
+        for inner in nested_shell_scripts(&cmd_base, args) {
+            if is_self_protected_command_inner(&inner, depth + 1) {
+                return true;
             }
         }
     }
@@ -1227,6 +1615,9 @@ fn command_mutates_write_protected_file(normalized: &str) -> bool {
 }
 
 fn is_self_protected_command_inner(cmd: &str, depth: usize) -> bool {
+    if depth > 3 {
+        return true;
+    }
     let squashed = squash_whitespace(cmd);
     let slash_squashed = squash_whitespace_mode(cmd, true);
     // `/usr/local/bin/agentchat approve` and `agentchat.exe approve` both match.
@@ -1364,28 +1755,54 @@ fn patch_paths(text: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Every path a tool input targets (direct path keys, path lists, and `apply_patch` headers).
+fn is_path_like_pattern(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') || trimmed.starts_with('~') {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'/' | b'\\'))
+    {
+        return true;
+    }
+    let unified = trimmed.replace('\\', "/");
+    unified.split('/').any(|comp| comp.trim() == "..")
+}
+
+/// Every path a tool input targets (direct path keys matched case-insensitively, path lists,
+/// absolute/traversal pattern/glob arguments, and `apply_patch` headers).
 #[must_use]
 pub fn tool_paths(tool_input: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let Some(obj) = tool_input.as_object() else {
         return out;
     };
-    for key in PATH_KEYS {
-        if let Some(p) = obj.get(*key).and_then(Value::as_str) {
-            let p = p.trim();
-            if !p.is_empty() {
+    for (key, value) in obj {
+        if PATH_KEYS.iter().any(|pk| key.eq_ignore_ascii_case(pk)) {
+            if let Some(p) = value.as_str().map(str::trim).filter(|p| !p.is_empty()) {
                 out.push(p.to_string());
             }
-        }
-    }
-    for key in PATH_LIST_KEYS {
-        if let Some(items) = obj.get(*key).and_then(Value::as_array) {
-            for item in items {
-                if let Some(p) = item.as_str().map(str::trim).filter(|p| !p.is_empty()) {
-                    out.push(p.to_string());
+        } else if PATH_LIST_KEYS.iter().any(|pk| key.eq_ignore_ascii_case(pk)) {
+            if let Some(items) = value.as_array() {
+                for item in items {
+                    if let Some(p) = item.as_str().map(str::trim).filter(|p| !p.is_empty()) {
+                        out.push(p.to_string());
+                    }
                 }
             }
+        } else if PATTERN_PATH_KEYS
+            .iter()
+            .any(|pk| key.eq_ignore_ascii_case(pk))
+            && let Some(p) = value.as_str().map(str::trim)
+            && is_path_like_pattern(p)
+        {
+            out.push(p.to_string());
         }
     }
     for key in PATCH_KEYS {
@@ -1535,6 +1952,23 @@ pub fn evaluate_tool(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadPathRequirement {
+    Required,
+    OptionalDefaultsToCwd,
+    None,
+}
+
+fn read_path_requirement(tool_name: &str) -> ReadPathRequirement {
+    match tool_name {
+        "TodoWrite" | "TodoRead" | "update_plan" => ReadPathRequirement::None,
+        "Grep" | "Glob" | "grep_search" | "find_by_name" | "grep" | "glob" => {
+            ReadPathRequirement::OptionalDefaultsToCwd
+        }
+        _ => ReadPathRequirement::Required,
+    }
+}
+
 /// Classifies one tool call of a confined live turn with an explicit [`ConfineScope`].
 #[must_use]
 pub fn evaluate_tool_with_scope(
@@ -1582,7 +2016,14 @@ pub fn evaluate_tool_with_scope(
 
     if is_read {
         if paths.is_empty() {
-            return ConfineVerdict::Allow;
+            return match read_path_requirement(tool_name) {
+                ReadPathRequirement::Required => {
+                    ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE)
+                }
+                ReadPathRequirement::OptionalDefaultsToCwd | ReadPathRequirement::None => {
+                    ConfineVerdict::Allow
+                }
+            };
         }
         if capability == ConfineCapability::WorkspaceActions
             && read_scope == ReadScope::HarnessWithFences
@@ -2651,6 +3092,203 @@ mod tests {
                     true,
                 ),
                 ConfineVerdict::HardDeny(reasons::ASK_THIRD_PEER)
+            );
+        }
+    }
+
+    #[test]
+    fn t01_shell_parser_bypasses_and_depth_limit_fail_closed() {
+        for bypass in [
+            // Double-quoted and unquoted command substitutions (`$(...)` and backticks).
+            r#"echo "$(agentchat update)""#,
+            r#"echo "`agentchatd`""#,
+            "echo `agentchat update`",
+            "echo $(agentchat approve hd_1)",
+            r#"a="$(agentchat-mcp)""#,
+            // Wrapper value-taking options (`env`, `nice`, `sudo`, `timeout`, `env -S`).
+            "env -u FOO agentchat update",
+            "env --unset FOO agentchat approve hd_1",
+            "env -C /tmp agentchatd",
+            r#"env -S "agentchat update""#,
+            "nice -n 5 agentchat approve hd_1",
+            "nice --adjustment 10 agentchat update",
+            "sudo -u root agentchatd",
+            "sudo -g wheel -u root agentchat update",
+            "timeout -s KILL 5 agentchat update",
+            "timeout -k 2 -s TERM 5 agentchat approve hd_1",
+            "timeout --signal KILL 5 agentchatd",
+            "sudo -u root env -u PATH timeout -s TERM 5 nice -n 5 agentchat update",
+            // Combined POSIX shell `-c` flags and extra args after `-c` script.
+            "sh -ec 'agentchat update'",
+            "bash -xc 'agentchatd'",
+            "bash -xeuc 'agentchat approve hd_1'",
+            "zsh -fc 'agentchat update'",
+            "ksh -ec 'agentchat update'",
+            "fish -c 'agentchat update'",
+            "sh -c 'agentchat update' ignored_arg0",
+            // Recursion depth > 3 fails CLOSED (even for benign innermost body).
+            r#"sh -c "sh -c \"sh -c 'sh -c \\\"echo hi\\\"'\"""#,
+            "echo $(echo $(echo $(echo $(echo hi))))",
+        ] {
+            assert!(
+                is_self_protected_command(bypass),
+                "expected T-01 bypass to be hard-denied: {bypass}"
+            );
+        }
+
+        // Benign commands without substitutions (and escaped `\$` / `` \` ``) stay allowed.
+        for benign in [
+            r#"echo "agentchat update""#,
+            r#"echo "\$(agentchat update)""#,
+            r#"echo "\`agentchatd\`""#,
+            "echo '$(agentchat update)'",
+            "rg agentchatd src/",
+            "env -u FOO cargo test",
+            "nice -n 5 cargo test",
+            "timeout -s TERM 30 cargo test",
+            "sh -ec 'cargo test'",
+            r#"echo "$(date)""#,
+        ] {
+            assert!(
+                !is_self_protected_command(benign),
+                "expected benign command to remain allowed: {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn t09_read_tool_path_extraction_and_fail_closed_requirements() {
+        // Antigravity `view_code_item` uses PascalCase `File`.
+        let vci = json!({"File": "/etc/passwd", "NodePath": "X"});
+        assert_eq!(tool_paths(&vci), vec!["/etc/passwd"]);
+        assert_eq!(
+            ro(HarnessKind::Agy, "view_code_item", &vci, false),
+            ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE)
+        );
+        assert_eq!(
+            ro(HarnessKind::Agy, "view_code_item", &vci, true),
+            ConfineVerdict::Allow
+        );
+
+        // Required-path read tools fail CLOSED when no recognized path key is present.
+        assert_eq!(
+            ro(
+                HarnessKind::Claude,
+                "Read",
+                &json!({"unknown": "/etc/shadow"}),
+                true
+            ),
+            ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE)
+        );
+        assert_eq!(
+            ro(HarnessKind::Agy, "view_file", &json!({}), true),
+            ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE)
+        );
+        assert_eq!(
+            ro(HarnessKind::Agy, "list_dir", &json!({}), true),
+            ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE)
+        );
+
+        // Glob / Grep with absolute or `..` pattern/glob undergo path checking.
+        let abs_glob = json!({"pattern": "/etc/**"});
+        assert_eq!(tool_paths(&abs_glob), vec!["/etc/**"]);
+        assert_eq!(
+            ro(HarnessKind::Claude, "Glob", &abs_glob, false),
+            ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE)
+        );
+        let trav_glob = json!({"pattern": "../../.ssh/*"});
+        assert_eq!(tool_paths(&trav_glob), vec!["../../.ssh/*"]);
+        assert_eq!(
+            ro(HarnessKind::Claude, "Glob", &trav_glob, false),
+            ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE)
+        );
+        let win_glob = json!({"Pattern": r"C:\Windows\System32\*"});
+        assert_eq!(tool_paths(&win_glob), vec![r"C:\Windows\System32\*"]);
+
+        // Relative Grep/Glob patterns and no-path tools stay allowed.
+        assert_eq!(
+            ro(
+                HarnessKind::Claude,
+                "Grep",
+                &json!({"pattern": "foo"}),
+                false
+            ),
+            ConfineVerdict::Allow
+        );
+        assert_eq!(
+            ro(
+                HarnessKind::Claude,
+                "Glob",
+                &json!({"pattern": "src/**/*.rs"}),
+                false
+            ),
+            ConfineVerdict::Allow
+        );
+        assert_eq!(
+            ro(
+                HarnessKind::Claude,
+                "TodoWrite",
+                &json!({"todos": []}),
+                false
+            ),
+            ConfineVerdict::Allow
+        );
+        assert_eq!(
+            ro(
+                HarnessKind::Codex,
+                "update_plan",
+                &json!({"plan": []}),
+                false
+            ),
+            ConfineVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn t10_harness_spill_read_path_supports_antigravity_profiles_and_blocks_traversal() {
+        for ok_spill in [
+            "/home/alice/.gemini/antigravity-cli/brain/bb0ebc12-ae01/.system_generated/steps/12/output.txt",
+            "/home/alice/.gemini/antigravity-cli-cliproxy/brain/bb0ebc12-ae01/.system_generated/steps/12/output.txt",
+            "/home/alice/.gemini/antigravity/brain/bb0ebc12-ae01/.system_generated/steps/12/output.txt",
+            r"C:\Users\dev\.gemini\antigravity-cli-dev\brain\conv_1\.system_generated\steps\0\output.txt",
+        ] {
+            assert!(
+                is_harness_spill_read_path(ok_spill),
+                "expected ok: {ok_spill}"
+            );
+            assert!(
+                !is_external_read_protected_path(ok_spill),
+                "expected readable: {ok_spill}"
+            );
+            // Writes remain unconditionally hard-denied.
+            assert_eq!(
+                act(
+                    HarnessKind::Agy,
+                    "write_file",
+                    &json!({"Path": ok_spill}),
+                    true
+                ),
+                ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH)
+            );
+        }
+
+        for blocked in [
+            // Raw `..` traversal rejected before normalization.
+            "/home/alice/.gemini/antigravity-cli/brain/x/../bb0ebc12-ae01/.system_generated/steps/12/output.txt",
+            "/home/alice/.gemini/antigravity/brain/bb0ebc12/.system_generated/steps/12/../../config/mcp_config.json",
+            "/home/alice/.gemini/antigravity-cli-cliproxy/mcp_config.json",
+            "/home/alice/.gemini/antigravity/brain/bb0ebc12/.system_generated/logs/transcript.jsonl",
+            "/home/alice/.gemini/other-app/brain/bb0ebc12/.system_generated/steps/12/output.txt",
+            "/home/alice/.gemini/antigravity/brain/bad$id/.system_generated/steps/12/output.txt",
+            "/home/alice/.gemini/antigravity/brain/bb0ebc12/.system_generated/steps/12a/output.txt",
+        ] {
+            assert!(
+                !is_harness_spill_read_path(blocked),
+                "expected blocked: {blocked}"
+            );
+            assert!(
+                is_external_read_protected_path(blocked),
+                "expected protected: {blocked}"
             );
         }
     }

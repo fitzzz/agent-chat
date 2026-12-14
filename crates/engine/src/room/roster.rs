@@ -339,11 +339,17 @@ impl Engine {
         if st.room_threads.get(thread) == Some(&val) {
             return false;
         }
-        while st.room_threads.len() >= MAX_ROOM_THREADS {
-            if let Some(oldest) = st.room_threads_order.pop_front() {
-                st.room_threads.remove(&oldest);
-            } else {
-                break;
+        let existed = st.room_threads.contains_key(thread);
+        if existed {
+            // `T-35` (`AST-055`): unlink existing entry so rebinding never duplicates queue slots.
+            st.room_threads_order.retain(|k| k != thread);
+        } else {
+            while st.room_threads.len() >= MAX_ROOM_THREADS {
+                if let Some(oldest) = st.room_threads_order.pop_front() {
+                    st.room_threads.remove(&oldest);
+                } else {
+                    break;
+                }
             }
         }
         st.room_threads.insert(thread.clone(), val);
@@ -360,6 +366,7 @@ impl Engine {
         room_session: Option<SharedSessionId>,
         room_host: Option<DeviceAddr>,
     ) {
+        const MAX_UNREAD_DAEMON_NOTICES_PER_ENDPOINT: usize = 32;
         let ticket = self.inner.ids.task();
         let thread = self.inner.ids.thread();
         let now = self.now();
@@ -389,6 +396,7 @@ impl Engine {
             last_ring_floor: false,
             peer: None,
             live_capability: None,
+            owner_approved: false,
             session_closed_title: None,
             origin_evidence: None,
             peer_route_grant: None,
@@ -396,11 +404,43 @@ impl Engine {
             seq: 0,
             reply_optional: false,
             quiet_ride_along: false,
-            room_session,
+            room_session: room_session.clone(),
             room_host,
             source_envelope_id: None,
         };
-        self.state().inbox.push(entry);
+        {
+            let mut st = self.state();
+            // `T-35` (`OPUS-05`): coalesce unread room `DaemonNotice` entries for the same
+            // `(endpoint, room_session)` so repeated pause/roster churn cannot append unbounded
+            // duplicates, and cap unread `DaemonNotice` entries per endpoint.
+            if room_session.is_some() {
+                st.inbox.retain(|e| {
+                    !(e.endpoint.as_ref() == Some(ep)
+                        && e.lease.is_none()
+                        && e.item.item_kind == Some(InboxItemKind::DaemonNotice)
+                        && e.room_session == room_session)
+                });
+            }
+            st.inbox.push(entry);
+            let mut unread_notice_indices: Vec<usize> = st
+                .inbox
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.endpoint.as_ref() == Some(ep)
+                        && e.lease.is_none()
+                        && e.item.item_kind == Some(InboxItemKind::DaemonNotice)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if unread_notice_indices.len() > MAX_UNREAD_DAEMON_NOTICES_PER_ENDPOINT {
+                let excess = unread_notice_indices.len() - MAX_UNREAD_DAEMON_NOTICES_PER_ENDPOINT;
+                unread_notice_indices.truncate(excess);
+                for idx in unread_notice_indices.into_iter().rev() {
+                    st.inbox.remove(idx);
+                }
+            }
+        }
         self.persist_inbox().await;
         if self.confined_turn(ep).is_none() {
             let bell = build_daemon_notice_doorbell(
@@ -756,6 +796,13 @@ impl Engine {
                     muted_members: prev
                         .as_ref()
                         .map_or_else(BTreeSet::new, |p| p.muted_members.clone()),
+                    retired_epochs: prev
+                        .as_ref()
+                        .map_or_else(Vec::new, |p| p.retired_epochs.clone()),
+                    last_pause_notice_epoch: prev
+                        .as_ref()
+                        .filter(|p| p.epoch == room.epoch)
+                        .and_then(|p| p.last_pause_notice_epoch),
                 };
                 if just_joined_grant != Some(&member.grant)
                     && let Some(notice) = diff_roster_notice(
@@ -824,7 +871,7 @@ impl Engine {
             };
             let member = room.members.remove(&member_key)?;
             room.next_seq_by_member.remove(&member_key);
-            room.recent_optional_tasks.remove(&member_key);
+            let evicted_optional_tasks = room.recent_optional_tasks.remove(&member_key);
             let was_active = room.active;
             if was_active {
                 room.rev = room.rev.saturating_add(1);
@@ -832,6 +879,12 @@ impl Engine {
             let room_cloned = room.clone();
             if member.local_pair {
                 st.guest_rooms.remove(&member.grant);
+            }
+            // `T-23` (`AST-004`): remove optional fan-out tickets tracked for the departing member.
+            if let Some(tasks) = evicted_optional_tasks {
+                for tk in tasks {
+                    st.tickets.remove(&tk);
+                }
             }
             (member, room_cloned, was_active)
         };
@@ -885,6 +938,12 @@ impl Engine {
                 for m in room.members.values() {
                     if m.local_pair {
                         st.guest_rooms.remove(&m.grant);
+                    }
+                }
+                // `T-23` (`AST-004`): clean up all tracked optional relay tickets on room close.
+                for tasks in room.recent_optional_tasks.values() {
+                    for tk in tasks {
+                        st.tickets.remove(tk);
                     }
                 }
             }
@@ -947,16 +1006,17 @@ impl Engine {
                     "room_state grant is missing, revoked, or expired".to_string(),
                 )
             })?;
+        // `T-24` (`AST-046`): allow dual-role endpoints (host of one share, guest of another);
+        // the active `ReceivedShare` match below proves `grant` is an inbound guest share from
+        // `header.from` for `session`.
         let local_session = self
             .inner
             .store
             .get_shared_session(&local_grant.session)
             .await?
-            .filter(|s| !s.stopped && s.is_grantee)
+            .filter(|s| !s.stopped)
             .ok_or_else(|| {
-                EngineError::Forbidden(
-                    "room_state rejected on owner reverse route or stopped session".to_string(),
-                )
+                EngineError::Forbidden("room_state rejected on stopped session".to_string())
             })?;
 
         let received = self
@@ -1026,16 +1086,37 @@ impl Engine {
 
         let late_arrival = !self.state().pending_room_state_connects.contains(grant);
         let notice = {
+            const MAX_RETIRED_EPOCHS: usize = 16;
+            const EPOCH_NOTICE_WINDOW_MS: u64 = 60_000;
+            const EPOCH_NOTICE_MAX_PER_WINDOW: u32 = 3;
             let mut st = self.state();
             if let Some(existing) = st.guest_rooms.get(grant) {
-                // Accept any `rev` when `epoch` differs (`T-19`), otherwise require strictly increasing `rev`.
+                // `T-35` (`AST-049`): drop delayed `RoomState` carrying a retired non-zero epoch.
+                if epoch != 0 && existing.retired_epochs.contains(&epoch) {
+                    return Ok(());
+                }
+                // Accept any new `epoch` (`T-19`), otherwise require strictly increasing `rev`.
                 let same_epoch = existing.epoch == epoch;
                 if same_epoch && existing.rev >= rev {
                     return Ok(());
                 }
             }
             let prev = st.guest_rooms.get(grant).cloned();
-            let notice = diff_roster_notice(
+            let epoch_changed = prev.as_ref().is_some_and(|p| p.epoch != epoch);
+            let mut retired_epochs = prev
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.retired_epochs.clone());
+            if epoch_changed
+                && let Some(old_epoch) = prev.as_ref().map(|p| p.epoch).filter(|&e| e != 0)
+                && !retired_epochs.contains(&old_epoch)
+            {
+                retired_epochs.push(old_epoch);
+                if retired_epochs.len() > MAX_RETIRED_EPOCHS {
+                    let excess = retired_epochs.len() - MAX_RETIRED_EPOCHS;
+                    retired_epochs.drain(..excess);
+                }
+            }
+            let raw_notice = diff_roster_notice(
                 &clean_title,
                 prev.as_ref().map(|p| p.members.as_slice()),
                 &clean_members,
@@ -1044,6 +1125,24 @@ impl Engine {
                 None,
                 late_arrival,
             );
+            // `T-35` (`OPUS-05`): rate-limit alternating-epoch `RoomState` notices per grant.
+            let notice = if epoch_changed && raw_notice.is_some() {
+                let entry = st
+                    .room_state_epoch_rate
+                    .entry(grant.clone())
+                    .or_insert((now, 0));
+                if now.0.saturating_sub(entry.0.0) >= EPOCH_NOTICE_WINDOW_MS {
+                    *entry = (now, 1);
+                    raw_notice
+                } else if entry.1 >= EPOCH_NOTICE_MAX_PER_WINDOW {
+                    None
+                } else {
+                    entry.1 = entry.1.saturating_add(1);
+                    raw_notice
+                }
+            } else {
+                raw_notice
+            };
             st.guest_rooms.insert(
                 grant.clone(),
                 GuestRoom {
@@ -1054,7 +1153,7 @@ impl Engine {
                     rev,
                     title: clean_title.clone(),
                     default_thread: prev.as_ref().and_then(|p| p.default_thread.clone()),
-                    last_seq: if prev.as_ref().is_some_and(|p| p.epoch != epoch) {
+                    last_seq: if epoch_changed {
                         0
                     } else {
                         prev.as_ref().map_or(0, |p| p.last_seq)
@@ -1066,6 +1165,12 @@ impl Engine {
                     muted_members: prev
                         .as_ref()
                         .map_or_else(BTreeSet::new, |p| p.muted_members.clone()),
+                    retired_epochs,
+                    last_pause_notice_epoch: if epoch_changed {
+                        None
+                    } else {
+                        prev.as_ref().and_then(|p| p.last_pause_notice_epoch)
+                    },
                 },
             );
             notice
@@ -1116,6 +1221,11 @@ impl Engine {
             }
             if gr.default_thread.is_none() {
                 gr.default_thread = Some(thread.clone());
+                needs_persist = true;
+            }
+            // `T-35` (`OPUS-05`): reset pause-notice debounce on a real (non-auto) post.
+            if !tag.auto && gr.last_pause_notice_epoch.is_some() {
+                gr.last_pause_notice_epoch = None;
                 needs_persist = true;
             }
             (gr.title.clone(), gr.members.clone(), gr.host.clone())
@@ -1294,6 +1404,8 @@ impl Engine {
         let to = if ticket.reply_text.is_some() {
             let own = self.own_room_author("");
             Some(format_member_label(&own.handle, &own.display_name))
+        } else if let Some(ref label) = ticket.room.room_to_label {
+            Some(label.clone())
         } else if ticket.room.reply_optional {
             Some("everyone".to_string())
         } else {

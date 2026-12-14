@@ -158,24 +158,34 @@ impl Engine {
                 pruned = true;
                 continue;
             }
-            if bridge.created_at.as_millis() > 0
-                && now > bridge.created_at.saturating_add_secs(max_ttl_s)
-            {
-                pruned = true;
-                continue;
-            }
-            // Skip already-terminal hub tasks persisted in SQLite (`T-07`).
-            if let Ok(Some((state, _, _))) = self.inner.store.task_get(&hub_task).await
-                && matches!(
-                    state,
-                    TaskState::Completed
-                        | TaskState::Rejected
-                        | TaskState::Canceled
-                        | TaskState::Failed
-                )
-            {
-                pruned = true;
-                continue;
+            // `T-08` (`AST-064`) & `T-24` (`AST-037`): Keep bridges with `pending_terminal`
+            // intact so `resume_pending_room_relays` durably forwards their terminal status to
+            // the asker before deleting them. Convert same-scope offline-expired non-legacy
+            // bridges into `pending_terminal = Some((Rejected, Some(Expired)))` so askers are
+            // notified instead of hanging forever!
+            if bridge.pending_terminal.is_none() {
+                if bridge.created_at.as_millis() > 0
+                    && now > bridge.created_at.saturating_add_secs(max_ttl_s)
+                {
+                    if bridge.legacy_broadcast {
+                        pruned = true;
+                        continue;
+                    }
+                    bridge.pending_terminal =
+                        Some((TaskState::Rejected, Some(ReasonCode::Expired)));
+                    pruned = true;
+                } else if let Ok(Some((state, _, _))) = self.inner.store.task_get(&hub_task).await
+                    && matches!(
+                        state,
+                        TaskState::Completed
+                            | TaskState::Rejected
+                            | TaskState::Canceled
+                            | TaskState::Failed
+                    )
+                {
+                    pruned = true;
+                    continue;
+                }
             }
             // Never carry peer plaintext forward (`T-07`, `T-26`).
             bridge.question_text.clear();
@@ -228,6 +238,7 @@ impl Engine {
                         room_session: Some(bridge.room_session.clone()),
                         room_host: Some(me.clone()),
                         room_author_label: None,
+                        room_to_label: None,
                     },
                 });
             st.room_relays.insert(hub_task, bridge);
@@ -286,50 +297,101 @@ impl Engine {
         }
     }
 
+    /// Resumes any `RoomRelayBridge`s with `pending_terminal.is_some()` (from transient
+    /// `outbox_reserve` failure or offline expiry), deleting each bridge only after
+    /// `forward_bridge_terminal_status` durably queues the status to the asker (`T-08`, `T-24`).
+    pub(crate) async fn resume_pending_room_relays(&self) {
+        let pending: Vec<(TaskId, RoomRelayBridge, TaskState, Option<ReasonCode>)> = {
+            let st = self.state();
+            st.room_relays
+                .iter()
+                .filter_map(|(tk, b)| {
+                    b.pending_terminal
+                        .map(|(state, reason)| (tk.clone(), b.clone(), state, reason))
+                })
+                .collect()
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let mut removed_any = false;
+        for (hub_task, bridge, state, reason) in pending {
+            self.set_ticket_state(&hub_task, state, reason);
+            let _ = self
+                .inner
+                .store
+                .task_set(&hub_task, state, reason, None)
+                .await;
+            if bridge.legacy_broadcast {
+                if self.state().room_relays.remove(&hub_task).is_some() {
+                    removed_any = true;
+                }
+                continue;
+            }
+            let settled = self
+                .forward_bridge_terminal_status(&bridge, state, reason)
+                .await;
+            if settled {
+                if self.state().room_relays.remove(&hub_task).is_some() {
+                    removed_any = true;
+                }
+                if state != TaskState::Completed {
+                    self.settle_bystander_bridge_failure(&bridge).await;
+                }
+            }
+        }
+        if removed_any {
+            self.persist_room_relays().await;
+            self.bump();
+        }
+    }
+
     /// Sweeps expired `RoomRelayBridge`s (`> max_ttl_s`), failing their `hub_task` and notifying
-    /// remote askers (`T-07`). Called from `prune_terminal_tickets`.
+    /// remote askers (`T-07`, `T-08` / `AST-064`). Called from `prune_terminal_tickets` / tick.
     pub(crate) async fn sweep_expired_room_relays(&self) {
         let now = self.now();
         let max_ttl_s = u64::from(self.limits().max_ttl_s);
-        let expired: Vec<RoomRelayBridge> = {
+        let mut legacy_expired: Vec<TaskId> = Vec::new();
+        let mut marked_pending = false;
+        {
             let mut st = self.state();
             let keys: Vec<TaskId> = st
                 .room_relays
                 .iter()
                 .filter(|(_, b)| {
-                    b.created_at.as_millis() > 0
+                    b.pending_terminal.is_none()
+                        && b.created_at.as_millis() > 0
                         && now > b.created_at.saturating_add_secs(max_ttl_s)
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
-            keys.into_iter()
-                .filter_map(|k| st.room_relays.remove(&k))
-                .collect()
-        };
-        if expired.is_empty() {
-            return;
+            for k in keys {
+                if let Some(b) = st.room_relays.get_mut(&k) {
+                    if b.legacy_broadcast {
+                        legacy_expired.push(k);
+                    } else {
+                        b.pending_terminal = Some((TaskState::Rejected, Some(ReasonCode::Expired)));
+                        marked_pending = true;
+                    }
+                }
+            }
+            for k in &legacy_expired {
+                st.room_relays.remove(k);
+            }
         }
-        self.persist_room_relays().await;
-        for b in expired {
-            self.set_ticket_state(&b.hub_task, TaskState::Rejected, Some(ReasonCode::Expired));
+        if !legacy_expired.is_empty() || marked_pending {
+            self.persist_room_relays().await;
+        }
+        for tk in legacy_expired {
+            self.set_ticket_state(&tk, TaskState::Rejected, Some(ReasonCode::Expired));
             let _ = self
                 .inner
                 .store
-                .task_set(
-                    &b.hub_task,
-                    TaskState::Rejected,
-                    Some(ReasonCode::Expired),
-                    None,
-                )
+                .task_set(&tk, TaskState::Rejected, Some(ReasonCode::Expired), None)
                 .await;
-            if !b.legacy_broadcast {
-                self.forward_bridge_terminal_status(
-                    &b,
-                    TaskState::Rejected,
-                    Some(ReasonCode::Expired),
-                )
-                .await;
-            }
+        }
+        if marked_pending {
+            self.resume_pending_room_relays().await;
         }
     }
 
@@ -354,7 +416,13 @@ impl Engine {
         };
         let mut stale_host_grants: Vec<GrantId> = Vec::new();
         for (sid, members) in host_snapshot {
-            let session_stopped = self.session_record(&sid).await.map_or(true, |s| s.stopped);
+            // `T-24` (`AST-048`): Only close a host room when its session is definitively stopped
+            // or `NotFound`; defer pruning on transient store errors!
+            let session_stopped = match self.session_record(&sid).await {
+                Ok(s) => s.stopped,
+                Err(EngineError::NotFound(_)) => true,
+                Err(_) => false,
+            };
             if session_stopped {
                 self.host_room_close(&sid).await;
                 continue;
@@ -433,21 +501,24 @@ impl Engine {
         };
         let mut newly_announced = Vec::new();
         for record in received {
+            let group_eligible = self
+                .state()
+                .grant_group_eligible
+                .get(&record.grant)
+                .copied();
+            // Skip shares explicitly known to be non-group links (`T-01`).
+            if group_eligible == Some(false) {
+                continue;
+            }
+            // `T-35` (`AST-063`): Re-announce `CAP_ROOM_V1` for active received shares lacking a
+            // `GuestRoom` whenever `SessionConnect` has not yet been confirmed `delivered_live`
+            // (including prior `WillRetry` sends), while never spamming non-group 1:1 shares or
+            // already-confirmed announcements.
             if record.owner == me
                 || revoked.contains(&record.grant)
                 || announced.contains(&record.grant)
                 || guest_room_grants.contains(&record.grant)
                 || self.is_received_share_expired(&record, now).await
-            {
-                continue;
-            }
-            // Skip shares explicitly known to be non-group links (`T-01`).
-            if self
-                .state()
-                .grant_group_eligible
-                .get(&record.grant)
-                .copied()
-                == Some(false)
             {
                 continue;
             }
@@ -465,7 +536,9 @@ impl Engine {
             else {
                 continue;
             };
-            if local_session.stopped || !local_session.is_grantee {
+            // `T-24` (`AST-046`): Allow dual-role endpoints (hosting a share with
+            // `is_grantee == false` while also holding a matching active `ReceivedShare`).
+            if local_session.stopped {
                 continue;
             }
             let Ok(Some(owner_pin)) = self.inner.store.get_pinned_device(&record.owner).await
@@ -506,7 +579,10 @@ impl Engine {
             if matches!(
                 self.send_body(&record.owner, &record.grant, body, false)
                     .await,
-                Ok(SendOutcome::Sent { .. })
+                Ok(SendOutcome::Sent {
+                    delivered_live: true,
+                    ..
+                })
             ) {
                 newly_announced.push(record.grant);
             }

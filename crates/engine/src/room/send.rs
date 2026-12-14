@@ -3,8 +3,8 @@
 //! / `settle_outbound_send_outcome`) (`T-02`, `T-06`, `T-08`, `T-10`, `T-11`, `T-12`, `T-15`, `T-16`,
 //! `T-17`, `T-19`, `T-20`, `T-26`).
 
-use agentchat_ipc_contract::{AskParams, AskResult, ClientKind, ReplyResult};
-use agentchat_policy::{InboxItemKind, PeerOrigin, guidance};
+use agentchat_ipc_contract::{AskParams, AskResult, ClientKind, DeliveryId, ReplyResult};
+use agentchat_policy::{PeerOrigin, guidance};
 use agentchat_ports::EndpointId;
 use agentchat_protocol::{
     BodyKind, ContentRef, DeviceAddr, EnvelopeBody, GrantId, Intent, ParticipantId, ReasonCode,
@@ -18,7 +18,7 @@ use super::model::{
 };
 use super::{format_legacy_group_prefix, format_member_label};
 use crate::ask::preambles_for_reply;
-use crate::engine::{Caller, Direction, Engine, EngineError, StoredOutboundTicket, Ticket};
+use crate::engine::{Caller, ConnId, Direction, Engine, EngineError, StoredOutboundTicket, Ticket};
 use crate::live::ConfinedTurn;
 use crate::local::LocalTaskBridge;
 use crate::origin::PeerRouteKey;
@@ -41,6 +41,7 @@ struct TerminalBroadcastTicket<'a> {
     host: &'a DeviceAddr,
     state: TaskState,
     reason: Option<ReasonCode>,
+    to_label: Option<String>,
 }
 
 impl Engine {
@@ -147,11 +148,12 @@ impl Engine {
     pub(crate) async fn ask_group(
         &self,
         caller: &Caller,
+        conn: Option<ConnId>,
         params: AskParams,
         resolved: ResolvedRoomTarget,
         confined: Option<&ConfinedTurn>,
         legacy_inform_coerced: bool,
-    ) -> Result<AskResult, EngineError> {
+    ) -> Result<(AskResult, Option<DeliveryId>), EngineError> {
         // Refuse non-`Ask` intents (`RequestAction`, `Handoff`) in group chats (`T-19`).
         let effective_intent = agentchat_policy::canonical_request_intent(params.intent);
         if effective_intent != Intent::Ask {
@@ -167,6 +169,7 @@ impl Engine {
             return self
                 .ask_as_host_room(
                     caller,
+                    conn,
                     params,
                     resolved,
                     effective_intent,
@@ -177,6 +180,7 @@ impl Engine {
         }
         self.ask_as_guest_room(
             caller,
+            conn,
             params,
             resolved,
             effective_intent,
@@ -186,15 +190,20 @@ impl Engine {
         .await
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "group-chat ask parameters threaded from ask_inner"
+    )]
     async fn ask_as_host_room(
         &self,
         caller: &Caller,
+        conn: Option<ConnId>,
         params: AskParams,
         resolved: ResolvedRoomTarget,
         effective_intent: Intent,
         auto: bool,
         legacy_inform_coerced: bool,
-    ) -> Result<AskResult, EngineError> {
+    ) -> Result<(AskResult, Option<DeliveryId>), EngineError> {
         let room_session = resolved.room().session.clone();
         let room_title = resolved.room().title.clone();
         let me = self.me();
@@ -246,16 +255,20 @@ impl Engine {
                         host: &me,
                         state: TaskState::Rejected,
                         reason: Some(ReasonCode::Unavailable),
+                        to_label: None,
                     })
                     .await;
-                    return Ok(AskResult::rejected(
-                        task,
-                        thread,
-                        ReasonCode::Unavailable,
-                        wake,
-                        has_active_interest,
-                        Some(room_title),
-                        Some(guidance::GROUP_EMPTY_ROOM_GUIDANCE.to_string()),
+                    return Ok((
+                        AskResult::rejected(
+                            task,
+                            thread,
+                            ReasonCode::Unavailable,
+                            wake,
+                            has_active_interest,
+                            Some(room_title),
+                            Some(guidance::GROUP_EMPTY_ROOM_GUIDANCE.to_string()),
+                        ),
+                        None,
                     ));
                 }
 
@@ -318,15 +331,19 @@ impl Engine {
                         host: &me,
                         state: TaskState::Rejected,
                         reason: Some(code),
+                        to_label: Some(to_label.clone()),
                     })
                     .await;
-                    return Ok(AskResult::rejected(
-                        task,
-                        thread,
-                        code,
-                        wake,
-                        has_active_interest,
-                        Some(room_title),
+                    return Ok((
+                        AskResult::rejected(
+                            task,
+                            thread,
+                            code,
+                            wake,
+                            has_active_interest,
+                            Some(room_title),
+                            None,
+                        ),
                         None,
                     ));
                 }
@@ -385,25 +402,57 @@ impl Engine {
                             host: &me,
                             state: TaskState::Rejected,
                             reason: Some(code),
+                            to_label: Some(to_label.clone()),
                         })
                         .await;
-                        return Ok(AskResult::rejected(
-                            task,
-                            thread,
-                            code,
-                            wake,
-                            has_active_interest,
-                            Some(room_title),
+                        return Ok((
+                            AskResult::rejected(
+                                task,
+                                thread,
+                                code,
+                                wake,
+                                has_active_interest,
+                                Some(room_title),
+                                None,
+                            ),
                             None,
                         ));
                     }
                 };
 
+                // `T-23` (`AST-001`): Non-empty recipient fan-out delivering to ZERO destinations
+                // MUST settle as `Rejected(Unavailable)` instead of falsely claiming `Completed`!
+                if report.delivered_grants.is_empty() {
+                    self.record_terminal_broadcast_ticket(TerminalBroadcastTicket {
+                        task: &task,
+                        thread: &thread,
+                        endpoint: caller.endpoint.clone(),
+                        room_session: &room_session,
+                        host: &me,
+                        state: TaskState::Rejected,
+                        reason: Some(ReasonCode::Unavailable),
+                        to_label: Some(to_label.clone()),
+                    })
+                    .await;
+                    return Ok((
+                        AskResult::rejected(
+                            task,
+                            thread,
+                            ReasonCode::Unavailable,
+                            wake,
+                            has_active_interest,
+                            Some(room_title),
+                            None,
+                        ),
+                        None,
+                    ));
+                }
+
                 if streak.emit_notice {
                     self.emit_breaker_pause_notice(&room_session).await;
                 }
 
-                // Persist terminal Completed ticket so `mcp.status` resolves host broadcasts (`T-20`).
+                // Persist terminal Completed ticket so `mcp.status` resolves host broadcasts (`T-20`, `T-35` / `AST-005`).
                 self.record_terminal_broadcast_ticket(TerminalBroadcastTicket {
                     task: &task,
                     thread: &thread,
@@ -412,6 +461,7 @@ impl Engine {
                     host: &me,
                     state: TaskState::Completed,
                     reason: None,
+                    to_label: Some(to_label.clone()),
                 })
                 .await;
                 self.record_activity(
@@ -439,18 +489,21 @@ impl Engine {
                         })
                         .unwrap_or_default()
                 };
-                Ok(AskResult::posted(PostedAskOutcome {
-                    ticket: task,
-                    thread,
-                    state: TaskState::Completed,
-                    wake,
-                    has_active_interest,
-                    guidance: guidance_str,
-                    posted_to: report.delivered_labels,
-                    room_title: Some(room_title),
-                    to: Some(to_label),
-                    participants,
-                }))
+                Ok((
+                    AskResult::posted(PostedAskOutcome {
+                        ticket: task,
+                        thread,
+                        state: TaskState::Completed,
+                        wake,
+                        has_active_interest,
+                        guidance: guidance_str,
+                        posted_to: report.delivered_labels,
+                        room_title: Some(room_title),
+                        to: Some(to_label),
+                        participants,
+                    }),
+                    None,
+                ))
             }
             ResolvedRoomTarget::Directed { target, .. } => {
                 let target_grant = target.member_grant.clone().ok_or_else(|| {
@@ -505,7 +558,7 @@ impl Engine {
                         None,
                     );
                     res.turns_remaining = Some(0);
-                    return Ok(res);
+                    return Ok((res, None));
                 };
 
                 let task = self.inner.ids.task();
@@ -536,16 +589,23 @@ impl Engine {
                         Some(ep) => self.has_active_interest(ep).await,
                         None => false,
                     };
-                    return Ok(AskResult::rejected(
-                        task,
-                        thread,
-                        code,
-                        wake,
-                        has_active_interest,
-                        Some(room_title),
+                    return Ok((
+                        AskResult::rejected(
+                            task,
+                            thread,
+                            code,
+                            wake,
+                            has_active_interest,
+                            Some(room_title),
+                            None,
+                        ),
                         None,
                     ));
                 }
+
+                // Serialize per-member seq allocation through durable `send_body` (`T-23` / `AST-003`).
+                let room_lock = self.room_send_lock(&room_session);
+                let send_guard = room_lock.lock().await;
 
                 let (target_seq, streak) = {
                     let mut st = self.state();
@@ -554,7 +614,11 @@ impl Engine {
                             EngineError::NotFound("group chat no longer active".to_string())
                         })?;
                         hr.next_seq = hr.next_seq.saturating_add(1);
-                        let t_seq = hr.next_seq_for_member(&target_member.grant);
+                        let t_seq = hr
+                            .next_seq_by_member
+                            .get(&target_member.grant)
+                            .copied()
+                            .unwrap_or(1);
                         let adv =
                             hr.advance_auto_streak(Some(auto), self.limits().room_auto_streak_max);
                         (t_seq, adv)
@@ -624,6 +688,7 @@ impl Engine {
                     room_session: Some(room_session.clone()),
                     room_host: Some(me.clone()),
                     room_author_label: Some(target_label.clone()),
+                    room_to_label: Some(target_label.clone()),
                 };
                 {
                     let mut st = self.state();
@@ -663,6 +728,7 @@ impl Engine {
                             endpoint: caller.endpoint.clone(),
                             intent: effective_intent,
                             created_at: now,
+                            reply_from: Some(target_label.clone()),
                             room: room_meta,
                         },
                     );
@@ -682,6 +748,23 @@ impl Engine {
                 let send_res = self
                     .send_body(&target_device, &send_grant, body, false)
                     .await;
+                if matches!(send_res, Ok(SendOutcome::Sent { .. })) {
+                    let advanced = {
+                        let mut st = self.state();
+                        if let Some(hr) = st.host_rooms.get_mut(&room_session) {
+                            let _ = hr.next_seq_for_member(&target_member.grant);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    drop(send_guard);
+                    if advanced {
+                        self.persist_rooms().await;
+                    }
+                } else {
+                    drop(send_guard);
+                }
                 match self
                     .settle_outbound_send_outcome(send_res, &task, &wire_task, is_local)
                     .await
@@ -728,13 +811,16 @@ impl Engine {
                             Some(ep) => self.has_active_interest(ep).await,
                             None => false,
                         };
-                        return Ok(AskResult::rejected(
-                            task,
-                            thread,
-                            code,
-                            wake,
-                            has_active_interest,
-                            Some(room_title),
+                        return Ok((
+                            AskResult::rejected(
+                                task,
+                                thread,
+                                code,
+                                wake,
+                                has_active_interest,
+                                Some(room_title),
+                                None,
+                            ),
                             None,
                         ));
                     }
@@ -761,21 +847,12 @@ impl Engine {
                 }
                 .ok_or_else(|| EngineError::Internal("ticket vanished".to_string()))?;
 
-                if wait_s > 0 && ticket.reply_text.is_some() {
-                    let removed = {
-                        let mut st = self.state();
-                        let before = st.inbox.len();
-                        st.inbox.retain(|e| {
-                            !(e.endpoint == caller.endpoint
-                                && e.item.ticket == task
-                                && e.item.item_kind == Some(InboxItemKind::Reply))
-                        });
-                        st.inbox.len() < before
-                    };
-                    if removed {
-                        self.persist_inbox().await;
-                    }
-                }
+                let reply_delivery = if wait_s > 0 && ticket.reply_text.is_some() {
+                    self.consume_or_lease_inline_reply(caller.endpoint.as_ref(), &task, conn)
+                        .await
+                } else {
+                    None
+                };
                 let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
                 let has_active_interest = match caller.endpoint.as_ref() {
                     Some(ep) => self.has_active_interest(ep).await,
@@ -789,40 +866,48 @@ impl Engine {
                 let (preamble_own, preamble_peer) =
                     preambles_for_reply(caller, ticket.reply_text.is_some(), PeerOrigin::Peer);
                 let turns_remaining = self.turns_remaining(&thread);
-                Ok(AskResult {
-                    ticket: task,
-                    thread,
-                    state: ticket.state,
-                    reply_text: ticket.reply_text,
-                    provenance: ticket.provenance,
-                    reason: ticket.reason,
-                    wake,
-                    has_active_interest,
-                    turns_remaining,
-                    reply_source: PeerOrigin::Peer,
-                    reply_from,
-                    guidance: legacy_inform_coerced
-                        .then(|| guidance::INTENT_RETIRED_NOTICE.to_string()),
-                    preamble_own,
-                    preamble_peer,
-                    posted_to: Vec::new(),
-                    room_title: resolved_room.or(Some(room_title)),
-                    to: to.or(Some(target_label)),
-                    participants,
-                })
+                Ok((
+                    AskResult {
+                        ticket: task,
+                        thread,
+                        state: ticket.state,
+                        reply_text: ticket.reply_text,
+                        provenance: ticket.provenance,
+                        reason: ticket.reason,
+                        wake,
+                        has_active_interest,
+                        turns_remaining,
+                        reply_source: PeerOrigin::Peer,
+                        reply_from,
+                        guidance: legacy_inform_coerced
+                            .then(|| guidance::INTENT_RETIRED_NOTICE.to_string()),
+                        preamble_own,
+                        preamble_peer,
+                        posted_to: Vec::new(),
+                        room_title: resolved_room.or(Some(room_title)),
+                        to: to.or(Some(target_label)),
+                        participants,
+                    },
+                    reply_delivery,
+                ))
             }
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "group-chat guest ask parameters threaded from ask_inner"
+    )]
     async fn ask_as_guest_room(
         &self,
         caller: &Caller,
+        conn: Option<ConnId>,
         params: AskParams,
         resolved: ResolvedRoomTarget,
         effective_intent: Intent,
         auto: bool,
         legacy_inform_coerced: bool,
-    ) -> Result<AskResult, EngineError> {
+    ) -> Result<(AskResult, Option<DeliveryId>), EngineError> {
         let room = resolved.room().clone();
         let grant = room
             .guest_grant
@@ -853,6 +938,52 @@ impl Engine {
         let recorded_thread = self.record_room_thread(&thread, &room.host, &room.session);
         if thread_persisted || recorded_thread {
             self.persist_rooms().await;
+        }
+
+        // `T-24` (`AST-047`): On a v0.128 hub (`RoomMember.session == None`), reject a Directed
+        // or Subset request whose participant-only `to` selector is ambiguous across multiple
+        // sessions of the same participant (including host) so we never silently route to the wrong session!
+        match &resolved {
+            ResolvedRoomTarget::Directed { target, .. } if target.member_session.is_none() => {
+                let matches_count = self
+                    .state()
+                    .guest_rooms
+                    .get(&grant)
+                    .map(|gr| {
+                        gr.members
+                            .iter()
+                            .filter(|m| m.participant == target.participant)
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if matches_count > 1 {
+                    return Err(EngineError::Invalid(
+                        "that participant has multiple sessions in this group chat and the host runs an older version without per-session routing; ask the group host to update Agent Chat".to_string(),
+                    ));
+                }
+            }
+            ResolvedRoomTarget::Subset { targets, .. }
+                if targets.iter().any(|t| t.member_session.is_none()) =>
+            {
+                let roster_members = self
+                    .state()
+                    .guest_rooms
+                    .get(&grant)
+                    .map(|gr| gr.members.clone())
+                    .unwrap_or_default();
+                for t in targets.iter().filter(|t| t.member_session.is_none()) {
+                    let count = roster_members
+                        .iter()
+                        .filter(|m| m.participant == t.participant)
+                        .count();
+                    if count > 1 {
+                        return Err(EngineError::Invalid(
+                            "that participant has multiple sessions in this group chat and the host runs an older version without per-session routing; ask the group host to update Agent Chat".to_string(),
+                        ));
+                    }
+                }
+            }
+            _ => {}
         }
 
         let (to_participants, to_sessions, reply_expected, posted_to, target_label_opt) =
@@ -913,7 +1044,7 @@ impl Engine {
                         None,
                     );
                     res.turns_remaining = Some(0);
-                    return Ok(res);
+                    return Ok((res, None));
                 }
             }
         }
@@ -953,11 +1084,19 @@ impl Engine {
         };
 
         let now = self.now();
+        let guest_to_label = if reply_expected {
+            target_label_opt.clone()
+        } else if guest_is_broadcast {
+            Some("everyone".to_string())
+        } else {
+            Some(posted_to.join(", "))
+        };
         let room_meta = RoomTicketMeta {
             reply_optional: !reply_expected,
             room_session: Some(room.session.clone()),
             room_host: Some(room.host.clone()),
             room_author_label: target_label_opt,
+            room_to_label: guest_to_label,
         };
         {
             let mut st = self.state();
@@ -997,6 +1136,7 @@ impl Engine {
                     endpoint: caller.endpoint.clone(),
                     intent: effective_intent,
                     created_at: now,
+                    reply_from: None,
                     room: room_meta,
                 },
             );
@@ -1032,13 +1172,16 @@ impl Engine {
                     Some(ep) => self.has_active_interest(ep).await,
                     None => false,
                 };
-                return Ok(AskResult::rejected(
-                    task,
-                    thread,
-                    code,
-                    wake,
-                    has_active_interest,
-                    Some(room.title),
+                return Ok((
+                    AskResult::rejected(
+                        task,
+                        thread,
+                        code,
+                        wake,
+                        has_active_interest,
+                        Some(room.title),
+                        None,
+                    ),
                     None,
                 ));
             }
@@ -1060,25 +1203,41 @@ impl Engine {
         );
 
         if !reply_expected {
-            // Keep ticket state aligned with hub Status / delivery (`T-20`): if hub already
-            // replied `Completed`/`Rejected` synchronously (e.g. local pair), reflect that;
-            // otherwise keep `Submitted` until hub `Status` arrives (while `AskResult.state`
-            // reports `Completed` when `delivered_live` for UX parity).
-            let current_state = self.ticket(&task).map_or(TaskState::Submitted, |t| t.state);
-            let reported_state = if matches!(
-                current_state,
-                TaskState::Rejected | TaskState::Failed | TaskState::Canceled
-            ) {
-                current_state
-            } else if delivered_live {
-                TaskState::Completed
-            } else {
-                TaskState::Submitted
-            };
+            // Keep ticket state aligned with hub Status / delivery (`T-20`, `T-35` / `AST-006`):
+            // if hub already rejected/failed synchronously (e.g. local pair), return
+            // `AskResult::rejected` preserving `ticket.reason` without `posted_to` / `GROUP_POSTED_GUIDANCE`!
+            let current_ticket = self.ticket(&task);
+            let current_state = current_ticket
+                .as_ref()
+                .map_or(TaskState::Submitted, |t| t.state);
             let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
             let has_active_interest = match caller.endpoint.as_ref() {
                 Some(ep) => self.has_active_interest(ep).await,
                 None => false,
+            };
+            if matches!(
+                current_state,
+                TaskState::Rejected | TaskState::Failed | TaskState::Canceled
+            ) {
+                let reason = current_ticket
+                    .and_then(|t| t.reason)
+                    .unwrap_or(ReasonCode::Unavailable);
+                let mut res = AskResult::rejected(
+                    task,
+                    thread,
+                    reason,
+                    wake,
+                    has_active_interest,
+                    Some(room.title),
+                    None,
+                );
+                res.state = current_state;
+                return Ok((res, None));
+            }
+            let reported_state = if delivered_live {
+                TaskState::Completed
+            } else {
+                TaskState::Submitted
             };
             let guidance_str = if !delivered_live {
                 Some(guidance::GROUP_HOST_OFFLINE_GUIDANCE.to_string())
@@ -1100,22 +1259,25 @@ impl Engine {
                 .get(&grant)
                 .map(|gr| super::roster_participant_labels(&gr.members))
                 .unwrap_or_default();
-            return Ok(AskResult::posted(PostedAskOutcome {
-                ticket: task,
-                thread,
-                state: reported_state,
-                wake,
-                has_active_interest,
-                guidance: guidance_str,
-                posted_to: if delivered_live {
-                    posted_to
-                } else {
-                    Vec::new()
-                },
-                room_title: Some(room.title),
-                to: guest_to,
-                participants,
-            }));
+            return Ok((
+                AskResult::posted(PostedAskOutcome {
+                    ticket: task,
+                    thread,
+                    state: reported_state,
+                    wake,
+                    has_active_interest,
+                    guidance: guidance_str,
+                    posted_to: if delivered_live {
+                        posted_to
+                    } else {
+                        Vec::new()
+                    },
+                    room_title: Some(room.title),
+                    to: guest_to,
+                    participants,
+                }),
+                None,
+            ));
         }
 
         let target_route = room.route_key();
@@ -1132,21 +1294,12 @@ impl Engine {
         }
         .ok_or_else(|| EngineError::Internal("ticket vanished".to_string()))?;
 
-        if wait_s > 0 && ticket.reply_text.is_some() {
-            let removed = {
-                let mut st = self.state();
-                let before = st.inbox.len();
-                st.inbox.retain(|e| {
-                    !(e.endpoint == caller.endpoint
-                        && e.item.ticket == task
-                        && e.item.item_kind == Some(InboxItemKind::Reply))
-                });
-                st.inbox.len() < before
-            };
-            if removed {
-                self.persist_inbox().await;
-            }
-        }
+        let reply_delivery = if wait_s > 0 && ticket.reply_text.is_some() {
+            self.consume_or_lease_inline_reply(caller.endpoint.as_ref(), &task, conn)
+                .await
+        } else {
+            None
+        };
         let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
         let has_active_interest = match caller.endpoint.as_ref() {
             Some(ep) => self.has_active_interest(ep).await,
@@ -1154,8 +1307,11 @@ impl Engine {
         };
         let (preamble_own, preamble_peer) =
             preambles_for_reply(caller, ticket.reply_text.is_some(), PeerOrigin::Peer);
+        // `T-35` (`AST-022`): Emit distinct `GROUP_DIRECTED_HOST_OFFLINE_GUIDANCE` for directed
+        // offline asks so MCP shims park directed asks waiting for a reply without parking
+        // optional offline broadcasts.
         let guidance_str = if !delivered_live && ticket.reply_text.is_none() && ticket.is_open() {
-            Some(guidance::GROUP_HOST_OFFLINE_GUIDANCE.to_string())
+            Some(guidance::GROUP_DIRECTED_HOST_OFFLINE_GUIDANCE.to_string())
         } else if legacy_inform_coerced {
             Some(guidance::INTENT_RETIRED_NOTICE.to_string())
         } else {
@@ -1163,26 +1319,29 @@ impl Engine {
         };
         let (resolved_room, to, participants) = self.room_meta_for_ticket(&ticket);
         let turns_remaining = self.turns_remaining(&thread);
-        Ok(AskResult {
-            ticket: task,
-            thread,
-            state: ticket.state,
-            reply_text: ticket.reply_text,
-            provenance: ticket.provenance,
-            reason: ticket.reason,
-            wake,
-            has_active_interest,
-            turns_remaining,
-            reply_source: PeerOrigin::Peer,
-            reply_from: ticket.reply_from,
-            guidance: guidance_str,
-            preamble_own,
-            preamble_peer,
-            posted_to: Vec::new(),
-            room_title: resolved_room.or(Some(room.title)),
-            to,
-            participants,
-        })
+        Ok((
+            AskResult {
+                ticket: task,
+                thread,
+                state: ticket.state,
+                reply_text: ticket.reply_text,
+                provenance: ticket.provenance,
+                reason: ticket.reason,
+                wake,
+                has_active_interest,
+                turns_remaining,
+                reply_source: PeerOrigin::Peer,
+                reply_from: ticket.reply_from,
+                guidance: guidance_str,
+                preamble_own,
+                preamble_peer,
+                posted_to: Vec::new(),
+                room_title: resolved_room.or(Some(room.title)),
+                to,
+                participants,
+            },
+            reply_delivery,
+        ))
     }
 
     async fn record_terminal_broadcast_ticket(&self, spec: TerminalBroadcastTicket<'_>) {
@@ -1194,6 +1353,7 @@ impl Engine {
             host,
             state,
             reason,
+            to_label,
         } = spec;
         let now = self.now();
         let meta = RoomTicketMeta {
@@ -1201,6 +1361,7 @@ impl Engine {
             room_session: Some(room_session.clone()),
             room_host: Some(host.clone()),
             room_author_label: None,
+            room_to_label: to_label,
         };
         self.state().tickets.insert(
             task.clone(),
@@ -1231,20 +1392,23 @@ impl Engine {
         let _ = self.inner.store.task_set(task, state, reason, None).await;
     }
 
-    /// Converts `Engine::reply` on a `reply_optional` group ticket into a group post (`in_reply_to`)
-    /// (`T-02`, `T-10`, `T-11`, `T-15`, `T-16`, `T-20`).
+    /// Converts `Engine::reply` (and human `send_edited_reply` on optional group holds, `T-24`)
+    /// on a `reply_optional` group ticket into a group post (`in_reply_to`).
     pub(crate) async fn reply_optional_group(
         &self,
         caller: &Caller,
         ticket: &Ticket,
         text: String,
         refs: Vec<ContentRef>,
+        auto_override: Option<bool>,
     ) -> Result<ReplyResult, EngineError> {
-        // `T-02`: Forbid sending a new group broadcast under an active `TaintedTurnLease`.
-        if caller
-            .endpoint
-            .as_ref()
-            .is_some_and(|ep| self.active_lease(ep).is_some())
+        // `T-02`: Forbid sending a new group broadcast under an active `TaintedTurnLease`
+        // (human `send_edited_reply` explicitly passes `auto_override = Some(false)`).
+        if auto_override != Some(false)
+            && caller
+                .endpoint
+                .as_ref()
+                .is_some_and(|ep| self.active_lease(ep).is_some())
         {
             return Err(EngineError::Forbidden(
                 "cannot post to a group chat during an active tainted turn (max_hops = 1)"
@@ -1257,16 +1421,19 @@ impl Engine {
             .room_session
             .clone()
             .ok_or_else(|| EngineError::NotFound("group chat session missing".to_string()))?;
-        let auto = caller
-            .endpoint
-            .as_ref()
-            .is_some_and(|ep| self.confined_turn(ep).is_some());
+        let auto = auto_override.unwrap_or_else(|| {
+            caller
+                .endpoint
+                .as_ref()
+                .is_some_and(|ep| self.confined_turn(ep).is_some())
+        });
 
+        let effective_ep = caller.endpoint.as_ref().or(ticket.endpoint.as_ref());
         let is_host_room = self
             .state()
             .host_rooms
             .get(&room_session)
-            .is_some_and(|r| r.active && caller.endpoint.as_ref() == Some(&r.endpoint));
+            .is_some_and(|r| r.active && effective_ep == Some(&r.endpoint));
 
         let mut redactions = 0u32;
         if is_host_room {
@@ -1343,7 +1510,7 @@ impl Engine {
             } else {
                 DeliveryClass::Optional
             };
-            if let Err(code) = self
+            match self
                 .hub_fanout_members(FanoutSpec {
                     room_session: &room_session,
                     room_title: &room_title,
@@ -1365,13 +1532,24 @@ impl Engine {
                 })
                 .await
             {
-                return Err(if code == ReasonCode::HeldForOwner {
-                    EngineError::HeldForOwner(
-                        "reply contains a secret and was not sent".to_string(),
-                    )
-                } else {
-                    EngineError::Policy(code)
-                });
+                Ok(report) => {
+                    // `T-23` (`AST-001`): Non-empty recipient fan-out delivering to 0 destinations
+                    // leaves the optional reply retryable instead of marking Completed!
+                    if !members.is_empty() && report.delivered_grants.is_empty() {
+                        return Err(EngineError::Unavailable(
+                            "could not deliver group reply to any member".to_string(),
+                        ));
+                    }
+                }
+                Err(code) => {
+                    return Err(if code == ReasonCode::HeldForOwner {
+                        EngineError::HeldForOwner(
+                            "reply contains a secret and was not sent".to_string(),
+                        )
+                    } else {
+                        EngineError::Policy(code)
+                    });
+                }
             }
             if streak.emit_notice {
                 self.emit_breaker_pause_notice(&room_session).await;
@@ -1409,6 +1587,7 @@ impl Engine {
                 room_session: Some(guest_room.host_session.clone()),
                 room_host: Some(guest_room.host.clone()),
                 room_author_label: None,
+                room_to_label: Some("everyone".to_string()),
             };
             {
                 let mut st = self.state();
@@ -1448,6 +1627,7 @@ impl Engine {
                         endpoint: caller.endpoint.clone().or_else(|| ticket.endpoint.clone()),
                         intent: Intent::Ask,
                         created_at: now,
+                        reply_from: None,
                         room: room_meta,
                     },
                 );

@@ -425,7 +425,9 @@ impl IpcServer {
                 self.engine.maybe_enqueue_required_restart_notice(ep).await;
             }
         }
-        let mut revs = self.engine.views().subscribe();
+        // `T-40` (`NEON-021`): Subscribe lazily to `views()` only when `ViewSubscribe` selects
+        // non-empty screens (dropping when empty) so CLI/MCP/Hook connections never wake on view revs.
+        let mut revs: Option<tokio::sync::broadcast::Receiver<u64>> = None;
         let mut restarting = self.engine.subscribe_restarting();
         loop {
             tokio::select! {
@@ -461,13 +463,19 @@ impl IpcServer {
                             &mut writer,
                             &shutdown,
                             &mut restarting,
+                            &mut revs,
                         )
                         .await
                     {
                         return;
                     }
                 }
-                rev = revs.recv() => {
+                rev = async {
+                    match revs.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if revs.is_some() => {
                     if rev.is_err() && matches!(rev, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                         return;
                     }
@@ -640,7 +648,7 @@ impl IpcServer {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "connection I/O state for cancellation-safe mcp.wait and leased mcp.inbox"
+        reason = "connection I/O state for cancellation-safe mcp.wait, leased mcp.inbox/mcp.ask, and lazy view subscription"
     )]
     async fn handle_frame_io<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         &self,
@@ -652,6 +660,7 @@ impl IpcServer {
         writer: &mut W,
         shutdown: &CancellationToken,
         restarting: &mut tokio::sync::broadcast::Receiver<Option<String>>,
+        revs: &mut Option<tokio::sync::broadcast::Receiver<u64>>,
     ) -> bool {
         let Ok(req) = serde_json::from_slice::<JsonRpcRequest>(frame) else {
             return write_json(
@@ -743,22 +752,33 @@ impl IpcServer {
                     },
                     res = wait_fut => res,
                 };
-                let (resp, mut accept_guard) = match result {
-                    Ok((wait_res, _delivery, guard)) => match to_value(&wait_res) {
-                        Ok(v) => (ok_response(id, v), guard),
-                        Err(e) => (err_response(id, e.code(), e.to_string()), None),
+                let (resp, mut accept_guard, confine_rollback) = match result {
+                    Ok((wait_res, _delivery, guard, rb)) => match to_value(&wait_res) {
+                        Ok(v) => (ok_response(id, v), guard, rb),
+                        Err(e) => {
+                            if let Some(rb) = rb {
+                                self.engine.rollback_confined_turns(rb).await;
+                            }
+                            self.engine.release_leases(session.conn_id);
+                            (err_response(id, e.code(), e.to_string()), None, None)
+                        }
                     },
-                    Err(e) => (err_response(id, e.code(), e.to_string()), None),
+                    Err(e) => (err_response(id, e.code(), e.to_string()), None, None),
                 };
                 match write_json_bounded(writer, &resp, max).await {
                     WriteJsonOutcome::Ok => {
                         if let Some(guard) = accept_guard.as_mut() {
                             guard.confirm_delivered();
                         }
+                        // Disarm `confine_rollback`: content was written, confinement stays active.
+                        drop(confine_rollback);
                         true
                     }
                     WriteJsonOutcome::TooLarge => {
                         drop(accept_guard);
+                        if let Some(rb) = confine_rollback {
+                            self.engine.rollback_confined_turns(rb).await;
+                        }
                         self.engine.release_leases(session.conn_id);
                         write_json(
                             writer,
@@ -772,6 +792,9 @@ impl IpcServer {
                     }
                     WriteJsonOutcome::Io => {
                         drop(accept_guard);
+                        if let Some(rb) = confine_rollback {
+                            self.engine.rollback_confined_turns(rb).await;
+                        }
                         self.engine.release_leases(session.conn_id);
                         false
                     }
@@ -789,13 +812,80 @@ impl IpcServer {
                         }
                     }
                 };
-                let (inbox_res, delivery_opt) = self
+                let (inbox_res, delivery_opt, confine_rollback) = self
                     .engine
-                    .inbox_leased(&session.caller, session.conn_id, &p)
+                    .inbox_leased_with_rollback(&session.caller, session.conn_id, &p)
                     .await;
                 let resp = match to_value(&inbox_res) {
                     Ok(v) => ok_response(id, v),
-                    Err(e) => err_response(id, e.code(), e.to_string()),
+                    Err(e) => {
+                        if let Some(rb) = confine_rollback {
+                            self.engine.rollback_confined_turns(rb).await;
+                        }
+                        self.engine.release_leases(session.conn_id);
+                        return write_json(writer, &err_response(id, e.code(), e.to_string()))
+                            .await;
+                    }
+                };
+                match write_json_bounded(writer, &resp, max).await {
+                    WriteJsonOutcome::Ok => {
+                        drop(confine_rollback);
+                        if let Some(delivery) = delivery_opt {
+                            let _ = self
+                                .engine
+                                .ack(&session.caller, session.conn_id, &AckParams { delivery })
+                                .await;
+                        }
+                        true
+                    }
+                    WriteJsonOutcome::TooLarge => {
+                        if let Some(rb) = confine_rollback {
+                            self.engine.rollback_confined_turns(rb).await;
+                        }
+                        self.engine.release_leases(session.conn_id);
+                        write_json(
+                            writer,
+                            &err_response(
+                                id,
+                                codes::INVALID_REQUEST,
+                                "response exceeds IPC frame limit",
+                            ),
+                        )
+                        .await
+                    }
+                    WriteJsonOutcome::Io => {
+                        if let Some(rb) = confine_rollback {
+                            self.engine.rollback_confined_turns(rb).await;
+                        }
+                        self.engine.release_leases(session.conn_id);
+                        false
+                    }
+                }
+            }
+            IpcMethod::McpAsk => {
+                // `T-20` (`AST-024`): Lease any inline `ask(wait_s > 0)` reply copy and commit
+                // deletion ONLY after `write_json_bounded` returns `Ok` so client disconnect or
+                // `TooLarge` leaves the unread reply intact in `inbox`.
+                let p: AskParams = match params(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return write_json(writer, &err_response(id, e.code(), e.to_string()))
+                            .await;
+                    }
+                };
+                let (resp, delivery_opt) = match self
+                    .engine
+                    .ask_leased(&session.caller, session.conn_id, p)
+                    .await
+                {
+                    Ok((ask_res, delivery_opt)) => match to_value(&ask_res) {
+                        Ok(v) => (ok_response(id, v), delivery_opt),
+                        Err(e) => {
+                            self.engine.release_leases(session.conn_id);
+                            (err_response(id, e.code(), e.to_string()), None)
+                        }
+                    },
+                    Err(e) => (err_response(id, e.code(), e.to_string()), None),
                 };
                 match write_json_bounded(writer, &resp, max).await {
                     WriteJsonOutcome::Ok => {
@@ -826,7 +916,7 @@ impl IpcServer {
                 }
             }
             _ => {
-                let resp = match self.dispatch(session, method, req.params).await {
+                let resp = match self.dispatch(session, method, req.params, revs).await {
                     Ok(value) => ok_response(id, value),
                     Err(e) => err_response(id, e.code(), e.to_string()),
                 };
@@ -840,6 +930,7 @@ impl IpcServer {
         session: &mut Session,
         method: IpcMethod,
         raw: Value,
+        revs: &mut Option<tokio::sync::broadcast::Receiver<u64>>,
     ) -> Result<Value, EngineError> {
         let engine = &self.engine;
         let caller = session.caller.clone();
@@ -851,6 +942,12 @@ impl IpcServer {
             IpcMethod::DaemonDoctor => to_value(&engine.doctor().await),
             IpcMethod::ViewSubscribe => {
                 let p: ViewSubscribeParams = params(raw)?;
+                if p.screens.is_empty() {
+                    *revs = None;
+                } else if revs.is_none() {
+                    // Subscribe BEFORE taking snapshots so zero concurrent revisions are missed.
+                    *revs = Some(engine.views().subscribe());
+                }
                 session.screens = p.screens.clone();
                 let snapshots: Vec<_> = p
                     .screens
@@ -876,32 +973,19 @@ impl IpcServer {
                 }
                 to_value(&engine.share_session(&caller, p).await?)
             }
-            IpcMethod::McpAsk => {
-                let p: AskParams = params(raw)?;
-                to_value(&engine.ask(&caller, p).await?)
+            IpcMethod::McpAsk | IpcMethod::McpInbox | IpcMethod::McpWait => {
+                // `T-40` (`NEON-018` / `CARBON-13`): Handled in outer `handle_frame_io` loop.
+                Err(EngineError::Internal(
+                    "handled in outer frame loop".to_string(),
+                ))
             }
             IpcMethod::McpReply => {
                 let p: ReplyParams = params(raw)?;
                 to_value(&engine.reply(&caller, p).await?)
             }
-            IpcMethod::McpInbox => {
-                let p: InboxParams = if raw.is_null() {
-                    InboxParams::default()
-                } else {
-                    params(raw)?
-                };
-                to_value(&engine.inbox(&caller, &p))
-            }
             IpcMethod::McpStatus => {
                 let p: TicketStatusParams = params(raw)?;
                 to_value(&engine.ticket_status(&caller, &p)?)
-            }
-            IpcMethod::McpWait => {
-                let p: WaitParams = params(raw)?;
-                let (res, _) = engine
-                    .wait(&caller, session.conn_id, session.peer_pid, p)
-                    .await?;
-                to_value(&res)
             }
             IpcMethod::McpAck => {
                 let p: AckParams = params(raw)?;

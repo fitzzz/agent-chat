@@ -24,8 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::RepoAccess;
 use crate::engine::{
-    AnswerJob, Engine, InboxEntry, MAX_LABEL_CHARS, MAX_TRACKED_GRANTS, MAX_TRACKED_THREADS,
-    sanitize_label,
+    AnswerJob, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS, MAX_TRACKED_GRANTS,
+    MAX_TRACKED_THREADS, sanitize_label,
 };
 use crate::pipeline::outbound::SendOutcome;
 
@@ -446,17 +446,22 @@ impl Engine {
                 sources,
                 emit_quiet_note,
             })) => {
-                self.send_auto_reply(
-                    &delivery,
-                    opened.as_ref(),
-                    mode,
-                    &session,
-                    text,
-                    sources,
-                    emit_quiet_note,
-                )
-                .await;
-                self.forget_pending_answer_job(&task).await;
+                // `T-25` (`AST-038`): keep the pending answer job on transient send/store
+                // errors so recovery can retry rather than silently stranding the asker.
+                let settled = self
+                    .send_auto_reply(
+                        &delivery,
+                        opened.as_ref(),
+                        mode,
+                        &session,
+                        text,
+                        sources,
+                        emit_quiet_note,
+                    )
+                    .await;
+                if settled {
+                    self.forget_pending_answer_job(&task).await;
+                }
             }
             Some(Ok(AnswerOutcome::AskOwner { reason, partial })) => {
                 self.escalate_or_hold(opened.as_ref(), &delivery, reason, vec![], partial)
@@ -526,7 +531,8 @@ impl Engine {
         code: ReasonCode,
     ) {
         let d = delivery.get();
-        self.send_status(&d.from, &d.grant, &d.body, TaskState::Rejected, Some(code))
+        let _ = self
+            .send_status(&d.from, &d.grant, &d.body, TaskState::Rejected, Some(code))
             .await;
         let _ = self
             .inner
@@ -549,7 +555,7 @@ impl Engine {
         text: String,
         mut sources: Vec<ContentRef>,
         emit_quiet_note: bool,
-    ) {
+    ) -> bool {
         let d = delivery.get();
         sources.truncate(usize::from(self.limits().max_refs));
         let answered_by = if mode == AnsweringMode::ReadOnlySideHelper {
@@ -619,6 +625,7 @@ impl Engine {
                     self.emit_quiet_note(&session.endpoint, delivery, &from_display, note)
                         .await;
                 }
+                true
             }
             Ok(SendOutcome::Held { worst }) => {
                 self.escalate_or_hold(
@@ -629,15 +636,24 @@ impl Engine {
                     Some(text),
                 )
                 .await;
+                true
             }
-            Ok(SendOutcome::Blocked(code)) => self.reject_request(delivery, code).await,
-            Err(e) => {
-                tracing::warn!(target: "agentchat::answer", %e, "auto-reply send failed");
-                self.set_ticket_state(
-                    &d.body.task,
-                    TaskState::Failed,
-                    Some(ReasonCode::Unavailable),
+            Ok(SendOutcome::Blocked(code)) => {
+                self.reject_request(delivery, code).await;
+                true
+            }
+            Err(e) if matches!(e, EngineError::Internal(_) | EngineError::Unavailable(_)) => {
+                tracing::warn!(
+                    target: "agentchat::answer",
+                    %e,
+                    "auto-reply send failed transiently; retaining pending answer job for retry"
                 );
+                false
+            }
+            Err(e) => {
+                tracing::warn!(target: "agentchat::answer", %e, "auto-reply send failed permanently");
+                self.reject_request(delivery, ReasonCode::Unavailable).await;
+                true
             }
         }
     }
@@ -687,6 +703,7 @@ impl Engine {
                         nudged: false,
                         last_ring_floor: false,
                         live_capability: None,
+                        owner_approved: false,
                         peer: None,
                         session_closed_title: None,
                         origin_evidence: None,
@@ -723,16 +740,20 @@ impl Engine {
         };
         let task = delivery.get().body.task.clone();
         let _guard = self.inner.secrets_lock.lock().await;
-        let mut map: std::collections::BTreeMap<
-            agentchat_protocol::TaskId,
-            agentchat_policy::DeliveryRecord,
-        > = self
-            .get_encrypted_secret(
+        // `T-25` (`AST-051`): never overwrite the map with empty on a transient read error.
+        let Ok(existing) =
+            self.try_get_encrypted_secret::<std::collections::BTreeMap<
+                agentchat_protocol::TaskId,
+                agentchat_policy::DeliveryRecord,
+            >>(
                 "agentchat/pending-answer-jobs",
                 b"agentchat/v1/pending-answers",
             )
             .await
-            .unwrap_or_default();
+        else {
+            return;
+        };
+        let mut map = existing.unwrap_or_default();
         map.insert(task, record);
         let _ = self
             .put_encrypted_secret(
@@ -745,16 +766,18 @@ impl Engine {
 
     pub(crate) async fn forget_pending_answer_job(&self, task: &agentchat_protocol::TaskId) {
         let _guard = self.inner.secrets_lock.lock().await;
-        let mut map: std::collections::BTreeMap<
-            agentchat_protocol::TaskId,
-            agentchat_policy::DeliveryRecord,
-        > = self
-            .get_encrypted_secret(
+        let Ok(Some(mut map)) =
+            self.try_get_encrypted_secret::<std::collections::BTreeMap<
+                agentchat_protocol::TaskId,
+                agentchat_policy::DeliveryRecord,
+            >>(
                 "agentchat/pending-answer-jobs",
                 b"agentchat/v1/pending-answers",
             )
             .await
-            .unwrap_or_default();
+        else {
+            return;
+        };
         if map.remove(task).is_some() {
             let _ = self
                 .put_encrypted_secret(
@@ -773,12 +796,16 @@ impl Engine {
             agentchat_policy::DeliveryRecord,
         > = {
             let _guard = self.inner.secrets_lock.lock().await;
-            self.get_encrypted_secret(
-                "agentchat/pending-answer-jobs",
-                b"agentchat/v1/pending-answers",
-            )
-            .await
-            .unwrap_or_default()
+            match self
+                .try_get_encrypted_secret(
+                    "agentchat/pending-answer-jobs",
+                    b"agentchat/v1/pending-answers",
+                )
+                .await
+            {
+                Ok(Some(map)) => map,
+                Ok(None) | Err(_) => return 0,
+            }
         };
         if records.is_empty() {
             return 0;

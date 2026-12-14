@@ -1722,18 +1722,38 @@ async fn pre_update_share_two_guests_stay_isolated() {
     let parsed = agentchat_protocol::ShareLink::parse_url(&link.share_url).unwrap();
     let share_key = format!("agentchat/share/{}", parsed.share);
 
-    // Strip `"group"` from the persisted `StoredOwnerShare` JSON and delete `ROOMS_SECRET_KEY`
-    // to genuinely simulate a pre-update `v0.125` daemon restart (`T-27` / ASTRA-071).
+    // Verify fresh `StoredOwnerShare` is encrypted at rest (`CARBON-10`), then overwrite with
+    // a genuine pre-update `v0.125` plaintext JSON blob lacking `"group"` and delete
+    // `ROOMS_SECRET_KEY` to simulate a pre-update `v0.125` daemon restart (`T-27` / ASTRA-071).
     let raw = fitz
         .secrets
         .get(&share_key)
         .await
         .unwrap()
         .expect("stored owner share exists");
-    let mut val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    val.as_object_mut().unwrap().remove("group");
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&raw).is_err(),
+        "new StoredOwnerShare must be encrypted at rest (CARBON-10)"
+    );
+    let derived = agentchat_crypto::derive_share_link_keys(&parsed.secret, &parsed.share);
+    let key_auth_hex: String = derived
+        .key_auth_key
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let legacy_stored_share = json!({
+        "session": link.session,
+        "key_auth_hex": key_auth_hex,
+        "mode": AnsweringMode::LiveReadOnly,
+        "expires_at": Timestamp(T0 + 86_400_000),
+        "single_use": false,
+        "for_participant": null,
+    });
     fitz.secrets
-        .put(&share_key, &serde_json::to_vec(&val).unwrap())
+        .put(
+            &share_key,
+            &serde_json::to_vec(&legacy_stored_share).unwrap(),
+        )
         .await
         .unwrap();
     let _ = fitz.secrets.delete(ROOMS_SECRET_KEY).await;

@@ -213,9 +213,14 @@ fn disambiguate_rooms(
                 .unwrap_or_else(|| unreachable!()));
         }
     }
-    let titles: Vec<String> = rooms.iter().map(|r| format!("\"{}\"", r.title)).collect();
+    // `T-35` (`AST-056`): include stable `<room_session_id>/everyone` selectors so colliding
+    // titles always yield unambiguous suggestions.
+    let titles: Vec<String> = rooms
+        .iter()
+        .map(|r| format!("\"{}\" (`{}/everyone`)", r.title, r.session))
+        .collect();
     Err(EngineError::Invalid(format!(
-        "multiple group chats are active: {}; specify the chat title or a member name",
+        "multiple group chats are active: {}; specify `<session_id>/everyone`, the chat title, or a member name",
         titles.join(", ")
     )))
 }
@@ -583,10 +588,10 @@ impl Engine {
                 if matching_rooms.len() > 1 {
                     let titles: Vec<String> = matching_rooms
                         .iter()
-                        .map(|(r, _)| format!("\"{}\"", r.title))
+                        .map(|(r, _)| format!("\"{}\" (`{}/everyone`)", r.title, r.session))
                         .collect();
                     return Err(EngineError::Invalid(format!(
-                        "multiple group chats match `{trimmed}`: {}; specify the chat title or thread",
+                        "multiple group chats match `{trimmed}`: {}; specify `<session_id>/everyone`, `<session_id>/<member>`, or thread",
                         titles.join(", ")
                     )));
                 }
@@ -642,10 +647,13 @@ impl Engine {
                 }
                 let titles: Vec<String> = candidates
                     .iter()
-                    .map(|(r, _)| format!("\"{}\"", r.title))
+                    .map(|(r, m)| {
+                        let member_id = m.member_session.as_ref().map_or(trimmed, |s| s.as_str());
+                        format!("\"{}\" (`{}/{member_id}`)", r.title, r.session)
+                    })
                     .collect();
                 Err(EngineError::Invalid(format!(
-                    "member \"{trimmed}\" appears in multiple group chats: {}; specify <room>/{trimmed} or thread",
+                    "member \"{trimmed}\" appears in multiple group chats: {}; specify `<session_id>/<member>` or thread",
                     titles.join(", ")
                 )))
             }
@@ -705,9 +713,13 @@ impl Engine {
                 let room = resolved.room();
                 let room_selector = match &resolved {
                     ResolvedRoomTarget::Directed { target, .. } => {
-                        format!("{}/{}", room.title, target.display_name)
+                        let member_sel = target
+                            .member_session
+                            .as_ref()
+                            .map_or(target.display_name.as_str(), |s| s.as_str());
+                        format!("{}/{member_sel}", room.session)
                     }
-                    _ => "everyone".to_string(),
+                    _ => format!("{}/everyone", room.session),
                 };
                 return Err(EngineError::Invalid(format!(
                     "target \"{trimmed}\" matches both 1:1 session `{}` (\"{}\") and group chat \"{}\"; specify `{}` for 1:1 or `{room_selector}` for the group chat",
@@ -932,5 +944,37 @@ impl Engine {
         }
 
         (group_chats, co_member_peers.into_values().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentchat_protocol::{DeviceId, GrantId, ParticipantId};
+
+    #[test]
+    fn t35_disambiguate_rooms_includes_stable_session_everyone_selector() {
+        let host = DeviceAddr {
+            participant: ParticipantId::from_timestamp_and_random(1, [1; 10]),
+            device: DeviceId::from_timestamp_and_random(1, [2; 10]),
+        };
+        let s1 = SharedSessionId::from_timestamp_and_random(1, [3; 10]);
+        let s2 = SharedSessionId::from_timestamp_and_random(1, [4; 10]);
+        let mk = |session: SharedSessionId| ActiveRoomView {
+            host: host.clone(),
+            session,
+            title: "Design Review".to_string(),
+            default_thread: None,
+            is_host: true,
+            guest_grant: Some(GrantId::from_timestamp_and_random(1, [5; 10])),
+            other_members: Vec::new(),
+        };
+        let err = disambiguate_rooms(vec![mk(s1.clone()), mk(s2.clone())], None, &BTreeMap::new())
+            .expect_err("colliding room titles must return Invalid");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("{s1}/everyone")) && msg.contains(&format!("{s2}/everyone")),
+            "disambiguation error must include stable `<session_id>/everyone` selectors: {msg}"
+        );
     }
 }

@@ -223,11 +223,11 @@ impl Engine {
         };
         // Persist mirror grant only after verifying SessionConnect is accepted by outbound policy
         // and link transmission, so a rejected control never leaves a one-sided grant (ES-20).
-        match self
+        let session_connect_delivered_live = match self
             .send_body(&record.owner, &record.grant, body, false)
             .await
         {
-            Ok(SendOutcome::Sent { .. }) => {}
+            Ok(SendOutcome::Sent { delivered_live, .. }) => delivered_live,
             Ok(SendOutcome::Blocked(code)) => return Err(EngineError::Policy(code)),
             Ok(SendOutcome::Held { .. }) => {
                 return Err(EngineError::Unavailable(
@@ -235,7 +235,7 @@ impl Engine {
                 ));
             }
             Err(err) => return Err(err),
-        }
+        };
         // Re-check revocation and connect-cancel generations after async awaits so a concurrent
         // `close_session` cannot race with late mirror grant creation (T-18).
         {
@@ -254,6 +254,23 @@ impl Engine {
                 ));
             }
         }
+        // `T-21` (`AST-041`, `OPUS-06`): Guard `record.grant` in `in_flight_pairings` across
+        // local grant persistence and `directory.connect_grant` so concurrent `sync_server_sessions`
+        // can never revoke a freshly paired grant!
+        struct InFlightPairingGuard<'a> {
+            engine: &'a Engine,
+            grant: GrantId,
+        }
+        impl Drop for InFlightPairingGuard<'_> {
+            fn drop(&mut self) {
+                self.engine.state().in_flight_pairings.remove(&self.grant);
+            }
+        }
+        self.state().in_flight_pairings.insert(record.grant.clone());
+        let _pairing_guard = InFlightPairingGuard {
+            engine: self,
+            grant: record.grant.clone(),
+        };
         self.inner.store.put_grant(&grant).await?;
         if record.local_endpoint.as_ref() != Some(endpoint) {
             let mut updated = record.clone();
@@ -265,9 +282,14 @@ impl Engine {
             .entry(session.id.clone())
             .or_default()
             .insert(grant.id.clone());
-        self.state()
-            .announced_room_caps
-            .insert(record.grant.clone());
+        // `T-35` (`AST-063`): Only mark `announced_room_caps` when `SessionConnect` actually
+        // delivered live; on `WillRetry` leave it unset so startup `reannounce_room_caps` can
+        // resync if the host missed the initial capability announcement.
+        if session_connect_delivered_live {
+            self.state()
+                .announced_room_caps
+                .insert(record.grant.clone());
+        }
         self.persist_session_grants_fallback().await;
         self.persist_rooms().await;
         let connect_req = ConnectGrantRequest {
@@ -810,6 +832,7 @@ impl Engine {
                     last_ring_floor: false,
                     peer: Some(from.clone()),
                     live_capability: None,
+                    owner_approved: false,
                     session_closed_title: Some(safe_title.clone()),
                     origin_evidence: None,
                     peer_route_grant: None,

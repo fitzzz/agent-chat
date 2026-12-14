@@ -70,8 +70,13 @@ pub fn gate_wake_notice(mut notice: WakeNotice, caller: &Caller) -> WakeNotice {
     notice
 }
 
-/// Items collected for one wait response.
-type Collected = (DeliveryId, Vec<WakeNotice>, Vec<InboxItem>);
+/// Items collected for one wait response (plus optional ES-30 confinement rollback token).
+type Collected = (
+    DeliveryId,
+    Vec<WakeNotice>,
+    Vec<InboxItem>,
+    Option<crate::live::ConfineRollback>,
+);
 
 /// Shared doorbell classification for queued `InboxEntry` items (used by `mcp.wait` and hooks).
 ///
@@ -189,7 +194,8 @@ impl Engine {
         peer: Option<Pid>,
         params: WaitParams,
     ) -> Result<(WaitResult, Option<DeliveryId>), EngineError> {
-        let (res, delivery, mut guard) = self.wait_with_accept(caller, conn, peer, params).await?;
+        let (res, delivery, mut guard, _rollback) =
+            self.wait_with_accept(caller, conn, peer, params).await?;
         if let Some(g) = guard.as_mut() {
             g.confirm_delivered();
         }
@@ -202,7 +208,15 @@ impl Engine {
         conn: ConnId,
         peer: Option<Pid>,
         params: WaitParams,
-    ) -> Result<(WaitResult, Option<DeliveryId>, Option<WakeAcceptGuard>), EngineError> {
+    ) -> Result<
+        (
+            WaitResult,
+            Option<DeliveryId>,
+            Option<WakeAcceptGuard>,
+            Option<crate::live::ConfineRollback>,
+        ),
+        EngineError,
+    > {
         if !agentchat_ipc_contract::wait_listener_allowed(caller.kind, params.kind) {
             return Err(EngineError::Forbidden(
                 "listener kind is not permitted for this IPC client".to_string(),
@@ -313,10 +327,11 @@ impl Engine {
                         },
                         Some(delivery),
                         None,
+                        None,
                     ));
                 }
                 if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                    return Ok((WaitResult::Timeout, None, None));
+                    return Ok((WaitResult::Timeout, None, None, None));
                 }
             }
         }
@@ -339,6 +354,7 @@ impl Engine {
                     },
                     None,
                     None,
+                    None,
                 ));
             }
         }
@@ -349,12 +365,13 @@ impl Engine {
                 },
                 None,
                 None,
+                None,
             ));
         }
 
         let has_ready_now = self.has_eligible_inbox(&ep, params.kind, params.include_notes);
         if !has_ready_now && !self.has_active_interest(&ep).await {
-            return Ok((WaitResult::Idle, None, None));
+            return Ok((WaitResult::Idle, None, None, None));
         }
 
         // Attach FIRST so any item arriving concurrently is either caught by the catchup scan
@@ -374,7 +391,7 @@ impl Engine {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            if let Some((delivery, notices, mut items)) = self
+            if let Some((delivery, notices, mut items, confine_rollback)) = self
                 .collect_ready_for_wait(
                     &ep,
                     conn,
@@ -405,13 +422,14 @@ impl Engine {
                     },
                     Some(delivery),
                     None,
+                    confine_rollback,
                 ));
             }
 
             if !self.has_eligible_inbox(&ep, params.kind, params.include_notes)
                 && !self.has_active_interest(&ep).await
             {
-                return Ok((WaitResult::Idle, None, None));
+                return Ok((WaitResult::Idle, None, None, None));
             }
 
             tokio::select! {
@@ -419,7 +437,7 @@ impl Engine {
                     Some(ListenerWake::Doorbell { bell, accept }) => {
                         // Wrap immediately so any cancellation before IPC write flushes sends `false`.
                         let guard = WakeAcceptGuard::new(accept);
-                        let (delivery, notices, mut items) = match self
+                        let (delivery, notices, mut items, confine_rollback) = match self
                             .collect_ready_for_wait(
                                 &ep,
                                 conn,
@@ -438,7 +456,7 @@ impl Engine {
                                     ticket: bell.get().ticket.clone(),
                                     text: bell.get().render(),
                                 };
-                                (d, vec![notice], Vec::new())
+                                (d, vec![notice], Vec::new(), None)
                             }
                         };
                         let has_active_interest = self.has_active_interest(&ep).await;
@@ -461,17 +479,18 @@ impl Engine {
                             },
                             Some(delivery),
                             Some(guard),
+                            confine_rollback,
                         ));
                     }
                     Some(ListenerWake::Superseded) | None => {
-                        return Ok((WaitResult::Superseded, None, None));
+                        return Ok((WaitResult::Superseded, None, None, None));
                     }
                 },
                 () = notified => {
                     // Loop back to rescan inbox with `include_notes` and recheck `Idle` (ES-41).
                 },
                 () = tokio::time::sleep_until(deadline) => {
-                    return Ok((WaitResult::Timeout, None, None));
+                    return Ok((WaitResult::Timeout, None, None, None));
                 }
             }
         }
@@ -519,7 +538,7 @@ impl Engine {
             if explicit_bell.is_none() && !self.has_eligible_inbox(ep, kind, include_notes) {
                 return None;
             }
-            let (entries, items) = self
+            let (entries, items, confine_rollback) = self
                 .collect_leased_inbox_batch(
                     ep,
                     conn,
@@ -538,7 +557,7 @@ impl Engine {
                     ticket: bell.ticket.clone(),
                     text: bell.render(),
                 });
-                return Some((delivery, notices, items));
+                return Some((delivery, notices, items, confine_rollback));
             }
             if entries.is_empty() {
                 return None;
@@ -546,7 +565,7 @@ impl Engine {
             for entry in &entries {
                 notices.push(notice_for_entry(entry, caller));
             }
-            return Some((delivery, notices, items));
+            return Some((delivery, notices, items, confine_rollback));
         }
 
         // Law L6: Prompt-authority doors (`Channel` / `HookRewake`) receive ZERO peer items.
@@ -610,11 +629,11 @@ impl Engine {
                 ticket: bell.ticket.clone(),
                 text: bell.render(),
             });
-            return Some((delivery, notices, Vec::new()));
+            return Some((delivery, notices, Vec::new(), None));
         }
 
         if matched_any {
-            Some((delivery, notices, Vec::new()))
+            Some((delivery, notices, Vec::new(), None))
         } else {
             None
         }
@@ -807,6 +826,7 @@ mod tests {
                     nudged: false,
                     last_ring_floor: false,
                     live_capability: None,
+                    owner_approved: false,
                     peer: None,
                     session_closed_title: None,
                     origin_evidence: None,
@@ -921,6 +941,7 @@ mod tests {
                 nudged: false,
                 last_ring_floor: false,
                 live_capability: None,
+                owner_approved: false,
                 peer: None,
                 session_closed_title: None,
                 origin_evidence: None,

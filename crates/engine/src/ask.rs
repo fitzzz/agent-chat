@@ -748,8 +748,107 @@ impl Engine {
         Ok(())
     }
 
+    /// Helper deduplicating group-chat routing from `ask_inner` (`T-40` / `FABLE-14`).
+    async fn route_group_ask(
+        &self,
+        caller: &Caller,
+        conn: Option<ConnId>,
+        params: AskParams,
+        resolved_room: crate::room::model::ResolvedRoomTarget,
+        confined: Option<&crate::live::ConfinedTurn>,
+    ) -> Result<(AskResult, Option<DeliveryId>), EngineError> {
+        let target_route = resolved_room.route_key();
+        if let Some(turn) = confined
+            && target_route != self.peer_route_key_for_turn(turn)
+        {
+            return Err(EngineError::Forbidden(
+                "during a peer turn you can only ask inside the same group chat (max_hops = 1)"
+                    .to_string(),
+            ));
+        }
+        let legacy_inform_coerced = params.intent == agentchat_protocol::Intent::Inform;
+        if legacy_inform_coerced {
+            let mut st = self.state();
+            st.legacy_inform_outbound = st.legacy_inform_outbound.saturating_add(1);
+        }
+        self.ask_group(
+            caller,
+            conn,
+            params,
+            resolved_room,
+            confined,
+            legacy_inform_coerced,
+        )
+        .await
+    }
+
+    /// Consumes an inline `ask(wait_s > 0)` reply copy immediately (`conn == None`, direct callers)
+    /// or leases it to `conn` so IPC commits deletion ONLY after `write_json_bounded` succeeds (`T-20`).
+    pub(crate) async fn consume_or_lease_inline_reply(
+        &self,
+        endpoint: Option<&EndpointId>,
+        task: &agentchat_protocol::TaskId,
+        conn: Option<ConnId>,
+    ) -> Option<DeliveryId> {
+        if let Some(conn_id) = conn {
+            let delivery = self.next_delivery_id();
+            let mut st = self.state();
+            let mut leased = false;
+            for e in &mut st.inbox {
+                if e.endpoint.as_ref() == endpoint
+                    && e.item.ticket == *task
+                    && e.item.item_kind == Some(agentchat_policy::InboxItemKind::Reply)
+                    && e.lease.is_none()
+                {
+                    e.lease = Some((delivery.clone(), conn_id));
+                    leased = true;
+                }
+            }
+            leased.then_some(delivery)
+        } else {
+            let removed = {
+                let mut st = self.state();
+                let before = st.inbox.len();
+                st.inbox.retain(|e| {
+                    !(e.endpoint.as_ref() == endpoint
+                        && e.item.ticket == *task
+                        && e.item.item_kind == Some(agentchat_policy::InboxItemKind::Reply))
+                });
+                st.inbox.len() < before
+            };
+            if removed {
+                self.persist_inbox().await;
+            }
+            None
+        }
+    }
+
     /// `mcp.ask`: sends a request to a shared session and optionally waits for the reply.
+    /// Direct callers (unit/integration tests) consume inline replies immediately; IPC calls
+    /// [`Engine::ask_leased`] so inline replies are leased until socket write succeeds (`T-20`).
     pub async fn ask(&self, caller: &Caller, params: AskParams) -> Result<AskResult, EngineError> {
+        self.ask_inner(caller, None, params)
+            .await
+            .map(|(res, _)| res)
+    }
+
+    /// IPC-backed `mcp.ask` that leases any inline reply copy to `conn` so a client disconnect or
+    /// `TooLarge` write failure never drops the unread reply (`T-20` / `AST-024`).
+    pub async fn ask_leased(
+        &self,
+        caller: &Caller,
+        conn: ConnId,
+        params: AskParams,
+    ) -> Result<(AskResult, Option<DeliveryId>), EngineError> {
+        self.ask_inner(caller, Some(conn), params).await
+    }
+
+    async fn ask_inner(
+        &self,
+        caller: &Caller,
+        conn: Option<ConnId>,
+        params: AskParams,
+    ) -> Result<(AskResult, Option<DeliveryId>), EngineError> {
         if caller.kind == ClientKind::McpShim && caller.endpoint.is_none() {
             return Err(EngineError::Forbidden(
                 "no calling session is bound to this connection".to_string(),
@@ -787,28 +886,8 @@ impl Engine {
             )
             .await?
         {
-            let target_route = resolved_room.route_key();
-            if let Some(turn) = &confined
-                && target_route != self.peer_route_key_for_turn(turn)
-            {
-                return Err(EngineError::Forbidden(
-                    "during a peer turn you can only ask inside the same group chat (max_hops = 1)"
-                        .to_string(),
-                ));
-            }
-            let legacy_inform_coerced = params.intent == agentchat_protocol::Intent::Inform;
-            if legacy_inform_coerced {
-                let mut st = self.state();
-                st.legacy_inform_outbound = st.legacy_inform_outbound.saturating_add(1);
-            }
             return self
-                .ask_group(
-                    caller,
-                    params,
-                    resolved_room,
-                    confined.as_ref(),
-                    legacy_inform_coerced,
-                )
+                .route_group_ask(caller, conn, params, resolved_room, confined.as_ref())
                 .await;
         }
         let share = self
@@ -819,28 +898,8 @@ impl Engine {
         if let Some(resolved_room) =
             self.room_target_for_active_grant(caller.endpoint.as_ref(), &share.grant)
         {
-            let target_route = resolved_room.route_key();
-            if let Some(turn) = &confined
-                && target_route != self.peer_route_key_for_turn(turn)
-            {
-                return Err(EngineError::Forbidden(
-                    "during a peer turn you can only ask inside the same group chat (max_hops = 1)"
-                        .to_string(),
-                ));
-            }
-            let legacy_inform_coerced = params.intent == agentchat_protocol::Intent::Inform;
-            if legacy_inform_coerced {
-                let mut st = self.state();
-                st.legacy_inform_outbound = st.legacy_inform_outbound.saturating_add(1);
-            }
             return self
-                .ask_group(
-                    caller,
-                    params,
-                    resolved_room,
-                    confined.as_ref(),
-                    legacy_inform_coerced,
-                )
+                .route_group_ask(caller, conn, params, resolved_room, confined.as_ref())
                 .await;
         }
         let target_route = self.peer_route_key(&share.owner, Some(&share.grant));
@@ -880,26 +939,29 @@ impl Engine {
         // preventing both concurrent last-turn races and local-loopback double-charging.
         let Some(inserted_budget) = self.try_reserve_thread_turn(&thread, turn_budget) else {
             let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
-            return Ok(AskResult {
-                ticket: task,
-                thread,
-                state: TaskState::Rejected,
-                reply_text: None,
-                provenance: None,
-                reason: Some(ReasonCode::RateLimited),
-                wake,
-                has_active_interest: false,
-                turns_remaining: Some(0),
-                reply_source: PeerOrigin::Peer,
-                reply_from: None,
-                guidance: None,
-                preamble_own: None,
-                preamble_peer: None,
-                posted_to: Vec::new(),
-                room_title: None,
-                to: None,
-                participants: Vec::new(),
-            });
+            return Ok((
+                AskResult {
+                    ticket: task,
+                    thread,
+                    state: TaskState::Rejected,
+                    reply_text: None,
+                    provenance: None,
+                    reason: Some(ReasonCode::RateLimited),
+                    wake,
+                    has_active_interest: false,
+                    turns_remaining: Some(0),
+                    reply_source: PeerOrigin::Peer,
+                    reply_from: None,
+                    guidance: None,
+                    preamble_own: None,
+                    preamble_peer: None,
+                    posted_to: Vec::new(),
+                    room_title: None,
+                    to: None,
+                    participants: Vec::new(),
+                },
+                None,
+            ));
         };
         let wire_task = if is_local_loopback {
             let tk_in = self.inner.ids.task();
@@ -981,6 +1043,7 @@ impl Engine {
                     endpoint: caller.endpoint.clone(),
                     intent: effective_intent,
                     created_at: now,
+                    reply_from: None,
                     room: crate::room::RoomTicketMeta::default(),
                 },
             );
@@ -994,8 +1057,9 @@ impl Engine {
             .store
             .task_set(&task, TaskState::Submitted, None, None)
             .await;
+        // `tainted` was already rejected at the top of `ask_inner` (always `false` here, `FABLE-14`).
         let outcome = self
-            .send_body(&share.owner, &share.grant, body, tainted)
+            .send_body(&share.owner, &share.grant, body, false)
             .await;
         match outcome {
             Ok(SendOutcome::Sent { .. }) => {
@@ -1045,26 +1109,29 @@ impl Engine {
                     Some(ep) => self.has_active_interest(ep).await,
                     None => false,
                 };
-                return Ok(AskResult {
-                    ticket: task,
-                    thread: thread.clone(),
-                    state: TaskState::Rejected,
-                    reply_text: None,
-                    provenance: None,
-                    reason: Some(ReasonCode::HeldForOwner),
-                    wake,
-                    has_active_interest,
-                    turns_remaining: self.turns_remaining(&thread),
-                    reply_source: PeerOrigin::Peer,
-                    reply_from: None,
-                    guidance: None,
-                    preamble_own: None,
-                    preamble_peer: None,
-                    posted_to: Vec::new(),
-                    room_title: None,
-                    to: None,
-                    participants: Vec::new(),
-                });
+                return Ok((
+                    AskResult {
+                        ticket: task,
+                        thread: thread.clone(),
+                        state: TaskState::Rejected,
+                        reply_text: None,
+                        provenance: None,
+                        reason: Some(ReasonCode::HeldForOwner),
+                        wake,
+                        has_active_interest,
+                        turns_remaining: self.turns_remaining(&thread),
+                        reply_source: PeerOrigin::Peer,
+                        reply_from: None,
+                        guidance: None,
+                        preamble_own: None,
+                        preamble_peer: None,
+                        posted_to: Vec::new(),
+                        room_title: None,
+                        to: None,
+                        participants: Vec::new(),
+                    },
+                    None,
+                ));
             }
             Ok(SendOutcome::Blocked(code)) => {
                 self.rollback_thread_turn(&thread, inserted_budget);
@@ -1084,26 +1151,29 @@ impl Engine {
                     Some(ep) => self.has_active_interest(ep).await,
                     None => false,
                 };
-                return Ok(AskResult {
-                    ticket: task,
-                    thread: thread.clone(),
-                    state: TaskState::Rejected,
-                    reply_text: None,
-                    provenance: None,
-                    reason: Some(code),
-                    wake,
-                    has_active_interest,
-                    turns_remaining: self.turns_remaining(&thread),
-                    reply_source: PeerOrigin::Peer,
-                    reply_from: None,
-                    guidance: None,
-                    preamble_own: None,
-                    preamble_peer: None,
-                    posted_to: Vec::new(),
-                    room_title: None,
-                    to: None,
-                    participants: Vec::new(),
-                });
+                return Ok((
+                    AskResult {
+                        ticket: task,
+                        thread: thread.clone(),
+                        state: TaskState::Rejected,
+                        reply_text: None,
+                        provenance: None,
+                        reason: Some(code),
+                        wake,
+                        has_active_interest,
+                        turns_remaining: self.turns_remaining(&thread),
+                        reply_source: PeerOrigin::Peer,
+                        reply_from: None,
+                        guidance: None,
+                        preamble_own: None,
+                        preamble_peer: None,
+                        posted_to: Vec::new(),
+                        room_title: None,
+                        to: None,
+                        participants: Vec::new(),
+                    },
+                    None,
+                ));
             }
             Err(e) => {
                 self.rollback_thread_turn(&thread, inserted_budget);
@@ -1138,23 +1208,14 @@ impl Engine {
             self.ticket(&task)
         }
         .ok_or_else(|| EngineError::Internal("ticket vanished".to_string()))?;
-        // Inline `ask(wait_s > 0)` consumes the reply copy we durably persisted in `inbox`
-        // (ES-36): if the caller timed out or dropped before reaching here, the copy stays unread.
-        if wait_s > 0 && ticket.reply_text.is_some() {
-            let removed = {
-                let mut st = self.state();
-                let before = st.inbox.len();
-                st.inbox.retain(|e| {
-                    !(e.endpoint == caller.endpoint
-                        && e.item.ticket == task
-                        && e.item.item_kind == Some(agentchat_policy::InboxItemKind::Reply))
-                });
-                st.inbox.len() < before
-            };
-            if removed {
-                self.persist_inbox().await;
-            }
-        }
+        // Inline `ask(wait_s > 0)` leases (on IPC) or consumes (on direct calls) the reply copy
+        // we durably persisted in `inbox` (ES-36, T-20 / AST-024).
+        let reply_delivery = if wait_s > 0 && ticket.reply_text.is_some() {
+            self.consume_or_lease_inline_reply(caller.endpoint.as_ref(), &task, conn)
+                .await
+        } else {
+            None
+        };
         let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
         let has_active_interest = match caller.endpoint.as_ref() {
             Some(ep) => self.has_active_interest(ep).await,
@@ -1186,26 +1247,30 @@ impl Engine {
         };
         let (preamble_own, preamble_peer) =
             preambles_for_reply(caller, ticket.reply_text.is_some(), reply_source);
-        Ok(AskResult {
-            ticket: task,
-            thread: thread.clone(),
-            state: ticket.state,
-            reply_text: ticket.reply_text,
-            provenance: ticket.provenance,
-            reason: ticket.reason,
-            wake,
-            has_active_interest,
-            turns_remaining: self.turns_remaining(&thread),
-            reply_source,
-            reply_from,
-            guidance: legacy_inform_coerced.then(|| guidance::INTENT_RETIRED_NOTICE.to_string()),
-            preamble_own,
-            preamble_peer,
-            posted_to: Vec::new(),
-            room_title: None,
-            to: None,
-            participants: Vec::new(),
-        })
+        Ok((
+            AskResult {
+                ticket: task,
+                thread: thread.clone(),
+                state: ticket.state,
+                reply_text: ticket.reply_text,
+                provenance: ticket.provenance,
+                reason: ticket.reason,
+                wake,
+                has_active_interest,
+                turns_remaining: self.turns_remaining(&thread),
+                reply_source,
+                reply_from,
+                guidance: legacy_inform_coerced
+                    .then(|| guidance::INTENT_RETIRED_NOTICE.to_string()),
+                preamble_own,
+                preamble_peer,
+                posted_to: Vec::new(),
+                room_title: None,
+                to: None,
+                participants: Vec::new(),
+            },
+            reply_delivery,
+        ))
     }
 
     pub(crate) async fn wait_settled_or_crossing_pub(
@@ -1351,7 +1416,7 @@ impl Engine {
         }
         if ticket.room.reply_optional && ticket.room.room_session.is_some() {
             return self
-                .reply_optional_group(caller, &ticket, params.text, params.refs)
+                .reply_optional_group(caller, &ticket, params.text, params.refs, None)
                 .await;
         }
         let binding_generation = match &ticket.session {
@@ -1505,7 +1570,9 @@ impl Engine {
             .clamp(1, 100);
         let scoped_drain = matches!(caller.kind, ClientKind::McpShim)
             || (caller.kind == ClientKind::Cli && !caller.tty);
-        let active_lease_ticket = if matches!(caller.kind, ClientKind::McpShim) {
+        // `T-19` (`NEON-006`): Enforce `TaintedTurnLease` isolation for BOTH `McpShim` AND
+        // non-TTY `Cli` scoped drains!
+        let active_lease_ticket = if scoped_drain {
             caller
                 .endpoint
                 .as_ref()
@@ -1662,15 +1729,25 @@ impl Engine {
         ep: &EndpointId,
         entry: &InboxEntry,
     ) -> RevalidateOutcome {
-        let Some(orig_cap) = entry.live_capability else {
-            // Non-auto-live entries: only validate owner-approved live requests (ES-24, ES-05).
+        // `T-04` (`NEON-002`): Route owner-approved entries (`entry.owner_approved`, or pre-patch
+        // persisted entries with `ticket.live_approved && !live_deliveries.contains_key`) through
+        // the owner-approved branch so explicitly approved group/1:1 holds are NEVER dropped under
+        // `AskMeFirst`, `AutoAnswer`, or `GuardStatus::Unverified`!
+        let open_ticket = self
+            .ticket(&entry.item.ticket)
+            .filter(|t| t.can_resume_inbound());
+        let is_owner_approved = entry.owner_approved
+            || (open_ticket.as_ref().is_some_and(|t| t.live_approved)
+                && !self
+                    .state()
+                    .live_deliveries
+                    .contains_key(&entry.item.ticket));
+        if entry.live_capability.is_none() || is_owner_approved {
+            // Owner-approved or non-auto-live entries: only validate request ticket, grant & session (ES-24, ES-05).
             if entry.item.item_kind != Some(agentchat_policy::InboxItemKind::Request) {
                 return RevalidateOutcome::Keep(None);
             }
-            let Some(ticket) = self
-                .ticket(&entry.item.ticket)
-                .filter(|t| t.can_resume_inbound())
-            else {
+            let Some(ticket) = open_ticket else {
                 return RevalidateOutcome::DropStale;
             };
             let grant_ok = self
@@ -1691,18 +1768,22 @@ impl Engine {
                     .is_ok_and(|s| !s.stopped && s.endpoint == *ep),
                 None => true,
             };
-            return if session_ok {
-                RevalidateOutcome::Keep(None)
+            if !session_ok {
+                return RevalidateOutcome::DropStale;
+            }
+            let cap = if self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced {
+                entry.live_capability
             } else {
-                RevalidateOutcome::DropStale
+                None
             };
+            return RevalidateOutcome::Keep(cap);
+        }
+        let Some(orig_cap) = entry.live_capability else {
+            return RevalidateOutcome::Keep(None);
         };
 
         // Auto-live request: revalidate ticket, grant, session mode, hook guard, origin & repo cap.
-        let Some(ticket) = self
-            .ticket(&entry.item.ticket)
-            .filter(|t| t.can_resume_inbound())
-        else {
+        let Some(ticket) = open_ticket else {
             return RevalidateOutcome::DropStale;
         };
         let grant_ok = self
@@ -1799,7 +1880,11 @@ impl Engine {
         ticket_filter: Option<&agentchat_protocol::TaskId>,
         enforce_active_lease_scope: bool,
         extra_per_item_bytes: usize,
-    ) -> (Vec<InboxEntry>, Vec<agentchat_ipc_contract::InboxItem>) {
+    ) -> (
+        Vec<InboxEntry>,
+        Vec<agentchat_ipc_contract::InboxItem>,
+        Option<crate::live::ConfineRollback>,
+    ) {
         let me = self.me();
         let now = self.now();
         let mut matched_entries = Vec::new();
@@ -2057,11 +2142,29 @@ impl Engine {
                     continue;
                 }
             };
-            let item = self.reclassify_inbox_entry(entry).await;
-            let item_bytes = serde_json::to_vec(&item)
+            let mut item = self.reclassify_inbox_entry(entry).await;
+            let mut item_bytes = serde_json::to_vec(&item)
                 .map_or(0, |v| v.len())
                 .saturating_add(extra_per_item_bytes)
                 .saturating_add(16);
+            // `T-18` (`CARBON-04`): Guard a single oversized item against infinite `TooLarge`
+            // retry loops by truncating `framed_text` cleanly when it alone exceeds `byte_budget`.
+            if kept_items.is_empty() && item_bytes > byte_budget {
+                let excess = item_bytes - byte_budget;
+                const SUFFIX: &str = "\n[truncated to fit IPC frame limit]";
+                if item.framed_text.len() > excess + SUFFIX.len() + 32 {
+                    let mut target = item.framed_text.len() - excess - SUFFIX.len() - 32;
+                    while target > 0 && !item.framed_text.is_char_boundary(target) {
+                        target -= 1;
+                    }
+                    item.framed_text.truncate(target);
+                    item.framed_text.push_str(SUFFIX);
+                    item_bytes = serde_json::to_vec(&item)
+                        .map_or(0, |v| v.len())
+                        .saturating_add(extra_per_item_bytes)
+                        .saturating_add(16);
+                }
+            }
             // Frame-size-bounded prefix (ES-08): stop before overflowing the wire limit while
             // always attempting at least 1 item (an oversized single item is rejected explicitly in IPC).
             if !kept_items.is_empty() && used_bytes.saturating_add(item_bytes) > byte_budget {
@@ -2100,39 +2203,61 @@ impl Engine {
             self.persist_inbox().await;
         }
 
+        let mut confine_rollback = None;
         if !released_live.is_empty() {
             // Content release: fail-closed confinement setup MUST succeed before returning text (ES-30).
-            if let Err(err) = self.begin_confined_turns(ep, released_live.clone()).await {
-                tracing::warn!(target: "agentchat::live", %err, "confinement setup failed; holding request instead of releasing content");
-                let failed_tickets: BTreeSet<agentchat_protocol::TaskId> =
-                    released_live.iter().map(|(tk, _)| tk.clone()).collect();
-                kept_entries.retain(|e| !failed_tickets.contains(&e.item.ticket));
-                kept_items.retain(|i| !failed_tickets.contains(&i.ticket));
-                drop(live_guard);
-                for tk in &failed_tickets {
-                    self.escalate_live_with_reason(
-                        tk,
-                        agentchat_policy::HoldReason::LiveConfinementUnavailable,
-                    )
-                    .await;
+            match self.begin_confined_turns(ep, released_live.clone()).await {
+                Ok(rb) => {
+                    confine_rollback = rb;
+                    if let Some(ref mut guard) = live_guard {
+                        guard.disarm();
+                    }
                 }
-            } else if let Some(ref mut guard) = live_guard {
-                guard.disarm();
+                Err(err) => {
+                    tracing::warn!(target: "agentchat::live", %err, "confinement setup failed; holding request instead of releasing content");
+                    let failed_tickets: BTreeSet<agentchat_protocol::TaskId> =
+                        released_live.iter().map(|(tk, _)| tk.clone()).collect();
+                    kept_entries.retain(|e| !failed_tickets.contains(&e.item.ticket));
+                    kept_items.retain(|i| !failed_tickets.contains(&i.ticket));
+                    drop(live_guard);
+                    for tk in &failed_tickets {
+                        self.escalate_live_with_reason(
+                            tk,
+                            agentchat_policy::HoldReason::LiveConfinementUnavailable,
+                        )
+                        .await;
+                    }
+                }
             }
         }
 
-        (kept_entries, kept_items)
+        (kept_entries, kept_items, confine_rollback)
     }
 
     /// IPC-backed `mcp.inbox` that leases matched entries to `conn` before writing the response
-    /// frame so a broken socket never loses unread items. Caller commits with `Engine::ack` on
-    /// write success or releases with `Engine::release_leases` on write failure.
+    /// frame so a broken socket never loses unread items.
     pub async fn inbox_leased(
         &self,
         caller: &Caller,
         conn: ConnId,
         params: &InboxParams,
     ) -> (InboxResult, Option<DeliveryId>) {
+        let (res, delivery, _) = self.inbox_leased_with_rollback(caller, conn, params).await;
+        (res, delivery)
+    }
+
+    /// IPC-backed `mcp.inbox` returning the [`crate::live::ConfineRollback`] token so the IPC
+    /// layer can undo confinement markers when `write_json_bounded` fails (`T-18` / `NEON-005`).
+    pub async fn inbox_leased_with_rollback(
+        &self,
+        caller: &Caller,
+        conn: ConnId,
+        params: &InboxParams,
+    ) -> (
+        InboxResult,
+        Option<DeliveryId>,
+        Option<crate::live::ConfineRollback>,
+    ) {
         let limit = params
             .limit
             .map_or(DEFAULT_INBOX_LIMIT, |l| {
@@ -2189,6 +2314,7 @@ impl Engine {
                     preamble_peer,
                 },
                 None,
+                None,
             );
         }
 
@@ -2204,10 +2330,12 @@ impl Engine {
                     preamble_peer: None,
                 },
                 None,
+                None,
             );
         };
         let delivery = self.next_delivery_id();
-        let (_, mut items) = self
+        // `T-19` (`NEON-006`): Pass `scoped_drain` so non-TTY CLI callers obey `TaintedTurnLease` isolation!
+        let (_, mut items, confine_rollback) = self
             .collect_leased_inbox_batch(
                 ep,
                 conn,
@@ -2215,7 +2343,7 @@ impl Engine {
                 limit,
                 params.include_notes,
                 params.ticket.as_ref(),
-                matches!(caller.kind, ClientKind::McpShim),
+                scoped_drain,
                 0,
             )
             .await;
@@ -2232,6 +2360,7 @@ impl Engine {
                 preamble_peer,
             },
             delivery_opt,
+            confine_rollback,
         )
     }
 

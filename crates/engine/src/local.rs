@@ -152,9 +152,11 @@ impl Engine {
         let key = format!("agentchat/pending-loopback/{}", env.envelope_id);
         self.put_encrypted_secret(&key, PENDING_LOOPBACK_AAD, env)
             .await?;
+        // `T-25` (`AST-051`): fail closed on transient index read error rather than wiping
+        // existing queued loopback IDs.
         let mut index: Vec<EnvelopeId> = self
-            .get_encrypted_secret(PENDING_LOOPBACK_INDEX_KEY, PENDING_LOOPBACK_INDEX_AAD)
-            .await
+            .try_get_encrypted_secret(PENDING_LOOPBACK_INDEX_KEY, PENDING_LOOPBACK_INDEX_AAD)
+            .await?
             .unwrap_or_default();
         if !index.contains(&env.envelope_id) {
             index.push(env.envelope_id.clone());
@@ -180,10 +182,15 @@ impl Engine {
             .secrets
             .delete(&format!("agentchat/pending-loopback/{envelope_id}"))
             .await;
-        let mut index: Vec<EnvelopeId> = self
-            .get_encrypted_secret(PENDING_LOOPBACK_INDEX_KEY, PENDING_LOOPBACK_INDEX_AAD)
+        let Ok(Some(mut index)) = self
+            .try_get_encrypted_secret::<Vec<EnvelopeId>>(
+                PENDING_LOOPBACK_INDEX_KEY,
+                PENDING_LOOPBACK_INDEX_AAD,
+            )
             .await
-            .unwrap_or_default();
+        else {
+            return;
+        };
         index.retain(|id| id != envelope_id);
         let _ = self
             .put_encrypted_secret(
@@ -197,23 +204,39 @@ impl Engine {
     pub(crate) async fn resume_pending_loopback(&self) -> usize {
         let index: Vec<EnvelopeId> = {
             let _guard = self.inner.secrets_lock.lock().await;
-            self.get_encrypted_secret(PENDING_LOOPBACK_INDEX_KEY, PENDING_LOOPBACK_INDEX_AAD)
+            match self
+                .try_get_encrypted_secret(PENDING_LOOPBACK_INDEX_KEY, PENDING_LOOPBACK_INDEX_AAD)
                 .await
-                .unwrap_or_default()
+            {
+                Ok(Some(idx)) => idx,
+                Ok(None) | Err(_) => return 0,
+            }
         };
+        // `T-25` (`AST-040`): rehydrate `pending_loopback_ids` on startup so any entry that
+        // transiently returns `Retry` stays tracked for subsequent `tick()` retries.
+        {
+            let mut st = self.state();
+            for id in &index {
+                st.pending_loopback_ids.insert(id.clone());
+            }
+        }
         let mut resumed = 0usize;
         for id in index {
-            let env: Option<LoopbackEnvelope> = {
+            let env_res: Result<Option<LoopbackEnvelope>, EngineError> = {
                 let _guard = self.inner.secrets_lock.lock().await;
-                self.get_encrypted_secret(
+                self.try_get_encrypted_secret(
                     &format!("agentchat/pending-loopback/{id}"),
                     PENDING_LOOPBACK_AAD,
                 )
                 .await
             };
-            let Some(env) = env else {
-                self.clear_pending_loopback(&id).await;
-                continue;
+            let env = match env_res {
+                Ok(Some(env)) => env,
+                Ok(None) => {
+                    self.clear_pending_loopback(&id).await;
+                    continue;
+                }
+                Err(_) => continue,
             };
             let outcome = self.handle_local_loopback_inner(env, true).await;
             if outcome == crate::pipeline::inbound::InboundOutcome::Processed {

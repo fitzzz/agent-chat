@@ -11,8 +11,8 @@ use agentchat_policy::{
 };
 use agentchat_ports::{LinkError, OutboxState, PinnedPeerDevice};
 use agentchat_protocol::{
-    BodyKind, CipherSuite, Control, DeviceAddr, DevicePublicKeys, EnvelopeBody, EnvelopeHeader,
-    EnvelopeId, GrantId, PROTOCOL_VERSION, ReasonCode, SealedEnvelope, Timestamp,
+    BodyKind, Control, DeviceAddr, DevicePublicKeys, EnvelopeBody, EnvelopeHeader, EnvelopeId,
+    GrantId, PROTOCOL_VERSION, ReasonCode, SealedEnvelope, Timestamp,
 };
 use agentchat_scanner::Severity;
 use rand_core::CryptoRng;
@@ -53,6 +53,9 @@ enum TransmitOutcome {
     WillRetry,
 }
 
+/// Maximum outbox retries transmitted in one bounded background tick (`T-36` / `AST-027`).
+pub const MAX_OUTBOX_RETRY_BATCH: usize = 16;
+
 /// Jittered exponential backoff for outbox retries (5 s base doubling, capped at 600 s).
 #[must_use]
 pub fn backoff_secs(attempts: u32, jitter: u64) -> u64 {
@@ -84,6 +87,7 @@ impl Engine {
             return Ok(SendOutcome::Blocked(ReasonCode::TooLarge));
         }
         let needs_receipt = !matches!(body.kind, BodyKind::Control(Control::Receipt { .. }));
+        let is_control = matches!(body.kind, BodyKind::Control(_));
         let request_task = matches!(body.kind, BodyKind::Request(_)).then(|| body.task.clone());
         let pending_redeem_share = match &body.kind {
             BodyKind::Control(Control::ShareRedeem { share, .. }) => Some(share.clone()),
@@ -186,7 +190,7 @@ impl Engine {
             grant: grant.clone(),
             sent_at: now,
             ttl_s,
-            suite: CipherSuite::X25519ChaCha20,
+            suite: recipient.suite,
         };
         let sender_keys = self.keys_snapshot();
         let sealed = seal(
@@ -219,6 +223,7 @@ impl Engine {
                 requires_receipt: needs_receipt,
                 expires_at,
                 task: request_task,
+                is_control,
             },
         );
         self.persist_outbox_meta().await;
@@ -350,17 +355,28 @@ impl Engine {
         Box::pin(self.fail_room_relay_for_hub_task(task, state, reason)).await;
     }
 
-    /// Re-sends every due `Reserved`/`Sent` outbox record with its IDENTICAL sealed envelope
-    /// (crash boundaries 1 and 2; the receiver deduplicates on `EnvelopeId`). Expired records
-    /// (`expires_at <= now`) or permanently rejected records transition to `OutboxState::Failed`
-    /// and fail any open outbound request ticket so waiters never hang (ES-12).
+    /// Re-sends due `Reserved`/`Sent` outbox records (bounded by `MAX_OUTBOX_RETRY_BATCH` per
+    /// tick and checking shutdown cancellation between transmits so a retry backlog never starves
+    /// shutdown or confined-turn expiry, `T-36`). Expired records (`expires_at <= now`) fail with
+    /// `ReasonCode::Expired`, and ALL non-control envelopes (`Request`, `Reply`, `Status`) for
+    /// revoked grants are dropped with `ReasonCode::NotAuthorized` (`T-02`).
     pub async fn retry_outbox(&self) -> usize {
+        self.retry_outbox_bounded(MAX_OUTBOX_RETRY_BATCH).await
+    }
+
+    /// Bounded variant of [`Engine::retry_outbox`] transmitting at most `max_batch` due envelopes
+    /// per call while honoring `self.inner.shutdown.is_cancelled()`.
+    pub async fn retry_outbox_bounded(&self, max_batch: usize) -> usize {
         let now = self.now();
         let mut expired_tasks: Vec<agentchat_protocol::TaskId> = Vec::new();
+        let mut revoked_tasks: Vec<agentchat_protocol::TaskId> = Vec::new();
         let mut pruned_meta = false;
         let due = self.inner.store.outbox_due(now).await.unwrap_or_default();
         let mut sent = 0;
         for rec in due {
+            if self.inner.shutdown.is_cancelled() {
+                break;
+            }
             if rec.expires_at <= now {
                 if let Some(meta) = self.state().outbox_meta.remove(&rec.envelope_id) {
                     pruned_meta = true;
@@ -375,8 +391,10 @@ impl Engine {
                     .await;
                 continue;
             }
-            // `T-10`: Drop queued non-control room data envelopes whose grant is now revoked so
-            // removed/revoked peers never receive stale outbox retries!
+            // `T-02` (`CARBON-05`): Drop ALL queued non-control envelopes (`Request`, `Reply`,
+            // `Status`) whose grant is now revoked so revoked peers never receive stale plaintext
+            // replies or requests! Only already-queued `Control` frames (e.g. `GrantRevoked`)
+            // remain eligible when `meta.is_control == true`.
             if let Ok(hdr) = serde_json::from_slice::<agentchat_protocol::EnvelopeHeader>(
                 rec.sealed.hdr.as_bytes(),
             ) {
@@ -389,12 +407,12 @@ impl Engine {
                     .state()
                     .outbox_meta
                     .get(&rec.envelope_id)
-                    .is_some_and(|m| m.task.is_some());
+                    .is_none_or(|m| !m.is_control);
                 if grant_revoked && is_non_control_data {
                     if let Some(meta) = self.state().outbox_meta.remove(&rec.envelope_id) {
                         pruned_meta = true;
                         if let Some(task) = meta.task {
-                            expired_tasks.push(task);
+                            revoked_tasks.push(task);
                         }
                     }
                     let _ = self
@@ -404,6 +422,9 @@ impl Engine {
                         .await;
                     continue;
                 }
+            }
+            if sent >= max_batch {
+                break;
             }
             let attempts = rec.attempts.saturating_add(1);
             let needs_receipt = self
@@ -424,7 +445,7 @@ impl Engine {
             sent += 1;
         }
         // Also sweep expired outbox_meta entries that SqliteStore::outbox_due already marked
-        // Failed before returning due rows (ES-12).
+        // Failed before returning due rows (ES-12, T-25 / AST-025).
         {
             let mut st = self.state();
             let expired_ids: Vec<EnvelopeId> = st
@@ -444,6 +465,14 @@ impl Engine {
         }
         if pruned_meta {
             self.persist_outbox_meta().await;
+        }
+        for task in revoked_tasks {
+            self.fail_outbound_task(
+                &task,
+                agentchat_protocol::TaskState::Rejected,
+                ReasonCode::NotAuthorized,
+            )
+            .await;
         }
         for task in expired_tasks {
             self.fail_outbound_task(
@@ -465,14 +494,26 @@ impl Engine {
     }
 
     /// Marks an outbox envelope acknowledged after verifying the peer's `Control::Receipt`.
+    /// Commits `OutboxState::Acknowledged` in SQLite FIRST before pruning `outbox_meta` so a
+    /// transient store failure never strands future receipt verification (`T-25` / `AST-026`).
     pub(crate) async fn acknowledge(&self, of: &EnvelopeId) {
-        self.state().outbox_meta.remove(of);
-        self.persist_outbox_meta().await;
-        let _ = self
+        if let Err(err) = self
             .inner
             .store
             .outbox_set(of, OutboxState::Acknowledged, 0, self.now())
-            .await;
+            .await
+        {
+            tracing::warn!(
+                target: "agentchat::outbound",
+                envelope = %of,
+                %err,
+                "failed to commit outbox acknowledgement; keeping outbox_meta for retry"
+            );
+            return;
+        }
+        if self.state().outbox_meta.remove(of).is_some() {
+            self.persist_outbox_meta().await;
+        }
     }
 
     /// Ensures the pinned peer's KEM certificate is valid; when it expired (peer rotated), the

@@ -6,9 +6,8 @@ use agentchat_ipc_contract::{AskResult, WakePath};
 use agentchat_policy::{Cleared, InboundDelivery, PeerOrigin};
 use agentchat_ports::{EndpointId, SharedSessionRecord};
 use agentchat_protocol::{
-    ContentRef, DeviceAddr, DeviceId, EnvelopeHeader, GrantId, Intent, ParticipantId, ReasonCode,
-    RoomAuthor, RoomMember, RoomTag, ShareId, SharedSessionId, TaskId, TaskState, ThreadId,
-    Timestamp,
+    ContentRef, DeviceAddr, DeviceId, GrantId, Intent, ParticipantId, ReasonCode, RoomAuthor,
+    RoomMember, RoomTag, ShareId, SharedSessionId, TaskId, TaskState, ThreadId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +43,10 @@ pub struct RoomTicketMeta {
     /// Daemon-attested author label (`@handle (Name)`) for group-chat tickets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_author_label: Option<String>,
+    /// Daemon-attested addressee label (e.g. `"@alice, @bob"` for subset posts) so `ticket_status`
+    /// preserves named subset addressees instead of flipping to `"everyone"` (`T-35` / `AST-005`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_to_label: Option<String>,
 }
 
 /// Outcome of advancing a `HostRoom`'s automatic-chatter streak breaker (`T-15`).
@@ -236,15 +239,24 @@ impl HostRoom {
     }
 
     /// Records a reply-optional `relay_task` sent to `member_grant` in the bounded rollback LRU (`T-19`).
-    pub fn record_optional_relay_task(&mut self, member_grant: &GrantId, relay_task: TaskId) {
+    /// Returns the evicted `TaskId` when the 64-entry ring overflows so the caller can remove it
+    /// from `st.tickets` without leaking memory (`T-23` / `AST-004`).
+    pub fn record_optional_relay_task(
+        &mut self,
+        member_grant: &GrantId,
+        relay_task: TaskId,
+    ) -> Option<TaskId> {
         let q = self
             .recent_optional_tasks
             .entry(member_grant.clone())
             .or_default();
-        if q.len() >= MAX_RECENT_OPTIONAL_TASKS_PER_MEMBER {
-            q.pop_front();
-        }
+        let evicted = if q.len() >= MAX_RECENT_OPTIONAL_TASKS_PER_MEMBER {
+            q.pop_front()
+        } else {
+            None
+        };
         q.push_back(relay_task);
+        evicted
     }
 
     /// Consumes `task` if it was a recent reply-optional relay task sent to `member_grant` (`T-19`).
@@ -286,6 +298,14 @@ pub struct GuestRoom {
     /// Per-member muted speakers inside this guest room so muting one teammate never silences others (`T-08`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub muted_members: BTreeSet<ParticipantId>,
+    /// Bounded history (cap 16) of retired non-zero host incarnation epochs so delayed old
+    /// `RoomState` frames can never flip a room back to a stale epoch (`T-35` / `AST-049`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_epochs: Vec<u64>,
+    /// Last room epoch for which a guest auto-pause notice was already emitted (reset on any
+    /// non-auto post or epoch change, `T-35` / `OPUS-05`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pause_notice_epoch: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +325,10 @@ pub struct StoredRooms {
     /// Persisted bounded non-default room thread -> `(host, host_session)` mapping (`T-13`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub room_threads: BTreeMap<ThreadId, (DeviceAddr, SharedSessionId)>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Active hub two-`TaskId` bridge for member-to-member directed tickets (and legacy broadcast replies).
@@ -340,6 +364,13 @@ pub struct RoomRelayBridge {
     /// Bound server URL for sign-out isolation (`T-12`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_url: Option<String>,
+    /// `true` once the forwarded request was durably enqueued to the target member (`T-24` / `AST-036`).
+    /// Pre-patch persisted records default to `true`.
+    #[serde(default = "default_true")]
+    pub forwarded: bool,
+    /// Terminal status awaiting durable enqueue back to the asker (`T-08` / `AST-064`, `T-24` / `AST-037`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_terminal: Option<(TaskState, Option<ReasonCode>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -489,7 +520,6 @@ pub(crate) struct MemberRegistration<'a> {
 /// Typed Parameter Object for `Engine::deliver_room_entry_to_host_endpoint` (`T-26`).
 pub(crate) struct HostDeliverySpec<'a> {
     pub room: &'a HostRoom,
-    pub header: &'a EnvelopeHeader,
     pub delivery: &'a Cleared<InboundDelivery>,
     pub local_task: TaskId,
     pub from_label: &'a str,
@@ -497,6 +527,9 @@ pub(crate) struct HostDeliverySpec<'a> {
     pub participants: Vec<String>,
     pub room_tag: RoomTag,
     pub delivery_class: DeliveryClass,
+    /// `true` when the local owner just explicitly approved a hub transit hold (`T-03` / `AST-050`),
+    /// routing a host-directed ask straight to `approve_live` without re-holding in `AskMeFirst`.
+    pub owner_approved: bool,
 }
 
 /// Three-way outcome of delivering a room entry to the host's local endpoint (`T-04`).

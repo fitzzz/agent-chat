@@ -11,7 +11,7 @@ use agentchat_policy::{Doorbell, SafeLabel};
 use serde_json::{Value, json};
 
 use crate::engine::{Caller, Engine, EngineError, InboxEntry};
-use crate::tripwire::tainted_tool_block_reason;
+use crate::tripwire::tainted_payload_block_reason;
 use crate::wait::classify_inbox_doorbell;
 
 fn doorbell_for_entry(entry: &InboxEntry) -> String {
@@ -39,8 +39,7 @@ impl Engine {
 
         if let Some(lease) = self.active_lease(endpoint) {
             if event == "pretooluse" || event == "pre_tool_use" {
-                let tool_text = params.payload.to_string();
-                if let Some(reason) = tainted_tool_block_reason(&tool_text) {
+                if let Some(reason) = tainted_payload_block_reason(&params.payload) {
                     return Ok(json!({
                         "decision": "block",
                         "reason": reason,

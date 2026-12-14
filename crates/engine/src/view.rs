@@ -64,4 +64,9 @@ impl ViewHost {
     pub fn subscribe(&self) -> broadcast::Receiver<u64> {
         self.revs.subscribe()
     }
+
+    #[must_use]
+    pub fn receiver_count(&self) -> usize {
+        self.revs.receiver_count()
+    }
 }
