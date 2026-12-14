@@ -32,6 +32,8 @@ pub fn routes(route: &mut Router) {
             route.get("/shares/{id}", shares::show);
             route.post("/shares/{id}/redeem", shares::redeem);
             route.delete("/shares/{id}", shares::revoke);
+            route.get("/grants", shares::list_grants);
+            route.delete("/grants/{grant}", shares::revoke_grant);
             route.post("/grants/{grant}/connect", shares::connect);
 
             route.get("/sessions", sync::sessions);

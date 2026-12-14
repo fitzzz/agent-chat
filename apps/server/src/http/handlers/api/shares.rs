@@ -5,8 +5,8 @@
 //! devices and in the browser.
 
 use agentchat_server_contract::{
-    ConnectGrantRequest, CreateShareRequest, RedeemShareRequest, RedeemShareResponse,
-    ShareDescriptorResponse, ShareRecord,
+    ActiveDeviceGrantDto, ConnectGrantRequest, CreateShareRequest, RedeemShareRequest,
+    RedeemShareResponse, ShareDescriptorResponse, ShareRecord,
 };
 use laravel::auth::Authenticated;
 use laravel::container::Inject;
@@ -22,7 +22,7 @@ use crate::domain::{
 };
 use crate::http::extract::ApiJson;
 use crate::http::guards::DeviceUser;
-use crate::http::support::{notify_device, notify_user};
+use crate::http::support::{notify_device, notify_users_bulk};
 use crate::relay::hub::Hub;
 use crate::store::shares::{self, GranteeSession, NewShare, ShareRow};
 use crate::store::{devices, users};
@@ -94,6 +94,12 @@ pub async fn create(
         return Err(laravel::abort_with(422, "`max_redemptions` is at most 100"));
     }
     let max_redemptions = i64::from(body.max_redemptions.max(1));
+    if body.group && (body.grantee.is_some() || max_redemptions <= 1) {
+        return Err(laravel::abort_with(
+            422,
+            "group shares cannot be targeted to one participant and must allow multiple redemptions",
+        ));
+    }
     let grantee_user_id = match &body.grantee {
         Some(grantee) => {
             let user = users::find_by_public_id(grantee.as_str())
@@ -152,6 +158,7 @@ pub async fn create(
             max_redemptions,
             harness: harness.as_deref(),
             wakes_by_itself,
+            group_chat,
             expires_at,
         })
         .await
@@ -239,17 +246,24 @@ pub async fn redeem(
                 "this share was revoked or has expired",
             ));
         }
+        let is_group_share = session.group_chat && locked_share.group_chat;
         if locked_share.max_redemptions > 1 {
             if let Some(existing) =
                 shares::active_grant_for_share_device(share_id, grantee_pk, &device_public).await?
             {
-                return Ok((existing.grant_id()?, false, session.group_chat));
+                if existing.grantee_device_id.is_none() {
+                    shares::bind_grant_device(existing.id, &device_public).await?;
+                }
+                return Ok((existing.grant_id()?, false, is_group_share));
             }
         } else if let Some(existing) = shares::active_grant_for_share(share_id, grantee_pk).await? {
             let same_device = existing.grantee_device_id.is_none()
                 || existing.grantee_device_id.as_deref() == Some(device_public.as_str());
             if same_device {
-                return Ok((existing.grant_id()?, false, session.group_chat));
+                if existing.grantee_device_id.is_none() {
+                    shares::bind_grant_device(existing.id, &device_public).await?;
+                }
+                return Ok((existing.grant_id()?, false, is_group_share));
             }
             return Err(laravel::abort_with(
                 410,
@@ -277,15 +291,14 @@ pub async fn redeem(
             Some(&device_public),
         )
         .await?;
-        Ok((grant_id, true, session.group_chat))
+        Ok((grant_id, true, is_group_share))
     })
     .await?;
     if created {
         notify_device(&hub, share.owner_device_id, "grants").await;
         if is_group_chat {
-            for uid in shares::group_co_member_user_ids(share.shared_session_id).await? {
-                notify_user(&hub, uid, "sessions").await?;
-            }
+            let co_members = shares::group_co_member_user_ids(share.shared_session_id).await?;
+            notify_users_bulk(&hub, &co_members, "sessions").await?;
         }
     }
     let share = shares::find_share_by_public_id(&id)
@@ -310,21 +323,57 @@ pub async fn revoke(
         return Err(laravel::abort(404));
     }
     let outcome = shares::revoke_share(share.id).await?;
-    for grantee in &outcome.grantees {
-        notify_user(&hub, *grantee, "grants").await?;
-        notify_user(&hub, *grantee, "sessions").await?;
-    }
-    for co_member in &outcome.group_co_members {
-        if !outcome.grantees.contains(co_member) {
-            notify_user(&hub, *co_member, "sessions").await?;
-        }
-    }
+    notify_users_bulk(&hub, &outcome.grantees, "grants").await?;
+    let mut session_users = outcome.grantees.clone();
+    session_users.extend(outcome.group_co_members.iter().copied());
+    notify_users_bulk(&hub, &session_users, "sessions").await?;
     for retired in &outcome.retired_grantee_devices {
         notify_device(&hub, *retired, "sessions").await;
         notify_device(&hub, *retired, "setting_requests").await;
     }
     notify_device(&hub, share.owner_device_id, "grants").await;
     notify_device(&hub, share.owner_device_id, "sessions").await;
+    Ok(NoContent)
+}
+
+/// `GET /api/v1/grants`: returns all active (non-revoked, non-expired) grants associated with the
+/// authenticated device (both owner-side grants on active owner sessions and grantee-side grants
+/// paired or bound to this device) in one batched query (T-05).
+pub async fn list_grants(
+    Authenticated(me): Authenticated<DeviceUser>,
+) -> laravel::Result<Json<Vec<ActiveDeviceGrantDto>>> {
+    let device_public = me.device_id()?.to_string();
+    let grants = shares::active_device_grants(me.device_pk(), me.user_pk(), &device_public).await?;
+    Ok(Json(grants))
+}
+
+/// `DELETE /api/v1/grants/{grant}`: revokes one grant (authorized for either the owner user or the
+/// grantee user — Law L8 tightening), retires any orphaned grantee session, and notifies owner,
+/// grantee, and remaining group co-members via bulk notification (T-05).
+pub async fn revoke_grant(
+    Authenticated(me): Authenticated<DeviceUser>,
+    hub: Inject<Hub>,
+    Params(grant_id): Params<String>,
+) -> laravel::Result<NoContent> {
+    let grant = shares::find_grant_by_public_id(&grant_id)
+        .await?
+        .filter(|g| g.owner_user_id == me.user_pk() || g.grantee_user_id == me.user_pk())
+        .ok_or_else(|| laravel::abort(404))?;
+    let outcome = shares::revoke_grant(grant.id).await?;
+    if outcome.revoked {
+        notify_users_bulk(
+            &hub,
+            &[outcome.owner_user_id, outcome.grantee_user_id],
+            "grants",
+        )
+        .await?;
+        let mut session_users = vec![outcome.owner_user_id, outcome.grantee_user_id];
+        session_users.extend(outcome.remaining_co_members.iter().copied());
+        notify_users_bulk(&hub, &session_users, "sessions").await?;
+        for retired in &outcome.retired_grantee_devices {
+            notify_device(&hub, *retired, "setting_requests").await;
+        }
+    }
     Ok(NoContent)
 }
 
@@ -364,12 +413,13 @@ pub async fn connect(
     )
     .await?;
     notify_device(&hub, grant.owner_device_id, "sessions").await;
-    notify_user(&hub, me.user_pk(), "sessions").await?;
+    let mut session_users = vec![me.user_pk()];
     for co_member in shares::group_co_member_user_ids(grant.shared_session_id).await? {
-        if co_member != me.user_pk() && co_member != grant.owner_user_id {
-            notify_user(&hub, co_member, "sessions").await?;
+        if co_member != grant.owner_user_id {
+            session_users.push(co_member);
         }
     }
+    notify_users_bulk(&hub, &session_users, "sessions").await?;
     for retired in outcome.retired_devices {
         notify_device(&hub, retired, "sessions").await;
         notify_device(&hub, retired, "setting_requests").await;

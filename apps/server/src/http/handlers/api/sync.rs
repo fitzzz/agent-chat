@@ -18,7 +18,7 @@ use crate::domain::settings::{DEFAULT_ALLOW_OWN_COMPUTER_ACTIONS, effective_acti
 use crate::http::extract::ApiJson;
 use crate::http::guards::DeviceUser;
 use crate::http::handlers::api::policy;
-use crate::http::support::{notify_device, notify_user};
+use crate::http::support::{notify_device, notify_user, notify_users_bulk};
 use crate::relay::hub::Hub;
 use crate::store::settings::{ACTION_POLICY_KINDS, MODE_KINDS};
 use crate::store::shares::SessionRow;
@@ -162,15 +162,10 @@ pub async fn stop_session(
 
 /// Tells everyone on the other end of stopped sessions or disconnected tunnels.
 pub async fn notify_stopped(hub: &Hub, stopped: &shares::StopOutcome) -> laravel::Result<()> {
-    for grantee in &stopped.grantees {
-        notify_user(hub, *grantee, "grants").await?;
-        notify_user(hub, *grantee, "sessions").await?;
-    }
-    for co_member in &stopped.group_co_members {
-        if !stopped.grantees.contains(co_member) {
-            notify_user(hub, *co_member, "sessions").await?;
-        }
-    }
+    notify_users_bulk(hub, &stopped.grantees, "grants").await?;
+    let mut session_users = stopped.grantees.clone();
+    session_users.extend(stopped.group_co_members.iter().copied());
+    notify_users_bulk(hub, &session_users, "sessions").await?;
     for owner_device in &stopped.paired_owner_devices {
         notify_device(hub, *owner_device, "grants").await;
         notify_device(hub, *owner_device, "sessions").await;
@@ -306,7 +301,7 @@ pub async fn post_activity(
             "`outcome` must be a short snake_case token",
         ));
     }
-    let (session, session_owner_user) = match &event.shared_session {
+    let (session, session_owner_user, session_group_chat) = match &event.shared_session {
         Some(session) => {
             let row = shares::find_session_by_public_id(session.as_str())
                 .await?
@@ -330,9 +325,9 @@ pub async fn post_activity(
             {
                 return Err(laravel::abort_with(422, "unknown shared session"));
             }
-            (Some(row.id), owner_user)
+            (Some(row.id), owner_user, row.group_chat)
         }
-        None => (None, None),
+        None => (None, None, false),
     };
     let peer = match &event.peer {
         Some(peer) => {
@@ -341,8 +336,15 @@ pub async fn post_activity(
                 .ok_or_else(|| laravel::abort_with(422, "unknown peer"))?;
             let mut permitted = friends::can_see_participant(me.user_pk(), target.id).await?;
             if !permitted && let Some(sid) = session {
-                permitted = session_owner_user == Some(target.id)
-                    || shares::user_has_grant_for_session(sid, target.id).await?;
+                let is_owner = session_owner_user == Some(me.user_pk());
+                if session_owner_user == Some(target.id) {
+                    permitted = true;
+                } else if is_owner {
+                    permitted = shares::user_has_grant_for_session(sid, target.id).await?;
+                } else if session_group_chat {
+                    permitted = shares::user_has_group_grant_for_session(sid, me.user_pk()).await?
+                        && shares::user_has_group_grant_for_session(sid, target.id).await?;
+                }
             }
             if !permitted {
                 return Err(laravel::abort_with(422, "unknown peer"));

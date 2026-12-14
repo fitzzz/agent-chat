@@ -115,6 +115,10 @@ async fn schema_reflection_finds_zero_plaintext_or_link_key_columns(_app: Applic
             .any(|c| c == "k" || c.contains("secret") || c.contains("link")),
         "{shares:?}"
     );
+    assert!(
+        shares.iter().any(|c| c == "group_chat"),
+        "migration 2026_12_14_000016_add_share_group_chat must add shares.group_chat: {shares:?}"
+    );
     let shared_sessions: Vec<String> = connection
         .schema()
         .columns("shared_sessions")

@@ -319,6 +319,16 @@ pub struct ConnectGrantRequest {
     pub wakes_by_itself: bool,
 }
 
+/// `GET /api/v1/grants`: an active (non-revoked, non-expired) grant associated with the
+/// authenticated device, either on an active owner session or paired/bound as a grantee.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ActiveDeviceGrantDto {
+    pub grant: GrantId,
+    pub session: SharedSessionId,
+    /// `"owner"` or `"grantee"`.
+    pub role: String,
+}
+
 /// `PUT /api/v1/sessions/{id}/action-policy` (device-authoritative).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct UpdateSessionActionPolicyRequest {
@@ -623,6 +633,14 @@ pub mod web {
         /// additive).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub role: Option<String>,
+        /// The peer's connected device id, when known (ICR GROUP-CHAT-001, additive).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub device_id: Option<DeviceId>,
+        /// Whether the viewer may remove this member entry from this session (owner-side member
+        /// grants on this session only; never `true` for foreign co-members on dual-role
+        /// sessions).
+        #[serde(default)]
+        pub removable: bool,
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -918,7 +936,23 @@ mod tests {
         assert!(!peer.own_device);
         assert!(peer.device_name.is_empty());
         assert_eq!(peer.role, None);
-        assert!(serde_json::to_value(&peer).unwrap().get("role").is_none());
+        assert_eq!(peer.device_id, None);
+        assert!(!peer.removable);
+        let peer_json = serde_json::to_value(&peer).unwrap();
+        assert!(peer_json.get("role").is_none());
+        assert!(peer_json.get("device_id").is_none());
+        assert_eq!(peer_json["removable"], false);
+        let active_grant = ActiveDeviceGrantDto {
+            grant: GrantId::from_timestamp_and_random(1, [5; 10]),
+            session: SharedSessionId::from_timestamp_and_random(1, [6; 10]),
+            role: "owner".into(),
+        };
+        let grant_json = serde_json::to_value(&active_grant).unwrap();
+        assert_eq!(grant_json["grant"], active_grant.grant.as_str());
+        assert_eq!(grant_json["session"], active_grant.session.as_str());
+        assert_eq!(grant_json["role"], "owner");
+        let parsed_grant: ActiveDeviceGrantDto = serde_json::from_value(grant_json).unwrap();
+        assert_eq!(parsed_grant, active_grant);
         let meta: web::SessionWebMetaDto = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!((meta.sent_count, meta.received_count), (0, 0));
         assert!(!meta.group);
