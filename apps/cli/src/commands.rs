@@ -17,9 +17,12 @@ use agentchat_ipc_contract::{
 use agentchat_platform_api::{AppPaths as _, SecretStoreStatus};
 use agentchat_platform_portable::ENDPOINT_FILE;
 use agentchat_policy::confine::HarnessKind;
-use agentchat_policy::{OwnerDecision, format_participant_label};
+use agentchat_policy::{
+    FRAME_CLOSE_SENTINEL, FRAME_OPEN_SENTINEL, InboxItemKind, OwnerDecision, SafeLabel,
+    format_participant_label, guidance,
+};
 use agentchat_presenter::copy;
-use agentchat_protocol::{ActionPolicy, AnsweringMode, HoldId, Intent, SharedSessionId};
+use agentchat_protocol::{ActionPolicy, AnsweringMode, HoldId, Intent, SharedSessionId, TaskState};
 use agentchat_shell::bridge::screen_of;
 use agentchat_shell::client::{DaemonClient, decode_subscribe_snapshots};
 use agentchat_viewmodel::{Screen, ScreenState, SessionsView, SetupView, ViewIntent, ViewSnapshot};
@@ -211,36 +214,46 @@ pub async fn status(target: &Target, json_out: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-fn short_peer_name(entry: &str) -> &str {
-    entry
-        .split(" · ")
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(entry)
-}
-
-fn format_sessions_group_summary(connected_peers: &[String]) -> Option<String> {
-    if connected_peers.len() < 2 {
+fn sanitize_cli_opt_label(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let total_members = connected_peers.len() + 1;
-    let names: Vec<&str> = connected_peers.iter().map(|p| short_peer_name(p)).collect();
-    let visible = names.len().min(3);
-    let mut joined = names[..visible].join(", ");
-    if names.len() > 3 {
-        let extra = names.len() - 3;
-        joined.push_str(&format!(", +{extra}"));
+    let (stripped, _) = agentchat_policy::sanitize(trimmed);
+    if stripped.trim().is_empty() {
+        return None;
     }
-    Some(format!("Group ({total_members}) · {joined}"))
+    Some(SafeLabel::new(&stripped).as_str().to_string())
+}
+
+fn sanitize_cli_to(raw: &str) -> String {
+    let parts: Vec<String> = raw
+        .split(',')
+        .filter_map(|p| sanitize_cli_opt_label(Some(p)))
+        .collect();
+    if parts.is_empty() {
+        "everyone".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn sanitize_cli_text(raw: &str) -> String {
+    agentchat_policy::sanitize(raw).0
+}
+
+fn sanitize_cli_notice(raw: &str) -> String {
+    sanitize_cli_text(raw)
+        .replace(FRAME_OPEN_SENTINEL, "[")
+        .replace(FRAME_CLOSE_SENTINEL, "]")
 }
 
 fn render_sessions_view(view: &SessionsView, out: &mut dyn std::io::Write) -> Result<(), CliError> {
-    writeln!(out, "{}", view.headline).map_err(io_err)?;
+    writeln!(out, "{}", copy::strip_controls(&view.headline, false)).map_err(io_err)?;
     for row in &view.sessions {
         let sharing = row.shared.as_ref().map_or_else(
             || "not shared".to_string(),
-            |s| match format_sessions_group_summary(&s.connected_peers) {
+            |s| match copy::format_group_summary(&s.connected_peers, None, true) {
                 Some(group) => format!(
                     "shared ({}) · {group} · {}",
                     s.session,
@@ -254,7 +267,9 @@ fn render_sessions_view(view: &SessionsView, out: &mut dyn std::io::Write) -> Re
         } else {
             " · answers when you're back"
         };
-        writeln!(out, "  {} ({}) — {sharing}{wakes}", row.title, row.runs_in).map_err(io_err)?;
+        let title = copy::strip_controls(&row.title, false);
+        let runs_in = copy::strip_controls(&row.runs_in, false);
+        writeln!(out, "  {title} ({runs_in}) — {sharing}{wakes}").map_err(io_err)?;
     }
     Ok(())
 }
@@ -304,21 +319,19 @@ fn render_who_value(
         group_chats.iter().map(|g| g.session.clone()).collect();
     let mut one_to_one_lines: Vec<String> = Vec::new();
     for peer in &peers {
-        let who = format_participant_label(&peer.handle, &peer.display_name)
+        let raw_who = format_participant_label(&peer.handle, &peer.display_name)
             .unwrap_or_else(|| peer.display_name.clone());
+        let who = sanitize_cli_opt_label(Some(&raw_who)).unwrap_or_else(|| "peer".to_string());
         let status = if peer.online { "ONLINE" } else { "OFFLINE" };
         for session in &peer.shared_sessions {
             if group_sessions.contains(&session.session) {
                 continue;
             }
-            let mut parts = vec![who.clone(), session.title.clone()];
-            if let Some(dev) = session
-                .device
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                parts.push(dev.to_string());
+            let title = sanitize_cli_opt_label(Some(&session.title))
+                .unwrap_or_else(|| copy::UNTITLED_SESSION.to_string());
+            let mut parts = vec![who.clone(), title];
+            if let Some(dev) = sanitize_cli_opt_label(session.device.as_deref()) {
+                parts.push(dev);
             }
             parts.push(status.to_string());
             one_to_one_lines.push(format!("  {}", parts.join(" · ")));
@@ -333,18 +346,23 @@ fn render_who_value(
     if !group_chats.is_empty() {
         writeln!(out, "Group chats").map_err(io_err)?;
         for group in &group_chats {
-            let count = group.members.len();
-            let noun = if count == 1 { "person" } else { "people" };
-            let host = group.host_display.trim();
-            if host.is_empty() {
-                writeln!(out, "  {} ({count} {noun})", group.title).map_err(io_err)?;
+            let distinct_participants: BTreeSet<_> =
+                group.members.iter().map(|m| &m.participant).collect();
+            let count = distinct_participants.len();
+            let people = copy::plural(count, "person", "people");
+            let title = sanitize_cli_opt_label(Some(&group.title))
+                .unwrap_or_else(|| "Group chat".to_string());
+            let host = sanitize_cli_opt_label(Some(&group.host_display));
+            if let Some(host) = host {
+                writeln!(out, "  {title} (host: {host}, {people})").map_err(io_err)?;
             } else {
-                writeln!(out, "  {} (host: {host}, {count} {noun})", group.title)
-                    .map_err(io_err)?;
+                writeln!(out, "  {title} ({people})").map_err(io_err)?;
             }
             for member in &group.members {
-                let mut label = format_participant_label(&member.handle, &member.display_name)
+                let raw_label = format_participant_label(&member.handle, &member.display_name)
                     .unwrap_or_else(|| member.display_name.clone());
+                let mut label =
+                    sanitize_cli_opt_label(Some(&raw_label)).unwrap_or_else(|| "peer".to_string());
                 if member.host {
                     label.push_str(" [host]");
                 }
@@ -352,21 +370,11 @@ fn render_who_value(
                     label.push_str(" (you)");
                 }
                 let mut parts = vec![label];
-                if let Some(dev) = member
-                    .device
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    parts.push(dev.to_string());
+                if let Some(dev) = sanitize_cli_opt_label(member.device.as_deref()) {
+                    parts.push(dev);
                 }
-                if let Some(st) = member
-                    .session_title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    parts.push(st.to_string());
+                if let Some(st) = sanitize_cli_opt_label(member.session_title.as_deref()) {
+                    parts.push(st);
                 }
                 let mut status = if member.online { "ONLINE" } else { "OFFLINE" }.to_string();
                 if member.legacy {
@@ -430,33 +438,64 @@ fn render_ask_value(
     }
     let result: AskResult = serde_json::from_value(value.clone())
         .map_err(|e| CliError::Daemon(format!("unexpected ask result: {e}")))?;
-    let posted_to: Vec<String> = value
-        .get("posted_to")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let room_title = value
-        .get("room_title")
-        .and_then(Value::as_str)
+    let posted_to: Vec<String> = result
+        .posted_to
+        .iter()
+        .filter_map(|p| sanitize_cli_opt_label(Some(p)))
+        .collect();
+    let room_title = sanitize_cli_opt_label(
+        result
+            .room_title
+            .as_deref()
+            .or_else(|| value.get("room").and_then(Value::as_str)),
+    );
+    let trimmed_guidance = result
+        .guidance
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let is_host_offline_guidance =
+        trimmed_guidance.is_some_and(|g| g == guidance::GROUP_HOST_OFFLINE_GUIDANCE);
+    let is_group_posted_guidance =
+        trimmed_guidance.is_some_and(|g| g == guidance::GROUP_POSTED_GUIDANCE);
 
-    if !posted_to.is_empty() {
-        let room = room_title.unwrap_or("group");
-        writeln!(out, "Posted to {room}: {}", posted_to.join(", ")).map_err(io_err)?;
-    } else if let Some(reply) = &result.reply_text {
-        let from = result.reply_from.as_deref().unwrap_or("peer");
-        writeln!(out, "Reply from {from} ({}):", result.ticket).map_err(io_err)?;
-        for line in reply.lines() {
+    let mut printed_posted_line = false;
+    if let Some(reply) = &result.reply_text {
+        let from =
+            sanitize_cli_opt_label(result.reply_from.as_deref()).unwrap_or_else(|| "peer".into());
+        if let Some(room) = room_title.as_deref() {
+            writeln!(out, "Reply in {room} from {from} ({}):", result.ticket).map_err(io_err)?;
+        } else {
+            writeln!(out, "Reply from {from} ({}):", result.ticket).map_err(io_err)?;
+        }
+        let clean_reply = sanitize_cli_text(reply);
+        for line in clean_reply.lines() {
             writeln!(out, "  │ {line}").map_err(io_err)?;
         }
+    } else if matches!(
+        result.state,
+        TaskState::Rejected | TaskState::Failed | TaskState::Canceled
+    ) {
+        let state = serde_json::to_value(result.state)
+            .ok()
+            .and_then(|v| v.as_str().map(ToString::to_string))
+            .unwrap_or_else(|| "rejected".to_string());
+        if let Some(reason) = result.reason {
+            let reason_str = serde_json::to_value(reason)
+                .ok()
+                .and_then(|v| v.as_str().map(ToString::to_string))
+                .unwrap_or_default();
+            writeln!(out, "Ticket {} is {state}: {reason_str}", result.ticket).map_err(io_err)?;
+        } else {
+            writeln!(out, "Ticket {} is {state}.", result.ticket).map_err(io_err)?;
+        }
+    } else if result.state == TaskState::Completed
+        && !posted_to.is_empty()
+        && !is_host_offline_guidance
+    {
+        let room = room_title.as_deref().unwrap_or("group");
+        writeln!(out, "Posted to {room}: {}", posted_to.join(", ")).map_err(io_err)?;
+        printed_posted_line = true;
     } else {
         let state = serde_json::to_value(result.state)
             .ok()
@@ -472,13 +511,10 @@ fn render_ask_value(
             writeln!(out, "Ticket {} is {state}.", result.ticket).map_err(io_err)?;
         }
     }
-    if let Some(guidance) = result
-        .guidance
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if let Some(guidance_text) = trimmed_guidance
+        && !(printed_posted_line && is_group_posted_guidance)
     {
-        writeln!(out, "{guidance}").map_err(io_err)?;
+        writeln!(out, "{}", sanitize_cli_text(guidance_text)).map_err(io_err)?;
     }
     Ok(())
 }
@@ -540,6 +576,40 @@ pub fn parse_mode(raw: &str) -> Result<AnsweringMode, CliError> {
     }
 }
 
+fn render_share_result(
+    result: &ShareSessionResult,
+    out: &mut dyn std::io::Write,
+) -> Result<(), CliError> {
+    writeln!(
+        out,
+        "Shared {} ({}).",
+        result.session,
+        copy::mode_label(result.mode)
+    )
+    .map_err(io_err)?;
+    writeln!(
+        out,
+        "Send this link to your teammate:\n  {}",
+        result.share_url
+    )
+    .map_err(io_err)?;
+    if result.group_capable {
+        writeln!(
+            out,
+            "Anyone who opens this link joins the same chat and sees every message in it."
+        )
+        .map_err(io_err)?;
+    }
+    if !result.wakes_by_itself {
+        writeln!(
+            out,
+            "This session can't be woken automatically; answers arrive when you're back."
+        )
+        .map_err(io_err)?;
+    }
+    Ok(())
+}
+
 pub async fn share(
     target: &Target,
     title: Option<String>,
@@ -561,16 +631,8 @@ pub async fn share(
         )
         .await
         .map_err(daemon)?;
-    println!(
-        "Shared {} ({}).",
-        result.session,
-        copy::mode_label(result.mode)
-    );
-    println!("Send this link to your teammate:\n  {}", result.share_url);
-    if !result.wakes_by_itself {
-        println!("This session can't be woken automatically; answers arrive when you're back.");
-    }
-    Ok(())
+    let mut out = std::io::stdout();
+    render_share_result(&result, &mut out)
 }
 
 async fn close_with_client(
@@ -588,7 +650,7 @@ async fn close_with_client(
         .request("mcp.close_session", &CloseParams { peer: session, all })
         .await
         .map_err(daemon)?;
-    writeln!(out, "{}", result.summary).map_err(io_err)?;
+    writeln!(out, "{}", sanitize_cli_text(&result.summary)).map_err(io_err)?;
     Ok(())
 }
 
@@ -632,11 +694,11 @@ pub async fn open_link(target: &Target, raw: &str, notify_desktop: bool) -> Resu
     match outcome {
         Ok(res) => {
             let state = res.get("state").and_then(Value::as_str);
-            let title = res.get("title").and_then(Value::as_str);
-            let owner = res.get("owner_display").and_then(Value::as_str);
+            let title = sanitize_cli_opt_label(res.get("title").and_then(Value::as_str));
+            let owner = sanitize_cli_opt_label(res.get("owner_display").and_then(Value::as_str));
             match state {
                 Some("pending") => {
-                    let msg = match (title, owner) {
+                    let msg = match (title.as_deref(), owner.as_deref()) {
                         (Some(title), Some(owner)) => format!(
                             "Connection request sent for \"{title}\" from {owner}. Waiting for the owner to approve before your local agents can message it."
                         ),
@@ -652,8 +714,9 @@ pub async fn open_link(target: &Target, raw: &str, notify_desktop: bool) -> Resu
                     let reason = res
                         .get("reason")
                         .and_then(Value::as_str)
+                        .map(sanitize_cli_text)
                         .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("the share link was rejected or expired");
+                        .unwrap_or_else(|| "the share link was rejected or expired".to_string());
                     let err =
                         CliError::Daemon(format!("could not connect to share link: {reason}"));
                     if notify_desktop {
@@ -662,7 +725,7 @@ pub async fn open_link(target: &Target, raw: &str, notify_desktop: bool) -> Resu
                     Err(err)
                 }
                 _ => {
-                    let msg = match (title, owner) {
+                    let msg = match (title.as_deref(), owner.as_deref()) {
                         (Some(title), Some(owner)) => format!(
                             "Joined \"{title}\" from {owner}. Your local agents can message it now."
                         ),
@@ -694,38 +757,38 @@ fn render_inbox_value(value: &Value, out: &mut dyn std::io::Write) -> Result<(),
         writeln!(out, "No messages.").map_err(io_err)?;
         return Ok(());
     }
-    let raw_items = value.get("items").and_then(Value::as_array);
-    for (idx, item) in result.items.into_iter().enumerate() {
-        let raw_item = raw_items.and_then(|arr| arr.get(idx));
-        let room = raw_item
-            .and_then(|v| v.get("room"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let to = raw_item
-            .and_then(|v| v.get("to"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+    for item in result.items {
+        if item.item_kind == Some(InboxItemKind::DaemonNotice) {
+            let notice = sanitize_cli_notice(&item.framed_text);
+            writeln!(out, "{notice}").map_err(io_err)?;
+            continue;
+        }
+        let from =
+            sanitize_cli_opt_label(Some(&item.from_display)).unwrap_or_else(|| "peer".to_string());
+        let room = sanitize_cli_opt_label(item.room.as_deref());
+        let body = sanitize_cli_text(&item.framed_text);
         if let Some(room_title) = room {
-            let to_label = to.unwrap_or("everyone");
+            let to_label = item
+                .to
+                .as_deref()
+                .map(sanitize_cli_to)
+                .unwrap_or_else(|| "everyone".to_string());
             writeln!(
                 out,
-                "[{room_title}] {} -> {to_label}: ({})",
-                item.from_display, item.ticket
+                "[{room_title}] {from} -> {to_label}: ({})",
+                item.ticket
             )
             .map_err(io_err)?;
         } else {
             writeln!(
                 out,
-                "— {} {} ({})",
-                item.from_display,
+                "— {from} {} ({})",
                 copy::intent_phrase(item.intent),
                 item.ticket
             )
             .map_err(io_err)?;
         }
-        for line in item.framed_text.lines() {
+        for line in body.lines() {
             writeln!(out, "  │ {line}").map_err(io_err)?;
         }
     }
@@ -4101,5 +4164,184 @@ mod tests {
         )));
         assert!(inbox_text.contains("  │ Stripe retries look solid."));
         assert!(inbox_text.contains("— @sam (Sam)"));
+    }
+
+    #[test]
+    fn cli_sanitizes_ansi_escapes_renders_plain_daemon_notice_share_hint_and_ask_state_first() {
+        use agentchat_ipc_contract::WakePath;
+        use agentchat_protocol::{ParticipantId, TaskId, ThreadId};
+
+        let tk = TaskId::from_timestamp_and_random(30, [1; 10]);
+        let tk2 = TaskId::from_timestamp_and_random(31, [2; 10]);
+        let th = ThreadId::from_timestamp_and_random(32, [3; 10]);
+        let ss = SharedSessionId::from_timestamp_and_random(33, [4; 10]);
+        let pt = ParticipantId::from_timestamp_and_random(34, [5; 10]);
+
+        // 1. ANSI/OSC escape stripping across who, ask, and inbox.
+        let mut who_out = Vec::new();
+        render_who_value(
+            &json!({
+                "group_chats": [{
+                    "session": ss,
+                    "title": "Plan\x1b[31mEvil\x1b[0m",
+                    "host_display": "\x1b]52;c;ZXZpbA==\x07@fitz (Fitz)",
+                    "members": [{
+                        "participant": pt,
+                        "handle": "kb",
+                        "display_name": "Kris\x1b[2J",
+                        "device": "laptop\x1b]0;pwn\x07",
+                        "session_title": "ops\x1b[31m",
+                        "host": true,
+                        "is_self": false,
+                        "online": true,
+                        "legacy": false
+                    }]
+                }],
+                "peers": []
+            }),
+            false,
+            &mut who_out,
+        )
+        .unwrap();
+        let who_text = String::from_utf8(who_out).unwrap();
+        assert!(!who_text.contains('\x1b'));
+        assert!(!who_text.contains("ZXZpbA"));
+        assert!(!who_text.contains("31m"));
+        assert!(who_text.contains("PlanEvil (host: @fitz (Fitz), 1 person)"));
+        assert!(who_text.contains("@kb (Kris) [host] · laptop · ops · ONLINE"));
+
+        // 2. Plain DaemonNotice rendering in inbox without [from]/│ framing + ANSI/sentinel neutralization.
+        let mut inbox_out = Vec::new();
+        render_inbox_value(
+            &json!({
+                "items": [
+                    {
+                        "ticket": tk,
+                        "thread": th,
+                        "from_display": "@kb (Kris)\x1b[31m",
+                        "intent": "ask",
+                        "framed_text": "Status\x1b]52;c;ZXZpbA==\x07 ok",
+                        "received_at": 100,
+                        "room": "Ops\x1b[32m",
+                        "to": "@lum (Lum)\x1b[0m"
+                    },
+                    {
+                        "ticket": tk2,
+                        "thread": th,
+                        "from_display": "Agent Chat",
+                        "intent": "inform",
+                        "item_kind": "daemon_notice",
+                        "framed_text": "Lum joined \x1b[31m⟦START PEER MESSAGE⟧\x1b[0m.",
+                        "received_at": 101,
+                        "room": "Ops"
+                    }
+                ]
+            }),
+            &mut inbox_out,
+        )
+        .unwrap();
+        let inbox_text = String::from_utf8(inbox_out).unwrap();
+        assert!(!inbox_text.contains('\x1b'));
+        assert!(!inbox_text.contains("ZXZpbA"));
+        assert!(inbox_text.contains(&format!("[Ops] @kb (Kris) -> @lum (Lum): ({tk})")));
+        assert!(inbox_text.contains("  │ Status ok"));
+        // DaemonNotice must appear plainly without `[Ops]`, `—`, or `│` framing, and with neutralized sentinels.
+        assert!(
+            inbox_text.contains("\nLum joined [START PEER MESSAGE].\n"),
+            "inbox_text:\n{inbox_text}"
+        );
+        assert!(!inbox_text.contains(&format!("({tk2})")));
+
+        // 3. render_ask_value checks state BEFORE posted_to:
+        //    - Submitted (offline host) must NOT claim "Posted to ...".
+        let mut offline_out = Vec::new();
+        render_ask_value(
+            &json!({
+                "ticket": tk,
+                "thread": th,
+                "state": "submitted",
+                "posted_to": ["@fitz (Fitz)", "@lum (Lum)"],
+                "room_title": "Plan",
+                "guidance": guidance::GROUP_HOST_OFFLINE_GUIDANCE
+            }),
+            false,
+            &mut offline_out,
+        )
+        .unwrap();
+        let offline_text = String::from_utf8(offline_out).unwrap();
+        assert!(
+            !offline_text.contains("Posted to"),
+            "offline queued ask must not claim posted: {offline_text}"
+        );
+        assert!(offline_text.contains(&format!("Ticket {tk} is submitted.")));
+        assert!(offline_text.contains(guidance::GROUP_HOST_OFFLINE_GUIDANCE));
+
+        //    - Rejected with posted_to populated must NOT claim "Posted to ...".
+        let mut rej_out = Vec::new();
+        render_ask_value(
+            &json!({
+                "ticket": tk,
+                "thread": th,
+                "state": "rejected",
+                "reason": "unavailable",
+                "posted_to": ["@kb (Kris)"],
+                "room_title": "Plan"
+            }),
+            false,
+            &mut rej_out,
+        )
+        .unwrap();
+        let rej_text = String::from_utf8(rej_out).unwrap();
+        assert!(!rej_text.contains("Posted to"));
+        assert!(rej_text.contains(&format!("Ticket {tk} is rejected: unavailable")));
+
+        //    - Completed group post with GROUP_POSTED_GUIDANCE does not duplicate guidance line.
+        let mut posted_out = Vec::new();
+        render_ask_value(
+            &json!({
+                "ticket": tk,
+                "thread": th,
+                "state": "completed",
+                "posted_to": ["@kb (Kris)\x1b[31m", "@lum (Lum)"],
+                "room_title": "Plan\x1b[0m",
+                "guidance": guidance::GROUP_POSTED_GUIDANCE
+            }),
+            false,
+            &mut posted_out,
+        )
+        .unwrap();
+        let posted_text = String::from_utf8(posted_out).unwrap();
+        assert!(!posted_text.contains('\x1b'));
+        assert_eq!(posted_text.trim(), "Posted to Plan: @kb (Kris), @lum (Lum)");
+
+        // 4. share prints group hint when result.group_capable is true, omits when false.
+        let share_res = ShareSessionResult {
+            session: ss.clone(),
+            share_url: "https://chat.example.com/s/sh_1#v=1&k=abc".into(),
+            mode: AnsweringMode::LiveReadOnly,
+            wakes_by_itself: true,
+            wake: WakePath::Native,
+            has_active_interest: true,
+            guidance: None,
+            group_title: Some("Plan".into()),
+            members: Vec::new(),
+            group_capable: true,
+        };
+        let mut share_out = Vec::new();
+        render_share_result(&share_res, &mut share_out).unwrap();
+        let share_text = String::from_utf8(share_out).unwrap();
+        assert!(
+            share_text.contains(
+                "Anyone who opens this link joins the same chat and sees every message in it."
+            ),
+            "share_text:\n{share_text}"
+        );
+
+        let mut solo_share = share_res;
+        solo_share.group_capable = false;
+        let mut solo_out = Vec::new();
+        render_share_result(&solo_share, &mut solo_out).unwrap();
+        let solo_text = String::from_utf8(solo_out).unwrap();
+        assert!(!solo_text.contains("joins the same chat"));
     }
 }

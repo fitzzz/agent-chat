@@ -5,7 +5,9 @@ use std::io::{IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
 
 use agentchat_brand::Brand;
-use agentchat_ipc_contract::{ClientKind, HelloParams, IPC_VERSION, ShimContext};
+use agentchat_ipc_contract::{
+    CAP_MESSAGE_V1, CAP_ROOM_V1, ClientBuildInfo, ClientKind, HelloParams, IPC_VERSION, ShimContext,
+};
 use agentchat_platform_api::AppPaths as _;
 use agentchat_platform_portable::{PortableIpc, PortablePaths, discover_endpoint};
 use agentchat_shell::client::{DaemonClient, read_cookie};
@@ -166,6 +168,16 @@ impl ConnectAttemptError {
     }
 }
 
+/// Build & capability metadata advertised by `agentchat` CLI on `daemon.hello` (ICR GROUP-CHAT-001).
+#[must_use]
+pub fn cli_client_build() -> ClientBuildInfo {
+    ClientBuildInfo {
+        release: agentchat_brand::RELEASE_VERSION.to_string(),
+        shim_epoch: agentchat_brand::SHIM_EPOCH,
+        capabilities: vec![CAP_MESSAGE_V1.to_string(), CAP_ROOM_V1.to_string()],
+    }
+}
+
 async fn connect_attempt_with_json_tty(
     target: &Target,
     popup_token: Option<String>,
@@ -188,7 +200,7 @@ async fn connect_attempt_with_json_tty(
             popup_token,
             tty: is_tty() || (json_stdout && is_stdin_tty()),
             shim: (client_kind == ClientKind::Cli).then(process_shim_context),
-            client_build: None,
+            client_build: Some(cli_client_build()),
         })
         .await
         .map_err(|e| match e {
@@ -397,7 +409,7 @@ async fn connect_hook_once(
             popup_token: None,
             tty: false,
             shim: Some(shim),
-            client_build: None,
+            client_build: Some(cli_client_build()),
         }),
     )
     .await
@@ -682,5 +694,60 @@ mod tests {
         drop(held);
         assert!(!self_update_lock_active(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cli_handshake_advertises_cap_room_v1_in_client_build() {
+        use agentchat_platform_api::LocalIpc as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let build = cli_client_build();
+        assert_eq!(build.shim_epoch, agentchat_brand::SHIM_EPOCH);
+        assert!(build.capabilities.iter().any(|c| c == CAP_ROOM_V1));
+        assert!(build.capabilities.iter().any(|c| c == CAP_MESSAGE_V1));
+
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir
+            .path()
+            .join("daemon.sock")
+            .to_string_lossy()
+            .into_owned();
+        let listener = PortableIpc.bind(&endpoint).await.unwrap();
+        let server = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(conn.stream);
+            let mut lines = BufReader::new(r).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "ipc_version": 1, "view_contract": 1 }
+            });
+            w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+            req
+        });
+
+        let target = Target {
+            paths: PortablePaths::rooted(dir.path()),
+            endpoint,
+            cookie: Some("aa".repeat(32)),
+            explicit_endpoint: true,
+        };
+        let _client = connect(&target, None).await.unwrap();
+        let hello = server.await.unwrap();
+        assert_eq!(hello["method"], "daemon.hello");
+        let caps = hello["params"]["client_build"]["capabilities"]
+            .as_array()
+            .expect("client_build.capabilities");
+        assert!(
+            caps.iter().any(|c| c == CAP_ROOM_V1),
+            "CLI handshake must advertise CAP_ROOM_V1: {caps:?}"
+        );
+        assert_eq!(
+            hello["params"]["client_build"]["shim_epoch"],
+            agentchat_brand::SHIM_EPOCH
+        );
     }
 }

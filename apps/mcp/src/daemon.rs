@@ -517,6 +517,39 @@ impl DaemonClient {
     pub fn daemon_build_handle(&self) -> Arc<StdMutex<Option<DaemonBuildInfo>>> {
         Arc::clone(&self.last_daemon_build)
     }
+
+    /// Ensures the active IPC #1 connection has completed `daemon.hello` (reusing a healthy
+    /// cached connection when already open) and returns the connected daemon's `DaemonBuildInfo`
+    /// (`None` for legacy `<= v0.120` daemons that omit `daemon_build`).
+    ///
+    /// # Errors
+    /// The daemon is unreachable or rejects `daemon.hello`.
+    pub async fn ensure_daemon_build(
+        &self,
+        codex_session_id: Option<&str>,
+    ) -> Result<Option<DaemonBuildInfo>, DaemonError> {
+        let mut guard = self.conn.lock().await;
+        if guard.codex_session_id.as_deref() != codex_session_id {
+            guard.codex_session_id = codex_session_id.map(str::to_string);
+            guard.active = None;
+        }
+        let conn = match guard.active.take() {
+            Some(mut c) => {
+                if c.check_idle_health().await {
+                    c
+                } else {
+                    drop(c);
+                    self.open(codex_session_id).await?
+                }
+            }
+            None => self.open(codex_session_id).await?,
+        };
+        let build = conn.daemon_build().cloned();
+        if !conn.restarting {
+            guard.active = Some(conn);
+        }
+        Ok(build)
+    }
     async fn open(
         &self,
         codex_session_id: Option<&str>,

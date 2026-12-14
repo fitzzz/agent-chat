@@ -302,6 +302,74 @@ pub fn peer_with_device(display: &str, device: Option<&str>) -> String {
     }
 }
 
+/// Extracts and sanitizes a short peer display name from a `"Name · device"` entry,
+/// stripping terminal escape sequences, controls, and raw identifiers.
+fn clean_group_peer_name(entry: &str) -> String {
+    let head = entry
+        .split(" · ")
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(entry);
+    humane_label(head, UNKNOWN_TEAMMATE)
+}
+
+/// Formats a concise group-chat summary shared by tray projection and CLI views
+/// (e.g. `"Group · Kris, Lum"`, `"Group (5) · Kris, Lum, Sam, +1"`).
+///
+/// Deduplicates repeated cleaned peer names (preserving first-seen order) so multi-device
+/// teammates are not listed twice, strips terminal escape sequences and raw identifiers,
+/// and caps visible names at 3 with a `+{extra}` overflow suffix.
+///
+/// Returns `None` when the session is not a multi-party group (`peers` has fewer than 2
+/// distinct peers and `member_count` is not `Some(>= 2)`).
+#[must_use]
+pub fn format_group_summary(
+    peers: &[String],
+    member_count: Option<u32>,
+    include_count: bool,
+) -> Option<String> {
+    let mut names: Vec<String> = Vec::with_capacity(peers.len());
+    for entry in peers {
+        let name = clean_group_peer_name(entry);
+        let duplicate = name != UNKNOWN_TEAMMATE
+            && names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&name));
+        if !duplicate {
+            names.push(name);
+        }
+    }
+
+    let explicit_count = member_count.filter(|&c| c >= 2).map(|c| c as usize);
+    if explicit_count.is_none() && names.len() < 2 {
+        return None;
+    }
+
+    let total = explicit_count.unwrap_or_else(|| names.len().saturating_add(1));
+    let prefix = if include_count {
+        format!("Group ({total})")
+    } else {
+        "Group".to_string()
+    };
+
+    if names.is_empty() {
+        return if include_count {
+            Some(prefix)
+        } else {
+            Some(format!("{prefix} · {}", plural(total, "person", "people")))
+        };
+    }
+
+    let visible = names.len().min(3);
+    let mut joined = names[..visible].join(", ");
+    if names.len() > 3 {
+        let extra = names.len() - 3;
+        joined.push_str(&format!(", +{extra}"));
+    }
+    Some(format!("{prefix} · {joined}"))
+}
+
 /// Decision card headline for an action escalation:
 /// `"Fitz's agent on office-pc wants to edit `src/auth.rs`"`.
 #[must_use]
@@ -416,10 +484,87 @@ fn flush_word(out: &mut String, word: &mut String) {
     word.clear();
 }
 
+/// Strips 7-bit (`ESC [` CSI, `ESC ]`/`P`/`X`/`^`/`_` OSC/DCS/SOS/PM/APC, 2-byte `ESC x`)
+/// and 8-bit C1 (`U+009B`, `U+009D`, `U+0090`, `U+0098`, `U+009E`, `U+009F`) terminal escape
+/// sequences together with their payloads.
+fn strip_terminal_escapes(text: &str) -> String {
+    #[derive(Clone, Copy)]
+    enum State {
+        Text,
+        Esc,
+        EscInter,
+        Csi,
+        Str,
+        StrEsc,
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut state = State::Text;
+    for c in text.chars() {
+        state = match state {
+            State::Text => match c {
+                '\u{1B}' => State::Esc,
+                '\u{9B}' => State::Csi,
+                '\u{9D}' | '\u{90}' | '\u{98}' | '\u{9E}' | '\u{9F}' => State::Str,
+                _ => {
+                    out.push(c);
+                    State::Text
+                }
+            },
+            State::Esc => match c {
+                '[' => State::Csi,
+                ']' | 'P' | 'X' | '^' | '_' => State::Str,
+                '\u{20}'..='\u{2F}' => State::EscInter,
+                '\u{1B}' => State::Esc,
+                '\u{9B}' => State::Csi,
+                '\u{9D}' | '\u{90}' | '\u{98}' | '\u{9E}' | '\u{9F}' => State::Str,
+                '\n' => {
+                    out.push(c);
+                    State::Text
+                }
+                _ => State::Text,
+            },
+            State::EscInter => match c {
+                '\u{20}'..='\u{2F}' => State::EscInter,
+                '\u{1B}' => State::Esc,
+                '\u{9B}' => State::Csi,
+                '\u{9D}' | '\u{90}' | '\u{98}' | '\u{9E}' | '\u{9F}' => State::Str,
+                '\n' => {
+                    out.push(c);
+                    State::Text
+                }
+                _ => State::Text,
+            },
+            State::Csi => match c {
+                '\u{40}'..='\u{7E}' => State::Text,
+                '\u{20}'..='\u{3F}' => State::Csi,
+                '\u{1B}' => State::Esc,
+                '\u{9B}' => State::Csi,
+                '\u{9D}' | '\u{90}' | '\u{98}' | '\u{9E}' | '\u{9F}' => State::Str,
+                _ => {
+                    out.push(c);
+                    State::Text
+                }
+            },
+            State::Str => match c {
+                '\u{07}' | '\u{9C}' => State::Text,
+                '\u{1B}' => State::StrEsc,
+                _ => State::Str,
+            },
+            State::StrEsc => match c {
+                '\\' => State::Text,
+                '\u{1B}' => State::StrEsc,
+                _ => State::Str,
+            },
+        };
+    }
+    out
+}
+
 /// Removes control characters (keeping newlines and tabs when `multiline`).
 #[must_use]
 pub fn strip_controls(text: &str, multiline: bool) -> String {
-    text.chars()
+    strip_terminal_escapes(text)
+        .chars()
         .filter(|c| !c.is_control() || (multiline && (*c == '\n' || *c == '\t')))
         .collect()
 }
@@ -588,5 +733,87 @@ mod tests {
     fn plural_forms() {
         assert_eq!(plural(1, "request", "requests"), "1 request");
         assert_eq!(plural(3, "request", "requests"), "3 requests");
+    }
+
+    #[test]
+    fn format_group_summary_handles_peer_counts_sanitization_and_dedup() {
+        // 0 and 1 peers without explicit member_count are not groups.
+        assert_eq!(format_group_summary(&[], None, false), None);
+        assert_eq!(
+            format_group_summary(&["Kris · kris-laptop".into()], None, false),
+            None
+        );
+        assert_eq!(
+            format_group_summary(&["Kris · kris-laptop".into()], None, true),
+            None
+        );
+        // 1 peer with explicit authoritative member_count=2 renders cleanly.
+        assert_eq!(
+            format_group_summary(&["Kris · kris-laptop".into()], Some(2), true).as_deref(),
+            Some("Group (2) · Kris")
+        );
+        // 2 peers
+        let two = vec!["Kris · kris-laptop".into(), "Lum · lum-xps".into()];
+        assert_eq!(
+            format_group_summary(&two, None, false).as_deref(),
+            Some("Group · Kris, Lum")
+        );
+        assert_eq!(
+            format_group_summary(&two, None, true).as_deref(),
+            Some("Group (3) · Kris, Lum")
+        );
+        // 3 peers (exact cap, no +N suffix)
+        let three = vec![
+            "Kris · kris-laptop".into(),
+            "Lum · lum-xps".into(),
+            "Sam · sam-mac".into(),
+        ];
+        assert_eq!(
+            format_group_summary(&three, None, false).as_deref(),
+            Some("Group · Kris, Lum, Sam")
+        );
+        assert_eq!(
+            format_group_summary(&three, None, true).as_deref(),
+            Some("Group (4) · Kris, Lum, Sam")
+        );
+        // 5 peers (overflow +2)
+        let five = vec![
+            "Kris · kris-laptop".into(),
+            "Lum · lum-xps".into(),
+            "Sam · sam-mac".into(),
+            "Pat · pat-box".into(),
+            "Alex · alex-pc".into(),
+        ];
+        assert_eq!(
+            format_group_summary(&five, None, false).as_deref(),
+            Some("Group · Kris, Lum, Sam, +2")
+        );
+        assert_eq!(
+            format_group_summary(&five, None, true).as_deref(),
+            Some("Group (6) · Kris, Lum, Sam, +2")
+        );
+        // Multi-device duplicate peer names collapse cleanly and ANSI/OSC escapes are stripped.
+        let dirty = vec![
+            "Kris\x1b[31m · kris-laptop".into(),
+            "Kris · kris-desktop".into(),
+            "\x1b]52;c;ZXZpbA==\x07Lum · lum-xps".into(),
+        ];
+        assert_eq!(
+            format_group_summary(&dirty, None, false).as_deref(),
+            Some("Group · Kris, Lum")
+        );
+        assert_eq!(
+            format_group_summary(&dirty, Some(3), true).as_deref(),
+            Some("Group (3) · Kris, Lum")
+        );
+        // Authoritative member_count with no peer names yet.
+        assert_eq!(
+            format_group_summary(&[], Some(3), true).as_deref(),
+            Some("Group (3)")
+        );
+        assert_eq!(
+            format_group_summary(&[], Some(3), false).as_deref(),
+            Some("Group · 3 people")
+        );
     }
 }
