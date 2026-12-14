@@ -104,7 +104,7 @@ Capability negotiation (`HelloParams.client_build.capabilities`) is authoritativ
 
 Every release MUST complete these steps in exact order:
 
-1. **Version Bump:** Increment `apps/installer/version.txt` by `+0.001` (strict single-line `^0\.[0-9]{3}$`, e.g., `0.120` -> `0.121`, no leading `v`). Confirm all 5 binaries build with identical `<binary> <version>` output from `--version` (`U1`).
+1. **Version Bump & Repo-Owned Release Build:** Increment `apps/installer/version.txt` by `+0.001` (strict single-line `^0\.[0-9]{3}$`, e.g., `0.120` -> `0.121`, no leading `v`). Stage release artifacts via the repo-owned `packaging/build-release.sh <staging-dir>`, which compiles fresh `--release --locked` Rust binaries + the Go installer, verifies exact `--version` lockstep across all 5 binaries (both before and after archive extraction, `U1`), and writes `agentchat-linux-x86_64.tar.gz`, `SHA256SUMS`, `release.json`, and `version.txt`.
 2. **Compatibility & Full Verification Gate:**
    - Run `mise run compat:check` (`tools/check-compat.mjs --self-test` + frozen `contracts/compat/v0.117` and `v0.121` schema diffs + `manifest.sha256` integrity + zero `deny_unknown_fields` + `IPC_VERSION=1`/`PROTOCOL_VERSION=1`/`MIN_REQUIRED_SHIM_EPOCH=0` + strict `version.txt`).
    - Run `mise run verify` (all gates green, zero code/doc drift, `AGENTS.md` <= 8,000 bytes).
