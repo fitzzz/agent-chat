@@ -365,6 +365,13 @@
             "null"
           ]
         },
+        "participants": {
+          "description": "Connected owner labels in the group chat (ICR GROUP-CHAT-001).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "preamble_own": {
           "type": [
             "string",
@@ -415,6 +422,13 @@
             "null"
           ]
         },
+        "room": {
+          "description": "Group chat title when this ticket belongs to a group chat (ICR GROUP-CHAT-001).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "state": {
           "$ref": "#/$defs/TaskState"
         },
@@ -423,6 +437,13 @@
         },
         "ticket": {
           "$ref": "#/$defs/TaskId"
+        },
+        "to": {
+          "description": "Addressed recipient label(s) in a group chat (e.g. own label on a reply) (ICR GROUP-CHAT-001).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

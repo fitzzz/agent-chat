@@ -284,6 +284,12 @@
               "const": "room_state",
               "type": "string"
             },
+            "epoch": {
+              "description": "Random per-`HostRoom` incarnation epoch; guests accept any `rev` when `epoch` changes.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "grant": {
               "$ref": "#/$defs/GrantId"
             },
@@ -572,6 +578,17 @@
         "participant": {
           "$ref": "#/$defs/ParticipantId"
         },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SharedSessionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Globally unique session ID for this member (host's session or guest's paired session)."
+        },
         "session_title": {
           "default": "",
           "type": "string"
@@ -601,6 +618,10 @@
         "auto": {
           "default": false,
           "description": "Daemon-set flag: `true` iff posted during a peer-triggered confined turn (hub breaker).",
+          "type": "boolean"
+        },
+        "auto_paused_notice": {
+          "description": "`true` iff this envelope carries the hub's auto-streak pause notice (intercepted pre-policy\non `v0.129+` daemons and rendered from local Ring-0 static guidance; ignored by `v0.128`).",
           "type": "boolean"
         },
         "in_reply_to": {
@@ -639,6 +660,13 @@
           "description": "Addressed member participants (empty = everyone in the group chat).",
           "items": {
             "$ref": "#/$defs/ParticipantId"
+          },
+          "type": "array"
+        },
+        "to_sessions": {
+          "description": "Exact addressed member session IDs (disambiguates multi-device and same-PC siblings).",
+          "items": {
+            "$ref": "#/$defs/SharedSessionId"
           },
           "type": "array"
         }

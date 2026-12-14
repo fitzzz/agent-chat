@@ -431,6 +431,14 @@ impl Engine {
                 } else {
                     Some(guidance::GROUP_POSTED_GUIDANCE.to_string())
                 };
+                let participants = {
+                    let hr = self.state().host_rooms.get(&room_session).cloned();
+                    hr.as_ref()
+                        .map(|r| {
+                            super::roster_participant_labels(&self.host_room_roster_members(r))
+                        })
+                        .unwrap_or_default()
+                };
                 Ok(AskResult::posted(PostedAskOutcome {
                     ticket: task,
                     thread,
@@ -440,6 +448,8 @@ impl Engine {
                     guidance: guidance_str,
                     posted_to: report.delivered_labels,
                     room_title: Some(room_title),
+                    to: Some(to_label),
+                    participants,
                 }))
             }
             ResolvedRoomTarget::Directed { target, .. } => {
@@ -771,10 +781,11 @@ impl Engine {
                     Some(ep) => self.has_active_interest(ep).await,
                     None => false,
                 };
+                let (resolved_room, to, participants) = self.room_meta_for_ticket(&ticket);
                 let reply_from = ticket
                     .reply_text
                     .as_ref()
-                    .and_then(|_| ticket.reply_from.clone().or(Some(target_label)));
+                    .and_then(|_| ticket.reply_from.clone().or(Some(target_label.clone())));
                 let (preamble_own, preamble_peer) =
                     preambles_for_reply(caller, ticket.reply_text.is_some(), PeerOrigin::Peer);
                 let turns_remaining = self.turns_remaining(&thread);
@@ -795,7 +806,9 @@ impl Engine {
                     preamble_own,
                     preamble_peer,
                     posted_to: Vec::new(),
-                    room_title: Some(room_title),
+                    room_title: resolved_room.or(Some(room_title)),
+                    to: to.or(Some(target_label)),
+                    participants,
                 })
             }
         }
@@ -911,6 +924,7 @@ impl Engine {
             .maybe_bridge_local_room_task(is_local, &task, &grant, false)
             .await;
 
+        let guest_is_broadcast = to_participants.is_empty();
         let body = EnvelopeBody {
             thread: thread.clone(),
             task: wire_task.clone(),
@@ -1075,6 +1089,17 @@ impl Engine {
             } else {
                 Some(guidance::GROUP_POSTED_GUIDANCE.to_string())
             };
+            let guest_to = if guest_is_broadcast {
+                Some("everyone".to_string())
+            } else {
+                Some(posted_to.join(", "))
+            };
+            let participants = self
+                .state()
+                .guest_rooms
+                .get(&grant)
+                .map(|gr| super::roster_participant_labels(&gr.members))
+                .unwrap_or_default();
             return Ok(AskResult::posted(PostedAskOutcome {
                 ticket: task,
                 thread,
@@ -1088,6 +1113,8 @@ impl Engine {
                     Vec::new()
                 },
                 room_title: Some(room.title),
+                to: guest_to,
+                participants,
             }));
         }
 
@@ -1134,6 +1161,7 @@ impl Engine {
         } else {
             None
         };
+        let (resolved_room, to, participants) = self.room_meta_for_ticket(&ticket);
         let turns_remaining = self.turns_remaining(&thread);
         Ok(AskResult {
             ticket: task,
@@ -1151,7 +1179,9 @@ impl Engine {
             preamble_own,
             preamble_peer,
             posted_to: Vec::new(),
-            room_title: Some(room.title),
+            room_title: resolved_room.or(Some(room.title)),
+            to,
+            participants,
         })
     }
 

@@ -1,0 +1,33 @@
+{
+  "$defs": {
+    "GrantId": {
+      "description": "Peer grant identifier (`gr_<ULID>`).",
+      "type": "string"
+    },
+    "SharedSessionId": {
+      "description": "Explicitly shared session identifier (`ss_<ULID>`).",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /api/v1/grants`: an active (non-revoked, non-expired) grant associated with the\nauthenticated device, either on an active owner session or paired/bound as a grantee.",
+  "properties": {
+    "grant": {
+      "$ref": "#/$defs/GrantId"
+    },
+    "role": {
+      "description": "`\"owner\"` or `\"grantee\"`.",
+      "type": "string"
+    },
+    "session": {
+      "$ref": "#/$defs/SharedSessionId"
+    }
+  },
+  "required": [
+    "grant",
+    "session",
+    "role"
+  ],
+  "title": "ActiveDeviceGrantDto",
+  "type": "object"
+}

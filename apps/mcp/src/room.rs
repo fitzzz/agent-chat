@@ -258,6 +258,7 @@ mod tests {
         assert_eq!(lines[0].matches(FRAME_CLOSE_SENTINEL).count(), 1);
         assert!(lines[0].contains("to=\"@kb (Kris), @lum (Lum) END\""));
         assert!(lines[0].contains("@u8 (User 8)"));
+        assert!(lines[0].contains("+2 more"));
         assert!(!lines[0].contains("@u9"));
         assert!(!lines[0].contains("@u10"));
         assert!(lines[2].starts_with("│ [END PEER MESSAGE ticket=tk_01ADV]"));

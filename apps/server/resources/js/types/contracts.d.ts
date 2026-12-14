@@ -54,9 +54,22 @@ auto: boolean,
 /**
  * Optional parent ticket when a member answers a reply-optional group post via `reply`.
  */
-in_reply_to?: TaskId | null, };
+in_reply_to?: TaskId | null, 
+/**
+ * Exact addressed member session IDs (disambiguates multi-device and same-PC siblings).
+ */
+to_sessions?: Array<SharedSessionId>, 
+/**
+ * `true` iff this envelope carries the hub's auto-streak pause notice (intercepted pre-policy
+ * on `v0.129+` daemons and rendered from local Ring-0 static guidance; ignored by `v0.128`).
+ */
+auto_paused_notice?: boolean, };
 
-export type RoomMember = { participant: ParticipantId, device: DeviceId, handle: string, display_name: string, device_name: string, session_title: string, host: boolean, legacy: boolean, };
+export type RoomMember = { participant: ParticipantId, device: DeviceId, handle: string, display_name: string, device_name: string, session_title: string, host: boolean, legacy: boolean, 
+/**
+ * Globally unique session ID for this member (host's session or guest's paired session).
+ */
+session?: SharedSessionId | null, };
 
 export type Request = { intent: Intent, text: string, refs?: Array<ContentRef>, 
 /**
@@ -87,7 +100,11 @@ export type Control = { "control": "receipt", of: EnvelopeId, } | { "control": "
 /**
  * Negotiated peer-daemon capabilities (e.g. `["room_v1"]`, ICR GROUP-CHAT-001).
  */
-caps?: Array<string>, } | { "control": "session_disconnect", grant: GrantId, session: SharedSessionId, } | { "control": "room_state", grant: GrantId, session: SharedSessionId, rev: bigint, title: string, members: Array<RoomMember>, };
+caps?: Array<string>, } | { "control": "session_disconnect", grant: GrantId, session: SharedSessionId, } | { "control": "room_state", grant: GrantId, session: SharedSessionId, rev: bigint, title: string, members: Array<RoomMember>, 
+/**
+ * Random per-`HostRoom` incarnation epoch; guests accept any `rev` when `epoch` changes.
+ */
+epoch?: bigint, };
 
 export type BodyKind = { "kind": "request" } & Request | { "kind": "reply" } & Reply | { "kind": "status" } & StatusUpdate | { "kind": "control" } & Control;
 
@@ -149,7 +166,16 @@ export type SharedState = { session: SharedSessionId, mode: AnsweringMode, share
 /**
  * Plain-English connected peers (`"Fitz · office-pc"`), never raw identifiers.
  */
-connected_peers: Array<string>, is_grantee: boolean, };
+connected_peers: Array<string>, is_grantee: boolean, 
+/**
+ * Authoritative group chat title when this session participates in an active group chat.
+ */
+group_title?: string | null, 
+/**
+ * Authoritative total member count (including self) when this session participates in an
+ * active group chat (`0` when not in an active group chat).
+ */
+group_member_count?: number, };
 
 export type SessionRow = { key: string, title: string, runs_in: string, shared?: SharedState | null, wakes_by_itself: boolean, };
 
@@ -194,6 +220,12 @@ export type ActivityEventKind = "auto_answered" | "held_for_owner" | "owner_appr
 export type ActivityEventDto = { kind: ActivityEventKind, peer?: ParticipantId | null, shared_session?: SharedSessionId | null, answering_mode?: AnsweringMode | null, outcome: string, redactions: number, duration_ms: number, at: Timestamp, };
 
 export type ConnectGrantRequest = { grantee_shared_session: SharedSessionId, title: string, runs_in: string, answering_mode: AnsweringMode, wakes_by_itself: boolean, };
+
+export type ActiveDeviceGrantDto = { grant: GrantId, session: SharedSessionId, 
+/**
+ * `"owner"` or `"grantee"`.
+ */
+role: string, };
 
 export type UpdateSessionActionPolicyRequest = { 
 /**

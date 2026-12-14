@@ -273,6 +273,7 @@ impl Engine {
                         } else {
                             (PeerOrigin::Peer, None)
                         };
+                    let (room, to, participants) = self.room_meta_for_ticket(&t);
                     // Law L6 (ES-36, ES-63): never leak reply text or peer-authored provenance
                     // to prompt-authority channels/hooks.
                     let reply_text = (params.kind == ListenerKind::ToolResult)
@@ -294,6 +295,9 @@ impl Engine {
                         guidance: None,
                         preamble_own: preamble_own.clone(),
                         preamble_peer: preamble_peer.clone(),
+                        room,
+                        to,
+                        participants,
                     };
                     let has_active_interest = self.has_active_interest(&ep).await;
                     return Ok((

@@ -643,7 +643,11 @@ name = "agentchat-server"
 version = "0.1.0"
 dependencies = [
  "agentchat-brand",
+ "agentchat-connector-api",
  "agentchat-crypto",
+ "agentchat-engine",
+ "agentchat-ipc-contract",
+ "agentchat-platform-api",
  "agentchat-policy",
  "agentchat-ports",
  "agentchat-protocol",
@@ -651,6 +655,7 @@ dependencies = [
  "agentchat-server-client",
  "agentchat-server-contract",
  "agentchat-store",
+ "agentchat-testkit",
  "agentchat-transport",
  "axum",
  "futures-util",
@@ -661,6 +666,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "zeroize",
 ]

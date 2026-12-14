@@ -125,6 +125,7 @@ fn generate_ts_contracts() -> String {
         agentchat_server_contract::ActivityEventKind::decl(&cfg),
         agentchat_server_contract::ActivityEventDto::decl(&cfg),
         agentchat_server_contract::ConnectGrantRequest::decl(&cfg),
+        agentchat_server_contract::ActiveDeviceGrantDto::decl(&cfg),
         agentchat_server_contract::UpdateSessionActionPolicyRequest::decl(&cfg),
         agentchat_server_contract::UpdateAccountActionPolicyRequest::decl(&cfg),
         agentchat_server_contract::UserSettingsDto::decl(&cfg),
@@ -301,6 +302,10 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         (
             "contracts/server/connect-grant.schema.json",
             serde_json::to_value(schema_for!(agentchat_server_contract::ConnectGrantRequest))?,
+        ),
+        (
+            "contracts/server/active-device-grant.schema.json",
+            serde_json::to_value(schema_for!(agentchat_server_contract::ActiveDeviceGrantDto))?,
         ),
         (
             "contracts/server/user-settings.schema.json",

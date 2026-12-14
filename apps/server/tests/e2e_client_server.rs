@@ -1045,3 +1045,659 @@ async fn client_minted_share_link_roundtrips_through_landing_descriptor_and_firs
 
     server_task.abort();
 }
+
+// ---------------------------------------------------------------------------------------------
+// T-05 End-to-End Bidirectional Grant Revocation (Web <-> Real Engine <-> Live Server)
+// ---------------------------------------------------------------------------------------------
+
+mod e2e_t05 {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use agentchat_connector_api::{
+        BoxStream, ConnectorError, DeliveryOutcome, RingMode, SessionContext, VerifiedCompatFeed,
+    };
+    use agentchat_engine::{Caller, DaemonConfig, DaemonParts, Engine, LocalIdentity, rng::IdGen};
+    use agentchat_ipc_contract::{CAP_DAEMON_GUIDANCE_V1, CAP_ROOM_V1, ShimContext, WakePath};
+    use agentchat_platform_api::Pid;
+    use agentchat_policy::{Cleared, Doorbell, QuietNote};
+    use agentchat_ports::{
+        AckToken, Directory as _, Disposition, EndpointId, EndpointSummary, Endpoints, Incoming,
+        Link, LinkError, LinkKind, Reachability,
+    };
+    use agentchat_protocol::{DeviceAddr, DeviceId, ParticipantId, SealedEnvelope};
+    use agentchat_server_client::{RelayMode, ServerClient};
+    use agentchat_server_contract::{
+        DeviceLoginPollRequest, DeviceLoginPollResponse, DeviceLoginStartRequest,
+    };
+    use agentchat_store::SqliteStore;
+    use agentchat_testkit::SeededEntropy;
+    use agentchat_transport::{HybridRouter, RouterConfig};
+    use app::store::{logins, users};
+    use futures_util::future::BoxFuture;
+    use tokio_util::sync::CancellationToken;
+    use zeroize::Zeroizing;
+
+    use super::{client_for, wait_for_mode};
+
+    #[derive(Clone, Debug)]
+    struct WallClock {
+        base_ms: u64,
+        started: tokio::time::Instant,
+    }
+
+    impl WallClock {
+        fn new(base_ms: u64) -> Self {
+            Self {
+                base_ms,
+                started: tokio::time::Instant::now(),
+            }
+        }
+    }
+
+    impl agentchat_ports::Clock for WallClock {
+        fn now(&self) -> agentchat_protocol::Timestamp {
+            let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            agentchat_protocol::Timestamp(self.base_ms.saturating_add(elapsed))
+        }
+    }
+
+    /// Wraps a real `HybridRouter` to record `revoke_peer` calls so the E2E test can directly
+    /// verify that LAN peer routes are pruned when a member grant is revoked.
+    #[derive(Debug)]
+    pub(super) struct SpyRouterLink {
+        inner: Arc<HybridRouter>,
+        pub(super) revoked_peers: Arc<Mutex<Vec<DeviceAddr>>>,
+    }
+
+    impl SpyRouterLink {
+        fn new(inner: Arc<HybridRouter>) -> Self {
+            Self {
+                inner,
+                revoked_peers: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[allow(
+        clippy::manual_async_fn,
+        reason = "ports::Link returns BoxFuture without async-trait"
+    )]
+    impl Link for SpyRouterLink {
+        fn kind(&self) -> LinkKind {
+            self.inner.kind()
+        }
+
+        fn reachability<'a, 'p, 'b>(&'a self, peer: &'p DeviceAddr) -> BoxFuture<'b, Reachability>
+        where
+            'a: 'b,
+            'p: 'b,
+            Self: 'b,
+        {
+            self.inner.reachability(peer)
+        }
+
+        fn send<'a, 'p, 'e, 'b>(
+            &'a self,
+            to: &'p DeviceAddr,
+            envelope: &'e SealedEnvelope,
+        ) -> BoxFuture<'b, Result<Disposition, LinkError>>
+        where
+            'a: 'b,
+            'p: 'b,
+            'e: 'b,
+            Self: 'b,
+        {
+            self.inner.send(to, envelope)
+        }
+
+        fn incoming(&self) -> BoxStream<'static, Incoming> {
+            self.inner.incoming()
+        }
+
+        fn ack<'a, 'b>(&'a self, token: AckToken) -> BoxFuture<'b, Result<(), LinkError>>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            self.inner.ack(token)
+        }
+
+        fn nack<'a, 'b>(&'a self, token: AckToken) -> BoxFuture<'b, Result<(), LinkError>>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            self.inner.nack(token)
+        }
+
+        fn update_peer_candidates<'a, 'p, 'k, 'c, 'b>(
+            &'a self,
+            peer: &'p DeviceAddr,
+            transport_key: Option<&'k [u8]>,
+            candidates: &'c [String],
+        ) -> BoxFuture<'b, Result<(), LinkError>>
+        where
+            'a: 'b,
+            'p: 'b,
+            'k: 'b,
+            'c: 'b,
+            Self: 'b,
+        {
+            self.inner
+                .update_peer_candidates(peer, transport_key, candidates)
+        }
+
+        fn change_notices(&self) -> Option<BoxStream<'static, String>> {
+            self.inner.change_notices()
+        }
+
+        fn liveness(&self) -> Option<BoxStream<'static, Reachability>> {
+            self.inner.liveness()
+        }
+
+        fn is_connected<'a, 'b>(&'a self) -> BoxFuture<'b, bool>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            self.inner.is_connected()
+        }
+
+        fn local_presence(&self) -> Option<(Vec<u8>, Vec<String>)> {
+            self.inner.local_presence()
+        }
+
+        fn allow_peer<'a, 'p, 'k, 'b>(
+            &'a self,
+            peer: &'p DeviceAddr,
+            transport_key: &'k [u8],
+        ) -> BoxFuture<'b, Result<(), LinkError>>
+        where
+            'a: 'b,
+            'p: 'b,
+            'k: 'b,
+            Self: 'b,
+        {
+            self.inner.allow_peer(peer, transport_key)
+        }
+
+        fn revoke_peer<'a, 'p, 'b>(
+            &'a self,
+            peer: &'p DeviceAddr,
+        ) -> BoxFuture<'b, Result<(), LinkError>>
+        where
+            'a: 'b,
+            'p: 'b,
+            Self: 'b,
+        {
+            self.revoked_peers.lock().unwrap().push(peer.clone());
+            self.inner.revoke_peer(peer)
+        }
+    }
+
+    #[derive(Debug)]
+    struct StaticEndpoints {
+        summary: EndpointSummary,
+    }
+
+    impl Endpoints for StaticEndpoints {
+        fn list<'a, 'b>(&'a self) -> BoxFuture<'b, Vec<EndpointSummary>>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            let s = self.summary.clone();
+            Box::pin(async move { vec![s] })
+        }
+
+        fn bind_client<'a, 's, 'b>(
+            &'a self,
+            _peer: Option<Pid>,
+            _shim: &'s ShimContext,
+        ) -> BoxFuture<'b, Option<EndpointId>>
+        where
+            'a: 'b,
+            's: 'b,
+            Self: 'b,
+        {
+            let id = self.summary.id.clone();
+            Box::pin(async move { Some(id) })
+        }
+
+        fn ring<'a, 'e, 'b>(
+            &'a self,
+            _endpoint: &'e EndpointId,
+            _doorbell: Cleared<Doorbell>,
+            _mode: RingMode,
+        ) -> BoxFuture<'b, Result<DeliveryOutcome, ConnectorError>>
+        where
+            'a: 'b,
+            'e: 'b,
+            Self: 'b,
+        {
+            Box::pin(async { Ok(DeliveryOutcome::Delivered { native_turn: None }) })
+        }
+
+        fn note<'a, 'e, 'b>(
+            &'a self,
+            _endpoint: &'e EndpointId,
+            _note: Cleared<QuietNote>,
+        ) -> BoxFuture<'b, Result<DeliveryOutcome, ConnectorError>>
+        where
+            'a: 'b,
+            'e: 'b,
+            Self: 'b,
+        {
+            Box::pin(async { Ok(DeliveryOutcome::Delivered { native_turn: None }) })
+        }
+
+        fn context<'a, 'e, 'b>(
+            &'a self,
+            _endpoint: &'e EndpointId,
+            _max_bytes: usize,
+        ) -> BoxFuture<'b, Result<SessionContext, ConnectorError>>
+        where
+            'a: 'b,
+            'e: 'b,
+            Self: 'b,
+        {
+            Box::pin(async { Ok(SessionContext::default()) })
+        }
+
+        fn apply_compat_feed<'a, 'f, 'b>(
+            &'a self,
+            _feed: &'f VerifiedCompatFeed,
+        ) -> BoxFuture<'b, Result<(), ConnectorError>>
+        where
+            'a: 'b,
+            'f: 'b,
+            Self: 'b,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn changes(&self) -> BoxStream<'static, EndpointId> {
+            Box::pin(futures_util::stream::pending())
+        }
+
+        fn wake_path<'a, 'e, 'b>(&'a self, _endpoint: &'e EndpointId) -> BoxFuture<'b, WakePath>
+        where
+            'a: 'b,
+            'e: 'b,
+            Self: 'b,
+        {
+            Box::pin(async { WakePath::Native })
+        }
+    }
+
+    pub(super) struct E2eDaemon {
+        pub(super) participant: ParticipantId,
+        pub(super) device: DeviceId,
+        pub(super) endpoint: EndpointId,
+        pub(super) client: ServerClient,
+        pub(super) engine: Engine,
+        pub(super) revoked_peers: Arc<Mutex<Vec<DeviceAddr>>>,
+        pub(super) cancel: CancellationToken,
+        _dir: tempfile::TempDir,
+    }
+
+    impl E2eDaemon {
+        pub(super) fn addr(&self) -> DeviceAddr {
+            DeviceAddr {
+                participant: self.participant.clone(),
+                device: self.device.clone(),
+            }
+        }
+
+        pub(super) fn caller(&self) -> Caller {
+            let mut c = Caller::mcp(self.endpoint.clone());
+            c.capabilities.insert(CAP_DAEMON_GUIDANCE_V1.to_string());
+            c.capabilities.insert(CAP_ROOM_V1.to_string());
+            c
+        }
+
+        pub(super) fn stop(&self) {
+            self.cancel.cancel();
+        }
+    }
+
+    pub(super) async fn spawn_e2e_daemon(
+        base_url: &str,
+        owner: &users::UserRow,
+        device_name: &str,
+        endpoint_title: &str,
+        seed: u64,
+    ) -> E2eDaemon {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = agentchat_testkit::fake_daemon_platform(dir.path().to_path_buf());
+        let clock = Arc::new(WallClock::new(super::now_ms()));
+        let entropy = Arc::new(SeededEntropy::new(seed));
+        let ids = IdGen::new(clock.clone(), entropy.clone());
+
+        let identity = LocalIdentity::load_or_create(platform.secrets.as_ref(), &ids, &owner.name)
+            .await
+            .unwrap();
+
+        let client = client_for(base_url);
+        let start = client
+            .start_device_login(&DeviceLoginStartRequest {
+                device_name: device_name.to_owned(),
+                os: "linux".to_owned(),
+                device_keys: identity.public_keys(),
+            })
+            .await
+            .unwrap();
+        let login = logins::find_by_user_code(&start.user_code)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(logins::decide(login.id, owner.id, true).await.unwrap());
+        let poll = client
+            .poll_device_login(&DeviceLoginPollRequest {
+                device_code: start.device_code,
+            })
+            .await
+            .unwrap();
+        let DeviceLoginPollResponse::Approved {
+            participant,
+            device,
+            bearer_token,
+            ..
+        } = poll
+        else {
+            panic!("expected approved login, got {poll:?}");
+        };
+
+        identity
+            .apply_enrollment_for_server(
+                platform.secrets.as_ref(),
+                participant.clone(),
+                device.clone(),
+                &owner.name,
+                Some(base_url),
+            )
+            .await
+            .unwrap();
+
+        client.set_credentials(device.clone(), Zeroizing::new(bearer_token));
+        client.set_relay_prover(Arc::new(identity.keys_snapshot()));
+
+        let db_key = [seed.wrapping_add(0x41) as u8; 32];
+        let store = Arc::new(SqliteStore::open(&dir.path().join("store.db"), db_key).unwrap());
+        let router = Arc::new(HybridRouter::new(
+            None,
+            client.relay_link(),
+            RouterConfig::default(),
+            clock.clone(),
+        ));
+        let spy = Arc::new(SpyRouterLink::new(router));
+        let revoked_peers = Arc::clone(&spy.revoked_peers);
+
+        let ep_id = EndpointId(format!("claude:{endpoint_title}:{seed}"));
+        let endpoints = Arc::new(StaticEndpoints {
+            summary: EndpointSummary {
+                id: ep_id.clone(),
+                title: endpoint_title.to_string(),
+                runs_in: "Claude Code".to_string(),
+                connector_id: "claude-code".to_string(),
+                wakes_by_itself: true,
+                cwd: Some(dir.path().to_path_buf()),
+                repo_root: Some(dir.path().to_path_buf()),
+            },
+        });
+
+        let cfg = DaemonConfig {
+            server_url: Some(base_url.to_string()),
+            ..DaemonConfig::default()
+        };
+        let engine = Engine::new(
+            DaemonParts {
+                platform,
+                clock,
+                entropy,
+                store,
+                link: spy,
+                directory: Arc::new(client.clone()),
+                endpoints,
+                answerers: Vec::new(),
+            },
+            cfg,
+            identity,
+        );
+        let _ = engine.reconcile_on_start().await;
+
+        let cancel = CancellationToken::new();
+        let bg_engine = engine.clone();
+        let bg_cancel = cancel.clone();
+        tokio::spawn(async move {
+            bg_engine
+                .run_background_every(bg_cancel, Duration::from_secs(3_600))
+                .await;
+        });
+
+        wait_for_mode(&client, RelayMode::WebSocket).await;
+
+        E2eDaemon {
+            participant,
+            device,
+            endpoint: ep_id,
+            client,
+            engine,
+            revoked_peers,
+            cancel,
+            _dir: dir,
+        }
+    }
+
+    pub(super) async fn wait_until<F, Fut>(desc: &str, mut cond: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if cond().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("timed out waiting for: {desc}");
+    }
+}
+
+#[laravel::test]
+async fn t05_bidirectional_grant_revocation_web_and_local_e2e(app: Application) {
+    let fitz_user = support::user("fitz").await;
+    let kris_user = support::user("kris").await;
+    let lum_user = support::user("lum").await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let server_router = app.clone().into_router();
+    let server_task = laravel::task::spawn(async move {
+        let _ = laravel::axum::serve(listener, server_router.into_make_service()).await;
+    });
+
+    let fitz =
+        e2e_t05::spawn_e2e_daemon(&base_url, &fitz_user, "fitz-box", "Launch Room", 101).await;
+    let kris_a =
+        e2e_t05::spawn_e2e_daemon(&base_url, &kris_user, "kris-laptop", "Kris Laptop", 102).await;
+    let kris_b =
+        e2e_t05::spawn_e2e_daemon(&base_url, &kris_user, "kris-desktop", "Kris Desktop", 103).await;
+    let lum = e2e_t05::spawn_e2e_daemon(&base_url, &lum_user, "lum-box", "Lum Box", 104).await;
+
+    // 1. Fitz creates a reusable group share; Kris (2 devices) + Lum join via real HTTP + WS relay.
+    let shared = fitz
+        .engine
+        .share_session(
+            &fitz.caller(),
+            agentchat_ipc_contract::ShareSessionParams {
+                for_participant: None,
+                title: Some("Launch Room".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: Vec::new(),
+                ttl_s: Some(3_600),
+            },
+        )
+        .await
+        .unwrap();
+    let fitz_session = shared.session.clone();
+
+    kris_a
+        .engine
+        .connect_share(&kris_a.caller(), &shared.share_url)
+        .await
+        .unwrap();
+    kris_b
+        .engine
+        .connect_share(&kris_b.caller(), &shared.share_url)
+        .await
+        .unwrap();
+    lum.engine
+        .connect_share(&lum.caller(), &shared.share_url)
+        .await
+        .unwrap();
+
+    // Wait until host + all 3 guests observe the 4-member active group room.
+    for (name, node) in [
+        ("fitz", &fitz),
+        ("kris_a", &kris_a),
+        ("kris_b", &kris_b),
+        ("lum", &lum),
+    ] {
+        e2e_t05::wait_until(&format!("{name} sees 4-member Launch Room"), || async {
+            let res = node.engine.find_peer_for(&node.caller(), "").await.unwrap();
+            res.group_chats
+                .iter()
+                .any(|g| g.title == "Launch Room" && g.members.len() == 4)
+        })
+        .await;
+    }
+
+    // 2. (a) Web per-device Remove (`?device=`) removes ONLY `kris_a` on the live server ->
+    //    host `sync_server_sessions` (`GET /api/v1/grants`) removes `kris_a` from `HostRoom`,
+    //    prunes `kris_a`'s LAN peer route, sends `GrantRevoked` to `kris_a`, and broadcasts
+    //    updated `RoomState` to remaining members (`kris_b`, `lum`).
+    app.post(format!(
+        "/sessions/{fitz_session}/members/{}/remove?device={}",
+        kris_a.participant, kris_a.device
+    ))
+    .acting_as(&fitz_user)
+    .await
+    .assert_redirect();
+
+    // Host reconciles either automatically via real-time WS `Changed { what: "sessions" }` push
+    // or on this explicit `sync_server_sessions` (`GET /api/v1/grants`) barrier.
+    let _ = fitz.engine.sync_server_sessions().await.unwrap();
+
+    // Host pruned `kris_a`'s LAN route and kept `kris_b` / `lum` untouched.
+    e2e_t05::wait_until("host prunes kris_a LAN route", || async {
+        fitz.revoked_peers.lock().unwrap().contains(&kris_a.addr())
+    })
+    .await;
+    {
+        let pruned = fitz.revoked_peers.lock().unwrap();
+        assert!(
+            !pruned.contains(&kris_b.addr()),
+            "per-device remove must not prune kris_b; pruned={pruned:?}"
+        );
+        assert!(
+            !pruned.contains(&lum.addr()),
+            "per-device remove must not prune lum; pruned={pruned:?}"
+        );
+    }
+
+    // Host, `kris_b`, and `lum` converge on the 3-member roster; `kris_a` tears down `GuestRoom`.
+    for (name, node) in [("fitz", &fitz), ("kris_b", &kris_b), ("lum", &lum)] {
+        e2e_t05::wait_until(&format!("{name} sees 3-member Launch Room"), || async {
+            let res = node.engine.find_peer_for(&node.caller(), "").await.unwrap();
+            res.group_chats
+                .iter()
+                .any(|g| g.title == "Launch Room" && g.members.len() == 3)
+        })
+        .await;
+    }
+    e2e_t05::wait_until("kris_a tears down GuestRoom after GrantRevoked", || async {
+        let res = kris_a
+            .engine
+            .find_peer_for(&kris_a.caller(), "")
+            .await
+            .unwrap();
+        res.group_chats.is_empty()
+    })
+    .await;
+
+    // 3. (b) Local host `close_session(peer = "Lum")` calls `DELETE /api/v1/grants/{grant}` on
+    //    the live server, prunes Lum's LAN route, tears down Lum's `GuestRoom`, updates `kris_b`,
+    //    and updates the live server dashboard (`session_meta[fitz_session].peers`).
+    let closed = fitz
+        .engine
+        .close_session(
+            &fitz.caller(),
+            agentchat_ipc_contract::CloseParams {
+                peer: Some("Lum".into()),
+                all: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        closed.notified_peers >= 1,
+        "local close_session(peer=Lum) must revoke Lum's grant and notify peer: {closed:?}"
+    );
+
+    // Server `GET /api/v1/grants` for Fitz now has only 1 active owner grant (kris_b).
+    let fitz_grants = fitz.client.active_device_grants().await.unwrap();
+    assert_eq!(
+        fitz_grants.len(),
+        1,
+        "server must have revoked Lum's grant via DELETE /api/v1/grants/{{grant}}: {fitz_grants:?}"
+    );
+    assert_eq!(fitz_grants[0].session, fitz_session);
+
+    // Server dashboard reflects removal of both `kris_a` and `lum` (only `kris_b` remains).
+    let dash = app.get("/").acting_as(&fitz_user).await.assert_inertia();
+    let meta = dash
+        .prop(&format!("session_meta.{fitz_session}"))
+        .expect("fitz session meta on dashboard");
+    let peers = meta["peers"].as_array().unwrap();
+    assert_eq!(
+        peers.len(),
+        1,
+        "dashboard must show only kris_b remaining: {peers:?}"
+    );
+    assert_eq!(peers[0]["device_id"], kris_b.device.as_str());
+
+    // Lum tears down GuestRoom and `kris_b` receives updated 2-member RoomState.
+    e2e_t05::wait_until(
+        "lum tears down GuestRoom after local close_session",
+        || async {
+            let res = lum.engine.find_peer_for(&lum.caller(), "").await.unwrap();
+            res.group_chats.is_empty()
+        },
+    )
+    .await;
+    e2e_t05::wait_until("kris_b sees 2-member Launch Room", || async {
+        let res = kris_b
+            .engine
+            .find_peer_for(&kris_b.caller(), "")
+            .await
+            .unwrap();
+        res.group_chats
+            .iter()
+            .any(|g| g.title == "Launch Room" && g.members.len() == 2)
+    })
+    .await;
+    assert!(
+        fitz.revoked_peers.lock().unwrap().contains(&lum.addr()),
+        "host must prune Lum's LAN route on local close_session"
+    );
+
+    fitz.stop();
+    kris_a.stop();
+    kris_b.stop();
+    lum.stop();
+    server_task.abort();
+}

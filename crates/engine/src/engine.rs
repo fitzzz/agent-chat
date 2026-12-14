@@ -1634,14 +1634,23 @@ impl Engine {
                 }
             }
         }
-        // `T-22`: Populate `connected_peers` from `GuestRoom.members` on guest group sessions so
-        // `who`/tray show every connected group member instead of only the host!
+        // `T-22`: Populate `connected_peers` from `GuestRoom.members` and authoritative
+        // `(group_title, group_member_count)` from `host_rooms` / `guest_rooms` so tray and CLI
+        // never guess group membership from `connected_peers.len() >= 2`!
+        let mut group_meta: BTreeMap<SharedSessionId, (String, u32)> = BTreeMap::new();
         {
             let me = self.me();
             let st = self.state();
             for s in &shared {
-                if s.stopped || !s.is_grantee {
+                if s.stopped {
                     continue;
+                }
+                if let Some(hr) = st.host_rooms.get(&s.id)
+                    && hr.active
+                {
+                    let count =
+                        u32::try_from(hr.members.len().saturating_add(1)).unwrap_or(u32::MAX);
+                    group_meta.insert(s.id.clone(), (hr.title.clone(), count));
                 }
                 let Some(grant_ids) = grants.get(&s.id) else {
                     continue;
@@ -1652,6 +1661,12 @@ impl Engine {
                     else {
                         continue;
                     };
+                    group_meta.entry(s.id.clone()).or_insert_with(|| {
+                        (
+                            gr.title.clone(),
+                            u32::try_from(gr.members.len()).unwrap_or(u32::MAX),
+                        )
+                    });
                     let list = peers.entry(s.id.clone()).or_default();
                     for m in &gr.members {
                         if m.session.as_ref() == Some(&s.id)
@@ -1686,16 +1701,25 @@ impl Engine {
                     key: ep.id.0.clone(),
                     title: ep.title.clone(),
                     runs_in: ep.runs_in.clone(),
-                    shared: share.map(|s| SharedState {
-                        session: s.id.clone(),
-                        mode: s.mode,
-                        share_url: None,
-                        active_grants: u32::try_from(grants.get(&s.id).map_or(0, BTreeSet::len))
+                    shared: share.map(|s| {
+                        let (group_title, group_member_count) = group_meta
+                            .get(&s.id)
+                            .map_or((None, 0), |(t, c)| (Some(t.clone()), *c));
+                        SharedState {
+                            session: s.id.clone(),
+                            mode: s.mode,
+                            share_url: None,
+                            active_grants: u32::try_from(
+                                grants.get(&s.id).map_or(0, BTreeSet::len),
+                            )
                             .unwrap_or(u32::MAX),
-                        action_policy: s.action_policy,
-                        effective_action_policy: self.effective_action_policy(s),
-                        connected_peers: peers.get(&s.id).cloned().unwrap_or_default(),
-                        is_grantee: s.is_grantee,
+                            action_policy: s.action_policy,
+                            effective_action_policy: self.effective_action_policy(s),
+                            connected_peers: peers.get(&s.id).cloned().unwrap_or_default(),
+                            is_grantee: s.is_grantee,
+                            group_title,
+                            group_member_count,
+                        }
                     }),
                     wakes_by_itself: ep.wakes_by_itself,
                 }

@@ -49,7 +49,14 @@ Teammates working together on a single initiative (for example Fitz, Kris, and L
   - `ConnectResult.{group_title, members}`
   - `ShareSessionResult.{group_title, members, group_capable}`
   - `FindPeerResult.group_chats`
-  - `AskResult.{posted_to, room_title}`
+  - `AskResult.{posted_to, room_title, to, participants}`
+  - `TicketStatusResult.{room, to, participants}`
+
+### `crates/viewmodel` (`VIEW_CONTRACT_VERSION = 1`)
+
+- Additive `#[serde(default)]` fields on `SharedState`:
+  - `SharedState.group_title: Option<String>` (authoritative active group chat title from `host_rooms`/`guest_rooms`)
+  - `SharedState.group_member_count: u32` (authoritative member count including self; omitted when `0`, replacing peer-count guessing in tray and CLI)
 
 ### `crates/server-contract` (`SERVER_API_VERSION = 1`, zero `deny_unknown_fields`, Law L7 blind)
 

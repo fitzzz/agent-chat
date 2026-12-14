@@ -897,6 +897,8 @@ impl Engine {
                 preamble_peer: None,
                 posted_to: Vec::new(),
                 room_title: None,
+                to: None,
+                participants: Vec::new(),
             });
         };
         let wire_task = if is_local_loopback {
@@ -1060,6 +1062,8 @@ impl Engine {
                     preamble_peer: None,
                     posted_to: Vec::new(),
                     room_title: None,
+                    to: None,
+                    participants: Vec::new(),
                 });
             }
             Ok(SendOutcome::Blocked(code)) => {
@@ -1097,6 +1101,8 @@ impl Engine {
                     preamble_peer: None,
                     posted_to: Vec::new(),
                     room_title: None,
+                    to: None,
+                    participants: Vec::new(),
                 });
             }
             Err(e) => {
@@ -1197,6 +1203,8 @@ impl Engine {
             preamble_peer,
             posted_to: Vec::new(),
             room_title: None,
+            to: None,
+            participants: Vec::new(),
         })
     }
 
@@ -2239,6 +2247,7 @@ impl Engine {
             .ticket(&params.ticket)
             .filter(|t| !endpoint_scoped || (t.endpoint.is_some() && t.endpoint == caller.endpoint))
             .ok_or_else(|| EngineError::NotFound(format!("ticket {}", params.ticket)))?;
+        let (room, to, participants) = self.room_meta_for_ticket(&t);
         let (reply_source, reply_from) = if t.reply_text.is_some() {
             let live_origin = self.classify_origin_cached(&t.peer, t.origin_evidence.as_ref());
             let effective = t.reply_source.min(live_origin);
@@ -2277,6 +2286,9 @@ impl Engine {
             guidance: None,
             preamble_own,
             preamble_peer,
+            room,
+            to,
+            participants,
         })
     }
 }

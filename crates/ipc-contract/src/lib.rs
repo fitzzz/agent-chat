@@ -670,6 +670,13 @@ pub struct AskResult {
     /// Group chat title when posted to a group chat (ICR GROUP-CHAT-001).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_title: Option<String>,
+    /// Addressed recipient label(s) in a group chat (e.g. `"everyone"`, `"@lum (Lum)"`, or own
+    /// label on an inline reply) (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Connected owner labels in the group chat (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participants: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -781,6 +788,15 @@ pub struct TicketStatusResult {
     pub preamble_own: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preamble_peer: Option<String>,
+    /// Group chat title when this ticket belongs to a group chat (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
+    /// Addressed recipient label(s) in a group chat (e.g. own label on a reply) (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Connected owner labels in the group chat (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participants: Vec<String>,
 }
 
 // --- Live MCP Wakeup Types (ZERO caller-session args — Law L9!) ---

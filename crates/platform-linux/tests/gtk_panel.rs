@@ -221,6 +221,8 @@ fn view(waiting: Vec<ApprovalCard>) -> TrayView {
                 effective_action_policy: ActionPolicy::AskBeforeActions,
                 connected_peers: vec!["Fitz · office-pc".into()],
                 is_grantee: false,
+                group_title: None,
+                group_member_count: 0,
             }),
             wakes_by_itself: true,
         }],

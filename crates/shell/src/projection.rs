@@ -224,7 +224,15 @@ pub fn full_with_gen(
         let mut sessions = Vec::new();
         for (row, state) in &shared {
             let mut sub = Vec::new();
-            let group_summary = copy::format_group_summary(&state.connected_peers, None, false);
+            let group_summary = if state.group_title.is_some() || state.group_member_count >= 2 {
+                copy::format_group_summary(
+                    &state.connected_peers,
+                    (state.group_member_count >= 2).then_some(state.group_member_count),
+                    false,
+                )
+            } else {
+                None
+            };
             if let Some(subtitle) = group_summary.as_deref() {
                 sub.push(TrayMenuItem::Header {
                     label: subtitle.to_string(),
@@ -474,6 +482,26 @@ mod tests {
                     effective_action_policy: ActionPolicy::default(),
                     connected_peers: vec!["Kris · kris-laptop".into()],
                     is_grantee: false,
+                    group_title: None,
+                    group_member_count: 0,
+                }),
+                wakes_by_itself: true,
+            },
+            SessionRow {
+                key: "s1b".into(),
+                title: "Two 1:1 Shares".into(),
+                runs_in: "Claude Code".into(),
+                shared: Some(SharedState {
+                    session: SharedSessionId::from_timestamp_and_random(4, [4; 10]),
+                    mode: AnsweringMode::AskMeFirst,
+                    share_url: None,
+                    active_grants: 2,
+                    action_policy: None,
+                    effective_action_policy: ActionPolicy::default(),
+                    connected_peers: vec!["Kris · kris-laptop".into(), "Lum · lum-xps".into()],
+                    is_grantee: false,
+                    group_title: None,
+                    group_member_count: 0,
                 }),
                 wakes_by_itself: true,
             },
@@ -490,6 +518,8 @@ mod tests {
                     effective_action_policy: ActionPolicy::default(),
                     connected_peers: vec!["Kris · kris-laptop".into(), "Lum · lum-xps".into()],
                     is_grantee: false,
+                    group_title: Some("Business Automation Plan".into()),
+                    group_member_count: 3,
                 }),
                 wakes_by_itself: true,
             },
@@ -511,6 +541,8 @@ mod tests {
                         "Pat · pat-box".into(),
                     ],
                     is_grantee: false,
+                    group_title: Some("Big Group".into()),
+                    group_member_count: 5,
                 }),
                 wakes_by_itself: true,
             },
@@ -539,6 +571,7 @@ mod tests {
             sub_labels,
             vec![
                 "Solo 1:1",
+                "Two 1:1 Shares",
                 "Business Automation Plan (Group · Kris, Lum)",
                 "Big Group (Group · Kris, Lum, Sam, +1)",
             ]
@@ -546,7 +579,7 @@ mod tests {
         // Group session submenus also include a crisp subtitle header without em-dashes.
         let TrayMenuItem::Submenu {
             items: group_items, ..
-        } = &shared_sub[1]
+        } = &shared_sub[2]
         else {
             panic!("expected submenu");
         };
@@ -582,6 +615,8 @@ mod tests {
                     "\x1b]52;c;ZXZpbA==\x07Lum · lum-xps".into(),
                 ],
                 is_grantee: false,
+                group_title: Some("Plan\x1b[31m".into()),
+                group_member_count: 3,
             }),
             wakes_by_itself: true,
         }];

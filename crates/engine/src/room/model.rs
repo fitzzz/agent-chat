@@ -520,6 +520,8 @@ pub(crate) struct PostedAskOutcome {
     pub guidance: Option<String>,
     pub posted_to: Vec<String>,
     pub room_title: Option<String>,
+    pub to: Option<String>,
+    pub participants: Vec<String>,
 }
 
 /// Ergonomic `AskResult` constructors for group-chat rejection and broadcast/subset posts (`T-26`).
@@ -564,6 +566,8 @@ impl AskResultExt for AskResult {
             preamble_peer: None,
             posted_to: Vec::new(),
             room_title,
+            to: None,
+            participants: Vec::new(),
         }
     }
 
@@ -585,6 +589,8 @@ impl AskResultExt for AskResult {
             preamble_peer: None,
             posted_to: outcome.posted_to,
             room_title: outcome.room_title,
+            to: outcome.to,
+            participants: outcome.participants,
         }
     }
 }

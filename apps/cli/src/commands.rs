@@ -253,13 +253,24 @@ fn render_sessions_view(view: &SessionsView, out: &mut dyn std::io::Write) -> Re
     for row in &view.sessions {
         let sharing = row.shared.as_ref().map_or_else(
             || "not shared".to_string(),
-            |s| match copy::format_group_summary(&s.connected_peers, None, true) {
-                Some(group) => format!(
-                    "shared ({}) · {group} · {}",
-                    s.session,
-                    copy::mode_label(s.mode)
-                ),
-                None => format!("shared ({}) · {}", s.session, copy::mode_label(s.mode)),
+            |s| {
+                let group_summary = if s.group_title.is_some() || s.group_member_count >= 2 {
+                    copy::format_group_summary(
+                        &s.connected_peers,
+                        (s.group_member_count >= 2).then_some(s.group_member_count),
+                        true,
+                    )
+                } else {
+                    None
+                };
+                match group_summary {
+                    Some(group) => format!(
+                        "shared ({}) · {group} · {}",
+                        s.session,
+                        copy::mode_label(s.mode)
+                    ),
+                    None => format!("shared ({}) · {}", s.session, copy::mode_label(s.mode)),
+                }
             },
         );
         let wakes = if row.wakes_by_itself {
@@ -3953,6 +3964,26 @@ mod tests {
                         effective_action_policy: ActionPolicy::default(),
                         connected_peers: vec!["Kris · kris-laptop".into()],
                         is_grantee: false,
+                        group_title: None,
+                        group_member_count: 0,
+                    }),
+                    wakes_by_itself: true,
+                },
+                SessionRow {
+                    key: "s1b".into(),
+                    title: "Multi 1:1".into(),
+                    runs_in: "Claude Code".into(),
+                    shared: Some(SharedState {
+                        session: SharedSessionId::from_timestamp_and_random(4, [4; 10]),
+                        mode: AnsweringMode::AskMeFirst,
+                        share_url: None,
+                        active_grants: 2,
+                        action_policy: None,
+                        effective_action_policy: ActionPolicy::default(),
+                        connected_peers: vec!["Kris · kris-laptop".into(), "Lum · lum-xps".into()],
+                        is_grantee: false,
+                        group_title: None,
+                        group_member_count: 0,
                     }),
                     wakes_by_itself: true,
                 },
@@ -3969,6 +4000,8 @@ mod tests {
                         effective_action_policy: ActionPolicy::default(),
                         connected_peers: vec!["Kris · kris-laptop".into(), "Lum · lum-xps".into()],
                         is_grantee: false,
+                        group_title: Some("Business Automation Plan".into()),
+                        group_member_count: 3,
                     }),
                     wakes_by_itself: true,
                 },
@@ -3990,6 +4023,8 @@ mod tests {
                             "Pat · pat-box".into(),
                         ],
                         is_grantee: false,
+                        group_title: Some("Big Thread".into()),
+                        group_member_count: 5,
                     }),
                     wakes_by_itself: false,
                 },
@@ -3999,8 +4034,12 @@ mod tests {
         render_sessions_view(&view, &mut out).unwrap();
         let rendered = String::from_utf8(out).unwrap();
         assert!(
-            !rendered.contains("Solo (Claude Code) — shared (")
-                || !rendered.lines().nth(1).unwrap().contains("Group")
+            !rendered.lines().nth(1).unwrap().contains("Group"),
+            "solo 1:1 should not show Group:\n{rendered}"
+        );
+        assert!(
+            !rendered.lines().nth(2).unwrap().contains("Group"),
+            "two independent 1:1 shares without group metadata must not show Group:\n{rendered}"
         );
         assert!(
             rendered.contains("Group (3) · Kris, Lum"),

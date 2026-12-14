@@ -632,6 +632,11 @@ fn humane_session(row: &SessionRow) -> SessionRow {
                 .iter()
                 .map(|p| humane_label(p, UNKNOWN_TEAMMATE))
                 .collect(),
+            group_title: s
+                .group_title
+                .as_deref()
+                .map(|t| humane_label(t, UNTITLED_SESSION))
+                .filter(|t| !t.is_empty()),
             ..s.clone()
         }),
         wakes_by_itself: row.wakes_by_itself,

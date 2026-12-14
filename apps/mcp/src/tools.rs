@@ -1433,26 +1433,31 @@ fn format_listen_ready(
         let reply_source = status.reply_source;
         let reply_from = status.reply_from.as_deref().unwrap_or("connected session");
         match &status.reply_text {
-            Some(reply) => format!(
-                "Ticket {} is {state}.\n{}\n\n{}",
-                status.ticket,
-                resolve_preamble(
-                    reply_source,
-                    false,
-                    status.preamble_own.as_deref().or(preamble_own),
-                    closed_reply_preamble_override(
-                        status.preamble_peer.as_deref().or(preamble_peer),
+            Some(reply) => {
+                let status_val = raw_ticket
+                    .cloned()
+                    .or_else(|| serde_json::to_value(status).ok());
+                format!(
+                    "Ticket {} is {state}.\n{}\n\n{}",
+                    status.ticket,
+                    resolve_preamble(
+                        reply_source,
+                        false,
+                        status.preamble_own.as_deref().or(preamble_own),
+                        closed_reply_preamble_override(
+                            status.preamble_peer.as_deref().or(preamble_peer),
+                        ),
+                        bundle,
                     ),
-                    bundle,
-                ),
-                format_reply_frame(
-                    status.ticket.as_str(),
-                    reply_source,
-                    reply_from,
-                    reply,
-                    raw_ticket,
+                    format_reply_frame(
+                        status.ticket.as_str(),
+                        reply_source,
+                        reply_from,
+                        reply,
+                        status_val.as_ref(),
+                    )
                 )
-            ),
+            }
             None => format!("Ticket {} is {state}.", status.ticket),
         }
     } else {
@@ -3310,6 +3315,8 @@ mod tests {
                     preamble_peer: None,
                     posted_to: Vec::new(),
                     room_title: None,
+                    to: None,
+                    participants: Vec::new(),
                 })
                 .unwrap(),
                 "mcp.inbox" => serde_json::to_value(InboxResult {
@@ -3655,6 +3662,8 @@ mod tests {
                                         preamble_peer: None,
                                         posted_to: Vec::new(),
                                         room_title: None,
+                                        to: None,
+                                        participants: Vec::new(),
                                     })
                                     .unwrap(),
                                     1 => serde_json::to_value(AskResult {
@@ -3674,6 +3683,8 @@ mod tests {
                                         preamble_peer: None,
                                         posted_to: Vec::new(),
                                         room_title: None,
+                                        to: None,
+                                        participants: Vec::new(),
                                     })
                                     .unwrap(),
                                     _ => serde_json::to_value(AskResult {
@@ -3693,6 +3704,8 @@ mod tests {
                                         preamble_peer: None,
                                         posted_to: Vec::new(),
                                         room_title: None,
+                                        to: None,
+                                        participants: Vec::new(),
                                     })
                                     .unwrap(),
                                 }
@@ -3718,6 +3731,9 @@ mod tests {
                                             guidance: None,
                                             preamble_own: None,
                                             preamble_peer: None,
+                                            room: None,
+                                            to: None,
+                                            participants: Vec::new(),
                                         })),
                                         has_active_interest: false,
                                         guidance: None,
@@ -5562,6 +5578,8 @@ mod tests {
                     preamble_peer: None,
                     posted_to: Vec::new(),
                     room_title: None,
+                    to: None,
+                    participants: Vec::new(),
                 })
                 .unwrap(),
             )],
@@ -6892,6 +6910,12 @@ mod tests {
             preamble_peer: None,
             posted_to: vec!["@fitz (Fitz)".into(), "@lum (Lum)".into()],
             room_title: Some("Launch Plan".into()),
+            to: Some("everyone".into()),
+            participants: vec![
+                "@fitz (Fitz)".into(),
+                "@kb (Kris)".into(),
+                "@lum (Lum)".into(),
+            ],
         };
         let offline_res = format_ask_complete(
             &offline,
@@ -6981,7 +7005,7 @@ mod tests {
         let th = ThreadId::from_timestamp_and_random(31, [5; 10]);
         let bundle = fallback_copy::fallback_guidance_bundle();
 
-        // 1. ask fast-path group reply (raw JSON carries `room_title`, `to`, `participants`)
+        // 1. ask fast-path group reply (typed additive `room_title`, `to`, `participants`)
         let ask_result = AskResult {
             ticket: tk.clone(),
             thread: th.clone(),
@@ -6999,10 +7023,14 @@ mod tests {
             preamble_peer: None,
             posted_to: Vec::new(),
             room_title: Some("Launch Plan".into()),
+            to: Some("@fitz (Fitz)".into()),
+            participants: vec![
+                "@fitz (Fitz)".into(),
+                "@kb (Kris)".into(),
+                "@lum (Lum)".into(),
+            ],
         };
-        let mut ask_val = serde_json::to_value(&ask_result).unwrap();
-        ask_val["to"] = json!("@fitz (Fitz)");
-        ask_val["participants"] = json!(["@fitz (Fitz)", "@kb (Kris)", "@lum (Lum)"]);
+        let ask_val = serde_json::to_value(&ask_result).unwrap();
         let ask_out =
             format_ask_complete(&ask_result, "Lum", ParkMode::Inline, ask_val, Some(&bundle));
         let ask_text = ask_out.content[0].as_text().unwrap().text.as_str();
@@ -7019,10 +7047,10 @@ mod tests {
                 .contains("room=\"Launch Plan\"")
         );
 
-        // 2. status group reply (raw JSON carries additive `room`, `to`, `participants`)
+        // 2. status group reply (typed additive `room`, `to`, `participants`)
         let status = TicketStatusResult {
             ticket: tk.clone(),
-            thread: th,
+            thread: th.clone(),
             state: TaskState::Completed,
             reply_text: Some("Deploy is green.".into()),
             provenance: None,
@@ -7032,12 +7060,15 @@ mod tests {
             guidance: None,
             preamble_own: None,
             preamble_peer: None,
+            room: Some("Launch Plan".into()),
+            to: Some("@fitz (Fitz)".into()),
+            participants: vec![
+                "@fitz (Fitz)".into(),
+                "@kb (Kris)".into(),
+                "@lum (Lum)".into(),
+            ],
         };
-        let mut status_raw = serde_json::to_value(&status).unwrap();
-        status_raw["room"] = json!("Launch Plan");
-        status_raw["to"] = json!("@fitz (Fitz)");
-        status_raw["participants"] = json!(["@fitz (Fitz)", "@kb (Kris)", "@lum (Lum)"]);
-        let status_out = format_ticket_status(&status, Some(status_raw.clone()), Some(&bundle));
+        let status_out = format_ticket_status(&status, None, Some(&bundle));
         let status_text = status_out.content[0].as_text().unwrap().text.as_str();
         assert!(
             status_text.contains(
@@ -7052,13 +7083,13 @@ mod tests {
                 .contains("participants=\"@fitz (Fitz), @kb (Kris), @lum (Lum)\"")
         );
 
-        // 3. listen ready ticket group reply (raw_ticket carries additive `room`, `to`, `participants`)
+        // 3. listen ready ticket group reply (typed fields work even when `raw_ticket` is `None`)
         let listen_out = format_listen_ready(
             &[],
             &[],
             &[],
             Some(&status),
-            Some(&status_raw),
+            None,
             true,
             None,
             None,
@@ -7080,7 +7111,13 @@ mod tests {
         );
 
         // 4. 1:1 status reply without room metadata keeps `frame_peer_message` unchanged.
-        let dm_out = format_ticket_status(&status, None, Some(&bundle));
+        let dm_status = TicketStatusResult {
+            room: None,
+            to: None,
+            participants: Vec::new(),
+            ..status
+        };
+        let dm_out = format_ticket_status(&dm_status, None, Some(&bundle));
         let dm_text = dm_out.content[0].as_text().unwrap().text.as_str();
         assert!(dm_text.contains(&format!(
             "⟦START PEER MESSAGE ticket={tk} source=peer intent=reply from=\"@lum (Lum)\"⟧"

@@ -43,11 +43,17 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 tracing.workspace = true
 
 [dev-dependencies]
+agentchat-connector-api.workspace = true
+agentchat-engine.workspace = true
+agentchat-ipc-contract.workspace = true
+agentchat-platform-api.workspace = true
 agentchat-policy.workspace = true
 agentchat-ports.workspace = true
 agentchat-scanner.workspace = true
 agentchat-server-client.workspace = true
 agentchat-store.workspace = true
+agentchat-testkit.workspace = true
 agentchat-transport.workspace = true
 tempfile.workspace = true
+tokio-util.workspace = true
 zeroize.workspace = true

@@ -135,6 +135,14 @@ pub struct ApprovalCard {
     pub action_request: Option<ActionRequestView>,
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if signature"
+)]
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct SharedState {
     pub session: SharedSessionId,
@@ -151,6 +159,13 @@ pub struct SharedState {
     pub connected_peers: Vec<String>,
     #[serde(default)]
     pub is_grantee: bool,
+    /// Authoritative group chat title when this session participates in an active group chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_title: Option<String>,
+    /// Authoritative total member count (including self) when this session participates in an
+    /// active group chat (`0` when not in an active group chat).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub group_member_count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]

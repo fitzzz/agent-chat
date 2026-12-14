@@ -1254,6 +1254,53 @@ impl Engine {
         let members = self.host_room_member_summaries(&hr, None).await;
         (Some(hr.title), members)
     }
+
+    /// Resolves `(room, to, participants)` metadata for a group-chat `Ticket` (`T-21`).
+    ///
+    /// Returns `(None, None, Vec::new())` for ordinary 1:1 tickets.
+    pub(crate) fn room_meta_for_ticket(
+        &self,
+        ticket: &crate::engine::Ticket,
+    ) -> (Option<String>, Option<String>, Vec<String>) {
+        let Some(room_session) = ticket.room.room_session.as_ref() else {
+            return (None, None, Vec::new());
+        };
+        let (room_title, roster) = {
+            let st = self.state();
+            if let Some(hr) = st.host_rooms.get(room_session) {
+                let hr_clone = hr.clone();
+                drop(st);
+                (
+                    Some(hr_clone.title.clone()),
+                    self.host_room_roster_members(&hr_clone),
+                )
+            } else if let Some(gr) = Self::guest_room_key_for_grant(&st, &ticket.grant)
+                .and_then(|k| st.guest_rooms.get(&k))
+                .or_else(|| {
+                    st.guest_rooms
+                        .values()
+                        .find(|g| &g.host_session == room_session)
+                })
+            {
+                (Some(gr.title.clone()), gr.members.clone())
+            } else {
+                (None, Vec::new())
+            }
+        };
+        let Some(room_title) = room_title else {
+            return (None, None, Vec::new());
+        };
+        let participants = roster_participant_labels(&roster);
+        let to = if ticket.reply_text.is_some() {
+            let own = self.own_room_author("");
+            Some(format_member_label(&own.handle, &own.display_name))
+        } else if ticket.room.reply_optional {
+            Some("everyone".to_string())
+        } else {
+            ticket.room.room_author_label.clone()
+        };
+        (Some(room_title), to, participants)
+    }
 }
 
 /// Unique identity key for a `RoomMember`, preferring `session` when present (`T-06`).

@@ -767,7 +767,20 @@ fn session_models(view: &TrayView) -> Vec<SessionModel> {
                 .map(|p| clean_text(p, 80))
                 .filter(|p| !p.is_empty())
                 .collect();
-            let peers = if peers.is_empty() {
+            let peers = if shared.group_title.is_some() || shared.group_member_count >= 2 {
+                let count = usize::try_from(shared.group_member_count).unwrap_or(0);
+                if peers.is_empty() {
+                    if count >= 2 {
+                        format!("Group ({count})")
+                    } else {
+                        copy::SESSION_WAITING_FOR_PEER.to_string()
+                    }
+                } else if count >= 2 {
+                    format!("Group ({count}) · {}", peers.join(", "))
+                } else {
+                    format!("Group · {}", peers.join(", "))
+                }
+            } else if peers.is_empty() {
                 if shared.active_grants == 0 {
                     copy::SESSION_WAITING_FOR_PEER.to_string()
                 } else if shared.active_grants == 1 {
@@ -1016,6 +1029,8 @@ mod tests {
                         effective_action_policy: ActionPolicy::AskBeforeActions,
                         connected_peers: vec!["Fitz · office-pc".into()],
                         is_grantee: false,
+                        group_title: None,
+                        group_member_count: 0,
                     }),
                     wakes_by_itself: true,
                 },
@@ -1032,6 +1047,8 @@ mod tests {
                         effective_action_policy: ActionPolicy::AllowOwnComputers,
                         connected_peers: Vec::new(),
                         is_grantee: true,
+                        group_title: None,
+                        group_member_count: 0,
                     }),
                     wakes_by_itself: false,
                 },

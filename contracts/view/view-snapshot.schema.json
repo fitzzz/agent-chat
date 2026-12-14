@@ -530,6 +530,19 @@
           "$ref": "#/$defs/ActionPolicy",
           "default": "ask_before_actions"
         },
+        "group_member_count": {
+          "description": "Authoritative total member count (including self) when this session participates in an\nactive group chat (`0` when not in an active group chat).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "group_title": {
+          "description": "Authoritative group chat title when this session participates in an active group chat.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "is_grantee": {
           "default": false,
           "type": "boolean"
