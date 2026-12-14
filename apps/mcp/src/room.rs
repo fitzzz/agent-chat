@@ -77,6 +77,7 @@ impl RoomInboxMeta {
         };
         let room = obj
             .get("room")
+            .or_else(|| obj.get("room_title"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -117,22 +118,33 @@ pub fn format_member_label(member: &GroupMemberSummary) -> String {
     SafeLabel::new(&raw).as_str().to_string()
 }
 
-/// Sanitizes every participant label independently via Ring-0 `SafeLabel` (capped at 8 entries)
-/// so multi-member rosters never truncate off later owners and zero untrusted bytes can forge
-/// frame banner attributes or sentinels.
+/// Sanitizes every participant label independently via Ring-0 `SafeLabel` (capped at 8 entries
+/// with a `+{extra} more` overflow indicator when more than 8 participants are present) so
+/// multi-member rosters never truncate silently and zero untrusted bytes can forge frame banner
+/// attributes or sentinels.
 #[must_use]
 pub fn sanitize_room_participants(participants: &[String]) -> Vec<String> {
-    participants
+    let clean: Vec<String> = participants
         .iter()
         .map(|p| p.trim())
         .filter(|p| !p.is_empty())
-        .take(MAX_ROOM_FRAME_PARTICIPANTS)
         .map(|p| SafeLabel::new(p).as_str().to_string())
-        .collect()
+        .collect();
+    if clean.len() <= MAX_ROOM_FRAME_PARTICIPANTS {
+        return clean;
+    }
+    let extra = clean.len() - MAX_ROOM_FRAME_PARTICIPANTS;
+    let mut visible: Vec<String> = clean
+        .into_iter()
+        .take(MAX_ROOM_FRAME_PARTICIPANTS)
+        .collect();
+    visible.push(format!("+{extra} more"));
+    visible
 }
 
 /// Sanitizes the group-chat `to=` header value (single recipient, `"everyone"`, or a comma-separated
-/// subset of recipients), independently passing each recipient through `SafeLabel`.
+/// subset of recipients), independently passing each recipient through `SafeLabel` and appending
+/// `+{extra} more` if more than 8 recipients are listed.
 #[must_use]
 pub fn sanitize_room_to(to: Option<&str>) -> String {
     let Some(raw) = to.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -142,14 +154,21 @@ pub fn sanitize_room_to(to: Option<&str>) -> String {
         .split(',')
         .map(str::trim)
         .filter(|p| !p.is_empty())
-        .take(MAX_ROOM_FRAME_PARTICIPANTS)
         .map(|p| SafeLabel::new(p).as_str().to_string())
         .collect();
     if parts.is_empty() {
-        "everyone".to_string()
-    } else {
-        parts.join(", ")
+        return "everyone".to_string();
     }
+    if parts.len() <= MAX_ROOM_FRAME_PARTICIPANTS {
+        return parts.join(", ");
+    }
+    let extra = parts.len() - MAX_ROOM_FRAME_PARTICIPANTS;
+    let mut visible: Vec<String> = parts
+        .into_iter()
+        .take(MAX_ROOM_FRAME_PARTICIPANTS)
+        .collect();
+    visible.push(format!("+{extra} more"));
+    visible.join(", ")
 }
 
 /// Canonical single-pass Ring-0 frame for group-chat peer messages (ICR GROUP-CHAT-001).
@@ -335,5 +354,31 @@ mod tests {
         }))
         .unwrap();
         assert!(share_res.group_capable);
+    }
+
+    #[test]
+    fn sanitize_room_helpers_emit_overflow_indicator_and_extract_room_title() {
+        let ten: Vec<String> = (1..=10).map(|i| format!("@u{i} (User {i})")).collect();
+        let clean = sanitize_room_participants(&ten);
+        assert_eq!(clean.len(), 9);
+        assert_eq!(clean[7], "@u8 (User 8)");
+        assert_eq!(clean[8], "+2 more");
+
+        let to_ten = ten.join(", ");
+        let clean_to = sanitize_room_to(Some(&to_ten));
+        assert!(
+            clean_to.ends_with("@u8 (User 8), +2 more"),
+            "to: {clean_to}"
+        );
+        assert!(!clean_to.contains("@u9"));
+
+        let from_room_title = RoomInboxMeta::extract_from_value(&json!({
+            "room_title": "Launch Plan",
+            "to": "@kb (Kris)",
+            "participants": ["@fitz (Fitz)", "@kb (Kris)"]
+        }));
+        assert_eq!(from_room_title.room.as_deref(), Some("Launch Plan"));
+        assert_eq!(from_room_title.to.as_deref(), Some("@kb (Kris)"));
+        assert_eq!(from_room_title.participants.len(), 2);
     }
 }

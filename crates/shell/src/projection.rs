@@ -133,37 +133,11 @@ pub fn full(view: &TrayView) -> (TrayModel, BTreeMap<String, MenuTarget>) {
     full_with_gen(view, 0)
 }
 
-/// Formats a concise group-chat subtitle (`"Group · Kris, Lum"` or `"Group · A, B, C, +2"`)
-/// from `SharedState::connected_peers` when 2 or more peers are connected (ICR GROUP-CHAT-001).
-#[must_use]
-pub fn format_group_subtitle(connected_peers: &[String]) -> Option<String> {
-    if connected_peers.len() < 2 {
-        return None;
-    }
-    let names: Vec<&str> = connected_peers
-        .iter()
-        .map(|entry| {
-            entry
-                .split(" · ")
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(entry.as_str())
-        })
-        .collect();
-    let visible = names.len().min(3);
-    let mut summary = names[..visible].join(", ");
-    if names.len() > 3 {
-        let extra = names.len() - 3;
-        summary.push_str(&format!(", +{extra}"));
-    }
-    Some(format!("Group · {summary}"))
-}
-
-fn session_submenu_label(title: &str, connected_peers: &[String]) -> String {
-    match format_group_subtitle(connected_peers) {
-        Some(subtitle) => format!("{title} ({subtitle})"),
-        None => title.to_string(),
+fn session_submenu_label(title: &str, group_summary: Option<&str>) -> String {
+    let clean_title = copy::humane_label(title, copy::UNTITLED_SESSION);
+    match group_summary {
+        Some(subtitle) => format!("{clean_title} ({subtitle})"),
+        None => clean_title,
     }
 }
 
@@ -250,8 +224,11 @@ pub fn full_with_gen(
         let mut sessions = Vec::new();
         for (row, state) in &shared {
             let mut sub = Vec::new();
-            if let Some(subtitle) = format_group_subtitle(&state.connected_peers) {
-                sub.push(TrayMenuItem::Header { label: subtitle });
+            let group_summary = copy::format_group_summary(&state.connected_peers, None, false);
+            if let Some(subtitle) = group_summary.as_deref() {
+                sub.push(TrayMenuItem::Header {
+                    label: subtitle.to_string(),
+                });
                 sub.push(TrayMenuItem::Separator);
             }
             for (m, mode) in copy::ANSWERING_MODES.iter().enumerate() {
@@ -284,7 +261,7 @@ pub fn full_with_gen(
                 enabled: true,
             });
             sessions.push(TrayMenuItem::Submenu {
-                label: session_submenu_label(&row.title, &state.connected_peers),
+                label: session_submenu_label(&row.title, group_summary.as_deref()),
                 items: sub,
             });
         }
@@ -452,21 +429,32 @@ mod tests {
         use agentchat_protocol::{ActionPolicy, AnsweringMode, SharedSessionId};
         use agentchat_viewmodel::{SessionRow, SharedState};
 
-        assert_eq!(format_group_subtitle(&[]), None);
-        assert_eq!(format_group_subtitle(&["Kris · kris-laptop".into()]), None);
+        assert_eq!(copy::format_group_summary(&[], None, false), None);
         assert_eq!(
-            format_group_subtitle(&["Kris · kris-laptop".into(), "Lum · lum-xps".into()])
-                .as_deref(),
+            copy::format_group_summary(&["Kris · kris-laptop".into()], None, false),
+            None
+        );
+        assert_eq!(
+            copy::format_group_summary(
+                &["Kris · kris-laptop".into(), "Lum · lum-xps".into()],
+                None,
+                false
+            )
+            .as_deref(),
             Some("Group · Kris, Lum")
         );
         assert_eq!(
-            format_group_subtitle(&[
-                "Kris · kris-laptop".into(),
-                "Lum · lum-xps".into(),
-                "Sam · sam-mac".into(),
-                "Pat · pat-box".into(),
-                "Alex · alex-pc".into(),
-            ])
+            copy::format_group_summary(
+                &[
+                    "Kris · kris-laptop".into(),
+                    "Lum · lum-xps".into(),
+                    "Sam · sam-mac".into(),
+                    "Pat · pat-box".into(),
+                    "Alex · alex-pc".into(),
+                ],
+                None,
+                false
+            )
             .as_deref(),
             Some("Group · Kris, Lum, Sam, +2")
         );
@@ -569,5 +557,55 @@ mod tests {
         for lbl in sub_labels {
             assert!(!lbl.contains('\u{2014}'));
         }
+    }
+
+    #[test]
+    fn tray_group_projection_sanitizes_peer_escapes_and_collapses_duplicate_peer_names() {
+        use agentchat_protocol::{ActionPolicy, AnsweringMode, SharedSessionId};
+        use agentchat_viewmodel::{SessionRow, SharedState};
+
+        let mut v = view(false, Tone::Active);
+        v.sessions = vec![SessionRow {
+            key: "s-dirty".into(),
+            title: "Plan\x1b[31m".into(),
+            runs_in: "Claude Code".into(),
+            shared: Some(SharedState {
+                session: SharedSessionId::from_timestamp_and_random(9, [9; 10]),
+                mode: AnsweringMode::AskMeFirst,
+                share_url: None,
+                active_grants: 3,
+                action_policy: None,
+                effective_action_policy: ActionPolicy::default(),
+                connected_peers: vec![
+                    "Kris\x1b[31m · kris-laptop".into(),
+                    "Kris · kris-desktop".into(),
+                    "\x1b]52;c;ZXZpbA==\x07Lum · lum-xps".into(),
+                ],
+                is_grantee: false,
+            }),
+            wakes_by_itself: true,
+        }];
+        let (model, _) = full(&v);
+        let shared_sub = model
+            .items
+            .iter()
+            .find_map(|item| match item {
+                TrayMenuItem::Submenu { label, items } if label == copy::MENU_SHARED_SESSIONS => {
+                    Some(items)
+                }
+                _ => None,
+            })
+            .expect("shared sessions submenu");
+        let TrayMenuItem::Submenu { label, items } = &shared_sub[0] else {
+            panic!("expected session submenu");
+        };
+        assert_eq!(label, "Plan (Group · Kris, Lum)");
+        assert!(!label.contains('\x1b'));
+        assert!(!label.contains("31m"));
+        assert!(!label.contains("ZXZpbA"));
+        assert!(matches!(
+            &items[0],
+            TrayMenuItem::Header { label } if label == "Group · Kris, Lum"
+        ));
     }
 }

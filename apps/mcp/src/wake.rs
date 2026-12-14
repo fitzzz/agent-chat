@@ -55,6 +55,9 @@ impl std::fmt::Debug for ProgressKeepalive {
 /// `mcp.ack` runs on the same connection that holds the inbox lease.
 pub struct WaitOutcome {
     pub result: WaitResult,
+    /// Raw JSON `"ticket"` object returned alongside `WaitResult::Ready` so additive group
+    /// reply metadata (`room`/`room_title`, `to`, `participants`) survives typed decoding.
+    pub raw_ticket: Option<serde_json::Value>,
     conn: Option<DedicatedConnection>,
 }
 
@@ -262,7 +265,7 @@ impl WakeClient {
         cancel: &CancellationToken,
         progress: Option<&ProgressKeepalive>,
         progress_interval_s: u32,
-    ) -> Result<WaitResult, WaitLoopError> {
+    ) -> Result<(WaitResult, Option<serde_json::Value>), WaitLoopError> {
         let wait_fut = conn.call("mcp.wait", params);
         tokio::pin!(wait_fut);
 
@@ -281,9 +284,10 @@ impl WakeClient {
                     }
                     res = &mut wait_fut => {
                         let val = res.map_err(WaitLoopError::Daemon)?;
+                        let raw_ticket = val.get("ticket").filter(|v| !v.is_null()).cloned();
                         let parsed = parse_wait_result(val)
                             .map_err(|e| WaitLoopError::Daemon(DaemonError::Protocol(e.to_string())))?;
-                        return Ok(parsed);
+                        return Ok((parsed, raw_ticket));
                     }
                     _ = ticker.tick() => {
                         count = count.saturating_add(1);
@@ -305,8 +309,10 @@ impl WakeClient {
             () = cancel.cancelled() => Err(WaitLoopError::Cancelled),
             res = &mut wait_fut => {
                 let val = res.map_err(WaitLoopError::Daemon)?;
-                parse_wait_result(val)
-                    .map_err(|e| WaitLoopError::Daemon(DaemonError::Protocol(e.to_string())))
+                let raw_ticket = val.get("ticket").filter(|v| !v.is_null()).cloned();
+                let parsed = parse_wait_result(val)
+                    .map_err(|e| WaitLoopError::Daemon(DaemonError::Protocol(e.to_string())))?;
+                Ok((parsed, raw_ticket))
             }
         }
     }
@@ -338,6 +344,7 @@ impl WakeClient {
             if remaining.is_zero() {
                 return Ok(WaitOutcome {
                     result: WaitResult::Timeout,
+                    raw_ticket: None,
                     conn: None,
                 });
             }
@@ -384,6 +391,7 @@ impl WakeClient {
                             if tokio::time::Instant::now() >= deadline {
                                 return Ok(WaitOutcome {
                                     result: WaitResult::Timeout,
+                                    raw_ticket: None,
                                     conn: None,
                                 });
                             }
@@ -411,6 +419,7 @@ impl WakeClient {
                         SleepBackoffOutcome::DeadlineElapsed => {
                             return Ok(WaitOutcome {
                                 result: WaitResult::Timeout,
+                                raw_ticket: None,
                                 conn: None,
                             });
                         }
@@ -441,6 +450,7 @@ impl WakeClient {
             if remaining.is_zero() {
                 return Ok(WaitOutcome {
                     result: WaitResult::Timeout,
+                    raw_ticket: None,
                     conn: None,
                 });
             }
@@ -455,7 +465,7 @@ impl WakeClient {
             let wait_res = tokio::select! {
                 biased;
                 () = cancel.cancelled() => Err(WaitLoopError::Cancelled),
-                () = tokio::time::sleep_until(deadline) => Ok(WaitResult::Timeout),
+                () = tokio::time::sleep_until(deadline) => Ok((WaitResult::Timeout, None)),
                 res = Self::wait_once(
                     &mut conn,
                     &attempt_params,
@@ -466,15 +476,17 @@ impl WakeClient {
             };
 
             match wait_res {
-                Ok(WaitResult::Timeout) => {
+                Ok((WaitResult::Timeout, _)) => {
                     return Ok(WaitOutcome {
                         result: WaitResult::Timeout,
+                        raw_ticket: None,
                         conn: None,
                     });
                 }
-                Ok(result) => {
+                Ok((result, raw_ticket)) => {
                     return Ok(WaitOutcome {
                         result,
+                        raw_ticket,
                         conn: Some(conn),
                     });
                 }
@@ -496,6 +508,7 @@ impl WakeClient {
                         SleepBackoffOutcome::DeadlineElapsed => {
                             return Ok(WaitOutcome {
                                 result: WaitResult::Timeout,
+                                raw_ticket: None,
                                 conn: None,
                             });
                         }
@@ -519,6 +532,7 @@ impl WakeClient {
                         SleepBackoffOutcome::DeadlineElapsed => {
                             return Ok(WaitOutcome {
                                 result: WaitResult::Timeout,
+                                raw_ticket: None,
                                 conn: None,
                             });
                         }
@@ -592,9 +606,12 @@ pub fn spawn_channel_pump(
             let res =
                 WakeClient::wait_once(c, &params, &cancel, None, wake.progress_interval_s).await;
             match res {
-                Ok(WaitResult::Ready {
-                    delivery, notices, ..
-                }) => {
+                Ok((
+                    WaitResult::Ready {
+                        delivery, notices, ..
+                    },
+                    _,
+                )) => {
                     let mut send_ok = true;
                     for notice in notices {
                         let notif =
@@ -625,8 +642,8 @@ pub fn spawn_channel_pump(
                         conn = None;
                     }
                 }
-                Ok(WaitResult::Timeout) => {}
-                Ok(WaitResult::Idle | WaitResult::Busy { .. } | WaitResult::Superseded) => {
+                Ok((WaitResult::Timeout, _)) => {}
+                Ok((WaitResult::Idle | WaitResult::Busy { .. } | WaitResult::Superseded, _)) => {
                     let notified = activity_notify.notified();
                     tokio::select! {
                         biased;
