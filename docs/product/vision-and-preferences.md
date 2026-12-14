@@ -77,6 +77,9 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
 35. **Group Chat & Multi-Agent Threads With Owner-Name Awareness (Stated by Fitz, 2026-12-14):**
     - Verbatim: *"how we can support more than 2 agents connecting to a chat... i want to have a thread between me, Kris and Lum to plan out the automation of our business and right now only 2 of us can connect. have them think through teh technical implementation as well as the UX (keeping it super simple like we have now)..."*
     - Verbatim follow-up: *"and also the agents should know each owner's name connected (e.g. message Lum, or message Kris/kb, or message the other agents via agent-chat) for the multiple agents in 1 session."*
+36. **Zero Breaking Changes Ever — Graceful Degradation, Easy Upgrades & Auto-Deploy Non-Breaking Releases (Stated by Fitz, 2026-12-14):**
+    - Verbatim: *"stop asking me to deploy changes unless theyre breaking (AND WE SHOULD NEVER HAVE BREAKING CHANGES, EVER. MAKE THAT A REPO RULE). GRACEFUL DEGRADING + easy upgrading so the user knows"*
+    - Standing rule: never ship breaking wire, IPC, server, or storage changes; always degrade gracefully for older binaries/clients and surface calm, easy upgrade notices so users know when upgrading unlocks new features; deploy verified non-breaking releases (server + R2) directly without asking Fitz, escalating only if a change would ever be breaking (`H-011`).
 
 ## Agent / Reviewer / Console Operational Decisions
 

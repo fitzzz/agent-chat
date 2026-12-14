@@ -100,6 +100,8 @@ Capability negotiation (`HelloParams.client_build.capabilities`) is authoritativ
 
 ## 6. Release Process & Pre-Publish Rehearsal Checklist
 
+**Standing Deploy Authority & Zero-Breaking-Changes Rule (Stated by Fitz, 2026-12-14):** Never ship breaking changes — every protocol, IPC, server, and storage evolution MUST be additive, degrade gracefully across older binaries/clients, and show calm, easy upgrade guidance so users know when an upgrade unlocks newer behavior. Verified non-breaking releases deploy directly (push `main` for server auto-deploy + publish immutable R2 release in strict `U12` order) without asking Fitz for deploy permission; escalate to Fitz ONLY if a change would ever be breaking (`H-011`).
+
 Every release MUST complete these steps in exact order:
 
 1. **Version Bump:** Increment `apps/installer/version.txt` by `+0.001` (strict single-line `^0\.[0-9]{3}$`, e.g., `0.120` -> `0.121`, no leading `v`). Confirm all 5 binaries build with identical `<binary> <version>` output from `--version` (`U1`).
