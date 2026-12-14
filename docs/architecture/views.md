@@ -100,7 +100,7 @@ resolves clicks to `PanelEvent`s; `panel::copy` holds the chrome copy. Models ca
 resolves the token for its choice from the latest card at click time, so snapshot churn never rebuilds
 an open surface or drops a half-typed reply.
 
-- **`TrayPopoverWindow`** (360 px, `Layer::Overlay`, anchored `Top`+`Right`, margins 6/12,
+- **`TrayPopoverWindow`** (400 px, `Layer::Overlay`, anchored `Top`+`Right`, margins 6/12,
   `KeyboardMode::OnDemand`; clicking the tray icon, the header close button, or pressing Escape
   closes it and emits `PopoverClosed`, without blocking clicks on the rest of the desktop or
   dismissing on `follow_mouse` hover):
@@ -120,12 +120,16 @@ an open surface or drops a half-typed reply.
   5. Quick connect: `Paste a share link…` + `Connect` (enabled only for http(s) links without
      whitespace, at most 2,048 characters) → `ConnectShareUrl`.
   6. Footer: `Open Web Portal` (`OpenWeb("/")`) and a subtle `Quit`.
-- **`FloatingDecisionWindow`** (380 px, same anchoring, `KeyboardMode::None`): appears only for
+- **`FloatingDecisionWindow`** (480 px, same anchoring, `KeyboardMode::None`): appears only for
   requests that need the owner, never steals focus, and is hidden while the popover is open (the
   popover lists the same requests). Up to three cards stack; more show `N more in the panel`. A card
-  shows sender and device, session, one plain-English sentence (`Fitz's agent on office-pc wants
-  to edit`) with the target path or command in a light framed box, the summary or message excerpt,
-  risk chips as text, and, while a live hook waits, a 25 s countdown (`Your agent is waiting · 18s`,
+  shows sender and device on line 1 (with `Later` right-aligned), full session name on line 2, one
+  plain-English sentence (`Fitz's agent on office-pc wants to edit`) with any target path or
+  command in a light framed box, the full untruncated message inside a scrollable formatted container
+  (Pango-escaped paragraphs, headings, bullet/numbered lists, bold, and inline code chips; up to
+  340 px tall floating / 240 px inline), plain-English risk chips (raw policy tags such as
+  `requires_owner` or `destructive_git` are translated and deduplicated), and, while a live hook
+  waits, a 25 s countdown (`Your agent is waiting · 18s`,
   `Limits::inbox_wait_max_s`). Buttons: primary (`Allow` or the presenter's primary), one secondary
   (`Allow once`), `Reply`, and right-aligned `.decline-right` `Decline`. A click shows the in-place
   confirmation (`Allowed · continuing`, `Declined`, `Reply sent`) and the card leaves after 1.2 s.

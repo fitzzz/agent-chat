@@ -67,7 +67,7 @@ window.agentchat-panel {
   margin: 0;
   border: none;
   border-radius: 12px;
-  padding: 14px 16px;
+  padding: 16px 18px;
 }
 
 .decision-stack .card + .card {
@@ -82,15 +82,37 @@ window.agentchat-panel {
   color: #555555;
 }
 
-.card-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: #111111;
+.card-session {
+  font-size: 11px;
+  font-weight: 500;
+  color: #555555;
+  margin-top: -2px;
 }
 
-.card-detail {
-  font-size: 12px;
+.card-title {
+  font-size: 14px;
+  font-weight: 600;
   color: #111111;
+  margin-top: 2px;
+}
+
+.card-body-scroll {
+  background-color: #F7F7F7;
+  border: 1px solid #E5E5E5;
+  border-radius: 8px;
+  margin-top: 4px;
+}
+
+.card-detail,
+.card-draft {
+  font-size: 13px;
+  line-height: 1.45;
+  color: #111111;
+  padding: 10px 12px;
+}
+
+.card-draft {
+  color: #555555;
 }
 
 .card-preview {
@@ -105,7 +127,9 @@ window.agentchat-panel {
 
 .card-caution {
   font-size: 11px;
+  font-weight: 500;
   color: #555555;
+  margin-top: 2px;
 }
 
 .card-done {
@@ -183,7 +207,13 @@ button.link {
   background: transparent;
   border: none;
   color: #555555;
-  padding: 4px 6px;
+  padding: 3px 6px;
+  text-decoration: none;
+}
+
+button.link:hover {
+  color: #111111;
+  background: #F7F7F7;
 }
 
 button.panel-close {

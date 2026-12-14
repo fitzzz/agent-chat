@@ -1,4 +1,4 @@
-//! `FloatingDecisionWindow`: the 380 px card that appears top-right only when a request genuinely
+//! `FloatingDecisionWindow`: the 480 px card that appears top-right only when a request genuinely
 //! needs the owner (`Layer::Overlay`).
 //!
 //! Zero focus stealing: the surface uses `KeyboardMode::None`, so typing in a terminal or editor

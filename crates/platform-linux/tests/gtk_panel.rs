@@ -374,7 +374,8 @@ fn broadway_panel_surfaces() {
     let decision = surface(true);
     let shown = texts(&decision);
     for expected in [
-        "Fitz · office-pc · agent-chat",
+        "Fitz · office-pc",
+        "agent-chat",
         "Fitz's agent on office-pc wants to edit",
         "src/auth.rs",
         "Edit a file in your shared session",

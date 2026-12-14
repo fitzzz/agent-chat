@@ -24,7 +24,7 @@ use agentchat_viewmodel::{
 
 use crate::copy::{
     UNKNOWN_HOST, UNKNOWN_TEAMMATE, UNTITLED_SESSION, active_turn_text, card_text,
-    connection_phrase, derived_risk_chips, humane_label, plural,
+    connection_phrase, derived_risk_chips, humane_label, humanize_risk_chip, plural,
 };
 use crate::tokens::{TokenMint, TokenTable};
 
@@ -328,6 +328,7 @@ impl Presenter {
                 out.risk_chips = merge_chips(
                     &card.risk_chips,
                     derived_risk_chips(card.why_held, card.intent, card.from_verified),
+                    card.intent,
                 );
                 out.choices = card_choices(card)
                     .into_iter()
@@ -602,10 +603,12 @@ fn card_choices(card: &ApprovalCard) -> Vec<(&'static str, ActionStyle, Binding)
     choices
 }
 
-fn merge_chips(engine: &[RiskChip], derived: Vec<RiskChip>) -> Vec<RiskChip> {
+fn merge_chips(engine: &[RiskChip], derived: Vec<RiskChip>, intent: Intent) -> Vec<RiskChip> {
     let mut out: Vec<RiskChip> = Vec::new();
     for chip in engine.iter().cloned().chain(derived) {
-        let label = humane_label(&chip.label, "Needs a careful look");
+        let Some(label) = humanize_risk_chip(&chip.label, intent) else {
+            continue;
+        };
         if let Some(existing) = out.iter_mut().find(|c| c.label == label) {
             existing.severe |= chip.severe;
         } else {

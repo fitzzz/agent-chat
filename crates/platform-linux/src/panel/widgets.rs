@@ -7,7 +7,8 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell as _};
 
 use super::copy;
 use super::model::{
-    ButtonKind, CardButton, CardModel, Countdown, FocusMode, MARGIN_RIGHT, MARGIN_TOP,
+    self, ButtonKind, CARD_BODY_MAX_HEIGHT_FLOATING, CARD_BODY_MAX_HEIGHT_INLINE, CardButton,
+    CardModel, Countdown, FocusMode, MARGIN_RIGHT, MARGIN_TOP,
 };
 use super::ui::{self, Surface};
 
@@ -69,6 +70,32 @@ pub fn label(text: &str, class: &str) -> gtk4::Label {
     l
 }
 
+/// Builds a scrollable, formatted message body box that expands naturally for short text and
+/// scrolls smoothly without truncating long multi-point requests.
+pub fn scrollable_body(raw_text: &str, text_class: &str, surface: Surface) -> gtk4::ScrolledWindow {
+    let l = gtk4::Label::new(None);
+    l.set_markup(&model::format_pango_markup(raw_text));
+    l.set_xalign(0.0);
+    l.set_yalign(0.0);
+    l.set_halign(Align::Fill);
+    l.set_valign(Align::Start);
+    l.set_wrap(true);
+    l.set_wrap_mode(pango::WrapMode::WordChar);
+    l.set_selectable(false);
+    l.add_css_class(text_class);
+
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    scroll.set_propagate_natural_height(true);
+    scroll.set_max_content_height(match surface {
+        Surface::Floating => CARD_BODY_MAX_HEIGHT_FLOATING,
+        Surface::Popover => CARD_BODY_MAX_HEIGHT_INLINE,
+    });
+    scroll.add_css_class("card-body-scroll");
+    scroll.set_child(Some(&l));
+    scroll
+}
+
 pub fn single_line(text: &str, class: &str) -> gtk4::Label {
     let l = gtk4::Label::new(Some(text));
     l.set_xalign(0.0);
@@ -113,12 +140,7 @@ pub fn card(
     root.add_css_class("card");
 
     let top = gtk4::Box::new(Orientation::Horizontal, 8);
-    let who = if model.session_title.is_empty() {
-        model.sender.clone()
-    } else {
-        format!("{} · {}", model.sender, model.session_title)
-    };
-    top.append(&single_line(&who, "card-sender"));
+    top.append(&single_line(&model.sender, "card-sender"));
     if state.show_later && state.completed.is_none() {
         let later = button(copy::LATER, ButtonKind::Subtle);
         later.add_css_class("link");
@@ -127,6 +149,9 @@ pub fn card(
         top.append(&later);
     }
     root.append(&top);
+    if !model.session_title.is_empty() {
+        root.append(&label(&model.session_title, "card-session"));
+    }
     root.append(&label(&model.title, "card-title"));
     if let Some(preview) = &model.preview {
         let framed = label(preview, "card-preview");
@@ -134,10 +159,10 @@ pub fn card(
         root.append(&framed);
     }
     if let Some(detail) = &model.detail {
-        root.append(&label(detail, "card-detail"));
+        root.append(&scrollable_body(detail, "card-detail", surface));
     }
     if let Some(draft) = &model.draft {
-        root.append(&label(draft, "card-preview"));
+        root.append(&scrollable_body(draft, "card-draft", surface));
     }
     if let Some(cautions) = &model.cautions {
         root.append(&label(cautions, "card-caution"));

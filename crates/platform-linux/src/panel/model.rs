@@ -19,9 +19,13 @@ use agentchat_viewmodel::{ActionStyle, ApprovalCard, ConnectionState, Tone, Tray
 use super::copy;
 
 /// Popover width in logical pixels.
-pub const POPOVER_WIDTH: i32 = 360;
+pub const POPOVER_WIDTH: i32 = 400;
 /// Floating decision card width in logical pixels.
-pub const DECISION_WIDTH: i32 = 380;
+pub const DECISION_WIDTH: i32 = 480;
+/// Maximum scrollable height of a request body in the floating decision card (logical px).
+pub const CARD_BODY_MAX_HEIGHT_FLOATING: i32 = 340;
+/// Maximum scrollable height of a request body inline inside the popover (logical px).
+pub const CARD_BODY_MAX_HEIGHT_INLINE: i32 = 240;
 /// Distance below the top bar's reserved zone (surface adds 6 px shadow margin).
 pub const MARGIN_TOP: i32 = 6;
 /// Distance from the right screen edge.
@@ -144,6 +148,287 @@ pub fn clean_text(raw: &str, max_chars: usize) -> String {
     cut
 }
 
+/// Strips control characters (preserving line breaks for scrollable card bodies), normalizes
+/// line endings, collapses excess blank lines, and breaks inline sequential numbered lists
+/// (`1. ... 2. ...`) onto separate lines so multi-part requests stay scannable without
+/// truncating any content.
+#[must_use]
+pub fn clean_multiline(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+    let mut blank_run = 0usize;
+    for raw_line in normalized.split('\n') {
+        let mut line = String::new();
+        let mut leading = true;
+        let mut leading_spaces = 0usize;
+        let mut last_space = false;
+        for ch in raw_line.chars() {
+            if ch == '\t' {
+                if leading {
+                    let add = (4usize.saturating_sub(leading_spaces)).min(2);
+                    for _ in 0..add {
+                        line.push(' ');
+                    }
+                    leading_spaces += add;
+                } else if !last_space {
+                    line.push(' ');
+                    last_space = true;
+                }
+                continue;
+            }
+            if ch.is_control() {
+                continue;
+            }
+            if ch.is_whitespace() {
+                if leading {
+                    if leading_spaces < 4 {
+                        line.push(' ');
+                        leading_spaces += 1;
+                    }
+                } else if !last_space {
+                    line.push(' ');
+                    last_space = true;
+                }
+            } else {
+                leading = false;
+                last_space = false;
+                line.push(ch);
+            }
+        }
+        let trimmed_end = line.trim_end();
+        if trimmed_end.is_empty() {
+            if !lines.is_empty() && blank_run == 0 {
+                lines.push(String::new());
+                blank_run = 1;
+            }
+        } else {
+            blank_run = 0;
+            lines.push(trimmed_end.to_string());
+        }
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    let joined = lines.join("\n");
+    if !joined.contains('\n') {
+        break_inline_numbered_list(&joined)
+    } else {
+        joined
+    }
+}
+
+/// If a single-line message contains an inline sequential numbered list (`... 1. ... 2. ...`),
+/// inserts clean line breaks before each sequential item so the human can scan each item easily.
+fn break_inline_numbered_list(text: &str) -> String {
+    // Only engage when both "1. " and "2. " appear cleanly after sentence punctuation.
+    let mut positions: Vec<(usize, u32)> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut expected: u32 = 1;
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_start = i == 0;
+        let after_boundary = i >= 2
+            && bytes[i - 1] == b' '
+            && matches!(bytes[i - 2], b':' | b'.' | b'!' | b'?' | b';' | b')');
+        if (at_start || after_boundary) && bytes[i].is_ascii_digit() {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j + 1 < bytes.len()
+                && bytes[j] == b'.'
+                && bytes[j + 1] == b' '
+                && let Ok(num) = text[i..j].parse::<u32>()
+                && num == expected
+            {
+                positions.push((i, num));
+                expected += 1;
+                i = j + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if positions.len() < 2 {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + positions.len() * 2);
+    let mut cursor = 0;
+    for (idx, (pos, _)) in positions.iter().enumerate() {
+        let seg = text[cursor..*pos].trim_end();
+        if !seg.is_empty() {
+            out.push_str(seg);
+            if idx == 0 {
+                out.push_str("\n\n");
+            } else {
+                out.push('\n');
+            }
+        } else if idx > 0 {
+            out.push('\n');
+        }
+        cursor = *pos;
+    }
+    out.push_str(text[cursor..].trim_end());
+    out
+}
+
+fn escape_pango(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Formats inline `` `code` `` and `**bold**` spans into injection-safe Pango markup.
+/// Every untrusted character is XML-escaped; unclosed markers fall back to literal escaped text.
+fn format_inline_pango(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut rest = line;
+    while !rest.is_empty() {
+        let next_code = rest.find('`');
+        let next_bold = rest.find("**");
+        let pick = match (next_code, next_bold) {
+            (Some(c), Some(b)) if c <= b => Some((c, true)),
+            (Some(_), Some(b)) => Some((b, false)),
+            (Some(c), None) => Some((c, true)),
+            (None, Some(b)) => Some((b, false)),
+            (None, None) => None,
+        };
+        let Some((pos, is_code)) = pick else {
+            out.push_str(&escape_pango(rest));
+            break;
+        };
+        out.push_str(&escape_pango(&rest[..pos]));
+        rest = &rest[pos..];
+        if is_code {
+            let after = &rest[1..];
+            if let Some(end) = after.find('`')
+                && end > 0
+            {
+                out.push_str("<tt><span background=\"#ECECEC\" foreground=\"#111111\"> ");
+                out.push_str(&escape_pango(&after[..end]));
+                out.push_str(" </span></tt>");
+                rest = &after[end + 1..];
+            } else {
+                out.push('`');
+                rest = after;
+            }
+        } else {
+            let after = &rest[2..];
+            if let Some(end) = after.find("**")
+                && end > 0
+            {
+                out.push_str("<b>");
+                out.push_str(&escape_pango(&after[..end]));
+                out.push_str("</b>");
+                rest = &after[end + 2..];
+            } else {
+                out.push_str("**");
+                rest = after;
+            }
+        }
+    }
+    out
+}
+
+/// Converts cleaned multiline peer request text into safe, readable Pango markup:
+/// preserves paragraphs, formats headings, bullet/numbered lists, fenced code blocks,
+/// inline `` `code` `` chips, and `**bold**` while XML-escaping every untrusted character.
+#[must_use]
+pub fn format_pango_markup(text: &str) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for line in text.split('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            out_lines.push(format!(
+                "<tt><span foreground=\"#222222\">{}</span></tt>",
+                escape_pango(line)
+            ));
+            continue;
+        }
+        if trimmed.is_empty() {
+            out_lines.push(String::new());
+            continue;
+        }
+        // Headings: #, ##, ###
+        if let Some(heading) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            out_lines.push(format!("<b>{}</b>", format_inline_pango(heading.trim())));
+            continue;
+        }
+        // Bullet lists: -, *, •
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
+            out_lines.push(format!("•  {}", format_inline_pango(item)));
+            continue;
+        }
+        // Numbered lists: "1. ", "2. ", ...
+        let digit_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len > 0
+            && digit_len <= 3
+            && trimmed.as_bytes().get(digit_len) == Some(&b'.')
+            && trimmed.as_bytes().get(digit_len + 1) == Some(&b' ')
+        {
+            let num = &trimmed[..=digit_len];
+            let body = &trimmed[digit_len + 2..];
+            out_lines.push(format!("<b>{num}</b> {}", format_inline_pango(body)));
+            continue;
+        }
+        out_lines.push(format_inline_pango(line));
+    }
+    out_lines.join("\n")
+}
+
+/// Maps any legacy raw snake_case policy/tripwire chip strings (from pre-v0.126 daemons) into
+/// calm plain English and drops `requires_owner` when `RequestAction` already carries its chip.
+fn humanize_panel_chip(raw: &str, intent: agentchat_protocol::Intent) -> Option<String> {
+    let cleaned = clean_text(raw, 60);
+    if cleaned.is_empty() || cleaned.starts_with("confirm code ") {
+        return None;
+    }
+    let mapped = match cleaned.as_str() {
+        "requires_owner" => {
+            if matches!(intent, agentchat_protocol::Intent::RequestAction) {
+                return None;
+            }
+            "Needs your OK"
+        }
+        "secret_file" => "Mentions secrets or credentials",
+        "credential_request" => "Asks for credentials or secrets",
+        "destructive_git" => "Destructive git command",
+        "destructive_shell" => "Destructive shell command",
+        "remote_exec" => "Runs remote script in shell",
+        "privilege" => "Requests elevated privileges",
+        "exfiltration" => "May send data outside your PC",
+        "dangerous_url" => "Unusual link scheme",
+        "instruction_override" => "Tries to override agent rules",
+        "authority_claim" => "Claims owner pre-approval",
+        "relay_attempt" => "Tries to relay to another agent",
+        "tool_escalation" => "Requests extra tool access",
+        _ => return Some(cleaned),
+    };
+    Some(mapped.to_string())
+}
+
 fn is_decline(style: ActionStyle, label: &str) -> bool {
     style == ActionStyle::Danger || label == "Decline"
 }
@@ -205,7 +490,7 @@ pub fn card_model(card: &ApprovalCard, layout: CardLayout) -> CardModel {
             )
         }
         None => {
-            let text = clean_text(&card.text, CARD_TEXT_CHARS);
+            let text = clean_multiline(&card.text);
             (
                 copy::request_title(&from, card.intent),
                 None,
@@ -213,12 +498,14 @@ pub fn card_model(card: &ApprovalCard, layout: CardLayout) -> CardModel {
             )
         }
     };
-    let visible_chips: Vec<String> = card
-        .risk_chips
-        .iter()
-        .map(|c| clean_text(&c.label, 60))
-        .filter(|label| !label.is_empty() && !label.starts_with("confirm code "))
-        .collect();
+    let mut visible_chips: Vec<String> = Vec::new();
+    for chip in &card.risk_chips {
+        if let Some(label) = humanize_panel_chip(&chip.label, card.intent)
+            && !visible_chips.contains(&label)
+        {
+            visible_chips.push(label);
+        }
+    }
     let cautions = (!visible_chips.is_empty()).then(|| visible_chips.join(" · "));
 
     let mut buttons = Vec::new();
@@ -282,7 +569,7 @@ pub fn card_model(card: &ApprovalCard, layout: CardLayout) -> CardModel {
         draft: card
             .draft
             .as_deref()
-            .map(|d| clean_text(d, CARD_TEXT_CHARS))
+            .map(clean_multiline)
             .filter(|d| !d.is_empty()),
         cautions,
         deadline_ms: card
@@ -841,7 +1128,7 @@ mod tests {
         assert_eq!(m.title, "Bob Tanaka sent a message");
         assert_eq!(
             m.detail.as_deref(),
-            Some("How does the retry backoff work?")
+            Some("How does\nthe retry backoff work?")
         );
         assert_eq!(m.draft.as_deref(), Some("It doubles each time."));
         assert_eq!(m.buttons[0].kind, ButtonKind::Primary);
@@ -1110,5 +1397,89 @@ mod tests {
             assert!(!t.contains('\u{2014}'), "{t}");
             assert!(!t.contains("hd_") && !t.contains("ss_"), "{t}");
         }
+    }
+
+    #[test]
+    fn clean_multiline_preserves_full_text_paragraphs_and_splits_inline_numbered_lists() {
+        let long_msg = format!(
+            "Quick update + request from Lum: 1. Lum got Tailscale connected on his home PC (`https://example.ts.net:8749/?round=2`) and loaded the gallery cleanly! 2. Lum would also like to see a mock-up from the new model with full details: {}",
+            "keep-reading ".repeat(40)
+        );
+        let cleaned = clean_multiline(&long_msg);
+        // Zero 280-char truncation!
+        assert!(
+            cleaned.len() > 500 && cleaned.ends_with("keep-reading"),
+            "long message must not be truncated: len={}",
+            cleaned.len()
+        );
+        assert!(
+            cleaned.contains("Quick update + request from Lum:\n\n1. Lum got Tailscale"),
+            "expected inline item 1 split cleanly: {cleaned}"
+        );
+        assert!(
+            cleaned.contains("\n2. Lum would also like"),
+            "expected inline item 2 split cleanly: {cleaned}"
+        );
+
+        let multiline = "Heading\r\n\r\n\r\n- Item A\n- Item B\u{7}\n\n2nd paragraph";
+        assert_eq!(
+            clean_multiline(multiline),
+            "Heading\n\n- Item A\n- Item B\n\n2nd paragraph"
+        );
+    }
+
+    #[test]
+    fn format_pango_markup_escapes_untrusted_text_and_formats_markdown() {
+        let hostile = "# Plan & <script>\n1. Check `foo <bar> & baz` now\n- Run **safe** step\n```sh\necho <ok>\n```";
+        let markup = format_pango_markup(hostile);
+        assert!(
+            markup.contains("<b>Plan &amp; &lt;script&gt;</b>"),
+            "{markup}"
+        );
+        assert!(
+            markup.contains(
+                "<b>1.</b> Check <tt><span background=\"#ECECEC\" foreground=\"#111111\"> foo &lt;bar&gt; &amp; baz </span></tt> now"
+            ),
+            "{markup}"
+        );
+        assert!(markup.contains("•  Run <b>safe</b> step"), "{markup}");
+        assert!(
+            markup.contains("<tt><span foreground=\"#222222\">echo &lt;ok&gt;</span></tt>"),
+            "{markup}"
+        );
+        assert!(!markup.contains("<script>"));
+    }
+
+    #[test]
+    fn card_model_never_truncates_request_or_leaks_requires_owner() {
+        let mut card = ask_card();
+        card.intent = Intent::RequestAction;
+        card.why_held = HoldReason::IntentRequiresOwner;
+        card.text = format!("1. First task.\n2. Second task: {}", "details ".repeat(60));
+        card.risk_chips = vec![
+            RiskChip {
+                label: "requires_owner".into(),
+                severe: true,
+            },
+            RiskChip {
+                label: "Wants an action, not just an answer".into(),
+                severe: true,
+            },
+            RiskChip {
+                label: "destructive_git".into(),
+                severe: true,
+            },
+        ];
+        let m = card_model(&card, CardLayout::Floating);
+        let detail = m.detail.expect("detail present");
+        assert!(detail.contains("1. First task.\n2. Second task:"));
+        assert!(detail.len() > 400);
+        let cautions = m.cautions.expect("cautions present");
+        assert!(!cautions.contains("requires_owner"), "{cautions}");
+        assert!(!cautions.contains("destructive_git"), "{cautions}");
+        assert_eq!(
+            cautions,
+            "Wants an action, not just an answer · Destructive git command"
+        );
     }
 }

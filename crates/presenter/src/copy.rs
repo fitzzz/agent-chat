@@ -15,8 +15,9 @@ pub const UNTITLED_SESSION: &str = "Untitled session";
 pub const UNKNOWN_HOST: &str = "A terminal";
 /// Replacement for identifier-like fragments inside longer copy.
 pub const ID_PLACEHOLDER: &str = "…";
-/// Longest peer message excerpt a card carries (characters).
-pub const MAX_CARD_TEXT_CHARS: usize = 2_000;
+/// Longest peer message text a card carries (characters), generous so long multi-point
+/// approval requests stay readable in scrollable views without mid-sentence truncation.
+pub const MAX_CARD_TEXT_CHARS: usize = 8_000;
 /// Longest single-line label (titles, names, summaries) a view carries (characters).
 pub const MAX_LABEL_CHARS: usize = 120;
 
@@ -171,6 +172,41 @@ pub fn derived_risk_chips(reason: HoldReason, intent: Intent, verified: bool) ->
         | HoldReason::Paused => {}
     }
     chips
+}
+
+/// Translates internal snake_case policy/tripwire risk tags into calm plain-English labels.
+///
+/// Returns `None` when a tag is already covered by the card's derived chips (e.g.
+/// `requires_owner` on `Intent::RequestAction`, which already shows `"Wants an action, not just an answer"`).
+#[must_use]
+pub fn humanize_risk_chip(raw: &str, intent: Intent) -> Option<String> {
+    let trimmed = strip_controls(raw, false);
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mapped = match trimmed {
+        "requires_owner" => {
+            if matches!(intent, Intent::RequestAction) {
+                return None;
+            }
+            "Needs your OK"
+        }
+        "secret_file" => "Mentions secrets or credentials",
+        "credential_request" => "Asks for credentials or secrets",
+        "destructive_git" => "Destructive git command",
+        "destructive_shell" => "Destructive shell command",
+        "remote_exec" => "Runs remote script in shell",
+        "privilege" => "Requests elevated privileges",
+        "exfiltration" => "May send data outside your PC",
+        "dangerous_url" => "Unusual link scheme",
+        "instruction_override" => "Tries to override agent rules",
+        "authority_claim" => "Claims owner pre-approval",
+        "relay_attempt" => "Tries to relay to another agent",
+        "tool_escalation" => "Requests extra tool access",
+        _ => return Some(humane_label(trimmed, "Needs a careful look")),
+    };
+    Some(mapped.to_string())
 }
 
 fn chip(label: &str, severe: bool) -> RiskChip {
@@ -459,6 +495,26 @@ mod tests {
         let label = humane_label(&long, "X");
         assert_eq!(label.chars().count(), MAX_LABEL_CHARS);
         assert!(label.ends_with('…'));
+    }
+
+    #[test]
+    fn humanize_risk_chip_translates_internal_tags_and_drops_duplicate_requires_owner() {
+        assert_eq!(
+            humanize_risk_chip("requires_owner", Intent::RequestAction),
+            None
+        );
+        assert_eq!(
+            humanize_risk_chip("requires_owner", Intent::Ask).as_deref(),
+            Some("Needs your OK")
+        );
+        assert_eq!(
+            humanize_risk_chip("destructive_git", Intent::RequestAction).as_deref(),
+            Some("Destructive git command")
+        );
+        assert_eq!(
+            humanize_risk_chip("credential_request", Intent::Ask).as_deref(),
+            Some("Asks for credentials or secrets")
+        );
     }
 
     #[test]
