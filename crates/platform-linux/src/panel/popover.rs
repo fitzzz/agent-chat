@@ -33,6 +33,7 @@ struct RenderKey {
     expanded: BTreeSet<String>,
     replying: BTreeSet<HoldId>,
     completed: BTreeMap<HoldId, &'static str>,
+    errors: BTreeMap<HoldId, String>,
     copied: Option<String>,
 }
 
@@ -276,11 +277,17 @@ impl TrayPopover {
             .iter()
             .filter_map(|c| ui.completed(&c.hold).map(|t| (c.hold.clone(), t)))
             .collect();
+        let errors = model
+            .waiting
+            .iter()
+            .filter_map(|c| ui.action_error(&c.hold).map(|e| (c.hold.clone(), e)))
+            .collect();
         let key = RenderKey {
             model,
             expanded: self.expanded.borrow().clone(),
             replying: self.replying.borrow().clone(),
             completed,
+            errors,
             copied: self.copied.borrow().clone(),
         };
         if self.last.borrow().as_ref() == Some(&key) {
@@ -326,6 +333,7 @@ impl TrayPopover {
             let replying = key.replying.contains(&card.hold);
             let state = CardState {
                 completed: key.completed.get(&card.hold).copied(),
+                error: key.errors.get(&card.hold).cloned(),
                 replying,
                 draft: ui.draft(&card.hold),
                 countdown: None,

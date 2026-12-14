@@ -749,14 +749,14 @@ impl CodexConnector {
             .get("status")
             .map_or(SessionState::Unknown, map_status);
         match state {
-            SessionState::Blocked | SessionState::HumanDrafting => {
-                // Never touch a pending approval or active user-input prompt.
+            SessionState::Blocked | SessionState::HumanDrafting | SessionState::Unknown => {
+                // Never touch a pending approval, active user-input prompt, or unknown state.
                 return Ok(DeliveryOutcome::Refused { state });
             }
             SessionState::Busy if options.mode == RingMode::IdleOnly => {
                 return Ok(DeliveryOutcome::Refused { state });
             }
-            _ => {}
+            SessionState::Idle | SessionState::Busy => {}
         }
         // Invariant I1 (No Hidden Turns): when OS process telemetry is present, require positive
         // live TUI attachment evidence for this thread: either an attested hook mapping for this
@@ -974,9 +974,11 @@ impl Connector for CodexConnector {
             let mut threads: Vec<(usize, String, Value, Option<ControlEndpoint>)> = Vec::new();
             let mut new_thread_endpoints: BTreeMap<String, ControlEndpoint> = BTreeMap::new();
             let mut seq_idx = 0usize;
+            let mut any_ok = false;
             for ep in &endpoints_to_query {
                 match self.list_loaded_thread_ids(ep.as_ref()).await {
                     Ok(ids) => {
+                        any_ok = true;
                         for id in ids {
                             match self.read_thread_on(ep.as_ref(), &id, false).await {
                                 Ok(thread) => {
@@ -1006,7 +1008,7 @@ impl Connector for CodexConnector {
                     Err(_) => {}
                 }
             }
-            if !new_thread_endpoints.is_empty() {
+            if any_ok {
                 *self
                     .thread_endpoints
                     .lock()
@@ -2295,5 +2297,78 @@ mod tests {
             assert_eq!(probe(), Some(ControlEndpoint::LocalSocket(expected)));
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn unknown_state_is_refused_and_discover_clears_stale_bindings() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct UnknownAndEmptyDoor {
+            empty: AtomicBool,
+        }
+        #[async_trait]
+        impl Door for UnknownAndEmptyDoor {
+            async fn call(&self, method: &str, _params: Value) -> Result<Value, DoorError> {
+                if method == "thread/read" {
+                    Ok(json!({"thread": {"id": "th-unk", "status": {"type": "mystery"}}}))
+                } else {
+                    Ok(json!({"data": []}))
+                }
+            }
+            async fn call_endpoint(
+                &self,
+                _endpoint: &ControlEndpoint,
+                method: &str,
+                _params: Value,
+            ) -> Result<Value, DoorError> {
+                match method {
+                    "thread/loaded/list" if self.empty.load(Ordering::Acquire) => {
+                        Ok(json!({"data": []}))
+                    }
+                    "thread/loaded/list" => Ok(json!({"data": ["th-1"]})),
+                    "thread/read" => Ok(json!({
+                        "thread": {
+                            "id": "th-1",
+                            "name": "billing",
+                            "cwd": "/work/billing",
+                            "status": {"type": "idle"}
+                        }
+                    })),
+                    _ => Err(DoorError::Unreachable("unexpected call".into())),
+                }
+            }
+            fn candidate_endpoints(&self) -> Vec<ControlEndpoint> {
+                vec![ControlEndpoint::LocalSocket("/tmp/codex-a.sock".into())]
+            }
+        }
+
+        let door = Arc::new(UnknownAndEmptyDoor {
+            empty: AtomicBool::new(false),
+        });
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let c = CodexConnector::with_door(bundled_manifest().unwrap(), env, door.clone());
+        let out = c
+            .ring_doorbell(
+                &NativeSessionId("th-unk".into()),
+                &doorbell(),
+                RingOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            DeliveryOutcome::Refused {
+                state: SessionState::Unknown
+            }
+        );
+
+        let _ = Connector::discover(&c).await.unwrap();
+        assert!(c.thread_endpoints.lock().unwrap().contains_key("th-1"));
+        door.empty.store(true, Ordering::Release);
+        assert!(Connector::discover(&c).await.unwrap().is_empty());
+        assert!(
+            c.thread_endpoints.lock().unwrap().is_empty(),
+            "stale thread bindings must be cleared when discovery returns 0 threads"
+        );
     }
 }

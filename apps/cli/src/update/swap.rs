@@ -277,6 +277,15 @@ fn is_cargo_target_dir(path: &Path) -> bool {
     false
 }
 
+/// Kind of transaction recorded in `<state_dir>/update.journal`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalKind {
+    #[default]
+    Update,
+    ExplicitRollback,
+}
+
 /// Phase of an in-flight multi-binary update transaction recorded in `<state_dir>/update.journal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -292,6 +301,8 @@ pub enum JournalPhase {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateJournal {
     pub tx_id: String,
+    #[serde(default)]
+    pub kind: JournalKind,
     pub phase: JournalPhase,
     pub bin_dir: PathBuf,
     pub stage_dir: PathBuf,
@@ -356,7 +367,35 @@ impl UpdateJournal {
     }
 }
 
+/// Returns `true` ONLY when `journal.stage_dir` is a disposable `.agentchat-stage-*` folder
+/// directly inside `journal.bin_dir` belonging to a forward `Update` transaction and NOT
+/// referenced as `receipt.previous.quarantine_dir` (`FABLE-04`, `AST-009`).
+fn is_safe_transient_stage_dir(journal: &UpdateJournal, receipt: Option<&InstallReceipt>) -> bool {
+    if journal.kind == JournalKind::ExplicitRollback {
+        return false;
+    }
+    if let Some(prev) = receipt.and_then(|r| r.previous.as_ref())
+        && canonicalize_install_path(&journal.stage_dir)
+            == canonicalize_install_path(Path::new(&prev.quarantine_dir))
+    {
+        return false;
+    }
+    let Some(name) = journal.stage_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.starts_with(".agentchat-stage-") {
+        return false;
+    }
+    journal.stage_dir.parent().is_some_and(|p| {
+        canonicalize_install_path(p) == canonicalize_install_path(&journal.bin_dir)
+    })
+}
+
 /// Recovers any incomplete update journal left behind by a previous crash or power loss.
+///
+/// Receipt-aware for `Verifying`: if `install.json` already committed `journal.tx_id`, rolls
+/// forward cleanly instead of rolling back (`FABLE-05`, `AST-011`). Never deletes a rollback
+/// source quarantine directory (`FABLE-04`, `AST-009`).
 ///
 /// # Errors
 /// Returns `CliError::Io` only if a journal file exists but cannot be parsed or restored.
@@ -372,23 +411,49 @@ pub fn recover_interrupted_journal(
         .map_err(|e| CliError::Io(format!("read {}: {e}", journal_path.display())))?;
     let journal: UpdateJournal = serde_json::from_str(&raw)
         .map_err(|e| CliError::Io(format!("corrupt update.journal: {e}")))?;
+    let receipt = InstallReceipt::load_strict(state_dir).ok().flatten();
 
     match journal.phase {
         JournalPhase::Committed => {
+            if is_safe_transient_stage_dir(&journal, receipt.as_ref()) {
+                let _ = fs_ops.remove_dir_all(&journal.stage_dir);
+            }
             UpdateJournal::remove(state_dir);
             Ok(None)
         }
         JournalPhase::Staging => {
-            let _ = fs_ops.remove_dir_all(&journal.stage_dir);
+            if is_safe_transient_stage_dir(&journal, receipt.as_ref()) {
+                let _ = fs_ops.remove_dir_all(&journal.stage_dir);
+            }
             UpdateJournal::remove(state_dir);
             Ok(Some(format!(
                 "Cleaned up incomplete staging directory from interrupted update `{}`.",
                 journal.tx_id
             )))
         }
+        JournalPhase::Verifying
+            if receipt
+                .as_ref()
+                .and_then(|r| r.current.as_ref())
+                .and_then(|c| c.tx_id.as_deref())
+                == Some(journal.tx_id.as_str()) =>
+        {
+            // Crash occurred AFTER `install.json` durably committed `journal.tx_id` and BEFORE
+            // `UpdateJournal::remove`; roll FORWARD instead of undoing the committed install.
+            if is_safe_transient_stage_dir(&journal, receipt.as_ref()) {
+                let _ = fs_ops.remove_dir_all(&journal.stage_dir);
+            }
+            UpdateJournal::remove(state_dir);
+            Ok(Some(format!(
+                "Finalized already-committed update `{}` after interrupted cleanup.",
+                journal.tx_id
+            )))
+        }
         JournalPhase::Swapping | JournalPhase::Verifying | JournalPhase::RollingBack => {
             rollback_journaled_binaries(&journal, fs_ops)?;
-            let _ = fs_ops.remove_dir_all(&journal.stage_dir);
+            if is_safe_transient_stage_dir(&journal, receipt.as_ref()) {
+                let _ = fs_ops.remove_dir_all(&journal.stage_dir);
+            }
             UpdateJournal::remove(state_dir);
             Ok(Some(format!(
                 "Recovered interrupted update `{}` and restored previous binaries.",
@@ -396,6 +461,27 @@ pub fn recover_interrupted_journal(
             )))
         }
     }
+}
+
+/// Checks whether an interrupted `Verifying` journal exists on disk whose receipt has NOT yet
+/// committed `tx_id`, returning its parsed journal so callers can reconcile/stop a running daemon
+/// before rolling binaries back (`AST-011`).
+#[must_use]
+pub(crate) fn pending_verifying_journal(state_dir: &Path) -> Option<UpdateJournal> {
+    let journal_path = UpdateJournal::path(state_dir);
+    let raw = fs::read_to_string(&journal_path).ok()?;
+    let journal: UpdateJournal = serde_json::from_str(&raw).ok()?;
+    if journal.phase != JournalPhase::Verifying {
+        return None;
+    }
+    let committed = InstallReceipt::load_strict(state_dir)
+        .ok()
+        .flatten()
+        .and_then(|r| r.current)
+        .and_then(|c| c.tx_id)
+        .as_deref()
+        == Some(journal.tx_id.as_str());
+    (!committed).then_some(journal)
 }
 
 fn ensure_quarantine_root_not_symlink(bin_dir: &Path) -> Result<PathBuf, CliError> {
@@ -507,6 +593,7 @@ pub async fn stage_verify_and_swap(
 
     let mut journal = UpdateJournal {
         tx_id: tx_id.clone(),
+        kind: JournalKind::Update,
         phase: JournalPhase::Staging,
         bin_dir: bin_dir.to_path_buf(),
         stage_dir: stage_dir.clone(),
@@ -735,10 +822,17 @@ pub fn rollback_journaled_binaries(
         if fs_ops.exists(&quarantined) {
             // Original is still in quarantine -> displace live (new binary) if present, then restore.
             if fs_ops.exists(&live) {
-                let displaced = (fs_ops.exists(stage_dir)
-                    && fs_ops.rename(&live, &stage_dir.join(name)).is_ok())
-                    || fs_ops.rename(&live, &rollback_trash.join(name)).is_ok()
-                    || fs_ops.remove_file(&live).is_ok();
+                let displaced = if journal.kind == JournalKind::ExplicitRollback {
+                    // During an explicit rollback, `live` holds a binary moved out of
+                    // `stage_dir` (`previous_quarantine_dir`); never discard it into trash or
+                    // unlink it if returning it to `stage_dir` fails.
+                    fs_ops.exists(stage_dir) && fs_ops.rename(&live, &stage_dir.join(name)).is_ok()
+                } else {
+                    (fs_ops.exists(stage_dir)
+                        && fs_ops.rename(&live, &stage_dir.join(name)).is_ok())
+                        || fs_ops.rename(&live, &rollback_trash.join(name)).is_ok()
+                        || fs_ops.remove_file(&live).is_ok()
+                };
                 if !displaced && first_err.is_none() {
                     first_err = Some(CliError::Io(format!(
                         "could not displace {} before restoring from quarantine",
@@ -757,10 +851,24 @@ pub fn rollback_journaled_binaries(
                 )));
             }
         } else if !pre_set.contains(name) && fs_ops.exists(&live) {
-            // Brand-new binary that did NOT exist before this transaction -> remove/displace it.
-            let _ = fs_ops
-                .rename(&live, &rollback_trash.join(name))
-                .or_else(|_| fs_ops.remove_file(&live));
+            // Binary did NOT exist in `bin_dir` before this transaction.
+            // For `ExplicitRollback`, move it back to `stage_dir` (`previous_quarantine_dir`)
+            // so the rollback source snapshot stays intact; for forward `Update`, remove/displace it.
+            let res = if journal.kind == JournalKind::ExplicitRollback && fs_ops.exists(stage_dir) {
+                fs_ops.rename(&live, &stage_dir.join(name))
+            } else {
+                fs_ops
+                    .rename(&live, &rollback_trash.join(name))
+                    .or_else(|_| fs_ops.remove_file(&live))
+            };
+            if let Err(err) = res
+                && first_err.is_none()
+            {
+                first_err = Some(CliError::Io(format!(
+                    "remove newly introduced binary {} during rollback: {err}",
+                    live.display()
+                )));
+            }
         } else if pre_set.contains(name) && fs_ops.exists(&live) {
             // Quarantine copy no longer exists and `name` was pre-existing: either it was never
             // moved to quarantine OR an earlier rollback pass already restored it! Never delete it!
@@ -774,20 +882,18 @@ pub fn rollback_journaled_binaries(
     }
 }
 
-/// Journaled rollback restoring the previous binary set recorded in `install.json` for
-/// `agentchat update --rollback`, also moving aside any binaries added in `current_binaries` that
-/// did not exist in `previous_binaries` (`astra-10`).
+/// Preflights that `previous_binaries` are non-empty, the quarantine root is not a symlink,
+/// and every backup binary exists inside `previous_quarantine_dir` BEFORE stopping the running
+/// daemon (`AST-053`).
 ///
 /// # Errors
-/// Fails when no previous quarantine snapshot exists or swap fails.
-pub fn apply_explicit_rollback(
-    state_dir: &Path,
+/// Fails when `previous_binaries` is empty, quarantine root is unsafe, or any backup file is missing.
+pub fn preflight_explicit_rollback_backups(
     bin_dir: &Path,
     previous_quarantine_dir: &Path,
     previous_binaries: &[String],
-    current_binaries: &[String],
     fs_ops: &dyn FsOps,
-) -> Result<(String, PathBuf, Vec<String>, UpdateJournal), CliError> {
+) -> Result<(), CliError> {
     if previous_binaries.is_empty() {
         return Err(CliError::Usage(
             "previous install receipt lists no binaries to roll back".into(),
@@ -803,6 +909,29 @@ pub fn apply_explicit_rollback(
             )));
         }
     }
+    Ok(())
+}
+
+/// Journaled rollback restoring the previous binary set recorded in `install.json` for
+/// `agentchat update --rollback`, also moving aside any binaries added in `current_binaries` that
+/// did not exist in `previous_binaries` (`astra-10`, `AST-010`).
+///
+/// # Errors
+/// Fails when no previous quarantine snapshot exists or swap fails.
+pub fn apply_explicit_rollback(
+    state_dir: &Path,
+    bin_dir: &Path,
+    previous_quarantine_dir: &Path,
+    previous_binaries: &[String],
+    current_binaries: &[String],
+    fs_ops: &dyn FsOps,
+) -> Result<(String, PathBuf, Vec<String>, UpdateJournal), CliError> {
+    preflight_explicit_rollback_backups(
+        bin_dir,
+        previous_quarantine_dir,
+        previous_binaries,
+        fs_ops,
+    )?;
 
     let rollback_tx_id = next_tx_id();
     let displaced_dir = bin_dir.join(QUARANTINE_ROOT_NAME).join(&rollback_tx_id);
@@ -827,6 +956,7 @@ pub fn apply_explicit_rollback(
 
     let mut journal = UpdateJournal {
         tx_id: rollback_tx_id.clone(),
+        kind: JournalKind::ExplicitRollback,
         phase: JournalPhase::Swapping,
         bin_dir: bin_dir.to_path_buf(),
         stage_dir: previous_quarantine_dir.to_path_buf(),
@@ -842,22 +972,39 @@ pub fn apply_explicit_rollback(
     };
     journal.write_fsynced(state_dir)?;
 
-    let mut moved_current = Vec::new();
+    let abort_explicit_rollback = |journal: &mut UpdateJournal, err_msg: String| -> CliError {
+        journal.phase = JournalPhase::RollingBack;
+        let _ = journal.write_fsynced(state_dir);
+        match rollback_journaled_binaries(journal, fs_ops) {
+            Ok(()) => {
+                // Only delete displaced_dir and journal once EVERY pre-existing binary was restored!
+                let _ = fs_ops.remove_dir_all(&journal.quarantine_dir);
+                UpdateJournal::remove(state_dir);
+                CliError::Io(format!(
+                    "{err_msg} (original binaries were restored cleanly)"
+                ))
+            }
+            Err(rb_err) => {
+                // Preserve displaced_dir AND update.journal on compensation error (`AST-010`).
+                CliError::Io(format!(
+                    "{err_msg} (compensation also failed: {rb_err}; displaced binaries and journal preserved for recovery)"
+                ))
+            }
+        }
+    };
+
     for name in &all_names {
         let live = bin_dir.join(name);
         if fs_ops.exists(&live) {
             if let Err(err) = fs_ops.rename(&live, &displaced_dir.join(name)) {
-                for prev in &moved_current {
-                    let _ = fs_ops.rename(&displaced_dir.join(prev), &bin_dir.join(prev));
-                }
-                let _ = fs_ops.remove_dir_all(&displaced_dir);
-                UpdateJournal::remove(state_dir);
-                return Err(CliError::Io(format!(
-                    "move current binary {} aside during rollback: {err}",
-                    live.display()
-                )));
+                return Err(abort_explicit_rollback(
+                    &mut journal,
+                    format!(
+                        "move current binary {} aside during rollback: {err}",
+                        live.display()
+                    ),
+                ));
             }
-            moved_current.push(name.clone());
             journal.moved_to_quarantine.push(name.clone());
             let _ = journal.write_fsynced(state_dir);
         }
@@ -868,19 +1015,10 @@ pub fn apply_explicit_rollback(
         let src = previous_quarantine_dir.join(name);
         let live = bin_dir.join(name);
         if let Err(err) = fs_ops.rename(&src, &live) {
-            for done in &restored {
-                let _ = fs_ops.rename(&bin_dir.join(done), &previous_quarantine_dir.join(done));
-            }
-            for prev in &moved_current {
-                let _ = fs_ops.rename(&displaced_dir.join(prev), &bin_dir.join(prev));
-            }
-            let _ = fs_ops.remove_dir_all(&displaced_dir);
-            UpdateJournal::remove(state_dir);
-            return Err(CliError::Io(format!(
-                "restore {} from {}: {err}",
-                live.display(),
-                src.display()
-            )));
+            return Err(abort_explicit_rollback(
+                &mut journal,
+                format!("restore {} from {}: {err}", live.display(), src.display()),
+            ));
         }
         restored.push(name.clone());
         journal.moved_to_live.push(name.clone());

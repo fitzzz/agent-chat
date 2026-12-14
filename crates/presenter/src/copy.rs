@@ -560,12 +560,16 @@ fn strip_terminal_escapes(text: &str) -> String {
     out
 }
 
-/// Removes control characters (keeping newlines and tabs when `multiline`).
+/// Removes control characters and forbidden Unicode format/BiDi/tag code points
+/// (keeping newlines and tabs when `multiline`).
 #[must_use]
 pub fn strip_controls(text: &str, multiline: bool) -> String {
     strip_terminal_escapes(text)
         .chars()
-        .filter(|c| !c.is_control() || (multiline && (*c == '\n' || *c == '\t')))
+        .filter(|&c| {
+            !agentchat_policy::is_forbidden_code_point(c)
+                && (!c.is_control() || (multiline && (c == '\n' || c == '\t')))
+        })
         .collect()
 }
 
@@ -814,6 +818,21 @@ mod tests {
         assert_eq!(
             format_group_summary(&[], Some(3), false).as_deref(),
             Some("Group · 3 people")
+        );
+    }
+
+    #[test]
+    fn strip_controls_removes_bidi_invisible_tag_and_ansi_escapes() {
+        assert_eq!(
+            strip_controls("Alice \u{202e}txt.exe\x1b[31m!\x1b[0m", false),
+            "Alice txt.exe!"
+        );
+        assert_eq!(
+            strip_controls(
+                "hi\u{200b}\u{feff}\u{2066}x\u{2069}\u{e0041}\u{2028}ok",
+                true
+            ),
+            "hixok"
         );
     }
 }

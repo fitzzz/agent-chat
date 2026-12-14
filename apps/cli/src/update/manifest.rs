@@ -800,25 +800,35 @@ fn strip_shell_quotes(raw: &str) -> &str {
 }
 
 /// Looks up the expected lowercase 64-hex SHA-256 digest for `filename` in a `SHA256SUMS` file.
+///
+/// Skips malformed/1-token lines instead of aborting, and rejects conflicting duplicate digests
+/// for the same filename (returning `None`, matching shell `lookup_sum`).
 #[must_use]
 pub fn lookup_sha256sum(contents: &str, filename: &str) -> Option<String> {
+    let mut matched: Option<String> = None;
     for line in contents.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        let digest = parts.next()?;
-        let name = parts.next()?;
+        let (Some(digest), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
         let clean_name = name.trim_start_matches('*').trim_start_matches("./");
         if clean_name == filename {
-            return Some(digest.to_ascii_lowercase());
+            let lower = digest.to_ascii_lowercase();
+            match &matched {
+                Some(prev) if prev != &lower => return None,
+                Some(_) => {}
+                None => matched = Some(lower),
+            }
         }
     }
-    None
+    matched
 }
 
 /// Computes wall-clock Unix milliseconds for receipts and confine-marker expiry checks.

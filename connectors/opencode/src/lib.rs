@@ -99,8 +99,13 @@ mod door {
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) enum DoorError {
-        Rejected { code: i64, message: String },
+        Rejected {
+            code: i64,
+            message: String,
+        },
         Timeout,
+        /// Post-write transport/body failure on a mutating request (delivery is ambiguous).
+        Uncertain(String),
         Unreachable(String),
         Drift(String),
     }
@@ -157,6 +162,7 @@ impl Door for HttpDoor {
             return Err(DoorError::Unreachable(format!("bad session id `{id}`")));
         }
         let url = format!("{}{}", self.base, route.replace("{id}", id));
+        let is_mutating = verb == "POST";
         let req = match verb {
             "GET" => client.get(&url),
             "POST" => client
@@ -167,6 +173,8 @@ impl Door for HttpDoor {
         let mut resp = req.send().await.map_err(|e| {
             if e.is_timeout() {
                 DoorError::Timeout
+            } else if is_mutating && !e.is_connect() {
+                DoorError::Uncertain(e.to_string())
             } else {
                 DoorError::Unreachable(e.to_string())
             }
@@ -182,14 +190,18 @@ impl Door for HttpDoor {
         while let Some(chunk) = resp.chunk().await.map_err(|e| {
             if e.is_timeout() {
                 DoorError::Timeout
+            } else if is_mutating {
+                DoorError::Uncertain(e.to_string())
             } else {
                 DoorError::Drift(e.to_string())
             }
         })? {
             if raw.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err(DoorError::Drift(
-                    "HTTP response exceeded size limit".to_string(),
-                ));
+                return Err(if is_mutating && status.is_success() {
+                    DoorError::Uncertain("HTTP response exceeded size limit".to_string())
+                } else {
+                    DoorError::Drift("HTTP response exceeded size limit".to_string())
+                });
             }
             raw.extend_from_slice(&chunk);
         }
@@ -203,7 +215,13 @@ impl Door for HttpDoor {
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_str(&text).map_err(|e| DoorError::Drift(format!("non-JSON body: {e}")))
+        serde_json::from_str(&text).map_err(|e| {
+            if is_mutating {
+                DoorError::Uncertain(format!("non-JSON body after 2xx POST: {e}"))
+            } else {
+                DoorError::Drift(format!("non-JSON body: {e}"))
+            }
+        })
     }
 }
 
@@ -327,7 +345,7 @@ fn map_err(e: DoorError) -> ConnectorError {
             ConnectorError::Unavailable(format!("opencode HTTP {code}: {message}"))
         }
         DoorError::Timeout => ConnectorError::Timeout,
-        DoorError::Unreachable(m) => ConnectorError::Unavailable(m),
+        DoorError::Uncertain(m) | DoorError::Unreachable(m) => ConnectorError::Unavailable(m),
         DoorError::Drift(m) => ConnectorError::Drift(m),
     }
 }
@@ -503,7 +521,7 @@ impl OpenCodeConnector {
             .await
         {
             Ok(_) => Ok(DeliveryOutcome::Delivered { native_turn: None }),
-            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+            Err(DoorError::Timeout | DoorError::Uncertain(_)) => Ok(DeliveryOutcome::Uncertain),
             Err(e) => Err(map_err(e)),
         }
     }
@@ -533,7 +551,7 @@ impl OpenCodeConnector {
         };
         match res {
             Ok(_) => Ok(DeliveryOutcome::Queued),
-            Err(DoorError::Timeout) => Ok(DeliveryOutcome::Uncertain),
+            Err(DoorError::Timeout | DoorError::Uncertain(_)) => Ok(DeliveryOutcome::Uncertain),
             Err(e) => Err(map_err(e)),
         }
     }
@@ -1180,5 +1198,54 @@ mod tests {
             parse_v2_active_statuses(json!(42)),
             Err(ConnectorError::Drift(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn post_send_malformed_2xx_body_maps_to_uncertain() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for idx in 0..3 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await.unwrap();
+                let resp = match idx {
+                    0 => {
+                        let body = json!({
+                            "openapi": "3.1.1",
+                            "paths": {
+                                "/api/session": {},
+                                "/api/session/active": {},
+                                "/api/session/{sessionID}/prompt": {},
+                                "/api/session/{sessionID}/message": {}
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    1 => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+                    _ => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{broken".to_string(),
+                };
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let door = HttpDoor::new(format!("http://127.0.0.1:{port}"), 2_000);
+        let c = OpenCodeConnector::with_door(bundled_manifest().unwrap(), Arc::new(door));
+        let out = c
+            .ring_doorbell(
+                &NativeSessionId("ses_1".into()),
+                &doorbell(),
+                RingOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, DeliveryOutcome::Uncertain);
+        server.await.unwrap();
     }
 }

@@ -436,15 +436,12 @@ pub(crate) fn resolve_anchor(
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
 
-    // Walk ancestry past `agentchat-mcp` and thin wrappers to find the first known agent/IDE.
-    let known_match = ancestry.iter().find_map(|proc| {
-        if is_shim_or_wrapper(proc) {
-            // Check cmdline too (e.g. `node /path/to/claude` or `node /path/to/codex`).
-            label_of_proc(proc).map(|label| (proc, label))
-        } else {
-            label_of_proc(proc).map(|label| (proc, label))
-        }
-    });
+    // Walk ancestry past `agentchat-mcp` and thin wrappers to find the first known agent/IDE
+    // (`label_of_proc` skips our own binaries and shells while checking wrapper cmdlines such as
+    // `node /path/to/claude` or `node /path/to/codex`).
+    let known_match = ancestry
+        .iter()
+        .find_map(|proc| label_of_proc(proc).map(|label| (proc, label)));
 
     let (anchor_proc, runs_in, native_str, thread_hint) = if let Some((proc, label)) = known_match {
         let pref = ProcessRef {
@@ -859,5 +856,50 @@ mod mcp_session_naming_tests {
             ),
             "MCP session"
         );
+    }
+
+    #[test]
+    fn resolve_anchor_detects_wrapper_cmdline_and_skips_own_shell_hooks() {
+        let inspector = agentchat_testkit::FakeProcessInspector::default();
+        for p in [
+            ProcessInfo {
+                pid: Pid(500),
+                parent: Some(Pid(400)),
+                started_at_ms: 500,
+                name: "agentchat-mcp".into(),
+                exe: Some(PathBuf::from("/usr/local/bin/agentchat-mcp")),
+                cwd: Some(PathBuf::from("/work/app")),
+                cmdline: vec!["agentchat-mcp".into()],
+            },
+            ProcessInfo {
+                pid: Pid(400),
+                parent: Some(Pid(300)),
+                started_at_ms: 400,
+                name: "sh".into(),
+                exe: Some(PathBuf::from("/bin/sh")),
+                cwd: Some(PathBuf::from("/work/app")),
+                cmdline: vec!["sh".into(), "-c".into(), "agentchat hook claude".into()],
+            },
+            ProcessInfo {
+                pid: Pid(300),
+                parent: Some(Pid(1)),
+                started_at_ms: 300,
+                name: "node".into(),
+                exe: Some(PathBuf::from("/usr/bin/node")),
+                cwd: Some(PathBuf::from("/work/app")),
+                cmdline: vec!["node".into(), "/opt/bin/claude".into()],
+            },
+        ] {
+            inspector.insert(p, std::collections::BTreeMap::new());
+        }
+        let anchor = super::resolve_anchor(
+            &inspector,
+            Pid(500),
+            &agentchat_ipc_contract::ShimContext::default(),
+            None,
+        )
+        .expect("anchor resolved");
+        assert_eq!(anchor.anchor_proc.pid, Pid(300));
+        assert_eq!(anchor.runs_in, "Claude Code");
     }
 }

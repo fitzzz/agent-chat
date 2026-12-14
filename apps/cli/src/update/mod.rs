@@ -57,12 +57,14 @@ use crate::update::report::{
 use crate::update::service::{
     CommandRunner, DaemonRpc, IpcDaemonRpc, PreUpdateDaemonState, RealCommandRunner,
     build_restart_advisory, check_split_install_supervisor, merge_observed_shims, preflight_daemon,
-    restart_services, stop_daemon_gracefully, verify_daemon_health_gate,
+    restart_services_with_lock, stop_daemon_gracefully_with_lock, verify_daemon_health_gate,
 };
 use crate::update::swap::{
-    FsOps, JournalPhase, RealFsOps, UpdateJournal, acquire_update_lock, apply_explicit_rollback,
-    canonicalize_install_path, gc_old_quarantines, make_executable, recover_interrupted_journal,
-    rollback_journaled_binaries, stage_verify_and_swap, validate_install_dir,
+    FsOps, JournalPhase, RealFsOps, SMOKE_CHECK_TIMEOUT, UpdateJournal, acquire_update_lock,
+    apply_explicit_rollback, canonicalize_install_path, gc_old_quarantines, make_executable,
+    parse_smoke_version, pending_verifying_journal, preflight_explicit_rollback_backups,
+    recover_interrupted_journal, rollback_journaled_binaries, stage_verify_and_swap,
+    validate_install_dir,
 };
 
 /// Release version embedded from the Ring-0 single source of truth (`apps/installer/version.txt`).
@@ -492,7 +494,15 @@ async fn execute_update_with_progress(
     let mut notes = Vec::new();
     let _lock = if !opts.check {
         let lock = acquire_update_lock(&state_dir)?;
-        if let Some(recovery_note) = recover_interrupted_journal(&state_dir, env.fs_ops)? {
+        if let Some(recovery_note) = recover_journal_reconciling_daemon(
+            &state_dir,
+            &bin_dir,
+            isolated_rehearsal,
+            &brand,
+            env,
+        )
+        .await?
+        {
             notes.push(recovery_note);
         }
         Some(lock)
@@ -885,6 +895,7 @@ async fn execute_update_with_progress(
     }
 
     // Persist durable fsynced `<state_dir>/install.json` BEFORE removing `update.journal` (`astra-09`).
+    let committed_ver = effective_new_version.as_deref().unwrap_or(current.as_str());
     let receipt = build_next_receipt(
         existing_receipt.as_ref(),
         "script",
@@ -895,7 +906,7 @@ async fn execute_update_with_progress(
             .map(|u| u.as_str().trim_end_matches('/').to_string()),
         Some(source_display.clone()),
         Some(canonical_origin(&releases_url)),
-        effective_new_version.as_deref().unwrap_or(current.as_str()),
+        committed_ver,
         Some(actual_sha.clone()),
         manifest_sequence,
         &swapped,
@@ -907,6 +918,9 @@ async fn execute_update_with_progress(
     final_journal.phase = JournalPhase::Committed;
     let _ = final_journal.write_fsynced(&state_dir);
     UpdateJournal::remove(&state_dir);
+    if !isolated_rehearsal && restart_pending.is_empty() {
+        retire_stale_pre_migration_snapshot(&target.paths.data_dir(), committed_ver);
+    }
 
     gc_old_quarantines(&bin_dir, &[swapped.tx_id.as_str()], env.fs_ops);
     migrate_legacy_updater_script(
@@ -1007,7 +1021,10 @@ async fn execute_local_update(
     let mut notes = Vec::new();
     let _lock = if !opts.check {
         let lock = acquire_update_lock(state_dir)?;
-        if let Some(recovery_note) = recover_interrupted_journal(state_dir, env.fs_ops)? {
+        if let Some(recovery_note) =
+            recover_journal_reconciling_daemon(state_dir, bin_dir, isolated_rehearsal, brand, env)
+                .await?
+        {
             notes.push(recovery_note);
         }
         Some(lock)
@@ -1016,6 +1033,22 @@ async fn execute_local_update(
     };
 
     let existing_receipt = InstallReceipt::load_strict(state_dir)?;
+
+    let cli_name = format!("{}{}", brand.bin_cli, env.platform.exe_suffix);
+    // When running `--from <unpacked_dir> --bin-dir <installed_dir>` (e.g. delegated script
+    // upgrade), derive the currently installed version from `existing_receipt` or the installed
+    // `<bin_dir>/agentchat --version` instead of blindly comparing against the unpacked CLI's own
+    // compiled `RELEASE_VERSION` (`AST-014`).
+    let installed_current = resolve_installed_current_version(
+        existing_receipt.as_ref(),
+        bin_dir,
+        from_dir,
+        &cli_name,
+        current,
+        env.runner,
+    )
+    .await;
+    let current = &installed_current;
 
     let latest = match fs::read_to_string(from_dir.join("version.txt")) {
         Ok(raw) if !raw.trim().is_empty() => Some(ReleaseVersion::parse(&raw)?),
@@ -1043,7 +1076,6 @@ async fn execute_local_update(
         }
     }
 
-    let cli_name = format!("{}{}", brand.bin_cli, env.platform.exe_suffix);
     if !found.iter().any(|(name, _)| name == &cli_name) {
         return Err(CliError::Io(format!(
             "`{cli_name}` not found in local directory {}",
@@ -1231,6 +1263,7 @@ async fn execute_local_update(
         );
     }
 
+    let committed_ver = effective_new_version.as_deref().unwrap_or(current.as_str());
     let receipt = build_next_receipt(
         existing_receipt.as_ref(),
         "local",
@@ -1242,7 +1275,7 @@ async fn execute_local_update(
         existing_receipt
             .as_ref()
             .and_then(|r| r.releases_origin.clone()),
-        effective_new_version.as_deref().unwrap_or(current.as_str()),
+        committed_ver,
         verified_sha.clone(),
         None,
         &swapped,
@@ -1254,6 +1287,9 @@ async fn execute_local_update(
     final_journal.phase = JournalPhase::Committed;
     let _ = final_journal.write_fsynced(state_dir);
     UpdateJournal::remove(state_dir);
+    if !isolated_rehearsal && restart_pending.is_empty() {
+        retire_stale_pre_migration_snapshot(&target.paths.data_dir(), committed_ver);
+    }
 
     gc_old_quarantines(bin_dir, &[swapped.tx_id.as_str()], env.fs_ops);
 
@@ -1333,7 +1369,10 @@ async fn execute_rollback(
 ) -> Result<UpdateReport, CliError> {
     let _lock = acquire_update_lock(state_dir)?;
     let mut notes = Vec::new();
-    if let Some(recovery_note) = recover_interrupted_journal(state_dir, env.fs_ops)? {
+    if let Some(recovery_note) =
+        recover_journal_reconciling_daemon(state_dir, bin_dir, isolated_rehearsal, brand, env)
+            .await?
+    {
         notes.push(recovery_note);
     }
     let receipt = InstallReceipt::load_strict(state_dir)?.ok_or_else(|| {
@@ -1346,6 +1385,10 @@ async fn execute_rollback(
             "install.json has no previous update snapshot available for `--rollback`".into(),
         )
     })?;
+    let prev_quarantine = PathBuf::from(&previous.quarantine_dir);
+    // Preflight that all previous backup binaries exist BEFORE stopping the healthy current
+    // daemon (`AST-053`).
+    preflight_explicit_rollback_backups(bin_dir, &prev_quarantine, &previous.binaries, env.fs_ops)?;
 
     let will_restart = !opts.no_restart && !isolated_rehearsal;
     if will_restart {
@@ -1354,34 +1397,90 @@ async fn execute_rollback(
     let pre_daemon = preflight_daemon(env.rpc, will_restart, opts.force, &mut notes).await?;
     refuse_if_confined(target, wall_clock_ms())?;
 
+    let rolling_back_from = receipt
+        .current
+        .as_ref()
+        .map(|c| c.version.as_str())
+        .unwrap_or(current.as_str());
+    let daemon_lock = state_dir.join("daemon.lock");
+
     // Stop daemon cleanly BEFORE restoring any pre-migration SQLite snapshot so the database is
-    // quiesced (`fable-04`, `astra-11`, `carbon-05`).
-    if will_restart && pre_daemon.running {
-        stop_daemon_gracefully(bin_dir, env.platform, brand, env.runner, env.rpc).await;
+    // quiesced (`fable-04`, `astra-11`, `carbon-05`). Skip CLI DB restore completely when
+    // `!will_restart` (`--no-restart` or `isolated_rehearsal`) so a live daemon's DB is never
+    // swapped underneath it (`FABLE-01`, `AST-007`, `OPUS-04`).
+    let stopped_for_rollback = will_restart && pre_daemon.running;
+    if stopped_for_rollback {
+        stop_daemon_gracefully_with_lock(
+            bin_dir,
+            env.platform,
+            brand,
+            env.runner,
+            env.rpc,
+            Some(&daemon_lock),
+        )
+        .await;
     }
-    if !isolated_rehearsal {
-        let _ = restore_pre_migration_db_if_needed(&target.paths.data_dir(), &mut notes)?;
+    if will_restart
+        && let Err(err) = restore_pre_migration_db_if_needed(
+            &target.paths.data_dir(),
+            Some(rolling_back_from),
+            &mut notes,
+        )
+    {
+        if stopped_for_rollback {
+            let _ = restart_services_with_lock(
+                bin_dir,
+                env.platform,
+                brand,
+                &receipt.binaries,
+                &pre_daemon,
+                &mut notes,
+                env.runner,
+                env.rpc,
+                Some(&daemon_lock),
+            )
+            .await;
+        }
+        return Err(err);
     }
 
     progress.step(
         "Rollback",
         format!("Restoring v{} binaries...", previous.version),
     );
-    let prev_quarantine = PathBuf::from(&previous.quarantine_dir);
     let (rollback_tx_id, displaced_dir, restored_binaries, mut rb_journal) =
-        apply_explicit_rollback(
+        match apply_explicit_rollback(
             state_dir,
             bin_dir,
             &prev_quarantine,
             &previous.binaries,
             &receipt.binaries,
             env.fs_ops,
-        )?;
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                if stopped_for_rollback {
+                    let _ = restart_services_with_lock(
+                        bin_dir,
+                        env.platform,
+                        brand,
+                        &receipt.binaries,
+                        &pre_daemon,
+                        &mut notes,
+                        env.runner,
+                        env.rpc,
+                        Some(&daemon_lock),
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
+        };
     progress.done(
         "Rolled back",
         format!(
             "v{} -> v{} in {}",
-            current.as_str(),
+            rolling_back_from,
             previous.version,
             bin_dir.display()
         ),
@@ -1402,7 +1501,7 @@ async fn execute_rollback(
             "Services",
             format!("Restarting {} and checking health...", brand.bin_daemon),
         );
-        let restart_res = restart_services(
+        let restart_res = restart_services_with_lock(
             bin_dir,
             env.platform,
             brand,
@@ -1411,6 +1510,7 @@ async fn execute_rollback(
             &mut notes,
             env.runner,
             env.rpc,
+            Some(&daemon_lock),
         )
         .await;
         restarted_services = restart_res.restarted;
@@ -1434,7 +1534,28 @@ async fn execute_rollback(
                     }
                 }
             } else {
-                // Explicit rollback MUST return an error if the restored daemon fails health check (`astra-10`, `astra-61`).
+                // Persist receipt for the swapped-back binaries and retire the `Verifying`
+                // rollback journal cleanly so a subsequent run never destroys quarantine backups
+                // (`FABLE-04`, `AST-009`), while STILL returning an error (`astra-10`, `astra-61`).
+                let mut failed_receipt = receipt.clone();
+                failed_receipt.current = Some(InstalledReleaseMeta {
+                    version: previous.version.clone(),
+                    archive_sha256: None,
+                    tx_id: Some(rollback_tx_id.clone()),
+                    sequence: None,
+                });
+                failed_receipt.previous = Some(PreviousInstallMeta {
+                    version: rolling_back_from.to_string(),
+                    tx_id: rollback_tx_id,
+                    quarantine_dir: displaced_dir.display().to_string(),
+                    binaries: receipt.binaries.clone(),
+                });
+                failed_receipt.installed_at_ms = wall_clock_ms();
+                failed_receipt.binaries = restored_binaries;
+                let _ = failed_receipt.save(state_dir);
+                rb_journal.phase = JournalPhase::Committed;
+                let _ = rb_journal.write_fsynced(state_dir);
+                UpdateJournal::remove(state_dir);
                 return Err(CliError::Daemon(format!(
                     "rolled back binaries to v{}, but restored daemon failed health check: {}",
                     previous.version,
@@ -1452,7 +1573,7 @@ async fn execute_rollback(
         sequence: None,
     });
     updated_receipt.previous = Some(PreviousInstallMeta {
-        version: current.as_str().to_string(),
+        version: rolling_back_from.to_string(),
         tx_id: rollback_tx_id.clone(),
         quarantine_dir: displaced_dir.display().to_string(),
         binaries: receipt.binaries.clone(),
@@ -1544,7 +1665,8 @@ async fn finish_post_swap_with_health_gate(
         ));
     }
 
-    let restart_res = restart_services(
+    let daemon_lock = state_dir.join("daemon.lock");
+    let restart_res = restart_services_with_lock(
         bin_dir,
         env.platform,
         brand,
@@ -1553,6 +1675,7 @@ async fn finish_post_swap_with_health_gate(
         notes,
         env.runner,
         env.rpc,
+        Some(&daemon_lock),
     )
     .await;
 
@@ -1591,16 +1714,32 @@ async fn finish_post_swap_with_health_gate(
     rb_journal.phase = JournalPhase::RollingBack;
     let _ = rb_journal.write_fsynced(state_dir);
 
-    stop_daemon_gracefully(bin_dir, env.platform, brand, env.runner, env.rpc).await;
+    stop_daemon_gracefully_with_lock(
+        bin_dir,
+        env.platform,
+        brand,
+        env.runner,
+        env.rpc,
+        Some(&daemon_lock),
+    )
+    .await;
     let mut rb_notes = Vec::new();
-    let db_restore_res =
-        restore_pre_migration_db_if_needed(&target.paths.data_dir(), &mut rb_notes);
+    let rolling_back_from = swapped
+        .journal
+        .target_version
+        .as_deref()
+        .or(expected_version);
+    let db_restore_res = restore_pre_migration_db_if_needed(
+        &target.paths.data_dir(),
+        rolling_back_from,
+        &mut rb_notes,
+    );
 
     let rollback_result = rollback_journaled_binaries(&rb_journal, env.fs_ops);
 
     let mut recovery_health_err: Option<String> = None;
     if rollback_result.is_ok() {
-        let rb_restart = restart_services(
+        let rb_restart = restart_services_with_lock(
             bin_dir,
             env.platform,
             brand,
@@ -1609,6 +1748,7 @@ async fn finish_post_swap_with_health_gate(
             &mut rb_notes,
             env.runner,
             env.rpc,
+            Some(&daemon_lock),
         )
         .await;
         if rb_restart.restarted.iter().any(|s| s == brand.bin_daemon) {
@@ -1739,9 +1879,84 @@ async fn check_unknown_version_against_receipt(
         .is_some_and(|sha| sha == recorded_sha)
 }
 
+/// Reconciles an uncommitted `Verifying` journal with any running daemon before rolling back
+/// binaries on disk (`AST-011`): stops the running daemon cleanly if it is already executing
+/// `journal.target_version` so disk binaries and the live process never diverge.
+async fn recover_journal_reconciling_daemon(
+    state_dir: &Path,
+    bin_dir: &Path,
+    isolated_rehearsal: bool,
+    brand: &Brand,
+    env: &UpdateEnv<'_>,
+) -> Result<Option<String>, CliError> {
+    if !isolated_rehearsal
+        && let Some(verifying) = pending_verifying_journal(state_dir)
+        && let Ok(status) = env.rpc.status().await
+        && status.get("running").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        let running_ver = status
+            .get("daemon_version")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|v| ReleaseVersion::parse(v).ok());
+        let target_ver = verifying
+            .target_version
+            .as_deref()
+            .and_then(|v| ReleaseVersion::parse(v).ok());
+        if running_ver.is_some() && running_ver == target_ver {
+            let daemon_lock = state_dir.join("daemon.lock");
+            stop_daemon_gracefully_with_lock(
+                bin_dir,
+                env.platform,
+                brand,
+                env.runner,
+                env.rpc,
+                Some(&daemon_lock),
+            )
+            .await;
+        }
+    }
+    recover_interrupted_journal(state_dir, env.fs_ops)
+}
+
+/// Derives the currently installed version in `bin_dir` for `--from` local updates (`AST-014`):
+/// prefers `existing_receipt.current.version`, otherwise probes `<bin_dir>/<cli> --version` when
+/// running from a different staging/unpack directory, falling back to `fallback_current`.
+async fn resolve_installed_current_version(
+    existing_receipt: Option<&InstallReceipt>,
+    bin_dir: &Path,
+    from_dir: &Path,
+    cli_name: &str,
+    fallback_current: &ReleaseVersion,
+    runner: &dyn CommandRunner,
+) -> ReleaseVersion {
+    if let Some(ver) = existing_receipt
+        .and_then(|r| r.current.as_ref())
+        .and_then(|c| ReleaseVersion::parse(&c.version).ok())
+    {
+        return ver;
+    }
+    if canonicalize_install_path(from_dir) != canonicalize_install_path(bin_dir) {
+        let installed_cli = bin_dir.join(cli_name);
+        if installed_cli.is_file() {
+            let installed_str = installed_cli.to_string_lossy().into_owned();
+            let out = runner
+                .run(&installed_str, &["--version"], None, SMOKE_CHECK_TIMEOUT)
+                .await;
+            if out.available
+                && out.success
+                && let Ok(ver) = parse_smoke_version(cli_name, &out.stdout)
+            {
+                return ver;
+            }
+        }
+    }
+    fallback_current.clone()
+}
+
 /// Isolates receipt, journal, and lock state to `<bin_dir>/.agentchat-state` when `--bin-dir`
 /// explicitly targets a different installation than the live state directory, preventing rehearsal
-/// runs from overwriting live `install.json` or marking live MCP shims stale (`fable-18`, `astra-51`).
+/// runs from overwriting live `install.json` or marking live MCP shims stale (`fable-18`,
+/// `astra-51`, `FABLE-02`, `AST-012`, `OPUS-02`).
 fn resolve_effective_state_dir(
     live_state_dir: &Path,
     bin_dir: &Path,
@@ -1755,9 +1970,10 @@ fn resolve_effective_state_dir(
         && !live_receipt.bin_dir.is_empty()
     {
         let receipt_bin = canonicalize_install_path(Path::new(&live_receipt.bin_dir));
-        if receipt_bin != canon_bin {
-            return Ok((bin_dir.join(".agentchat-state"), true));
+        if receipt_bin == canon_bin {
+            return Ok((live_state_dir.to_path_buf(), false));
         }
+        return Ok((bin_dir.join(".agentchat-state"), true));
     }
     let shares_parent = live_state_dir
         .parent()
@@ -1767,7 +1983,7 @@ fn resolve_effective_state_dir(
         || live_state_dir.join("daemon.endpoint").is_file();
     if !shares_parent
         && live_has_daemon_state
-        && let Ok(default_bin) = resolve_bin_dir(None)
+        && let Ok(default_bin) = default_install_bin_dir()
         && canonicalize_install_path(&default_bin) != canon_bin
     {
         return Ok((bin_dir.join(".agentchat-state"), true));
@@ -1780,12 +1996,67 @@ struct PreMigrationSnapshotMeta {
     snapshot_file: String,
     from_version: u32,
     to_version: u32,
+    #[serde(default)]
+    created_by_release: Option<String>,
+}
+
+/// Reads SQLite `PRAGMA user_version` directly from the 100-byte database file header (big-endian
+/// `u32` at bytes `60..64` after `"SQLite format 3\0"`), keeping `agentchat-cli` Rule-A9 clean
+/// without depending on `agentchat-store` (`FABLE-01`, `AST-007`, `OPUS-04`).
+fn read_sqlite_user_version(db_path: &Path) -> Result<Option<u32>, CliError> {
+    use std::io::Read as _;
+    let mut file = match fs::File::open(db_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(CliError::Io(format!(
+                "read SQLite header {}: {err}",
+                db_path.display()
+            )));
+        }
+    };
+    let mut header = [0u8; 64];
+    let mut read_total = 0usize;
+    while read_total < header.len() {
+        let n = file
+            .read(&mut header[read_total..])
+            .map_err(|e| CliError::Io(format!("read SQLite header {}: {e}", db_path.display())))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        read_total += n;
+    }
+    if &header[..16] != b"SQLite format 3\0" {
+        return Ok(None);
+    }
+    Ok(Some(u32::from_be_bytes([
+        header[60], header[61], header[62], header[63],
+    ])))
+}
+
+/// Retires an outdated `store.snapshot.json` once a *subsequent* different release has committed
+/// cleanly so an older schema snapshot can never arm a later rollback (`FABLE-01`, `AST-007`).
+fn retire_stale_pre_migration_snapshot(data_dir: &Path, committed_version: &str) {
+    let meta_path = data_dir.join("store.snapshot.json");
+    let Ok(raw) = fs::read_to_string(&meta_path) else {
+        return;
+    };
+    let Ok(meta) =
+        serde_json::from_str::<PreMigrationSnapshotMeta>(raw.trim_start_matches('\u{feff}'))
+    else {
+        return;
+    };
+    if meta.created_by_release.as_deref().map(str::trim) != Some(committed_version.trim()) {
+        let _ = fs::remove_file(&meta_path);
+    }
 }
 
 /// Restores a WAL-consistent pre-migration SQLite snapshot written by `agentchat-store` before
-/// schema migration when rolling back (`fable-04`, `astra-11`, `carbon-05`).
+/// schema migration when rolling back (`fable-04`, `astra-11`, `carbon-05`, `FABLE-01`,
+/// `AST-007`, `OPUS-04`, `FABLE-16`).
 fn restore_pre_migration_db_if_needed(
     data_dir: &Path,
+    rolling_back_from: Option<&str>,
     notes: &mut Vec<String>,
 ) -> Result<bool, CliError> {
     let meta_path = data_dir.join("store.snapshot.json");
@@ -1812,6 +2083,51 @@ fn restore_pre_migration_db_if_needed(
             meta.snapshot_file
         )));
     }
+    // Fail closed unless the snapshot belongs to the exact release we are rolling back FROM.
+    let expected_rel = rolling_back_from.map(str::trim).filter(|s| !s.is_empty());
+    let created_by = meta
+        .created_by_release
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if expected_rel.is_none() || created_by != expected_rel {
+        notes.push(format!(
+            "Skipped stale pre-migration SQLite snapshot (created by {}, rolling back from {}).",
+            created_by.unwrap_or("unknown"),
+            expected_rel.unwrap_or("unknown")
+        ));
+        return Ok(false);
+    }
+    if meta.from_version >= meta.to_version {
+        notes.push(format!(
+            "Skipped invalid pre-migration SQLite snapshot (schema v{} -> v{}).",
+            meta.from_version, meta.to_version
+        ));
+        return Ok(false);
+    }
+    if !(meta.snapshot_file.starts_with("store.db.pre-v") && meta.snapshot_file.ends_with(".bak")) {
+        notes.push(format!(
+            "Skipped pre-migration SQLite snapshot with unexpected filename `{}`.",
+            meta.snapshot_file
+        ));
+        return Ok(false);
+    }
+
+    let db_path = data_dir.join("agentchat.db");
+    let Some(db_user_version) = read_sqlite_user_version(&db_path)? else {
+        notes.push(
+            "Skipped pre-migration SQLite snapshot (live database header unavailable).".into(),
+        );
+        return Ok(false);
+    };
+    if db_user_version != meta.to_version {
+        notes.push(format!(
+            "Skipped pre-migration SQLite snapshot (database schema v{db_user_version} does not match snapshot target v{}).",
+            meta.to_version
+        ));
+        return Ok(false);
+    }
+
     let snap_path = data_dir.join(&meta.snapshot_file);
     let snap_meta = fs::symlink_metadata(&snap_path).map_err(|e| {
         CliError::Io(format!(
@@ -1826,25 +2142,8 @@ fn restore_pre_migration_db_if_needed(
         )));
     }
 
-    let db_path = data_dir.join("agentchat.db");
-    let failed_base = data_dir.join(format!("agentchat.db.failed-v{}", meta.to_version));
-    for suffix in ["", "-wal", "-shm"] {
-        let src = if suffix.is_empty() {
-            db_path.clone()
-        } else {
-            data_dir.join(format!("agentchat.db{suffix}"))
-        };
-        if src.exists() {
-            let dst = if suffix.is_empty() {
-                failed_base.clone()
-            } else {
-                data_dir.join(format!("agentchat.db.failed-v{}{suffix}", meta.to_version))
-            };
-            let _ = fs::remove_file(&dst);
-            let _ = fs::rename(&src, &dst);
-        }
-    }
-
+    // Stage and fsync `tmp_restore` BEFORE moving `agentchat.db` (+ `-wal`/`-shm`) aside so a
+    // read/copy/disk-full error never strands the live database (`AST-007`).
     let tmp_restore = data_dir.join(format!(".agentchat.db.restore-{}", std::process::id()));
     let _ = fs::remove_file(&tmp_restore);
     let snap_bytes = fs::read(&snap_path).map_err(|e| {
@@ -1858,18 +2157,55 @@ fn restore_pre_migration_db_if_needed(
         .create_new(true)
         .open(&tmp_restore)
         .map_err(|e| CliError::Io(format!("create {}: {e}", tmp_restore.display())))?;
-    f.write_all(&snap_bytes)
-        .map_err(|e| CliError::Io(format!("write {}: {e}", tmp_restore.display())))?;
-    f.sync_all()
-        .map_err(|e| CliError::Io(format!("sync {}: {e}", tmp_restore.display())))?;
-    drop(f);
-    fs::rename(&tmp_restore, &db_path).map_err(|e| {
+    if let Err(e) = f.write_all(&snap_bytes).and_then(|()| f.sync_all()) {
+        drop(f);
         let _ = fs::remove_file(&tmp_restore);
-        CliError::Io(format!(
+        return Err(CliError::Io(format!(
+            "stage {}: {e}",
+            tmp_restore.display()
+        )));
+    }
+    drop(f);
+
+    let failed_base = data_dir.join(format!("agentchat.db.failed-v{}", meta.to_version));
+    let mut moved_aside: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let src = if suffix.is_empty() {
+            db_path.clone()
+        } else {
+            data_dir.join(format!("agentchat.db{suffix}"))
+        };
+        if src.exists() {
+            let dst = if suffix.is_empty() {
+                failed_base.clone()
+            } else {
+                data_dir.join(format!("agentchat.db.failed-v{}{suffix}", meta.to_version))
+            };
+            let _ = fs::remove_file(&dst);
+            if let Err(e) = fs::rename(&src, &dst) {
+                for (orig, preserved) in moved_aside.into_iter().rev() {
+                    let _ = fs::rename(&preserved, &orig);
+                }
+                let _ = fs::remove_file(&tmp_restore);
+                return Err(CliError::Io(format!(
+                    "preserve {} before restore: {e}",
+                    src.display()
+                )));
+            }
+            moved_aside.push((src, dst));
+        }
+    }
+
+    if let Err(e) = fs::rename(&tmp_restore, &db_path) {
+        for (orig, preserved) in moved_aside.into_iter().rev() {
+            let _ = fs::rename(&preserved, &orig);
+        }
+        let _ = fs::remove_file(&tmp_restore);
+        return Err(CliError::Io(format!(
             "restore pre-migration database into {}: {e}",
             db_path.display()
-        ))
-    })?;
+        )));
+    }
     let _ = fs::remove_file(&meta_path);
     notes.push(format!(
         "Restored pre-migration SQLite snapshot (schema v{} -> v{}) and preserved failed DB as {}.",
@@ -2043,7 +2379,7 @@ fn migrate_legacy_updater_script(
          \thttps://*) curl --proto '=https' --proto-redir '=https' -fsSL \"$SERVER/install/unix\" -o \"$TMP_INSTALLER\" ;;\n\
          \t*) curl -fsSL \"$SERVER/install/unix\" -o \"$TMP_INSTALLER\" ;;\n\
          esac\n\
-         exec sh \"$TMP_INSTALLER\" \"$@\"\n",
+         sh \"$TMP_INSTALLER\" \"$@\"; rc=$?; rm -f \"$TMP_INSTALLER\"; exit \"$rc\"\n",
     );
 
     let tmp_path = bin_dir.join(format!(
@@ -2064,17 +2400,9 @@ fn migrate_legacy_updater_script(
     }
 }
 
-/// Resolves the target binary directory: `--bin-dir`, else the directory containing the running
-/// `agentchat` executable, else `~/.local/bin` (Unix) or `%LOCALAPPDATA%\Programs\agentchat` (Windows).
-pub(crate) fn resolve_bin_dir(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
-    if let Some(dir) = explicit {
-        return Ok(dir.to_path_buf());
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        return Ok(parent.to_path_buf());
-    }
+/// Returns the conventional default binary installation directory (`~/.local/bin` on Unix or
+/// `%LOCALAPPDATA%\Programs\<slug>` on Windows), independent of `current_exe()`.
+pub(crate) fn default_install_bin_dir() -> Result<PathBuf, CliError> {
     if std::env::consts::OS == "windows"
         && let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
         && !local_app_data.trim().is_empty()
@@ -2087,6 +2415,20 @@ pub(crate) fn resolve_bin_dir(explicit: Option<&Path>) -> Result<PathBuf, CliErr
         .or_else(|_| std::env::var("USERPROFILE"))
         .map_err(|_| CliError::Io("could not determine target binary directory".into()))?;
     Ok(PathBuf::from(home).join(".local").join("bin"))
+}
+
+/// Resolves the target binary directory: `--bin-dir`, else the directory containing the running
+/// `agentchat` executable, else `~/.local/bin` (Unix) or `%LOCALAPPDATA%\Programs\agentchat` (Windows).
+pub(crate) fn resolve_bin_dir(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
+    if let Some(dir) = explicit {
+        return Ok(dir.to_path_buf());
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        return Ok(parent.to_path_buf());
+    }
+    default_install_bin_dir()
 }
 
 #[cfg(test)]

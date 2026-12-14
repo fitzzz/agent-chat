@@ -3,7 +3,7 @@
 //! kernel-verified peer PID; the shim only forwards allowlisted environment markers as hints and
 //! never names a session itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -22,7 +22,6 @@ use serde_json::Value;
 use tokio::io::{
     AsyncBufRead as _, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
 };
-use tokio::sync::Mutex;
 
 /// Largest IPC frame accepted (`policy::Limits::ipc_max_frame_bytes`).
 pub const IPC_MAX_FRAME_BYTES: u64 = 1 << 20;
@@ -441,15 +440,63 @@ impl DaemonTarget {
 /// `agentchat-mcp` process is shared across multiple Codex threads by `codex app-server`.
 pub const CODEX_SESSION_MARKER: &str = "CODEX_SESSION_ID";
 
-struct ConnState {
-    active: Option<DedicatedConnection>,
-    codex_session_id: Option<String>,
+/// Bounded LRU cache size for per-session-hint IPC #1 keys.
+const MAX_POOLED_KEYS: usize = 16;
+
+/// Maximum idle connections kept per session-hint key.
+const MAX_IDLE_PER_KEY: usize = 2;
+
+/// Short bounded delay before a single re-handshake when a session-scoped call sees an unbound
+/// IPC #1 connection (`bound_endpoint: None`).
+const UNBOUND_REHANDSHAKE_DELAY: Duration = Duration::from_millis(150);
+
+struct ConnPool {
+    /// Ordered from least-recently-used (front) to most-recently-used (back).
+    entries: VecDeque<(Option<String>, Vec<DedicatedConnection>)>,
 }
 
-/// Lazily connected, auto-reconnecting daemon client (one request in flight at a time).
+impl ConnPool {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn checkout(&mut self, key: Option<&str>) -> Option<DedicatedConnection> {
+        let pos = self.entries.iter().position(|(k, _)| k.as_deref() == key)?;
+        let (k, mut idle) = self.entries.remove(pos)?;
+        let conn = idle.pop();
+        self.entries.push_back((k, idle));
+        conn
+    }
+
+    fn checkin(&mut self, key: Option<&str>, conn: DedicatedConnection) {
+        if conn.restarting || conn.bound_endpoint().is_none() {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k.as_deref() == key)
+            && let Some((k, mut idle)) = self.entries.remove(pos)
+        {
+            if idle.len() < MAX_IDLE_PER_KEY {
+                idle.push(conn);
+            }
+            self.entries.push_back((k, idle));
+            return;
+        }
+        if self.entries.len() >= MAX_POOLED_KEYS {
+            self.entries.pop_front();
+        }
+        self.entries
+            .push_back((key.map(str::to_string), vec![conn]));
+    }
+}
+
+/// Lazily connected, auto-reconnecting daemon client with a non-blocking bounded LRU pool keyed by
+/// `Option<codex_session_id>` so concurrent hints never tear down each other's sockets and
+/// waiting `mcp.ask(wait_s > 0)` never blocks concurrent `status`/`inbox`/`reply` calls.
 pub struct DaemonClient {
     target: DaemonTarget,
-    conn: Mutex<ConnState>,
+    pool: StdMutex<ConnPool>,
     last_daemon_build: Arc<StdMutex<Option<DaemonBuildInfo>>>,
     next_id: AtomicU64,
     connect_timeout: Duration,
@@ -479,10 +526,7 @@ impl DaemonClient {
     pub fn new(target: DaemonTarget) -> Self {
         Self {
             target,
-            conn: Mutex::new(ConnState {
-                active: None,
-                codex_session_id: None,
-            }),
+            pool: StdMutex::new(ConnPool::new()),
             last_daemon_build: Arc::new(StdMutex::new(None)),
             next_id: AtomicU64::new(1),
             connect_timeout: CONNECT_TIMEOUT,
@@ -518,9 +562,23 @@ impl DaemonClient {
         Arc::clone(&self.last_daemon_build)
     }
 
-    /// Ensures the active IPC #1 connection has completed `daemon.hello` (reusing a healthy
-    /// cached connection when already open) and returns the connected daemon's `DaemonBuildInfo`
-    /// (`None` for legacy `<= v0.120` daemons that omit `daemon_build`).
+    fn checkout(&self, codex_session_id: Option<&str>) -> Option<DedicatedConnection> {
+        self.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checkout(codex_session_id)
+    }
+
+    fn checkin(&self, codex_session_id: Option<&str>, conn: DedicatedConnection) {
+        self.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checkin(codex_session_id, conn);
+    }
+
+    /// Ensures an IPC #1 connection for `codex_session_id` has completed `daemon.hello`
+    /// (reusing a healthy cached connection when already open) and returns the connected daemon's
+    /// `DaemonBuildInfo` (`None` for legacy `<= v0.120` daemons that omit `daemon_build`).
     ///
     /// # Errors
     /// The daemon is unreachable or rejects `daemon.hello`.
@@ -528,12 +586,7 @@ impl DaemonClient {
         &self,
         codex_session_id: Option<&str>,
     ) -> Result<Option<DaemonBuildInfo>, DaemonError> {
-        let mut guard = self.conn.lock().await;
-        if guard.codex_session_id.as_deref() != codex_session_id {
-            guard.codex_session_id = codex_session_id.map(str::to_string);
-            guard.active = None;
-        }
-        let conn = match guard.active.take() {
+        let conn = match self.checkout(codex_session_id) {
             Some(mut c) => {
                 if c.check_idle_health().await {
                     c
@@ -545,9 +598,7 @@ impl DaemonClient {
             None => self.open(codex_session_id).await?,
         };
         let build = conn.daemon_build().cloned();
-        if !conn.restarting {
-            guard.active = Some(conn);
-        }
+        self.checkin(codex_session_id, conn);
         Ok(build)
     }
     async fn open(
@@ -593,18 +644,15 @@ impl DaemonClient {
     ) -> Result<Value, DaemonError> {
         let params =
             serde_json::to_value(params).map_err(|e| DaemonError::Protocol(e.to_string()))?;
-        let mut guard = self.conn.lock().await;
-        if guard.codex_session_id.as_deref() != codex_session_id {
-            guard.codex_session_id = codex_session_id.map(str::to_string);
-            guard.active = None;
-        }
         let max_attempts = if is_idempotent_method(method) { 2 } else { 1 };
         let mut attempt = 0usize;
         let mut restart_attempts = 0usize;
+        let mut unbound_retried = false;
         loop {
-            // Take the connection out before awaiting I/O so future cancellation drops any
-            // half-written or half-read stream instead of leaving it poisoned in `guard.active`.
-            let mut conn = match guard.active.take() {
+            // Check out an idle connection without holding the pool lock across I/O so concurrent
+            // calls (including `mcp.status`/`inbox` during a waiting `mcp.ask`) never stall each
+            // other, and future cancellation drops any half-written stream cleanly.
+            let mut conn = match self.checkout(codex_session_id) {
                 Some(mut c) => {
                     if c.check_idle_health().await {
                         c
@@ -620,8 +668,17 @@ impl DaemonClient {
                 None => self.open(codex_session_id).await?,
             };
             if requires_bound_endpoint(method) && conn.bound_endpoint().is_none() {
-                if !conn.restarting {
-                    guard.active = Some(conn);
+                // Never cache an unbound connection for session-scoped calls; drop it and retry
+                // a fresh handshake once after a short delay before failing closed.
+                drop(conn);
+                if !unbound_retried {
+                    unbound_retried = true;
+                    tracing::debug!(
+                        %method,
+                        "IPC #1 handshake returned unbound endpoint; re-handshaking once"
+                    );
+                    tokio::time::sleep(UNBOUND_REHANDSHAKE_DELAY).await;
+                    continue;
                 }
                 return Err(DaemonError::Rejected {
                     code: -32001,
@@ -635,9 +692,7 @@ impl DaemonClient {
                 .await
             {
                 Ok(val) => {
-                    if !conn.restarting {
-                        guard.active = Some(conn);
-                    }
+                    self.checkin(codex_session_id, conn);
                     return Ok(val);
                 }
                 Err(DaemonError::Rejected {
@@ -663,9 +718,7 @@ impl DaemonClient {
                     });
                 }
                 Err(err @ (DaemonError::Rejected { .. } | DaemonError::Unsupported(_))) => {
-                    if !conn.restarting {
-                        guard.active = Some(conn);
-                    }
+                    self.checkin(codex_session_id, conn);
                     return Err(err);
                 }
                 Err(DaemonError::Unavailable(m)) => {
@@ -702,6 +755,7 @@ mod tests {
 
     use agentchat_platform_portable::PortableIpc;
     use serde_json::json;
+    use tokio::sync::Mutex;
 
     use super::*;
 
@@ -1006,21 +1060,26 @@ mod tests {
         let (dir, target) = temp_target("unbound");
         let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
         let server = tokio::spawn(async move {
-            let conn = listener.accept().await.unwrap();
-            let (r, mut w) = tokio::io::split(conn.stream);
-            let mut l = BufReader::new(r).lines();
-            let hello = read_json_line(&mut l).await.unwrap();
-            assert_eq!(hello["method"], "daemon.hello");
-            reply_ok(
-                &mut w,
-                &hello["id"],
-                json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": null }),
-            )
-            .await;
-            // Only daemon.status should reach the server; mcp.ask / mcp.connect must be refused locally.
-            let next = read_json_line(&mut l).await.unwrap();
-            assert_eq!(next["method"], "daemon.status");
-            reply_ok(&mut w, &next["id"], json!({ "running": true })).await;
+            // Unbound connections are never cached; accept each handshake until daemon.status arrives.
+            loop {
+                let conn = listener.accept().await.unwrap();
+                let (r, mut w) = tokio::io::split(conn.stream);
+                let mut l = BufReader::new(r).lines();
+                let hello = read_json_line(&mut l).await.unwrap();
+                assert_eq!(hello["method"], "daemon.hello");
+                reply_ok(
+                    &mut w,
+                    &hello["id"],
+                    json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": null }),
+                )
+                .await;
+                // Only daemon.status should reach the server; mcp.ask / mcp.connect must be refused locally.
+                if let Some(next) = read_json_line(&mut l).await {
+                    assert_eq!(next["method"], "daemon.status");
+                    reply_ok(&mut w, &next["id"], json!({ "running": true })).await;
+                    break;
+                }
+            }
         });
 
         let client = DaemonClient::new(target);
@@ -1188,6 +1247,137 @@ mod tests {
         let res = client.call("daemon.status", &json!({})).await.unwrap();
         assert_eq!(res["running"], true);
         server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unbound_ipc1_connection_is_never_cached_and_recovers_via_rehandshake() {
+        let (dir, target) = temp_target("unbound-recover");
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let server = tokio::spawn(async move {
+            // Connection 1: unbound hello -> client must drop & re-handshake.
+            let conn1 = listener.accept().await.unwrap();
+            let (r1, mut w1) = tokio::io::split(conn1.stream);
+            let mut l1 = BufReader::new(r1).lines();
+            let hello1 = read_json_line(&mut l1).await.unwrap();
+            reply_ok(
+                &mut w1,
+                &hello1["id"],
+                json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": null }),
+            )
+            .await;
+
+            // Connection 2: bound hello -> mcp.inbox succeeds.
+            let conn2 = listener.accept().await.unwrap();
+            let (r2, mut w2) = tokio::io::split(conn2.stream);
+            let mut l2 = BufReader::new(r2).lines();
+            let hello2 = read_json_line(&mut l2).await.unwrap();
+            reply_ok(
+                &mut w2,
+                &hello2["id"],
+                json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_1" }),
+            )
+            .await;
+            let inbox = read_json_line(&mut l2).await.unwrap();
+            assert_eq!(inbox["method"], "mcp.inbox");
+            reply_ok(&mut w2, &inbox["id"], json!({ "items": [] })).await;
+        });
+
+        let client = DaemonClient::new(target);
+        let res = client
+            .call_with_hint("mcp.inbox", &json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(res["items"], json!([]));
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pool_reuses_per_codex_hint_and_waiting_ask_does_not_block_status() {
+        let (dir, target) = temp_target("pool-and-waiting-ask");
+        let listener = PortableIpc.bind(&target.endpoint).await.unwrap();
+        let hellos = Arc::new(AtomicUsize::new(0));
+        let hellos_srv = Arc::clone(&hellos);
+        let (ask_release_tx, ask_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let ask_release_rx = Arc::new(Mutex::new(Some(ask_release_rx)));
+        let server = tokio::spawn(async move {
+            let mut tasks = Vec::new();
+            // Accept 3 connections: hint A, hint B, and transient waiting mcp.ask.
+            for _ in 0..3 {
+                let conn = listener.accept().await.unwrap();
+                let hellos_c = Arc::clone(&hellos_srv);
+                let ask_rx_c = Arc::clone(&ask_release_rx);
+                tasks.push(tokio::spawn(async move {
+                    let (r, mut w) = tokio::io::split(conn.stream);
+                    let mut lines = BufReader::new(r).lines();
+                    let Some(hello) = read_json_line(&mut lines).await else {
+                        return;
+                    };
+                    hellos_c.fetch_add(1, Ordering::SeqCst);
+                    reply_ok(
+                        &mut w,
+                        &hello["id"],
+                        json!({ "ipc_version": 1, "view_contract": 1, "bound_endpoint": "ep_1" }),
+                    )
+                    .await;
+                    while let Some(call) = read_json_line(&mut lines).await {
+                        if call["method"] == "mcp.ask" {
+                            if let Some(rx) = ask_rx_c.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            reply_ok(&mut w, &call["id"], json!({ "state": "completed" })).await;
+                        } else {
+                            reply_ok(&mut w, &call["id"], json!({ "ok": true })).await;
+                        }
+                    }
+                }));
+            }
+            for t in tasks {
+                let _ = t.await;
+            }
+        });
+
+        let client = Arc::new(DaemonClient::new(target));
+        // Alternating between two Codex hints must reuse pooled connections (<= 2 hellos).
+        for _ in 0..3 {
+            client
+                .call_with_hint("mcp.status", &json!({}), Some("th-a"))
+                .await
+                .unwrap();
+            client
+                .call_with_hint("mcp.status", &json!({}), Some("th-b"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(hellos.load(Ordering::SeqCst), 2);
+
+        // Start a waiting mcp.ask(wait_s=5) on hint A; concurrent mcp.status on hint A must
+        // complete promptly without waiting for the slow ask!
+        let c_ask = Arc::clone(&client);
+        let ask_task = tokio::spawn(async move {
+            c_ask
+                .call_with_hint("mcp.ask", &json!({ "wait_s": 5 }), Some("th-a"))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let started = tokio::time::Instant::now();
+        let st = client
+            .call_with_hint("mcp.status", &json!({}), Some("th-a"))
+            .await
+            .unwrap();
+        assert_eq!(st["ok"], true);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "status must not block behind waiting ask: {:?}",
+            started.elapsed()
+        );
+        let _ = ask_release_tx.send(());
+        let ask_res = ask_task.await.unwrap();
+        assert_eq!(ask_res["state"], "completed");
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

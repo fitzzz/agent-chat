@@ -116,6 +116,7 @@ pub fn button(text: &str, kind: ButtonKind) -> gtk4::Button {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardState {
     pub completed: Option<&'static str>,
+    pub error: Option<String>,
     pub replying: bool,
     pub draft: String,
     pub countdown: Option<Countdown>,
@@ -188,6 +189,10 @@ pub fn card(
     if let Some(done) = state.completed {
         root.append(&label(done, "card-done"));
         return (root, countdown, None);
+    }
+
+    if let Some(err) = &state.error {
+        root.append(&label(err, "card-caution"));
     }
 
     if state.replying {

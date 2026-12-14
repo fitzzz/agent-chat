@@ -27,20 +27,23 @@ use crate::update::fetch::{
     validate_archive_filename, validate_discovered_url, validate_remote_url,
 };
 use crate::update::manifest::{
-    InstallReceipt, InstalledReleaseMeta, ReleaseManifest, ReleaseSignature, ReleaseTargetRecord,
-    ReleaseVersion, TrustedReleaseKey, canonical_release_manifest_message,
-    parse_releases_from_install_script, parse_server_from_legacy_updater,
+    InstallReceipt, InstalledReleaseMeta, PreviousInstallMeta, ReleaseManifest, ReleaseSignature,
+    ReleaseTargetRecord, ReleaseVersion, TrustedReleaseKey, canonical_release_manifest_message,
+    lookup_sha256sum, parse_releases_from_install_script, parse_server_from_legacy_updater,
     verify_release_manifest_signatures, verify_release_manifest_signatures_raw, wall_clock_ms,
 };
+use crate::update::progress::UpdateProgress;
 use crate::update::report::{UPDATE_CONTRACT_VERSION, VerificationLevel};
 use crate::update::service::{
-    BoxFuture, CommandOutcome, CommandRunner, DaemonRpc, PreUpdateDaemonState, RealCommandRunner,
-    RpcError, launchd_print_owns_binary, restart_services, systemd_unit_owns_binary,
+    BoxFuture, CommandOutcome, CommandRunner, DaemonRestartOutcome, DaemonRpc,
+    PreUpdateDaemonState, RealCommandRunner, RpcError, ServiceRestartResult,
+    effective_systemd_exec_starts, launchd_print_owns_binary, restart_services,
+    restart_unmanaged_daemon_with_grace, systemd_unit_owns_binary,
 };
 use crate::update::swap::{
-    FsOps, JournalPhase, RealFsOps, UpdateJournal, acquire_update_lock, gc_old_quarantines,
-    parse_smoke_version, recover_interrupted_journal, rollback_journaled_binaries,
-    stage_verify_and_swap, validate_install_dir,
+    FsOps, JournalKind, JournalPhase, RealFsOps, UpdateJournal, acquire_update_lock,
+    apply_explicit_rollback, gc_old_quarantines, parse_smoke_version, recover_interrupted_journal,
+    rollback_journaled_binaries, stage_verify_and_swap, validate_install_dir,
 };
 use crate::update::{PlatformTarget, UpdateEnv, UpdateOptions, execute_update};
 
@@ -941,6 +944,7 @@ async fn mid_swap_binary_3_failure_rolls_back_binaries_1_and_2_and_journal_recov
 
     let crash_journal = UpdateJournal {
         tx_id: "tx-crash-1".into(),
+        kind: JournalKind::Update,
         phase: JournalPhase::Swapping,
         bin_dir: bin_dir.clone(),
         stage_dir: stage.clone(),
@@ -1885,6 +1889,7 @@ fn rollback_journaled_binaries_is_idempotent_across_repeated_invocations() {
 
     let journal = UpdateJournal {
         tx_id: "tx-idem".into(),
+        kind: JournalKind::Update,
         phase: JournalPhase::RollingBack,
         bin_dir: bin_dir.clone(),
         stage_dir,
@@ -2058,36 +2063,40 @@ fn rehearsal_custom_bin_dir_isolates_state_dir_from_live_receipt() {
     assert_eq!(same_eff, live_state);
 }
 
+fn fake_sqlite_bytes_with_user_version(user_version: u32, payload_tag: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0u8; 100 + payload_tag.len()];
+    bytes[..16].copy_from_slice(b"SQLite format 3\0");
+    bytes[60..64].copy_from_slice(&user_version.to_be_bytes());
+    bytes[100..].copy_from_slice(payload_tag);
+    bytes
+}
+
 #[test]
 fn restore_pre_migration_db_replaces_db_cleans_wal_and_preserves_failed_copy() {
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path();
-    fs::write(data_dir.join("agentchat.db"), b"migrated-v10-db").unwrap();
+    let migrated_v10 = fake_sqlite_bytes_with_user_version(10, b"migrated-v10-db");
+    let clean_v9 = fake_sqlite_bytes_with_user_version(9, b"clean-v9-snapshot");
+    fs::write(data_dir.join("agentchat.db"), &migrated_v10).unwrap();
     fs::write(data_dir.join("agentchat.db-wal"), b"v10-wal").unwrap();
     fs::write(data_dir.join("agentchat.db-shm"), b"v10-shm").unwrap();
-    fs::write(
-        data_dir.join("agentchat.db.pre-v10.bak"),
-        b"clean-v9-snapshot",
-    )
-    .unwrap();
+    fs::write(data_dir.join("store.db.pre-v9.bak"), &clean_v9).unwrap();
     fs::write(
         data_dir.join("store.snapshot.json"),
-        r#"{"snapshot_file":"agentchat.db.pre-v10.bak","from_version":9,"to_version":10}"#,
+        r#"{"snapshot_file":"store.db.pre-v9.bak","from_version":9,"to_version":10,"created_by_release":"0.130"}"#,
     )
     .unwrap();
 
     let mut notes = Vec::new();
-    let restored = super::restore_pre_migration_db_if_needed(data_dir, &mut notes).unwrap();
+    let restored =
+        super::restore_pre_migration_db_if_needed(data_dir, Some("0.130"), &mut notes).unwrap();
     assert!(restored);
-    assert_eq!(
-        fs::read(data_dir.join("agentchat.db")).unwrap(),
-        b"clean-v9-snapshot"
-    );
+    assert_eq!(fs::read(data_dir.join("agentchat.db")).unwrap(), clean_v9);
     assert!(!data_dir.join("agentchat.db-wal").exists());
     assert!(!data_dir.join("agentchat.db-shm").exists());
     assert_eq!(
         fs::read(data_dir.join("agentchat.db.failed-v10")).unwrap(),
-        b"migrated-v10-db"
+        migrated_v10
     );
     assert!(!data_dir.join("store.snapshot.json").exists());
     assert!(!notes.is_empty());
@@ -2504,4 +2513,894 @@ async fn inline_client_prompt_applies_on_enter_and_skips_on_decline() {
     assert_eq!(apply_count.load(Ordering::SeqCst), 1);
     assert!(accept_text.contains("✓ Clients    Applied planned harness config updates"));
     assert!(!accept_text.contains("→ Next step"));
+}
+
+#[test]
+fn t12_stale_snapshot_and_mismatched_user_version_are_skipped_and_retired() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+    let live_v11 = fake_sqlite_bytes_with_user_version(11, b"live-v11-data");
+    let old_v9 = fake_sqlite_bytes_with_user_version(9, b"old-v9-snap");
+    fs::write(data_dir.join("agentchat.db"), &live_v11).unwrap();
+    fs::write(data_dir.join("store.db.pre-v9.bak"), &old_v9).unwrap();
+
+    // 1. Stale `created_by_release` ("0.121") skipped when rolling back from "0.130".
+    fs::write(
+        data_dir.join("store.snapshot.json"),
+        r#"{"snapshot_file":"store.db.pre-v9.bak","from_version":9,"to_version":11,"created_by_release":"0.121"}"#,
+    )
+    .unwrap();
+    let mut notes = Vec::new();
+    let restored =
+        super::restore_pre_migration_db_if_needed(data_dir, Some("0.130"), &mut notes).unwrap();
+    assert!(!restored);
+    assert_eq!(fs::read(data_dir.join("agentchat.db")).unwrap(), live_v11);
+    assert!(data_dir.join("store.snapshot.json").exists());
+
+    // 2. Missing `created_by_release` skipped for safety.
+    fs::write(
+        data_dir.join("store.snapshot.json"),
+        r#"{"snapshot_file":"store.db.pre-v9.bak","from_version":9,"to_version":11}"#,
+    )
+    .unwrap();
+    let restored_missing =
+        super::restore_pre_migration_db_if_needed(data_dir, Some("0.130"), &mut notes).unwrap();
+    assert!(!restored_missing);
+    assert_eq!(fs::read(data_dir.join("agentchat.db")).unwrap(), live_v11);
+
+    // 3. Matching `created_by_release` but mismatched SQLite header `user_version` (10 != 11) skipped.
+    fs::write(
+        data_dir.join("store.snapshot.json"),
+        r#"{"snapshot_file":"store.db.pre-v9.bak","from_version":9,"to_version":10,"created_by_release":"0.130"}"#,
+    )
+    .unwrap();
+    let restored_mismatch =
+        super::restore_pre_migration_db_if_needed(data_dir, Some("0.130"), &mut notes).unwrap();
+    assert!(!restored_mismatch);
+    assert_eq!(fs::read(data_dir.join("agentchat.db")).unwrap(), live_v11);
+
+    // 4. Subsequent clean release commit retires stale `store.snapshot.json`, but preserves matching release.
+    super::retire_stale_pre_migration_snapshot(data_dir, "0.130");
+    assert!(data_dir.join("store.snapshot.json").exists());
+    super::retire_stale_pre_migration_snapshot(data_dir, "0.131");
+    assert!(!data_dir.join("store.snapshot.json").exists());
+}
+
+#[test]
+fn t12_snapshot_restore_leaves_live_db_intact_if_staging_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+    let live_v10 = fake_sqlite_bytes_with_user_version(10, b"live-v10-db");
+    fs::write(data_dir.join("agentchat.db"), &live_v10).unwrap();
+    fs::write(data_dir.join("agentchat.db-wal"), b"live-wal").unwrap();
+    // Create a directory at the staged restore temp path so staging fails BEFORE moving live DB.
+    fs::create_dir_all(data_dir.join(format!(".agentchat.db.restore-{}", std::process::id())))
+        .unwrap();
+    fs::write(
+        data_dir.join("store.db.pre-v9.bak"),
+        fake_sqlite_bytes_with_user_version(9, b"snap-v9"),
+    )
+    .unwrap();
+    fs::write(
+        data_dir.join("store.snapshot.json"),
+        r#"{"snapshot_file":"store.db.pre-v9.bak","from_version":9,"to_version":10,"created_by_release":"0.130"}"#,
+    )
+    .unwrap();
+
+    let mut notes = Vec::new();
+    let err =
+        super::restore_pre_migration_db_if_needed(data_dir, Some("0.130"), &mut notes).unwrap_err();
+    assert!(err.to_string().contains("create"), "{err}");
+    // Live DB and WAL must still be completely untouched!
+    assert_eq!(fs::read(data_dir.join("agentchat.db")).unwrap(), live_v10);
+    assert_eq!(
+        fs::read(data_dir.join("agentchat.db-wal")).unwrap(),
+        b"live-wal"
+    );
+    assert!(data_dir.join("store.snapshot.json").exists());
+}
+
+#[tokio::test]
+async fn t12_rollback_no_restart_never_touches_live_sqlite_db() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = test_target(tmp.path());
+    let state_dir = target.paths.state_dir();
+    let data_dir = target.paths.data_dir();
+    let bin_dir = tmp.path().join("bin");
+    let prev_dir = bin_dir.join(".agentchat-old").join("tx-prev");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&prev_dir).unwrap();
+
+    fs::write(bin_dir.join("agentchat"), b"v130-cli").unwrap();
+    fs::write(bin_dir.join("agentchatd"), b"v130-daemon").unwrap();
+    fs::write(prev_dir.join("agentchat"), b"v129-cli").unwrap();
+    fs::write(prev_dir.join("agentchatd"), b"v129-daemon").unwrap();
+
+    let live_v10 = fake_sqlite_bytes_with_user_version(10, b"live-v10-db");
+    fs::write(data_dir.join("agentchat.db"), &live_v10).unwrap();
+    fs::write(
+        data_dir.join("store.db.pre-v9.bak"),
+        fake_sqlite_bytes_with_user_version(9, b"snap-v9"),
+    )
+    .unwrap();
+    fs::write(
+        data_dir.join("store.snapshot.json"),
+        r#"{"snapshot_file":"store.db.pre-v9.bak","from_version":9,"to_version":10,"created_by_release":"0.130"}"#,
+    )
+    .unwrap();
+
+    let receipt = InstallReceipt {
+        bin_dir: bin_dir.to_string_lossy().into_owned(),
+        current: Some(InstalledReleaseMeta {
+            version: "0.130".into(),
+            tx_id: Some("tx-cur".into()),
+            archive_sha256: None,
+            sequence: Some(2),
+        }),
+        previous: Some(PreviousInstallMeta {
+            version: "0.129".into(),
+            tx_id: "tx-prev".into(),
+            quarantine_dir: prev_dir.to_string_lossy().into_owned(),
+            binaries: vec!["agentchat".into(), "agentchatd".into()],
+        }),
+        binaries: vec!["agentchat".into(), "agentchatd".into()],
+        ..Default::default()
+    };
+    receipt.save(&state_dir).unwrap();
+
+    let runner = StubRunner::smoke_ok("0.129");
+    let rpc = StubRpc::offline();
+    let linux = PlatformTarget::from_env_consts("linux", "x86_64").unwrap();
+    let env = UpdateEnv {
+        current_version: "0.130",
+        platform: linux,
+        is_interactive: false,
+        trusted_keys: &[],
+        health_gate_timeout: Duration::from_millis(100),
+        health_gate_poll: Duration::from_millis(20),
+        fs_ops: &RealFsOps,
+        runner: &runner,
+        rpc: &rpc,
+    };
+    let opts = UpdateOptions {
+        rollback: true,
+        no_restart: true,
+        bin_dir: Some(bin_dir.clone()),
+        ..Default::default()
+    };
+    let cur_ver = ReleaseVersion::parse("0.130").unwrap();
+    let silent = UpdateProgress::silent();
+    let report = super::execute_rollback(
+        &target,
+        &state_dir,
+        &bin_dir,
+        true,
+        false,
+        &opts,
+        &cur_ver,
+        &Brand::CURRENT,
+        &env,
+        &silent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, "rolled_back");
+    assert_eq!(fs::read(bin_dir.join("agentchat")).unwrap(), b"v129-cli");
+    // `--no-restart` MUST NOT mutate `agentchat.db` while an existing daemon may still hold it open!
+    assert_eq!(fs::read(data_dir.join("agentchat.db")).unwrap(), live_v10);
+    assert!(data_dir.join("store.snapshot.json").exists());
+}
+
+#[test]
+fn t13_resolve_effective_state_dir_respects_matching_receipt_even_with_ipc_cookie() {
+    let tmp = tempfile::tempdir().unwrap();
+    let live_state = tmp.path().join("live-state");
+    let live_bin = tmp.path().join("custom-install-bin");
+    let other_bin = tmp.path().join("other-rehearsal-bin");
+    fs::create_dir_all(&live_state).unwrap();
+    fs::create_dir_all(&live_bin).unwrap();
+    fs::create_dir_all(&other_bin).unwrap();
+    // Presence of `ipc.cookie` must NOT trigger isolation when the receipt matches `--bin-dir`!
+    fs::write(live_state.join("ipc.cookie"), b"live-cookie").unwrap();
+
+    let live_receipt = InstallReceipt {
+        bin_dir: live_bin.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    live_receipt.save(&live_state).unwrap();
+
+    // Even when `bin_dir` is NOT `current_exe().parent()`, matching receipt means live state!
+    let (eff, isolated) = super::resolve_effective_state_dir(&live_state, &live_bin, true).unwrap();
+    assert!(!isolated);
+    assert_eq!(eff, live_state);
+
+    // A genuinely different `--bin-dir` still isolates cleanly.
+    let (iso_eff, is_isolated) =
+        super::resolve_effective_state_dir(&live_state, &other_bin, true).unwrap();
+    assert!(is_isolated);
+    assert_eq!(iso_eff, other_bin.join(".agentchat-state"));
+
+    // No-receipt live state with `ipc.cookie`: an arbitrary non-default `--bin-dir` (outside
+    // live_state's parent) isolates, while `default_install_bin_dir()` stays on live state.
+    let no_receipt_state = tmp.path().join("no-receipt").join("state");
+    let unrelated_bin = tmp.path().join("elsewhere").join("bin");
+    fs::create_dir_all(&no_receipt_state).unwrap();
+    fs::create_dir_all(&unrelated_bin).unwrap();
+    fs::write(no_receipt_state.join("ipc.cookie"), b"live-cookie").unwrap();
+    let (other_eff, other_iso) =
+        super::resolve_effective_state_dir(&no_receipt_state, &unrelated_bin, true).unwrap();
+    assert!(other_iso);
+    assert_eq!(other_eff, unrelated_bin.join(".agentchat-state"));
+    if let Ok(default_bin) = super::default_install_bin_dir() {
+        let (def_eff, def_iso) =
+            super::resolve_effective_state_dir(&no_receipt_state, &default_bin, true).unwrap();
+        assert!(!def_iso);
+        assert_eq!(def_eff, no_receipt_state);
+    }
+}
+
+#[tokio::test]
+async fn t13_execute_local_update_uses_installed_receipt_version_not_staging_binary_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = test_target(tmp.path());
+    let state_dir = target.paths.state_dir();
+    let bin_dir = tmp.path().join("bin");
+    let staging_dir = tmp.path().join("staging");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&staging_dir).unwrap();
+
+    fs::write(bin_dir.join("agentchat"), b"installed-0.128-cli").unwrap();
+    fs::write(bin_dir.join("agentchatd"), b"installed-0.128-daemon").unwrap();
+    fs::write(staging_dir.join("agentchat"), b"incoming-0.129-cli").unwrap();
+    fs::write(staging_dir.join("agentchatd"), b"incoming-0.129-daemon").unwrap();
+    fs::write(staging_dir.join("agentchat-mcp"), b"incoming-0.129-mcp").unwrap();
+    fs::write(staging_dir.join("version.txt"), "0.129\n").unwrap();
+
+    let receipt = InstallReceipt {
+        bin_dir: bin_dir.to_string_lossy().into_owned(),
+        current: Some(InstalledReleaseMeta {
+            version: "0.128".into(),
+            tx_id: Some("tx-128".into()),
+            archive_sha256: None,
+            sequence: Some(1),
+        }),
+        binaries: vec!["agentchat".into(), "agentchatd".into()],
+        ..Default::default()
+    };
+    receipt.save(&state_dir).unwrap();
+
+    let runner = StubRunner::smoke_ok("0.129");
+    let rpc = StubRpc::offline();
+    let linux = PlatformTarget::from_env_consts("linux", "x86_64").unwrap();
+    // Simulate invoking the unpacked 0.129 binary with `--from <staging> --check`!
+    let env = UpdateEnv {
+        current_version: "0.129",
+        platform: linux,
+        is_interactive: false,
+        trusted_keys: &[],
+        health_gate_timeout: Duration::from_millis(100),
+        health_gate_poll: Duration::from_millis(20),
+        fs_ops: &RealFsOps,
+        runner: &runner,
+        rpc: &rpc,
+    };
+    let opts = UpdateOptions {
+        from: Some(staging_dir.clone()),
+        check: true,
+        bin_dir: Some(bin_dir.clone()),
+        ..Default::default()
+    };
+    let cur_ver = ReleaseVersion::parse("0.129").unwrap();
+    let silent = UpdateProgress::silent();
+    let (report, _) = super::execute_local_update(
+        &target,
+        &state_dir,
+        &staging_dir,
+        &bin_dir,
+        true,
+        false,
+        &opts,
+        &cur_ver,
+        &Brand::CURRENT,
+        &env,
+        &silent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.current_version, "0.128");
+    assert_eq!(report.latest_version.as_deref(), Some("0.129"));
+    assert!(report.update_available);
+    assert_eq!(report.status, "update_available");
+}
+
+#[test]
+fn t14_explicit_rollback_journal_recovery_preserves_quarantine_and_rolls_forward_committed_verifying()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let bin_dir = tmp.path().join("bin");
+    let prev_dir = bin_dir.join(".agentchat-old").join("tx-prev");
+    let displaced_dir = bin_dir.join(".agentchat-old").join("tx-rb-crash");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&prev_dir).unwrap();
+    fs::create_dir_all(&displaced_dir).unwrap();
+
+    // 1. Interrupted `ExplicitRollback` must restore live binaries AND preserve `prev_dir` + `.agentchat-tx`!
+    let cur_cli = b"v130-cli";
+    let prev_cli = b"v129-cli";
+    fs::write(displaced_dir.join("agentchat"), cur_cli).unwrap();
+    fs::write(bin_dir.join("agentchat"), prev_cli).unwrap();
+    fs::write(prev_dir.join(".agentchat-tx"), b"tx-prev\n").unwrap();
+
+    let mut pre_hashes = BTreeMap::new();
+    pre_hashes.insert("agentchat".into(), sha256_hex(cur_cli));
+    let mut new_hashes = BTreeMap::new();
+    new_hashes.insert("agentchat".into(), sha256_hex(prev_cli));
+
+    let rb_journal = UpdateJournal {
+        tx_id: "tx-rb-crash".into(),
+        kind: JournalKind::ExplicitRollback,
+        phase: JournalPhase::Swapping,
+        bin_dir: bin_dir.clone(),
+        stage_dir: prev_dir.clone(),
+        quarantine_dir: displaced_dir.clone(),
+        target_version: Some("0.129".into()),
+        previous_version: Some("0.130".into()),
+        binaries: vec!["agentchat".into()],
+        pre_existing: vec!["agentchat".into()],
+        pre_hashes,
+        new_hashes,
+        moved_to_quarantine: vec!["agentchat".into()],
+        moved_to_live: vec!["agentchat".into()],
+    };
+    rb_journal.write_fsynced(&state_dir).unwrap();
+
+    let note = recover_interrupted_journal(&state_dir, &RealFsOps)
+        .unwrap()
+        .expect("should recover interrupted explicit rollback");
+    assert!(note.contains("tx-rb-crash"), "{note}");
+    assert_eq!(fs::read(bin_dir.join("agentchat")).unwrap(), cur_cli);
+    assert!(
+        prev_dir.exists(),
+        "ExplicitRollback recovery MUST NEVER delete previous_quarantine_dir"
+    );
+    assert_eq!(fs::read(prev_dir.join("agentchat")).unwrap(), prev_cli);
+    assert_eq!(
+        fs::read(prev_dir.join(".agentchat-tx")).unwrap(),
+        b"tx-prev\n"
+    );
+    assert!(!UpdateJournal::path(&state_dir).exists());
+
+    // 2. Crash in `Verifying` AFTER `receipt.save` committed `tx_id` MUST roll forward, NOT roll back!
+    let stage_dir = bin_dir.join(".agentchat-stage-tx-fwd");
+    let quarantine_dir = bin_dir.join(".agentchat-old").join("tx-fwd");
+    fs::create_dir_all(&stage_dir).unwrap();
+    fs::create_dir_all(&quarantine_dir).unwrap();
+    fs::write(bin_dir.join("agentchat"), b"v131-committed-cli").unwrap();
+    fs::write(quarantine_dir.join("agentchat"), b"v130-old-cli").unwrap();
+
+    let committed_receipt = InstallReceipt {
+        bin_dir: bin_dir.to_string_lossy().into_owned(),
+        current: Some(InstalledReleaseMeta {
+            version: "0.131".into(),
+            tx_id: Some("tx-fwd".into()),
+            archive_sha256: None,
+            sequence: Some(10),
+        }),
+        ..Default::default()
+    };
+    committed_receipt.save(&state_dir).unwrap();
+
+    let fwd_journal = UpdateJournal {
+        tx_id: "tx-fwd".into(),
+        kind: JournalKind::Update,
+        phase: JournalPhase::Verifying,
+        bin_dir: bin_dir.clone(),
+        stage_dir: stage_dir.clone(),
+        quarantine_dir: quarantine_dir.clone(),
+        target_version: Some("0.131".into()),
+        previous_version: Some("0.130".into()),
+        binaries: vec!["agentchat".into()],
+        pre_existing: vec!["agentchat".into()],
+        pre_hashes: BTreeMap::new(),
+        new_hashes: BTreeMap::new(),
+        moved_to_quarantine: vec!["agentchat".into()],
+        moved_to_live: vec!["agentchat".into()],
+    };
+    fwd_journal.write_fsynced(&state_dir).unwrap();
+
+    let fwd_note = recover_interrupted_journal(&state_dir, &RealFsOps)
+        .unwrap()
+        .expect("should roll forward committed Verifying journal");
+    assert!(
+        fwd_note.contains("Finalized already-committed"),
+        "{fwd_note}"
+    );
+    assert_eq!(
+        fs::read(bin_dir.join("agentchat")).unwrap(),
+        b"v131-committed-cli"
+    );
+    assert!(!stage_dir.exists());
+    assert!(!UpdateJournal::path(&state_dir).exists());
+}
+
+struct FailOnTargetedRenameFs {
+    fail_on_call: usize,
+    fail_on_remove_name: Option<String>,
+    rename_calls: AtomicUsize,
+}
+
+impl FsOps for FailOnTargetedRenameFs {
+    fn write_and_sync(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        RealFsOps.write_and_sync(path, bytes)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        let n = self.rename_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_on_call != 0 && n == self.fail_on_call {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("injected rename failure #{n}"),
+            ));
+        }
+        RealFsOps.rename(from, to)
+    }
+
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(target_name) = &self.fail_on_remove_name
+            && path.file_name().and_then(|s| s.to_str()) == Some(target_name.as_str())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected remove_file failure",
+            ));
+        }
+        RealFsOps.remove_file(path)
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFsOps.remove_dir_all(path)
+    }
+
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFsOps.create_dir_all(path)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        RealFsOps.exists(path)
+    }
+
+    fn read_dir_names(&self, path: &Path) -> std::io::Result<Vec<String>> {
+        RealFsOps.read_dir_names(path)
+    }
+
+    fn copy_permissions(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        RealFsOps.copy_permissions(from, to)
+    }
+}
+
+#[test]
+fn t14_explicit_rollback_failed_compensation_preserves_journal_and_displaced_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let bin_dir = tmp.path().join("bin");
+    let prev_dir = bin_dir.join(".agentchat-old").join("tx-prev");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&prev_dir).unwrap();
+
+    fs::write(bin_dir.join("agentchat"), b"v130-cli").unwrap();
+    fs::write(bin_dir.join("agentchatd"), b"v130-daemon").unwrap();
+    fs::write(prev_dir.join("agentchat"), b"v129-cli").unwrap();
+    fs::write(prev_dir.join("agentchatd"), b"v129-daemon").unwrap();
+
+    // Rename #1 moves agentchat -> displaced, #2 moves agentchatd -> displaced,
+    // #3 moves prev/agentchat -> live, #4 fails moving prev/agentchatd -> live,
+    // and then compensation fails on #5!
+    struct FailSwapAndCompFs {
+        calls: AtomicUsize,
+    }
+    impl FsOps for FailSwapAndCompFs {
+        fn write_and_sync(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            RealFsOps.write_and_sync(path, bytes)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 4 || n == 5 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("injected rename error #{n}"),
+                ));
+            }
+            RealFsOps.rename(from, to)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            RealFsOps.remove_file(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFsOps.remove_dir_all(path)
+        }
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFsOps.create_dir_all(path)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            RealFsOps.exists(path)
+        }
+        fn read_dir_names(&self, path: &Path) -> std::io::Result<Vec<String>> {
+            RealFsOps.read_dir_names(path)
+        }
+        fn copy_permissions(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            RealFsOps.copy_permissions(from, to)
+        }
+    }
+
+    let bins = vec!["agentchat".to_string(), "agentchatd".to_string()];
+    let err = apply_explicit_rollback(
+        &state_dir,
+        &bin_dir,
+        &prev_dir,
+        &bins,
+        &bins,
+        &FailSwapAndCompFs {
+            calls: AtomicUsize::new(0),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("compensation also failed"),
+        "{err}"
+    );
+    // Journal and displaced quarantine dir MUST remain intact so the next invocation recovers!
+    assert!(UpdateJournal::path(&state_dir).exists());
+    let saved: UpdateJournal =
+        serde_json::from_str(&fs::read_to_string(UpdateJournal::path(&state_dir)).unwrap())
+            .unwrap();
+    assert!(saved.quarantine_dir.exists());
+
+    // Subsequent normal recovery restores v130 cleanly and removes the journal.
+    recover_interrupted_journal(&state_dir, &RealFsOps).unwrap();
+    assert_eq!(fs::read(bin_dir.join("agentchat")).unwrap(), b"v130-cli");
+    assert_eq!(
+        fs::read(bin_dir.join("agentchatd")).unwrap(),
+        b"v130-daemon"
+    );
+    assert!(!UpdateJournal::path(&state_dir).exists());
+
+    // Also prove failed removal of a newly-added binary in `rollback_journaled_binaries` returns Err.
+    let added = b"v2-added-tray";
+    fs::write(bin_dir.join("agentchat-tray"), added).unwrap();
+    let mut new_hashes = BTreeMap::new();
+    new_hashes.insert("agentchat-tray".into(), sha256_hex(added));
+    let added_journal = UpdateJournal {
+        tx_id: "tx-add-err".into(),
+        kind: JournalKind::Update,
+        phase: JournalPhase::RollingBack,
+        bin_dir: bin_dir.clone(),
+        stage_dir: bin_dir.join(".agentchat-stage-tx-add-err"),
+        quarantine_dir: bin_dir.join(".agentchat-old").join("tx-add-err"),
+        target_version: Some("0.131".into()),
+        previous_version: Some("0.130".into()),
+        binaries: vec!["agentchat-tray".into()],
+        pre_existing: Vec::new(),
+        pre_hashes: BTreeMap::new(),
+        new_hashes,
+        moved_to_quarantine: Vec::new(),
+        moved_to_live: vec!["agentchat-tray".into()],
+    };
+    let fail_rm = FailOnTargetedRenameFs {
+        fail_on_call: 1,
+        fail_on_remove_name: Some("agentchat-tray".into()),
+        rename_calls: AtomicUsize::new(0),
+    };
+    let rm_err = rollback_journaled_binaries(&added_journal, &fail_rm).unwrap_err();
+    assert!(
+        rm_err
+            .to_string()
+            .contains("remove newly introduced binary"),
+        "{rm_err}"
+    );
+}
+
+#[tokio::test]
+async fn t15_rollback_preflights_backups_before_stopping_daemon_and_unmanaged_restart_respects_drain_outcome()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = test_target(tmp.path());
+    let state_dir = target.paths.state_dir();
+    let bin_dir = tmp.path().join("bin");
+    let prev_dir = bin_dir.join(".agentchat-old").join("tx-prev-incomplete");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&prev_dir).unwrap();
+
+    fs::write(bin_dir.join("agentchat"), b"v130-cli").unwrap();
+    fs::write(bin_dir.join("agentchatd"), b"v130-daemon").unwrap();
+    // Missing `agentchatd` in `prev_dir` -> preflight MUST fail BEFORE calling `shutdown`!
+    fs::write(prev_dir.join("agentchat"), b"v129-cli").unwrap();
+
+    let receipt = InstallReceipt {
+        bin_dir: bin_dir.to_string_lossy().into_owned(),
+        current: Some(InstalledReleaseMeta {
+            version: "0.130".into(),
+            tx_id: Some("tx-cur".into()),
+            archive_sha256: None,
+            sequence: Some(2),
+        }),
+        previous: Some(PreviousInstallMeta {
+            version: "0.129".into(),
+            tx_id: "tx-prev-incomplete".into(),
+            quarantine_dir: prev_dir.to_string_lossy().into_owned(),
+            binaries: vec!["agentchat".into(), "agentchatd".into()],
+        }),
+        binaries: vec!["agentchat".into(), "agentchatd".into()],
+        ..Default::default()
+    };
+    receipt.save(&state_dir).unwrap();
+
+    let shutdown_calls = Arc::new(AtomicUsize::new(0));
+    let shutdown_calls_c = Arc::clone(&shutdown_calls);
+    let rpc = StubRpc {
+        status_fn: Box::new(|| Ok(json!({"running": true, "daemon_version": "0.130"}))),
+        prepare_fn: Box::new(|| Ok(json!({"ok": true}))),
+        shutdown_fn: Box::new(move |_, _| {
+            shutdown_calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"accepted": true}))
+        }),
+    };
+    let runner = StubRunner::smoke_ok("0.129");
+    let linux = PlatformTarget::from_env_consts("linux", "x86_64").unwrap();
+    let env = UpdateEnv {
+        current_version: "0.130",
+        platform: linux,
+        is_interactive: false,
+        trusted_keys: &[],
+        health_gate_timeout: Duration::from_millis(100),
+        health_gate_poll: Duration::from_millis(20),
+        fs_ops: &RealFsOps,
+        runner: &runner,
+        rpc: &rpc,
+    };
+    let opts = UpdateOptions {
+        rollback: true,
+        bin_dir: Some(bin_dir.clone()),
+        ..Default::default()
+    };
+    let cur_ver = ReleaseVersion::parse("0.130").unwrap();
+    let silent = UpdateProgress::silent();
+    let err = super::execute_rollback(
+        &target,
+        &state_dir,
+        &bin_dir,
+        true,
+        false,
+        &opts,
+        &cur_ver,
+        &Brand::CURRENT,
+        &env,
+        &silent,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("is missing"), "{err}");
+    assert_eq!(
+        shutdown_calls.load(Ordering::SeqCst),
+        0,
+        "preflight must fail before stopping the live daemon"
+    );
+
+    // Unmanaged restart: if daemon keeps answering `status` past deadline, return `RestartPending`
+    // with ZERO `spawn_detached` calls!
+    let daemon_path = bin_dir.join("agentchatd");
+    let mut notes = Vec::new();
+    let stuck_rpc = StubRpc {
+        status_fn: Box::new(|| Ok(json!({"running": true}))),
+        prepare_fn: Box::new(|| Ok(json!({"ok": true}))),
+        shutdown_fn: Box::new(|_, _| Ok(json!({"accepted": true}))),
+    };
+    let spawn_runner = StubRunner::smoke_ok("0.130");
+    let mut stuck_res = ServiceRestartResult::default();
+    restart_unmanaged_daemon_with_grace(
+        &daemon_path,
+        &Brand::CURRENT,
+        &mut notes,
+        &spawn_runner,
+        &stuck_rpc,
+        None,
+        Duration::from_millis(60),
+        &mut stuck_res,
+    )
+    .await;
+    assert!(matches!(
+        stuck_res.daemon_outcome,
+        Some(DaemonRestartOutcome::RestartPending(_))
+    ));
+    assert!(spawn_runner.spawned.lock().unwrap().is_empty());
+
+    // Unmanaged restart: `RpcError::Other` (e.g., auth mismatch) MUST also return `RestartPending`
+    // with ZERO `spawn_detached` calls!
+    let other_rpc = StubRpc {
+        status_fn: Box::new(|| Err(RpcError::Other("cookie mismatch".into()))),
+        prepare_fn: Box::new(|| Err(RpcError::Other("cookie mismatch".into()))),
+        shutdown_fn: Box::new(|_, _| Err(RpcError::Other("cookie mismatch".into()))),
+    };
+    let mut other_res = ServiceRestartResult::default();
+    restart_unmanaged_daemon_with_grace(
+        &daemon_path,
+        &Brand::CURRENT,
+        &mut notes,
+        &spawn_runner,
+        &other_rpc,
+        None,
+        Duration::from_millis(60),
+        &mut other_res,
+    )
+    .await;
+    assert!(matches!(
+        other_res.daemon_outcome,
+        Some(DaemonRestartOutcome::RestartPending(_))
+    ));
+    assert!(spawn_runner.spawned.lock().unwrap().is_empty());
+
+    // Unmanaged restart: even when RPC is unavailable, a still-held `daemon.lock` causes `TimedOut`
+    // -> `RestartPending` with ZERO `spawn_detached` calls!
+    let lock_path = state_dir.join("daemon.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.try_lock().unwrap();
+    let offline_rpc = StubRpc::offline();
+    let mut locked_res = ServiceRestartResult::default();
+    restart_unmanaged_daemon_with_grace(
+        &daemon_path,
+        &Brand::CURRENT,
+        &mut notes,
+        &spawn_runner,
+        &offline_rpc,
+        Some(&lock_path),
+        Duration::from_millis(60),
+        &mut locked_res,
+    )
+    .await;
+    assert!(matches!(
+        locked_res.daemon_outcome,
+        Some(DaemonRestartOutcome::RestartPending(_))
+    ));
+    assert!(spawn_runner.spawned.lock().unwrap().is_empty());
+    drop(lock_file);
+}
+
+#[tokio::test]
+async fn t37_and_t41_drift_parse_degradation_systemd_quoting_sha256sum_and_legacy_script() {
+    // 1. T-37 (AST-054): malformed `clients plan --json` degrades to a note when `!strict_errors`,
+    //    and fails when `strict_errors == true`.
+    let tmp = tempfile::tempdir().unwrap();
+    let linux = PlatformTarget::from_env_consts("linux", "x86_64").unwrap();
+    let list_json = r#"{"contract_version":1,"clients":[{"id":"claude","name":"Claude Code","detected":true,"configured":true,"hooks_configured":true,"disabled":false,"claude_channel":false}]}"#.to_string();
+    let bad_plan_runner = StubRunner::new(move |_prog, args, _stdin| {
+        if args.starts_with(&["clients", "list"]) {
+            CommandOutcome {
+                available: true,
+                success: true,
+                stdout: list_json.clone(),
+                stderr: String::new(),
+            }
+        } else {
+            CommandOutcome {
+                available: true,
+                success: true,
+                stdout: "{malformed json".into(),
+                stderr: String::new(),
+            }
+        }
+    });
+    let mut notes = Vec::new();
+    let (degraded_drift, degraded_pending) = super::drift::inspect_client_drift(
+        tmp.path(),
+        linux,
+        &Brand::CURRENT,
+        false,
+        &mut notes,
+        &bad_plan_runner,
+    )
+    .await
+    .unwrap();
+    assert!(degraded_pending.is_none());
+    assert_eq!(degraded_drift.planned_edits, 0);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("Skipped client drift check")),
+        "{notes:?}"
+    );
+    let strict_err = super::drift::inspect_client_drift(
+        tmp.path(),
+        linux,
+        &Brand::CURRENT,
+        true,
+        &mut notes,
+        &bad_plan_runner,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        strict_err.to_string().contains("clients plan --json"),
+        "{strict_err}"
+    );
+
+    // 2. T-37 (FABLE-18): `effective_systemd_exec_starts` handles quoted paths with spaces,
+    //    escaped quotes, `%%`, and `%h/` expansion.
+    let unit = "\
+ExecStart=\"/home/alice smith/.local/bin/agentchatd\" --stdio
+ExecStart=/opt/100%%real/agentchatd
+ExecStart=-%h/.local/bin/agentchatd --flag
+";
+    let parsed = effective_systemd_exec_starts(unit, Some("/home/alice smith"));
+    assert_eq!(
+        parsed,
+        vec![
+            PathBuf::from("/home/alice smith/.local/bin/agentchatd"),
+            PathBuf::from("/opt/100%real/agentchatd"),
+            PathBuf::from("/home/alice smith/.local/bin/agentchatd"),
+        ]
+    );
+    assert!(systemd_unit_owns_binary(
+        "ExecStart=\"/home/alice smith/.local/bin/agentchatd\" --flag\n",
+        Path::new("/home/alice smith/.local/bin/agentchatd"),
+        Some("/home/alice smith"),
+    ));
+
+    // 3. T-37 (FABLE-19): `lookup_sha256sum` skips 1-token lines and rejects conflicting duplicates.
+    let digest_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let digest_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let valid_with_garbage = format!("just_one_token\n{digest_a}  agentchat-linux-amd64.tar.gz\n");
+    assert_eq!(
+        lookup_sha256sum(&valid_with_garbage, "agentchat-linux-amd64.tar.gz").as_deref(),
+        Some(digest_a)
+    );
+    let identical_dup = format!(
+        "{digest_a}  agentchat-linux-amd64.tar.gz\n{digest_a}  *agentchat-linux-amd64.tar.gz\n"
+    );
+    assert_eq!(
+        lookup_sha256sum(&identical_dup, "agentchat-linux-amd64.tar.gz").as_deref(),
+        Some(digest_a)
+    );
+    let conflicting_dup = format!(
+        "{digest_a}  agentchat-linux-amd64.tar.gz\n{digest_b}  agentchat-linux-amd64.tar.gz\n"
+    );
+    assert_eq!(
+        lookup_sha256sum(&conflicting_dup, "agentchat-linux-amd64.tar.gz"),
+        None
+    );
+
+    // 4. T-41 (NEON-023): migrated legacy updater wrapper cleans up `$TMP_INSTALLER` without `exec`.
+    let bin_dir = tmp.path().join("legacy-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let legacy_path = bin_dir.join("agentchat-update");
+    fs::write(
+        &legacy_path,
+        "#!/bin/sh\ncurl -fsSL https://agentchat.dev/install/unix | sh\n",
+    )
+    .unwrap();
+    super::migrate_legacy_updater_script(
+        &bin_dir,
+        Some("https://agentchat.dev"),
+        linux,
+        &Brand::CURRENT,
+        &RealFsOps,
+    );
+    let wrapper = fs::read_to_string(&legacy_path).unwrap();
+    assert!(!wrapper.contains("exec sh \"$TMP_INSTALLER\""));
+    assert!(
+        wrapper.contains(
+            "sh \"$TMP_INSTALLER\" \"$@\"; rc=$?; rm -f \"$TMP_INSTALLER\"; exit \"$rc\""
+        ),
+        "{wrapper}"
+    );
 }

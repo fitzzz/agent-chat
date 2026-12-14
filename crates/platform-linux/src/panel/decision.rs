@@ -32,6 +32,7 @@ const TICK: Duration = Duration::from_millis(250);
 struct RenderKey {
     cards: Vec<CardModel>,
     completed: Vec<Option<&'static str>>,
+    errors: Vec<Option<String>>,
     replying: DecisionFocus,
     overflow: usize,
     suppressed: bool,
@@ -238,6 +239,7 @@ impl DecisionWindow {
         drop(cards);
         let key = RenderKey {
             completed: models.iter().map(|m| ui.completed(&m.hold)).collect(),
+            errors: models.iter().map(|m| ui.action_error(&m.hold)).collect(),
             cards: models,
             replying: self.focus.borrow().clone(),
             overflow: shown.len().saturating_sub(MAX_FLOATING_CARDS),
@@ -262,9 +264,10 @@ impl DecisionWindow {
             return;
         }
         let mut focus_entry = None;
-        for (card, done) in key.cards.iter().zip(&key.completed) {
+        for ((card, done), err) in key.cards.iter().zip(&key.completed).zip(&key.errors) {
             let state = CardState {
                 completed: *done,
+                error: err.clone(),
                 replying: key.replying.is_replying(&card.hold),
                 draft: ui.draft(&card.hold),
                 countdown: card

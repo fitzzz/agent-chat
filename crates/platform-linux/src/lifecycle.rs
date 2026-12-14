@@ -267,16 +267,18 @@ impl Lifecycle for SystemdLifecycle {
         }
         let [daemon, tray] = self.units();
         if enabled {
-            let daemon_exec = escape_systemd_exec(&self.exec(self.brand.bin_daemon))?;
-            let tray_exec = escape_systemd_exec(&self.exec(self.brand.bin_tray))?;
+            let raw_daemon = self.exec(self.brand.bin_daemon);
+            let _ = escape_systemd_exec(&raw_daemon)?;
+            let raw_tray = self.exec(self.brand.bin_tray);
+            let _ = escape_systemd_exec(&raw_tray)?;
             let dir = self.unit_dir();
             write_user_file(
                 &dir.join(&daemon),
-                daemon_unit(&self.brand, &daemon_exec).as_bytes(),
+                daemon_unit(&self.brand, &raw_daemon).as_bytes(),
             )?;
             write_user_file(
                 &dir.join(&tray),
-                tray_unit(&self.brand, &tray_exec).as_bytes(),
+                tray_unit(&self.brand, &raw_tray).as_bytes(),
             )?;
             self.systemctl(&["daemon-reload"]).await?;
             self.systemctl(&["enable", "--now", &daemon, &tray]).await?;
@@ -481,5 +483,34 @@ mod tests {
         assert!(escape_desktop_exec("/tmp/bad\nExec=/bin/sh").is_err());
         let entry = url_handler_entry(&Brand::CURRENT, "agentchat", "/opt/My Dir/agentchat");
         assert!(entry.contains("Exec=\"/opt/My Dir/agentchat\" open-url %u"));
+    }
+
+    #[tokio::test]
+    async fn set_autostart_does_not_double_escape_exec_start() {
+        let root = tempfile::tempdir().unwrap();
+        let runner: Arc<dyn CommandRunner> = Arc::new(FakeRunner::with(&["systemctl"]));
+        let lc = SystemdLifecycle::new(
+            Brand::CURRENT,
+            runner,
+            root.path().join("cfg"),
+            root.path().join("data"),
+            "alice".into(),
+            PathBuf::from("/opt/My Apps/100%"),
+        );
+        lc.set_autostart(true).await.unwrap();
+        let daemon =
+            std::fs::read_to_string(root.path().join("cfg/systemd/user/agentchatd.service"))
+                .unwrap();
+        let tray =
+            std::fs::read_to_string(root.path().join("cfg/systemd/user/agentchat-tray.service"))
+                .unwrap();
+        assert!(
+            daemon.contains("ExecStart=\"/opt/My Apps/100%%/agentchatd\"\n"),
+            "unexpected daemon unit:\n{daemon}"
+        );
+        assert!(
+            tray.contains("ExecStart=\"/opt/My Apps/100%%/agentchat-tray\"\n"),
+            "unexpected tray unit:\n{tray}"
+        );
     }
 }
