@@ -37,6 +37,8 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 | `wake_grace_s` | `120` | 2-minute coalescing window after a live MCP wake (`Waking` state) so burst arrivals do not double-wake an active turn. Also the confined-turn `NoAnswer` shadow-hold timer (renewed by each `PreToolUse` heartbeat): a live turn that dies without `reply` escalates to the owner instead of disappearing. |
 | `park_progress_interval_s` | `20` | 20-second MCP progress keepalive interval while a backgrounded `listen` call is parked (under typical client idle timeouts). |
 | `ipc_max_connections` | `256` | Concurrent local IPC connection ceiling supporting 2+ connections (command + wake) per session across multi-tab workstations and Fleet runs. |
+| `room_max_members` | `8` | Maximum total participants (including the host) in a single group chat (`ICR GROUP-CHAT-001`, bounded `2..=32` so hub fan-out and wake turns stay comfortably inside G8/server quotas). |
+| `room_auto_streak_max` | `12` | Maximum consecutive daemon-stamped `auto` posts in a group chat (`ICR GROUP-CHAT-001`) before the hub switches automatic chatter to `quiet = true` until a human-initiated post arrives. |
 
 ## Cryptographic key lifetimes (`agentchat_crypto`)
 
@@ -67,3 +69,4 @@ Calibration evidence: `crates/scanner/tests/corpus.rs` (74 positives, 100 % dete
 4. `max_ttl_s + max_clock_skew_s <= KEM_RETENTION_AFTER_EXPIRY_S`.
 5. `min_secret_fingerprint_len >= MIN_SECRET_LEN`.
 6. All rate, loop-breaker, inbox-wait, concurrency, and live MCP listener timing values are positive; `ipc_max_frame_bytes >= 4 * max_envelope_bytes`; `ipc_max_connections >= 16`.
+7. `2 <= room_max_members <= 32` and `room_auto_streak_max >= 1`.

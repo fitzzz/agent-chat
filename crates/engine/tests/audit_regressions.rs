@@ -1752,6 +1752,7 @@ async fn es73_optional_target_none_routes_via_grant_session() {
             text: "Does target=None route via grant.session?".into(),
             refs: vec![],
             turn_budget: None,
+            room: None,
         }),
     };
     let hdr = agentchat_protocol::EnvelopeHeader {

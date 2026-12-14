@@ -417,6 +417,8 @@ pub struct Limits {
     pub wake_grace_s: u32,
     pub park_progress_interval_s: u32,
     pub ipc_max_connections: usize,
+    pub room_max_members: u16,
+    pub room_auto_streak_max: u16,
 }
 
 impl Default for Limits {
@@ -443,6 +445,8 @@ impl Default for Limits {
             wake_grace_s: 120,
             park_progress_interval_s: 20,
             ipc_max_connections: 256,
+            room_max_members: 8,
+            room_auto_streak_max: 12,
         }
     }
 }
@@ -893,6 +897,12 @@ impl Limits {
         if self.ipc_max_connections < 16 {
             return Err(LimitsError("ipc_max_connections must be at least 16"));
         }
+        if self.room_max_members < 2 || self.room_max_members > 32 {
+            return Err(LimitsError("room_max_members must be between 2 and 32"));
+        }
+        if self.room_auto_streak_max == 0 {
+            return Err(LimitsError("room_auto_streak_max must be positive"));
+        }
         Ok(())
     }
 }
@@ -1264,12 +1274,22 @@ pub fn validate_control_envelope(
         BodyKind::Control(
             Control::GrantRevoked { grant }
             | Control::SessionDisconnect { grant, .. }
-            | Control::SessionConnect { grant, .. },
+            | Control::SessionConnect { grant, .. }
+            | Control::RoomState { grant, .. },
         ) if grant != &header.grant => Err((
             Stage::Authorization,
             "g4:control_grant_mismatch",
             ReasonCode::NotAuthorized,
         )),
+        BodyKind::Control(Control::RoomState { members, .. })
+            if members.len() > usize::from(limits.room_max_members) =>
+        {
+            Err((
+                Stage::Authorization,
+                "g4:room_members_exceed_limit",
+                ReasonCode::NotAuthorized,
+            ))
+        }
         BodyKind::Control(_) => Ok(()),
         _ => Err((
             Stage::Structure,
@@ -1427,6 +1447,9 @@ pub fn evaluate_inbound(
                     // Authenticated by the engine via the grant snapshot + `share_link_proof`.
                     grant == &header.grant
                 }
+                BodyKind::Control(Control::RoomState { grant, members, .. }) => {
+                    grant == &header.grant && members.len() <= usize::from(limits.room_max_members)
+                }
                 BodyKind::Control(Control::ShareRedeem { .. } | Control::ShareAccept { .. }) => {
                     true
                 }
@@ -1557,9 +1580,11 @@ fn evaluate_request(
     }
 
     // An action request only rides an automatic route when it carries an `ActGrant`; only then
-    // does it consume the per-thread automatic turn budget. Legacy `Inform` canonicalized to
-    // `Ask` now consumes the exact same G8/G9 budget and loop-breaker limits.
-    let act_candidate = effective_intent == Intent::RequestAction && ctx.act_grant.is_some();
+    // does it consume the per-thread automatic turn budget. Group-chat requests (`req.room.is_some()`)
+    // NEVER route `RequestAction` or `Handoff` automatically (ICR GROUP-CHAT-001). Legacy `Inform`
+    // canonicalized to `Ask` now consumes the exact same G8/G9 budget and loop-breaker limits.
+    let act_candidate =
+        req.room.is_none() && effective_intent == Intent::RequestAction && ctx.act_grant.is_some();
     let consumes_budget = effective_intent == Intent::Ask || act_candidate;
     if consumes_budget && ctx.budget_exceeded {
         return hold(
@@ -1923,6 +1948,36 @@ pub fn build_session_closed_doorbell(
         redactions: 0,
     };
     Some(Cleared::mint(doorbell, receipt))
+}
+
+/// Mints a zero-free-text `DoorbellKind::NoteAvailable` wake for a daemon-authored notice
+/// (such as group-chat join/leave/auto-pause notices, ICR GROUP-CHAT-001). Every string is
+/// reduced to a [`SafeLabel`] so zero peer free text can enter (Law L6).
+#[must_use]
+pub fn build_daemon_notice_doorbell(
+    envelope_id: EnvelopeId,
+    from_label: &str,
+    topic_label: &str,
+    ticket: TaskId,
+    now: Timestamp,
+) -> Cleared<Doorbell> {
+    let doorbell = Doorbell {
+        kind: DoorbellKind::NoteAvailable,
+        from: SafeLabel::new(from_label),
+        thread_label: SafeLabel::new(topic_label),
+        ticket,
+    };
+    let receipt = Receipt {
+        envelope_id,
+        evaluated_at: now,
+        stages: vec![StageOutcome {
+            stage: Stage::Route,
+            passed: true,
+            note: Some("daemon:notice".to_string()),
+        }],
+        redactions: 0,
+    };
+    Cleared::mint(doorbell, receipt)
 }
 
 /// Mints a zero-free-text `Cleared<QuietNote>` from a `Cleared<InboundDelivery>`.
@@ -2326,6 +2381,69 @@ pub fn frame_peer_message(frame: &PeerFrame<'_>) -> String {
          {body}\n\
          {FRAME_OPEN_SENTINEL}END PEER MESSAGE ticket={ticket}{FRAME_CLOSE_SENTINEL}"
     )
+}
+
+/// Group-chat banner metadata for [`frame_room_peer_message`] (ICR GROUP-CHAT-001).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomFrameMeta<'a> {
+    pub to: &'a str,
+    pub room: &'a str,
+    pub participants: &'a [String],
+}
+
+/// Maximum number of participant labels rendered inside `participants="..."`.
+const ROOM_FRAME_MAX_PARTICIPANTS: usize = 8;
+
+fn sanitize_room_csv_labels(raw: &str, max_items: usize) -> String {
+    let parts: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(max_items)
+        .map(|s| SafeLabel::new(s).as_str().to_owned())
+        .collect();
+    if parts.is_empty() {
+        SafeLabel::new(raw).as_str().to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Canonical single-pass Ring-0 frame for group-chat messages (ICR GROUP-CHAT-001).
+/// Sanitizes every participant label independently with `SafeLabel` (max 8 entries)
+/// so multi-member rosters never truncate off later owners while zero untrusted bytes
+/// can forge banner attributes or sentinels.
+#[must_use]
+pub fn frame_room_peer_message(frame: &PeerFrame<'_>, meta: &RoomFrameMeta<'_>) -> String {
+    let ticket = sanitize_header_token(frame.ticket);
+    let source = frame.source.as_token();
+    let intent = sanitize_header_token(frame.intent);
+    let from = SafeLabel::new(frame.from);
+    let to = sanitize_room_csv_labels(meta.to, ROOM_FRAME_MAX_PARTICIPANTS);
+    let room = SafeLabel::new(meta.room);
+    let participants: Vec<String> = meta
+        .participants
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .take(ROOM_FRAME_MAX_PARTICIPANTS)
+        .map(|p| SafeLabel::new(p).as_str().to_owned())
+        .collect();
+    let body = neutralize_peer_body(frame.text);
+    if participants.is_empty() {
+        format!(
+            "{FRAME_OPEN_SENTINEL}START PEER MESSAGE ticket={ticket} source={source} intent={intent} from=\"{from}\" to=\"{to}\" room=\"{room}\"{FRAME_CLOSE_SENTINEL}\n\
+             {body}\n\
+             {FRAME_OPEN_SENTINEL}END PEER MESSAGE ticket={ticket}{FRAME_CLOSE_SENTINEL}"
+        )
+    } else {
+        let joined = participants.join(", ");
+        format!(
+            "{FRAME_OPEN_SENTINEL}START PEER MESSAGE ticket={ticket} source={source} intent={intent} from=\"{from}\" to=\"{to}\" room=\"{room}\" participants=\"{joined}\"{FRAME_CLOSE_SENTINEL}\n\
+             {body}\n\
+             {FRAME_OPEN_SENTINEL}END PEER MESSAGE ticket={ticket}{FRAME_CLOSE_SENTINEL}"
+        )
+    }
 }
 
 fn clean_opt_label(raw: Option<&str>) -> Option<String> {

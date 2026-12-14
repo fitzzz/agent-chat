@@ -113,6 +113,7 @@ pub fn request(intent: Intent, text: &str) -> EnvelopeBody {
         text: text.to_string(),
         refs: Vec::new(),
         turn_budget: None,
+        room: None,
     }))
 }
 
@@ -122,6 +123,7 @@ pub fn request_with_refs(intent: Intent, text: &str, refs: Vec<ContentRef>) -> E
         text: text.to_string(),
         refs,
         turn_budget: None,
+        room: None,
     }))
 }
 
@@ -138,6 +140,7 @@ pub fn reply(text: &str) -> EnvelopeBody {
             binding_generation: 1,
             sources: Vec::new(),
         },
+        author: None,
     }))
 }
 

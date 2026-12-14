@@ -579,6 +579,7 @@ impl Engine {
                     binding_generation: session.binding_generation,
                     sources,
                 },
+                author: None,
             }),
         };
         match self.send_body(&d.from, &d.grant, body, false).await {
@@ -669,6 +670,10 @@ impl Engine {
                             source: agentchat_policy::PeerOrigin::Peer,
                             from_device: None,
                             item_kind: Some(agentchat_policy::InboxItemKind::DaemonNotice),
+                            room: None,
+                            to: None,
+                            participants: Vec::new(),
+                            reply_expected: None,
                         },
                         is_note: true,
                         lease: None,
@@ -681,6 +686,10 @@ impl Engine {
                         peer_route_grant: None,
                         session: None,
                         seq: 0,
+                        reply_optional: false,
+                        quiet_ride_along: false,
+                        room_session: None,
+                        room_host: None,
                     });
                     true
                 } else {

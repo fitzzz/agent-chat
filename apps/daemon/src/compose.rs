@@ -1068,6 +1068,7 @@ mod tests {
                     binding_generation: 1,
                     sources: Vec::new(),
                 },
+                author: None,
             }),
         };
         let mut rng_seal = SeedRng::new([99; 32]);

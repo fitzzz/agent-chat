@@ -39,8 +39,19 @@ pub(crate) fn preambles_for_items(
     let mut own_open = false;
     let mut has_peer = false;
     let mut peer_open = false;
+    let mut group_directed = false;
+    let mut group_optional = false;
     for item in items {
         if item.item_kind == Some(InboxItemKind::DaemonNotice) {
+            continue;
+        }
+        if item.room.is_some() {
+            has_peer = true;
+            if item.reply_expected == Some(true) {
+                group_directed = true;
+            } else {
+                group_optional = true;
+            }
             continue;
         }
         let is_open = match item.item_kind {
@@ -60,8 +71,17 @@ pub(crate) fn preambles_for_items(
     }
     let preamble_own =
         has_own.then(|| guidance::preamble(PeerOrigin::ThisComputer, own_open).to_string());
-    let preamble_peer =
-        has_peer.then(|| guidance::preamble(PeerOrigin::Peer, peer_open).to_string());
+    let preamble_peer = if !has_peer {
+        None
+    } else if group_directed {
+        Some(guidance::PREAMBLE_GROUP_DIRECTED.to_string())
+    } else if peer_open {
+        Some(guidance::PREAMBLE_PEER_OPEN.to_string())
+    } else if group_optional {
+        Some(guidance::PREAMBLE_GROUP_OPTIONAL.to_string())
+    } else {
+        Some(guidance::PREAMBLE_PEER_CLOSED.to_string())
+    };
     (preamble_own, preamble_peer)
 }
 
@@ -515,11 +535,38 @@ impl Engine {
         }
         peers.extend(fallback_by_owner.into_values());
 
+        let (group_chats, co_members) = self
+            .active_group_chats_for_caller(caller.endpoint.as_ref(), query)
+            .await;
+        for cm in co_members {
+            if let Some(existing) = peers.iter_mut().find(|p| p.participant == cm.participant) {
+                for s in cm.shared_sessions {
+                    if !existing
+                        .shared_sessions
+                        .iter()
+                        .any(|e| e.session == s.session)
+                    {
+                        existing.shared_sessions.push(s);
+                    }
+                }
+                for d in cm.devices {
+                    if !existing.devices.iter().any(|e| e.name == d.name) {
+                        existing.devices.push(d);
+                    }
+                }
+            } else {
+                peers.push(cm);
+            }
+        }
+
         let matched = peers
             .into_iter()
             .filter(|peer| matches_query(&peer_haystacks(peer), query))
             .collect();
-        Ok(FindPeerResult { peers: matched })
+        Ok(FindPeerResult {
+            peers: matched,
+            group_chats,
+        })
     }
 
     /// Resolves an `ask` target by display name, handle, device name (`office-pc`),
@@ -676,12 +723,41 @@ impl Engine {
                 "answer the current peer request with `reply` before asking anyone".to_string(),
             ));
         }
+        if let Some(resolved_room) = self.resolve_room_target(
+            caller.endpoint.as_ref(),
+            &params.peer,
+            params.thread.as_ref(),
+        )? {
+            let target_route = resolved_room.route_key();
+            if let Some(turn) = &confined
+                && target_route != self.peer_route_key_for_turn(turn)
+            {
+                return Err(EngineError::Forbidden(
+                    "during a peer turn you can only ask inside the same group chat (max_hops = 1)"
+                        .to_string(),
+                ));
+            }
+            let legacy_inform_coerced = params.intent == agentchat_protocol::Intent::Inform;
+            if legacy_inform_coerced {
+                let mut st = self.state();
+                st.legacy_inform_outbound = st.legacy_inform_outbound.saturating_add(1);
+            }
+            return self
+                .ask_group(
+                    caller,
+                    params,
+                    resolved_room,
+                    confined.as_ref(),
+                    legacy_inform_coerced,
+                )
+                .await;
+        }
         let share = self
             .resolve_peer(caller.endpoint.as_ref(), &params.peer)
             .await?;
         let target_route = self.peer_route_key(&share.owner, Some(&share.grant));
         if let Some(turn) = &confined
-            && target_route != self.peer_route_key(&turn.peer, turn.peer_route_grant.as_ref())
+            && target_route != self.peer_route_key_for_turn(turn)
         {
             // Cooling: only the same connected peer route (A -> B -> C stays blocked).
             return Err(EngineError::Forbidden(
@@ -731,6 +807,8 @@ impl Engine {
                 guidance: None,
                 preamble_own: None,
                 preamble_peer: None,
+                posted_to: Vec::new(),
+                room_title: None,
             });
         };
         let wire_task = if is_local_loopback {
@@ -767,6 +845,7 @@ impl Engine {
                 text: params.text.clone(),
                 refs: params.refs.clone(),
                 turn_budget,
+                room: None,
             }),
         };
         let wait_s = params
@@ -799,6 +878,10 @@ impl Engine {
                     waiting: 0,
                     content_waiters: 0,
                     live_approved: false,
+                    reply_optional: false,
+                    room_session: None,
+                    room_host: None,
+                    room_author_label: None,
                 },
             );
             st.outbound_tickets.insert(
@@ -889,6 +972,8 @@ impl Engine {
                     guidance: None,
                     preamble_own: None,
                     preamble_peer: None,
+                    posted_to: Vec::new(),
+                    room_title: None,
                 });
             }
             Ok(SendOutcome::Blocked(code)) => {
@@ -924,6 +1009,8 @@ impl Engine {
                     guidance: None,
                     preamble_own: None,
                     preamble_peer: None,
+                    posted_to: Vec::new(),
+                    room_title: None,
                 });
             }
             Err(e) => {
@@ -1022,7 +1109,20 @@ impl Engine {
             guidance: legacy_inform_coerced.then(|| guidance::INTENT_RETIRED_NOTICE.to_string()),
             preamble_own,
             preamble_peer,
+            posted_to: Vec::new(),
+            room_title: None,
         })
+    }
+
+    pub(crate) async fn wait_settled_or_crossing_pub(
+        &self,
+        task: &agentchat_protocol::TaskId,
+        endpoint: Option<&agentchat_ports::EndpointId>,
+        target_route: &PeerRouteKey,
+        timeout_ms: u64,
+    ) -> Option<Ticket> {
+        self.wait_settled_or_crossing(task, endpoint, target_route, timeout_ms)
+            .await
     }
 
     /// Inline `ask` wait that also returns early when the SAME peer route's crossing request is
@@ -1132,6 +1232,11 @@ impl Engine {
             _ if caller.is_local_human() => {}
             _ => return Err(EngineError::Forbidden("reply not permitted".to_string())),
         }
+        if ticket.reply_optional && ticket.room_session.is_some() {
+            return self
+                .reply_optional_group(caller, &ticket, params.text, params.refs)
+                .await;
+        }
         let binding_generation = match &ticket.session {
             Some(s) => self
                 .session_record(s)
@@ -1146,6 +1251,8 @@ impl Engine {
         let wire_task = self
             .bridge_receiver_to_asker(&ticket.task)
             .unwrap_or_else(|| ticket.task.clone());
+        let reply_text_for_fanout = params.text.clone();
+        let reply_refs_for_fanout = params.refs.clone();
         let body = EnvelopeBody {
             thread: ticket.thread.clone(),
             task: wire_task,
@@ -1169,6 +1276,7 @@ impl Engine {
                     binding_generation,
                     sources: Vec::new(),
                 },
+                author: None,
             }),
         };
         match self
@@ -1201,6 +1309,25 @@ impl Engine {
                     self.cool_confined_turn(ep, &ticket.task).await;
                 }
                 self.persist_live_deliveries().await;
+                // When the host answers a host-directed group ticket, fan out the host's answer
+                // to all other group members so bystanders wake ONCE with Q+A together.
+                if let Some(room_sid) = &ticket.room_session
+                    && self
+                        .state()
+                        .host_rooms
+                        .get(room_sid)
+                        .is_some_and(|r| r.active)
+                {
+                    self.hub_fanout_host_reply(
+                        room_sid,
+                        &ticket.grant,
+                        &ticket.peer.participant,
+                        &ticket.thread,
+                        &reply_text_for_fanout,
+                        &reply_refs_for_fanout,
+                    )
+                    .await;
+                }
                 let (peer_display, _) = self.peer_display(&ticket.peer).await;
                 let session_title = match &ticket.session {
                     Some(s) => match self.session_record(s).await {
@@ -1304,8 +1431,10 @@ impl Engine {
             } else {
                 let mut matched = Vec::new();
                 let mut released = Vec::new();
-                let mut live_taken = false;
+                let mut batch = crate::live::LiveBatchState::default();
                 let local_pairs = st.local_pairs.clone();
+                let host_rooms = st.host_rooms.clone();
+                let guest_rooms = st.guest_rooms.clone();
                 let mut keep = Vec::with_capacity(st.inbox.len());
                 for entry in std::mem::take(&mut st.inbox) {
                     let note_ok = params.include_notes || !entry.is_note;
@@ -1327,8 +1456,10 @@ impl Engine {
                             &filter,
                             &me,
                             &local_pairs,
+                            &host_rooms,
+                            &guest_rooms,
                             &entry,
-                            &mut live_taken,
+                            &mut batch,
                         );
                     if visible {
                         if let Some(cap) = entry.live_capability {
@@ -1360,11 +1491,12 @@ impl Engine {
                 matched
             }
         };
-        let items: Vec<InboxItem> = matched_entries
+        let mut items: Vec<InboxItem> = matched_entries
             .iter()
             .map(|entry| self.reclassify_inbox_entry_sync(entry))
             .collect();
         let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
+        crate::room::gate_inbox_items_for_caller(caller, &mut items);
         InboxResult {
             items,
             wake: WakePath::NextTurn,
@@ -1489,6 +1621,11 @@ impl Engine {
             }
             return RevalidateOutcome::Keep(Some(orig_cap));
         }
+        if entry.room_session.is_some() || ticket.room_session.is_some() {
+            return RevalidateOutcome::Keep(Some(
+                agentchat_policy::confine::ConfineCapability::ReadOnly,
+            ));
+        }
         let current_cap = self.live_ask_capability(&session);
         let effective_cap = if orig_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
             || current_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
@@ -1536,17 +1673,50 @@ impl Engine {
                 Some(t) if t.phase == agentchat_policy::confine::ConfinePhase::Answering => {
                     crate::live::LiveFilter::OnlyTicket(t.ticket.clone())
                 }
-                Some(t) => crate::live::LiveFilter::SamePeer(crate::local::route_key_with_pairs(
+                Some(t) => crate::live::LiveFilter::SamePeer(crate::room::route_key_with_rooms(
                     &me,
                     &st.local_pairs,
+                    &st.host_rooms,
+                    &st.guest_rooms,
                     &t.peer,
                     t.peer_route_grant.as_ref(),
+                    t.room_host.as_ref(),
+                    t.room_session.as_ref(),
                 )),
             };
             // Atomic live-turn reservation check (ES-07): if another concurrent `inbox` or `wait`
             // already reserved this endpoint for a live turn, do not release a second one.
-            let mut live_taken = st.live_turn_reservations.contains_key(ep);
+            let mut batch = crate::live::LiveBatchState {
+                directed_taken: st.live_turn_reservations.contains_key(ep),
+                room: None,
+            };
             let local_pairs = st.local_pairs.clone();
+            let host_rooms = st.host_rooms.clone();
+            let guest_rooms = st.guest_rooms.clone();
+            // Quiet ride-along entries (e.g. a bystander copy of a directed question) stay
+            // buffered until a waking arrival in the same room (or an already-active Cooling turn
+            // for that room) releases them together in chronological order.
+            let mut waking_rooms: BTreeSet<crate::origin::PeerRouteKey> = BTreeSet::new();
+            if let crate::live::LiveFilter::SamePeer(
+                ref rk @ crate::origin::PeerRouteKey::Room { .. },
+            ) = filter
+            {
+                waking_rooms.insert(rk.clone());
+            }
+            for e in &st.inbox {
+                if !e.quiet_ride_along
+                    && e.lease.is_none()
+                    && e.endpoint.as_ref() == Some(ep)
+                    && (include_notes || !e.is_note)
+                    && ticket_filter.is_none_or(|tk| e.item.ticket == *tk)
+                    && let (Some(h), Some(s)) = (&e.room_host, &e.room_session)
+                {
+                    waking_rooms.insert(crate::origin::PeerRouteKey::Room {
+                        host: h.clone(),
+                        session: s.clone(),
+                    });
+                }
+            }
             for entry in &mut st.inbox {
                 if matched_entries.len() >= limit {
                     break;
@@ -1556,17 +1726,31 @@ impl Engine {
                 let lease_ok = active_lease_ticket
                     .as_ref()
                     .is_none_or(|tk| entry.item.ticket == *tk);
+                let quiet_ok = !entry.quiet_ride_along
+                    || ticket_filter.is_some()
+                    || match (&entry.room_host, &entry.room_session) {
+                        (Some(h), Some(s)) => {
+                            waking_rooms.contains(&crate::origin::PeerRouteKey::Room {
+                                host: h.clone(),
+                                session: s.clone(),
+                            })
+                        }
+                        _ => false,
+                    };
                 let visible = note_ok
                     && ticket_ok
                     && lease_ok
+                    && quiet_ok
                     && entry.lease.is_none()
                     && entry.endpoint.as_ref() == Some(ep)
                     && crate::live::live_entry_visible(
                         &filter,
                         &me,
                         &local_pairs,
+                        &host_rooms,
+                        &guest_rooms,
                         entry,
-                        &mut live_taken,
+                        &mut batch,
                     );
                 if visible {
                     entry.lease = Some((delivery.clone(), conn));
@@ -1785,6 +1969,7 @@ impl Engine {
                 items.push(item);
             }
             let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
+            crate::room::gate_inbox_items_for_caller(caller, &mut items);
             return (
                 InboxResult {
                     items,
@@ -1812,7 +1997,7 @@ impl Engine {
             );
         };
         let delivery = self.next_delivery_id();
-        let (_, items) = self
+        let (_, mut items) = self
             .collect_leased_inbox_batch(
                 ep,
                 conn,
@@ -1826,6 +2011,7 @@ impl Engine {
             .await;
         let delivery_opt = (!items.is_empty()).then_some(delivery);
         let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
+        crate::room::gate_inbox_items_for_caller(caller, &mut items);
         (
             InboxResult {
                 items,

@@ -729,6 +729,7 @@ async fn same_pc_loopback_three_endpoints_isolated_and_zero_network() {
             text: "spoofed".into(),
             refs: vec![],
             turn_budget: None,
+            room: None,
         }),
     };
     let mut rng = EntropyRng(entropy.as_ref());

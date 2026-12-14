@@ -83,6 +83,7 @@ fn body(text: &str) -> EnvelopeBody {
             text: text.to_owned(),
             refs: Vec::new(),
             turn_budget: None,
+            room: None,
         }),
     }
 }

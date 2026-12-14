@@ -79,6 +79,7 @@ pub fn cleared(from: &str, thread: &str) -> (Cleared<Doorbell>, Cleared<QuietNot
                 binding_generation: 1,
                 sources: Vec::new(),
             },
+            author: None,
         }),
     };
     let body_bytes = serde_json::to_vec(&body).unwrap();

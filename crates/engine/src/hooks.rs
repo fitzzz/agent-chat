@@ -83,6 +83,7 @@ impl Engine {
                 let found = st.inbox.iter_mut().find(|entry| {
                     entry.endpoint.as_ref() == Some(endpoint)
                         && !entry.is_note
+                        && !entry.quiet_ride_along
                         && entry.lease.is_none()
                         && entry.last_ring_floor
                         && !entry.nudged
@@ -124,6 +125,7 @@ impl Engine {
                     .filter(|entry| {
                         entry.endpoint.as_ref() == Some(endpoint)
                             && !entry.is_note
+                            && !entry.quiet_ride_along
                             && entry.lease.is_none()
                     })
                     .map(doorbell_for_entry)

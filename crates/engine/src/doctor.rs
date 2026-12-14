@@ -29,6 +29,18 @@ pub struct DoctorReport {
     /// envelopes unified onto `Intent::Ask` in this daemon boot.
     #[serde(default)]
     pub legacy_inform_inbound: u64,
+    /// Number of active group chats hosted by this daemon (ICR GROUP-CHAT-001).
+    #[serde(default)]
+    pub groups_hosted: u32,
+    /// Number of legacy (non-`room_v1`) members across active hosted group chats.
+    #[serde(default)]
+    pub group_legacy_members: u32,
+    /// Cumulative sequence gaps observed across guest group chats during this boot.
+    #[serde(default)]
+    pub group_seq_gaps: u64,
+    /// Cumulative hub auto-streak breaker trips during this boot.
+    #[serde(default)]
+    pub group_breaker_trips: u64,
 }
 
 impl Engine {
@@ -79,8 +91,19 @@ impl Engine {
             degraded_recovery_keys,
             legacy_inform_outbound,
             legacy_inform_inbound,
+            groups_hosted,
+            group_legacy_members,
+            group_seq_gaps,
+            group_breaker_trips,
         ) = {
             let st = self.state();
+            let active_rooms: Vec<_> = st.host_rooms.values().filter(|r| r.active).collect();
+            let groups_hosted = u32::try_from(active_rooms.len()).unwrap_or(u32::MAX);
+            let legacy_count: usize = active_rooms
+                .iter()
+                .map(|r| r.members.values().filter(|m| m.legacy).count())
+                .sum();
+            let group_legacy_members = u32::try_from(legacy_count).unwrap_or(u32::MAX);
             (
                 st.holds.len().saturating_add(st.action_holds.len()),
                 st.tampered_holds,
@@ -90,6 +113,10 @@ impl Engine {
                     .collect::<Vec<_>>(),
                 st.legacy_inform_outbound,
                 st.legacy_inform_inbound,
+                groups_hosted,
+                group_legacy_members,
+                st.group_seq_gaps,
+                st.group_breaker_trips,
             )
         };
         if tampered_holds > 0 {
@@ -117,6 +144,10 @@ impl Engine {
             problems,
             legacy_inform_outbound,
             legacy_inform_inbound,
+            groups_hosted,
+            group_legacy_members,
+            group_seq_gaps,
+            group_breaker_trips,
         }
     }
 }

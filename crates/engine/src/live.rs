@@ -57,8 +57,9 @@ use crate::engine::{
     MAX_TRACKED_THREADS, Ticket, sanitize_label,
 };
 use crate::holds::DecideOutcome;
-use crate::local::{LocalPair, route_key_with_pairs};
+use crate::local::LocalPair;
 use crate::origin::{OriginEvidence, PeerRouteKey};
+use crate::room::{GuestRoom, HostRoom, route_key_with_rooms};
 
 /// `local_settings` key of the account-wide "Actions from my other computers" default.
 pub const ACCOUNT_OWN_COMPUTERS_KEY: &str = "account_allow_own_computer_actions";
@@ -126,6 +127,12 @@ pub struct ConfinedTurn {
     /// Local-pair grant ID used to compute `PeerRouteKey` for same-PC isolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_route_grant: Option<GrantId>,
+    /// Canonical host `SharedSessionId` when this turn belongs to a group chat (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_session: Option<SharedSessionId>,
+    /// Host device address when this turn belongs to a group chat (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_host: Option<DeviceAddr>,
 }
 
 /// A pending action escalation (Wait-or-Park decision card).
@@ -216,31 +223,98 @@ pub(crate) enum LiveFilter {
     SamePeer(PeerRouteKey),
 }
 
-/// Decides whether `entry` may be released under `filter`; `live_taken` enforces one live
-/// request per release.
+/// Per-release batching state allowing multiple `reply_optional` / quiet ride-along entries
+/// from the SAME group chat room to coalesce into ONE wake while keeping 1:1 and cross-room
+/// entries strictly isolated (ICR GROUP-CHAT-001).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveBatchState {
+    pub directed_taken: bool,
+    pub room: Option<PeerRouteKey>,
+}
+
+/// Decides whether `entry` may be released under `filter`; `batch` enforces at most one directed
+/// live request per release while coalescing `reply_optional` / quiet ride-along entries from the
+/// same group room.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure inbox filter over borrowed Engine::state maps"
+)]
 pub(crate) fn live_entry_visible(
     filter: &LiveFilter,
     me: &DeviceAddr,
     local_pairs: &BTreeMap<GrantId, LocalPair>,
+    host_rooms: &BTreeMap<SharedSessionId, HostRoom>,
+    guest_rooms: &BTreeMap<GrantId, GuestRoom>,
     entry: &InboxEntry,
-    live_taken: &mut bool,
+    batch: &mut LiveBatchState,
 ) -> bool {
     let is_live = entry.live_capability.is_some();
+    let entry_route = entry.peer.as_ref().map(|p| {
+        route_key_with_rooms(
+            me,
+            local_pairs,
+            host_rooms,
+            guest_rooms,
+            p,
+            entry.peer_route_grant.as_ref(),
+            entry.room_host.as_ref(),
+            entry.room_session.as_ref(),
+        )
+    });
     let allowed = match filter {
         LiveFilter::Open => true,
         LiveFilter::OnlyTicket(tk) => &entry.item.ticket == tk,
-        LiveFilter::SamePeer(route) => entry.peer.as_ref().is_some_and(|p| {
-            route_key_with_pairs(me, local_pairs, p, entry.peer_route_grant.as_ref()) == *route
-        }),
+        LiveFilter::SamePeer(route) => {
+            if let Some(ref er) = entry_route {
+                er == route
+            } else if let (Some(h), Some(s)) = (&entry.room_host, &entry.room_session) {
+                PeerRouteKey::Room {
+                    host: h.clone(),
+                    session: s.clone(),
+                } == *route
+            } else {
+                false
+            }
+        }
     };
     if !allowed {
         return false;
     }
     if is_live && !matches!(filter, LiveFilter::OnlyTicket(_)) {
-        if *live_taken {
-            return false;
+        if entry.reply_optional {
+            let room_key = entry_route
+                .filter(|r| matches!(r, PeerRouteKey::Room { .. }))
+                .or_else(|| match (&entry.room_host, &entry.room_session) {
+                    (Some(h), Some(s)) => Some(PeerRouteKey::Room {
+                        host: h.clone(),
+                        session: s.clone(),
+                    }),
+                    _ => None,
+                });
+            match (&batch.room, room_key) {
+                (None, Some(rk)) => {
+                    if batch.directed_taken {
+                        return false;
+                    }
+                    batch.room = Some(rk);
+                }
+                (Some(existing), Some(rk)) if *existing == rk => {}
+                _ => return false,
+            }
+        } else {
+            if batch.directed_taken {
+                return false;
+            }
+            let room_key = entry_route.filter(|r| matches!(r, PeerRouteKey::Room { .. }));
+            if let Some(ref existing) = batch.room {
+                if room_key.as_ref() != Some(existing) {
+                    return false;
+                }
+            } else if let Some(rk) = room_key {
+                batch.room = Some(rk);
+            }
+            batch.directed_taken = true;
         }
-        *live_taken = true;
     }
     true
 }
@@ -1676,11 +1750,15 @@ impl Engine {
             Some(t) if t.phase == ConfinePhase::Answering => {
                 LiveFilter::OnlyTicket(t.ticket.clone())
             }
-            Some(t) => LiveFilter::SamePeer(route_key_with_pairs(
+            Some(t) => LiveFilter::SamePeer(route_key_with_rooms(
                 &me,
                 &st.local_pairs,
+                &st.host_rooms,
+                &st.guest_rooms,
                 &t.peer,
                 t.peer_route_grant.as_ref(),
+                t.room_host.as_ref(),
+                t.room_session.as_ref(),
             )),
         }
     }
@@ -1918,6 +1996,10 @@ impl Engine {
                                     waiting: 0,
                                     content_waiters: 0,
                                     live_approved: true,
+                                    reply_optional: false,
+                                    room_session: turn.room_session.clone(),
+                                    room_host: turn.room_host.clone(),
+                                    room_author_label: None,
                                 });
                         }
                     }
@@ -2016,99 +2098,117 @@ impl Engine {
         endpoint: &EndpointId,
         released: Vec<(TaskId, ConfineCapability)>,
     ) -> Result<(), EngineError> {
-        let mut persisted_any = false;
-        let mut banners: Vec<(SharedSessionId, String, bool, Timestamp)> = Vec::new();
-        for (ticket, capability) in released {
-            let Some(t) = self.ticket(&ticket).filter(|t| t.can_resume_inbound()) else {
-                return Err(EngineError::NotFound(format!("inbound ticket {ticket}")));
+        if released.is_empty() {
+            return Ok(());
+        }
+        // Choose the primary ticket for this confined turn: if ANY released entry is a directed
+        // ticket (`!reply_optional`), start in `ConfinePhase::Answering` on that ticket; if ALL
+        // released entries are `reply_optional`, start directly in `ConfinePhase::Cooling` (full
+        // PreToolUse fences + 0600 marker ON, zero Stop nudge, zero NoAnswer escalation).
+        let mut resolved: Vec<(Ticket, ConfineCapability)> = Vec::with_capacity(released.len());
+        for (ticket_id, capability) in released {
+            let Some(t) = self.ticket(&ticket_id).filter(|t| t.can_resume_inbound()) else {
+                return Err(EngineError::NotFound(format!("inbound ticket {ticket_id}")));
             };
-            let harness = self
-                .state()
-                .hooks
-                .get(endpoint)
-                .map_or(HarnessKind::Claude, |h| h.harness);
-            let now = self.now();
-            let turn = ConfinedTurn {
-                endpoint: endpoint.clone(),
-                ticket: ticket.clone(),
-                thread: t.thread.clone(),
-                peer: t.peer.clone(),
-                grant: t.grant.clone(),
-                session: t.session.clone(),
-                harness,
-                phase: ConfinePhase::Answering,
-                capability,
-                started_at: now,
-                shadow_deadline: now.saturating_add_secs(u64::from(self.limits().wake_grace_s)),
-                marker_expires_at: now.saturating_add_secs(self.marker_ttl_s()),
-                allow_once_digests: Vec::new(),
-                stop_nudged: false,
-                origin_evidence: t.origin_evidence.clone(),
-                peer_route_grant: Some(t.grant.clone()),
-            };
-            // Write the private fail-closed marker FIRST (ES-30).
-            self.write_marker(&turn).await?;
-            let prev_turn = {
+            resolved.push((t, capability));
+        }
+        let primary_idx = resolved
+            .iter()
+            .position(|(t, _)| !t.reply_optional)
+            .unwrap_or(resolved.len() - 1);
+        let (primary_ticket, primary_cap) = resolved[primary_idx].clone();
+        let phase = if primary_ticket.reply_optional {
+            ConfinePhase::Cooling
+        } else {
+            ConfinePhase::Answering
+        };
+        let harness = self
+            .state()
+            .hooks
+            .get(endpoint)
+            .map_or(HarnessKind::Claude, |h| h.harness);
+        let now = self.now();
+        let turn = ConfinedTurn {
+            endpoint: endpoint.clone(),
+            ticket: primary_ticket.task.clone(),
+            thread: primary_ticket.thread.clone(),
+            peer: primary_ticket.peer.clone(),
+            grant: primary_ticket.grant.clone(),
+            session: primary_ticket.session.clone(),
+            harness,
+            phase,
+            capability: primary_cap,
+            started_at: now,
+            shadow_deadline: now.saturating_add_secs(u64::from(self.limits().wake_grace_s)),
+            marker_expires_at: now.saturating_add_secs(self.marker_ttl_s()),
+            allow_once_digests: Vec::new(),
+            stop_nudged: false,
+            origin_evidence: if primary_ticket.room_session.is_some() {
+                None
+            } else {
+                primary_ticket.origin_evidence.clone()
+            },
+            peer_route_grant: Some(primary_ticket.grant.clone()),
+            room_session: primary_ticket.room_session.clone(),
+            room_host: primary_ticket.room_host.clone(),
+        };
+        // Write the private fail-closed marker FIRST (ES-30).
+        self.write_marker(&turn).await?;
+        let prev_turn = {
+            let mut st = self.state();
+            st.live_turn_reservations.remove(endpoint);
+            st.turns.insert(endpoint.clone(), turn.clone())
+        };
+        if let Err(err) = self.persist_confined_turns_strict().await {
+            // Roll back in-memory turn and marker on persistence failure (ES-30).
+            {
                 let mut st = self.state();
-                st.live_turn_reservations.remove(endpoint);
-                st.turns.insert(endpoint.clone(), turn.clone())
-            };
-            if let Err(err) = self.persist_confined_turns_strict().await {
-                // Roll back in-memory turn and marker on persistence failure (ES-30).
-                {
-                    let mut st = self.state();
-                    match prev_turn {
-                        Some(old) => {
-                            st.turns.insert(endpoint.clone(), old);
-                        }
-                        None => {
-                            st.turns.remove(endpoint);
-                        }
+                match prev_turn {
+                    Some(old) => {
+                        st.turns.insert(endpoint.clone(), old);
+                    }
+                    None => {
+                        st.turns.remove(endpoint);
                     }
                 }
-                if !self.state().turns.contains_key(endpoint) {
-                    self.remove_marker(endpoint);
-                }
-                return Err(err);
             }
-            persisted_any = true;
+            if !self.state().turns.contains_key(endpoint) {
+                self.remove_marker(endpoint);
+            }
+            return Err(err);
+        }
+        for (t, _) in &resolved {
             if t.state == TaskState::DeliveryUncertain {
                 // Resuming an uncertain-wake ticket on content pull restores `Working` (ES-66).
                 let _ = self
                     .inner
                     .store
-                    .task_set(&ticket, TaskState::Working, None, None)
+                    .task_set(&t.task, TaskState::Working, None, None)
                     .await;
-                self.set_ticket_state(&ticket, TaskState::Working, None);
-            }
-            let (peer_display, _) = self.peer_display(&t.peer).await;
-            let device = self.peer_device_label(&t.peer).await;
-            let display = match device {
-                Some(d) => format!("{peer_display} ({d})"),
-                None => peer_display,
-            };
-            if let Some(session) = t.session.clone() {
-                banners.push((
-                    session,
-                    display,
-                    capability == ConfineCapability::ReadOnly,
-                    now,
-                ));
+                self.set_ticket_state(&t.task, TaskState::Working, None);
             }
         }
-        for (session, peer_display, read_only, started_at) in banners {
+        let display = if let Some(author) = &primary_ticket.room_author_label {
+            author.clone()
+        } else {
+            let (peer_display, _) = self.peer_display(&primary_ticket.peer).await;
+            let device = self.peer_device_label(&primary_ticket.peer).await;
+            match device {
+                Some(d) => format!("{peer_display} ({d})"),
+                None => peer_display,
+            }
+        };
+        if let Some(session) = primary_ticket.session.clone() {
             self.inner
                 .views
                 .emit(&DomainEvent::ActiveTurnChanged(Some(ActiveTurnBanner {
                     session,
-                    peer_display,
-                    read_only,
-                    started_at,
+                    peer_display: display,
+                    read_only: primary_cap == ConfineCapability::ReadOnly,
+                    started_at: now,
                 })));
         }
-        if persisted_any {
-            self.bump();
-        }
+        self.bump();
         Ok(())
     }
 
@@ -2207,6 +2307,44 @@ impl Engine {
         if turn.phase == ConfinePhase::Answering {
             tracing::info!(target: "agentchat::live", ?reason, ticket = %turn.ticket, "live turn ended without a reply; escalating");
             self.escalate_no_answer(&turn.ticket).await;
+        } else {
+            // Silently complete any open `reply_optional` group tickets on this endpoint/room so
+            // they never escalate as `NoAnswer` or linger open (ICR GROUP-CHAT-001).
+            let optional_tickets: Vec<TaskId> = {
+                let mut st = self.state();
+                let ids: Vec<TaskId> = st
+                    .tickets
+                    .values()
+                    .filter(|t| {
+                        t.direction == Direction::Inbound
+                            && t.reply_optional
+                            && t.is_open()
+                            && t.endpoint.as_ref() == Some(endpoint)
+                            && (turn.room_session.is_none() || t.room_session == turn.room_session)
+                    })
+                    .map(|t| t.task.clone())
+                    .collect();
+                for tk in &ids {
+                    if let Some(t) = st.tickets.get_mut(tk) {
+                        t.state = TaskState::Completed;
+                        t.reason = None;
+                    }
+                    st.live_deliveries.remove(tk);
+                    st.inbound_tickets.remove(tk);
+                }
+                ids
+            };
+            if !optional_tickets.is_empty() {
+                for tk in &optional_tickets {
+                    let _ = self
+                        .inner
+                        .store
+                        .task_set(tk, TaskState::Completed, None, None)
+                        .await;
+                }
+                self.persist_live_deliveries().await;
+                self.persist_inbound_tickets().await;
+            }
         }
         self.inner.views.emit(&DomainEvent::ActiveTurnChanged(None));
         self.bump();
@@ -2254,6 +2392,7 @@ impl Engine {
                     e.endpoint.as_ref() == Some(endpoint)
                         && e.live_capability.is_some()
                         && e.lease.is_none()
+                        && !e.quiet_ride_along
                 })
                 .map(|e| e.item.ticket.clone())
         };
@@ -2558,12 +2697,12 @@ impl Engine {
                 }
             }
         };
-        let turn_route = self.peer_route_key(&turn.peer, turn.peer_route_grant.as_ref());
+        let turn_route = self.peer_route_key_for_turn(&turn);
         let same_peer_target = match tool_input.get("peer").and_then(Value::as_str) {
             Some(peer) => self
-                .resolve_peer(Some(endpoint), peer)
+                .resolve_peer_route_key(Some(endpoint), peer)
                 .await
-                .is_ok_and(|r| self.peer_route_key(&r.owner, Some(&r.grant)) == turn_route),
+                .is_some_and(|route| route == turn_route),
             None => false,
         };
         let verdict = evaluate_tool_with_scope(
@@ -2944,9 +3083,18 @@ impl Engine {
             e.endpoint.as_ref() == Some(endpoint)
                 && e.live_capability.is_some()
                 && e.lease.is_none()
+                && !e.quiet_ride_along
                 && e.peer.as_ref().is_some_and(|p| {
-                    route_key_with_pairs(&me, &st.local_pairs, p, e.peer_route_grant.as_ref())
-                        == *target_route
+                    route_key_with_rooms(
+                        &me,
+                        &st.local_pairs,
+                        &st.host_rooms,
+                        &st.guest_rooms,
+                        p,
+                        e.peer_route_grant.as_ref(),
+                        e.room_host.as_ref(),
+                        e.room_session.as_ref(),
+                    ) == *target_route
                 })
         })
     }
@@ -3088,6 +3236,10 @@ mod tests {
                 source: agentchat_policy::PeerOrigin::Peer,
                 from_device: None,
                 item_kind: Some(agentchat_policy::InboxItemKind::Request),
+                room: None,
+                to: None,
+                participants: Vec::new(),
+                reply_expected: None,
             },
             is_note: false,
             lease: None,
@@ -3105,6 +3257,10 @@ mod tests {
             peer_route_grant: None,
             session: None,
             seq: 0,
+            reply_optional: false,
+            quiet_ride_along: false,
+            room_session: None,
+            room_host: None,
         }
     }
 
@@ -3113,10 +3269,22 @@ mod tests {
         let entries = [entry(1, 1, true), entry(2, 2, true), entry(3, 1, false)];
         let me = test_me();
         let pairs = BTreeMap::new();
-        let mut taken = false;
+        let host_rooms = BTreeMap::new();
+        let guest_rooms = BTreeMap::new();
+        let mut batch = LiveBatchState::default();
         let visible: Vec<bool> = entries
             .iter()
-            .map(|e| live_entry_visible(&LiveFilter::Open, &me, &pairs, e, &mut taken))
+            .map(|e| {
+                live_entry_visible(
+                    &LiveFilter::Open,
+                    &me,
+                    &pairs,
+                    &host_rooms,
+                    &guest_rooms,
+                    e,
+                    &mut batch,
+                )
+            })
             .collect();
         assert_eq!(visible, [true, false, true]);
     }
@@ -3126,11 +3294,23 @@ mod tests {
         let entries = [entry(1, 1, true), entry(2, 1, true), entry(3, 1, false)];
         let me = test_me();
         let pairs = BTreeMap::new();
+        let host_rooms = BTreeMap::new();
+        let guest_rooms = BTreeMap::new();
         let filter = LiveFilter::OnlyTicket(entries[0].item.ticket.clone());
-        let mut taken = false;
+        let mut batch = LiveBatchState::default();
         let visible: Vec<bool> = entries
             .iter()
-            .map(|e| live_entry_visible(&filter, &me, &pairs, e, &mut taken))
+            .map(|e| {
+                live_entry_visible(
+                    &filter,
+                    &me,
+                    &pairs,
+                    &host_rooms,
+                    &guest_rooms,
+                    e,
+                    &mut batch,
+                )
+            })
             .collect();
         assert_eq!(visible, [true, false, false]);
     }
@@ -3145,13 +3325,26 @@ mod tests {
         ];
         let me = test_me();
         let pairs = BTreeMap::new();
-        let filter = LiveFilter::SamePeer(crate::origin::PeerRouteKey::Remote(
-            entries[1].peer.clone().unwrap_or_else(|| unreachable!()),
-        ));
-        let mut taken = false;
+        let host_rooms = BTreeMap::new();
+        let guest_rooms = BTreeMap::new();
+        let filter = LiveFilter::SamePeer(crate::origin::PeerRouteKey::Remote {
+            addr: entries[1].peer.clone().unwrap_or_else(|| unreachable!()),
+            grant: None,
+        });
+        let mut batch = LiveBatchState::default();
         let visible: Vec<bool> = entries
             .iter()
-            .map(|e| live_entry_visible(&filter, &me, &pairs, e, &mut taken))
+            .map(|e| {
+                live_entry_visible(
+                    &filter,
+                    &me,
+                    &pairs,
+                    &host_rooms,
+                    &guest_rooms,
+                    e,
+                    &mut batch,
+                )
+            })
             .collect();
         assert_eq!(visible, [false, true, true, false]);
     }
