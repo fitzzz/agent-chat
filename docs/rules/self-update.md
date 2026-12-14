@@ -85,6 +85,7 @@ Capability negotiation (`HelloParams.client_build.capabilities`) is authoritativ
 7. **Post-Update Client Drift Check & Report:**
    - Run read-only `clients list --json` + `clients plan --json` (preserving opt-in `--claude-channel` across JSONC/BOM configs and both `Brand::CURRENT` and legacy `agent-chat`/`agentchat` keys) using async pipe-draining `tokio::process::Command` (`wait_with_output`) and surface `config_drift`, `connected_shims`, `restart_advisory`, `restart_pending`, and `verification_level` in `UpdateReport` (`UPDATE_CONTRACT_VERSION = 1`).
    - Mutate harness configs ONLY when `--apply-clients` is passed (including when already `up_to_date`), filtering out read-only/blocked harnesses before piping `clients plan --json` byte-for-byte into `clients apply --plan-stdin --yes --json` (CAS).
+   - On interactive human TTYs (`!opts.json && is_tty()`), `apps/cli/src/update/progress.rs` streams an animated violet-to-pink braille phase spinner and replaces each finished phase in place with installer-matched `🤖 Agent Chat` / `✓` / `!` / `→` aligned rows (silent for `--json` and non-TTY); `install.sh` writes `version.txt` into its unpacked stage and delegates with `--force --yes --json` so upgrades never emit spurious missing-`version.txt` errors.
 
 ## 5. Three-Tier Session Restart Classification & Honest UX
 

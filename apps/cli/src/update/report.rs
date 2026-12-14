@@ -128,101 +128,188 @@ impl UpdateReport {
     }
 }
 
-/// Prints a calm, human-readable summary of an `UpdateReport`.
-pub fn print_human_report(report: &UpdateReport, check_only: bool) {
+/// Formats an installer-matched human-readable summary of an `UpdateReport`.
+///
+/// When `streamed_header_and_core` is `true`, the `🤖 Agent Chat` header and already-streamed
+/// progress rows (`Release`, `Verified`, `Updated`, `Services`) are omitted so only the remaining
+/// status, client-drift, session-reload, and note rows are emitted cleanly below them.
+#[must_use]
+pub fn format_human_report(
+    report: &UpdateReport,
+    check_only: bool,
+    color: bool,
+    header_already_printed: bool,
+    streamed_core: bool,
+) -> String {
+    use crate::update::progress::{format_header, format_next, format_ok, format_warn};
+
     let brand = Brand::CURRENT.display_name;
     let cur = format!("v{}", report.current_version);
+    let mut lines: Vec<String> = Vec::new();
+
+    if !header_already_printed {
+        lines.push(format_header(brand, color));
+    }
+
     if check_only {
         match report.status.as_str() {
             "update_available" => {
-                match &report.latest_version {
-                    Some(latest) => println!("Update available: {cur} -> v{latest}"),
-                    None => println!("Update available from {} (current {cur})", report.source),
-                }
-                println!("Run `{} update` to install.", Brand::CURRENT.bin_cli);
+                lines.push(format_ok("Current", &cur, color));
+                let avail = match (&report.latest_version, &report.sha256) {
+                    (Some(latest), Some(sha)) => {
+                        format!("v{latest} ({})", short_sha256(sha))
+                    }
+                    (Some(latest), None) => format!("v{latest}"),
+                    (None, _) => format!("Available from {}", report.source),
+                };
+                lines.push(format_next("Available", &avail, color));
+                lines.push(format_next(
+                    "Next step",
+                    &format!("{} update", Brand::CURRENT.bin_cli),
+                    color,
+                ));
             }
             "unknown" => {
-                println!(
-                    "Could not determine latest version from {} (current {cur}).",
-                    report.source
-                );
+                lines.push(format_warn(
+                    "Release",
+                    &format!(
+                        "Could not determine latest version from {} (current {cur})",
+                        report.source
+                    ),
+                    color,
+                ));
             }
             _ => {
-                println!("{brand} is up to date ({cur}).");
+                lines.push(format_ok("Up to date", &cur, color));
             }
         }
         for note in &report.notes {
-            println!("Note: {note}");
+            lines.push(format_warn("Note", note, color));
         }
-        return;
+        lines.push(String::new());
+        return lines.join("\n");
     }
 
     if !report.applied {
-        println!("{brand} is already up to date ({cur}).");
-        for note in &report.notes {
-            println!("Note: {note}");
+        if !streamed_core {
+            lines.push(format_ok("Up to date", &cur, color));
         }
-        return;
+        append_post_update_rows(&mut lines, report, color);
+        lines.push(String::new());
+        return lines.join("\n");
     }
 
-    if report.status == "rolled_back" {
-        match &report.latest_version {
-            Some(restored) => println!("Rolled back {brand}: {cur} -> v{restored}"),
-            None => println!("Rolled back {brand} from {cur}"),
+    if !streamed_core {
+        if report.status == "rolled_back" {
+            let msg = match &report.latest_version {
+                Some(restored) => format!("{cur} -> v{restored} in {}", report.bin_dir),
+                None => format!("Restored previous release in {}", report.bin_dir),
+            };
+            lines.push(format_ok("Rolled back", &msg, color));
+        } else {
+            let release_msg = match &report.latest_version {
+                Some(latest) if latest != &report.current_version => {
+                    format!("{cur} -> v{latest}")
+                }
+                Some(latest) => format!("v{latest} (reinstalled)"),
+                None => report.source.clone(),
+            };
+            lines.push(format_ok("Release", &release_msg, color));
         }
-    } else {
-        match &report.latest_version {
-            Some(latest) if latest != &report.current_version => {
-                println!("Updated {brand}: {cur} -> v{latest}");
-            }
-            Some(latest) => {
-                println!("Reinstalled {brand} v{latest}");
-            }
-            None => {
-                println!("Updated {brand} from {}", report.source);
-            }
+        if let Some(sha) = &report.sha256 {
+            lines.push(format_ok("Verified", &short_sha256(sha), color));
+        }
+        let target_label = report
+            .latest_version
+            .as_deref()
+            .map_or_else(|| cur.clone(), |v| format!("v{v}"));
+        lines.push(format_ok(
+            "Updated",
+            &format!(
+                "{target_label} in {} ({} binaries)",
+                report.bin_dir,
+                report.installed_binaries.len()
+            ),
+            color,
+        ));
+        if !report.restarted_services.is_empty() {
+            lines.push(format_ok(
+                "Services",
+                &format!("Restarted {}", report.restarted_services.join(", ")),
+                color,
+            ));
+        }
+        if !report.restart_pending.is_empty() {
+            lines.push(format_warn(
+                "Pending",
+                &format!("Restart required for {}", report.restart_pending.join(", ")),
+                color,
+            ));
         }
     }
-    if let Some(sha) = &report.sha256 {
-        println!("  Verified:  {}", short_sha256(sha));
-    }
-    println!(
-        "  Installed: {} ({})",
-        report.installed_binaries.join(", "),
-        report.bin_dir
-    );
-    if !report.restarted_services.is_empty() {
-        println!(
-            "  Services:  restarted {}",
-            report.restarted_services.join(", ")
-        );
-    }
-    if !report.restart_pending.is_empty() {
-        println!(
-            "  Pending:   restart required for {}",
-            report.restart_pending.join(", ")
-        );
-    }
+
+    append_post_update_rows(&mut lines, report, color);
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+fn append_post_update_rows(lines: &mut Vec<String>, report: &UpdateReport, color: bool) {
+    use crate::update::progress::{format_next, format_ok, format_warn};
+
     if report.clients_applied {
-        println!("  Clients:   applied planned harness config updates");
+        lines.push(format_ok(
+            "Clients",
+            "Applied planned harness config updates",
+            color,
+        ));
     } else if report.config_drift.planned_edits > 0 {
         let cmd = report
             .config_drift
             .apply_command
             .as_deref()
             .unwrap_or("agentchat update --apply-clients");
-        println!(
-            "  Clients:   {} config edit(s) available for {} (run `{cmd}`)",
-            report.config_drift.planned_edits,
-            report.config_drift.drifted_clients.join(", ")
-        );
+        let noun = if report.config_drift.planned_edits == 1 {
+            "edit"
+        } else {
+            "edits"
+        };
+        lines.push(format_warn(
+            "Clients",
+            &format!(
+                "{} config {noun} available ({})",
+                report.config_drift.planned_edits,
+                report.config_drift.drifted_clients.join(", ")
+            ),
+            color,
+        ));
+        lines.push(format_next("Next step", cmd, color));
     }
     if let Some(msg) = &report.restart_advisory.message {
-        println!("  Sessions:  {msg}");
+        lines.push(format_warn("Sessions", msg, color));
     }
     for note in &report.notes {
-        println!("  Note:      {note}");
+        lines.push(format_warn("Note", note, color));
     }
+}
+
+/// Prints a calm, installer-matched human-readable summary of an `UpdateReport`.
+pub fn print_human_report(
+    report: &UpdateReport,
+    check_only: bool,
+    color: bool,
+    header_already_printed: bool,
+    streamed_core: bool,
+) {
+    print!(
+        "{}",
+        format_human_report(
+            report,
+            check_only,
+            color,
+            header_already_printed,
+            streamed_core,
+        )
+    );
 }
 
 #[must_use]
@@ -231,5 +318,42 @@ pub fn short_sha256(hex_digest: &str) -> String {
         format!("sha256 {}...{}", &hex_digest[..8], &hex_digest[56..])
     } else {
         format!("sha256 {hex_digest}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_report_matches_installer_layout_without_duplicate_header() {
+        let mut r = UpdateReport::new(
+            "updated",
+            "0.126",
+            Some("0.127".into()),
+            "https://releases.example",
+            "/home/u/.local/bin",
+        );
+        r.applied = true;
+        r.sha256 = Some("14df693927c932c7ad7e1b4cc414f7c03c6cec76bb5487b223bac68416308c8a".into());
+        r.installed_binaries = vec!["agentchat".into(), "agentchatd".into()];
+        r.restarted_services = vec!["agentchatd".into()];
+        r.config_drift.planned_edits = 2;
+        r.config_drift.drifted_clients = vec!["agy".into(), "claude".into()];
+
+        let full = format_human_report(&r, false, false, false, false);
+        assert!(full.contains("🤖 Agent Chat"));
+        assert!(full.contains("✓ Release    v0.126 -> v0.127"));
+        assert!(full.contains("✓ Verified   sha256 14df6939...16308c8a"));
+        assert!(full.contains("✓ Updated    v0.127 in /home/u/.local/bin (2 binaries)"));
+        assert!(full.contains("✓ Services   Restarted agentchatd"));
+        assert!(full.contains("! Clients    2 config edits available (agy, claude)"));
+        assert!(full.contains("→ Next step  agentchat update --apply-clients"));
+
+        // When interactive progress already streamed header + core rows, only post-update rows print.
+        let tail = format_human_report(&r, false, false, true, true);
+        assert!(!tail.contains("🤖 Agent Chat"));
+        assert!(!tail.contains("✓ Verified"));
+        assert!(tail.contains("! Clients    2 config edits available (agy, claude)"));
     }
 }

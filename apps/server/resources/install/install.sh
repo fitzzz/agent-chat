@@ -300,9 +300,18 @@ DELEGATED_UPGRADE=0
 if [ "$IS_UPGRADE" -eq 1 ]; then
   UNPACKED_CLI="$(find_unique_bin "$CLI")"
   chmod 0755 "$UNPACKED_CLI" 2>/dev/null || true
+  if [ -n "$VER" ]; then
+    printf '%s\n' "${VER#v}" > "${TMP_DIR}/unpack/version.txt"
+  fi
   if "$UNPACKED_CLI" update --help >/dev/null 2>&1; then
-    if "$UNPACKED_CLI" update --from "${TMP_DIR}/unpack" --bin-dir "$BIN_DIR" --yes; then
-      DELEGATED_UPGRADE=1
+    if [ "$CUSTOM_BIN_DIR" -eq 1 ]; then
+      if "$UNPACKED_CLI" update --from "${TMP_DIR}/unpack" --bin-dir "$BIN_DIR" --no-restart --force --yes --json >/dev/null 2>&1; then
+        DELEGATED_UPGRADE=1
+      fi
+    else
+      if "$UNPACKED_CLI" update --from "${TMP_DIR}/unpack" --bin-dir "$BIN_DIR" --force --yes --json >/dev/null 2>&1; then
+        DELEGATED_UPGRADE=1
+      fi
     fi
   fi
 fi

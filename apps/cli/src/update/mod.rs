@@ -22,6 +22,7 @@ pub mod archive;
 pub mod drift;
 pub mod fetch;
 pub mod manifest;
+pub mod progress;
 pub mod report;
 pub mod service;
 pub mod swap;
@@ -48,7 +49,8 @@ use crate::update::manifest::{
     fetch_release_manifest, fetch_remote_version, lookup_sha256sum, resolve_releases_url,
     wall_clock_ms,
 };
-use crate::update::report::{UpdateReport, VerificationLevel, print_human_report};
+use crate::update::progress::{UpdateProgress, format_size, use_color};
+use crate::update::report::{UpdateReport, VerificationLevel, print_human_report, short_sha256};
 use crate::update::service::{
     CommandRunner, DaemonRpc, IpcDaemonRpc, PreUpdateDaemonState, RealCommandRunner,
     build_restart_advisory, check_split_install_supervisor, merge_observed_shims, preflight_daemon,
@@ -251,14 +253,28 @@ pub async fn run_update(target: &Target, opts: UpdateOptions) -> Result<(), CliE
         rpc: &rpc,
     };
 
-    let report = execute_update(target, &opts, &env).await?;
+    let progress = if !opts.json && is_tty() {
+        UpdateProgress::interactive(Brand::CURRENT.display_name)
+    } else {
+        UpdateProgress::silent()
+    };
+
+    let result = execute_update_with_progress(target, &opts, &env, &progress).await;
+    progress.finish();
+    let report = result?;
 
     if opts.json {
         let text =
             serde_json::to_string_pretty(&report).map_err(|e| CliError::Io(e.to_string()))?;
         println!("{text}");
     } else {
-        print_human_report(&report, opts.check);
+        print_human_report(
+            &report,
+            opts.check,
+            use_color(is_tty()),
+            progress.is_interactive(),
+            progress.streamed_core(),
+        );
     }
     Ok(())
 }
@@ -267,10 +283,21 @@ pub async fn run_update(target: &Target, opts: UpdateOptions) -> Result<(), CliE
 ///
 /// # Errors
 /// See [`run_update`].
+#[cfg(test)]
 pub async fn execute_update(
     target: &Target,
     opts: &UpdateOptions,
     env: &UpdateEnv<'_>,
+) -> Result<UpdateReport, CliError> {
+    let silent = UpdateProgress::silent();
+    execute_update_with_progress(target, opts, env, &silent).await
+}
+
+async fn execute_update_with_progress(
+    target: &Target,
+    opts: &UpdateOptions,
+    env: &UpdateEnv<'_>,
+    progress: &UpdateProgress,
 ) -> Result<UpdateReport, CliError> {
     let brand = Brand::CURRENT;
     let current = ReleaseVersion::parse(env.current_version)?;
@@ -303,6 +330,7 @@ pub async fn execute_update(
             &current,
             &brand,
             env,
+            progress,
         )
         .await;
     }
@@ -319,6 +347,7 @@ pub async fn execute_update(
             &current,
             &brand,
             env,
+            progress,
         )
         .await;
     }
@@ -338,6 +367,7 @@ pub async fn execute_update(
 
     let existing_receipt = InstallReceipt::load_strict(&state_dir)?;
 
+    progress.step("Checking", "Looking for updates...");
     // Strictly read-only discovery for `--check` and remote update metadata.
     let resolved = resolve_releases_url(
         target,
@@ -527,6 +557,8 @@ pub async fn execute_update(
                 "cannot verify whether an update is newer because the release source did not publish release.json or version.txt (pass `--force` to install anyway)".into(),
             ));
         }
+        progress.done("Up to date", format!("v{}", current.as_str()));
+        progress.step("Clients", "Checking harness configs...");
         // Even when binaries are already up to date, run read-only drift check and honor
         // `--apply-clients` without swapping binaries or restarting services (`fable-21`, `astra-17`).
         let (config_drift, clients_applied) = check_and_optionally_apply_client_drift(
@@ -581,6 +613,15 @@ pub async fn execute_update(
         (sha, None, std::collections::BTreeMap::new())
     };
 
+    let target_ver_label = latest
+        .as_ref()
+        .map_or_else(|| "latest".to_string(), |v| format!("v{}", v.as_str()));
+    let dl_detail = match expected_size {
+        Some(sz) => format!("Downloading {target_ver_label} ({})...", format_size(sz)),
+        None => format!("Downloading {target_ver_label}..."),
+    };
+    progress.step("Download", dl_detail);
+
     let archive_bytes = fetch_bytes(
         &archive_url,
         MAX_ARCHIVE_BYTES,
@@ -590,6 +631,20 @@ pub async fn execute_update(
     .await
     .map_err(|e| CliError::Io(format!("download {archive_name} from {archive_url}: {e}")))?;
 
+    let downloaded_size = u64::try_from(archive_bytes.len()).unwrap_or(u64::MAX);
+    let release_row = match &latest {
+        Some(v) if v != &current => format!(
+            "v{} -> v{} ({})",
+            current.as_str(),
+            v.as_str(),
+            format_size(downloaded_size)
+        ),
+        Some(v) => format!("v{} ({})", v.as_str(), format_size(downloaded_size)),
+        None => format!("{} ({})", source_display, format_size(downloaded_size)),
+    };
+    progress.done("Release", release_row);
+
+    progress.step("Verify", "Checking SHA-256 and extracting archive...");
     if let Some(want_size) = expected_size
         && u64::try_from(archive_bytes.len()).unwrap_or(u64::MAX) != want_size
     {
@@ -617,10 +672,15 @@ pub async fn execute_update(
             }
         }
     }
+    progress.done("Verified", short_sha256(&actual_sha));
 
     // Re-check confinement immediately before touching live binaries (`fable-20`, `astra-27`).
     refuse_if_confined(target, wall_clock_ms())?;
 
+    progress.step(
+        "Install",
+        format!("Verifying and swapping {} binaries...", extracted.len()),
+    );
     let swapped = stage_verify_and_swap(
         &state_dir,
         &bin_dir,
@@ -639,7 +699,22 @@ pub async fn execute_update(
         .as_ref()
         .or(swapped.observed_version.as_ref())
         .map(|v| v.as_str().to_string());
+    let updated_ver = effective_new_version.as_deref().unwrap_or(current.as_str());
+    progress.done(
+        "Updated",
+        format!(
+            "v{updated_ver} in {} ({} binaries)",
+            bin_dir.display(),
+            swapped.installed_binaries.len()
+        ),
+    );
 
+    if will_restart {
+        progress.step(
+            "Services",
+            format!("Restarting {} and checking health...", brand.bin_daemon),
+        );
+    }
     let (restarted_services, restart_pending, connected_shims) = finish_post_swap_with_health_gate(
         target,
         &state_dir,
@@ -654,6 +729,18 @@ pub async fn execute_update(
         env,
     )
     .await?;
+    if !restarted_services.is_empty() {
+        progress.done(
+            "Services",
+            format!("Restarted {}", restarted_services.join(", ")),
+        );
+    }
+    if !restart_pending.is_empty() {
+        progress.warn(
+            "Pending",
+            format!("Restart required for {}", restart_pending.join(", ")),
+        );
+    }
 
     // Persist durable fsynced `<state_dir>/install.json` BEFORE removing `update.journal` (`astra-09`).
     let receipt = build_next_receipt(
@@ -691,6 +778,14 @@ pub async fn execute_update(
         env.fs_ops,
     );
 
+    progress.step(
+        "Clients",
+        if opts.apply_clients {
+            "Applying harness config updates..."
+        } else {
+            "Checking harness configs..."
+        },
+    );
     let (config_drift, clients_applied) = match check_and_optionally_apply_client_drift(
         &bin_dir,
         env.platform,
@@ -759,6 +854,7 @@ async fn execute_local_update(
     current: &ReleaseVersion,
     brand: &Brand,
     env: &UpdateEnv<'_>,
+    progress: &UpdateProgress,
 ) -> Result<UpdateReport, CliError> {
     if !from_dir.is_dir() {
         return Err(CliError::Usage(format!(
@@ -922,6 +1018,7 @@ async fn execute_local_update(
 
     refuse_if_confined(target, wall_clock_ms())?;
 
+    progress.step("Install", format!("Swapping {} binaries...", found.len()));
     let swapped = stage_verify_and_swap(
         state_dir,
         bin_dir,
@@ -940,7 +1037,22 @@ async fn execute_local_update(
         .as_ref()
         .or(swapped.observed_version.as_ref())
         .map(|v| v.as_str().to_string());
+    let updated_ver = effective_new_version.as_deref().unwrap_or(current.as_str());
+    progress.done(
+        "Updated",
+        format!(
+            "v{updated_ver} in {} ({} binaries)",
+            bin_dir.display(),
+            swapped.installed_binaries.len()
+        ),
+    );
 
+    if will_restart {
+        progress.step(
+            "Services",
+            format!("Restarting {} and checking health...", brand.bin_daemon),
+        );
+    }
     let (restarted_services, restart_pending, connected_shims) = finish_post_swap_with_health_gate(
         target,
         state_dir,
@@ -955,6 +1067,18 @@ async fn execute_local_update(
         env,
     )
     .await?;
+    if !restarted_services.is_empty() {
+        progress.done(
+            "Services",
+            format!("Restarted {}", restarted_services.join(", ")),
+        );
+    }
+    if !restart_pending.is_empty() {
+        progress.warn(
+            "Pending",
+            format!("Restart required for {}", restart_pending.join(", ")),
+        );
+    }
 
     let receipt = build_next_receipt(
         existing_receipt.as_ref(),
@@ -982,6 +1106,14 @@ async fn execute_local_update(
 
     gc_old_quarantines(bin_dir, &[swapped.tx_id.as_str()], env.fs_ops);
 
+    progress.step(
+        "Clients",
+        if opts.apply_clients {
+            "Applying harness config updates..."
+        } else {
+            "Checking harness configs..."
+        },
+    );
     let (config_drift, clients_applied) = match check_and_optionally_apply_client_drift(
         bin_dir,
         env.platform,
@@ -1046,6 +1178,7 @@ async fn execute_rollback(
     current: &ReleaseVersion,
     brand: &Brand,
     env: &UpdateEnv<'_>,
+    progress: &UpdateProgress,
 ) -> Result<UpdateReport, CliError> {
     let _lock = acquire_update_lock(state_dir)?;
     let mut notes = Vec::new();
@@ -1079,6 +1212,10 @@ async fn execute_rollback(
         let _ = restore_pre_migration_db_if_needed(&target.paths.data_dir(), &mut notes)?;
     }
 
+    progress.step(
+        "Rollback",
+        format!("Restoring v{} binaries...", previous.version),
+    );
     let prev_quarantine = PathBuf::from(&previous.quarantine_dir);
     let (rollback_tx_id, displaced_dir, restored_binaries, mut rb_journal) =
         apply_explicit_rollback(
@@ -1089,6 +1226,15 @@ async fn execute_rollback(
             &receipt.binaries,
             env.fs_ops,
         )?;
+    progress.done(
+        "Rolled back",
+        format!(
+            "v{} -> v{} in {}",
+            current.as_str(),
+            previous.version,
+            bin_dir.display()
+        ),
+    );
 
     let mut restarted_services = Vec::new();
     let mut restart_pending = Vec::new();
@@ -1101,6 +1247,10 @@ async fn execute_rollback(
             restart_pending.push(brand.bin_daemon.to_string());
         }
     } else {
+        progress.step(
+            "Services",
+            format!("Restarting {} and checking health...", brand.bin_daemon),
+        );
         let restart_res = restart_services(
             bin_dir,
             env.platform,
