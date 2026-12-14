@@ -286,8 +286,19 @@ func receiptLines(m *model) []string {
 		p(shellRow(th, dot, "Demo", "Nothing was changed. Run it without --demo to set up."))
 	case !m.completed && m.mutated:
 		p(shellRow(th, dot, "Closed", "Setup stopped part way. Run it again to finish."))
+		for _, note := range m.receiptRestartNotes() {
+			for i, l := range wrap(note, 64) {
+				if i == 0 {
+					p(shellRow(th, dot, "Restart", l))
+				} else {
+					p(shellRow(th, " ", "", l))
+				}
+			}
+		}
 	case !m.completed && m.signedNow:
 		p(shellRow(th, dot, "Closed", "Signed in. Nothing else was changed. Run it again any time."))
+	case !m.completed && m.serverSwitched:
+		p(shellRow(th, dot, "Closed", "Server changed; sign-in did not finish. Run again to sign in."))
 	case !m.completed:
 		p(shellRow(th, dot, "Closed", "Nothing was changed. Run it again any time."))
 	default:
@@ -296,8 +307,8 @@ func receiptLines(m *model) []string {
 		} else {
 			p(shellRow(th, th.ok.Render("✓"), "Ready", brandName+" is ready on this PC"))
 		}
-		if m.apply.restartNote != "" {
-			for i, l := range wrap(m.apply.restartNote, 64) {
+		for _, note := range m.receiptRestartNotes() {
+			for i, l := range wrap(note, 64) {
 				if i == 0 {
 					p(shellRow(th, dot, "Restart", l))
 				} else {
@@ -350,7 +361,7 @@ func receiptLines(m *model) []string {
 				}
 			}
 		}
-		for _, n := range m.apply.approvals {
+		for _, n := range m.receiptApprovals() {
 			p("")
 			for i, l := range wrap(n.message, 64) {
 				if i == 0 {

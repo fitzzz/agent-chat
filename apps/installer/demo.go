@@ -106,7 +106,7 @@ type demoPlan struct {
 	HasBlocked      bool     `json:"has_blocked"`
 }
 
-func (d *demoBackend) Plan(ctx context.Context, enable, disable []string) (Plan, error) {
+func (d *demoBackend) Plan(ctx context.Context, enable, disable []string, claudeChannel bool) (Plan, error) {
 	if err := d.beat(ctx, 1); err != nil {
 		return Plan{}, err
 	}

@@ -191,6 +191,9 @@ func TestIncompleteDisabledAndOrphanHooksHarnesses(t *testing.T) {
 	if !containsID(disable, "codex") {
 		t.Fatalf("expected orphaned codex in disable for cleanup, got %v", disable)
 	}
+	if containsID(disable, "claude") {
+		t.Fatalf("untouched disabled claude must not be scheduled for removal, got %v", disable)
+	}
 }
 
 // IP-08: Apply must not retry non-stale errors (permission denied, malformed
@@ -342,7 +345,7 @@ func TestPlainNextCommandPreservesOverrides(t *testing.T) {
 // IP-60: Plan preserves exact stdout bytes and fails explicitly on overflow.
 func TestPlanExactBytesAndOverflowDetection(t *testing.T) {
 	f := newFake(t, func(s *fakeState) { s.PlanPadBytes = 3 })
-	plan, err := f.be.Plan(bg(), []string{"agy"}, nil)
+	plan, err := f.be.Plan(bg(), []string{"agy"}, nil, false)
 	if err != nil {
 		t.Fatalf("plan with leading spaces: %v", err)
 	}
@@ -355,7 +358,7 @@ func TestPlanExactBytesAndOverflowDetection(t *testing.T) {
 
 	// Oversized plan (> 2 MiB) must fail explicitly instead of silently truncating.
 	fOver := newFake(t, func(s *fakeState) { s.PlanPadBytes = maxPlanBytes + 16 })
-	if _, err := fOver.be.Plan(bg(), []string{"agy"}, nil); err == nil || !strings.Contains(err.Error(), "exceeded") {
+	if _, err := fOver.be.Plan(bg(), []string{"agy"}, nil, false); err == nil || !strings.Contains(err.Error(), "exceeded") {
 		t.Fatalf("oversized plan must fail with overflow error, got %v", err)
 	}
 }
@@ -487,5 +490,373 @@ func TestErrStatusBackendContract(t *testing.T) {
 	be := errStatusBackend{d}
 	if _, err := be.Status(bg()); err == nil {
 		t.Fatal("expected status error")
+	}
+}
+
+// T-30b (AST-019): Disabled Cursor/Codex inventory shows off switches, zero
+// connected harnesses, and produces zero edits or removals on untouched Apply;
+// toggling one ON enables and repairs it cleanly.
+func TestDisabledCursorCodexUntouchedApplyAndToggleEnable(t *testing.T) {
+	yes, no := true, false
+	f := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		// codex: configured MCP, disabled
+		s.Clients[2].Configured = true
+		s.Clients[2].Disabled = true
+		s.Clients[2].HooksSupported = &yes
+		s.Clients[2].HooksConfigured = &no
+		// cursor: configured MCP, disabled
+		s.Clients[4].Configured = true
+		s.Clients[4].Disabled = true
+		s.Clients[4].HooksSupported = &no
+		s.Clients[4].HooksConfigured = &no
+	})
+	m := newTestModel(t, f.be, 120, 38, options{})
+
+	for _, id := range []string{"codex", "cursor"} {
+		if m.selected[id] {
+			t.Fatalf("disabled %s must start switched off", id)
+		}
+		if m.baseline[id] {
+			t.Fatalf("disabled %s must not be in connected baseline", id)
+		}
+	}
+	if got := m.connectedCount(); got != 0 {
+		t.Fatalf("connectedCount() = %d, want 0 for disabled-only inventory", got)
+	}
+	if en, dis := m.harnessDelta(); len(en) != 0 || len(dis) != 0 {
+		t.Fatalf("untouched disabled inventory must have empty delta, got enable=%v disable=%v", en, dis)
+	}
+
+	// Walk straight through Tools -> Safety -> Apply without touching switches.
+	press(m, "enter", "enter", "enter", "enter")
+	finishApply(t, m)
+	if f.called("clients plan") || f.called("clients apply") {
+		t.Fatalf("untouched disabled Cursor/Codex must trigger zero edits, calls: %v", f.calls())
+	}
+	st := f.state()
+	if !st.Clients[2].Configured || !st.Clients[2].Disabled || !st.Clients[4].Configured || !st.Clients[4].Disabled {
+		t.Fatalf("disabled Cursor/Codex must remain untouched on disk: codex=%+v cursor=%+v", st.Clients[2], st.Clients[4])
+	}
+
+	// Go back to Tools, toggle Codex ON, and Apply: Codex should now be enabled/repaired.
+	press(m, "esc", "esc") // Safety -> Tools
+	if m.step != stepTools {
+		t.Fatalf("expected stepTools, got %d", m.step)
+	}
+	// Rows order: agy(0), claude(1), codex(2), opencode(3), cursor(4)
+	press(m, "down", "down", "space") // toggle codex ON
+	if !m.selected["codex"] {
+		t.Fatal("expected codex to be selected after space")
+	}
+	press(m, "enter", "enter") // Safety -> Apply
+	finishApply(t, m)
+	wantCall(t, f, "clients plan --enable codex --json\tstdin=null")
+	wantCall(t, f, "clients apply --plan-stdin --yes --json\tstdin=pipe")
+	st = f.state()
+	if !st.Clients[2].Configured || st.Clients[2].Disabled {
+		t.Fatalf("toggling disabled codex ON must enable it: %+v", st.Clients[2])
+	}
+	if !st.Clients[4].Configured || !st.Clients[4].Disabled {
+		t.Fatalf("untouched disabled cursor must stay untouched: %+v", st.Clients[4])
+	}
+}
+
+// T-30b (AST-020): Partial 1-hook Claude (hooks_configured: true,
+// hooks_incomplete: true) needs repair and schedules --enable claude, while an
+// orphan hook-only harness remains removable via --disable.
+func TestPartialHooksIncompleteSchedulesRepairAndOrphanRemovable(t *testing.T) {
+	yes := true
+	f := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		// claude: configured MCP + 1 of 3 hooks (hooks_configured=true, hooks_incomplete=true)
+		s.Clients[1].Configured = true
+		s.Clients[1].HooksSupported = &yes
+		s.Clients[1].HooksConfigured = &yes
+		s.Clients[1].HooksIncomplete = true
+		// codex: hooks-only orphan (configured=false, hooks_configured=true)
+		s.Clients[2].Configured = false
+		s.Clients[2].HooksSupported = &yes
+		s.Clients[2].HooksConfigured = &yes
+	})
+	m := newTestModel(t, f.be, 120, 38, options{})
+
+	var claude, codex Client
+	for _, c := range m.clients {
+		switch c.ID {
+		case "claude":
+			claude = c
+		case "codex":
+			codex = c
+		}
+	}
+	if !claude.NeedsRepair() || claude.FullyConnected() {
+		t.Fatalf("partial-hook claude must need repair and not be fully connected: %+v", claude)
+	}
+	if !codex.NeedsRepair() || !codex.HasAnyConfig() || codex.FullyConnected() {
+		t.Fatalf("orphan-hook codex must need repair and have config: %+v", codex)
+	}
+	enable, disable := m.harnessDelta()
+	if strings.Join(enable, ",") != "claude" {
+		t.Fatalf("partial-hook claude must be scheduled in enable, got %v", enable)
+	}
+	if strings.Join(disable, ",") != "codex" {
+		t.Fatalf("orphan-hook codex must be scheduled in disable, got %v", disable)
+	}
+
+	// Older CLI JSON omitting disabled, claude_channel, and hooks_incomplete
+	// must decode cleanly with zero defaults (Repo Rule #8).
+	var legacy ClientList
+	legacyRaw := []byte(`{"contract_version":1,"clients":[{"id":"claude","display_name":"Claude Code","detected":true,"configured":true,"hooks_supported":true,"hooks_configured":true}]}`)
+	if err := decode("clients list", legacyRaw, &legacy, &legacy.ContractVersion); err != nil {
+		t.Fatalf("legacy clients list JSON failed to decode: %v", err)
+	}
+	if len(legacy.Clients) != 1 || !legacy.Clients[0].FullyConnected() || legacy.Clients[0].NeedsRepair() || legacy.Clients[0].ClaudeChannel || legacy.Clients[0].HooksIncomplete || legacy.Clients[0].Disabled {
+		t.Fatalf("unexpected legacy client decode: %+v", legacy.Clients)
+	}
+}
+
+// T-30b (CARBON-09): Claude with claude_channel: true preserves
+// --claude-channel in planArgs whenever claude is enabled, and omits it when
+// claude is absent or claude_channel is false.
+func TestClaudeChannelPreservedInPlanArgs(t *testing.T) {
+	if got := strings.Join(planArgs([]string{"claude", "agy"}, nil, true), " "); got != "clients plan --enable claude,agy --claude-channel --json" {
+		t.Fatalf("planArgs with claude + channel = %q", got)
+	}
+	if got := strings.Join(planArgs([]string{"agy"}, nil, true), " "); got != "clients plan --enable agy --json" {
+		t.Fatalf("planArgs without claude must omit --claude-channel, got %q", got)
+	}
+	if got := strings.Join(planArgs([]string{"claude"}, nil, false), " "); got != "clients plan --enable claude --json" {
+		t.Fatalf("planArgs with claudeChannel=false must omit --claude-channel, got %q", got)
+	}
+
+	// End-to-end: partial-hook Claude with claude_channel: true triggers repair
+	// and preserves --claude-channel in the CLI call.
+	yes := true
+	f := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.Clients[1].Configured = true
+		s.Clients[1].HooksSupported = &yes
+		s.Clients[1].HooksConfigured = &yes
+		s.Clients[1].HooksIncomplete = true
+		s.Clients[1].ClaudeChannel = true
+	})
+	m := newTestModel(t, f.be, 120, 38, options{})
+	press(m, "enter", "enter", "enter", "enter")
+	finishApply(t, m)
+	wantCall(t, f, "clients plan --enable claude --claude-channel --json\tstdin=null")
+	wantCall(t, f, "clients apply --plan-stdin --yes --json\tstdin=pipe")
+}
+
+// T-31 (AST-058): A failed server switch from A -> B followed by Esc twice
+// must not return to stale signed-in A, stale status responses are ignored, and
+// the exit receipt explains the server change instead of "Nothing was changed".
+func TestFailedServerSwitchInvalidatesStaleStatusAndUpdatesReceipt(t *testing.T) {
+	f := newFake(t, func(s *fakeState) {
+		s.SignedIn = true
+		s.Running = true
+		s.Server = "https://server-a.example.test"
+		s.Setup = "error"
+	})
+	m := newTestModel(t, f.be, 120, 38, options{})
+	staleSeq := m.statusSeq
+
+	press(m, "enter") // Welcome -> Sign in (signDone on Server A)
+	if m.signPhase != signDone || m.signServer != "https://server-a.example.test" {
+		t.Fatalf("expected initial signDone on Server A, phase=%d server=%q", m.signPhase, m.signServer)
+	}
+	press(m, "s") // Switch server -> signChoose (Self-hosted already focused with Server A URL)
+	// Clear existing URL and type Server B.
+	m.urlInput.SetValue("https://server-b.example.test")
+	press(m, "enter") // startSignIn -> fails with "sign-in was declined"
+	if m.signPhase != signError {
+		t.Fatalf("expected signError after failed switch, got phase=%d", m.signPhase)
+	}
+	// A stale pre-switch status response must be ignored.
+	m.onStatus(statusMsg{
+		seq: staleSeq,
+		v: Status{
+			ContractVersion:  1,
+			Running:          true,
+			Connected:        true,
+			ServerURL:        "https://server-a.example.test",
+			DefaultServerURL: fakeDefaultServer,
+			Account:          "Fitz",
+		},
+	})
+	if m.status.SignedIn() {
+		t.Fatal("stale pre-switch status must be ignored after server switch")
+	}
+
+	// Press Esc twice: signError -> signChoose -> stepWelcome (NOT signDone on A).
+	press(m, "esc")
+	if m.step != stepSignIn || m.signPhase != signChoose {
+		t.Fatalf("first Esc should return to signChoose, got step=%d phase=%d", m.step, m.signPhase)
+	}
+	press(m, "esc")
+	if m.step != stepWelcome || m.signPhase == signDone {
+		t.Fatalf("second Esc must not return to stale signDone on Server A, got step=%d phase=%d", m.step, m.signPhase)
+	}
+
+	// Exit receipt must not falsely claim "Nothing was changed".
+	rec := strings.Join(receipt(m), "\n")
+	if strings.Contains(rec, "Nothing was changed") {
+		t.Fatalf("receipt must not say Nothing was changed after failed server switch:\n%s", rec)
+	}
+	if !strings.Contains(rec, "Server changed") {
+		t.Fatalf("receipt must explain server change:\n%s", rec)
+	}
+	for _, l := range receipt(m) {
+		if w := ansi.StringWidth(l); w > 79 {
+			t.Errorf("receipt line exceeds 79 cells (%d): %q", w, l)
+		}
+	}
+}
+
+// T-31 (AST-059): Default ports (:443 for https, :80 for http) normalize to
+// canonical origins in both sameServerOrigin and validSignURL while non-default
+// ports (:8443) and differing paths still mismatch.
+func TestNormalizedAuthorityDefaultPortsAndMismatches(t *testing.T) {
+	sameCases := [][2]string{
+		{"https://team.example:443", "https://team.example"},
+		{"HTTPS://TEAM.EXAMPLE:443/", "https://team.example"},
+		{"https://team.example:443/chat/", "https://team.example/chat"},
+		{"http://localhost:80", "http://localhost"},
+		{"http://127.0.0.1:80/", "http://127.0.0.1"},
+		{"http://[::1]:80", "http://[::1]"},
+	}
+	for _, tc := range sameCases {
+		if !sameServerOrigin(tc[0], tc[1]) {
+			t.Errorf("sameServerOrigin(%q, %q) = false, want true", tc[0], tc[1])
+		}
+	}
+
+	diffCases := [][2]string{
+		{"https://team.example:8443", "https://team.example"},
+		{"https://team.example:80", "https://team.example"},
+		{"http://localhost:443", "http://localhost"},
+		{"https://team.example:443/a", "https://team.example/b"},
+		{"http://localhost:8080", "http://localhost"},
+	}
+	for _, tc := range diffCases {
+		if sameServerOrigin(tc[0], tc[1]) {
+			t.Errorf("sameServerOrigin(%q, %q) = true, want false", tc[0], tc[1])
+		}
+	}
+
+	validCases := [][2]string{
+		{"https://team.example/link?code=ABCD", "https://team.example:443"},
+		{"https://team.example:443/link?code=ABCD", "https://team.example"},
+		{"http://localhost/link?code=ABCD", "http://localhost:80"},
+		{"http://localhost:80/link?code=ABCD", "http://localhost"},
+		{"https://team.example:8443/link?code=ABCD", "https://team.example:8443"},
+	}
+	for _, tc := range validCases {
+		if !validSignURL(tc[0], tc[1]) {
+			t.Errorf("validSignURL(%q, %q) = false, want true", tc[0], tc[1])
+		}
+	}
+
+	invalidCases := [][2]string{
+		{"https://team.example:8443/link?code=ABCD", "https://team.example"},
+		{"https://team.example/link?code=ABCD", "https://team.example:8443"},
+		{"http://localhost:8080/link?code=ABCD", "http://localhost:80"},
+	}
+	for _, tc := range invalidCases {
+		if validSignURL(tc[0], tc[1]) {
+			t.Errorf("validSignURL(%q, %q) = true, want false", tc[0], tc[1])
+		}
+	}
+}
+
+// T-31 (AST-060): Applying Cursor with approval and restart notes, pressing
+// Esc, and applying a no-change pass retains both notes once in the final
+// receipt without running clients apply twice; later disabling Cursor retires
+// both notes.
+func TestCumulativeReceiptRetainsNotesAcrossNoChangePassAndRetiresOnDisable(t *testing.T) {
+	const approvalNote = "Run `cursor-agent mcp enable agent-chat` to authorize the MCP server."
+	const restartNote = "Restart open sessions to load Agent Chat."
+	f := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.Clients = []fakeClient{
+			{ID: "cursor", Name: "Cursor", Detected: true},
+		}
+		s.PlanNotes = map[string][]string{"cursor": {approvalNote}}
+		s.RestartNote = restartNote
+	})
+	m := newTestModel(t, f.be, 120, 38, options{})
+
+	// Pass 1: apply Cursor (produces approval + restart notes).
+	press(m, "enter", "enter", "enter", "enter")
+	finishApply(t, m)
+	if m.apply.phase != applyDone {
+		t.Fatalf("first apply failed: %s", m.apply.failure)
+	}
+
+	// Back out to Safety and Apply again with no harness changes.
+	press(m, "esc", "enter")
+	finishApply(t, m)
+	if m.apply.phase != applyDone {
+		t.Fatalf("second no-change apply failed: %s", m.apply.failure)
+	}
+	applies := 0
+	for _, c := range f.calls() {
+		if strings.HasPrefix(c, "clients apply") {
+			applies++
+		}
+	}
+	if applies != 1 {
+		t.Fatalf("clients apply ran %d times across no-change pass, want 1", applies)
+	}
+
+	// Finish to Ready and check final receipt retains both notes exactly once.
+	press(m, "enter") // Ready
+	lines := receipt(m)
+	rec := strings.Join(lines, "\n")
+	flatRec := strings.Join(strings.Fields(rec), " ")
+	if strings.Count(flatRec, approvalNote) != 1 {
+		t.Fatalf("final receipt must retain approval note once:\n%s", rec)
+	}
+	if strings.Count(flatRec, restartNote) != 1 {
+		t.Fatalf("final receipt must retain restart note once:\n%s", rec)
+	}
+
+	// Now verify retiring: enable a second harness sharing the restart note,
+	// disable Cursor (retiring only Cursor's approval while keeping the shared
+	// restart note), then disable the second harness too (retiring the restart note).
+	f2 := newFake(t, func(s *fakeState) {
+		s.SignedIn, s.Running, s.Server = true, true, fakeDefaultServer
+		s.Clients = []fakeClient{
+			{ID: "agy", Name: "Antigravity", Detected: true},
+			{ID: "cursor", Name: "Cursor", Detected: true},
+		}
+		s.PlanNotes = map[string][]string{"cursor": {approvalNote}}
+		s.RestartNote = restartNote
+	})
+	m2 := newTestModel(t, f2.be, 120, 38, options{})
+	press(m2, "enter", "enter", "enter", "enter") // enable agy + cursor
+	finishApply(t, m2)
+
+	m2.goTo(stepTools)
+	press(m2, "down", "space") // toggle cursor OFF, keep agy ON
+	press(m2, "enter", "enter")
+	finishApply(t, m2)
+	press(m2, "enter") // Ready
+	recAfterCursorOff := strings.Join(strings.Fields(strings.Join(receipt(m2), "\n")), " ")
+	if strings.Contains(recAfterCursorOff, approvalNote) {
+		t.Fatalf("disabling Cursor must retire its approval note:\n%s", strings.Join(receipt(m2), "\n"))
+	}
+	if strings.Count(recAfterCursorOff, restartNote) != 1 {
+		t.Fatalf("shared restart note must stay while Antigravity remains enabled:\n%s", strings.Join(receipt(m2), "\n"))
+	}
+
+	m2.goTo(stepTools)
+	press(m2, "up", "space") // toggle agy OFF too
+	press(m2, "enter", "enter")
+	finishApply(t, m2)
+	press(m2, "enter") // Ready
+	recAfterAllOff := strings.Join(strings.Fields(strings.Join(receipt(m2), "\n")), " ")
+	if strings.Contains(recAfterAllOff, approvalNote) || strings.Contains(recAfterAllOff, restartNote) {
+		t.Fatalf("disabling all enabled harnesses must retire both approval and restart notes:\n%s", strings.Join(receipt(m2), "\n"))
 	}
 }

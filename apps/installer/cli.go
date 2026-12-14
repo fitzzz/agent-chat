@@ -258,7 +258,7 @@ func (b *cliBackend) Clients(ctx context.Context) (ClientList, error) {
 
 // planArgs is the exact command line for a plan, shared with the quiet
 // command preview on the Apply screen.
-func planArgs(enable, disable []string) []string {
+func planArgs(enable, disable []string, claudeChannel bool) []string {
 	args := []string{"clients", "plan"}
 	if len(enable) > 0 {
 		args = append(args, "--enable", strings.Join(enable, ","))
@@ -266,12 +266,15 @@ func planArgs(enable, disable []string) []string {
 	if len(disable) > 0 {
 		args = append(args, "--disable", strings.Join(disable, ","))
 	}
+	if claudeChannel && containsID(enable, "claude") {
+		args = append(args, "--claude-channel")
+	}
 	return append(args, "--json")
 }
 
-func (b *cliBackend) Plan(ctx context.Context, enable, disable []string) (Plan, error) {
+func (b *cliBackend) Plan(ctx context.Context, enable, disable []string, claudeChannel bool) (Plan, error) {
 	var p Plan
-	out, err := b.runCapped(ctx, planTimeout, maxPlanBytes, false, nil, planArgs(enable, disable)...)
+	out, err := b.runCapped(ctx, planTimeout, maxPlanBytes, false, nil, planArgs(enable, disable, claudeChannel)...)
 	if err != nil {
 		return p, err
 	}
