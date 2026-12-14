@@ -78,6 +78,15 @@ type applyNote struct {
 	harness, message string
 }
 
+// committedRestartNote tracks a committed restart instruction alongside the
+// enabled harnesses that produced it, so it stays in the final receipt across
+// later no-change Apply passes and is retired only if every one of those
+// harnesses is later disabled.
+type committedRestartNote struct {
+	harnesses []string
+	message   string
+}
+
 type applyState struct {
 	phase    int
 	run      int // bumps on every start, so late results are ignored
@@ -215,7 +224,7 @@ func (m *model) startApply() {
 		a.rows = append(a.rows, applyRow{key: "harness", label: "Coding harnesses already up to date", state: rowOK})
 	} else {
 		a.steps = append(a.steps,
-			applyStep{kindPlan, cmdline(planArgs(a.enable, a.disable)...)},
+			applyStep{kindPlan, cmdline(planArgs(a.enable, a.disable, m.preserveClaudeChannel(a.enable))...)},
 			applyStep{kindApply, cmdline(applyArgs...)})
 		for _, id := range a.enable {
 			a.rows = append(a.rows, applyRow{key: "h:" + id, label: m.clientName(id)})
@@ -250,8 +259,9 @@ func (m *model) runStep() tea.Cmd {
 	case kindPlan:
 		a.setHarnessRows(rowRunning)
 		enable, disable := a.enable, a.disable
+		claudeChannel := m.preserveClaudeChannel(enable)
 		return m.call(func(ctx context.Context) tea.Msg {
-			p, err := be.Plan(ctx, enable, disable)
+			p, err := be.Plan(ctx, enable, disable, claudeChannel)
 			return applyMsg{run: run, kind: kindPlan, err: err, plan: p}
 		})
 	case kindApply:
@@ -466,7 +476,7 @@ func (m *model) finishStep(res applyMsg) {
 			if len(a.enable)+len(a.disable) > 0 {
 				if !a.replanned {
 					a.replanned = true
-					a.steps[a.idx].cmd = cmdline(planArgs(a.enable, a.disable)...)
+					a.steps[a.idx].cmd = cmdline(planArgs(a.enable, a.disable, m.preserveClaudeChannel(a.enable))...)
 					m.pending = append(m.pending, m.runStep())
 					return
 				}
@@ -519,13 +529,26 @@ func (m *model) finishStep(res applyMsg) {
 			return
 		}
 		m.commitHarnesses()
+		var editedEnabled []string
 		for _, e := range a.plan.Edits {
 			if e.Blocked != nil || e.Action == "blocked" {
 				continue
 			}
-			for _, n := range e.Notes {
-				a.recordApproval(e.Harness, n)
+			if containsID(a.enable, e.Harness) && !containsID(editedEnabled, e.Harness) {
+				editedEnabled = append(editedEnabled, e.Harness)
 			}
+			if !containsID(a.disable, e.Harness) {
+				for _, n := range e.Notes {
+					a.recordApproval(e.Harness, n)
+					m.recordAppliedApproval(e.Harness, n)
+				}
+			}
+		}
+		if len(editedEnabled) == 0 {
+			editedEnabled = append([]string(nil), a.enable...)
+		}
+		if a.restartNote != "" && len(editedEnabled) > 0 {
+			m.recordAppliedRestartNote(editedEnabled, a.restartNote)
 		}
 		for _, r := range a.rows {
 			if strings.HasPrefix(r.key, "h:") && r.state == rowRunning {
@@ -573,11 +596,156 @@ func (m *model) commitHarnesses() {
 	for _, id := range a.enable {
 		m.baseline[id] = true
 		m.installed[id] = true
+		m.disabled[id] = false
+		for i := range m.clients {
+			if m.clients[i].ID == id {
+				m.clients[i].Configured = true
+				m.clients[i].Disabled = false
+				m.clients[i].HooksIncomplete = false
+				if m.clients[i].HooksSupported {
+					m.clients[i].HooksConfigured = true
+				}
+			}
+		}
 	}
 	for _, id := range a.disable {
 		m.baseline[id] = false
 		m.installed[id] = false
+		m.disabled[id] = false
+		for i := range m.clients {
+			if m.clients[i].ID == id {
+				m.clients[i].Configured = false
+				m.clients[i].Disabled = false
+				m.clients[i].HooksConfigured = false
+				m.clients[i].HooksIncomplete = false
+				m.clients[i].ClaudeChannel = false
+			}
+		}
 	}
+	if len(a.disable) > 0 {
+		m.retireCommittedNotes(a.disable)
+	}
+}
+
+// recordAppliedApproval retains a committed per-harness approval instruction
+// across Apply passes (deduped by harness and message).
+func (m *model) recordAppliedApproval(harness, msg string) {
+	harness = oneLine(harness)
+	msg = oneLine(msg)
+	if msg == "" {
+		return
+	}
+	for _, existing := range m.appliedApprovals {
+		if existing.harness == harness && existing.message == msg {
+			return
+		}
+	}
+	m.appliedApprovals = append(m.appliedApprovals, applyNote{
+		harness: harness,
+		message: msg,
+	})
+}
+
+// recordAppliedRestartNote retains a committed restart note alongside the
+// enabled harnesses that require it, merging harness sets on duplicate text.
+func (m *model) recordAppliedRestartNote(harnesses []string, msg string) {
+	msg = oneLine(msg)
+	if msg == "" {
+		return
+	}
+	clean := make([]string, 0, len(harnesses))
+	for _, h := range harnesses {
+		h = oneLine(h)
+		if h != "" && !containsID(clean, h) {
+			clean = append(clean, h)
+		}
+	}
+	for i := range m.appliedRestartNotes {
+		if m.appliedRestartNotes[i].message == msg {
+			for _, h := range clean {
+				if !containsID(m.appliedRestartNotes[i].harnesses, h) {
+					m.appliedRestartNotes[i].harnesses = append(m.appliedRestartNotes[i].harnesses, h)
+				}
+			}
+			return
+		}
+	}
+	m.appliedRestartNotes = append(m.appliedRestartNotes, committedRestartNote{
+		harnesses: clean,
+		message:   msg,
+	})
+}
+
+// retireCommittedNotes drops approval and restart notes belonging to harnesses
+// that were disabled in a later committed Apply pass.
+func (m *model) retireCommittedNotes(disabled []string) {
+	keptApprovals := m.appliedApprovals[:0]
+	for _, n := range m.appliedApprovals {
+		if n.harness == "" || !containsID(disabled, n.harness) {
+			keptApprovals = append(keptApprovals, n)
+		}
+	}
+	m.appliedApprovals = keptApprovals
+
+	keptRestarts := m.appliedRestartNotes[:0]
+	for _, r := range m.appliedRestartNotes {
+		if len(r.harnesses) == 0 {
+			keptRestarts = append(keptRestarts, r)
+			continue
+		}
+		rem := without(r.harnesses, disabled)
+		if len(rem) > 0 {
+			r.harnesses = rem
+			keptRestarts = append(keptRestarts, r)
+		}
+	}
+	m.appliedRestartNotes = keptRestarts
+}
+
+// receiptApprovals returns the deduplicated approval instructions to print in
+// the final exit receipt across all committed Apply passes.
+func (m *model) receiptApprovals() []applyNote {
+	var out []applyNote
+	seen := map[string]bool{}
+	add := func(n applyNote) {
+		msg := oneLine(n.message)
+		if msg == "" || seen[msg] {
+			return
+		}
+		seen[msg] = true
+		out = append(out, applyNote{harness: oneLine(n.harness), message: msg})
+	}
+	for _, n := range m.appliedApprovals {
+		add(n)
+	}
+	if m.apply.phase != applyFailed && m.apply.phase != applyRunning {
+		for _, n := range m.apply.approvals {
+			add(n)
+		}
+	}
+	return out
+}
+
+// receiptRestartNotes returns the deduplicated restart notes to print in the
+// final exit receipt across all committed Apply passes.
+func (m *model) receiptRestartNotes() []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(msg string) {
+		msg = oneLine(msg)
+		if msg == "" || seen[msg] {
+			return
+		}
+		seen[msg] = true
+		out = append(out, msg)
+	}
+	for _, r := range m.appliedRestartNotes {
+		add(r.message)
+	}
+	if m.apply.phase != applyFailed && m.apply.phase != applyRunning {
+		add(m.apply.restartNote)
+	}
+	return out
 }
 
 // applyAutoFrames is how long a clean finish rests at 100% before Go Live.

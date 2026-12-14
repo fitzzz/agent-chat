@@ -111,6 +111,7 @@ func TestShellSummariesFitEightyColumnsWithNoDashes(t *testing.T) {
 		func(m *model) {},
 		func(m *model) { m.completed, m.mutated = true, true },
 		func(m *model) { m.signedNow = true },
+		func(m *model) { m.serverSwitched = true },
 		func(m *model) { m.mutated = true },
 		func(m *model) { m.demo = true },
 		func(m *model) {

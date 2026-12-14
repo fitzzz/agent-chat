@@ -85,17 +85,20 @@ type model struct {
 	cancel context.CancelFunc
 	busy   *sync.WaitGroup // agentchat commands still running
 
-	step      step
-	frame     int
-	stepFrame int
-	ticking   bool
-	completed bool // reached the ready screen
-	mutated   bool // Apply changed, or tried to change, something on this PC
-	signedNow bool // sign-in happened during this run
+	step           step
+	frame          int
+	stepFrame      int
+	ticking        bool
+	completed      bool // reached the ready screen
+	mutated        bool // Apply changed, or tried to change, something on this PC
+	signedNow      bool // sign-in happened during this run
+	serverSwitched bool // server setting changed or old sign-in was cleared during this run
 
 	// what the CLI told us about this PC
 	status           Status
 	statusKnown      bool
+	statusLoading    bool
+	statusSeq        int
 	initialStatusSet bool
 	initialSignedIn  bool
 	initialServerURL string
@@ -192,6 +195,7 @@ type model struct {
 	selected  map[string]bool
 	baseline  map[string]bool // fully connected harnesses when this run started
 	installed map[string]bool // harnesses with any existing config (MCP or hooks)
+	disabled  map[string]bool // harnesses currently disabled in their config
 	knobs     map[string]*spring
 	cur       int
 
@@ -202,9 +206,11 @@ type model struct {
 	settingsDirty [2]bool
 	safetyKnob    [2]spring
 
-	// apply
-	apply    applyState
-	progress spring
+	// apply (per-run progress and cumulative committed receipt notes)
+	apply               applyState
+	appliedApprovals    []applyNote
+	appliedRestartNotes []committedRestartNote
+	progress            spring
 
 	// ready
 	demoT       int
@@ -276,6 +282,7 @@ func newModel(be Backend, o options) *model {
 	m.selected = map[string]bool{}
 	m.baseline = map[string]bool{}
 	m.installed = map[string]bool{}
+	m.disabled = map[string]bool{}
 	m.knobs = map[string]*spring{}
 	for i := range m.safetyKnob {
 		m.safetyKnob[i] = newSpring(13, 0.55)
@@ -347,6 +354,7 @@ func (m *model) applyTheme() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 type statusMsg struct {
+	seq int
 	v   Status
 	err error
 }
@@ -397,8 +405,10 @@ func (m *model) shutdown() {
 }
 
 func (m *model) loadStatus() tea.Cmd {
-	be := m.be
-	return m.call(func(ctx context.Context) tea.Msg { v, err := be.Status(ctx); return statusMsg{v, err} })
+	m.statusSeq++
+	m.statusLoading = true
+	seq, be := m.statusSeq, m.be
+	return m.call(func(ctx context.Context) tea.Msg { v, err := be.Status(ctx); return statusMsg{seq, v, err} })
 }
 
 func (m *model) loadSettings() tea.Cmd {
@@ -468,17 +478,32 @@ func (m *model) selectable() []Client {
 
 // harnessDelta is what Apply has to do: connect or repair the harnesses
 // switched on that are not fully connected, and disconnect any switched off
-// that have existing config (including orphaned hooks).
+// that have active existing config (including orphaned hooks), while leaving
+// untouched disabled entries alone unless the person turns them on.
 func (m *model) harnessDelta() (enable, disable []string) {
 	for _, c := range m.clients {
 		switch {
 		case m.selected[c.ID] && !m.baseline[c.ID]:
 			enable = append(enable, c.ID)
-		case !m.selected[c.ID] && m.installed[c.ID]:
+		case !m.selected[c.ID] && m.installed[c.ID] && !m.disabled[c.ID]:
 			disable = append(disable, c.ID)
 		}
 	}
 	return enable, disable
+}
+
+// preserveClaudeChannel reports whether a plan enabling the given harnesses
+// must pass --claude-channel so Claude Code's opt-in channel push is preserved.
+func (m *model) preserveClaudeChannel(enable []string) bool {
+	if !containsID(enable, "claude") {
+		return false
+	}
+	for _, c := range m.clients {
+		if c.ID == "claude" {
+			return c.ClaudeChannel
+		}
+	}
+	return false
 }
 
 func (m *model) connectedCount() int {
@@ -514,7 +539,7 @@ func (m *model) clientName(id string) string {
 
 // isDefaultServer reports whether a URL is the managed Agent Chat server.
 func (m *model) isDefaultServer(u string) bool {
-	return u == "" || strings.TrimRight(u, "/") == strings.TrimRight(m.status.DefaultServerURL, "/")
+	return u == "" || sameServerOrigin(u, m.status.DefaultServerURL)
 }
 
 // tabGeometry returns the x offset and width of each step label inside the
@@ -867,6 +892,10 @@ func (m *model) goTo(s step) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func (m *model) onStatus(msg statusMsg) {
+	if msg.seq != m.statusSeq {
+		return // ignore stale responses from an earlier status check
+	}
+	m.statusLoading = false
 	if msg.err != nil {
 		if m.signPhase == signLoading {
 			m.preErr = msg.err.Error()
@@ -882,14 +911,23 @@ func (m *model) onStatus(msg statusMsg) {
 		m.initialServerURL = msg.v.ServerURL
 	}
 	if m.signPhase != signLoading {
-		// Reconcile state after a cancelled or completed sign-in so the exit
-		// receipt never claims nothing changed if enrollment landed anyway.
-		if m.signAttempted && m.status.SignedIn() &&
-			(!m.initialSignedIn || !sameServerOrigin(m.status.ServerURL, m.initialServerURL)) {
-			m.signedNow = true
+		// Reconcile live status after a cancelled, failed, or completed sign-in
+		// so the UI and exit receipt reflect the daemon's real account state.
+		if m.status.SignedIn() {
 			m.signServer = m.status.ServerURL
 			if who := oneLine(m.status.Account); who != "" {
 				m.signAccount = who
+			}
+			if m.signAttempted && (!m.initialSignedIn || !sameServerOrigin(m.status.ServerURL, m.initialServerURL)) {
+				m.signedNow = true
+			} else if m.initialSignedIn && sameServerOrigin(m.status.ServerURL, m.initialServerURL) && !m.signedNow {
+				m.serverSwitched = false
+			}
+		} else if m.signAttempted {
+			m.signServer = ""
+			m.signAccount = ""
+			if !m.demo && (m.initialSignedIn || (m.status.ServerURL != "" && !sameServerOrigin(m.status.ServerURL, m.initialServerURL))) {
+				m.serverSwitched = true
 			}
 		}
 		return
@@ -964,6 +1002,7 @@ func (m *model) onClients(msg clientsMsg) {
 	for _, c := range m.clients {
 		m.baseline[c.ID] = c.FullyConnected()
 		m.installed[c.ID] = c.HasAnyConfig()
+		m.disabled[c.ID] = c.Disabled
 		anyConfigured = anyConfigured || c.HasAnyConfig()
 	}
 	if !first && m.step >= stepTools {
@@ -1044,16 +1083,38 @@ func checkServerURL(raw string) (string, string) {
 	return strings.TrimRight(raw, "/"), ""
 }
 
-// sameServerOrigin compares two server URLs by canonical scheme, host and
-// trimmed path so trailing slashes or case differences match accurately.
+// normalizedAuthority returns a canonical "scheme://host[:port]" authority
+// with lowercased scheme and hostname and default ports (:443 for https, :80
+// for http) omitted while retaining explicit non-default ports.
+func normalizedAuthority(u *url.URL) string {
+	if u == nil || u.Hostname() == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port
+	}
+	return scheme + "://" + host
+}
+
+// sameServerOrigin compares two server URLs by canonical scheme, host,
+// effective port and trimmed path so trailing slashes, default ports or case
+// differences match accurately.
 func sameServerOrigin(a, b string) bool {
 	ua, ea := url.Parse(strings.TrimSpace(a))
 	ub, eb := url.Parse(strings.TrimSpace(b))
-	if ea != nil || eb != nil || ua.Host == "" || ub.Host == "" {
+	if ea != nil || eb != nil || normalizedAuthority(ua) == "" || normalizedAuthority(ub) == "" {
 		return strings.TrimRight(strings.TrimSpace(a), "/") == strings.TrimRight(strings.TrimSpace(b), "/")
 	}
-	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
-		strings.EqualFold(ua.Host, ub.Host) &&
+	return normalizedAuthority(ua) == normalizedAuthority(ub) &&
 		strings.TrimRight(ua.Path, "/") == strings.TrimRight(ub.Path, "/")
 }
 
@@ -1076,7 +1137,7 @@ func validSignURL(raw, expectedServer string) bool {
 	}
 	host := strings.ToLower(u.Hostname())
 	loopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
-	switch u.Scheme {
+	switch strings.ToLower(u.Scheme) {
 	case "https":
 	case "http":
 		if !loopback {
@@ -1086,10 +1147,12 @@ func validSignURL(raw, expectedServer string) bool {
 		return false
 	}
 	if expectedServer != "" {
-		if exp, err := url.Parse(strings.TrimSpace(expectedServer)); err == nil && exp.Host != "" {
-			if !strings.EqualFold(u.Scheme, exp.Scheme) || !strings.EqualFold(u.Host, exp.Host) {
-				return false
-			}
+		exp, err := url.Parse(strings.TrimSpace(expectedServer))
+		if err != nil || normalizedAuthority(exp) == "" {
+			return false
+		}
+		if normalizedAuthority(u) != normalizedAuthority(exp) {
+			return false
 		}
 	}
 	return true
@@ -1126,6 +1189,21 @@ func (m *model) startSignIn() tea.Cmd {
 	if !m.demo {
 		m.signAttempted = true
 	}
+	// Switching to a different server clears the old enrollment immediately in
+	// the daemon; invalidate stale signed-in status before setup starts so
+	// backing out on failure never returns to the old account.
+	if m.status.SignedIn() && server != "" && !sameServerOrigin(server, m.status.ServerURL) {
+		m.status.Connected = false
+		m.status.ServerURL = ""
+		m.status.Account = ""
+		m.signServer = ""
+		m.signAccount = ""
+		if !m.demo {
+			m.serverSwitched = true
+		}
+	}
+	m.statusSeq++
+	m.statusLoading = false
 	m.signTarget = server
 	m.signServerMismatch = ""
 	m.signPhase = signConnecting
@@ -1203,7 +1281,7 @@ func (m *model) onSignDone(err error) tea.Cmd {
 		m.signPhase = signError
 		m.signErr = err.Error()
 		m.nudge()
-		return nil
+		return m.loadStatus()
 	}
 	m.signPhase = signDone
 	m.signGreetFrame = 0
@@ -1237,6 +1315,26 @@ func (m *model) signLabel() string {
 		return oneLine(u.Host)
 	}
 	return brandName
+}
+
+// canReturnToSignDone reports whether backing out of the server picker with
+// Esc may return to the signed-in screen: only when confirmed live status is
+// signed in and matches the active server.
+func (m *model) canReturnToSignDone() bool {
+	if !m.statusKnown || m.statusLoading || !m.status.SignedIn() {
+		return false
+	}
+	if m.wantServer != "" && !sameServerOrigin(m.wantServer, m.status.ServerURL) {
+		return false
+	}
+	active := m.signTarget
+	if active == "" {
+		active = m.signServer
+	}
+	if active != "" && !sameServerOrigin(m.status.ServerURL, active) {
+		return false
+	}
+	return true
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1367,7 +1465,7 @@ func (m *model) keySignIn(msg tea.KeyPressMsg, k string) tea.Cmd {
 		case "enter":
 			return m.startSignIn()
 		case "esc":
-			if m.status.SignedIn() && m.wantServer == "" {
+			if m.canReturnToSignDone() {
 				m.signPhase = signDone // back out of "switch server"
 				m.signGreetFrame = 0
 				m.focusURL()

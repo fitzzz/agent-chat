@@ -62,7 +62,9 @@ type fakeClient struct {
 	Configured      bool   `json:"configured"`
 	HooksSupported  *bool  `json:"hooks_supported,omitempty"`
 	HooksConfigured *bool  `json:"hooks_configured,omitempty"`
+	HooksIncomplete bool   `json:"hooks_incomplete,omitempty"`
 	Disabled        bool   `json:"disabled,omitempty"`
+	ClaudeChannel   bool   `json:"claude_channel,omitempty"`
 }
 
 const fakeDefaultServer = "https://cloud.agentchat.test"
@@ -215,9 +217,18 @@ func fakeCLI(dir string, args []string) int {
 			}
 			item := map[string]interface{}{
 				"id": c.ID, "display_name": c.Name, "detected": c.Detected, "configured": c.Configured,
-				"hooks_supported": hs, "hooks_configured": hc, "disabled": c.Disabled, "provenance": "verified_binary",
+				"hooks_supported": hs, "hooks_configured": hc, "provenance": "verified_binary",
 				"files": []map[string]interface{}{{"role": "mcp", "path": "/fake/" + c.ID, "real_path": "/fake/" + c.ID,
 					"exists": true, "readonly": false, "status": "valid"}},
+			}
+			if c.Disabled {
+				item["disabled"] = true
+			}
+			if c.HooksIncomplete {
+				item["hooks_incomplete"] = true
+			}
+			if c.ClaudeChannel {
+				item["claude_channel"] = true
 			}
 			if c.Detected {
 				item["binary"] = map[string]interface{}{"name": c.ID, "path": "/fake/bin/" + c.ID, "version": "1.0.0"}
@@ -248,8 +259,10 @@ func fakeCLI(dir string, args []string) int {
 					}
 				}
 			}
-			if ns := s.PlanNotes[id]; len(ns) > 0 {
-				e["notes"] = ns
+			if action != "delete" {
+				if ns := s.PlanNotes[id]; len(ns) > 0 {
+					e["notes"] = ns
+				}
 			}
 			if ws := s.PlanWarnings[id]; len(ws) > 0 {
 				e["warnings"] = ws
@@ -272,7 +285,7 @@ func fakeCLI(dir string, args []string) int {
 			add(id, "delete")
 		}
 		plan := map[string]interface{}{
-			"contract_version": s.Contract, "workspace": false, "claude_channel": false,
+			"contract_version": s.Contract, "workspace": false, "claude_channel": has("--claude-channel"),
 			"enable": enable, "disable": disable, "has_blocked": blocked, "edits": edits,
 		}
 		if s.RestartNote != "" && len(enable) > 0 {
@@ -316,6 +329,18 @@ func fakeCLI(dir string, args []string) int {
 				for i := range s.Clients {
 					if s.Clients[i].ID == id {
 						s.Clients[i].Configured = on
+						s.Clients[i].Disabled = false
+						s.Clients[i].HooksIncomplete = false
+						if on {
+							if s.Clients[i].HooksSupported == nil || *s.Clients[i].HooksSupported {
+								yes := true
+								s.Clients[i].HooksConfigured = &yes
+							}
+						} else {
+							no := false
+							s.Clients[i].HooksConfigured = &no
+							s.Clients[i].ClaudeChannel = false
+						}
 					}
 				}
 			}
@@ -397,6 +422,11 @@ func fakeCLI(dir string, args []string) int {
 		}
 		emit(map[string]interface{}{"event": "connecting", "server": server})
 		s.Running = true
+		if server != "" && s.Server != "" && !sameServerOrigin(server, s.Server) {
+			// Mirror real daemon set_server: switching origins clears the old enrollment first.
+			s.SignedIn = false
+			s.Server = server
+		}
 		saveFake(dir, s)
 		switch s.Setup {
 		case "error":

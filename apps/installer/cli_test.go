@@ -101,7 +101,7 @@ func TestClientsListDrivesEverything(t *testing.T) {
 
 func TestPlanThenApplyPipesThePlanVerbatim(t *testing.T) {
 	f := newFake(t, func(s *fakeState) { s.Clients[2].Configured = true })
-	plan, err := f.be.Plan(bg(), []string{"agy", "claude"}, []string{"codex"})
+	plan, err := f.be.Plan(bg(), []string{"agy", "claude"}, []string{"codex"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestPlanThenApplyPipesThePlanVerbatim(t *testing.T) {
 
 func TestBlockedPlanCarriesReasonAndSnippet(t *testing.T) {
 	f := newFake(t, func(s *fakeState) { s.Blocked = []string{"cursor"} })
-	plan, err := f.be.Plan(bg(), []string{"agy", "cursor"}, nil)
+	plan, err := f.be.Plan(bg(), []string{"agy", "cursor"}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func TestContractVersionMismatchIsRefused(t *testing.T) {
 	if _, err := f.be.Clients(bg()); err == nil {
 		t.Fatal("clients list with another contract must be refused")
 	}
-	if _, err := f.be.Plan(bg(), []string{"agy"}, nil); err == nil {
+	if _, err := f.be.Plan(bg(), []string{"agy"}, nil, false); err == nil {
 		t.Fatal("a plan with another contract must be refused")
 	}
 }
@@ -352,7 +352,7 @@ func TestPlanWarningsFixAndRestartNoteAreParsed(t *testing.T) {
 		s.PlanFixes = map[string]string{"agy": "agy update"}
 		s.RestartNote = restartMsg
 	})
-	plan, err := f.be.Plan(bg(), []string{"agy"}, nil)
+	plan, err := f.be.Plan(bg(), []string{"agy"}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

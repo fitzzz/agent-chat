@@ -24,7 +24,7 @@ type Backend interface {
 	// Setup signs in. An empty server means the default one. Events are
 	// delivered in order as the CLI prints them.
 	Setup(ctx context.Context, server string, emit func(SetupEvent)) error
-	Plan(ctx context.Context, enable, disable []string) (Plan, error)
+	Plan(ctx context.Context, enable, disable []string, claudeChannel bool) (Plan, error)
 	Apply(ctx context.Context, plan Plan) (ApplyResult, error)
 	SetOwnComputerActions(ctx context.Context, on bool) (bool, error)
 	SetWorkspaceOnlyReads(ctx context.Context, on bool) (bool, error)
@@ -68,7 +68,9 @@ type Client struct {
 	Configured      bool   `json:"configured"`
 	HooksSupported  bool   `json:"hooks_supported,omitempty"`
 	HooksConfigured bool   `json:"hooks_configured,omitempty"`
+	HooksIncomplete bool   `json:"hooks_incomplete,omitempty"`
 	Disabled        bool   `json:"disabled,omitempty"`
+	ClaudeChannel   bool   `json:"claude_channel,omitempty"`
 }
 
 // Name is the label shown for a harness, cleaned of anything that could
@@ -88,7 +90,7 @@ func (c Client) NeedsRepair() bool {
 	if c.Disabled {
 		return false
 	}
-	if c.Configured && c.HooksSupported && !c.HooksConfigured {
+	if c.Configured && c.HooksSupported && (!c.HooksConfigured || c.HooksIncomplete) {
 		return true
 	}
 	return !c.Configured && c.HooksConfigured
@@ -96,7 +98,7 @@ func (c Client) NeedsRepair() bool {
 
 // FullyConnected reports whether the harness is enabled and complete.
 func (c Client) FullyConnected() bool {
-	return c.Configured && !c.Disabled && (!c.HooksSupported || c.HooksConfigured)
+	return c.Configured && !c.Disabled && !c.HooksIncomplete && (!c.HooksSupported || c.HooksConfigured)
 }
 
 // Selectable reports whether the person can switch this harness: it is on
