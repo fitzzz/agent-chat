@@ -281,6 +281,15 @@ h1 {
   color: var(--ink);
 }
 
+.copy-fallback-field {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg);
+  padding: 8px 10px;
+  resize: none;
+}
+
 .server-copy-row {
   display: flex;
   align-items: center;

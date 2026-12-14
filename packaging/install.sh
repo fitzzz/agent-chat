@@ -17,11 +17,12 @@
 # grid: a two-space indent, a mark, a ten-cell label, then the value.
 #
 # Options:
-#   --server <url>     offer this self-hosted server on the Sign in step
-#   --from <dir>       install binaries already on this machine (no download)
-#   --bin-dir <dir>    where to install (default: ~/.local/bin)
-#   --releases <url>   where release archives are published
-#   --no-setup         install only; do not start the interactive setup
+#   --server <url>          offer this self-hosted server on the Sign in step
+#   --from <dir>            install binaries already on this machine (no download)
+#   --bin-dir <dir>         where to install (default: ~/.local/bin)
+#   --releases <url>        where release archives are published
+#   --allow-origin-change   allow changing the pinned release origin
+#   --no-setup              install only; do not start the interactive setup
 set -eu
 
 BRAND="Agent Chat"
@@ -36,29 +37,40 @@ fi
 FROM=""
 SERVER=""
 SETUP=1
+ALLOW_ORIGIN_CHANGE=0
 
 usage() {
   cat <<'USAGE'
 Agent Chat installer for Linux and macOS.
 
-  --server <url>     offer this self-hosted server on the Sign in step
-  --from <dir>       install binaries already on this machine (no download)
-  --bin-dir <dir>    where to install (default: ~/.local/bin)
-  --releases <url>   where release archives are published
-  --no-setup         install only; do not start the interactive setup
+  --server <url>          offer this self-hosted server on the Sign in step
+  --from <dir>            install binaries already on this machine (no download)
+  --bin-dir <dir>         where to install (default: ~/.local/bin)
+  --releases <url>        where release archives are published
+  --allow-origin-change   allow changing the pinned release origin
+  --no-setup              install only; do not start the interactive setup
 USAGE
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --server) SERVER="${2:-}"; shift 2 ;;
+    --server)
+      [ $# -ge 2 ] || { printf 'Missing value for --server\n' >&2; exit 2; }
+      SERVER="$2"; shift 2 ;;
     --server=*) SERVER="${1#--server=}"; shift ;;
-    --from) FROM="${2:-}"; shift 2 ;;
+    --from)
+      [ $# -ge 2 ] || { printf 'Missing value for --from\n' >&2; exit 2; }
+      FROM="$2"; shift 2 ;;
     --from=*) FROM="${1#--from=}"; shift ;;
-    --bin-dir) BIN_DIR="${2:-}"; CUSTOM_BIN_DIR=1; shift 2 ;;
+    --bin-dir)
+      [ $# -ge 2 ] || { printf 'Missing value for --bin-dir\n' >&2; exit 2; }
+      BIN_DIR="$2"; CUSTOM_BIN_DIR=1; shift 2 ;;
     --bin-dir=*) BIN_DIR="${1#--bin-dir=}"; CUSTOM_BIN_DIR=1; shift ;;
-    --releases) RELEASES="${2:-}"; shift 2 ;;
+    --releases)
+      [ $# -ge 2 ] || { printf 'Missing value for --releases\n' >&2; exit 2; }
+      RELEASES="$2"; shift 2 ;;
     --releases=*) RELEASES="${1#--releases=}"; shift ;;
+    --allow-origin-change) ALLOW_ORIGIN_CHANGE=1; shift ;;
     --no-setup) SETUP=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
@@ -86,10 +98,21 @@ more() { printf '    %-10s %s\n' "" "$1"; }
 
 TMP=""
 LOCK_DIR=""
+LOCK_OWNED=0
+PRESERVE_ROLLBACK=0
 INSTALLED=0
 cleanup() {
-  if [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ]; then rmdir "$LOCK_DIR" 2>/dev/null || true; fi
-  if [ -n "$TMP" ] && [ -d "$TMP" ]; then rm -rf "$TMP"; fi
+  if [ "$LOCK_OWNED" -eq 1 ] && [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ]; then
+    LOCK_OWNED=0
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+  fi
+  if [ -n "$TMP" ] && [ -d "$TMP" ]; then
+    if [ "$PRESERVE_ROLLBACK" -eq 1 ] && [ -d "$TMP/rollback" ]; then
+      rm -rf "$TMP/unpack" "$TMP/staged" "$TMP/SHA256SUMS" "$TMP/version.txt" "$TMP/update.stdout" "$TMP/update.stderr" 2>/dev/null || true
+    else
+      rm -rf "$TMP"
+    fi
+  fi
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM
@@ -216,6 +239,142 @@ fetch() {
   esac
 }
 
+validate_server_url() {
+  s_url="$1"
+  [ -n "$s_url" ] || return 1
+  case "$s_url" in
+    *[!A-Za-z0-9._~:/?#\[\]@%+=,-]*) return 1 ;;
+  esac
+  s_auth=$(printf '%s' "$s_url" | awk -F/ '{print $3}')
+  case "$s_auth" in
+    ""|*@*) return 1 ;;
+  esac
+  case "$s_url" in
+    https://?*) return 0 ;;
+    http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*) return 0 ;;
+    http://localhost|http://localhost:*|http://localhost/*) return 0 ;;
+    http://\[::1\]|http://\[::1\]:*|http://\[::1\]/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+canon_path() {
+  p="$1"
+  if [ -d "$p" ]; then
+    (CDPATH= cd -- "$p" && pwd)
+  else
+    parent=$(dirname -- "$p")
+    base=$(basename -- "$p")
+    if [ -d "$parent" ]; then
+      printf '%s/%s\n' "$(CDPATH= cd -- "$parent" && pwd)" "$base"
+    else
+      printf '%s\n' "$p"
+    fi
+  fi
+}
+
+merge_receipt_metadata() {
+  receipt_path="$1"
+  r_channel="$2"
+  r_server="$3"
+  r_releases="$4"
+  r_origin="$5"
+  tmp_out="${receipt_path}.new.$$"
+  [ -f "$receipt_path" ] || return 0
+  if have python3; then
+    if python3 - "$receipt_path" "$tmp_out" "$r_channel" "$r_server" "$r_releases" "$r_origin" <<'PY'
+import json, sys
+src, dst, ch, srv, rel, orig = sys.argv[1:7]
+with open(src, "r", encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict):
+    sys.exit(1)
+data["channel"] = ch
+if srv:
+    data["server_url"] = srv
+if rel:
+    data["releases_url"] = rel
+if orig:
+    data["releases_origin"] = orig
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+    then
+      chmod 0600 "$tmp_out"
+      mv -f "$tmp_out" "$receipt_path"
+      return 0
+    fi
+    rm -f "$tmp_out" 2>/dev/null || true
+  elif have node; then
+    if node - "$receipt_path" "$tmp_out" "$r_channel" "$r_server" "$r_releases" "$r_origin" <<'JS'
+const fs = require("node:fs");
+const [src, dst, ch, srv, rel, orig] = process.argv.slice(2);
+const data = JSON.parse(fs.readFileSync(src, "utf8"));
+if (!data || typeof data !== "object" || Array.isArray(data)) process.exit(1);
+data.channel = ch;
+if (srv) data.server_url = srv;
+if (rel) data.releases_url = rel;
+if (orig) data.releases_origin = orig;
+fs.writeFileSync(dst, JSON.stringify(data, null, 2) + "\n", "utf8");
+JS
+    then
+      chmod 0600 "$tmp_out"
+      mv -f "$tmp_out" "$receipt_path"
+      return 0
+    fi
+    rm -f "$tmp_out" 2>/dev/null || true
+  elif have jq; then
+    if jq --arg ch "$r_channel" --arg srv "$r_server" --arg rel "$r_releases" --arg orig "$r_origin" \
+      '.channel = $ch | (if $srv != "" then .server_url = $srv else . end) | (if $rel != "" then .releases_url = $rel else . end) | (if $orig != "" then .releases_origin = $orig else . end)' \
+      "$receipt_path" > "$tmp_out" 2>/dev/null; then
+      chmod 0600 "$tmp_out"
+      mv -f "$tmp_out" "$receipt_path"
+      return 0
+    fi
+    rm -f "$tmp_out" 2>/dev/null || true
+  fi
+  j_ch=$(json_escape "$r_channel")
+  j_srv=$(json_escape "$r_server")
+  j_rel=$(json_escape "$r_releases")
+  j_orig=$(json_escape "$r_origin")
+  if awk -v ch="$j_ch" -v srv="$j_srv" -v rel="$j_rel" -v orig="$j_orig" '
+    BEGIN { depth = 0; n = 0 }
+    {
+      line = $0
+      if (NR == 1 && line ~ /^[ \t]*\{[ \t]*$/) {
+        depth = 1
+        next
+      }
+      if (depth == 1 && line ~ /^[ \t]*\}[ \t]*$/) {
+        depth = 0
+        next
+      }
+      if (depth == 1 && line ~ /^  "(channel|server_url|releases_url|releases_origin)"[ \t]*:/) {
+        next
+      }
+      kept[++n] = line
+    }
+    END {
+      if (n == 0) exit 1
+      sub(/,[ \t]*$/, "", kept[n])
+      print "{"
+      printf "  \"channel\": \"%s\",\n", ch
+      if (srv != "") printf "  \"server_url\": \"%s\",\n", srv
+      if (rel != "") printf "  \"releases_url\": \"%s\",\n", rel
+      if (orig != "") printf "  \"releases_origin\": \"%s\",\n", orig
+      for (i = 1; i <= n; i++) print kept[i]
+      print "}"
+    }
+  ' "$receipt_path" > "$tmp_out" 2>/dev/null && [ -s "$tmp_out" ]; then
+    chmod 0600 "$tmp_out"
+    mv -f "$tmp_out" "$receipt_path"
+    return 0
+  fi
+  rm -f "$tmp_out" 2>/dev/null || true
+  return 1
+}
+
 validate_releases_url() {
   case "$1" in
     https://*|file://*) ;;
@@ -231,9 +390,10 @@ if [ -n "$SERVER" ]; then
   if has_ctrl "$SERVER"; then
     fail "Installer" "Server URL contains control characters."
   fi
-  case "$SERVER" in
-    *" "*|*"	"*) fail "Installer" "Server URL must not contain whitespace." ;;
-  esac
+  if ! validate_server_url "$SERVER"; then
+    fail "Installer" "Server URL must use credential-free https:// (or loopback http://)." "Got $SERVER"
+  fi
+  SERVER="${SERVER%/}"
 fi
 
 if has_ctrl "$BIN_DIR"; then
@@ -256,7 +416,30 @@ case "$OS" in
   *) fail "System" "$OS is not supported by this installer." "On Windows, use install.ps1." ;;
 esac
 # PortablePaths uses etcetera XDG strategy on both Linux and macOS.
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-chat"
+# Isolate secondary custom --bin-dir installs from an active live install's state dir
+# while keeping first-time custom installs in an empty HOME using XDG state.
+LIVE_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-chat"
+STATE_DIR="$LIVE_STATE_DIR"
+ISOLATED_STATE=0
+if [ "$CUSTOM_BIN_DIR" -eq 1 ]; then
+  CANON_BIN=$(canon_path "$BIN_DIR")
+  CANON_DEFAULT_BIN=$(canon_path "$HOME/.local/bin")
+  if [ -f "$LIVE_STATE_DIR/install.json" ]; then
+    LIVE_BIN=$(awk -F'"' '/"bin_dir"[ \t]*:/ { print $4; exit }' "$LIVE_STATE_DIR/install.json" 2>/dev/null || true)
+    if [ -n "$LIVE_BIN" ]; then
+      CANON_LIVE_BIN=$(canon_path "$LIVE_BIN")
+      if [ "$CANON_LIVE_BIN" != "$CANON_BIN" ]; then
+        STATE_DIR="$BIN_DIR/.agentchat-state"
+        ISOLATED_STATE=1
+      fi
+    fi
+  elif [ -e "$LIVE_STATE_DIR/ipc.cookie" ] || [ -e "$LIVE_STATE_DIR/daemon.endpoint" ]; then
+    if [ "$CANON_BIN" != "$CANON_DEFAULT_BIN" ]; then
+      STATE_DIR="$BIN_DIR/.agentchat-state"
+      ISOLATED_STATE=1
+    fi
+  fi
+fi
 case "$ARCH" in
   x86_64|amd64) arch="x86_64" ;;
   arm64|aarch64) arch="aarch64" ;;
@@ -360,6 +543,17 @@ if [ -n "$FROM" ]; then
 else
   validate_releases_url "$RELEASES"
   case "$RELEASES" in
+    file://*) RELEASES_ORIGIN="$RELEASES" ;;
+    *://*) RELEASES_ORIGIN=$(printf '%s' "$RELEASES" | awk -F/ '{print tolower($1 "//" $3)}') ;;
+    *) RELEASES_ORIGIN="" ;;
+  esac
+  if [ "$ALLOW_ORIGIN_CHANGE" -eq 0 ] && [ -n "$RELEASES_ORIGIN" ] && [ -f "$STATE_DIR/install.json" ]; then
+    PINNED_ORIGIN=$(awk -F'"' '/"releases_origin"[ \t]*:/ { print tolower($4); exit }' "$STATE_DIR/install.json" 2>/dev/null || true)
+    if [ -n "$PINNED_ORIGIN" ] && [ "$PINNED_ORIGIN" != "$RELEASES_ORIGIN" ]; then
+      fail "Verified" "Release origin changed from pinned $PINNED_ORIGIN to $RELEASES_ORIGIN." "Re-run with --allow-origin-change if this migration is intentional."
+    fi
+  fi
+  case "$RELEASES" in
     https://*) have curl || have wget || fail "Installer" "This needs curl or wget." "Install one of them and run this again." ;;
   esac
   have tar || fail "Installer" "This needs tar." "Install it and run this again."
@@ -381,7 +575,7 @@ else
 
   # Refuse an archive that tries to write outside its own folder or contains
   # symlinks, hardlinks, devices, or FIFOs.
-  if tar -tzf "$TMP/$ARCHIVE" | grep -E '^/|(^|/)\.\.(/|$)' >/dev/null 2>&1; then
+  if tar -tzf "$TMP/$ARCHIVE" | grep -E '^/|(^|/)\.\.(/|$)|\\' >/dev/null 2>&1; then
     fail "Verified" "The archive contains unsafe paths."
   fi
   if tar -tvzf "$TMP/$ARCHIVE" | awk 'substr($1, 1, 1) !~ /^[-d]$/ { exit 1 }'; then
@@ -415,19 +609,81 @@ pause 0.3
 # filesystem, then promote with rollback on any error.
 mkdir -p "$BIN_DIR" || fail "Installer" "Could not create $BIN_DIR."
 BIN_DIR=$(CDPATH= cd -- "$BIN_DIR" && pwd)
+if [ "$ISOLATED_STATE" -eq 1 ]; then
+  STATE_DIR="$BIN_DIR/.agentchat-state"
+fi
 
 LOCK_DIR="$BIN_DIR/.agentchat-install.lock"
+LOCK_OWNED=0
 lock_tries=0
 while ! mkdir "$LOCK_DIR" 2>/dev/null; do
   lock_tries=$(( lock_tries + 1 ))
   if [ "$lock_tries" -ge 50 ]; then
-    LOCK_DIR=""
     fail "Installer" "Another installation into $BIN_DIR is already running."
   fi
   sleep 0.1 2>/dev/null || true
 done
+LOCK_OWNED=1
+
+RECEIPT_ORIGIN=""
+RECEIPT_RELEASES=""
+if [ "$CHANNEL" = "script" ]; then
+  RECEIPT_RELEASES="$RELEASES"
+  case "$RELEASES" in
+    file://*) RECEIPT_ORIGIN="$RELEASES" ;;
+    *://*) RECEIPT_ORIGIN=$(printf '%s' "$RELEASES" | awk -F/ '{print tolower($1 "//" $3)}') ;;
+  esac
+fi
+
+DELEGATED_UPGRADE=0
+if [ -x "$BIN_DIR/agentchat" ] && [ -x "$STAGED/agentchat" ]; then
+  if "$STAGED/agentchat" update --help 2>&1 | grep -q -- '--from'; then
+    if [ -n "$VERSION_STR" ]; then
+      printf '%s\n' "${VERSION_STR#v}" > "$STAGED/version.txt"
+    fi
+    UPDATE_RC=0
+    if [ "$ISOLATED_STATE" -eq 1 ]; then
+      "$STAGED/agentchat" update --from "$STAGED" --bin-dir "$BIN_DIR" --no-restart --force --yes --json >"$TMP/update.stdout" 2>"$TMP/update.stderr" || UPDATE_RC=$?
+    else
+      "$STAGED/agentchat" update --from "$STAGED" --bin-dir "$BIN_DIR" --force --yes --json >"$TMP/update.stdout" 2>"$TMP/update.stderr" || UPDATE_RC=$?
+    fi
+    if [ "$UPDATE_RC" -ne 0 ]; then
+      ERR_MSG=""
+      if [ -s "$TMP/update.stderr" ]; then
+        ERR_MSG=$(head -n 5 "$TMP/update.stderr" | tr '\n' ' ')
+      elif [ -s "$TMP/update.stdout" ]; then
+        ERR_MSG=$(head -n 5 "$TMP/update.stdout" | tr '\n' ' ')
+      fi
+      if [ -n "$ERR_MSG" ]; then
+        fail "Installer" "Upgrade refused or rolled back (exit $UPDATE_RC): $ERR_MSG"
+      else
+        fail "Installer" "Upgrade refused or rolled back (exit $UPDATE_RC)."
+      fi
+    fi
+    DELEGATED_UPGRADE=1
+    INSTALLED=1
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    if [ -d "$STATE_DIR" ]; then
+      if [ -n "$SERVER" ]; then
+        printf '%s\n' "$SERVER" > "$STATE_DIR/.server_url.new.$$" &&
+          chmod 0600 "$STATE_DIR/.server_url.new.$$" &&
+          mv -f "$STATE_DIR/.server_url.new.$$" "$STATE_DIR/server_url" ||
+          rm -f "$STATE_DIR/.server_url.new.$$"
+      fi
+      if [ -f "$STATE_DIR/install.json" ]; then
+        merge_receipt_metadata "$STATE_DIR/install.json" "$CHANNEL" "$SERVER" "$RECEIPT_RELEASES" "$RECEIPT_ORIGIN" || true
+      fi
+    fi
+    if [ -s "$TMP/update.stdout" ]; then
+      if awk '{ buf = buf $0 } END { gsub(/[ \t\r\n]+/, "", buf); exit((buf ~ /"status":"restart_pending"/ || buf ~ /"restart_pending":\["/) ? 0 : 1) }' "$TMP/update.stdout"; then
+        warn "Service" "Daemon restart is pending; restart agentchatd when ready."
+      fi
+    fi
+  fi
+fi
 
 INSTALLED_JSON=""
+if [ "$DELEGATED_UPGRADE" -eq 0 ]; then
 for bin in $REQUIRED $OPTIONAL; do
   [ -f "$STAGED/$bin" ] || continue
   if [ -d "$BIN_DIR/$bin" ]; then
@@ -444,25 +700,55 @@ for bin in $REQUIRED $OPTIONAL; do
   fi
 done
 
-# Snapshot any existing targets so we can restore a consistent release on error.
+# Snapshot every existing target (including symlinks) BEFORE promoting any file.
+ABSENT_LIST=""
+for bin in $REQUIRED $OPTIONAL; do
+  [ -f "$BIN_DIR/.$bin.new.$$" ] || continue
+  if [ -e "$BIN_DIR/$bin" ] || [ -L "$BIN_DIR/$bin" ]; then
+    if ! cp -P "$BIN_DIR/$bin" "$ROLLBACK/$bin"; then
+      for b2 in $REQUIRED $OPTIONAL; do rm -f "$BIN_DIR/.$b2.new.$$"; done
+      fail "Installer" "Could not back up existing $BIN_DIR/$bin."
+    fi
+  else
+    ABSENT_LIST="$ABSENT_LIST $bin"
+  fi
+done
+
 PROMOTED=""
 rollback_release() {
+  rb_err=0
   for b2 in $REQUIRED $OPTIONAL; do rm -f "$BIN_DIR/.$b2.new.$$"; done
   for b2 in $PROMOTED; do
-    if [ -f "$ROLLBACK/$b2" ]; then
-      cp "$ROLLBACK/$b2" "$BIN_DIR/.$b2.rb.$$" && chmod 0755 "$BIN_DIR/.$b2.rb.$$" && mv -f "$BIN_DIR/.$b2.rb.$$" "$BIN_DIR/$b2" || true
-    else
-      rm -f "$BIN_DIR/$b2" || true
-    fi
+    case " $ABSENT_LIST " in
+      *" $b2 "*)
+        rm -f "$BIN_DIR/$b2" || rb_err=1
+        ;;
+      *)
+        if [ -L "$ROLLBACK/$b2" ]; then
+          if ! (cp -P "$ROLLBACK/$b2" "$BIN_DIR/.$b2.rb.$$" && mv -f "$BIN_DIR/.$b2.rb.$$" "$BIN_DIR/$b2"); then
+            rm -f "$BIN_DIR/.$b2.rb.$$" 2>/dev/null || true
+            rb_err=1
+          fi
+        elif [ -f "$ROLLBACK/$b2" ]; then
+          if ! (cp -P "$ROLLBACK/$b2" "$BIN_DIR/.$b2.rb.$$" && chmod 0755 "$BIN_DIR/.$b2.rb.$$" && mv -f "$BIN_DIR/.$b2.rb.$$" "$BIN_DIR/$b2"); then
+            rm -f "$BIN_DIR/.$b2.rb.$$" 2>/dev/null || true
+            rb_err=1
+          fi
+        else
+          rb_err=1
+        fi
+        ;;
+    esac
   done
+  if [ "$rb_err" -ne 0 ]; then
+    PRESERVE_ROLLBACK=1
+    warn "Installer" "Rollback encountered errors; backups preserved in $ROLLBACK."
+  fi
   INSTALLED=0
 }
 
 for bin in $REQUIRED $OPTIONAL; do
   [ -f "$BIN_DIR/.$bin.new.$$" ] || continue
-  if [ -f "$BIN_DIR/$bin" ] && [ ! -L "$BIN_DIR/$bin" ]; then
-    cp "$BIN_DIR/$bin" "$ROLLBACK/$bin" 2>/dev/null || true
-  fi
   if ! mv -f "$BIN_DIR/.$bin.new.$$" "$BIN_DIR/$bin"; then
     rollback_release
     fail "Installer" "Could not write $BIN_DIR/$bin."
@@ -478,6 +764,7 @@ done
 
 # Seed state_dir/install.json receipt (and server_url when --server was passed)
 # so `agentchat update` preserves install channel, release origin, and server URL.
+if [ -n "$INSTALLED_JSON" ]; then
 mkdir -p "$STATE_DIR" 2>/dev/null || true
 if [ -d "$STATE_DIR" ]; then
   if [ -n "$SERVER" ]; then
@@ -485,15 +772,6 @@ if [ -d "$STATE_DIR" ]; then
       chmod 0600 "$STATE_DIR/.server_url.new.$$" &&
       mv -f "$STATE_DIR/.server_url.new.$$" "$STATE_DIR/server_url" ||
       rm -f "$STATE_DIR/.server_url.new.$$"
-  fi
-  RECEIPT_ORIGIN=""
-  RECEIPT_RELEASES=""
-  if [ "$CHANNEL" = "script" ]; then
-    RECEIPT_RELEASES="$RELEASES"
-    case "$RELEASES" in
-      file://*) RECEIPT_ORIGIN="$RELEASES" ;;
-      *://*) RECEIPT_ORIGIN=$(printf '%s' "$RELEASES" | awk -F/ '{print tolower($1 "//" $3)}') ;;
-    esac
   fi
   INSTALLED_AT_MS=$(( $(date +%s) * 1000 ))
   J_CHANNEL=$(json_escape "$CHANNEL")
@@ -533,6 +811,8 @@ if [ -d "$STATE_DIR" ]; then
     chmod 0600 "$STATE_DIR/.install.json.new.$$" &&
     mv -f "$STATE_DIR/.install.json.new.$$" "$STATE_DIR/install.json" ||
     rm -f "$STATE_DIR/.install.json.new.$$"
+fi
+fi
 fi
 
 # 4. Background service. On Linux with a systemd user session the daemon gets
@@ -611,18 +891,20 @@ URL_HANDLER
     warn "Service" "Could not reload systemd user units."
     more "Run: systemctl --user daemon-reload"
   fi
-  if systemctl --user enable agentchatd.service >/dev/null 2>&1 &&
-     systemctl --user restart agentchatd.service >/dev/null 2>&1; then
-    :
-  else
-    warn "Service" "The background service did not start."
-    more "Check it with: systemctl --user status agentchatd"
-  fi
-  if [ -f "$STAGED/agentchat-tray" ] && [ -x "$BIN_DIR/agentchat-tray" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
-    if ! systemctl --user enable agentchat-tray.service >/dev/null 2>&1 ||
-       ! systemctl --user restart agentchat-tray.service >/dev/null 2>&1; then
-      warn "Tray" "The optional tray service did not start."
-      more "Check it with: systemctl --user status agentchat-tray"
+  if [ "$DELEGATED_UPGRADE" -eq 0 ]; then
+    if systemctl --user enable agentchatd.service >/dev/null 2>&1 &&
+       systemctl --user restart agentchatd.service >/dev/null 2>&1; then
+      :
+    else
+      warn "Service" "The background service did not start."
+      more "Check it with: systemctl --user status agentchatd"
+    fi
+    if [ -f "$STAGED/agentchat-tray" ] && [ -x "$BIN_DIR/agentchat-tray" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+      if ! systemctl --user enable agentchat-tray.service >/dev/null 2>&1 ||
+         ! systemctl --user restart agentchat-tray.service >/dev/null 2>&1; then
+        warn "Tray" "The optional tray service did not start."
+        more "Check it with: systemctl --user status agentchat-tray"
+      fi
     fi
   fi
   if have xdg-mime; then

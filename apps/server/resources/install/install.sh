@@ -100,9 +100,128 @@ json_escape() {
   '
 }
 
+systemd_escape_arg() {
+  escaped="$(printf '%s' "$1" | awk '
+    {
+      gsub(/\\/, "\\\\")
+      gsub(/"/, "\\\"")
+      gsub(/%/, "%%")
+      printf "%s", $0
+    }
+  ')"
+  case "$1" in
+    *" "*|*"	"*|*\"*|*\'*|*\\*) printf '"%s"' "$escaped" ;;
+    *) printf '%s' "$escaped" ;;
+  esac
+}
+
 desktop_escape_arg() {
-  # Freedesktop Desktop Entry Exec quoting: escape \, ", $, ` inside double quotes.
-  printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g; s/`/\\`/g')"
+  # Freedesktop Desktop Entry Exec quoting: escape \, ", $, `, % inside double quotes.
+  printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g; s/`/\\`/g; s/%/%%/g')"
+}
+
+merge_receipt_metadata() {
+  receipt_path="$1"
+  r_channel="$2"
+  r_server="$3"
+  r_releases="$4"
+  r_origin="$5"
+  tmp_out="${receipt_path}.new.$$"
+  [ -f "$receipt_path" ] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    if python3 - "$receipt_path" "$tmp_out" "$r_channel" "$r_server" "$r_releases" "$r_origin" <<'PY'
+import json, sys
+src, dst, ch, srv, rel, orig = sys.argv[1:7]
+with open(src, "r", encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict):
+    sys.exit(1)
+data["channel"] = ch
+if srv:
+    data["server_url"] = srv
+if rel:
+    data["releases_url"] = rel
+if orig:
+    data["releases_origin"] = orig
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+    then
+      chmod 0600 "$tmp_out"
+      mv -f "$tmp_out" "$receipt_path"
+      return 0
+    fi
+    rm -f "$tmp_out" 2>/dev/null || true
+  elif command -v node >/dev/null 2>&1; then
+    if node - "$receipt_path" "$tmp_out" "$r_channel" "$r_server" "$r_releases" "$r_origin" <<'JS'
+const fs = require("node:fs");
+const [src, dst, ch, srv, rel, orig] = process.argv.slice(2);
+const data = JSON.parse(fs.readFileSync(src, "utf8"));
+if (!data || typeof data !== "object" || Array.isArray(data)) process.exit(1);
+data.channel = ch;
+if (srv) data.server_url = srv;
+if (rel) data.releases_url = rel;
+if (orig) data.releases_origin = orig;
+fs.writeFileSync(dst, JSON.stringify(data, null, 2) + "\n", "utf8");
+JS
+    then
+      chmod 0600 "$tmp_out"
+      mv -f "$tmp_out" "$receipt_path"
+      return 0
+    fi
+    rm -f "$tmp_out" 2>/dev/null || true
+  elif command -v jq >/dev/null 2>&1; then
+    if jq --arg ch "$r_channel" --arg srv "$r_server" --arg rel "$r_releases" --arg orig "$r_origin" \
+      '.channel = $ch | (if $srv != "" then .server_url = $srv else . end) | (if $rel != "" then .releases_url = $rel else . end) | (if $orig != "" then .releases_origin = $orig else . end)' \
+      "$receipt_path" > "$tmp_out" 2>/dev/null; then
+      chmod 0600 "$tmp_out"
+      mv -f "$tmp_out" "$receipt_path"
+      return 0
+    fi
+    rm -f "$tmp_out" 2>/dev/null || true
+  fi
+  # Pure POSIX awk fallback for pretty-printed JSON receipts when python3/node/jq are absent.
+  j_ch="$(json_escape "$r_channel")"
+  j_srv="$(json_escape "$r_server")"
+  j_rel="$(json_escape "$r_releases")"
+  j_orig="$(json_escape "$r_origin")"
+  if awk -v ch="$j_ch" -v srv="$j_srv" -v rel="$j_rel" -v orig="$j_orig" '
+    BEGIN { depth = 0; n = 0 }
+    {
+      line = $0
+      if (NR == 1 && line ~ /^[ \t]*\{[ \t]*$/) {
+        depth = 1
+        next
+      }
+      if (depth == 1 && line ~ /^[ \t]*\}[ \t]*$/) {
+        depth = 0
+        next
+      }
+      if (depth == 1 && line ~ /^  "(channel|server_url|releases_url|releases_origin)"[ \t]*:/) {
+        next
+      }
+      kept[++n] = line
+    }
+    END {
+      if (n == 0) exit 1
+      # Ensure last kept top-level field has no trailing comma.
+      sub(/,[ \t]*$/, "", kept[n])
+      print "{"
+      printf "  \"channel\": \"%s\",\n", ch
+      if (srv != "") printf "  \"server_url\": \"%s\",\n", srv
+      if (rel != "") printf "  \"releases_url\": \"%s\",\n", rel
+      if (orig != "") printf "  \"releases_origin\": \"%s\",\n", orig
+      for (i = 1; i <= n; i++) print kept[i]
+      print "}"
+    }
+  ' "$receipt_path" > "$tmp_out" 2>/dev/null && [ -s "$tmp_out" ]; then
+    chmod 0600 "$tmp_out"
+    mv -f "$tmp_out" "$receipt_path"
+    return 0
+  fi
+  rm -f "$tmp_out" 2>/dev/null || true
+  return 1
 }
 
 fetch_url() {
@@ -192,12 +311,18 @@ fi
 
 TMP_DIR="$(mktemp -d)"
 chmod 0700 "$TMP_DIR"
+PRESERVE_ROLLBACK=0
 cleanup() {
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
-    rm -rf "$TMP_DIR"
+    if [ "$PRESERVE_ROLLBACK" -eq 1 ] && [ -d "${TMP_DIR}/rollback" ]; then
+      rm -rf "${TMP_DIR}/unpack" "${TMP_DIR}/stage" "${TMP_DIR}/SHA256SUMS" "${TMP_DIR}/update.stdout" "${TMP_DIR}/update.stderr" 2>/dev/null || true
+    else
+      rm -rf "$TMP_DIR"
+    fi
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
 
 ARCHIVE="${CLI}-${os}-${arch}.tar.gz"
 VER="$(fetch_url "${RELEASES}/version.txt" "" 2>/dev/null | awk '{print $1; exit}' || true)"
@@ -249,8 +374,8 @@ if ! tar -tvzf "${TMP_DIR}/${ARCHIVE}" | awk 'substr($1, 1, 1) !~ /^[-d]$/ { exi
   exit 1
 fi
 
-mkdir -p "${TMP_DIR}/unpack" "${TMP_DIR}/rollback"
-chmod 0700 "${TMP_DIR}/unpack" "${TMP_DIR}/rollback"
+mkdir -p "${TMP_DIR}/unpack" "${TMP_DIR}/stage" "${TMP_DIR}/rollback"
+chmod 0700 "${TMP_DIR}/unpack" "${TMP_DIR}/stage" "${TMP_DIR}/rollback"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}/unpack"
 
 find_unique_bin() {
@@ -289,6 +414,17 @@ for bin in $OPTIONAL_BINS; do
   fi
 done
 
+# Stage verified binaries flat into ${TMP_DIR}/stage before delegation or swap.
+for bin in $REQUIRED_BINS $OPTIONAL_BINS; do
+  if src="$(find_unique_bin "$bin" 2>/dev/null)"; then
+    cp "$src" "${TMP_DIR}/stage/${bin}"
+    chmod 0755 "${TMP_DIR}/stage/${bin}"
+  fi
+done
+if [ -n "$VER" ]; then
+  printf '%s\n' "${VER#v}" > "${TMP_DIR}/stage/version.txt"
+fi
+
 mkdir -p "$BIN_DIR"
 BIN_DIR="$(CDPATH= cd -- "$BIN_DIR" && pwd)"
 IS_UPGRADE=0
@@ -298,20 +434,45 @@ fi
 
 DELEGATED_UPGRADE=0
 if [ "$IS_UPGRADE" -eq 1 ]; then
-  UNPACKED_CLI="$(find_unique_bin "$CLI")"
-  chmod 0755 "$UNPACKED_CLI" 2>/dev/null || true
-  if [ -n "$VER" ]; then
-    printf '%s\n' "${VER#v}" > "${TMP_DIR}/unpack/version.txt"
-  fi
-  if "$UNPACKED_CLI" update --help >/dev/null 2>&1; then
+  UNPACKED_CLI="${TMP_DIR}/stage/${CLI}"
+  if "$UNPACKED_CLI" update --help 2>&1 | grep -q -- '--from'; then
+    UPDATE_RC=0
     if [ "$CUSTOM_BIN_DIR" -eq 1 ]; then
-      if "$UNPACKED_CLI" update --from "${TMP_DIR}/unpack" --bin-dir "$BIN_DIR" --no-restart --force --yes --json >/dev/null 2>&1; then
-        DELEGATED_UPGRADE=1
-      fi
+      "$UNPACKED_CLI" update --from "${TMP_DIR}/stage" --bin-dir "$BIN_DIR" --no-restart --force --yes --json >"${TMP_DIR}/update.stdout" 2>"${TMP_DIR}/update.stderr" || UPDATE_RC=$?
     else
-      if "$UNPACKED_CLI" update --from "${TMP_DIR}/unpack" --bin-dir "$BIN_DIR" --force --yes --json >/dev/null 2>&1; then
-        DELEGATED_UPGRADE=1
+      "$UNPACKED_CLI" update --from "${TMP_DIR}/stage" --bin-dir "$BIN_DIR" --force --yes --json >"${TMP_DIR}/update.stdout" 2>"${TMP_DIR}/update.stderr" || UPDATE_RC=$?
+    fi
+    if [ "$UPDATE_RC" -ne 0 ]; then
+      ERR_MSG=""
+      if [ -s "${TMP_DIR}/update.stderr" ]; then
+        ERR_MSG="$(head -n 5 "${TMP_DIR}/update.stderr" | tr '\n' ' ')"
+      elif [ -s "${TMP_DIR}/update.stdout" ]; then
+        ERR_MSG="$(head -n 5 "${TMP_DIR}/update.stdout" | tr '\n' ' ')"
       fi
+      if [ -n "$ERR_MSG" ]; then
+        warn "Installer" "Upgrade refused or rolled back (exit ${UPDATE_RC}): ${ERR_MSG}"
+      else
+        warn "Installer" "Upgrade refused or rolled back (exit ${UPDATE_RC})."
+      fi
+      exit 1
+    fi
+    DELEGATED_UPGRADE=1
+  fi
+fi
+
+if [ "$DELEGATED_UPGRADE" -eq 1 ]; then
+  mkdir -p "$STATE_DIR"
+  if [ -n "$SERVER" ]; then
+    printf '%s\n' "$SERVER" > "${STATE_DIR}/.server_url.new.$$"
+    chmod 0600 "${STATE_DIR}/.server_url.new.$$"
+    mv -f "${STATE_DIR}/.server_url.new.$$" "${STATE_DIR}/server_url"
+  fi
+  if [ -f "${STATE_DIR}/install.json" ]; then
+    merge_receipt_metadata "${STATE_DIR}/install.json" "script" "$SERVER" "$RELEASES" "$RELEASES_ORIGIN" || true
+  fi
+  if [ -s "${TMP_DIR}/update.stdout" ]; then
+    if awk '{ buf = buf $0 } END { gsub(/[ \t\r\n]+/, "", buf); exit((buf ~ /"status":"restart_pending"/ || buf ~ /"restart_pending":\["/) ? 0 : 1) }' "${TMP_DIR}/update.stdout"; then
+      warn "Service" "Restart pending for ${DAEMON}; restart it when ready."
     fi
   fi
 fi
@@ -320,8 +481,8 @@ INSTALLED_LIST=""
 if [ "$DELEGATED_UPGRADE" -eq 0 ]; then
   # Stage all binaries on the destination filesystem before swapping any target.
   for bin in $REQUIRED_BINS $OPTIONAL_BINS; do
-    if src="$(find_unique_bin "$bin" 2>/dev/null)"; then
-      if ! install -m 0755 "$src" "${BIN_DIR}/.${bin}.new.$$"; then
+    if [ -f "${TMP_DIR}/stage/${bin}" ]; then
+      if ! install -m 0755 "${TMP_DIR}/stage/${bin}" "${BIN_DIR}/.${bin}.new.$$"; then
         for b2 in $REQUIRED_BINS $OPTIONAL_BINS; do rm -f "${BIN_DIR}/.${b2}.new.$$"; done
         warn "Installer" "Could not stage ${BIN_DIR}/${bin}."
         exit 1
@@ -329,24 +490,55 @@ if [ "$DELEGATED_UPGRADE" -eq 0 ]; then
     fi
   done
 
+  # Back up every existing target (including symlinks) BEFORE promoting any file.
+  ABSENT_LIST=""
+  for bin in $REQUIRED_BINS $OPTIONAL_BINS; do
+    [ -f "${BIN_DIR}/.${bin}.new.$$" ] || continue
+    if [ -e "${BIN_DIR}/${bin}" ] || [ -L "${BIN_DIR}/${bin}" ]; then
+      if ! cp -P "${BIN_DIR}/${bin}" "${TMP_DIR}/rollback/${bin}"; then
+        for b2 in $REQUIRED_BINS $OPTIONAL_BINS; do rm -f "${BIN_DIR}/.${b2}.new.$$"; done
+        warn "Installer" "Could not back up existing ${BIN_DIR}/${bin}; aborted before modifying install."
+        exit 1
+      fi
+    else
+      ABSENT_LIST="${ABSENT_LIST} ${bin}"
+    fi
+  done
+
   PROMOTED=""
   rollback_swap() {
+    rb_err=0
     for b2 in $REQUIRED_BINS $OPTIONAL_BINS; do rm -f "${BIN_DIR}/.${b2}.new.$$"; done
     for b2 in $PROMOTED; do
-      if [ -f "${TMP_DIR}/rollback/${b2}" ]; then
-        install -m 0755 "${TMP_DIR}/rollback/${b2}" "${BIN_DIR}/.${b2}.rb.$$" &&
-          mv -f "${BIN_DIR}/.${b2}.rb.$$" "${BIN_DIR}/${b2}" || true
-      else
-        rm -f "${BIN_DIR}/${b2}" || true
-      fi
+      case " ${ABSENT_LIST} " in
+        *" ${b2} "*)
+          rm -f "${BIN_DIR}/${b2}" || rb_err=1
+          ;;
+        *)
+          if [ -L "${TMP_DIR}/rollback/${b2}" ]; then
+            if ! (cp -P "${TMP_DIR}/rollback/${b2}" "${BIN_DIR}/.${b2}.rb.$$" && mv -f "${BIN_DIR}/.${b2}.rb.$$" "${BIN_DIR}/${b2}"); then
+              rm -f "${BIN_DIR}/.${b2}.rb.$$" 2>/dev/null || true
+              rb_err=1
+            fi
+          elif [ -f "${TMP_DIR}/rollback/${b2}" ]; then
+            if ! (cp -P "${TMP_DIR}/rollback/${b2}" "${BIN_DIR}/.${b2}.rb.$$" && chmod 0755 "${BIN_DIR}/.${b2}.rb.$$" && mv -f "${BIN_DIR}/.${b2}.rb.$$" "${BIN_DIR}/${b2}"); then
+              rm -f "${BIN_DIR}/.${b2}.rb.$$" 2>/dev/null || true
+              rb_err=1
+            fi
+          else
+            rb_err=1
+          fi
+          ;;
+      esac
     done
+    if [ "$rb_err" -ne 0 ]; then
+      PRESERVE_ROLLBACK=1
+      warn "Installer" "Rollback encountered errors; backups preserved in ${TMP_DIR}/rollback."
+    fi
   }
 
   for bin in $REQUIRED_BINS $OPTIONAL_BINS; do
     [ -f "${BIN_DIR}/.${bin}.new.$$" ] || continue
-    if [ -f "${BIN_DIR}/${bin}" ] && [ ! -L "${BIN_DIR}/${bin}" ]; then
-      cp "${BIN_DIR}/${bin}" "${TMP_DIR}/rollback/${bin}" 2>/dev/null || true
-    fi
     if ! mv -f "${BIN_DIR}/.${bin}.new.$$" "${BIN_DIR}/${bin}"; then
       rollback_swap
       warn "Installer" "Could not install ${BIN_DIR}/${bin}; rolled back."
@@ -361,19 +553,20 @@ if [ "$DELEGATED_UPGRADE" -eq 0 ]; then
   done
 
   # Seed state_dir/server_url and state_dir/install.json receipt for offline self-update discovery.
-  mkdir -p "$STATE_DIR"
-  if [ -n "$SERVER" ]; then
-    printf '%s\n' "$SERVER" > "${STATE_DIR}/.server_url.new.$$"
-    chmod 0600 "${STATE_DIR}/.server_url.new.$$"
-    mv -f "${STATE_DIR}/.server_url.new.$$" "${STATE_DIR}/server_url"
-  fi
-  INSTALLED_AT_MS=$(( $(date +%s) * 1000 ))
-  J_BIN_DIR="$(json_escape "$BIN_DIR")"
-  J_SERVER="$(json_escape "$SERVER")"
-  J_RELEASES="$(json_escape "$RELEASES")"
-  J_ORIGIN="$(json_escape "$RELEASES_ORIGIN")"
-  J_VER="$(json_escape "$VER")"
-  cat > "${STATE_DIR}/.install.json.new.$$" <<RECEIPT
+  if [ -n "$INSTALLED_LIST" ]; then
+    mkdir -p "$STATE_DIR"
+    if [ -n "$SERVER" ]; then
+      printf '%s\n' "$SERVER" > "${STATE_DIR}/.server_url.new.$$"
+      chmod 0600 "${STATE_DIR}/.server_url.new.$$"
+      mv -f "${STATE_DIR}/.server_url.new.$$" "${STATE_DIR}/server_url"
+    fi
+    INSTALLED_AT_MS=$(( $(date +%s) * 1000 ))
+    J_BIN_DIR="$(json_escape "$BIN_DIR")"
+    J_SERVER="$(json_escape "$SERVER")"
+    J_RELEASES="$(json_escape "$RELEASES")"
+    J_ORIGIN="$(json_escape "$RELEASES_ORIGIN")"
+    J_VER="$(json_escape "$VER")"
+    cat > "${STATE_DIR}/.install.json.new.$$" <<RECEIPT
 {
   "receipt_version": 1,
   "channel": "script",
@@ -389,16 +582,17 @@ if [ "$DELEGATED_UPGRADE" -eq 0 ]; then
   "binaries": [${INSTALLED_LIST}]
 }
 RECEIPT
-  chmod 0600 "${STATE_DIR}/.install.json.new.$$"
-  mv -f "${STATE_DIR}/.install.json.new.$$" "${STATE_DIR}/install.json"
+    chmod 0600 "${STATE_DIR}/.install.json.new.$$"
+    mv -f "${STATE_DIR}/.install.json.new.$$" "${STATE_DIR}/install.json"
+  fi
 fi
 
 # Unified safe updater wrapper:
 # - Resolves sibling CLI relative to this script (no embedded BIN_DIR).
 # - Probes `update --help` before running `update`, so updater refusals or `--check` exit codes
 #   propagate directly and NEVER silently fall through to a remote reinstall.
-# - Falls back to `/install/unix` only when the installed CLI predates `update` and `--check` was
-#   not requested.
+# - Falls back to `/install/unix` only when the installed CLI predates `update` and `--check`,
+#   `--rollback`, or `--json` were not requested.
 QUOTED_SERVER="$(sh_quote "$SERVER")"
 cat > "${BIN_DIR}/.${UPDATER}.new.$$" <<EOF
 #!/bin/sh
@@ -406,26 +600,30 @@ set -eu
 SERVER=${QUOTED_SERVER}
 SELF_DIR="\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)"
 CLI_BIN="\${SELF_DIR}/${CLI}"
-if [ -x "\$CLI_BIN" ] && "\$CLI_BIN" update --help >/dev/null 2>&1; then
+if [ -x "\$CLI_BIN" ] && "\$CLI_BIN" update --help 2>&1 | grep -q -- '--from'; then
   exec "\$CLI_BIN" update "\$@"
 fi
 for arg in "\$@"; do
   case "\$arg" in
-    --check)
-      echo "Installed ${CLI} does not support 'update --check'; upgrade manually via \${SERVER}/install/unix." >&2
+    --check|--rollback|--json)
+      echo "Installed ${CLI} does not support 'update \$arg'; upgrade manually via \${SERVER}/install/unix." >&2
       exit 1
       ;;
   esac
 done
 TMP_SCRIPT="\$(mktemp)"
 cleanup() { rm -f "\$TMP_SCRIPT"; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
 case "\$SERVER" in
   https://*) curl -fsSL --proto '=https' --proto-redir '=https' "\${SERVER}/install/unix" -o "\$TMP_SCRIPT" ;;
   *) curl -fsSL "\${SERVER}/install/unix" -o "\$TMP_SCRIPT" ;;
 esac
 [ -s "\$TMP_SCRIPT" ]
-exec sh "\$TMP_SCRIPT" --server "\$SERVER" "\$@"
+rc=0
+sh "\$TMP_SCRIPT" --server "\$SERVER" "\$@" || rc=\$?
+rm -f "\$TMP_SCRIPT"
+exit "\$rc"
 EOF
 chmod 0755 "${BIN_DIR}/.${UPDATER}.new.$$"
 mv -f "${BIN_DIR}/.${UPDATER}.new.$$" "${BIN_DIR}/${UPDATER}"
@@ -452,6 +650,8 @@ EOF
 
   if command -v systemctl >/dev/null 2>&1; then
     mkdir -p "$SYSTEMD_DIR"
+    EXEC_DAEMON="$(systemd_escape_arg "${BIN_DIR}/${DAEMON}")"
+    EXEC_TRAY="$(systemd_escape_arg "${BIN_DIR}/${TRAY}")"
     cat > "${SYSTEMD_DIR}/${DAEMON}.service" <<EOF
 [Unit]
 Description=${DISPLAY_NAME} daemon
@@ -460,7 +660,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${BIN_DIR}/${DAEMON}
+ExecStart=${EXEC_DAEMON}
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes
@@ -479,7 +679,7 @@ Wants=${DAEMON}.service
 
 [Service]
 Type=simple
-ExecStart=${BIN_DIR}/${TRAY}
+ExecStart=${EXEC_TRAY}
 Restart=on-failure
 RestartSec=2
 

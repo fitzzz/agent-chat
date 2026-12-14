@@ -9,8 +9,10 @@
 use agentchat_brand::Brand;
 use agentchat_server_contract::web::ShareLandingPage;
 use laravel::prelude::*;
+use laravel::rate_limit::{self, Limit};
 use laravel::view::Html;
 
+use crate::domain::limits::DESCRIPTOR_FETCHES_PER_MINUTE;
 use crate::domain::now_ms;
 use crate::http::support::{install_commands, server_url};
 use crate::store::{devices, shares, users};
@@ -109,7 +111,18 @@ fn page(title: &str, body: &str) -> String {
 }
 
 /// `GET /s/{share}`
-pub async fn show(Params(share): Params<String>) -> laravel::Result<Response> {
+pub async fn show(Params(share): Params<String>, request: Request) -> laravel::Result<Response> {
+    let key = format!("share-landing:{}", request.ip());
+    if rate_limit::attempt(&key, Limit::per_minute(DESCRIPTOR_FETCHES_PER_MINUTE))
+        .await?
+        .is_err()
+    {
+        let body = "<main class=\"card\"><h1>Too many requests</h1>\
+                    <p>Please wait a moment before trying this link again.</p></main>";
+        return Ok(Html::raw(page("Too many requests", body))
+            .with_status(StatusCode::TOO_MANY_REQUESTS)
+            .with_headers(LANDING_HEADERS));
+    }
     let brand = Brand::CURRENT;
     let Some(props) = landing_props(&share).await? else {
         let body = "<main class=\"card\"><h1>This link is no longer available</h1>\

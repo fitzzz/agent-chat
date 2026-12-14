@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use agentchat_protocol::{AnsweringMode, DeviceId, ParticipantId};
+use agentchat_protocol::{AnsweringMode, DeviceId, ParticipantId, SharedSessionId};
 use agentchat_server_contract::SettingRequestKind;
 use agentchat_server_contract::web::{
     ActivityPage, ConnectorInfoDto, DashboardPage, DevicesPage, InactiveSessionDto, InstallPage,
@@ -133,6 +133,10 @@ fn map_peer_rows(
                     .device_public_id
                     .as_deref()
                     .and_then(|raw| DeviceId::parse(raw).ok());
+                let room_session_id = row
+                    .room_session_public_id
+                    .as_deref()
+                    .and_then(|raw| SharedSessionId::parse(raw).ok());
                 peers.push(SessionPeerDto {
                     participant,
                     display_name: row.display_name.clone(),
@@ -145,6 +149,8 @@ fn map_peer_rows(
                     role: row.role.clone(),
                     device_id,
                     removable: is_active && row.removable,
+                    room_session_id,
+                    room_title: row.room_title.clone(),
                 });
             }
         }
@@ -212,7 +218,16 @@ async fn session_web_data(
             let member_count = if is_group {
                 let distinct_others: HashSet<&ParticipantId> = peers
                     .iter()
-                    .filter(|p| !p.own_device)
+                    .filter(|p| {
+                        !p.own_device
+                            && if session.group_chat {
+                                p.room_session_id
+                                    .as_ref()
+                                    .is_some_and(|id| id.as_str() == session.public_id)
+                            } else {
+                                p.room_session_id.is_some()
+                            }
+                    })
                     .map(|p| &p.participant)
                     .collect();
                 u32::try_from(distinct_others.len().saturating_add(1)).unwrap_or(u32::MAX)
@@ -1477,6 +1492,8 @@ mod tests {
             role: None,
             device_id: None,
             removable: false,
+            room_session_id: None,
+            room_title: None,
         }
     }
 

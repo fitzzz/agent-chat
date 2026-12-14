@@ -14,6 +14,10 @@ optdepends=('bubblewrap: sandboxed side-helper workers'
 makedepends=('cargo' 'pkgconf')
 source=()
 
+pkgver() {
+  tr -d '[:space:]' < "$startdir/../../apps/installer/version.txt"
+}
+
 build() {
   cd "$startdir/../.."
   cargo build --release --locked -p agentchat-daemon -p agentchat-tray -p agentchat-cli -p agentchat-mcp

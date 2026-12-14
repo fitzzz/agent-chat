@@ -223,6 +223,15 @@ mod tests {
         assert!(script.contains("install.json"));
         assert!(script.contains("installed_at_ms"));
         assert!(script.contains("update --help"));
+        assert!(script.contains("trap 'cleanup; exit 130' INT TERM"));
+        assert!(script.contains("systemd_escape_arg"));
+        assert!(script.contains("s/%/%%/g"));
+        assert!(script.contains("--check|--rollback|--json"));
+        assert!(!script.contains("exec sh \"$TMP_SCRIPT\""));
+        assert!(script.contains("cp -P"));
+        assert!(script.contains("ABSENT_LIST"));
+        assert!(script.contains("merge_receipt_metadata"));
+        assert!(script.contains("restart_pending"));
         assert!(!script.contains('\u{2014}') && !script.contains('\u{2013}'));
         assert!(ps1.contains("SHA256SUMS"));
         assert!(ps1.contains("Get-FileHash"));
@@ -230,6 +239,13 @@ mod tests {
         assert!(ps1.contains("installed_at_ms"));
         assert!(ps1.contains("if ($Releases) {"));
         assert!(!ps1.contains("\nif (-not (Get-Command $Cli"));
+        assert!(ps1.contains("version.txt"));
+        assert!(ps1.contains("TrimStart('v')"));
+        assert!(ps1.contains("--from $StageDir --bin-dir $Dest --force --yes --json"));
+        assert!(ps1.contains("if ($LASTEXITCODE -ne 0)"));
+        assert!(ps1.contains("throw \"Upgrade refused or rolled back"));
+        assert!(ps1.contains(".agentchat-tx"));
+        assert!(ps1.contains("$Receipt['previous']"));
         assert!(!ps1.contains('\u{2014}') && !ps1.contains('\u{2013}'));
     }
 

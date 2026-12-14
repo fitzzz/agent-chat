@@ -851,15 +851,190 @@ async fn dashboard_distinct_member_count_per_device_remove_own_device_and_dual_r
             .unwrap_or_else(|| panic!("missing peer {handle} in {peers_dual:?}"))
     };
     assert_eq!(find_peer("kris")["removable"], true);
+    assert_eq!(
+        find_peer("kris")["room_session_id"],
+        fitz_share.session.as_str()
+    );
+    assert_eq!(find_peer("kris")["room_title"], "Fitz Dual-Role Room");
     assert_eq!(find_peer("lum")["removable"], true);
+    assert_eq!(
+        find_peer("lum")["room_session_id"],
+        fitz_share.session.as_str()
+    );
     assert_eq!(find_peer("alice")["role"], "host");
     assert_eq!(find_peer("alice")["removable"], false);
+    assert_eq!(
+        find_peer("alice")["room_session_id"],
+        alice_share.session.as_str()
+    );
+    assert_eq!(find_peer("alice")["room_title"], "Alice Room");
     assert_eq!(find_peer("bob")["role"], "member");
     assert_eq!(
         find_peer("bob")["removable"],
         false,
         "foreign co-member on dual-role session MUST have removable == false"
     );
+    assert_eq!(
+        find_peer("bob")["room_session_id"],
+        alice_share.session.as_str()
+    );
+    assert_eq!(find_peer("bob")["room_title"], "Alice Room");
+
+    // Also add a targeted 1:1 share on Fitz's dual-role session to Dave (AST-032):
+    // member_count must count ONLY Fitz's own room (Fitz + Kris + Lum = 3), excluding
+    // foreign room peers (Alice, Bob) and direct 1:1 contacts (Dave).
+    let dave_user = user("dave_dual").await;
+    let dave = enroll(&app, &dave_user, "dave-box", 84).await;
+    let dave_one_to_one = support::create_share(
+        &app,
+        &fitz_desktop,
+        ShareOptions {
+            session: Some(fitz_share.session.clone()),
+            label: "Fitz Room",
+            grantee: Some(&dave.participant),
+            max_redemptions: 1,
+            ..ShareOptions::default()
+        },
+        85,
+    )
+    .await;
+    let g_dave = redeem(&app, &dave, &dave_one_to_one).await;
+    connect(&app, &dave, &g_dave, &session_id(86), "Dave 1:1")
+        .await
+        .assert_no_content();
+
+    let page_dual_1to1 = app
+        .get("/sessions")
+        .acting_as(&fitz_user)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let meta_dual = page_dual_1to1
+        .prop(&format!("session_meta.{}", fitz_share.session))
+        .expect("dual-role session meta present");
+    assert_eq!(meta_dual["group"], true);
+    assert_eq!(
+        meta_dual["member_count"], 3,
+        "own-room member_count must exclude foreign rooms (Alice/Bob) and 1:1 contacts (Dave): {meta_dual}"
+    );
+    let peers_dual_1to1 = meta_dual["peers"].as_array().unwrap();
+    let dave_peer = peers_dual_1to1
+        .iter()
+        .find(|p| p["handle"] == "dave_dual")
+        .expect("1:1 peer Dave present");
+    assert!(dave_peer.get("role").is_none());
+    assert!(dave_peer.get("room_session_id").is_none());
+    assert!(dave_peer.get("room_title").is_none());
+    assert_eq!(dave_peer["removable"], false);
+}
+
+// ---------------------------------------------------------------------------------------------
+// (j) T-33 (CARBON-08): revoke_group_member isolates 1:1 grants & POST /api/v1/activity rejects
+//     revoked grants (closing post-removal group roster oracle)
+// ---------------------------------------------------------------------------------------------
+
+#[laravel::test]
+async fn revoke_group_member_preserves_targeted_1to1_grant_and_activity_rejects_revoked_members(
+    app: Application,
+) {
+    let alice_user = user("host_c08").await;
+    let bob_user = user("bob_c08").await;
+    let carol_user = user("carol_c08").await;
+
+    let alice = enroll(&app, &alice_user, "alice-box", 101).await;
+    let bob = enroll(&app, &bob_user, "bob-box", 102).await;
+    let carol = enroll(&app, &carol_user, "carol-box", 103).await;
+
+    // Alice hosts a group session AND also creates a targeted 1:1 share on the SAME session for Bob.
+    let group_share = create_group_share(&app, &alice, "Dual Group", None, 104).await;
+    let direct_share = support::create_share(
+        &app,
+        &alice,
+        ShareOptions {
+            session: Some(group_share.session.clone()),
+            label: "Dual Group",
+            grantee: Some(&bob.participant),
+            max_redemptions: 1,
+            ..ShareOptions::default()
+        },
+        105,
+    )
+    .await;
+
+    let g_bob_group = redeem(&app, &bob, &group_share).await;
+    let g_bob_direct = redeem(&app, &bob, &direct_share).await;
+    connect(&app, &bob, &g_bob_group, &session_id(106), "Bob Group")
+        .await
+        .assert_no_content();
+    connect(&app, &bob, &g_bob_direct, &session_id(107), "Bob Direct")
+        .await
+        .assert_no_content();
+
+    // Host removes Bob from the group chat: ONLY Bob's group grant may be revoked; 1:1 grant stays active.
+    app.post(format!(
+        "/sessions/{}/members/{}/remove",
+        group_share.session, bob.participant
+    ))
+    .acting_as(&alice_user)
+    .await
+    .assert_redirect();
+
+    assert!(
+        shares::find_grant_by_public_id(g_bob_group.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some(),
+        "Bob's group grant must be revoked"
+    );
+    assert!(
+        shares::find_grant_by_public_id(g_bob_direct.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none(),
+        "Bob's private targeted 1:1 grant on the same session MUST remain active"
+    );
+
+    // Carol joins the group AFTER Bob was removed from the group.
+    let g_carol = redeem(&app, &carol, &group_share).await;
+    connect(&app, &carol, &g_carol, &session_id(108), "Carol Group")
+        .await
+        .assert_no_content();
+
+    // Even while Bob still holds his 1:1 grant on Alice's session, Bob must NOT be able to
+    // reference Carol (a group member) via POST /api/v1/activity (no post-removal roster oracle).
+    app.post("/api/v1/activity")
+        .token(&bob.token)
+        .json(json!({
+            "kind": "request_sent",
+            "at": 1_800_000_000_000_u64,
+            "shared_session": group_share.session,
+            "peer": carol.participant,
+            "outcome": "completed",
+        }))
+        .await
+        .assert_status(422);
+
+    // Once Bob's 1:1 grant is also revoked, Bob cannot post ANY activity against Alice's session.
+    app.delete(format!("/api/v1/grants/{g_bob_direct}"))
+        .token(&alice.token)
+        .await
+        .assert_no_content();
+
+    app.post("/api/v1/activity")
+        .token(&bob.token)
+        .json(json!({
+            "kind": "request_sent",
+            "at": 1_800_000_000_001_u64,
+            "shared_session": group_share.session,
+            "peer": alice.participant,
+            "outcome": "completed",
+        }))
+        .await
+        .assert_status(422);
 }
 
 // ---------------------------------------------------------------------------------------------

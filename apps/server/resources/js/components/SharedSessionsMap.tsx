@@ -129,6 +129,62 @@ function countDistinctMembers(peers: SessionPeerDto[]): number {
   return others.size + 1;
 }
 
+type DrawerRoomBucket = {
+  roomSessionId: string;
+  title: string;
+  isHost: boolean;
+  peers: SessionPeerDto[];
+  memberCount: number;
+};
+
+function partitionDrawerPeers(
+  session: ManagedSessionDto,
+  meta: SessionWebMetaDto,
+): { rooms: DrawerRoomBucket[]; directPeers: SessionPeerDto[] } {
+  const roomsById = new Map<string, DrawerRoomBucket>();
+  const directPeers: SessionPeerDto[] = [];
+
+  for (const peer of meta.peers) {
+    const roomId = peer.room_session_id ?? (peer.role != null ? session.id : null);
+    if (!roomId) {
+      directPeers.push(peer);
+      continue;
+    }
+    let bucket = roomsById.get(roomId);
+    if (!bucket) {
+      const isHost = roomId === session.id && !isGrantee(session);
+      bucket = {
+        roomSessionId: roomId,
+        title: peer.room_title ?? (isHost ? session.title : 'Group chat'),
+        isHost,
+        peers: [],
+        memberCount: 1,
+      };
+      roomsById.set(roomId, bucket);
+    }
+    bucket.peers.push(peer);
+  }
+
+  // If this session itself hosts a group chat with 0 joined members yet, include its empty room.
+  if (meta.group && !isGrantee(session) && !roomsById.has(session.id)) {
+    roomsById.set(session.id, {
+      roomSessionId: session.id,
+      title: session.title,
+      isHost: true,
+      peers: [],
+      memberCount: 1,
+    });
+  }
+
+  const rooms = Array.from(roomsById.values());
+  // Keep the session's own hosted room first if present.
+  rooms.sort((a, b) => Number(b.isHost) - Number(a.isHost));
+  for (const room of rooms) {
+    room.memberCount = countDistinctMembers(room.peers);
+  }
+  return { rooms, directPeers };
+}
+
 /** The recipient a row is drawn to (and grouped by): mirrors `dashboard::map_recipient`. */
 function recipientKey(
   session: ManagedSessionDto,
@@ -508,10 +564,11 @@ export function SharedSessionsMap({
   const selectedPendingHolds = selectedSession
     ? Math.max(0, (selectedMeta?.needs_you_count ?? 0) - selectedPendingSettings)
     : 0;
-  const selectedIsGroup = Boolean(selectedMeta && isGroupBlock(selectedMeta, selectedMeta.peers));
-  const selectedMemberCount = selectedIsGroup
-    ? selectedMeta?.member_count || (selectedMeta ? countDistinctMembers(selectedMeta.peers) : 0)
-    : 0;
+  const selectedIsGroup = Boolean(selectedMeta?.group);
+  const selectedPartition =
+    selectedSession && selectedMeta
+      ? partitionDrawerPeers(selectedSession, selectedMeta)
+      : { rooms: [], directPeers: [] };
   const selectedHostCount = selectedMeta
     ? selectedMeta.peers.filter((peer) => peer.role === 'host').length
     : 0;
@@ -907,119 +964,191 @@ export function SharedSessionsMap({
               </section>
             )}
 
-            <section className="drawer-section">
-              <span className="micro">
-                {selectedIsGroup ? `People in this chat (${selectedMemberCount})` : 'Connected'}
-              </span>
-              {selectedIsGroup && selectedMeta ? (
-                <div className="peer-conn-list">
-                  <div className="peer-conn-row">
-                    <span className="peer-conn-name">
-                      <span className="peer-conn-title-row">
-                        <span>{ownerName}</span>
-                        <span className="pill pill-you">You</span>
-                        {!isGrantee(selectedSession) && (
-                          <span className="pill group-role-pill">Host</span>
-                        )}
-                      </span>
-                      {selectedSession.device_name && (
-                        <span className="peer-conn-sub">{selectedSession.device_name}</span>
-                      )}
-                      {selectedSession.runs_in && (
-                        <span className="peer-conn-sub">
-                          <RunsIn value={selectedSession.runs_in} />
-                        </span>
-                      )}
-                    </span>
-                    <span className="peer-conn-actions">
-                      <span className="online-indicator">
-                        <span
-                          className={`status-dot${selectedMeta.device_online ? ' online' : ''}`}
-                        />
-                        <span>{onlineLabel(selectedMeta.device_online)}</span>
-                      </span>
-                    </span>
-                  </div>
-                  {selectedMeta.peers.map((peer, peerIndex) => (
-                    <div
-                      key={`${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
-                      className="peer-conn-row"
-                    >
-                      <span className="peer-conn-name">
-                        <span className="peer-conn-title-row">
-                          <span>{peer.display_name}</span>
-                          {peer.handle && (
-                            <span className="peer-conn-handle">@{peer.handle}</span>
-                          )}
-                          {peer.own_device && (
-                            <span className="pill pill-you">(Own computer)</span>
-                          )}
-                          {peer.role === 'host' && (
-                            <span className="pill group-role-pill">Host</span>
-                          )}
-                        </span>
-                        {(peer.device_name || peer.session_title) && (
-                          <span className="peer-conn-sub">
-                            {[peer.device_name, peer.session_title].filter(Boolean).join(' \u00B7 ')}
+            {selectedIsGroup && selectedMeta ? (
+              <>
+                {selectedPartition.rooms.map((room) => {
+                  const multiSection =
+                    selectedPartition.rooms.length > 1 ||
+                    selectedPartition.directPeers.length > 0;
+                  const heading = !multiSection
+                    ? `People in this chat (${room.memberCount})`
+                    : room.isHost
+                      ? `This group chat (${room.memberCount})`
+                      : `Joined chat: ${room.title} (${room.memberCount})`;
+                  return (
+                    <section key={room.roomSessionId} className="drawer-section">
+                      <span className="micro">{heading}</span>
+                      <div className="peer-conn-list">
+                        <div className="peer-conn-row">
+                          <span className="peer-conn-name">
+                            <span className="peer-conn-title-row">
+                              <span>{ownerName}</span>
+                              <span className="pill pill-you">You</span>
+                              {room.isHost && (
+                                <span className="pill group-role-pill">Host</span>
+                              )}
+                            </span>
+                            {selectedSession.device_name && (
+                              <span className="peer-conn-sub">{selectedSession.device_name}</span>
+                            )}
+                            {selectedSession.runs_in && (
+                              <span className="peer-conn-sub">
+                                <RunsIn value={selectedSession.runs_in} />
+                              </span>
+                            )}
                           </span>
-                        )}
-                        {peer.session_runs_in && (
-                          <span className="peer-conn-sub">
-                            <RunsIn value={peer.session_runs_in} />
+                          <span className="peer-conn-actions">
+                            <span className="online-indicator">
+                              <span
+                                className={`status-dot${selectedMeta.device_online ? ' online' : ''}`}
+                              />
+                              <span>{onlineLabel(selectedMeta.device_online)}</span>
+                            </span>
                           </span>
-                        )}
-                      </span>
-                      <span className="peer-conn-actions">
-                        <span className="online-indicator">
-                          <span className={`status-dot${peer.online ? ' online' : ''}`} />
-                          <span>{onlineLabel(peer.online)}</span>
-                        </span>
-                        {peer.removable && (
-                          <button
-                            type="button"
-                            className="btn small danger-outline"
-                            onClick={() => removeMember(selectedSession, peer)}
+                        </div>
+                        {room.peers.map((peer, peerIndex) => (
+                          <div
+                            key={`${room.roomSessionId}:${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
+                            className="peer-conn-row"
                           >
-                            Remove
-                          </button>
-                        )}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              ) : selectedMeta && selectedMeta.peers.length > 0 ? (
-                <div className="peer-conn-list">
-                  {selectedMeta.peers.map((peer, peerIndex) => (
-                    <div
-                      key={`${peer.participant}:${peer.device_name}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
-                      className="peer-conn-row"
-                    >
-                      <span className="peer-conn-name">
-                        <span>{peerLabel(peer)}</span>
-                        {peer.session_title && (
-                          <span className="peer-conn-sub">{peer.session_title}</span>
-                        )}
-                        {peer.session_runs_in && (
-                          <span className="peer-conn-sub">
-                            <RunsIn value={peer.session_runs_in} />
+                            <span className="peer-conn-name">
+                              <span className="peer-conn-title-row">
+                                <span>{peer.display_name}</span>
+                                {peer.handle && (
+                                  <span className="peer-conn-handle">@{peer.handle}</span>
+                                )}
+                                {peer.own_device && (
+                                  <span className="pill pill-you">(Own computer)</span>
+                                )}
+                                {peer.role === 'host' && (
+                                  <span className="pill group-role-pill">Host</span>
+                                )}
+                              </span>
+                              {(peer.device_name || peer.session_title) && (
+                                <span className="peer-conn-sub">
+                                  {[peer.device_name, peer.session_title]
+                                    .filter(Boolean)
+                                    .join(' \u00B7 ')}
+                                </span>
+                              )}
+                              {peer.session_runs_in && (
+                                <span className="peer-conn-sub">
+                                  <RunsIn value={peer.session_runs_in} />
+                                </span>
+                              )}
+                            </span>
+                            <span className="peer-conn-actions">
+                              <span className="online-indicator">
+                                <span className={`status-dot${peer.online ? ' online' : ''}`} />
+                                <span>{onlineLabel(peer.online)}</span>
+                              </span>
+                              {peer.removable && (
+                                <button
+                                  type="button"
+                                  className="btn small danger-outline"
+                                  onClick={() => removeMember(selectedSession, peer)}
+                                >
+                                  Remove
+                                </button>
+                              )}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  );
+                })}
+                {selectedPartition.directPeers.length > 0 && (
+                  <section className="drawer-section">
+                    <span className="micro">
+                      Direct 1:1 connections ({selectedPartition.directPeers.length})
+                    </span>
+                    <div className="peer-conn-list">
+                      {selectedPartition.directPeers.map((peer, peerIndex) => (
+                        <div
+                          key={`direct:${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
+                          className="peer-conn-row"
+                        >
+                          <span className="peer-conn-name">
+                            <span>{peerLabel(peer)}</span>
+                            {peer.session_title && (
+                              <span className="peer-conn-sub">{peer.session_title}</span>
+                            )}
+                            {peer.session_runs_in && (
+                              <span className="peer-conn-sub">
+                                <RunsIn value={peer.session_runs_in} />
+                              </span>
+                            )}
                           </span>
-                        )}
-                      </span>
-                      <span className="online-indicator">
-                        <span className={`status-dot${peer.online ? ' online' : ''}`} />
-                        <span>{onlineLabel(peer.online)}</span>
-                      </span>
+                          <span className="peer-conn-actions">
+                            <span className="online-indicator">
+                              <span className={`status-dot${peer.online ? ' online' : ''}`} />
+                              <span>{onlineLabel(peer.online)}</span>
+                            </span>
+                            {peer.removable && (
+                              <button
+                                type="button"
+                                className="btn small danger-outline"
+                                onClick={() => removeMember(selectedSession, peer)}
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </span>
+                        </div>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="muted">
-                  {selectedSession.active_grants > 0
-                    ? `${selectedSession.active_grants} active teammate grants.`
-                    : 'No teammate has redeemed the link yet.'}
-                </p>
-              )}
-            </section>
+                  </section>
+                )}
+              </>
+            ) : (
+              <section className="drawer-section">
+                <span className="micro">Connected</span>
+                {selectedMeta && selectedMeta.peers.length > 0 ? (
+                  <div className="peer-conn-list">
+                    {selectedMeta.peers.map((peer, peerIndex) => (
+                      <div
+                        key={`${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
+                        className="peer-conn-row"
+                      >
+                        <span className="peer-conn-name">
+                          <span>{peerLabel(peer)}</span>
+                          {peer.session_title && (
+                            <span className="peer-conn-sub">{peer.session_title}</span>
+                          )}
+                          {peer.session_runs_in && (
+                            <span className="peer-conn-sub">
+                              <RunsIn value={peer.session_runs_in} />
+                            </span>
+                          )}
+                        </span>
+                        <span className="peer-conn-actions">
+                          <span className="online-indicator">
+                            <span className={`status-dot${peer.online ? ' online' : ''}`} />
+                            <span>{onlineLabel(peer.online)}</span>
+                          </span>
+                          {peer.removable && (
+                            <button
+                              type="button"
+                              className="btn small danger-outline"
+                              onClick={() => removeMember(selectedSession, peer)}
+                            >
+                              Remove
+                            </button>
+                          )}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="muted">
+                    {selectedSession.active_grants > 0
+                      ? `${selectedSession.active_grants} active teammate grants.`
+                      : 'No teammate has redeemed the link yet.'}
+                  </p>
+                )}
+              </section>
+            )}
 
             <section className="drawer-section">
               <span className="micro">Questions go to</span>
