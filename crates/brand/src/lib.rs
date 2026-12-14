@@ -12,7 +12,9 @@ include!(concat!(env!("OUT_DIR"), "/version_generated.rs"));
 /// Epoch 2 (ICR MSG-UNIFY-001): `ask` tool schema omits retired `intent` and advertises `message_v1`.
 /// Epoch 3 (ICR GROUP-CHAT-001): advertises `room_v1` and adds group-chat framing, roster, and
 /// addressing rules to `INSTRUCTIONS_*`.
-pub const SHIM_EPOCH: u32 = 3;
+/// Epoch 4 (`p-17-agy-alwaysload-mcp-tools` -> Option A): removes `antigravity/alwaysLoad` from
+/// `ask`, `close_session`, `inbox`, and `reply`, keeping only `listen` always-loaded in Antigravity.
+pub const SHIM_EPOCH: u32 = 4;
 
 /// Minimum shim epoch recommended by the current daemon before showing a calm reload badge.
 pub const MIN_RECOMMENDED_SHIM_EPOCH: u32 = 1;

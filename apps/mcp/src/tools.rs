@@ -1919,14 +1919,12 @@ impl AgentChatMcp {
                 "ask",
                 fallback_copy::tool_description("ask"),
                 schema_object::<AskToolParams>(),
-            )
-            .with_meta(always_load_meta()),
+            ),
             Tool::new(
                 "close_session",
                 fallback_copy::tool_description("close_session"),
                 schema_object::<CloseSessionParams>(),
-            )
-            .with_meta(always_load_meta()),
+            ),
             Tool::new(
                 "connect",
                 fallback_copy::tool_description("connect"),
@@ -1955,14 +1953,12 @@ impl AgentChatMcp {
                 fallback_copy::tool_description("inbox"),
                 schema_object::<InboxParams>(),
             )
-            .with_annotations(consuming_annotations())
-            .with_meta(always_load_meta()),
+            .with_annotations(consuming_annotations()),
             Tool::new(
                 "reply",
                 fallback_copy::tool_description("reply"),
                 schema_object::<ReplyParams>(),
-            )
-            .with_meta(always_load_meta()),
+            ),
             Tool::new(
                 "share_session",
                 fallback_copy::tool_description("share_session"),
@@ -3038,15 +3034,26 @@ mod tests {
             assert!(tool.description.as_deref().is_some_and(|d| d.len() > 20));
         }
 
-        // Verify `_meta["antigravity/alwaysLoad"]` on ask/close_session/inbox/reply/listen.
-        for name in ["ask", "close_session", "inbox", "reply", "listen"] {
+        // Verify `_meta["antigravity/alwaysLoad"]` is set ONLY on `listen` (background listener)
+        // while `ask`, `close_session`, `inbox`, and `reply` load on demand like `share_session`
+        // (Fitz decision `p-17-agy-alwaysload-mcp-tools` -> Option A).
+        let listen_tool = all_tools.iter().find(|t| t.name == "listen").unwrap();
+        assert_eq!(
+            listen_tool
+                .meta
+                .as_ref()
+                .and_then(|m| m.0.get("antigravity/alwaysLoad")),
+            Some(&Value::Bool(true)),
+            "listen must advertise antigravity/alwaysLoad"
+        );
+        for name in ["ask", "close_session", "inbox", "reply", "share_session"] {
             let tool = all_tools.iter().find(|t| t.name == name).unwrap();
             assert_eq!(
                 tool.meta
                     .as_ref()
                     .and_then(|m| m.0.get("antigravity/alwaysLoad")),
-                Some(&Value::Bool(true)),
-                "{name} must advertise antigravity/alwaysLoad"
+                None,
+                "{name} must load on demand (no antigravity/alwaysLoad)"
             );
         }
         // Verify read-only annotations on truly read-only tools only.
@@ -5446,10 +5453,10 @@ mod tests {
         }
         let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
         let digest = guidance::digest_slices(b"agentchat/v1/shim-surface-abi", &refs);
-        assert_eq!(agentchat_brand::SHIM_EPOCH, 3);
+        assert_eq!(agentchat_brand::SHIM_EPOCH, 4);
         assert_eq!(digest.len(), 64);
         assert_eq!(
-            digest, "528ff663f9e60a4ea0312327550903f7578ca7bee1d9ec71030a2f6e771b0abe",
+            digest, "f81b71b10a5cc39176e1b4625900e312c5132c62873cd3be2688d0f9672601db",
             "MCP shim surface ABI changed; bump agentchat_brand::SHIM_EPOCH and update this pinned hash"
         );
     }
@@ -6121,7 +6128,10 @@ mod tests {
                 caps.iter().any(|c| c == crate::room::CAP_ROOM_V1),
                 "daemon.hello must advertise room_v1: {caps:?}"
             );
-            assert_eq!(hello["params"]["client_build"]["shim_epoch"], 3);
+            assert_eq!(
+                hello["params"]["client_build"]["shim_epoch"],
+                agentchat_brand::SHIM_EPOCH
+            );
             write_json_line(
                 &mut w,
                 &json!({

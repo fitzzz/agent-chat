@@ -80,6 +80,8 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
 36. **Zero Breaking Changes Ever — Graceful Degradation, Easy Upgrades & Auto-Deploy Non-Breaking Releases (Stated by Fitz, 2026-12-14):**
     - Verbatim: *"stop asking me to deploy changes unless theyre breaking (AND WE SHOULD NEVER HAVE BREAKING CHANGES, EVER. MAKE THAT A REPO RULE). GRACEFUL DEGRADING + easy upgrading so the user knows"*
     - Standing rule: never ship breaking wire, IPC, server, or storage changes; always degrade gracefully for older binaries/clients and surface calm, easy upgrade notices so users know when upgrading unlocks new features; deploy verified non-breaking releases (server + R2) directly without asking Fitz, escalating only if a change would ever be breaking (`H-011`).
+37. **Antigravity MCP On-Demand Loading for Messaging Tools (Stated by Fitz via Ops Hub `p-17-agy-alwaysload-mcp-tools` -> Option A, 2026-12-11):**
+    - Load `inbox`, `reply`, `ask`, and `close_session` on demand in Antigravity (matching `share_session` and `connect`) instead of marking them `_meta["antigravity/alwaysLoad"] = true`, keeping only `listen` always-loaded (`background: "always"`) so background wakeups continue working while saving prompt tokens on non-Agent-Chat chats and avoiding older Antigravity eager-tool drops.
 
 ## Agent / Reviewer / Console Operational Decisions
 
