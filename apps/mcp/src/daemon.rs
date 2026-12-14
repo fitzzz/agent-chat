@@ -63,6 +63,7 @@ pub const SHIM_CAPABILITIES: &[&str] = &[
     CAP_DOORBELL_FALLBACK_V1,
     CAP_RESTARTING_NOTIF_V1,
     CAP_MESSAGE_V1,
+    crate::room::CAP_ROOM_V1,
 ];
 
 /// Retry delays (ms) when `daemon.hello` hits a transient `-32000` cookie-rotation race.

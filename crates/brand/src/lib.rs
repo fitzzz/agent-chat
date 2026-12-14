@@ -10,7 +10,9 @@ include!(concat!(env!("OUT_DIR"), "/version_generated.rs"));
 /// Current MCP shim surface/ABI epoch. Bump ONLY when a shim-side surface/ABI change
 /// (`tools_for_park`, `INSTRUCTIONS_*`, capabilities) changes its pinned hash (Invariant U7).
 /// Epoch 2 (ICR MSG-UNIFY-001): `ask` tool schema omits retired `intent` and advertises `message_v1`.
-pub const SHIM_EPOCH: u32 = 2;
+/// Epoch 3 (ICR GROUP-CHAT-001): advertises `room_v1` and adds group-chat framing, roster, and
+/// addressing rules to `INSTRUCTIONS_*`.
+pub const SHIM_EPOCH: u32 = 3;
 
 /// Minimum shim epoch recommended by the current daemon before showing a calm reload badge.
 pub const MIN_RECOMMENDED_SHIM_EPOCH: u32 = 1;

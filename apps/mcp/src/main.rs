@@ -9,6 +9,7 @@
 mod daemon;
 mod fallback_copy;
 mod profile;
+mod room;
 mod tools;
 mod wake;
 
