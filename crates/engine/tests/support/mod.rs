@@ -546,7 +546,7 @@ type ListenerMap = Arc<Mutex<BTreeMap<EndpointId, ListenerSlot>>>;
 
 #[derive(Debug)]
 pub struct RecordingEndpoints {
-    pub endpoints: Vec<EndpointSummary>,
+    pub endpoints: Mutex<Vec<EndpointSummary>>,
     pub rings: Mutex<Vec<(EndpointId, Doorbell)>>,
     pub notes: Mutex<Vec<(EndpointId, QuietNote)>>,
     pub context: Mutex<SessionContext>,
@@ -561,7 +561,7 @@ pub struct RecordingEndpoints {
 impl RecordingEndpoints {
     pub fn new(endpoint: &str, title: &str) -> Self {
         Self {
-            endpoints: vec![EndpointSummary {
+            endpoints: Mutex::new(vec![EndpointSummary {
                 id: EndpointId(endpoint.to_string()),
                 title: title.to_string(),
                 runs_in: "Claude Code".to_string(),
@@ -569,7 +569,7 @@ impl RecordingEndpoints {
                 wakes_by_itself: true,
                 cwd: None,
                 repo_root: None,
-            }],
+            }]),
             rings: Mutex::new(Vec::new()),
             notes: Mutex::new(Vec::new()),
             context: Mutex::new(SessionContext::default()),
@@ -580,6 +580,20 @@ impl RecordingEndpoints {
             next_listener: AtomicU64::new(1),
             wake_path_override: Mutex::new(None),
         }
+    }
+
+    pub fn add_endpoint(&self, endpoint: &str, title: &str) -> EndpointId {
+        let id = EndpointId(endpoint.to_string());
+        self.endpoints.lock().unwrap().push(EndpointSummary {
+            id: id.clone(),
+            title: title.to_string(),
+            runs_in: "Claude Code".to_string(),
+            connector_id: "claude-code".to_string(),
+            wakes_by_itself: true,
+            cwd: None,
+            repo_root: None,
+        });
+        id
     }
 
     pub fn ring_count(&self) -> usize {
@@ -597,7 +611,7 @@ impl Endpoints for RecordingEndpoints {
         'a: 'b,
         Self: 'b,
     {
-        Box::pin(async move { self.endpoints.clone() })
+        Box::pin(async move { self.endpoints.lock().unwrap().clone() })
     }
     fn bind_client<'a, 's, 'b>(
         &'a self,
@@ -747,6 +761,8 @@ impl Endpoints for RecordingEndpoints {
                 WakePath::Listening
             } else if self
                 .endpoints
+                .lock()
+                .unwrap()
                 .iter()
                 .any(|e| e.id == ep && e.wakes_by_itself)
             {

@@ -221,6 +221,11 @@ impl Engine {
             Err(err) => return Err(err),
         }
         self.inner.store.put_grant(&grant).await?;
+        if record.local_endpoint.as_ref() != Some(endpoint) {
+            let mut updated = record.clone();
+            updated.local_endpoint = Some(endpoint.clone());
+            let _ = self.inner.store.put_received_share(&updated).await;
+        }
         self.state()
             .session_grants
             .entry(session.id.clone())
@@ -282,6 +287,12 @@ impl Engine {
             if revoked.contains(&record.grant) || only.is_some_and(|g| g != &record.grant) {
                 continue;
             }
+            if !self
+                .received_share_visible_to_endpoint(&record, Some(endpoint))
+                .await
+            {
+                continue;
+            }
             if matches!(self.inner.store.grant(&record.grant).await, Ok(Some(_))) {
                 continue;
             }
@@ -317,7 +328,9 @@ impl Engine {
         {
             return Ok(local_result);
         }
-        let opened = self.open_share(url).await?;
+        let opened = self
+            .open_share_for_endpoint(url, caller.endpoint.as_ref())
+            .await?;
         if self.state().connect_cancel_gen != connect_gen {
             self.forget_pending_redeem(&opened.share).await;
             return Err(EngineError::Forbidden(
@@ -474,6 +487,7 @@ impl Engine {
             title: sanitize_label(title, MAX_LABEL_CHARS, "a shared session"),
             created_at: self.now(),
             peer_device_name: sanitize_label(device_name, MAX_LABEL_CHARS, ""),
+            local_endpoint: Some(owner_session.endpoint.clone()),
         };
         // The harness label travels for the server map only; it never reaches agent context.
         let _ = runs_in;

@@ -364,6 +364,7 @@ async fn at_rest_encryption_leaves_no_plaintext_in_db_or_wal_bytes() {
             title: canaries[7].into(),
             created_at: NOW,
             peer_device_name: String::new(),
+            local_endpoint: None,
         })
         .await
         .unwrap();
@@ -787,6 +788,7 @@ async fn sessions_grants_mode_changes_and_shares_roundtrip() {
         title: "billing-api".into(),
         created_at: NOW,
         peer_device_name: String::new(),
+        local_endpoint: None,
     };
     store.put_received_share(&share).await.unwrap();
     store.put_received_share(&share).await.unwrap();

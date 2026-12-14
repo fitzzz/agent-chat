@@ -360,7 +360,9 @@ impl Engine {
         let mut received = Vec::new();
         for s in raw_received {
             if !revoked.contains(&s.grant)
-                && self.received_share_visible_to_endpoint(&s, caller.endpoint.as_ref())
+                && self
+                    .received_share_visible_to_endpoint(&s, caller.endpoint.as_ref())
+                    .await
                 && !self.is_received_share_expired(&s, now).await
             {
                 received.push(s);
@@ -540,7 +542,7 @@ impl Engine {
         let mut shares = Vec::new();
         for s in raw_shares.into_iter().rev() {
             if !revoked.contains(&s.grant)
-                && self.received_share_visible_to_endpoint(&s, caller_ep)
+                && self.received_share_visible_to_endpoint(&s, caller_ep).await
                 && !self.is_received_share_expired(&s, now).await
             {
                 shares.push(s);

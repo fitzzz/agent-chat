@@ -423,6 +423,8 @@ pub struct PendingRedeem {
     pub owner_display: String,
     pub title: String,
     pub expires_at: Timestamp,
+    /// Calling local agent endpoint when opened via `mcp.connect` (`None` for CLI `share.open`).
+    pub local_endpoint: Option<EndpointId>,
 }
 
 impl fmt::Debug for PendingRedeem {

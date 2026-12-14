@@ -513,6 +513,11 @@ pub struct ReceivedShareRecord {
     /// Human device name of `owner` (`office-pc`), for device-aware peer matching.
     #[serde(default)]
     pub peer_device_name: String,
+    /// Local agent endpoint that owns this remote/local share link (`None` for pre-upgrade
+    /// records — resolved via `grants[grant].session -> shared_sessions.endpoint` — or for
+    /// unbound CLI-redeemed links not yet paired to a session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_endpoint: Option<EndpointId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

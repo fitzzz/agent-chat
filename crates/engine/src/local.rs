@@ -329,15 +329,26 @@ impl Engine {
         route_key_with_pairs(&me, &st.local_pairs, addr, grant)
     }
 
-    /// Enforces endpoint scoping on local-pair received shares so a third local session C
-    /// cannot see or message A/B's local pair, and A sees only B while B sees only A.
-    pub(crate) fn received_share_visible_to_endpoint(
+    /// Enforces endpoint scoping on received shares:
+    /// - Same-PC local pairs (`share.owner == self.me()`): strictly scoped to the paired
+    ///   endpoints (`A` sees only `B`, `B` sees only `A`, third session `C` sees neither).
+    /// - Remote shares (`share.owner != self.me()`): CLI/human callers (`caller_ep == None`) see
+    ///   all shares; MCP callers (`caller_ep == Some(ep)`) see only shares owned by `ep` (via
+    ///   their paired grant/session, `local_endpoint`, or pending pair) plus truly unbound
+    ///   CLI-opened shares (`None`) so a session can adopt and pair them.
+    pub(crate) async fn received_share_visible_to_endpoint(
         &self,
         share: &ReceivedShareRecord,
         caller_ep: Option<&EndpointId>,
     ) -> bool {
         if share.owner != self.me() {
-            return true;
+            let Some(ep) = caller_ep else {
+                return true;
+            };
+            return match self.received_share_owner_endpoint(share).await {
+                Some(owner_ep) => owner_ep == *ep,
+                None => true,
+            };
         }
         let Some(ep) = caller_ep else {
             return false;
@@ -504,6 +515,7 @@ impl Engine {
             title: session_a.title.clone(),
             created_at: now,
             peer_device_name: "this computer".to_string(),
+            local_endpoint: Some(ep_b.clone()),
         };
         let rec_a_to_b = ReceivedShareRecord {
             share: link.share.clone(),
@@ -514,6 +526,7 @@ impl Engine {
             title: session_b.title.clone(),
             created_at: now,
             peer_device_name: "this computer".to_string(),
+            local_endpoint: Some(session_a.endpoint.clone()),
         };
         self.inner.store.put_received_share(&rec_b_to_a).await?;
         self.inner.store.put_received_share(&rec_a_to_b).await?;

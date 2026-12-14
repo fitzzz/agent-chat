@@ -97,6 +97,8 @@ struct StoredPendingRedeem {
     owner_display: String,
     title: String,
     expires_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_endpoint: Option<EndpointId>,
 }
 
 fn normalize_shared_root(raw: &str) -> Option<String> {
@@ -509,6 +511,7 @@ impl Engine {
             owner_display: pending.owner_display.clone(),
             title: pending.title.clone(),
             expires_at: pending.expires_at,
+            local_endpoint: pending.local_endpoint.clone(),
         };
         let key = format!("agentchat/pending-redeem/{}", pending.share);
         self.put_encrypted_secret(&key, b"agentchat/v1/pending-redeem", &stored)
@@ -598,6 +601,7 @@ impl Engine {
                     owner_display: stored.owner_display,
                     title: stored.title,
                     expires_at: stored.expires_at,
+                    local_endpoint: stored.local_endpoint,
                 },
             );
         }
@@ -848,6 +852,14 @@ impl Engine {
 
     /// `share.open`: grantee side of the `#fragment` flow.
     pub async fn open_share(&self, url: &str) -> Result<OpenShareResult, EngineError> {
+        self.open_share_for_endpoint(url, None).await
+    }
+
+    pub(crate) async fn open_share_for_endpoint(
+        &self,
+        url: &str,
+        local_endpoint: Option<&EndpointId>,
+    ) -> Result<OpenShareResult, EngineError> {
         let link = ShareLink::parse_url(url).map_err(|e| EngineError::Invalid(e.to_string()))?;
         let configured_server = self.state().server_url.clone().ok_or_else(|| {
             EngineError::Unavailable("no team server is configured on this device".to_string())
@@ -964,6 +976,7 @@ impl Engine {
             owner_display: owner_display.clone(),
             title: session_label.clone(),
             expires_at: redeemed.share.expires_at,
+            local_endpoint: local_endpoint.cloned(),
         };
         self.persist_pending_redeem(&pending).await?;
         self.state().redeems.insert(link.share.clone(), pending);
@@ -1379,6 +1392,7 @@ impl Engine {
                 title: pending.title.clone(),
                 created_at: self.now(),
                 peer_device_name,
+                local_endpoint: pending.local_endpoint.clone(),
             })
             .await?;
         self.persist_grant_key(grant, &pending.key_auth).await;
@@ -1438,6 +1452,9 @@ impl Engine {
             && let Ok(Some(s)) = self.inner.store.get_shared_session(&g.session).await
         {
             return Some(s.endpoint);
+        }
+        if let Some(ep) = &record.local_endpoint {
+            return Some(ep.clone());
         }
         let st = self.state();
         if let Some(ep) = st.pending_pairs.get(&record.share) {

@@ -69,6 +69,8 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
 32. **Self-Update Governance, Rolling Backwards Compatibility & Live MCP Restart Continuity (Stated by Fitz, 2026-12-11):**
     - Verbatim direction: *"this is a /autonomously-agent-repo so keep in mind we should maintain rules for the self-update system and assurances for backwards compatability, update processes, how existing older binaries handle it, how to restart mcp, etc etc."*
     - Requested a 5-model creative council (`Fable 5.2 XHigh`, `Opus 5.5 XHigh`, `Astra 6.3 XHigh`, `Gemini 4 Carbon High`, `Gemini 4 Neon XHigh`), synthesis and ranking into `PLAN.md` by `Gemini 4 Neon XHigh`, parallel implementation by up to 3 `Gemini 4 Neon High` agents, adversarial review by `Fable 5.2 XHigh`, `Astra 6.3 XHigh`, and `Gemini 4 Carbon High`, and final fix pass by `Gemini 4 Neon XHigh`.
+33. **Concurrent Multi-Session Isolation Per User (Stated by Fitz, 2026-12-14):**
+    - Must cleanly support 2+ active Agent Chat sessions per user (including multiple simultaneous chats with the same teammate across different agents/workspaces) without sessions seeing or misrouting into each other, while upgrading existing live chats without breaking or re-sharing them.
 
 ## Agent / Reviewer / Console Operational Decisions
 

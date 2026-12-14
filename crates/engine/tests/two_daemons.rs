@@ -3188,6 +3188,7 @@ async fn audit_append_failure_fails_closed_on_outbound_and_inbound() {
             title: "bob-sess".into(),
             created_at: Timestamp(T0),
             peer_device_name: String::new(),
+            local_endpoint: None,
         })
         .await
         .unwrap();
@@ -3983,4 +3984,355 @@ async fn slow_same_thread_auto_answer_loop_still_trips_g9_loop_breaker() {
             .iter()
             .any(|(_, reason, _)| *reason == HoldReason::LoopBreaker)
     );
+}
+
+#[tokio::test]
+async fn two_concurrent_sessions_per_user_are_strictly_scoped_and_legacy_grants_stay_isolated() {
+    let w = World::new();
+    let fitz = w.node("Fitz").await;
+    let lum = w.node("Lum").await;
+
+    // Fitz has 3 sessions on his PC: ep_nexus (default), ep_funding, and an unrelated session.
+    let ep_nexus = fitz.endpoint.clone();
+    let ep_funding = fitz
+        .endpoints
+        .add_endpoint("ep-fitz-funding", "api-funding-request-changes");
+    let ep_unrelated = fitz
+        .endpoints
+        .add_endpoint("ep-fitz-scratch", "unrelated-scratch");
+
+    // Lum has 2 sessions on his PC: ep_brain (default) and ep_pillar.
+    let ep_brain = lum.endpoint.clone();
+    let ep_pillar = lum
+        .endpoints
+        .add_endpoint("ep-lum-pillar", "Pillar 1 & 2 ISO Expansion");
+
+    // Pair 1 (owner = Fitz/ep_nexus, grantee = Lum/ep_brain): Nexus Connect 3.0 <-> company-brain
+    let fitz_share = fitz
+        .engine
+        .share_session(
+            &Caller::mcp(ep_nexus.clone()),
+            agentchat_ipc_contract::ShareSessionParams {
+                for_participant: None,
+                title: Some("Nexus Connect 3.0".into()),
+                mode: Some(AnsweringMode::SharedContextOnly),
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    let conn1 = lum
+        .engine
+        .connect_share(&Caller::mcp(ep_brain.clone()), &fitz_share.share_url)
+        .await
+        .unwrap();
+    assert!(conn1.bidirectional);
+    assert!(
+        eventually(2_000, || {
+            futures_util::FutureExt::now_or_never(fitz.store.list_received_shares())
+                .and_then(Result::ok)
+                .is_some_and(|v| !v.is_empty())
+        })
+        .await
+    );
+
+    // Pair 2 (owner = Lum/ep_pillar, grantee = Fitz/ep_funding): Pillar 1 & 2 <-> api-funding
+    let lum_share = lum
+        .engine
+        .share_session(
+            &Caller::mcp(ep_pillar.clone()),
+            agentchat_ipc_contract::ShareSessionParams {
+                for_participant: None,
+                title: Some("Pillar 1 & 2 ISO Expansion".into()),
+                mode: Some(AnsweringMode::SharedContextOnly),
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    let conn2 = fitz
+        .engine
+        .connect_share(&Caller::mcp(ep_funding.clone()), &lum_share.share_url)
+        .await
+        .unwrap();
+    assert!(conn2.bidirectional);
+    assert!(
+        eventually(2_000, || {
+            futures_util::FutureExt::now_or_never(lum.store.list_received_shares())
+                .and_then(Result::ok)
+                .is_some_and(|v| v.len() >= 2)
+        })
+        .await
+    );
+
+    // Set both grantee-side mirror sessions to SharedContextOnly so ask() settles inline cleanly
+    // while recording exact target session routing.
+    fitz.engine
+        .set_mode(
+            &Caller::human(agentchat_ipc_contract::ClientKind::Cli),
+            &conn2.session,
+            AnsweringMode::SharedContextOnly,
+            agentchat_engine::ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+    lum.engine
+        .set_mode(
+            &Caller::human(agentchat_ipc_contract::ClientKind::Cli),
+            &conn1.session,
+            AnsweringMode::SharedContextOnly,
+            agentchat_engine::ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+
+    // Verify per-session visibility in find_peer_for AND unambiguous routing in ask(peer="fitz"/"lum").
+    let verify_isolation = || async {
+        // Lum's ep_brain sees ONLY Nexus Connect 3.0.
+        let brain_peers = lum
+            .engine
+            .find_peer_for(&Caller::mcp(ep_brain.clone()), "fitz")
+            .await
+            .unwrap();
+        assert_eq!(brain_peers.peers.len(), 1);
+        assert_eq!(brain_peers.peers[0].shared_sessions.len(), 1);
+        assert_eq!(
+            brain_peers.peers[0].shared_sessions[0].session,
+            fitz_share.session
+        );
+
+        // Lum's ep_pillar sees ONLY api-funding-request-changes.
+        let pillar_peers = lum
+            .engine
+            .find_peer_for(&Caller::mcp(ep_pillar.clone()), "fitz")
+            .await
+            .unwrap();
+        assert_eq!(pillar_peers.peers.len(), 1);
+        assert_eq!(pillar_peers.peers[0].shared_sessions.len(), 1);
+        assert_eq!(
+            pillar_peers.peers[0].shared_sessions[0].session,
+            conn2.session
+        );
+
+        // Fitz's ep_nexus sees ONLY Lum's company-brain (conn1.session).
+        let nexus_peers = fitz
+            .engine
+            .find_peer_for(&Caller::mcp(ep_nexus.clone()), "lum")
+            .await
+            .unwrap();
+        assert_eq!(nexus_peers.peers[0].shared_sessions.len(), 1);
+        assert_eq!(
+            nexus_peers.peers[0].shared_sessions[0].session,
+            conn1.session
+        );
+
+        // Fitz's ep_funding sees ONLY Lum's Pillar 1 & 2 (lum_share.session).
+        let funding_peers = fitz
+            .engine
+            .find_peer_for(&Caller::mcp(ep_funding.clone()), "lum")
+            .await
+            .unwrap();
+        assert_eq!(funding_peers.peers[0].shared_sessions.len(), 1);
+        assert_eq!(
+            funding_peers.peers[0].shared_sessions[0].session,
+            lum_share.session
+        );
+
+        // Fitz's unrelated session sees ZERO shared sessions with Lum and cannot ask him.
+        let unrelated_peers = fitz
+            .engine
+            .find_peer_for(&Caller::mcp(ep_unrelated.clone()), "lum")
+            .await
+            .unwrap();
+        assert!(unrelated_peers.peers[0].shared_sessions.is_empty());
+        let unrelated_err = fitz
+            .engine
+            .ask(
+                &Caller::mcp(ep_unrelated.clone()),
+                ask("lum", "Should not route", 0),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(unrelated_err, EngineError::NotFound(_)));
+
+        // CLI (caller_ep = None) still sees BOTH shared sessions for Lum.
+        let cli_peers = fitz.engine.find_peer("lum").await.unwrap();
+        assert_eq!(cli_peers.peers[0].shared_sessions.len(), 2);
+
+        // Lum's ep_brain asks `peer="fitz"` -> routes strictly to Fitz's Nexus Connect 3.0!
+        let ask_brain = lum
+            .engine
+            .ask(
+                &Caller::mcp(ep_brain.clone()),
+                ask("fitz", "Round 2 test flags dock", 3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ask_brain.state, TaskState::Completed);
+        assert_eq!(
+            lum.engine
+                .ticket(&ask_brain.ticket)
+                .unwrap()
+                .session
+                .as_ref(),
+            Some(&fitz_share.session),
+            "ep_brain asking `fitz` MUST route to Nexus Connect 3.0, never api-funding"
+        );
+
+        // Lum's ep_pillar asks `peer="fitz"` -> routes strictly to Fitz's api-funding!
+        let ask_pillar = lum
+            .engine
+            .ask(
+                &Caller::mcp(ep_pillar.clone()),
+                ask("fitz", "Pillar 1 funding status", 3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ask_pillar.state, TaskState::Completed);
+        assert_eq!(
+            lum.engine
+                .ticket(&ask_pillar.ticket)
+                .unwrap()
+                .session
+                .as_ref(),
+            Some(&conn2.session),
+            "ep_pillar asking `fitz` MUST route to api-funding, never Nexus Connect 3.0"
+        );
+    };
+
+    // 1. Verify with populated `local_endpoint`.
+    verify_isolation().await;
+
+    // 2. Simulate upgrading existing pre-v0.125 live chats: strip `local_endpoint = None` from
+    //    every stored `ReceivedShareRecord` on both daemons. Grant-backed inference MUST preserve
+    //    exact isolation with zero re-sharing!
+    for store in [&fitz.store, &lum.store] {
+        for mut rec in store.list_received_shares().await.unwrap() {
+            rec.local_endpoint = None;
+            store.put_received_share(&rec).await.unwrap();
+        }
+    }
+    verify_isolation().await;
+
+    // 3. Closing `peer="fitz"` from Lum's ep_brain closes ONLY Pair 1; Pair 2 stays alive!
+    let closed = lum
+        .engine
+        .close_session(
+            &Caller::mcp(ep_brain.clone()),
+            agentchat_ipc_contract::CloseParams {
+                peer: Some("fitz".into()),
+                all: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(closed.closed_sessions.len(), 1);
+    assert!(
+        eventually(2_000, || {
+            futures_util::FutureExt::now_or_never(fitz.store.list_received_shares())
+                .and_then(Result::ok)
+                .is_some_and(|v| v.len() == 1)
+        })
+        .await
+    );
+    let still_alive = lum
+        .engine
+        .ask(
+            &Caller::mcp(ep_pillar.clone()),
+            ask("fitz", "Still connected after Pair 1 closed", 3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(still_alive.state, TaskState::Completed);
+}
+
+#[tokio::test]
+async fn unbound_cli_open_share_pairs_on_first_use_and_single_session_two_links_disambiguates() {
+    let w = World::new();
+    let alice = w.node("Alice").await;
+    let bob = w.node("Bob").await;
+    let ep_a1 = alice.endpoint.clone();
+    let ep_a2 = alice.endpoints.add_endpoint("ep-alice-2", "alice-repo-2");
+    let ep_b1 = bob.endpoint.clone();
+    let ep_b2 = bob.endpoints.add_endpoint("ep-bob-2", "bob-repo-2");
+
+    // 1. Alice shares ep_a1; Bob opens via CLI (`open_share` -> `local_endpoint: None`, no grant).
+    let s1 = alice
+        .engine
+        .share_session(
+            &Caller::mcp(ep_a1.clone()),
+            agentchat_ipc_contract::ShareSessionParams {
+                for_participant: None,
+                title: Some("Alpha Repo".into()),
+                mode: Some(AnsweringMode::SharedContextOnly),
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    let opened = bob.engine.open_share(&s1.share_url).await.unwrap();
+    assert!(
+        bob.engine
+            .wait_share_accepted(&opened.share, 2_000)
+            .await
+            .is_some()
+    );
+
+    // Before pairing, ep_b1 can discover & ask it; ask() upgrades and binds it to ep_b1.
+    let res1 = bob
+        .engine
+        .ask(&Caller::mcp(ep_b1.clone()), ask("alice", "Adopt link 1", 3))
+        .await
+        .unwrap();
+    assert_eq!(res1.state, TaskState::Completed);
+
+    // Now ep_b2 MUST NOT see ep_b1's adopted link.
+    let b2_err = bob
+        .engine
+        .ask(
+            &Caller::mcp(ep_b2.clone()),
+            ask("alice", "Should not see ep_b1 link", 0),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(b2_err, EngineError::NotFound(_)));
+
+    // 2. If ep_b1 intentionally connects to a SECOND share from Alice inside the SAME session
+    //    ep_b1, asking `peer="alice"` MUST still return the explicit disambiguation error.
+    let s2 = alice
+        .engine
+        .share_session(
+            &Caller::mcp(ep_a2.clone()),
+            agentchat_ipc_contract::ShareSessionParams {
+                for_participant: None,
+                title: Some("Beta Repo".into()),
+                mode: Some(AnsweringMode::SharedContextOnly),
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    bob.engine
+        .connect_share(&Caller::mcp(ep_b1.clone()), &s2.share_url)
+        .await
+        .unwrap();
+
+    let ambig = bob
+        .engine
+        .ask(&Caller::mcp(ep_b1.clone()), ask("alice", "Which repo?", 0))
+        .await
+        .unwrap_err();
+    match ambig {
+        EngineError::Invalid(msg) => {
+            assert!(
+                msg.contains("multiple shared sessions match"),
+                "expected disambiguation error, got: {msg}"
+            );
+        }
+        other => panic!("expected Invalid disambiguation error, got {other:?}"),
+    }
 }

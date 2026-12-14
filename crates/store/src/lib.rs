@@ -2599,6 +2599,7 @@ mod tests {
             title: format!("CANARY-TITLE-{grant_seed}"),
             created_at: Timestamp(created),
             peer_device_name: device.to_string(),
+            local_endpoint: None,
         }
     }
 
