@@ -31,11 +31,11 @@ use agentchat_policy::{
     Receipt,
 };
 use agentchat_ports::{
-    Accepted, AckToken, AnswerError, AnswerOutcome, AnswerScope, Answerer, Clock, Directory,
-    DirectoryError, Disposition, EndpointId, EndpointSummary, Endpoints, Entropy, GrepMatch,
-    Incoming, Link, LinkError, LinkKind, ListenerId, ListenerWake, LiveListener, OutboxRecord,
-    OutboxState, PinnedPeerDevice, Reachability, Readiness, ReceivedShareRecord, RepoFile,
-    RepoReader, RingAttemptId, RingAttemptRecord, RingAttemptStatus, SharedNote,
+    Accepted, AckToken, ActiveDeviceGrant, AnswerError, AnswerOutcome, AnswerScope, Answerer,
+    Clock, Directory, DirectoryError, Disposition, EndpointId, EndpointSummary, Endpoints, Entropy,
+    GrepMatch, Incoming, Link, LinkError, LinkKind, ListenerId, ListenerWake, LiveListener,
+    OutboxRecord, OutboxState, PinnedPeerDevice, Reachability, Readiness, ReceivedShareRecord,
+    RepoFile, RepoReader, RingAttemptId, RingAttemptRecord, RingAttemptStatus, SharedNote,
     SharedSessionRecord, Store, StoreError, WorkerJob, WorkerOutput, WorkerRuntime,
 };
 use agentchat_protocol::{
@@ -43,6 +43,7 @@ use agentchat_protocol::{
     HoldId, ParticipantId, ReasonCode, SealedEnvelope, ShareId, SharedSessionId, TaskId, TaskState,
     Timestamp,
 };
+use agentchat_server_contract::web::ManagedSessionDto;
 use agentchat_server_contract::{
     ActivityEventDto, ConnectGrantRequest, CreateShareRequest, DeviceLoginPollRequest,
     DeviceLoginPollResponse, DeviceLoginStartRequest, DeviceLoginStartResponse, DeviceRecord,
@@ -740,6 +741,13 @@ struct DirectoryState {
     connected_grants: Vec<(GrantId, ConnectGrantRequest)>,
     session_action_policies: BTreeMap<SharedSessionId, Option<ActionPolicy>>,
     allow_own_computer_actions: bool,
+    active_grants: Option<Vec<ActiveDeviceGrant>>,
+    revoked_grants: Vec<GrantId>,
+    fail_revoke_grant: bool,
+    fail_connect_grant: bool,
+    managed_sessions: Option<Vec<ManagedSessionDto>>,
+    find_participants_calls: usize,
+    devices_calls: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -810,7 +818,8 @@ impl Directory for FakeDirectory {
         query: &str,
     ) -> Result<Vec<DirectoryParticipant>, DirectoryError> {
         let q = query.to_lowercase();
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.find_participants_calls = guard.find_participants_calls.saturating_add(1);
         Ok(guard
             .participants
             .iter()
@@ -825,7 +834,8 @@ impl Directory for FakeDirectory {
         &self,
         participant: &ParticipantId,
     ) -> Result<Vec<DeviceRecord>, DirectoryError> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.devices_calls = guard.devices_calls.saturating_add(1);
         Ok(guard
             .participants
             .iter()
@@ -986,7 +996,42 @@ impl Directory for FakeDirectory {
         req: &ConnectGrantRequest,
     ) -> Result<(), DirectoryError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.fail_connect_grant {
+            return Err(DirectoryError::Network(
+                "injected connect_grant failure".into(),
+            ));
+        }
         guard.connected_grants.push((grant.clone(), req.clone()));
+        Ok(())
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<ManagedSessionDto>, DirectoryError> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &guard.managed_sessions {
+            Some(sessions) => Ok(sessions.clone()),
+            None => Err(DirectoryError::NotImplemented("list_sessions")),
+        }
+    }
+
+    async fn active_device_grants(&self) -> Result<Vec<ActiveDeviceGrant>, DirectoryError> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &guard.active_grants {
+            Some(grants) => Ok(grants.clone()),
+            None => Err(DirectoryError::NotImplemented("active_device_grants")),
+        }
+    }
+
+    async fn revoke_grant(&self, grant: &GrantId) -> Result<(), DirectoryError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.fail_revoke_grant {
+            return Err(DirectoryError::Network(
+                "injected revoke_grant failure".into(),
+            ));
+        }
+        guard.revoked_grants.push(grant.clone());
+        if let Some(grants) = guard.active_grants.as_mut() {
+            grants.retain(|g| &g.grant != grant);
+        }
         Ok(())
     }
 
@@ -1043,6 +1088,51 @@ impl FakeDirectory {
     pub fn activity(&self) -> Vec<ActivityEventDto> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.activity.clone()
+    }
+
+    /// Configures the active grants returned by `active_device_grants()`.
+    pub fn set_active_device_grants(&self, grants: Option<Vec<ActiveDeviceGrant>>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active_grants = grants;
+    }
+
+    /// Configures the sessions returned by `list_sessions()`.
+    pub fn set_managed_sessions(&self, sessions: Option<Vec<ManagedSessionDto>>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.managed_sessions = sessions;
+    }
+
+    /// Grants revoked via `revoke_grant()`.
+    #[must_use]
+    pub fn revoked_grants(&self) -> Vec<GrantId> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.revoked_grants.clone()
+    }
+
+    /// Injects transient network failures on `revoke_grant()`.
+    pub fn set_fail_revoke_grant(&self, fail: bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.fail_revoke_grant = fail;
+    }
+
+    /// Injects transient network failures on `connect_grant()`.
+    pub fn set_fail_connect_grant(&self, fail: bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.fail_connect_grant = fail;
+    }
+
+    /// Number of `find_participants` calls observed.
+    #[must_use]
+    pub fn find_participants_calls(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.find_participants_calls
+    }
+
+    /// Number of `devices` calls observed.
+    #[must_use]
+    pub fn devices_calls(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.devices_calls
     }
 }
 

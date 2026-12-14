@@ -293,6 +293,15 @@ pub enum DirectoryError {
     NotImplemented(&'static str),
 }
 
+/// One active (non-revoked, non-expired) grant scoped to the authenticated device
+/// (`GET /api/v1/grants`, `T-05`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveDeviceGrant {
+    pub grant: GrantId,
+    pub session: SharedSessionId,
+    pub role: String,
+}
+
 #[async_trait]
 pub trait Directory: Send + Sync {
     async fn server_info(&self) -> Result<ServerInfo, DirectoryError>;
@@ -433,6 +442,18 @@ pub trait Directory: Send + Sync {
     /// Fetches the signed-in user's settings (`GET /api/v1/settings`).
     async fn fetch_user_settings(&self) -> Result<UserSettingsDto, DirectoryError> {
         Err(DirectoryError::NotImplemented("fetch_user_settings"))
+    }
+    /// Lists all active grants scoped to this device (both owner sessions and paired grantee
+    /// sessions, `GET /api/v1/grants`). Returns `DirectoryError::NotImplemented` on pre-v0.129
+    /// servers.
+    async fn active_device_grants(&self) -> Result<Vec<ActiveDeviceGrant>, DirectoryError> {
+        Err(DirectoryError::NotImplemented("active_device_grants"))
+    }
+    /// Revokes one grant on the server (`DELETE /api/v1/grants/{grant}`). Returns
+    /// `DirectoryError::NotImplemented` on pre-v0.129 servers.
+    async fn revoke_grant(&self, grant: &GrantId) -> Result<(), DirectoryError> {
+        let _ = grant;
+        Err(DirectoryError::NotImplemented("revoke_grant"))
     }
 }
 

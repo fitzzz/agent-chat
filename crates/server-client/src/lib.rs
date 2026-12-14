@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use agentchat_connector_api::BoxStream;
 use agentchat_ports::{
-    AckToken, Directory, DirectoryError, Disposition, Incoming, Link, LinkError, LinkKind,
-    Reachability,
+    AckToken, ActiveDeviceGrant, Directory, DirectoryError, Disposition, Incoming, Link, LinkError,
+    LinkKind, Reachability,
 };
 use agentchat_protocol::{
     AnsweringMode, DeviceAddr, DeviceId, EnvelopeHeader, GrantId, ParticipantId, ReasonCode,
@@ -1142,6 +1142,49 @@ impl Directory for ServerClient {
             .core
             .send_json::<(), _>(Method::GET, &["api", "v1", "settings"], None, true)
             .await
+    }
+
+    async fn active_device_grants(&self) -> Result<Vec<ActiveDeviceGrant>, DirectoryError> {
+        match self
+            .inner
+            .core
+            .send_json::<(), Vec<ActiveDeviceGrant>>(
+                Method::GET,
+                &["api", "v1", "grants"],
+                None,
+                true,
+            )
+            .await
+        {
+            Ok(grants) => Ok(grants),
+            Err(DirectoryError::NotFound(_)) => {
+                Err(DirectoryError::NotImplemented("active_device_grants"))
+            }
+            Err(DirectoryError::Network(msg)) if msg.starts_with("HTTP 405") => {
+                Err(DirectoryError::NotImplemented("active_device_grants"))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn revoke_grant(&self, grant: &GrantId) -> Result<(), DirectoryError> {
+        match self
+            .inner
+            .core
+            .send_empty::<()>(
+                Method::DELETE,
+                &["api", "v1", "grants", grant.as_str()],
+                None,
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(DirectoryError::NotFound(_)) => Err(DirectoryError::NotImplemented("revoke_grant")),
+            Err(DirectoryError::Network(msg)) if msg.starts_with("HTTP 405") => {
+                Err(DirectoryError::NotImplemented("revoke_grant"))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn reconfigure_server(

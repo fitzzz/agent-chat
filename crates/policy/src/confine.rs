@@ -529,9 +529,11 @@ pub fn is_read_protected_path(rel_path: &str) -> bool {
     matches_sequences(&comps, PROTECTED_SEQUENCES)
 }
 
-/// Agent Chat CLI subcommands that touch authority, approval, policy, setup, update, or daemon
-/// lifecycle surfaces. Matched token-wise after `agentchat` even when global flags precede them
-/// (for example `agentchat --title x approve` or `agentchat --endpoint /tmp/s update`).
+/// Agent Chat CLI subcommands that touch authority, approval, policy, setup, update, daemon
+/// lifecycle, or peer messaging/trust surfaces (confining messaging to the MCP tool path where
+/// same-peer / session fences are enforced). Matched token-wise after `agentchat` even when
+/// global flags precede them (for example `agentchat --title x approve` or
+/// `agentchat --endpoint /tmp/s update`).
 const PROTECTED_AGENTCHAT_SUBCOMMANDS: &[&str] = &[
     "review",
     "approve",
@@ -551,26 +553,21 @@ const PROTECTED_AGENTCHAT_SUBCOMMANDS: &[&str] = &[
     "update",
     "uninstall",
     "daemon",
-];
-
-/// Known safe read-only or messaging `agentchat` CLI subcommands (first positional arg).
-const SAFE_AGENTCHAT_SUBCOMMANDS: &[&str] = &[
-    "status",
-    "sessions",
-    "doctor",
     "ask",
     "message",
-    "inbox",
     "reply",
+    "inbox",
+    "listen",
     "share",
     "connect",
     "close",
     "unshare",
     "disconnect",
-    "find-peer",
-    "listen",
-    "help",
 ];
+
+/// Known safe read-only `agentchat` CLI subcommands (first positional arg).
+const SAFE_AGENTCHAT_SUBCOMMANDS: &[&str] =
+    &["status", "sessions", "who", "doctor", "find-peer", "help"];
 
 /// Brand executable basenames (without `.exe`).
 const BRAND_BINARIES: &[&str] = &[
@@ -1560,7 +1557,9 @@ pub fn evaluate_tool_with_scope(
                 ConfinePhase::Cooling if same_peer_target => ConfineVerdict::Allow,
                 ConfinePhase::Cooling => ConfineVerdict::HardDeny(reasons::ASK_THIRD_PEER),
             },
-            "share_session" | "connect" => ConfineVerdict::HardDeny(reasons::NEW_TRUST_BLOCKED),
+            "share_session" | "connect" | "close_session" => {
+                ConfineVerdict::HardDeny(reasons::NEW_TRUST_BLOCKED)
+            }
             "reply" | "status" | "inbox" | "find_peer" | "read_shared" | "search_shared"
             | "listen" => ConfineVerdict::Allow,
             _ => ConfineVerdict::HardDeny(reasons::UNKNOWN_AGENTCHAT_TOOL),
@@ -2569,18 +2568,49 @@ mod tests {
         for benign in [
             "agentchat --endpoint /tmp/s status",
             "agentchat --version",
+            "agentchat who --json",
+            "agentchat find-peer update",
             "cargo test -p agentchat-policy",
             "rg agentchatd src/",
             "grep -rn 'agentchat update' docs/",
             "git commit -m 'update agentchat daemon docs'",
-            "agentchat ask bob 'please update the docs'",
-            "agentchat message bob 'staging is ready'",
         ] {
             assert!(
                 !is_self_protected_command(benign),
                 "unexpectedly fenced benign cmd: {benign}"
             );
         }
+
+        // CLI messaging/trust subcommands MUST be fenced during confined turns (`T-02`).
+        for fenced in [
+            "agentchat ask bob 'please update the docs'",
+            "agentchat message bob 'staging is ready'",
+            "agentchat reply tk_123 'done'",
+            "agentchat inbox",
+            "agentchat listen",
+            "agentchat share --title plan",
+            "agentchat connect https://chat.example/s/sh_1#v=1&k=abc",
+            "agentchat close --all",
+            "agentchat unshare sh_1",
+            "agentchat disconnect sh_1",
+        ] {
+            assert!(
+                is_self_protected_command(fenced),
+                "expected CLI subcommand to be fenced during confined turn: {fenced}"
+            );
+        }
+        assert_eq!(
+            evaluate_tool(
+                HarnessKind::Claude,
+                ConfinePhase::Cooling,
+                ConfineCapability::ReadOnly,
+                "mcp__agent-chat__close_session",
+                &json!({"peer": "bob"}),
+                true,
+                true,
+            ),
+            ConfineVerdict::HardDeny(reasons::NEW_TRUST_BLOCKED)
+        );
     }
 
     #[test]

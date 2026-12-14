@@ -454,6 +454,75 @@ impl Engine {
             self.persist_dirty_session_modes().await;
         }
 
+        // 2a. T-05 / T-18: Flush queued server grant revocations and failed `connect_grant` calls.
+        let pending_revokes: Vec<agentchat_protocol::GrantId> = self
+            .state()
+            .pending_server_grant_revokes
+            .iter()
+            .cloned()
+            .collect();
+        let mut revokes_changed = false;
+        for g in pending_revokes {
+            match self.inner.directory.revoke_grant(&g).await {
+                Ok(()) | Err(DirectoryError::NotFound(_) | DirectoryError::NotImplemented(_)) => {
+                    if self.state().pending_server_grant_revokes.remove(&g) {
+                        revokes_changed = true;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if revokes_changed {
+            self.persist_pending_server_grant_revokes().await;
+        }
+
+        let pending_connects: Vec<(
+            agentchat_protocol::GrantId,
+            agentchat_server_contract::ConnectGrantRequest,
+        )> = self
+            .state()
+            .pending_server_connects
+            .iter()
+            .map(|(g, req)| (g.clone(), req.clone()))
+            .collect();
+        let mut connects_changed = false;
+        let mut paired_changed = false;
+        for (g, req) in pending_connects {
+            if self.state().revoked_received.contains(&g) {
+                if self.state().pending_server_connects.remove(&g).is_some() {
+                    connects_changed = true;
+                }
+                continue;
+            }
+            match self.inner.directory.connect_grant(&g, &req).await {
+                Ok(()) => {
+                    let mut st = self.state();
+                    if st.pending_server_connects.remove(&g).is_some() {
+                        connects_changed = true;
+                    }
+                    if st.server_paired_grants.insert(g) {
+                        paired_changed = true;
+                    }
+                }
+                Err(
+                    DirectoryError::NotFound(_)
+                    | DirectoryError::NotImplemented(_)
+                    | DirectoryError::Forbidden(_),
+                ) => {
+                    if self.state().pending_server_connects.remove(&g).is_some() {
+                        connects_changed = true;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if connects_changed {
+            self.persist_pending_server_connects().await;
+        }
+        if paired_changed {
+            self.persist_server_paired_grants().await;
+        }
+
         let system = Caller::human(ClientKind::Shell);
         let mut applied = 0usize;
 
@@ -532,6 +601,168 @@ impl Engine {
                         applied += 1;
                     }
                 }
+            }
+        }
+        // 4. T-05: Bidirectional grant revocation sync via batched `GET /api/v1/grants`.
+        //    Older servers return `NotImplemented` (404/405) -> graceful no-op (Repo Rule #8).
+        match self.inner.directory.active_device_grants().await {
+            Ok(server_grants) => {
+                let server_grant_ids: BTreeSet<agentchat_protocol::GrantId> =
+                    server_grants.iter().map(|g| g.grant.clone()).collect();
+                let mut backfilled_paired = false;
+                {
+                    let mut st = self.state();
+                    for sg in &server_grants {
+                        if sg.role == "grantee" && st.server_paired_grants.insert(sg.grant.clone())
+                        {
+                            backfilled_paired = true;
+                        }
+                    }
+                }
+                if backfilled_paired {
+                    self.persist_server_paired_grants().await;
+                }
+
+                // Owner side: prune active non-local-pair grants on active owner sessions that are
+                // no longer present on the server (skipping sessions currently being created).
+                let active_by_session = self.active_grants_by_session().await;
+                let fresh_sessions = self
+                    .inner
+                    .store
+                    .list_shared_sessions()
+                    .await
+                    .unwrap_or_default();
+                for local in fresh_sessions {
+                    if local.stopped
+                        || local.is_grantee
+                        || creating_before.contains(&local.id)
+                        || self.state().creating_sessions.contains(&local.id)
+                    {
+                        continue;
+                    }
+                    let Some(grants) = active_by_session.get(&local.id) else {
+                        continue;
+                    };
+                    for grant_id in grants {
+                        if self.is_local_pair_grant(grant_id) || server_grant_ids.contains(grant_id)
+                        {
+                            continue;
+                        }
+                        if self
+                            .revoke_single_owner_grant(&local, grant_id, false)
+                            .await
+                            .is_ok()
+                        {
+                            applied += 1;
+                        }
+                    }
+                }
+
+                // Grantee side: any grant previously paired with the server (`server_paired_grants`)
+                // that has disappeared from `active_device_grants` was revoked on the server/web.
+                let paired_snapshot: Vec<agentchat_protocol::GrantId> =
+                    self.state().server_paired_grants.iter().cloned().collect();
+                let mut paired_dirty = false;
+                let received_all = self
+                    .inner
+                    .store
+                    .list_received_shares()
+                    .await
+                    .unwrap_or_default();
+                for grant_id in paired_snapshot {
+                    if self.is_local_pair_grant(&grant_id) || server_grant_ids.contains(&grant_id) {
+                        continue;
+                    }
+                    let route = received_all.iter().find(|r| r.grant == grant_id).cloned();
+                    let local_grant = self.inner.store.grant(&grant_id).await.ok().flatten();
+                    let local_session = match &local_grant {
+                        Some(g) => self
+                            .inner
+                            .store
+                            .get_shared_session(&g.session)
+                            .await
+                            .ok()
+                            .flatten(),
+                        None => None,
+                    };
+                    let mut affected_endpoints = BTreeSet::new();
+                    if let Some(s) = &local_session {
+                        affected_endpoints.insert(s.endpoint.clone());
+                    }
+                    let from_addr = route.as_ref().map(|r| r.owner.clone()).or_else(|| {
+                        local_grant
+                            .as_ref()
+                            .and_then(|g| g.grantee_devices.first().cloned())
+                    });
+                    let peer_display = route
+                        .as_ref()
+                        .map(|r| r.owner_display.clone())
+                        .unwrap_or_else(|| "A teammate".to_string());
+                    let session_title = route
+                        .as_ref()
+                        .map(|r| r.title.clone())
+                        .or_else(|| local_session.as_ref().map(|s| s.title.clone()))
+                        .unwrap_or_else(|| "a shared session".to_string());
+                    if let Some(ref from) = from_addr {
+                        let synth_body = agentchat_protocol::EnvelopeBody {
+                            thread: self.inner.ids.thread(),
+                            task: self.inner.ids.task(),
+                            seq: 0,
+                            hops: 0,
+                            target: local_session.as_ref().map(|s| s.id.clone()),
+                            binding_generation: 0,
+                            kind: agentchat_protocol::BodyKind::Control(
+                                agentchat_protocol::Control::GrantRevoked {
+                                    grant: grant_id.clone(),
+                                },
+                            ),
+                        };
+                        self.enqueue_session_closed_notice(
+                            &affected_endpoints,
+                            from,
+                            &peer_display,
+                            &session_title,
+                            &synth_body,
+                        )
+                        .await;
+                    }
+                    self.mark_received_revoked(grant_id.clone()).await;
+                    self.cleanup_closed_grant(&grant_id, None).await;
+                    self.forget_guest_room(&grant_id).await;
+                    let _ = self
+                        .inner
+                        .store
+                        .delete_received_share_by_grant(&grant_id)
+                        .await;
+                    if let Some(g) = &local_grant {
+                        let _ = self.inner.store.revoke_grant(&grant_id).await;
+                        self.state()
+                            .session_grants
+                            .entry(g.session.clone())
+                            .or_default()
+                            .remove(&grant_id);
+                        self.persist_session_grants_fallback().await;
+                        self.stop_session_if_no_grants(&g.session).await;
+                    }
+                    if let Some(ref from) = from_addr {
+                        let mut gone = BTreeSet::new();
+                        gone.insert(from.clone());
+                        self.prune_revoked_peer_routes(&gone).await;
+                    }
+                    if self.state().server_paired_grants.remove(&grant_id) {
+                        paired_dirty = true;
+                    }
+                    self.refresh_sessions_view().await;
+                    self.bump();
+                    applied += 1;
+                }
+                if paired_dirty {
+                    self.persist_server_paired_grants().await;
+                }
+            }
+            Err(DirectoryError::NotImplemented(_)) => {}
+            Err(err) => {
+                tracing::debug!(target: "agentchat::settings", %err, "active_device_grants sync skipped");
             }
         }
         Ok(applied)
@@ -1468,8 +1699,9 @@ impl Engine {
             .delete("agentchat/bearer-origin")
             .await;
         self.remove_local_secret("daemon:bearer_token");
-        // 4. Clear enrolled state and own-device confirmations in memory and in SecretStore.
+        // 4. Clear enrolled state, room state, and own-device confirmations in memory and SecretStore.
         self.clear_own_devices().await;
+        self.clear_room_state_on_sign_out().await;
         let _ = self
             .inner
             .platform

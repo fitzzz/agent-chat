@@ -22,7 +22,7 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 | `max_refs` | `32` | Matches `side_helper_max_tool_calls` (1 citation per read). |
 | `max_clock_skew_s` | `300` | 5-minute tolerance for laptops waking from sleep before NTP sync (G1 `sent_at <= now + skew`). |
 | `max_ttl_s` | `259,200` | 72 hours (Friday-to-Monday offline mailbox window, `D-4`). G1 rejects `ttl_s == 0` or `ttl_s > max_ttl_s`. |
-| `grant_requests_per_window` | `60` | Per-grant sliding window cap (`D-5`, raised by ICR AUTO-LIVE-001 so a 20-turn bidirectional tunnel plus status/receipt traffic never trips the rate gate). G8 rejects when the count of earlier requests in the window is `>= 60`. |
+| `grant_requests_per_window` | `60` | Per-grant sliding window cap (`D-5`, raised by ICR AUTO-LIVE-001 so a 20-turn bidirectional tunnel plus status/receipt traffic never trips the rate gate). G8 rejects when the count of earlier requests in the window is `>= 60`. On verified guest room traffic (`GuestRoom` binding), the engine normalizes `window_requests` by `(members.len() - 1).max(1)` (`T-09`) so multi-member hub fan-out over a single grant does not starve a guest at `60 / (N - 1)`. |
 | `rate_window_s` | `600` | 10-minute sliding rate window (`D-5`). |
 | `max_auto_round_trips_per_thread` | `20` | Autonomous conversation cap before human check-in (`D-5`, raised by ICR AUTO-LIVE-001 for zero-click multi-turn coordination: "you have up to 15 turns" fits with headroom). G9 holds an `Ask` (or an `ActGrant`-carrying `RequestAction`) once 20 automatic turns happened on the same `(grant, thread)`. Counted per thread only (never conflated with the per-grant window). `Request.turn_budget` is clamped to this value. |
 | `max_identical_repeats` | `2` | Loop breaker threshold for repeated identical peer prompts. G9 drops the third identical request silently. |
@@ -38,7 +38,7 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 | `park_progress_interval_s` | `20` | 20-second MCP progress keepalive interval while a backgrounded `listen` call is parked (under typical client idle timeouts). |
 | `ipc_max_connections` | `256` | Concurrent local IPC connection ceiling supporting 2+ connections (command + wake) per session across multi-tab workstations and Fleet runs. |
 | `room_max_members` | `8` | Maximum total participants (including the host) in a single group chat (`ICR GROUP-CHAT-001`, bounded `2..=32` so hub fan-out and wake turns stay comfortably inside G8/server quotas). |
-| `room_auto_streak_max` | `12` | Maximum consecutive daemon-stamped `auto` posts in a group chat (`ICR GROUP-CHAT-001`) before the hub switches automatic chatter to `quiet = true` until a human-initiated post arrives. |
+| `room_auto_streak_max` | `12` | Maximum consecutive daemon-stamped `auto` posts in a group chat (`ICR GROUP-CHAT-001`) before the hub switches automatic chatter to `quiet = true` until a human-initiated post arrives. Legacy guest relay bridges are additionally capped at 16 per member / 512 total with a 72 h TTL (`T-07`), and recent reply-optional relay tasks are tracked in a bounded 64-entry per-member LRU for rollback self-healing (`T-19`). |
 
 ## Cryptographic key lifetimes (`agentchat_crypto`)
 

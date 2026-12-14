@@ -860,7 +860,28 @@ async fn sharer_close_session_notifies_grantee_cleans_up_and_exits_parked_listen
     let world = World::new();
     let alice = world.node("Alice").await;
     let bob = world.node("Bob").await;
-    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    // Use a targeted 1:1 share for Bob (single-use, non-group) so closing Bob's session stops
+    // Alice's share immediately (untargeted group shares stay reusable per T-17).
+    let shared = alice
+        .engine
+        .share_session(
+            &alice.me_mcp(),
+            ShareSessionParams {
+                for_participant: Some(bob.addr.participant.clone()),
+                title: Some("alice-billing-api".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: vec!["src".into()],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    let opened = bob.engine.open_share(&shared.share_url).await.unwrap();
+    let share = bob
+        .engine
+        .wait_share_accepted(&opened.share, 3_000)
+        .await
+        .expect("share accepted");
 
     // Pair bidirectionally (just like `connect`) so Bob also holds a reciprocal grantee session.
     bob.engine
@@ -1004,7 +1025,28 @@ async fn grantee_close_session_notifies_sharer_cleans_up_and_exits_parked_listen
     let world = World::new();
     let alice = world.node("Alice").await;
     let bob = world.node("Bob").await;
-    let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
+    // Use a targeted 1:1 share for Bob (single-use, non-group) so closing Bob's session stops
+    // Alice's share immediately (untargeted group shares stay reusable per T-17).
+    let shared = alice
+        .engine
+        .share_session(
+            &alice.me_mcp(),
+            ShareSessionParams {
+                for_participant: Some(bob.addr.participant.clone()),
+                title: Some("alice-billing-api".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: vec!["src".into()],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    let opened = bob.engine.open_share(&shared.share_url).await.unwrap();
+    let share = bob
+        .engine
+        .wait_share_accepted(&opened.share, 3_000)
+        .await
+        .expect("share accepted");
 
     // Pair bidirectionally so Bob holds a reciprocal grantee session and Alice holds Bob's reverse route.
     bob.engine

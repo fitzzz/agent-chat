@@ -188,14 +188,59 @@ impl Engine {
         let h = held.get();
         let reason = display_reason.unwrap_or(h.reason);
         let session = h.effective_target().cloned();
-        let session_title = match &session {
-            Some(s) => self.session_record(s).await.map_or_else(
-                |_| "a shared session".to_string(),
-                |r| sanitize_label(&r.title, MAX_LABEL_CHARS, "a shared session"),
-            ),
-            None => "a shared session".to_string(),
+        let verified_room_card_meta = match &h.body.kind {
+            BodyKind::Request(req) => req.room.as_ref().and_then(|rt| {
+                let st = self.state();
+                if let Some(gk) = Self::guest_room_key_for_grant(&st, &h.grant)
+                    && let Some(gr) = st.guest_rooms.get(&gk)
+                    && gr.host == h.from
+                    && gr.host_session == rt.session
+                {
+                    let from_label = match &rt.author {
+                        Some(author) => self.guest_room_author_label(author, &gr.members),
+                        None => gr
+                            .members
+                            .iter()
+                            .find(|m| m.host)
+                            .map(|m| {
+                                crate::room::format_safe_peer_member_label(
+                                    &m.handle,
+                                    &m.display_name,
+                                    crate::room::member_disambiguator(m, &gr.members),
+                                    &self.display_name(),
+                                )
+                            })
+                            .unwrap_or_else(|| "host".to_string()),
+                    };
+                    return Some((from_label, gr.title.clone()));
+                }
+                if let Some(hr) = st.host_rooms.get(&rt.session)
+                    && hr.active
+                    && let Some(member) = hr.members.get(&h.grant)
+                {
+                    return Some((member.label(), hr.title.clone()));
+                }
+                None
+            }),
+            _ => None,
         };
-        let (from_display, from_verified) = self.peer_display(&h.from).await;
+        let (from_display, from_verified, session_title, peer_device) =
+            if let Some((author_label, room_title)) = verified_room_card_meta {
+                // `T-08`: Attribute relayed group holds to verified `RoomAuthor` (`from_verified = false`),
+                // never misattributing them to the host!
+                (author_label, false, room_title, None)
+            } else {
+                let title = match &session {
+                    Some(s) => self.session_record(s).await.map_or_else(
+                        |_| "a shared session".to_string(),
+                        |r| sanitize_label(&r.title, MAX_LABEL_CHARS, "a shared session"),
+                    ),
+                    None => "a shared session".to_string(),
+                };
+                let (d, v) = self.peer_display(&h.from).await;
+                let dev = self.peer_device_label(&h.from).await;
+                (d, v, title, dev)
+            };
         let intent = match &h.body.kind {
             BodyKind::Request(r) => r.intent,
             _ => Intent::Ask,
@@ -231,7 +276,7 @@ impl Engine {
             draft: draft_display,
             choices: Vec::new(),
             received_at: h.received_at,
-            peer_device: self.peer_device_label(&h.from).await,
+            peer_device,
             action_request: None,
         };
         HoldEntry {
@@ -322,6 +367,36 @@ impl Engine {
                         None => None,
                     };
                     let h = entry.held.get();
+                    let restored_room_meta = match &h.body.kind {
+                        BodyKind::Request(req) => req.room.as_ref().and_then(|rt| {
+                            let st = self.state();
+                            if let Some(gk) = Self::guest_room_key_for_grant(&st, &h.grant)
+                                && let Some(gr) = st.guest_rooms.get(&gk)
+                                && gr.host == h.from
+                                && gr.host_session == rt.session
+                            {
+                                return Some(crate::room::RoomTicketMeta {
+                                    reply_optional: !rt.reply_expected,
+                                    room_session: Some(rt.session.clone()),
+                                    room_host: Some(gr.host.clone()),
+                                    room_author_label: Some(entry.card.from_display.clone()),
+                                });
+                            }
+                            if let Some(hr) = st.host_rooms.get(&rt.session)
+                                && hr.active
+                                && hr.members.contains_key(&h.grant)
+                            {
+                                return Some(crate::room::RoomTicketMeta {
+                                    reply_optional: !rt.reply_expected,
+                                    room_session: Some(rt.session.clone()),
+                                    room_host: Some(self.me()),
+                                    room_author_label: Some(entry.card.from_display.clone()),
+                                });
+                            }
+                            None
+                        }),
+                        _ => None,
+                    };
                     let restored_ticket = Ticket {
                         task: h.body.task.clone(),
                         thread: h.body.thread.clone(),
@@ -340,16 +415,17 @@ impl Engine {
                         provenance: None,
                         reply_source: PeerOrigin::Peer,
                         reply_from: None,
-                        origin_evidence: restored_origin,
+                        origin_evidence: if restored_room_meta.is_some() {
+                            None
+                        } else {
+                            restored_origin
+                        },
                         seq: h.body.seq,
                         created_at: h.received_at,
                         waiting: 0,
                         content_waiters: 0,
                         live_approved: false,
-                        reply_optional: false,
-                        room_session: None,
-                        room_host: None,
-                        room_author_label: None,
+                        room: restored_room_meta.unwrap_or_default(),
                     };
                     self.write_hold_popup_token(&id);
                     self.inner
@@ -564,6 +640,25 @@ impl Engine {
                 );
                 self.forget_stored_inbound_ticket(&body.task).await;
                 self.remove_local_task_bridge(&body.task).await;
+                // `T-08`: If declining a host-directed group hold, settle bystanders' quiet
+                // ride-alongs with a static "could not answer" notice!
+                if let BodyKind::Request(req) = &body.kind
+                    && let Some(rt) = &req.room
+                    && rt.reply_expected
+                    && self
+                        .state()
+                        .host_rooms
+                        .get(&rt.session)
+                        .is_some_and(|hr| hr.active && hr.members.contains_key(&grant))
+                {
+                    self.settle_bystander_host_decline(
+                        &rt.session,
+                        &grant,
+                        &from.participant,
+                        &body.thread,
+                    )
+                    .await;
+                }
                 self.record_activity(
                     ActivityEventKind::OwnerDeclined,
                     "Declined a request.",
@@ -580,20 +675,37 @@ impl Engine {
                 } else {
                     AnsweringMode::SharedContextOnly
                 };
-                let Some(delivery) = release(held, decision, now) else {
-                    return Err(EngineError::Internal("release refused".to_string()));
-                };
-                self.record_activity(
-                    ActivityEventKind::OwnerApproved,
-                    format!("Approved an automatic answer ({mode:?})."),
-                    Some(mode),
-                    0,
-                    Some(&from),
-                    session.as_ref(),
+                // `T-08`: On `ApproveSharedFiles`/`ApproveSideHelper` for `reply_optional == true`,
+                // skip `dispatch_answer` and settle cleanly!
+                let is_optional_room = matches!(
+                    &body.kind,
+                    BodyKind::Request(r) if r.room.as_ref().is_some_and(|rt| !rt.reply_expected)
                 );
-                self.set_ticket_state(&body.task, TaskState::Working, None);
-                self.dispatch_answer(delivery, opened, mode).await;
-                DecideOutcome::Answering { mode }
+                if is_optional_room {
+                    let _ = self
+                        .inner
+                        .store
+                        .task_set(&body.task, TaskState::Completed, None, None)
+                        .await;
+                    self.set_ticket_state(&body.task, TaskState::Completed, None);
+                    self.forget_stored_inbound_ticket(&body.task).await;
+                    DecideOutcome::Answering { mode }
+                } else {
+                    let Some(delivery) = release(held, decision, now) else {
+                        return Err(EngineError::Internal("release refused".to_string()));
+                    };
+                    self.record_activity(
+                        ActivityEventKind::OwnerApproved,
+                        format!("Approved an automatic answer ({mode:?})."),
+                        Some(mode),
+                        0,
+                        Some(&from),
+                        session.as_ref(),
+                    );
+                    self.set_ticket_state(&body.task, TaskState::Working, None);
+                    self.dispatch_answer(delivery, opened, mode).await;
+                    DecideOutcome::Answering { mode }
+                }
             }
             OwnerDecision::ApproveLive
             | OwnerDecision::AllowActionOnce
@@ -602,21 +714,62 @@ impl Engine {
                 let Some(delivery) = release(held, decision, now) else {
                     return Err(EngineError::Internal("release refused".to_string()));
                 };
-                if decision == OwnerDecision::AllowActionForSession
-                    && let Some(s) = &session
+                let is_hub_room_hold = match &delivery.get().body.kind {
+                    BodyKind::Request(r) => r.room.as_ref().is_some_and(|rt| {
+                        self.state()
+                            .host_rooms
+                            .get(&rt.session)
+                            .is_some_and(|hr| hr.active && hr.members.contains_key(&grant))
+                    }),
+                    _ => false,
+                };
+                let is_guest_room_hold = match &delivery.get().body.kind {
+                    BodyKind::Request(r) => r.room.as_ref().is_some_and(|rt| {
+                        let st = self.state();
+                        Self::guest_room_key_for_grant(&st, &grant)
+                            .and_then(|k| st.guest_rooms.get(&k))
+                            .is_some_and(|gr| gr.host == from && gr.host_session == rt.session)
+                    }),
+                    _ => false,
+                };
+                // `T-08`: On owner `ApproveLive` for a hub `Paused`/`SensitiveContent` hold,
+                // re-enter `hub_handle_room_request` so it relays to the intended target/bystanders
+                // instead of dumping into host 1:1 inbox!
+                if is_hub_room_hold
+                    && let Some(opened_env) = opened
+                    && let Some(ok) = self.hub_handle_room_request(&opened_env, &delivery).await
                 {
-                    let _ = self
-                        .apply_session_action_policy_local(
-                            s,
-                            Some(agentchat_protocol::ActionPolicy::AllowEveryoneHere),
-                            agentchat_protocol::ActionPolicy::AllowEveryoneHere,
-                            true,
-                            true,
-                        )
-                        .await;
+                    self.record_activity(
+                        ActivityEventKind::OwnerApproved,
+                        "Approved a held group message for hub relay.",
+                        None,
+                        0,
+                        Some(&from),
+                        session.as_ref(),
+                    );
+                    DecideOutcome::RangLive {
+                        delivered: ok,
+                        uncertain: false,
+                    }
+                } else {
+                    if decision == OwnerDecision::AllowActionForSession
+                        && !is_hub_room_hold
+                        && !is_guest_room_hold
+                        && let Some(s) = &session
+                    {
+                        let _ = self
+                            .apply_session_action_policy_local(
+                                s,
+                                Some(agentchat_protocol::ActionPolicy::AllowEveryoneHere),
+                                agentchat_protocol::ActionPolicy::AllowEveryoneHere,
+                                true,
+                                true,
+                            )
+                            .await;
+                    }
+                    self.approve_live(delivery, session.as_ref(), origin_evidence)
+                        .await?
                 }
-                self.approve_live(delivery, session.as_ref(), origin_evidence)
-                    .await?
             }
         };
         self.bump();
@@ -643,18 +796,114 @@ impl Engine {
         }
         let task = d.body.task.clone();
         let now = self.now();
-        let source = self
-            .classify_origin(&d.from, origin_evidence.as_ref())
-            .await;
-        let (from_display, from_device) = self
-            .format_sender_label(
-                source,
-                &d.from,
-                origin_evidence.as_ref(),
-                Some(&d.grant),
+        // `T-08`: Check if this delivery is a verified group-chat request; if so, clamp
+        // `source = PeerOrigin::Peer`, `origin_evidence = None`, and preserve full room metadata!
+        let verified_room_info = match &d.body.kind {
+            BodyKind::Request(req) => req.room.as_ref().and_then(|rt| {
+                let st = self.state();
+                if let Some(gk) = Self::guest_room_key_for_grant(&st, &d.grant)
+                    && let Some(gr) = st.guest_rooms.get(&gk)
+                    && gr.host == d.from
+                    && gr.host_session == rt.session
+                {
+                    let from_label = match &rt.author {
+                        Some(author) => self.guest_room_author_label(author, &gr.members),
+                        None => gr
+                            .members
+                            .iter()
+                            .find(|m| m.host)
+                            .map(|m| {
+                                crate::room::format_safe_peer_member_label(
+                                    &m.handle,
+                                    &m.display_name,
+                                    crate::room::member_disambiguator(m, &gr.members),
+                                    &self.display_name(),
+                                )
+                            })
+                            .unwrap_or_else(|| "host".to_string()),
+                    };
+                    let to_label =
+                        crate::room::resolve_to_label(&rt.to, &rt.to_sessions, &gr.members);
+                    let participants = crate::room::roster_participant_labels(&gr.members);
+                    return Some((
+                        rt.clone(),
+                        gr.title.clone(),
+                        from_label,
+                        to_label,
+                        participants,
+                        gr.host.clone(),
+                    ));
+                }
+                if let Some(hr) = st.host_rooms.get(&rt.session)
+                    && hr.active
+                    && let Some(member) = hr.members.get(&d.grant)
+                {
+                    let roster = self.host_room_roster_members(hr);
+                    let to_label = crate::room::resolve_to_label(&rt.to, &rt.to_sessions, &roster);
+                    let participants = crate::room::roster_participant_labels(&roster);
+                    return Some((
+                        rt.clone(),
+                        hr.title.clone(),
+                        member.label(),
+                        to_label,
+                        participants,
+                        self.me(),
+                    ));
+                }
+                None
+            }),
+            _ => None,
+        };
+        let (
+            source,
+            from_display,
+            from_device,
+            eff_origin,
+            room_title_opt,
+            to_opt,
+            participants,
+            reply_expected_opt,
+            reply_optional,
+            room_session_opt,
+            room_host_opt,
+            room_author_opt,
+        ) = if let Some((rt, r_title, from_lbl, to_lbl, parts, host_addr)) = verified_room_info {
+            (
+                PeerOrigin::Peer,
+                from_lbl.clone(),
+                None,
+                None,
+                Some(r_title),
+                Some(to_lbl),
+                parts,
+                Some(rt.reply_expected),
+                !rt.reply_expected,
+                Some(rt.session),
+                Some(host_addr),
+                Some(from_lbl),
+            )
+        } else {
+            let src = self
+                .classify_origin(&d.from, origin_evidence.as_ref())
+                .await;
+            let (fd, fdev) = self
+                .format_sender_label(src, &d.from, origin_evidence.as_ref(), Some(&d.grant), None)
+                .await;
+            (
+                src,
+                fd,
+                fdev,
+                origin_evidence,
+                None,
+                None,
+                Vec::new(),
+                None,
+                false,
+                None,
+                None,
                 None,
             )
-            .await;
+        };
         let intent = match &d.body.kind {
             BodyKind::Request(r) => agentchat_policy::canonical_request_intent(r.intent),
             _ => Intent::Ask,
@@ -692,6 +941,12 @@ impl Engine {
                     turns_left: 1,
                 },
             );
+            let room_meta = crate::room::RoomTicketMeta {
+                reply_optional,
+                room_session: room_session_opt.clone(),
+                room_host: room_host_opt.clone(),
+                room_author_label: room_author_opt,
+            };
             let ticket = st.tickets.entry(task.clone()).or_insert_with(|| Ticket {
                 task: task.clone(),
                 thread: d.body.thread.clone(),
@@ -707,22 +962,26 @@ impl Engine {
                 provenance: None,
                 reply_source: PeerOrigin::Peer,
                 reply_from: None,
-                origin_evidence: origin_evidence.clone(),
+                origin_evidence: eff_origin.clone(),
                 seq: d.body.seq,
                 created_at: now,
                 waiting: 0,
                 content_waiters: 0,
                 live_approved: true,
-                reply_optional: false,
-                room_session: None,
-                room_host: None,
-                room_author_label: None,
+                room: room_meta.clone(),
             });
             ticket.live_approved = true;
             ticket.endpoint = Some(record.endpoint.clone());
             ticket.state = TaskState::Working;
             ticket.reason = None;
+            if room_meta.room_session.is_some() {
+                ticket.room = room_meta;
+                ticket.origin_evidence = None;
+            }
             let ticket_snap = ticket.clone();
+            let live_cap_for_room = room_session_opt
+                .is_some()
+                .then_some(agentchat_policy::confine::ConfineCapability::ReadOnly);
             st.inbox.push(InboxEntry {
                 endpoint: Some(record.endpoint.clone()),
                 item: InboxItem {
@@ -736,26 +995,28 @@ impl Engine {
                     source,
                     from_device,
                     item_kind: Some(InboxItemKind::Request),
-                    room: None,
-                    to: None,
-                    participants: Vec::new(),
-                    reply_expected: None,
+                    room: room_title_opt.clone(),
+                    to: to_opt,
+                    participants,
+                    reply_expected: reply_expected_opt,
                 },
                 is_note: false,
+                human_only: false,
                 lease: None,
                 nudged: false,
                 last_ring_floor: false,
-                live_capability: None,
+                live_capability: live_cap_for_room,
                 peer: Some(d.from.clone()),
                 session_closed_title: None,
-                origin_evidence,
+                origin_evidence: eff_origin,
                 peer_route_grant: Some(d.grant.clone()),
                 session: Some(session_id.clone()),
                 seq: d.body.seq,
-                reply_optional: false,
+                reply_optional,
                 quiet_ride_along: false,
-                room_session: None,
-                room_host: None,
+                room_session: room_session_opt,
+                room_host: room_host_opt,
+                source_envelope_id: Some(d.envelope_id.clone()),
             });
             ticket_snap
         };
@@ -837,6 +1098,7 @@ impl Engine {
         let wire_task = self
             .bridge_receiver_to_asker(&body.task)
             .unwrap_or_else(|| body.task.clone());
+        let reply_text_for_fanout = text.clone();
         let reply = EnvelopeBody {
             thread: body.thread.clone(),
             task: wire_task,
@@ -861,6 +1123,7 @@ impl Engine {
         };
         match self.send_body(&from, &grant, reply, false).await {
             Ok(SendOutcome::Sent { redactions, .. }) => {
+                let ticket_snap = self.ticket(&body.task);
                 let _ = self
                     .inner
                     .store
@@ -875,6 +1138,11 @@ impl Engine {
                 self.persist_hold_origin(hold, None).await;
                 self.clear_hold_popup_token(hold);
                 self.remove_local_task_bridge(&body.task).await;
+                // `T-08`: Fan out host's edited reply to group bystanders!
+                if let Some(ref tk) = ticket_snap {
+                    self.finalize_host_reply_fanout(None, tk, &reply_text_for_fanout, &[])
+                        .await;
+                }
                 let reset_turns = {
                     let key = (grant.clone(), body.thread.clone());
                     let mut st = self.state();

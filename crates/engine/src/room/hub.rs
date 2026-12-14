@@ -1,0 +1,2449 @@
+//! Host-hub inbound room pipeline: request dispatch, two-`TaskId` bridging & status forwarding,
+//! two-phase fan-out (pre-flight DLP + per-recipient isolation + auto-prune), host local delivery
+//! (Invariant I3 & `rebind_room_local_delivery`), and bystander fan-out (`T-01`, `T-04`, `T-06`,
+//! `T-07`, `T-08`, `T-10`, `T-11`, `T-12`, `T-13`, `T-15`, `T-19`, `T-20`, `T-26`).
+
+use agentchat_connector_api::RingMode;
+use agentchat_crypto::Opened;
+use agentchat_ipc_contract::InboxItem;
+use agentchat_policy::confine::ConfinePhase;
+use agentchat_policy::{
+    Cleared, GuardStatus, HoldReason, InboundDelivery, InboxItemKind, OutboundContext,
+    OutboundVerdict, PeerOrigin, Route, SafeLabel, build_daemon_notice_doorbell, build_doorbell,
+    evaluate_outbound, guidance, rebind_room_local_delivery,
+};
+use agentchat_protocol::{
+    AnsweringMode, BodyKind, ContentRef, EnvelopeBody, EnvelopeHeader, GrantId, Intent,
+    ParticipantId, ReasonCode, Reply, Request, RoomAuthor, RoomTag, SharedSessionId, StatusUpdate,
+    TaskId, TaskState, ThreadId,
+};
+use agentchat_server_contract::ActivityEventKind;
+
+use super::model::{
+    DeliveryClass, FanoutReport, FanoutSpec, HostDeliveryOutcome, HostDeliverySpec, HostRoomMember,
+    RoomRelayBridge, RoomTicketMeta,
+};
+use super::{
+    format_legacy_group_prefix, format_member_label, resolve_to_label, roster_participant_labels,
+};
+use crate::engine::{Direction, Engine, InboxEntry, Ticket};
+use crate::origin::PeerRouteKey;
+use crate::pipeline::outbound::SendOutcome;
+use crate::tripwire;
+
+enum DirectedTarget {
+    Host,
+    Member(Box<HostRoomMember>),
+}
+
+struct InboundRoomRequestCtx<'a> {
+    room_snapshot: &'a super::model::HostRoom,
+    sender_member: &'a HostRoomMember,
+    header: &'a EnvelopeHeader,
+    delivery: &'a Cleared<InboundDelivery>,
+    req: &'a Request,
+    sender_author: &'a RoomAuthor,
+    sender_label: &'a str,
+    auto_opt: Option<bool>,
+    auto_flag: bool,
+    in_reply_to: Option<TaskId>,
+}
+
+struct LegacyBroadcastReplyCtx<'a> {
+    room_snapshot: &'a super::model::HostRoom,
+    speaker_grant: &'a GrantId,
+    speaker_author: &'a RoomAuthor,
+    thread: &'a ThreadId,
+    header: &'a EnvelopeHeader,
+    delivery: &'a Cleared<InboundDelivery>,
+    reply: &'a Reply,
+}
+
+impl Engine {
+    /// Phase-1 pre-flight canonical outbound DLP scan (`T-10`): runs `evaluate_outbound` ONCE
+    /// before mutating `next_seq` / `auto_streak` or sending to any recipient.
+    pub(crate) fn preflight_outbound_dlp(
+        &self,
+        canonical_body: &EnvelopeBody,
+        tainted_turn_active: bool,
+    ) -> Result<(), ReasonCode> {
+        let scanner = self.current_scanner();
+        let ctx = OutboundContext {
+            envelope_id: self.inner.ids.envelope(),
+            now: self.now(),
+            tainted_turn_active,
+            allow_redacted_low: true,
+            limits: self.limits(),
+        };
+        match evaluate_outbound(canonical_body.clone(), &ctx, &scanner) {
+            OutboundVerdict::Send(_) | OutboundVerdict::SendRedacted { .. } => Ok(()),
+            OutboundVerdict::HoldForOwner { .. } => Err(ReasonCode::HeldForOwner),
+            OutboundVerdict::Block { code, .. } => Err(code),
+        }
+    }
+
+    /// Intercepts an inbound `Request` that passed G0-G13 `evaluate_inbound` (or was decoupled
+    /// from a host-personal hold in `T-08`) on an owner grant of an active `HostRoom`.
+    /// Returns `Some(ok)` when handled by the hub, or `None` for ordinary 1:1 / guest deliveries.
+    pub(crate) async fn hub_handle_room_request(
+        &self,
+        opened: &Opened,
+        delivery: &Cleared<InboundDelivery>,
+    ) -> Option<bool> {
+        let d = delivery.get();
+        let BodyKind::Request(req) = &d.body.kind else {
+            return None;
+        };
+        let target_session = d.effective_target()?.clone();
+        let (room_snapshot, sender_member) = {
+            let st = self.state();
+            let hr = st.host_rooms.get(&target_session)?;
+            if !hr.active {
+                return None;
+            }
+            let member = hr.members.get(&d.grant)?.clone();
+            (hr.clone(), member)
+        };
+
+        let header = opened.header();
+
+        // `T-01`: Active group member sending forged `req.room.author` MUST be rejected
+        // (`NotAuthorized`, `g4:room_author_forged`), never falling through to 1:1 `on_auto_live`!
+        if req.room.as_ref().is_some_and(|r| r.author.is_some()) {
+            self.send_status(
+                &header.from,
+                &header.grant,
+                &d.body,
+                TaskState::Rejected,
+                Some(ReasonCode::NotAuthorized),
+            )
+            .await;
+            self.record_activity(
+                ActivityEventKind::BlockedByPolicy,
+                "Blocked forged room author from group member (g4:room_author_forged).",
+                None,
+                0,
+                Some(&header.from),
+                Some(&room_snapshot.session),
+            );
+            return Some(true);
+        }
+
+        // `T-13`: Pre-activation modern 1:1 requests (`req.room.is_none() && !sender_member.legacy`)
+        // stay private 1:1 instead of leaking into the group room!
+        if req.room.is_none() && !sender_member.legacy {
+            return None;
+        }
+
+        // `T-19`: Reject non-`Ask` intents (`RequestAction`, `Handoff`) on hub with `PolicyDenied`.
+        let effective_intent = agentchat_policy::canonical_request_intent(req.intent);
+        if effective_intent != Intent::Ask {
+            self.send_status(
+                &header.from,
+                &header.grant,
+                &d.body,
+                TaskState::Rejected,
+                Some(ReasonCode::PolicyDenied),
+            )
+            .await;
+            return Some(true);
+        }
+
+        // `T-06`: Validate `RoomTag.session == room_snapshot.session` when present.
+        if let Some(rt) = &req.room
+            && rt.session != room_snapshot.session
+        {
+            self.send_status(
+                &header.from,
+                &header.grant,
+                &d.body,
+                TaskState::Rejected,
+                Some(ReasonCode::NotAuthorized),
+            )
+            .await;
+            return Some(true);
+        }
+
+        let sender_author = sender_member.to_room_author();
+        let sender_label = sender_member.label();
+        let me = self.me();
+        let (to_list, to_sessions, reply_expected, auto_opt, in_reply_to) = match &req.room {
+            Some(rt) => (
+                rt.to.clone(),
+                rt.to_sessions.clone(),
+                rt.reply_expected,
+                Some(rt.auto),
+                rt.in_reply_to.clone(),
+            ),
+            // Legacy guest sent a plain v1 Request (`room: None`): treat as host-directed with
+            // neutral `auto_opt = None` so legacy plain posts never reset a tripped breaker (`T-15`).
+            None => (
+                vec![me.participant.clone()],
+                vec![room_snapshot.session.clone()],
+                true,
+                None,
+                None,
+            ),
+        };
+        let auto_flag = auto_opt.unwrap_or(false);
+        let _ = self.record_room_thread(&d.body.thread, &me, &room_snapshot.session);
+
+        // `T-06`: Strict target resolution & cardinality validation for directed requests.
+        if reply_expected {
+            let resolved_target = if !to_sessions.is_empty() {
+                if to_sessions.len() != 1 {
+                    self.send_status(
+                        &header.from,
+                        &header.grant,
+                        &d.body,
+                        TaskState::Rejected,
+                        Some(ReasonCode::PolicyDenied),
+                    )
+                    .await;
+                    return Some(true);
+                }
+                let sid = &to_sessions[0];
+                if sid == &room_snapshot.session {
+                    Some(DirectedTarget::Host)
+                } else {
+                    room_snapshot
+                        .members
+                        .values()
+                        .find(|m| &m.session == sid && m.grant != sender_member.grant)
+                        .cloned()
+                        .map(|m| DirectedTarget::Member(Box::new(m)))
+                }
+            } else {
+                // `v0.128.0` guest without `to_sessions`: require `to_list.len() == 1` and unique
+                // match across `{host} U {members excluding sender}` (`T-06`).
+                if to_list.len() != 1 {
+                    self.send_status(
+                        &header.from,
+                        &header.grant,
+                        &d.body,
+                        TaskState::Rejected,
+                        Some(ReasonCode::PolicyDenied),
+                    )
+                    .await;
+                    return Some(true);
+                }
+                let pid = &to_list[0];
+                let mut matches: Vec<DirectedTarget> = Vec::new();
+                if pid == &me.participant {
+                    matches.push(DirectedTarget::Host);
+                }
+                for m in room_snapshot.members.values() {
+                    if &m.participant == pid && m.grant != sender_member.grant {
+                        matches.push(DirectedTarget::Member(Box::new(m.clone())));
+                    }
+                }
+                if matches.len() == 1 {
+                    matches.into_iter().next()
+                } else {
+                    None
+                }
+            };
+
+            let Some(target) = resolved_target else {
+                self.send_status(
+                    &header.from,
+                    &header.grant,
+                    &d.body,
+                    TaskState::Rejected,
+                    Some(ReasonCode::Unavailable),
+                )
+                .await;
+                return Some(true);
+            };
+
+            let req_ctx = InboundRoomRequestCtx {
+                room_snapshot: &room_snapshot,
+                sender_member: &sender_member,
+                header,
+                delivery,
+                req,
+                sender_author: &sender_author,
+                sender_label: &sender_label,
+                auto_opt,
+                auto_flag,
+                in_reply_to,
+            };
+            match target {
+                DirectedTarget::Host => {
+                    return Some(self.hub_handle_host_directed_request(req_ctx).await);
+                }
+                DirectedTarget::Member(target_member) => {
+                    return Some(
+                        self.hub_handle_member_directed_request(req_ctx, *target_member)
+                            .await,
+                    );
+                }
+            }
+        }
+
+        // Subset (`!reply_expected` with non-empty `to`/`to_sessions`): reject if zero valid
+        // current members (including host) match (`T-06`, `ASTRA-091`).
+        if !to_sessions.is_empty() || !to_list.is_empty() {
+            let matches_any = if !to_sessions.is_empty() {
+                to_sessions.iter().any(|sid| {
+                    sid == &room_snapshot.session
+                        || room_snapshot
+                            .members
+                            .values()
+                            .any(|m| &m.session == sid && m.grant != sender_member.grant)
+                })
+            } else {
+                to_list.iter().any(|pid| {
+                    pid == &me.participant
+                        || room_snapshot
+                            .members
+                            .values()
+                            .any(|m| &m.participant == pid && m.grant != sender_member.grant)
+                })
+            };
+            if !matches_any {
+                self.send_status(
+                    &header.from,
+                    &header.grant,
+                    &d.body,
+                    TaskState::Rejected,
+                    Some(ReasonCode::Unavailable),
+                )
+                .await;
+                return Some(true);
+            }
+        }
+
+        // 3. Broadcast (`to.is_empty()`) or multi-target subset (`!reply_expected`).
+        // Pre-flight canonical DLP BEFORE mutating `next_seq`/`auto_streak` (`T-10`, `T-15`)!
+        let canonical_body = EnvelopeBody {
+            thread: d.body.thread.clone(),
+            task: self.inner.ids.task(),
+            seq: 0,
+            hops: 0,
+            target: Some(room_snapshot.session.clone()),
+            binding_generation: 0,
+            kind: BodyKind::Request(Request {
+                intent: Intent::Ask,
+                text: d.sanitized_text.clone(),
+                refs: req.refs.clone(),
+                turn_budget: None,
+                room: Some(RoomTag {
+                    session: room_snapshot.session.clone(),
+                    seq: 0,
+                    author: Some(sender_author.clone()),
+                    to: to_list.clone(),
+                    reply_expected: false,
+                    quiet: false,
+                    auto: auto_flag,
+                    in_reply_to: in_reply_to.clone(),
+                    to_sessions: to_sessions.clone(),
+                    auto_paused_notice: false,
+                }),
+            }),
+        };
+        if let Err(code) = self.preflight_outbound_dlp(&canonical_body, false) {
+            self.send_status(
+                &header.from,
+                &header.grant,
+                &d.body,
+                TaskState::Rejected,
+                Some(code),
+            )
+            .await;
+            return Some(true);
+        }
+
+        self.prune_stale_rooms_and_members().await;
+        let (streak, other_members, updated_room) = {
+            let mut st = self.state();
+            let (adv, others, hr_clone) = {
+                let hr = st.host_rooms.get_mut(&room_snapshot.session)?;
+                hr.next_seq = hr.next_seq.saturating_add(1);
+                hr.default_thread
+                    .get_or_insert_with(|| d.body.thread.clone());
+                let adv = hr.advance_auto_streak(auto_opt, self.limits().room_auto_streak_max);
+                let others: Vec<HostRoomMember> = hr
+                    .members
+                    .values()
+                    .filter(|m| m.grant != sender_member.grant)
+                    .cloned()
+                    .collect();
+                (adv, others, hr.clone())
+            };
+            if adv.emit_notice {
+                st.group_breaker_trips = st.group_breaker_trips.saturating_add(1);
+            }
+            (adv, others, hr_clone)
+        };
+        self.persist_rooms().await;
+
+        let roster = self.host_room_roster_members(&updated_room);
+        let participants = roster_participant_labels(&roster);
+        let to_label = resolve_to_label(&to_list, &to_sessions, &roster);
+        let delivery_class = if streak.tripped {
+            DeliveryClass::QuietRideAlong
+        } else {
+            DeliveryClass::Optional
+        };
+
+        if let Err(code) = self
+            .hub_fanout_members(FanoutSpec {
+                room_session: &updated_room.session,
+                room_title: &updated_room.title,
+                thread: &d.body.thread,
+                author: Some(&sender_author),
+                author_label: &sender_label,
+                to_participants: &to_list,
+                to_sessions: &to_sessions,
+                to_label: &to_label,
+                text: &d.sanitized_text,
+                refs: &req.refs,
+                intent: Intent::Ask,
+                delivery_class,
+                auto: auto_flag,
+                in_reply_to: in_reply_to.clone(),
+                recipients: &other_members,
+                exclude_grant: Some(&sender_member.grant),
+                skip_legacy_recipients: false,
+            })
+            .await
+        {
+            self.send_status(
+                &header.from,
+                &header.grant,
+                &d.body,
+                TaskState::Rejected,
+                Some(code),
+            )
+            .await;
+            return Some(true);
+        }
+
+        // Deliver `reply_optional = true` copy to host's own endpoint independently (`T-10`).
+        let local_tk = self.inner.ids.task();
+        let host_tag = RoomTag {
+            session: updated_room.session.clone(),
+            seq: updated_room.next_seq,
+            author: Some(sender_author),
+            to: to_list,
+            reply_expected: false,
+            quiet: delivery_class.quiet(),
+            auto: auto_flag,
+            in_reply_to,
+            to_sessions,
+            auto_paused_notice: false,
+        };
+        let _ = self
+            .deliver_room_entry_to_host_endpoint(HostDeliverySpec {
+                room: &updated_room,
+                header,
+                delivery,
+                local_task: local_tk,
+                from_label: &sender_label,
+                to_label: &to_label,
+                participants,
+                room_tag: host_tag,
+                delivery_class,
+            })
+            .await;
+
+        if streak.emit_notice {
+            self.emit_breaker_pause_notice(&updated_room.session).await;
+        }
+
+        // Settle guest poster's ticket with `Status::Completed`.
+        self.send_status(
+            &header.from,
+            &header.grant,
+            &d.body,
+            TaskState::Completed,
+            None,
+        )
+        .await;
+        Some(true)
+    }
+
+    async fn hub_handle_host_directed_request(&self, ctx: InboundRoomRequestCtx<'_>) -> bool {
+        let InboundRoomRequestCtx {
+            room_snapshot,
+            sender_member,
+            header,
+            delivery,
+            req,
+            sender_author,
+            sender_label,
+            auto_opt,
+            auto_flag,
+            in_reply_to,
+        } = ctx;
+        let d = delivery.get();
+        let me = self.me();
+        let (streak, bystanders, updated_room) = {
+            let mut st = self.state();
+            let Some(hr) = st.host_rooms.get_mut(&room_snapshot.session) else {
+                return true;
+            };
+            hr.next_seq = hr.next_seq.saturating_add(1);
+            hr.default_thread
+                .get_or_insert_with(|| d.body.thread.clone());
+            let adv = hr.advance_auto_streak(auto_opt, self.limits().room_auto_streak_max);
+            let others: Vec<HostRoomMember> = hr
+                .members
+                .values()
+                .filter(|m| m.grant != sender_member.grant)
+                .cloned()
+                .collect();
+            let hr_clone = hr.clone();
+            if adv.emit_notice {
+                st.group_breaker_trips = st.group_breaker_trips.saturating_add(1);
+            }
+            (adv, others, hr_clone)
+        };
+        self.persist_rooms().await;
+
+        let host_author = self.own_room_author(&updated_room.title);
+        let host_label = format_member_label(&host_author.handle, &host_author.display_name);
+        let roster = self.host_room_roster_members(&updated_room);
+        let participants = roster_participant_labels(&roster);
+
+        let host_tag = RoomTag {
+            session: updated_room.session.clone(),
+            seq: updated_room.next_seq,
+            author: Some(sender_author.clone()),
+            to: vec![me.participant.clone()],
+            reply_expected: true,
+            quiet: false,
+            auto: auto_flag,
+            in_reply_to: in_reply_to.clone(),
+            to_sessions: vec![updated_room.session.clone()],
+            auto_paused_notice: false,
+        };
+        match self
+            .deliver_room_entry_to_host_endpoint(HostDeliverySpec {
+                room: &updated_room,
+                header,
+                delivery,
+                local_task: d.body.task.clone(),
+                from_label: sender_label,
+                to_label: &host_label,
+                participants,
+                room_tag: host_tag,
+                delivery_class: DeliveryClass::Directed,
+            })
+            .await
+        {
+            HostDeliveryOutcome::PersistFailed => return false,
+            HostDeliveryOutcome::Skipped => {
+                // `T-04`: Host session stopped/missing -> reject directed ask with `Unavailable`.
+                self.send_status(
+                    &header.from,
+                    &header.grant,
+                    &d.body,
+                    TaskState::Rejected,
+                    Some(ReasonCode::Unavailable),
+                )
+                .await;
+                return true;
+            }
+            HostDeliveryOutcome::Delivered => {}
+        }
+
+        // Send quiet ride-along of sender's question to all other non-legacy bystanders.
+        let _ = self
+            .hub_fanout_members(FanoutSpec {
+                room_session: &updated_room.session,
+                room_title: &updated_room.title,
+                thread: &d.body.thread,
+                author: Some(sender_author),
+                author_label: sender_label,
+                to_participants: std::slice::from_ref(&me.participant),
+                to_sessions: std::slice::from_ref(&updated_room.session),
+                to_label: &host_label,
+                text: &d.sanitized_text,
+                refs: &req.refs,
+                intent: Intent::Ask,
+                delivery_class: DeliveryClass::QuietRideAlong,
+                auto: auto_flag,
+                in_reply_to,
+                recipients: &bystanders,
+                exclude_grant: Some(&sender_member.grant),
+                skip_legacy_recipients: false,
+            })
+            .await;
+
+        if streak.emit_notice {
+            self.emit_breaker_pause_notice(&updated_room.session).await;
+        }
+        true
+    }
+
+    async fn hub_handle_member_directed_request(
+        &self,
+        ctx: InboundRoomRequestCtx<'_>,
+        target_member: HostRoomMember,
+    ) -> bool {
+        let InboundRoomRequestCtx {
+            room_snapshot,
+            sender_member,
+            header,
+            delivery,
+            req,
+            sender_author,
+            sender_label,
+            auto_opt,
+            auto_flag,
+            in_reply_to,
+        } = ctx;
+        let d = delivery.get();
+        let me = self.me();
+
+        // Crash-replay idempotency (`T-12`): skip minting a second bridge for `(asker_grant, asker_task)`.
+        if self.state().room_relays.values().any(|b| {
+            !b.legacy_broadcast && b.asker_grant == header.grant && b.asker_task == d.body.task
+        }) {
+            return true;
+        }
+
+        if target_member.legacy && target_member.participant == me.participant {
+            self.send_status(
+                &header.from,
+                &header.grant,
+                &d.body,
+                TaskState::Rejected,
+                Some(ReasonCode::Unavailable),
+            )
+            .await;
+            return true;
+        }
+
+        // Pre-flight DLP BEFORE mutating auto_streak or creating bridges (`T-10`, `T-15`).
+        let preflight_body = EnvelopeBody {
+            thread: d.body.thread.clone(),
+            task: self.inner.ids.task(),
+            seq: 0,
+            hops: 0,
+            target: Some(target_member.session.clone()),
+            binding_generation: 0,
+            kind: BodyKind::Request(Request {
+                intent: Intent::Ask,
+                text: d.sanitized_text.clone(),
+                refs: req.refs.clone(),
+                turn_budget: None,
+                room: Some(RoomTag {
+                    session: room_snapshot.session.clone(),
+                    seq: 0,
+                    author: Some(sender_author.clone()),
+                    to: vec![target_member.participant.clone()],
+                    reply_expected: true,
+                    quiet: false,
+                    auto: auto_flag,
+                    in_reply_to: in_reply_to.clone(),
+                    to_sessions: vec![target_member.session.clone()],
+                    auto_paused_notice: false,
+                }),
+            }),
+        };
+        if let Err(code) = self.preflight_outbound_dlp(&preflight_body, false) {
+            self.send_status(
+                &header.from,
+                &header.grant,
+                &d.body,
+                TaskState::Rejected,
+                Some(code),
+            )
+            .await;
+            return true;
+        }
+
+        let (target_seq, streak, bystanders, updated_room) = {
+            let mut st = self.state();
+            let Some(hr) = st.host_rooms.get_mut(&room_snapshot.session) else {
+                return true;
+            };
+            hr.next_seq = hr.next_seq.saturating_add(1);
+            let t_seq = hr.next_seq_for_member(&target_member.grant);
+            hr.default_thread
+                .get_or_insert_with(|| d.body.thread.clone());
+            let adv = hr.advance_auto_streak(auto_opt, self.limits().room_auto_streak_max);
+            let others: Vec<HostRoomMember> = hr
+                .members
+                .values()
+                .filter(|m| m.grant != sender_member.grant && m.grant != target_member.grant)
+                .cloned()
+                .collect();
+            let hr_clone = hr.clone();
+            if adv.emit_notice {
+                st.group_breaker_trips = st.group_breaker_trips.saturating_add(1);
+            }
+            (t_seq, adv, others, hr_clone)
+        };
+        self.persist_rooms().await;
+
+        let hub_task = self.inner.ids.task();
+        let target_device = if target_member.local_pair {
+            me.clone()
+        } else {
+            target_member.device_addr()
+        };
+        let target_send_grant = target_member.send_grant().clone();
+        let wire_task = self
+            .maybe_bridge_local_room_task(
+                target_member.local_pair,
+                &hub_task,
+                &target_send_grant,
+                true,
+            )
+            .await;
+
+        let target_label = target_member.label();
+        let now = self.now();
+        let server_url = self.state().server_url.clone();
+        let bridge = RoomRelayBridge {
+            room_session: updated_room.session.clone(),
+            hub_task: hub_task.clone(),
+            asker_device: header.from.clone(),
+            asker_grant: header.grant.clone(),
+            asker_task: d.body.task.clone(),
+            asker_author: sender_author.clone(),
+            target_device: target_device.clone(),
+            target_grant: target_member.grant.clone(),
+            target_author: target_member.to_room_author(),
+            thread: d.body.thread.clone(),
+            question_text: String::new(), // Never persist peer plaintext; rollback-safe (`T-07`, `T-26`).
+            legacy_broadcast: false,
+            created_at: now,
+            target_send_grant: Some(target_send_grant.clone()),
+            owner_participant: Some(me.participant.clone()),
+            server_url,
+        };
+        {
+            let mut st = self.state();
+            st.room_relays.insert(hub_task.clone(), bridge);
+            st.tickets.insert(
+                hub_task.clone(),
+                Ticket {
+                    task: hub_task.clone(),
+                    thread: d.body.thread.clone(),
+                    direction: Direction::Outbound,
+                    peer: target_device.clone(),
+                    grant: target_send_grant.clone(),
+                    session: Some(target_member.session.clone()),
+                    endpoint: None,
+                    intent: Intent::Ask,
+                    state: TaskState::Submitted,
+                    reason: None,
+                    reply_text: None,
+                    provenance: None,
+                    reply_source: PeerOrigin::Peer,
+                    reply_from: None,
+                    origin_evidence: None,
+                    seq: 0,
+                    created_at: now,
+                    waiting: 0,
+                    content_waiters: 0,
+                    live_approved: false,
+                    room: RoomTicketMeta {
+                        reply_optional: false,
+                        room_session: Some(updated_room.session.clone()),
+                        room_host: Some(me.clone()),
+                        room_author_label: Some(target_label.clone()),
+                    },
+                },
+            );
+        }
+        // Strict persistence on bridge insert (`T-07`): roll back & reject cleanly if unpersistable.
+        if self.persist_room_relays_strict().await.is_err() {
+            {
+                let mut st = self.state();
+                st.room_relays.remove(&hub_task);
+                st.tickets.remove(&hub_task);
+            }
+            if target_member.local_pair {
+                self.remove_local_task_bridge(&wire_task).await;
+            }
+            self.send_status(
+                &header.from,
+                &header.grant,
+                &d.body,
+                TaskState::Rejected,
+                Some(ReasonCode::Unavailable),
+            )
+            .await;
+            return true;
+        }
+        let _ = self
+            .inner
+            .store
+            .task_set(&hub_task, TaskState::Submitted, None, None)
+            .await;
+
+        let (req_text, req_room) = if target_member.legacy {
+            (
+                format_legacy_group_prefix(
+                    &updated_room.title,
+                    sender_label,
+                    &target_label,
+                    &d.sanitized_text,
+                    self.limits().max_body_bytes as usize,
+                ),
+                None,
+            )
+        } else {
+            (
+                d.sanitized_text.clone(),
+                Some(RoomTag {
+                    session: updated_room.session.clone(),
+                    seq: target_seq,
+                    author: Some(sender_author.clone()),
+                    to: vec![target_member.participant.clone()],
+                    reply_expected: true,
+                    quiet: false,
+                    auto: auto_flag,
+                    in_reply_to: in_reply_to.clone(),
+                    to_sessions: vec![target_member.session.clone()],
+                    auto_paused_notice: false,
+                }),
+            )
+        };
+        let forward_body = EnvelopeBody {
+            thread: d.body.thread.clone(),
+            task: wire_task.clone(),
+            seq: 0,
+            hops: 0,
+            target: Some(target_member.session.clone()),
+            binding_generation: 0,
+            kind: BodyKind::Request(Request {
+                intent: Intent::Ask,
+                text: req_text,
+                refs: req.refs.clone(),
+                turn_budget: req.turn_budget,
+                room: req_room,
+            }),
+        };
+
+        let send_outcome = self
+            .send_body(&target_device, &target_send_grant, forward_body, false)
+            .await;
+        let fail_reason = match send_outcome {
+            Ok(SendOutcome::Sent { .. }) => {
+                // Deliver quiet ride-along of the question to host's endpoint and bystanders.
+                let roster = self.host_room_roster_members(&updated_room);
+                let participants = roster_participant_labels(&roster);
+                let local_tk = self.inner.ids.task();
+                let host_tag = RoomTag {
+                    session: updated_room.session.clone(),
+                    seq: updated_room.next_seq,
+                    author: Some(sender_author.clone()),
+                    to: vec![target_member.participant.clone()],
+                    reply_expected: false,
+                    quiet: true,
+                    auto: auto_flag,
+                    in_reply_to: in_reply_to.clone(),
+                    to_sessions: vec![target_member.session.clone()],
+                    auto_paused_notice: false,
+                };
+                let _ = self
+                    .deliver_room_entry_to_host_endpoint(HostDeliverySpec {
+                        room: &updated_room,
+                        header,
+                        delivery,
+                        local_task: local_tk,
+                        from_label: sender_label,
+                        to_label: &target_label,
+                        participants,
+                        room_tag: host_tag,
+                        delivery_class: DeliveryClass::QuietRideAlong,
+                    })
+                    .await;
+                let _ = self
+                    .hub_fanout_members(FanoutSpec {
+                        room_session: &updated_room.session,
+                        room_title: &updated_room.title,
+                        thread: &d.body.thread,
+                        author: Some(sender_author),
+                        author_label: sender_label,
+                        to_participants: std::slice::from_ref(&target_member.participant),
+                        to_sessions: std::slice::from_ref(&target_member.session),
+                        to_label: &target_label,
+                        text: &d.sanitized_text,
+                        refs: &req.refs,
+                        intent: Intent::Ask,
+                        delivery_class: DeliveryClass::QuietRideAlong,
+                        auto: auto_flag,
+                        in_reply_to,
+                        recipients: &bystanders,
+                        exclude_grant: Some(&sender_member.grant),
+                        skip_legacy_recipients: false,
+                    })
+                    .await;
+                if streak.emit_notice {
+                    self.emit_breaker_pause_notice(&updated_room.session).await;
+                }
+                return true;
+            }
+            Ok(SendOutcome::Held { .. }) => ReasonCode::HeldForOwner,
+            Ok(SendOutcome::Blocked(code)) => code,
+            Err(_) => ReasonCode::Unavailable,
+        };
+
+        // Mark `hub_task` terminal on every failed bridge send (`T-07`).
+        self.state().room_relays.remove(&hub_task);
+        self.persist_room_relays().await;
+        self.set_ticket_state(&hub_task, TaskState::Rejected, Some(fail_reason));
+        let _ = self
+            .inner
+            .store
+            .task_set(&hub_task, TaskState::Rejected, Some(fail_reason), None)
+            .await;
+        if target_member.local_pair {
+            self.remove_local_task_bridge(&wire_task).await;
+        }
+        let wire_asker_task = self
+            .bridge_receiver_to_asker(&d.body.task)
+            .unwrap_or_else(|| d.body.task.clone());
+        let mut status_body = d.body.clone();
+        status_body.task = wire_asker_task;
+        self.send_status(
+            &header.from,
+            &header.grant,
+            &status_body,
+            TaskState::Rejected,
+            Some(fail_reason),
+        )
+        .await;
+        true
+    }
+
+    /// Fans out a hub post to `recipients` over pairwise E2EE tunnels via `send_body`
+    /// (`T-07`, `T-10`, `T-15`, `T-19`, `T-20`, `T-26`):
+    /// - Isolates per-recipient failures (`NotAuthorized`, `Expired`, `Unavailable`, `RateLimited`, `Err`)
+    ///   so one revoked/offline member never aborts delivery to healthy members.
+    /// - Auto-prunes members whose send returns `NotAuthorized` or `Expired`.
+    /// - Stamps recipient-monotonic `seq` per member (`next_seq_by_member`).
+    /// - Returns truthful `FanoutReport` listing ONLY actually delivered/queued members.
+    pub(crate) async fn hub_fanout_members(
+        &self,
+        spec: FanoutSpec<'_>,
+    ) -> Result<FanoutReport, ReasonCode> {
+        let me = self.me();
+        let max_body_bytes = self.limits().max_body_bytes as usize;
+        let quiet = spec.delivery_class.quiet();
+        let mut report = FanoutReport::default();
+        let mut to_prune: Vec<GrantId> = Vec::new();
+        let mut seq_mutated = false;
+
+        for member in spec.recipients {
+            if spec.exclude_grant == Some(&member.grant) {
+                continue;
+            }
+            if member.legacy {
+                if spec.skip_legacy_recipients {
+                    continue;
+                }
+                // Never relay third-party traffic to a legacy same-account device.
+                if member.participant == me.participant {
+                    continue;
+                }
+                // Never send quiet/bystander copies to a legacy external member.
+                if quiet {
+                    continue;
+                }
+                let addressed = if !spec.to_sessions.is_empty() {
+                    spec.to_sessions.contains(&member.session)
+                } else {
+                    spec.to_participants.is_empty()
+                        || spec.to_participants.contains(&member.participant)
+                };
+                if !addressed {
+                    continue;
+                }
+                self.enforce_legacy_bridge_cap(&member.grant);
+                let hub_task = self.inner.ids.task();
+                let now = self.now();
+                let server_url = self.state().server_url.clone();
+                let bridge = RoomRelayBridge {
+                    room_session: spec.room_session.clone(),
+                    hub_task: hub_task.clone(),
+                    asker_device: me.clone(),
+                    asker_grant: member.grant.clone(),
+                    asker_task: hub_task.clone(),
+                    asker_author: spec
+                        .author
+                        .cloned()
+                        .unwrap_or_else(|| self.own_room_author(spec.room_title)),
+                    target_device: member.device_addr(),
+                    target_grant: member.grant.clone(),
+                    target_author: member.to_room_author(),
+                    thread: spec.thread.clone(),
+                    question_text: String::new(),
+                    legacy_broadcast: true,
+                    created_at: now,
+                    target_send_grant: Some(member.grant.clone()),
+                    owner_participant: Some(me.participant.clone()),
+                    server_url,
+                };
+                {
+                    let mut st = self.state();
+                    st.room_relays.insert(hub_task.clone(), bridge);
+                    st.tickets.insert(
+                        hub_task.clone(),
+                        Ticket {
+                            task: hub_task.clone(),
+                            thread: spec.thread.clone(),
+                            direction: Direction::Outbound,
+                            peer: member.device_addr(),
+                            grant: member.grant.clone(),
+                            session: Some(member.session.clone()),
+                            endpoint: None,
+                            intent: Intent::Ask,
+                            state: TaskState::Submitted,
+                            reason: None,
+                            reply_text: None,
+                            provenance: None,
+                            reply_source: PeerOrigin::Peer,
+                            reply_from: None,
+                            origin_evidence: None,
+                            seq: 0,
+                            created_at: now,
+                            waiting: 0,
+                            content_waiters: 0,
+                            live_approved: false,
+                            room: RoomTicketMeta {
+                                reply_optional: false,
+                                room_session: Some(spec.room_session.clone()),
+                                room_host: Some(me.clone()),
+                                room_author_label: None,
+                            },
+                        },
+                    );
+                }
+                if self.persist_room_relays_strict().await.is_err() {
+                    let mut st = self.state();
+                    st.room_relays.remove(&hub_task);
+                    st.tickets.remove(&hub_task);
+                    continue;
+                }
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(&hub_task, TaskState::Submitted, None, None)
+                    .await;
+                let body = EnvelopeBody {
+                    thread: spec.thread.clone(),
+                    task: hub_task.clone(),
+                    seq: 0,
+                    hops: 0,
+                    target: Some(member.session.clone()),
+                    binding_generation: 0,
+                    kind: BodyKind::Request(Request {
+                        intent: spec.intent,
+                        text: format_legacy_group_prefix(
+                            spec.room_title,
+                            spec.author_label,
+                            spec.to_label,
+                            spec.text,
+                            max_body_bytes,
+                        ),
+                        refs: spec.refs.to_vec(),
+                        turn_budget: None,
+                        room: None,
+                    }),
+                };
+                match self
+                    .send_body(&member.device_addr(), &member.grant, body, false)
+                    .await
+                {
+                    Ok(SendOutcome::Sent { .. }) => {
+                        report.delivered_labels.push(member.label());
+                        report.delivered_grants.push(member.grant.clone());
+                    }
+                    Ok(SendOutcome::Held { .. }) => {
+                        self.state().room_relays.remove(&hub_task);
+                        self.persist_room_relays().await;
+                        self.set_ticket_state(
+                            &hub_task,
+                            TaskState::Rejected,
+                            Some(ReasonCode::HeldForOwner),
+                        );
+                        let _ = self
+                            .inner
+                            .store
+                            .task_set(
+                                &hub_task,
+                                TaskState::Rejected,
+                                Some(ReasonCode::HeldForOwner),
+                                None,
+                            )
+                            .await;
+                        return Err(ReasonCode::HeldForOwner);
+                    }
+                    Ok(SendOutcome::Blocked(code)) => {
+                        self.state().room_relays.remove(&hub_task);
+                        self.persist_room_relays().await;
+                        self.set_ticket_state(&hub_task, TaskState::Rejected, Some(code));
+                        let _ = self
+                            .inner
+                            .store
+                            .task_set(&hub_task, TaskState::Rejected, Some(code), None)
+                            .await;
+                        if matches!(code, ReasonCode::NotAuthorized | ReasonCode::Expired) {
+                            to_prune.push(member.grant.clone());
+                        } else if matches!(code, ReasonCode::TooLarge | ReasonCode::PolicyDenied) {
+                            return Err(code);
+                        } else {
+                            tracing::warn!(target: "agentchat::room", ?code, member = %member.device, "legacy group fan-out blocked");
+                        }
+                    }
+                    Err(err) => {
+                        self.state().room_relays.remove(&hub_task);
+                        self.persist_room_relays().await;
+                        self.set_ticket_state(
+                            &hub_task,
+                            TaskState::Rejected,
+                            Some(ReasonCode::Unavailable),
+                        );
+                        let _ = self
+                            .inner
+                            .store
+                            .task_set(
+                                &hub_task,
+                                TaskState::Rejected,
+                                Some(ReasonCode::Unavailable),
+                                None,
+                            )
+                            .await;
+                        tracing::warn!(target: "agentchat::room", %err, member = %member.device, "legacy group fan-out send failed");
+                    }
+                }
+                continue;
+            }
+
+            let target_device = if member.local_pair {
+                me.clone()
+            } else {
+                member.device_addr()
+            };
+            let send_grant = member.send_grant();
+            let relay_task = self.inner.ids.task();
+            // Peek next per-member seq; only increment after `SendOutcome::Sent` (`T-20`).
+            let member_seq = self
+                .state()
+                .host_rooms
+                .get(spec.room_session)
+                .and_then(|hr| hr.next_seq_by_member.get(&member.grant).copied())
+                .unwrap_or(1);
+
+            let body = EnvelopeBody {
+                thread: spec.thread.clone(),
+                task: relay_task.clone(),
+                seq: 0,
+                hops: 0,
+                target: Some(member.session.clone()),
+                binding_generation: 0,
+                kind: BodyKind::Request(Request {
+                    intent: spec.intent,
+                    text: spec.text.to_string(),
+                    refs: spec.refs.to_vec(),
+                    turn_budget: None,
+                    room: Some(RoomTag {
+                        session: spec.room_session.clone(),
+                        seq: member_seq,
+                        author: spec.author.cloned(),
+                        to: spec.to_participants.to_vec(),
+                        reply_expected: false,
+                        quiet,
+                        auto: spec.auto,
+                        in_reply_to: spec.in_reply_to.clone(),
+                        to_sessions: spec.to_sessions.to_vec(),
+                        auto_paused_notice: false,
+                    }),
+                }),
+            };
+            match Box::pin(self.send_body(&target_device, send_grant, body, false)).await {
+                Ok(SendOutcome::Sent { .. }) => {
+                    {
+                        let mut st = self.state();
+                        if let Some(hr) = st.host_rooms.get_mut(spec.room_session) {
+                            let _ = hr.next_seq_for_member(&member.grant);
+                            seq_mutated = true;
+                            // Track modern reply-optional relay tasks in bounded LRU for guest
+                            // rollback self-healing (`T-19`).
+                            if !member.local_pair {
+                                hr.record_optional_relay_task(&member.grant, relay_task.clone());
+                                // Also insert a lightweight outbound ticket so G4 lets a rolled-back
+                                // v0.127 guest's stray `Reply(relay_task)` reach `hub_handle_room_reply`.
+                                st.tickets.insert(
+                                    relay_task.clone(),
+                                    Ticket {
+                                        task: relay_task,
+                                        thread: spec.thread.clone(),
+                                        direction: Direction::Outbound,
+                                        peer: target_device,
+                                        grant: send_grant.clone(),
+                                        session: Some(member.session.clone()),
+                                        endpoint: None,
+                                        intent: Intent::Ask,
+                                        state: TaskState::Submitted,
+                                        reason: None,
+                                        reply_text: None,
+                                        provenance: None,
+                                        reply_source: PeerOrigin::Peer,
+                                        reply_from: None,
+                                        origin_evidence: None,
+                                        seq: 0,
+                                        created_at: self.now(),
+                                        waiting: 0,
+                                        content_waiters: 0,
+                                        live_approved: false,
+                                        room: RoomTicketMeta {
+                                            reply_optional: true,
+                                            room_session: Some(spec.room_session.clone()),
+                                            room_host: Some(me.clone()),
+                                            room_author_label: None,
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    report.delivered_labels.push(member.label());
+                    report.delivered_grants.push(member.grant.clone());
+                }
+                Ok(SendOutcome::Held { .. }) => return Err(ReasonCode::HeldForOwner),
+                Ok(SendOutcome::Blocked(code)) => {
+                    if matches!(code, ReasonCode::NotAuthorized | ReasonCode::Expired) {
+                        to_prune.push(member.grant.clone());
+                    } else if matches!(code, ReasonCode::TooLarge | ReasonCode::PolicyDenied) {
+                        return Err(code);
+                    } else {
+                        tracing::warn!(target: "agentchat::room", ?code, member = %member.device, "group fan-out blocked for member; continuing");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(target: "agentchat::room", %err, member = %member.device, "group fan-out send failed; continuing");
+                }
+            }
+        }
+
+        if seq_mutated {
+            self.persist_rooms().await;
+        }
+        // Auto-prune members whose grants failed with NotAuthorized / Expired (`T-10`).
+        for g in to_prune {
+            report.pruned_grants.push(g.clone());
+            let _ = Box::pin(self.host_room_remove_member(&g)).await;
+        }
+        Ok(report)
+    }
+
+    pub(crate) async fn emit_breaker_pause_notice(&self, room_session: &SharedSessionId) {
+        let Some(room) = self.state().host_rooms.get(room_session).cloned() else {
+            return;
+        };
+        let roster = self.host_room_roster_members(&room);
+        let participants = roster_participant_labels(&roster);
+        self.emit_room_daemon_notice(
+            &room.endpoint,
+            &room.title,
+            guidance::GROUP_AUTO_PAUSED_NOTICE.to_string(),
+            participants.clone(),
+            Some(room.session.clone()),
+            Some(self.me()),
+        )
+        .await;
+        let thread = room
+            .default_thread
+            .clone()
+            .unwrap_or_else(|| self.inner.ids.thread());
+        let me = self.me();
+        for m in room.members.values() {
+            if m.legacy {
+                continue;
+            }
+            if m.local_pair {
+                if let Some(ep_b) = &m.local_endpoint {
+                    self.emit_room_daemon_notice(
+                        ep_b,
+                        &room.title,
+                        guidance::GROUP_AUTO_PAUSED_NOTICE.to_string(),
+                        participants.clone(),
+                        Some(room.session.clone()),
+                        Some(me.clone()),
+                    )
+                    .await;
+                }
+                continue;
+            }
+            let body = EnvelopeBody {
+                thread: thread.clone(),
+                task: self.inner.ids.task(),
+                seq: 0,
+                hops: 0,
+                target: Some(m.session.clone()),
+                binding_generation: 0,
+                kind: BodyKind::Request(Request {
+                    intent: Intent::Ask,
+                    text: guidance::GROUP_AUTO_PAUSED_NOTICE.to_string(),
+                    refs: Vec::new(),
+                    turn_budget: None,
+                    room: Some(RoomTag {
+                        session: room.session.clone(),
+                        seq: 0,
+                        author: None,
+                        to: Vec::new(),
+                        reply_expected: false,
+                        quiet: false,
+                        auto: true,
+                        in_reply_to: None,
+                        to_sessions: Vec::new(),
+                        auto_paused_notice: true, // `T-15`: intercepted pre-policy/pre-hold/pre-G9!
+                    }),
+                }),
+            };
+            let _ = self
+                .send_body(&m.device_addr(), &m.grant, body, false)
+                .await;
+        }
+    }
+
+    /// Delivers a group-chat entry to the host's own local endpoint (`T-02`, `T-04`, `T-12`, `T-20`, `T-26`):
+    /// - Enforces Invariant I3 & `RepoPolicy` on non-live modes (`SharedContextOnly`, `ReadOnlySideHelper`,
+    ///   `AskMeFirst`, repo-policy clamped): directed asks go solely to `dispatch_answer`/hold (zero live
+    ///   `InboxEntry`), optional posts are stored with `human_only = true` (`Inform`, hidden from MCP).
+    /// - Rebinds `delivery` onto `local_task` via Ring-0 `rebind_room_local_delivery` so `live_deliveries`,
+    ///   `build_doorbell`, `ring_next_live`, and busy-host bridged replies all agree on `local_task`.
+    /// - Returns 3-way `HostDeliveryOutcome { Delivered, Skipped, PersistFailed }`.
+    pub(crate) async fn deliver_room_entry_to_host_endpoint(
+        &self,
+        spec: HostDeliverySpec<'_>,
+    ) -> HostDeliveryOutcome {
+        let d = spec.delivery.get();
+        let Ok(session) = self.session_record(&spec.room.session).await else {
+            return HostDeliveryOutcome::Skipped;
+        };
+        if session.stopped {
+            return HostDeliveryOutcome::Skipped;
+        }
+
+        // Crash-replay host-inbox deduplication (`T-12`).
+        if self.state().inbox.iter().any(|e| {
+            e.room_session.as_ref() == Some(&spec.room.session)
+                && e.source_envelope_id.as_ref() == Some(&d.envelope_id)
+                && e.endpoint.as_ref() == Some(&session.endpoint)
+        }) {
+            return HostDeliveryOutcome::Delivered;
+        }
+
+        // Compute effective mode clamped by `RepoPolicy` and pause state (`T-04`).
+        let paused = self.state().paused;
+        let repo = self.repo_policy_fail_closed(&session);
+        let effective_mode = repo
+            .as_ref()
+            .and_then(|p| p.max_mode)
+            .map_or(session.mode, |cap| session.mode.min(cap));
+        let guard_enforced = self.guard_status(&session.endpoint) == GuardStatus::Enforced;
+        let is_live_mode = !paused
+            && effective_mode == AnsweringMode::LiveReadOnly
+            && guard_enforced
+            && match d.body.kind {
+                BodyKind::Request(_) => {
+                    matches!(
+                        d.route,
+                        Route::AutoLiveReadOnly | Route::AutoLiveAct | Route::LiveSession
+                    )
+                }
+                BodyKind::Reply(_) => true,
+                _ => false,
+            };
+
+        let reply_expected = spec.delivery_class.reply_expected();
+        let quiet = spec.delivery_class.quiet();
+        let reply_optional = !reply_expected;
+        let safe_room_title = SafeLabel::new(&spec.room.title).as_str().to_string();
+
+        // Rebind cleared delivery onto `local_task` (Law L6: minted inside `policy`, `T-04`).
+        let rebound_delivery =
+            rebind_room_local_delivery(spec.delivery, spec.local_task.clone(), spec.room_tag);
+
+        if !is_live_mode {
+            if reply_expected {
+                // Directed ask in non-live mode (`T-04`): NEVER push a live `InboxEntry`!
+                let ticket = Ticket {
+                    task: spec.local_task.clone(),
+                    thread: d.body.thread.clone(),
+                    direction: Direction::Inbound,
+                    peer: spec.header.from.clone(),
+                    grant: d.grant.clone(),
+                    session: Some(spec.room.session.clone()),
+                    endpoint: Some(session.endpoint.clone()),
+                    intent: Intent::Ask,
+                    state: TaskState::Working,
+                    reason: None,
+                    reply_text: None,
+                    provenance: None,
+                    reply_source: PeerOrigin::Peer,
+                    reply_from: None,
+                    origin_evidence: None,
+                    seq: d.body.seq,
+                    created_at: self.now(),
+                    waiting: 0,
+                    content_waiters: 0,
+                    live_approved: false,
+                    room: RoomTicketMeta {
+                        reply_optional: false,
+                        room_session: Some(spec.room.session.clone()),
+                        room_host: Some(self.me()),
+                        room_author_label: Some(spec.from_label.to_string()),
+                    },
+                };
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(&spec.local_task, TaskState::Working, None, None)
+                    .await;
+                self.state().tickets.insert(spec.local_task.clone(), ticket);
+
+                if paused {
+                    self.escalate_or_hold(
+                        None,
+                        &rebound_delivery,
+                        HoldReason::Paused,
+                        Vec::new(),
+                        None,
+                    )
+                    .await;
+                    return HostDeliveryOutcome::Delivered;
+                }
+                match effective_mode {
+                    AnsweringMode::SharedContextOnly | AnsweringMode::ReadOnlySideHelper => {
+                        let chips = tripwire::scan(&d.sanitized_text);
+                        if chips.is_empty() {
+                            self.dispatch_answer(rebound_delivery, None, effective_mode)
+                                .await;
+                        } else {
+                            self.escalate_or_hold(
+                                None,
+                                &rebound_delivery,
+                                HoldReason::SensitiveContent,
+                                chips,
+                                None,
+                            )
+                            .await;
+                        }
+                    }
+                    AnsweringMode::AskMeFirst => {
+                        self.escalate_or_hold(
+                            None,
+                            &rebound_delivery,
+                            HoldReason::AskMeFirstMode,
+                            Vec::new(),
+                            None,
+                        )
+                        .await;
+                    }
+                    AnsweringMode::LiveReadOnly => {
+                        self.escalate_or_hold(
+                            None,
+                            &rebound_delivery,
+                            HoldReason::LiveConfinementUnavailable,
+                            Vec::new(),
+                            None,
+                        )
+                        .await;
+                    }
+                }
+                self.bump();
+                return HostDeliveryOutcome::Delivered;
+            }
+
+            // Optional post in non-live mode (`T-04`): store as `human_only = true`, `Inform`,
+            // zero open ticket, zero live release to MCP/non-TTY, visible ONLY to interactive TTY!
+            self.state().inbox.push(InboxEntry {
+                endpoint: Some(session.endpoint.clone()),
+                item: InboxItem {
+                    ticket: spec.local_task.clone(),
+                    thread: d.body.thread.clone(),
+                    from_display: spec.from_label.to_string(),
+                    intent: Intent::Inform,
+                    framed_text: d.sanitized_text.clone(),
+                    received_at: self.now(),
+                    turns_remaining: None,
+                    source: PeerOrigin::Peer,
+                    from_device: None,
+                    item_kind: Some(InboxItemKind::Inform),
+                    room: Some(safe_room_title.clone()),
+                    to: Some(spec.to_label.to_string()),
+                    participants: spec.participants,
+                    reply_expected: Some(false),
+                },
+                is_note: false,
+                human_only: true,
+                lease: None,
+                nudged: false,
+                last_ring_floor: false,
+                peer: Some(spec.header.from.clone()),
+                live_capability: None,
+                session_closed_title: None,
+                origin_evidence: None,
+                peer_route_grant: Some(d.grant.clone()),
+                session: Some(spec.room.session.clone()),
+                seq: d.body.seq,
+                reply_optional: true,
+                quiet_ride_along: quiet,
+                room_session: Some(spec.room.session.clone()),
+                room_host: Some(self.me()),
+                source_envelope_id: Some(d.envelope_id.clone()),
+            });
+            if self.persist_inbox_strict().await.is_err() {
+                self.state()
+                    .inbox
+                    .retain(|e| e.item.ticket != spec.local_task);
+                return HostDeliveryOutcome::PersistFailed;
+            }
+            self.record_activity(
+                ActivityEventKind::RequestReceived,
+                format!("{} posted in {safe_room_title}", spec.from_label),
+                Some(effective_mode),
+                0,
+                Some(&spec.header.from),
+                Some(&spec.room.session),
+            );
+            self.bump();
+            return HostDeliveryOutcome::Delivered;
+        }
+
+        // Live mode (`T-02`: always `ReadOnly` for room turns!).
+        let live_cap = Some(self.turn_base_capability(Some(&session), true));
+        let ticket = Ticket {
+            task: spec.local_task.clone(),
+            thread: d.body.thread.clone(),
+            direction: Direction::Inbound,
+            peer: spec.header.from.clone(),
+            grant: d.grant.clone(),
+            session: Some(spec.room.session.clone()),
+            endpoint: Some(session.endpoint.clone()),
+            intent: Intent::Ask,
+            state: TaskState::Working,
+            reason: None,
+            reply_text: None,
+            provenance: None,
+            reply_source: PeerOrigin::Peer,
+            reply_from: None,
+            origin_evidence: None, // Fail-closed: NEVER above PeerOrigin::Peer in groups!
+            seq: d.body.seq,
+            created_at: self.now(),
+            waiting: 0,
+            content_waiters: 0,
+            live_approved: true,
+            room: RoomTicketMeta {
+                reply_optional,
+                room_session: Some(spec.room.session.clone()),
+                room_host: Some(self.me()),
+                room_author_label: Some(spec.from_label.to_string()),
+            },
+        };
+        let _ = self
+            .inner
+            .store
+            .task_set(&spec.local_task, TaskState::Working, None, None)
+            .await;
+        {
+            let mut st = self.state();
+            st.tickets.insert(spec.local_task.clone(), ticket.clone());
+            st.live_deliveries
+                .insert(spec.local_task.clone(), rebound_delivery.clone());
+            st.inbox.push(InboxEntry {
+                endpoint: Some(session.endpoint.clone()),
+                item: InboxItem {
+                    ticket: spec.local_task.clone(),
+                    thread: d.body.thread.clone(),
+                    from_display: spec.from_label.to_string(),
+                    intent: Intent::Ask,
+                    framed_text: d.sanitized_text.clone(),
+                    received_at: self.now(),
+                    turns_remaining: None,
+                    source: PeerOrigin::Peer,
+                    from_device: None,
+                    item_kind: Some(InboxItemKind::Request),
+                    room: Some(safe_room_title.clone()),
+                    to: Some(spec.to_label.to_string()),
+                    participants: spec.participants,
+                    reply_expected: Some(reply_expected),
+                },
+                is_note: false,
+                human_only: false,
+                lease: None,
+                nudged: false,
+                last_ring_floor: false,
+                peer: Some(spec.header.from.clone()),
+                live_capability: live_cap,
+                session_closed_title: None,
+                origin_evidence: None,
+                peer_route_grant: Some(d.grant.clone()),
+                session: Some(spec.room.session.clone()),
+                seq: d.body.seq,
+                reply_optional,
+                quiet_ride_along: quiet,
+                room_session: Some(spec.room.session.clone()),
+                room_host: Some(self.me()),
+                source_envelope_id: Some(d.envelope_id.clone()),
+            });
+        }
+        self.record_stored_inbound_ticket(&ticket).await;
+        if self.persist_inbox_strict().await.is_err() {
+            let mut st = self.state();
+            st.inbox.retain(|e| e.item.ticket != spec.local_task);
+            st.live_deliveries.remove(&spec.local_task);
+            return HostDeliveryOutcome::PersistFailed;
+        }
+        self.persist_live_deliveries().await;
+        self.record_activity(
+            ActivityEventKind::RequestReceived,
+            format!("{} posted in {safe_room_title}", spec.from_label),
+            Some(AnsweringMode::LiveReadOnly),
+            0,
+            Some(&spec.header.from),
+            Some(&spec.room.session),
+        );
+
+        if !quiet {
+            let incoming_route = PeerRouteKey::Room {
+                host: self.me(),
+                session: spec.room.session.clone(),
+            };
+            let busy = match self.confined_turn(&session.endpoint) {
+                None => false,
+                Some(turn) => {
+                    let turn_route = self.peer_route_key_for_turn(&turn);
+                    !(turn.phase == ConfinePhase::Cooling && turn_route == incoming_route)
+                }
+            };
+            if !busy {
+                if let Some(bell) =
+                    build_doorbell(&rebound_delivery, spec.from_label, &safe_room_title)
+                {
+                    let outcome = self
+                        .ring_with_ledger(&spec.local_task, &session.endpoint, bell)
+                        .await;
+                    if outcome == Ok(agentchat_connector_api::DeliveryOutcome::Queued) {
+                        let wake = self.endpoint_wake_path(Some(&session.endpoint)).await;
+                        if wake == agentchat_ipc_contract::WakePath::NextTurn {
+                            {
+                                let mut st = self.state();
+                                if let Some(entry) = st.inbox.iter_mut().rev().find(|e| {
+                                    e.endpoint.as_ref() == Some(&session.endpoint)
+                                        && e.item.ticket == spec.local_task
+                                }) {
+                                    entry.last_ring_floor = true;
+                                }
+                            }
+                            self.persist_inbox().await;
+                        }
+                    }
+                } else {
+                    let bell = build_daemon_notice_doorbell(
+                        self.inner.ids.envelope(),
+                        spec.from_label,
+                        &safe_room_title,
+                        spec.local_task,
+                        self.now(),
+                    );
+                    let _ = self
+                        .inner
+                        .endpoints
+                        .ring(&session.endpoint, bell, RingMode::IdleOrQueue)
+                        .await;
+                }
+            }
+        }
+        self.bump();
+        HostDeliveryOutcome::Delivered
+    }
+
+    /// Intercepts inbound `Status` envelopes on the hub for active `RoomRelayBridge`s (`T-07`, `T-08`).
+    /// Returns `Some(true)` if consumed by a bridge so `on_status` never pushes `endpoint: None` notices.
+    pub(crate) async fn hub_handle_room_status(
+        &self,
+        _header: &EnvelopeHeader,
+        delivery: &Cleared<InboundDelivery>,
+        status: StatusUpdate,
+    ) -> Option<bool> {
+        let d = delivery.get();
+        let hub_task = &d.body.task;
+        let bridge = self.state().room_relays.get(hub_task).cloned()?;
+        let is_terminal = matches!(
+            status.state,
+            TaskState::Completed
+                | TaskState::Rejected
+                | TaskState::Canceled
+                | TaskState::Failed
+                | TaskState::DeliveryUncertain
+        );
+
+        self.set_ticket_state(hub_task, status.state, status.reason);
+        let _ = self
+            .inner
+            .store
+            .task_set(hub_task, status.state, status.reason, None)
+            .await;
+
+        if is_terminal {
+            self.state().room_relays.remove(hub_task);
+            self.persist_room_relays().await;
+            if bridge.asker_device == self.me() {
+                self.remove_local_task_bridge(&bridge.asker_task).await;
+            }
+            if !bridge.legacy_broadcast {
+                self.forward_bridge_terminal_status(&bridge, status.state, status.reason)
+                    .await;
+                if status.state != TaskState::Completed {
+                    self.settle_bystander_bridge_failure(&bridge).await;
+                }
+            }
+        } else if !bridge.legacy_broadcast {
+            self.forward_bridge_status(&bridge, status.state, status.reason)
+                .await;
+        }
+        self.bump();
+        Some(true)
+    }
+
+    /// Forwards a status update for a `RoomRelayBridge` back to the asker (translating `asker_task`
+    /// via `bridge_receiver_to_asker` for local-pair askers, `T-07`).
+    pub(crate) async fn forward_bridge_status(
+        &self,
+        bridge: &RoomRelayBridge,
+        state: TaskState,
+        reason: Option<ReasonCode>,
+    ) {
+        let wire_asker_task = self
+            .bridge_receiver_to_asker(&bridge.asker_task)
+            .unwrap_or_else(|| bridge.asker_task.clone());
+        let req_stub = EnvelopeBody {
+            thread: bridge.thread.clone(),
+            task: wire_asker_task,
+            seq: 0,
+            hops: 0,
+            target: Some(bridge.room_session.clone()),
+            binding_generation: 0,
+            kind: BodyKind::Status(StatusUpdate { state, reason }),
+        };
+        self.send_status(
+            &bridge.asker_device,
+            &bridge.asker_grant,
+            &req_stub,
+            state,
+            reason,
+        )
+        .await;
+    }
+
+    pub(crate) async fn forward_bridge_terminal_status(
+        &self,
+        bridge: &RoomRelayBridge,
+        state: TaskState,
+        reason: Option<ReasonCode>,
+    ) {
+        self.forward_bridge_status(bridge, state, reason).await;
+        if bridge.asker_device == self.me() {
+            self.remove_local_task_bridge(&bridge.asker_task).await;
+        }
+    }
+
+    /// Called from `outbound.rs::fail_outbound_task` when a hub bridge's outbound envelope fails
+    /// or expires in the outbox (`T-07`).
+    pub(crate) async fn fail_room_relay_for_hub_task(
+        &self,
+        hub_task: &TaskId,
+        state: TaskState,
+        reason: ReasonCode,
+    ) {
+        let Some(bridge) = self.state().room_relays.remove(hub_task) else {
+            return;
+        };
+        self.persist_room_relays().await;
+        self.set_ticket_state(hub_task, state, Some(reason));
+        let _ = self
+            .inner
+            .store
+            .task_set(hub_task, state, Some(reason), None)
+            .await;
+        if !bridge.legacy_broadcast {
+            self.forward_bridge_terminal_status(&bridge, state, Some(reason))
+                .await;
+            self.settle_bystander_bridge_failure(&bridge).await;
+        }
+    }
+
+    pub(crate) async fn fail_room_relays_for_grant(&self, grant: &GrantId, reason: ReasonCode) {
+        let bridges: Vec<RoomRelayBridge> = {
+            let mut st = self.state();
+            let keys: Vec<TaskId> = st
+                .room_relays
+                .iter()
+                .filter(|(_, b)| {
+                    b.target_grant == *grant
+                        || b.asker_grant == *grant
+                        || b.target_send_grant.as_ref() == Some(grant)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| st.room_relays.remove(&k))
+                .collect()
+        };
+        if bridges.is_empty() {
+            return;
+        }
+        self.persist_room_relays().await;
+        for b in bridges {
+            self.set_ticket_state(&b.hub_task, TaskState::Rejected, Some(reason));
+            let _ = self
+                .inner
+                .store
+                .task_set(&b.hub_task, TaskState::Rejected, Some(reason), None)
+                .await;
+            if !b.legacy_broadcast
+                && (b.target_grant == *grant || b.target_send_grant.as_ref() == Some(grant))
+            {
+                self.forward_bridge_terminal_status(&b, TaskState::Rejected, Some(reason))
+                    .await;
+                self.settle_bystander_bridge_failure(&b).await;
+            }
+        }
+    }
+
+    pub(crate) async fn fail_room_relays_for_session(
+        &self,
+        session_id: &SharedSessionId,
+        reason: ReasonCode,
+    ) {
+        let bridges: Vec<RoomRelayBridge> = {
+            let mut st = self.state();
+            let keys: Vec<TaskId> = st
+                .room_relays
+                .iter()
+                .filter(|(_, b)| b.room_session == *session_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| st.room_relays.remove(&k))
+                .collect()
+        };
+        if bridges.is_empty() {
+            return;
+        }
+        self.persist_room_relays().await;
+        for b in bridges {
+            self.set_ticket_state(&b.hub_task, TaskState::Rejected, Some(reason));
+            let _ = self
+                .inner
+                .store
+                .task_set(&b.hub_task, TaskState::Rejected, Some(reason), None)
+                .await;
+        }
+    }
+
+    /// Releases bystanders' quiet ride-alongs with a brief static notice when a host-directed
+    /// hold is declined (`T-08`).
+    pub(crate) async fn settle_bystander_host_decline(
+        &self,
+        room_session: &SharedSessionId,
+        asker_grant: &GrantId,
+        asker_participant: &ParticipantId,
+        thread: &ThreadId,
+    ) {
+        self.hub_fanout_host_reply(
+            room_session,
+            asker_grant,
+            asker_participant,
+            thread,
+            guidance::GROUP_HOST_COULD_NOT_ANSWER_NOTICE,
+            &[],
+        )
+        .await;
+    }
+
+    /// Releases bystanders' quiet ride-alongs when a member-directed bridge terminates in failure (`T-07`, `T-08`).
+    async fn settle_bystander_bridge_failure(&self, bridge: &RoomRelayBridge) {
+        let Some(room) = self.state().host_rooms.get(&bridge.room_session).cloned() else {
+            return;
+        };
+        let bystanders: Vec<HostRoomMember> = room
+            .members
+            .values()
+            .filter(|m| m.grant != bridge.asker_grant && m.grant != bridge.target_grant)
+            .cloned()
+            .collect();
+        if bystanders.is_empty() {
+            return;
+        }
+        let target_label = format_member_label(
+            &bridge.target_author.handle,
+            &bridge.target_author.display_name,
+        );
+        let asker_label = format_member_label(
+            &bridge.asker_author.handle,
+            &bridge.asker_author.display_name,
+        );
+        let _ = self
+            .hub_fanout_members(FanoutSpec {
+                room_session: &room.session,
+                room_title: &room.title,
+                thread: &bridge.thread,
+                author: Some(&bridge.target_author),
+                author_label: &target_label,
+                to_participants: std::slice::from_ref(&bridge.asker_author.participant),
+                to_sessions: &[],
+                to_label: &asker_label,
+                text: guidance::GROUP_HOST_COULD_NOT_ANSWER_NOTICE,
+                refs: &[],
+                intent: Intent::Ask,
+                delivery_class: DeliveryClass::Optional,
+                auto: false,
+                in_reply_to: Some(bridge.asker_task.clone()),
+                recipients: &bystanders,
+                exclude_grant: None,
+                skip_legacy_recipients: true,
+            })
+            .await;
+    }
+
+    /// Intercepts inbound `Reply` envelopes on the hub (`T-07`, `T-11`, `T-15`, `T-19`):
+    /// 1. Completes a `RoomRelayBridge` (member-to-member directed reply OR legacy broadcast reply),
+    ///    deferring bridge removal until AFTER `send_body` succeeds (`T-07`).
+    /// 2. Detects a rolled-back `v0.127` guest replying to a recent `reply_optional` `relay_task`
+    ///    (`T-19`): auto-downgrades `member.legacy = true`, bumps `rev`, broadcasts `RoomState`,
+    ///    and fans out the reply as a legacy broadcast!
+    /// 3. Fans out a reply to a host-originated directed group ticket to all other bystanders.
+    pub(crate) async fn hub_handle_room_reply(
+        &self,
+        header: &EnvelopeHeader,
+        delivery: &Cleared<InboundDelivery>,
+    ) -> Option<bool> {
+        let d = delivery.get();
+        let BodyKind::Reply(reply) = &d.body.kind else {
+            return None;
+        };
+        let task = &d.body.task;
+
+        // 1. Check for an active `RoomRelayBridge` (read via `.get().cloned()` first, `T-07`!).
+        let bridge = self.state().room_relays.get(task).cloned();
+        let Some(bridge) = bridge else {
+            // 2. Check if a guest rolled back to v0.127 and replied to a recent `reply_optional`
+            //    `relay_task` (`T-19`)!
+            if let Some((room_snapshot, downgraded_member)) =
+                self.detect_and_downgrade_rolled_back_guest(&d.grant, task)
+            {
+                self.persist_rooms().await;
+                self.set_ticket_state(task, TaskState::Completed, None);
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(task, TaskState::Completed, None, None)
+                    .await;
+                let roster = self.host_room_roster_members(&room_snapshot);
+                self.broadcast_room_state(&room_snapshot, &roster, None)
+                    .await;
+                let speaker_author = downgraded_member.to_room_author();
+                self.fanout_legacy_broadcast_reply(LegacyBroadcastReplyCtx {
+                    room_snapshot: &room_snapshot,
+                    speaker_grant: &downgraded_member.grant,
+                    speaker_author: &speaker_author,
+                    thread: &d.body.thread,
+                    header,
+                    delivery,
+                    reply,
+                })
+                .await;
+                return Some(true);
+            }
+
+            // 3. Not a bridge and not a rolled-back guest — let `on_reply` persist inbox & complete
+            //    the host's own ticket FIRST, then fan out to bystanders (`T-12`).
+            return None;
+        };
+
+        let Some(room_snapshot) = self.state().host_rooms.get(&bridge.room_session).cloned() else {
+            self.state().room_relays.remove(task);
+            self.persist_room_relays().await;
+            return Some(true);
+        };
+
+        if bridge.legacy_broadcast {
+            self.state().room_relays.remove(task);
+            self.persist_room_relays().await;
+            self.set_ticket_state(task, TaskState::Completed, None);
+            let _ = self
+                .inner
+                .store
+                .task_set(task, TaskState::Completed, None, None)
+                .await;
+            self.fanout_legacy_broadcast_reply(LegacyBroadcastReplyCtx {
+                room_snapshot: &room_snapshot,
+                speaker_grant: &bridge.target_grant,
+                speaker_author: &bridge.target_author,
+                thread: &bridge.thread,
+                header,
+                delivery,
+                reply,
+            })
+            .await;
+            return Some(true);
+        }
+
+        // Member-directed bridge: return `Reply(T_X, author = Some(target))` to `asker` (through
+        // `send_body` -> `evaluate_outbound` DLP!). Keep bridge open on transient `Err(_)` (`T-07`).
+        let wire_asker_task = self
+            .bridge_receiver_to_asker(&bridge.asker_task)
+            .unwrap_or_else(|| bridge.asker_task.clone());
+        let bridged_reply = EnvelopeBody {
+            thread: bridge.thread.clone(),
+            task: wire_asker_task,
+            seq: d.body.seq.saturating_add(1),
+            hops: 0,
+            target: Some(bridge.room_session.clone()),
+            binding_generation: 0,
+            kind: BodyKind::Reply(Reply {
+                text: d.sanitized_text.clone(),
+                refs: reply.refs.clone(),
+                provenance: reply.provenance.clone(),
+                author: Some(bridge.target_author.clone()),
+            }),
+        };
+        match self
+            .send_body(
+                &bridge.asker_device,
+                &bridge.asker_grant,
+                bridged_reply,
+                false,
+            )
+            .await
+        {
+            Ok(SendOutcome::Sent { .. }) => {
+                // Remove bridge and complete `hub_task` ONLY AFTER `send_body` succeeds (`T-07`).
+                self.state().room_relays.remove(task);
+                self.persist_room_relays().await;
+                self.set_ticket_state(task, TaskState::Completed, None);
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(task, TaskState::Completed, None, None)
+                    .await;
+                if bridge.asker_device == self.me() {
+                    self.remove_local_task_bridge(&bridge.asker_task).await;
+                }
+            }
+            Ok(SendOutcome::Held { .. }) => {
+                self.state().room_relays.remove(task);
+                self.persist_room_relays().await;
+                self.set_ticket_state(task, TaskState::Rejected, Some(ReasonCode::HeldForOwner));
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(
+                        task,
+                        TaskState::Rejected,
+                        Some(ReasonCode::HeldForOwner),
+                        None,
+                    )
+                    .await;
+                self.forward_bridge_terminal_status(
+                    &bridge,
+                    TaskState::Rejected,
+                    Some(ReasonCode::HeldForOwner),
+                )
+                .await;
+                self.settle_bystander_bridge_failure(&bridge).await;
+                return Some(true);
+            }
+            Ok(SendOutcome::Blocked(code)) => {
+                self.state().room_relays.remove(task);
+                self.persist_room_relays().await;
+                self.set_ticket_state(task, TaskState::Rejected, Some(code));
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(task, TaskState::Rejected, Some(code), None)
+                    .await;
+                self.forward_bridge_terminal_status(&bridge, TaskState::Rejected, Some(code))
+                    .await;
+                self.settle_bystander_bridge_failure(&bridge).await;
+                return Some(true);
+            }
+            Err(_) => {
+                // Keep bridge open and return `Some(false)` (`InboundOutcome::Retry`, `T-07`)!
+                return Some(false);
+            }
+        }
+
+        // Wake host + all other bystanders ONCE with the answer (paired with the prior quiet
+        // ride-along question in chronological order).
+        let (bystanders, updated_room) = {
+            let mut st = self.state();
+            let Some(hr) = st.host_rooms.get_mut(&bridge.room_session) else {
+                return Some(true);
+            };
+            hr.next_seq = hr.next_seq.saturating_add(1);
+            let others: Vec<HostRoomMember> = hr
+                .members
+                .values()
+                .filter(|m| m.grant != bridge.asker_grant && m.grant != bridge.target_grant)
+                .cloned()
+                .collect();
+            (others, hr.clone())
+        };
+        self.persist_rooms().await;
+
+        let target_label = format_member_label(
+            &bridge.target_author.handle,
+            &bridge.target_author.display_name,
+        );
+        let asker_label = format_member_label(
+            &bridge.asker_author.handle,
+            &bridge.asker_author.display_name,
+        );
+        let roster = self.host_room_roster_members(&updated_room);
+        let participants = roster_participant_labels(&roster);
+        let local_tk = self.inner.ids.task();
+        let host_tag = RoomTag {
+            session: updated_room.session.clone(),
+            seq: updated_room.next_seq,
+            author: Some(bridge.target_author.clone()),
+            to: vec![bridge.asker_author.participant.clone()],
+            reply_expected: false,
+            quiet: false,
+            auto: false,
+            in_reply_to: Some(bridge.asker_task.clone()),
+            to_sessions: Vec::new(),
+            auto_paused_notice: false,
+        };
+        let _ = self
+            .deliver_room_entry_to_host_endpoint(HostDeliverySpec {
+                room: &updated_room,
+                header,
+                delivery,
+                local_task: local_tk,
+                from_label: &target_label,
+                to_label: &asker_label,
+                participants,
+                room_tag: host_tag,
+                delivery_class: DeliveryClass::Optional,
+            })
+            .await;
+
+        let _ = self
+            .hub_fanout_members(FanoutSpec {
+                room_session: &updated_room.session,
+                room_title: &updated_room.title,
+                thread: &bridge.thread,
+                author: Some(&bridge.target_author),
+                author_label: &target_label,
+                to_participants: std::slice::from_ref(&bridge.asker_author.participant),
+                to_sessions: &[],
+                to_label: &asker_label,
+                text: &d.sanitized_text,
+                refs: &reply.refs,
+                intent: Intent::Ask,
+                delivery_class: DeliveryClass::Optional,
+                auto: false,
+                in_reply_to: Some(bridge.asker_task),
+                recipients: &bystanders,
+                exclude_grant: None,
+                skip_legacy_recipients: false,
+            })
+            .await;
+
+        Some(true)
+    }
+
+    fn detect_and_downgrade_rolled_back_guest(
+        &self,
+        grant: &GrantId,
+        task: &TaskId,
+    ) -> Option<(super::model::HostRoom, HostRoomMember)> {
+        let mut st = self.state();
+        for hr in st.host_rooms.values_mut() {
+            if !hr.active {
+                continue;
+            }
+            if hr.take_optional_relay_task(grant, task)
+                && let Some(member) = hr.members.get_mut(grant)
+            {
+                member.legacy = true;
+                let member_clone = member.clone();
+                hr.rev = hr.rev.saturating_add(1);
+                return Some((hr.clone(), member_clone));
+            }
+        }
+        None
+    }
+
+    async fn fanout_legacy_broadcast_reply(&self, ctx: LegacyBroadcastReplyCtx<'_>) {
+        let LegacyBroadcastReplyCtx {
+            room_snapshot,
+            speaker_grant,
+            speaker_author,
+            thread,
+            header,
+            delivery,
+            reply,
+        } = ctx;
+        let d = delivery.get();
+        let target_label =
+            format_member_label(&speaker_author.handle, &speaker_author.display_name);
+
+        // Pre-flight DLP BEFORE advancing auto_streak (`T-10`, `T-15`).
+        let preflight_body = EnvelopeBody {
+            thread: thread.clone(),
+            task: self.inner.ids.task(),
+            seq: 0,
+            hops: 0,
+            target: Some(room_snapshot.session.clone()),
+            binding_generation: 0,
+            kind: BodyKind::Request(Request {
+                intent: Intent::Ask,
+                text: d.sanitized_text.clone(),
+                refs: reply.refs.clone(),
+                turn_budget: None,
+                room: Some(RoomTag {
+                    session: room_snapshot.session.clone(),
+                    seq: 0,
+                    author: Some(speaker_author.clone()),
+                    to: Vec::new(),
+                    reply_expected: false,
+                    quiet: false,
+                    auto: true,
+                    in_reply_to: None,
+                    to_sessions: Vec::new(),
+                    auto_paused_notice: false,
+                }),
+            }),
+        };
+        if self.preflight_outbound_dlp(&preflight_body, false).is_err() {
+            return;
+        }
+
+        let (streak, others, updated_room) = {
+            let mut st = self.state();
+            let Some(hr) = st.host_rooms.get_mut(&room_snapshot.session) else {
+                return;
+            };
+            hr.next_seq = hr.next_seq.saturating_add(1);
+            // Legacy broadcast replies advance auto-streak with `Some(true)` (`T-15`).
+            let adv = hr.advance_auto_streak(Some(true), self.limits().room_auto_streak_max);
+            let others: Vec<HostRoomMember> = hr
+                .members
+                .values()
+                .filter(|m| &m.grant != speaker_grant)
+                .cloned()
+                .collect();
+            let hr_clone = hr.clone();
+            if adv.emit_notice {
+                st.group_breaker_trips = st.group_breaker_trips.saturating_add(1);
+            }
+            (adv, others, hr_clone)
+        };
+        self.persist_rooms().await;
+
+        let roster = self.host_room_roster_members(&updated_room);
+        let participants = roster_participant_labels(&roster);
+        let delivery_class = if streak.tripped {
+            DeliveryClass::QuietRideAlong
+        } else {
+            DeliveryClass::Optional
+        };
+
+        // `T-15`: `skip_legacy_recipients: true` so two legacy guests never ping-pong!
+        if self
+            .hub_fanout_members(FanoutSpec {
+                room_session: &updated_room.session,
+                room_title: &updated_room.title,
+                thread,
+                author: Some(speaker_author),
+                author_label: &target_label,
+                to_participants: &[],
+                to_sessions: &[],
+                to_label: "everyone",
+                text: &d.sanitized_text,
+                refs: &reply.refs,
+                intent: Intent::Ask,
+                delivery_class,
+                auto: true,
+                in_reply_to: None,
+                recipients: &others,
+                exclude_grant: Some(speaker_grant),
+                skip_legacy_recipients: true,
+            })
+            .await
+            .is_ok()
+        {
+            let local_tk = self.inner.ids.task();
+            let host_tag = RoomTag {
+                session: updated_room.session.clone(),
+                seq: updated_room.next_seq,
+                author: Some(speaker_author.clone()),
+                to: Vec::new(),
+                reply_expected: false,
+                quiet: delivery_class.quiet(),
+                auto: true,
+                in_reply_to: None,
+                to_sessions: Vec::new(),
+                auto_paused_notice: false,
+            };
+            let _ = self
+                .deliver_room_entry_to_host_endpoint(HostDeliverySpec {
+                    room: &updated_room,
+                    header,
+                    delivery,
+                    local_task: local_tk,
+                    from_label: &target_label,
+                    to_label: "everyone",
+                    participants,
+                    room_tag: host_tag,
+                    delivery_class,
+                })
+                .await;
+            if streak.emit_notice {
+                self.emit_breaker_pause_notice(&updated_room.session).await;
+            }
+        }
+    }
+
+    pub(crate) async fn fanout_reply_to_host_bystanders(
+        &self,
+        room_session: &SharedSessionId,
+        replier_grant: &GrantId,
+        thread: &ThreadId,
+        reply_text: &str,
+        refs: &[ContentRef],
+    ) {
+        let (room_title, replier_author, replier_label, bystanders) = {
+            let mut st = self.state();
+            let Some(hr) = st.host_rooms.get_mut(room_session) else {
+                return;
+            };
+            // `T-11`: Strict grant/outbound_grant match ONLY (no `(participant, device)` fallback!).
+            let member = hr.members.values().find(|m| {
+                &m.grant == replier_grant || m.outbound_grant.as_ref() == Some(replier_grant)
+            });
+            let Some(member) = member.cloned() else {
+                return;
+            };
+            hr.next_seq = hr.next_seq.saturating_add(1);
+            let others: Vec<HostRoomMember> = hr
+                .members
+                .values()
+                .filter(|m| m.grant != member.grant)
+                .cloned()
+                .collect();
+            (
+                hr.title.clone(),
+                member.to_room_author(),
+                member.label(),
+                others,
+            )
+        };
+        if bystanders.is_empty() {
+            return;
+        }
+        self.persist_rooms().await;
+        let host_author = self.own_room_author(&room_title);
+        let host_label = format_member_label(&host_author.handle, &host_author.display_name);
+        let me_pid = self.me().participant;
+        let _ = self
+            .hub_fanout_members(FanoutSpec {
+                room_session,
+                room_title: &room_title,
+                thread,
+                author: Some(&replier_author),
+                author_label: &replier_label,
+                to_participants: std::slice::from_ref(&me_pid),
+                to_sessions: std::slice::from_ref(room_session),
+                to_label: &host_label,
+                text: reply_text,
+                refs,
+                intent: Intent::Ask,
+                delivery_class: DeliveryClass::Optional,
+                auto: false,
+                in_reply_to: None,
+                recipients: &bystanders,
+                exclude_grant: None,
+                skip_legacy_recipients: false,
+            })
+            .await;
+    }
+
+    /// Called after the host answers a host-directed group ticket (`Engine::reply`,
+    /// `answer::send_auto_reply`, or `holds::send_edited_reply`): fans out the host's answer
+    /// (`author = None`, `to = [asker]`, `reply_expected = false`, `quiet = false`) to all other
+    /// members so bystanders wake ONCE with question + answer together.
+    pub(crate) async fn hub_fanout_host_reply(
+        &self,
+        room_session: &SharedSessionId,
+        asker_grant: &GrantId,
+        asker_participant: &ParticipantId,
+        thread: &ThreadId,
+        reply_text: &str,
+        refs: &[ContentRef],
+    ) {
+        let (room_title, asker_label, asker_session, bystanders) = {
+            let mut st = self.state();
+            let Some(hr) = st.host_rooms.get_mut(room_session) else {
+                return;
+            };
+            if !hr.active {
+                return;
+            }
+            let asker_member = hr.members.get(asker_grant).or_else(|| {
+                hr.members
+                    .values()
+                    .find(|m| m.outbound_grant.as_ref() == Some(asker_grant))
+            });
+            let asker_label = asker_member
+                .map(HostRoomMember::label)
+                .unwrap_or_else(|| "a teammate".to_string());
+            let asker_session = asker_member.map(|m| m.session.clone());
+            let exclude_member_grant = asker_member
+                .map(|m| m.grant.clone())
+                .unwrap_or_else(|| asker_grant.clone());
+            hr.next_seq = hr.next_seq.saturating_add(1);
+            let others: Vec<HostRoomMember> = hr
+                .members
+                .values()
+                .filter(|m| m.grant != exclude_member_grant)
+                .cloned()
+                .collect();
+            (hr.title.clone(), asker_label, asker_session, others)
+        };
+        if bystanders.is_empty() {
+            return;
+        }
+        self.persist_rooms().await;
+        let host_author = self.own_room_author(&room_title);
+        let host_label = format_member_label(&host_author.handle, &host_author.display_name);
+        let to_sessions: Vec<SharedSessionId> = asker_session.into_iter().collect();
+        let _ = self
+            .hub_fanout_members(FanoutSpec {
+                room_session,
+                room_title: &room_title,
+                thread,
+                author: None,
+                author_label: &host_label,
+                to_participants: std::slice::from_ref(asker_participant),
+                to_sessions: &to_sessions,
+                to_label: &asker_label,
+                text: reply_text,
+                refs,
+                intent: Intent::Ask,
+                delivery_class: DeliveryClass::Optional,
+                auto: false,
+                in_reply_to: None,
+                recipients: &bystanders,
+                exclude_grant: Some(asker_grant),
+                skip_legacy_recipients: false,
+            })
+            .await;
+    }
+}

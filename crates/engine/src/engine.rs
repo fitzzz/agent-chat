@@ -288,15 +288,8 @@ pub struct Ticket {
     pub content_waiters: u32,
     /// Owner explicitly approved a live-session turn for this ticket.
     pub live_approved: bool,
-    /// `true` iff this inbound group-chat ticket is reply-optional (starts in `Cooling`, never
-    /// nudges on Stop, never escalates `NoAnswer`; ICR GROUP-CHAT-001).
-    pub reply_optional: bool,
-    /// Canonical host `SharedSessionId` when this ticket belongs to a group chat.
-    pub room_session: Option<SharedSessionId>,
-    /// Host device address when this ticket belongs to a group chat.
-    pub room_host: Option<DeviceAddr>,
-    /// Daemon-attested author label (`@handle (Name)`) for group-chat tickets.
-    pub room_author_label: Option<String>,
+    /// Group-chat metadata (`T-12`, `T-26`).
+    pub room: crate::room::RoomTicketMeta,
 }
 
 impl Ticket {
@@ -338,6 +331,11 @@ pub struct InboxEntry {
     pub endpoint: Option<EndpointId>,
     pub item: InboxItem,
     pub is_note: bool,
+    /// `true` for optional group posts stored under non-live modes (`SharedContextOnly` /
+    /// `ReadOnlySideHelper`): visible ONLY to interactive human TTY peeks, NEVER returned to
+    /// `McpShim` or non-TTY CLI even with `include_notes: true` (`T-04`, Invariant I3).
+    #[serde(default)]
+    pub human_only: bool,
     #[serde(skip)]
     pub lease: Option<(DeliveryId, ConnId)>,
     #[serde(default)]
@@ -379,6 +377,9 @@ pub struct InboxEntry {
     /// Host device address when this entry belongs to a group chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_host: Option<DeviceAddr>,
+    /// Source wire `EnvelopeId` for crash-replay host-inbox deduplication (`T-12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_envelope_id: Option<EnvelopeId>,
 }
 
 /// Live connected `agentchat-mcp` process tracked for kernel-attested staleness reporting
@@ -449,6 +450,8 @@ pub struct PendingRedeem {
     pub expires_at: Timestamp,
     /// Calling local agent endpoint when opened via `mcp.connect` (`None` for CLI `share.open`).
     pub local_endpoint: Option<EndpointId>,
+    /// `true` iff the decrypted `ShareDescriptor` declared this link group-capable (`T-01`).
+    pub group: bool,
 }
 
 impl fmt::Debug for PendingRedeem {
@@ -491,14 +494,8 @@ pub struct StoredInboundTicket {
     pub live_approved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_evidence: Option<OriginEvidence>,
-    #[serde(default)]
-    pub reply_optional: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub room_session: Option<SharedSessionId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub room_host: Option<DeviceAddr>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub room_author_label: Option<String>,
+    #[serde(flatten, default)]
+    pub room: crate::room::RoomTicketMeta,
 }
 
 /// Durable outbound ticket metadata persisted across daemon restarts so asynchronous replies
@@ -512,6 +509,8 @@ pub struct StoredOutboundTicket {
     pub endpoint: Option<EndpointId>,
     pub intent: Intent,
     pub created_at: Timestamp,
+    #[serde(flatten, default)]
+    pub room: crate::room::RoomTicketMeta,
 }
 
 /// Web-originated widening request awaiting a local human click (Law L8).
@@ -666,6 +665,30 @@ pub struct State {
     pub group_seq_gaps: u64,
     /// Cumulative hub auto-streak breaker trips during this boot.
     pub group_breaker_trips: u64,
+    /// Cached own directory identity off the group message hot path (`T-25`).
+    pub own_handle_cache: Option<String>,
+    pub own_display_name_cache: Option<String>,
+    pub own_device_name_cache: Option<String>,
+    /// Owner-side redeemed `(GrantId -> ShareId)` binding (`T-01`).
+    pub grant_shares: BTreeMap<GrantId, ShareId>,
+    /// Grantee-side `(GrantId -> ShareDescriptor.group)` eligibility map (`T-01`).
+    pub grant_group_eligible: BTreeMap<GrantId, bool>,
+    /// Grants known to be paired on the server control plane (`T-05`).
+    pub server_paired_grants: BTreeSet<GrantId>,
+    /// Durable retry queue for server `DELETE /api/v1/grants/{grant}` calls (`T-05`).
+    pub pending_server_grant_revokes: BTreeSet<GrantId>,
+    /// Durable retry queue for server `POST /api/v1/grants/{grant}/connect` calls (`T-18`).
+    pub pending_server_connects: BTreeMap<GrantId, agentchat_server_contract::ConnectGrantRequest>,
+    /// Per-endpoint connect cancel generations checked before mirror creation (`T-18`).
+    pub endpoint_connect_cancel_gen: BTreeMap<EndpointId, u64>,
+    /// Grants currently inside `connect_share`'s initial `RoomState` wait window (`T-18`).
+    pub pending_room_state_connects: BTreeSet<GrantId>,
+    /// Bounded non-default room thread -> `(host, host_session)` mapping (`T-13`).
+    pub room_threads: BTreeMap<ThreadId, (DeviceAddr, SharedSessionId)>,
+    pub room_threads_order: VecDeque<ThreadId>,
+    /// Per-speaker directed room auto-turn counters for G9 (`T-09`).
+    pub room_directed_auto_turns: BTreeMap<(GrantId, ThreadId, ParticipantId), u32>,
+    pub room_directed_auto_turns_order: VecDeque<(GrantId, ThreadId, ParticipantId)>,
 }
 
 /// Shared engine internals (all ports are injected; zero concrete adapters, Law L4).
@@ -1214,6 +1237,7 @@ impl Engine {
                 reply_expected: None,
             },
             is_note: false,
+            human_only: false,
             lease: None,
             nudged: false,
             last_ring_floor: false,
@@ -1228,6 +1252,7 @@ impl Engine {
             quiet_ride_along: false,
             room_session: None,
             room_host: None,
+            source_envelope_id: None,
         };
         self.state().inbox.push(entry);
         self.persist_inbox().await;
@@ -1605,6 +1630,50 @@ impl Engine {
                     let list = peers.entry(session.clone()).or_default();
                     if !list.contains(&label) {
                         list.push(label);
+                    }
+                }
+            }
+        }
+        // `T-22`: Populate `connected_peers` from `GuestRoom.members` on guest group sessions so
+        // `who`/tray show every connected group member instead of only the host!
+        {
+            let me = self.me();
+            let st = self.state();
+            for s in &shared {
+                if s.stopped || !s.is_grantee {
+                    continue;
+                }
+                let Some(grant_ids) = grants.get(&s.id) else {
+                    continue;
+                };
+                for g_id in grant_ids {
+                    let Some(gr) = Self::guest_room_key_for_grant(&st, g_id)
+                        .and_then(|k| st.guest_rooms.get(&k))
+                    else {
+                        continue;
+                    };
+                    let list = peers.entry(s.id.clone()).or_default();
+                    for m in &gr.members {
+                        if m.session.as_ref() == Some(&s.id)
+                            || (m.participant == me.participant
+                                && m.device == me.device
+                                && m.session.is_none()
+                                && !m.host)
+                        {
+                            continue;
+                        }
+                        let base = crate::room::format_member_label(&m.handle, &m.display_name);
+                        let label = if !m.device_name.is_empty() {
+                            format!(
+                                "{base} · {}",
+                                sanitize_label(&m.device_name, MAX_LABEL_CHARS, "")
+                            )
+                        } else {
+                            base
+                        };
+                        if !list.contains(&label) {
+                            list.push(label);
+                        }
                     }
                 }
             }
@@ -2234,10 +2303,7 @@ impl Engine {
                 waiting: 0,
                 content_waiters: 0,
                 live_approved: false,
-                reply_optional: false,
-                room_session: None,
-                room_host: None,
-                room_author_label: None,
+                room: rec.room,
             });
         }
         if pruned {
@@ -2276,10 +2342,7 @@ impl Engine {
                 created_at: ticket.created_at,
                 live_approved: ticket.live_approved,
                 origin_evidence: ticket.origin_evidence.clone(),
-                reply_optional: ticket.reply_optional,
-                room_session: ticket.room_session.clone(),
-                room_host: ticket.room_host.clone(),
-                room_author_label: ticket.room_author_label.clone(),
+                room: ticket.room.clone(),
             },
         );
         self.persist_inbound_tickets().await;
@@ -2360,10 +2423,7 @@ impl Engine {
                 waiting: 0,
                 content_waiters: 0,
                 live_approved: rec.live_approved,
-                reply_optional: rec.reply_optional,
-                room_session: rec.room_session,
-                room_host: rec.room_host,
-                room_author_label: rec.room_author_label,
+                room: rec.room,
             });
         }
         if pruned {
@@ -2468,6 +2528,32 @@ impl Engine {
         for tk in st.room_relays.keys() {
             pinned.insert(tk.clone());
         }
+        // `T-03`: Expire orphaned open inbound `reply_optional` tickets older than `max_ttl_s`
+        // with no remaining inbox entry and clean up their `StoredInboundTicket` rows.
+        let optional_ttl_cutoff = now.saturating_sub_secs(u64::from(self.limits().max_ttl_s));
+        let inbox_tickets: BTreeSet<TaskId> =
+            st.inbox.iter().map(|e| e.item.ticket.clone()).collect();
+        let orphaned_optional: Vec<TaskId> = st
+            .tickets
+            .iter()
+            .filter(|(tk, t)| {
+                t.direction == Direction::Inbound
+                    && t.room.reply_optional
+                    && t.is_open()
+                    && t.created_at < optional_ttl_cutoff
+                    && !inbox_tickets.contains(*tk)
+                    && !pinned.contains(*tk)
+            })
+            .map(|(tk, _)| tk.clone())
+            .collect();
+        for tk in &orphaned_optional {
+            if let Some(t) = st.tickets.get_mut(tk) {
+                t.state = TaskState::Completed;
+                t.reason = None;
+            }
+            st.inbound_tickets.remove(tk);
+            st.live_deliveries.remove(tk);
+        }
         // First drop old terminal tickets past the retention threshold.
         st.tickets.retain(|tk, t| {
             t.is_open() || t.waiting > 0 || pinned.contains(tk) || t.created_at >= cutoff
@@ -2559,10 +2645,12 @@ impl Engine {
                         waiting: 0,
                         content_waiters: 0,
                         live_approved: false,
-                        reply_optional: false,
-                        room_session: entry.room_session.clone(),
-                        room_host: entry.room_host.clone(),
-                        room_author_label: None,
+                        room: crate::room::RoomTicketMeta {
+                            reply_optional: false,
+                            room_session: entry.room_session.clone(),
+                            room_host: entry.room_host.clone(),
+                            room_author_label: None,
+                        },
                     });
                 }
                 kept_entries.push(entry);
@@ -2712,14 +2800,16 @@ impl Engine {
                 waiting: 0,
                 content_waiters: 0,
                 live_approved,
-                reply_optional: entry.reply_optional,
-                room_session: entry.room_session.clone(),
-                room_host: entry.room_host.clone(),
-                room_author_label: entry
-                    .item
-                    .room
-                    .as_ref()
-                    .map(|_| entry.item.from_display.clone()),
+                room: crate::room::RoomTicketMeta {
+                    reply_optional: entry.reply_optional,
+                    room_session: entry.room_session.clone(),
+                    room_host: entry.room_host.clone(),
+                    room_author_label: entry
+                        .item
+                        .room
+                        .as_ref()
+                        .map(|_| entry.item.from_display.clone()),
+                },
             });
             kept_entries.push(entry);
         }

@@ -307,16 +307,7 @@ impl Engine {
     ) -> PeerRouteKey {
         let me = self.me();
         let st = self.state();
-        crate::room::route_key_with_rooms(
-            &me,
-            &st.local_pairs,
-            &st.host_rooms,
-            &st.guest_rooms,
-            addr,
-            grant,
-            None,
-            None,
-        )
+        crate::room::route_key_with_rooms(&me, &st, addr, grant, None, None)
     }
 
     /// Enforces endpoint scoping on received shares:
@@ -438,14 +429,20 @@ impl Engine {
 
         let session_b = self.ensure_local_session(&ep_b).await?;
 
-        // Idempotent reuse when these two sessions are already paired locally.
+        // Idempotent reuse when these two sessions are already paired locally on the SAME link
+        // (or same 1:1 non-group pairing). When connecting via a distinct group share link, do NOT
+        // silently collapse onto an unrelated prior 1:1 pair (`T-11`).
         let existing_pair = {
             let st = self.state();
             st.local_pairs
                 .values()
                 .find(|p| {
-                    (p.session_a == session_a.id && p.session_b == session_b.id)
-                        || (p.session_a == session_b.id && p.session_b == session_a.id)
+                    if owner_share.group {
+                        p.share == link.share && p.ep_a == session_a.endpoint && p.ep_b == ep_b
+                    } else {
+                        (p.session_a == session_a.id && p.session_b == session_b.id)
+                            || (p.session_a == session_b.id && p.session_b == session_a.id)
+                    }
                 })
                 .cloned()
         };
@@ -557,20 +554,20 @@ impl Engine {
         self.persist_local_pairs().await;
         self.persist_session_grants_fallback().await;
         if owner_share.group {
-            self.host_room_register_member(
-                &session_a,
-                &link.share,
-                &grant_b_to_a,
-                &self.me(),
-                &display_name,
-                "this computer",
-                &session_b.id,
-                &session_b.title,
-                false,
-                true,
-                Some(grant_a_to_b.clone()),
-                Some(ep_b),
-            )
+            self.host_room_register_member(crate::room::MemberRegistration {
+                owner_session: &session_a,
+                share: &link.share,
+                grant: &grant_b_to_a,
+                peer: &self.me(),
+                pinned_display: &display_name,
+                device_name: "this computer",
+                member_session: &session_b.id,
+                session_title: &session_b.title,
+                legacy: false,
+                local_pair: true,
+                outbound_grant: Some(grant_a_to_b.clone()),
+                local_endpoint: Some(ep_b),
+            })
             .await;
         }
         if owner_share.single_use {

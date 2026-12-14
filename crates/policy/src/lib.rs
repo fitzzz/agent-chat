@@ -31,7 +31,7 @@ use agentchat_crypto::{DeviceSecret, Opened};
 use agentchat_protocol::{
     ActionPolicy, AnsweringMode, BodyKind, ContentRef, Control, DeviceAddr, EnvelopeBody,
     EnvelopeHeader, EnvelopeId, GrantId, Intent, PROTOCOL_VERSION, Provenance, ReasonCode,
-    RepoPolicy, SharedSessionId, TaskId, Timestamp,
+    RepoPolicy, Request, RoomTag, SharedSessionId, TaskId, Timestamp,
 };
 use agentchat_scanner::{FindingKind, Scanner, Severity};
 use hmac::{Hmac, KeyInit, Mac as _};
@@ -1865,6 +1865,48 @@ pub fn escalate_cleared(
     Some(Cleared::mint(held, receipt))
 }
 
+/// Rebinds a cleared inbound room delivery onto a host-local `local_task` (Law L6: minted solely
+/// inside `policy`). Projects a relayed `BodyKind::Reply` into a local `BodyKind::Request`
+/// carrying `room_tag` and clamps `ReplyToAsker`/`AutoLiveAct` routes to `AutoLiveReadOnly` so
+/// host `live_deliveries`, `build_doorbell`, `ring_next_live`, and restart persistence all key
+/// consistently on `local_task` (`T-04`).
+#[must_use]
+pub fn rebind_room_local_delivery(
+    delivery: &Cleared<InboundDelivery>,
+    local_task: TaskId,
+    room_tag: RoomTag,
+) -> Cleared<InboundDelivery> {
+    let mut inner = delivery.get().clone();
+    inner.body.task = local_task;
+    match &mut inner.body.kind {
+        BodyKind::Request(req) => {
+            req.room = Some(room_tag);
+        }
+        BodyKind::Reply(reply) => {
+            let text = reply.text.clone();
+            let refs = reply.refs.clone();
+            inner.body.kind = BodyKind::Request(Request {
+                intent: Intent::Ask,
+                text,
+                refs,
+                turn_budget: None,
+                room: Some(room_tag),
+            });
+        }
+        BodyKind::Status(_) | BodyKind::Control(_) => {}
+    }
+    if matches!(inner.route, Route::ReplyToAsker | Route::AutoLiveAct) {
+        inner.route = Route::AutoLiveReadOnly;
+    }
+    let mut receipt = delivery.receipt().clone();
+    receipt.stages.push(StageOutcome {
+        stage: Stage::Route,
+        passed: true,
+        note: Some("room:rebind_local_delivery".to_string()),
+    });
+    Cleared::mint(inner, receipt)
+}
+
 /// Mints a zero-free-text `Cleared<Doorbell>` solely from a `Cleared<InboundDelivery>`.
 /// `verified_from` and `thread_label` must come from the local grant/directory, never
 /// from the peer; they are reduced to [`SafeLabel`]s regardless.
@@ -2201,21 +2243,6 @@ pub fn evaluate_outbound(
         };
     }
 
-    let text = match &body.kind {
-        BodyKind::Request(r) => r.text.clone(),
-        BodyKind::Reply(r) => r.text.clone(),
-        BodyKind::Status(_) | BodyKind::Control(_) => {
-            let msg = OutboundMessage {
-                body,
-                redactions: 0,
-            };
-            return OutboundVerdict::Send(Cleared::mint(
-                msg,
-                outbound_receipt(ctx, true, 0, "out:clean"),
-            ));
-        }
-    };
-
     // Refs and provenance sources are scanned too; any finding inside a ref cannot be
     // redacted in place.
     let ref_findings = outbound_ref_strings(refs.iter().chain(sources))
@@ -2230,12 +2257,94 @@ pub fn evaluate_outbound(
         };
     }
 
+    // Scan room metadata fields (`Control::RoomState` titles/device names and `RoomAuthor.session_title`)
+    // and redact any offending metadata to safe static placeholders (`T-24`).
+    let mut metadata_redactions: u32 = 0;
+    match &mut body.kind {
+        BodyKind::Control(Control::RoomState { title, members, .. }) => {
+            if scanner.scan(title).worst_severity().is_some() {
+                *title = "Group chat".to_string();
+                metadata_redactions = metadata_redactions.saturating_add(1);
+            }
+            for member in members {
+                if scanner
+                    .scan(&member.session_title)
+                    .worst_severity()
+                    .is_some()
+                {
+                    member.session_title = "Shared session".to_string();
+                    metadata_redactions = metadata_redactions.saturating_add(1);
+                }
+                if scanner.scan(&member.device_name).worst_severity().is_some() {
+                    member.device_name = "device".to_string();
+                    metadata_redactions = metadata_redactions.saturating_add(1);
+                }
+            }
+        }
+        BodyKind::Request(req) => {
+            if let Some(author) = req.room.as_mut().and_then(|r| r.author.as_mut())
+                && scanner
+                    .scan(&author.session_title)
+                    .worst_severity()
+                    .is_some()
+            {
+                author.session_title = "Shared session".to_string();
+                metadata_redactions = metadata_redactions.saturating_add(1);
+            }
+        }
+        BodyKind::Reply(reply) => {
+            if let Some(author) = reply.author.as_mut()
+                && scanner
+                    .scan(&author.session_title)
+                    .worst_severity()
+                    .is_some()
+            {
+                author.session_title = "Shared session".to_string();
+                metadata_redactions = metadata_redactions.saturating_add(1);
+            }
+        }
+        BodyKind::Status(_) | BodyKind::Control(_) => {}
+    }
+
+    let text = match &body.kind {
+        BodyKind::Request(r) => r.text.clone(),
+        BodyKind::Reply(r) => r.text.clone(),
+        BodyKind::Status(_) | BodyKind::Control(_) => {
+            let msg = OutboundMessage {
+                body,
+                redactions: metadata_redactions,
+            };
+            if metadata_redactions > 0 {
+                return OutboundVerdict::SendRedacted {
+                    message: Cleared::mint(
+                        msg,
+                        outbound_receipt(ctx, true, metadata_redactions, "out:redacted_room_meta"),
+                    ),
+                    removed: metadata_redactions,
+                };
+            }
+            return OutboundVerdict::Send(Cleared::mint(
+                msg,
+                outbound_receipt(ctx, true, 0, "out:clean"),
+            ));
+        }
+    };
+
     let report = scanner.scan(&text);
     let Some(worst) = report.worst_severity() else {
         let msg = OutboundMessage {
             body,
-            redactions: 0,
+            redactions: metadata_redactions,
         };
+        if metadata_redactions > 0 {
+            return OutboundVerdict::SendRedacted {
+                message: Cleared::mint(
+                    msg,
+                    outbound_receipt(ctx, true, metadata_redactions, "out:redacted_room_meta"),
+                ),
+                removed: metadata_redactions,
+            };
+        }
         return OutboundVerdict::Send(Cleared::mint(
             msg,
             outbound_receipt(ctx, true, 0, "out:clean"),
@@ -2253,24 +2362,25 @@ pub fn evaluate_outbound(
         };
     }
     let (redacted, removed) = scanner.redact(&text, &report);
+    let total_removed = removed.saturating_add(metadata_redactions);
     match &mut body.kind {
         BodyKind::Request(req) => req.text = redacted,
         BodyKind::Reply(reply) => {
             reply.text = redacted;
-            reply.provenance.redactions = reply.provenance.redactions.saturating_add(removed);
+            reply.provenance.redactions = reply.provenance.redactions.saturating_add(total_removed);
         }
         BodyKind::Status(_) | BodyKind::Control(_) => {}
     }
     let msg = OutboundMessage {
         body,
-        redactions: removed,
+        redactions: total_removed,
     };
     OutboundVerdict::SendRedacted {
         message: Cleared::mint(
             msg,
-            outbound_receipt(ctx, true, removed, "out:redacted_low"),
+            outbound_receipt(ctx, true, total_removed, "out:redacted_low"),
         ),
-        removed,
+        removed: total_removed,
     }
 }
 
@@ -2421,14 +2531,22 @@ pub fn frame_room_peer_message(frame: &PeerFrame<'_>, meta: &RoomFrameMeta<'_>) 
     let from = SafeLabel::new(frame.from);
     let to = sanitize_room_csv_labels(meta.to, ROOM_FRAME_MAX_PARTICIPANTS);
     let room = SafeLabel::new(meta.room);
-    let participants: Vec<String> = meta
+    let non_empty: Vec<&str> = meta
         .participants
         .iter()
         .map(|p| p.trim())
         .filter(|p| !p.is_empty())
+        .collect();
+    let total_participants = non_empty.len();
+    let mut participants: Vec<String> = non_empty
+        .into_iter()
         .take(ROOM_FRAME_MAX_PARTICIPANTS)
         .map(|p| SafeLabel::new(p).as_str().to_owned())
         .collect();
+    if total_participants > ROOM_FRAME_MAX_PARTICIPANTS {
+        let extra = total_participants - ROOM_FRAME_MAX_PARTICIPANTS;
+        participants.push(format!("+{extra} more"));
+    }
     let body = neutralize_peer_body(frame.text);
     if participants.is_empty() {
         format!(

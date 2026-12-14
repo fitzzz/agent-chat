@@ -145,6 +145,13 @@ impl Engine {
         endpoint: &EndpointId,
     ) -> Result<SharedSessionId, EngineError> {
         let _pair_guard = self.inner.pair_lock.lock().await;
+        let cancel_gen_at_start = self.state().connect_cancel_gen;
+        let ep_cancel_gen_at_start = self
+            .state()
+            .endpoint_connect_cancel_gen
+            .get(endpoint)
+            .copied()
+            .unwrap_or(0);
         if self.state().revoked_received.contains(&record.grant) {
             return Err(EngineError::Forbidden(
                 "this connection was revoked".to_string(),
@@ -153,6 +160,14 @@ impl Engine {
         if let Some(existing) = self.inner.store.grant(&record.grant).await?
             && !existing.revoked
         {
+            if let Ok(existing_session) = self.session_record(&existing.session).await
+                && existing_session.endpoint != *endpoint
+            {
+                return Err(EngineError::Forbidden(
+                    "this share link is already connected to another session on this computer"
+                        .to_string(),
+                ));
+            }
             return Ok(existing.session);
         }
         let owner_pin = self
@@ -221,6 +236,24 @@ impl Engine {
             }
             Err(err) => return Err(err),
         }
+        // Re-check revocation and connect-cancel generations after async awaits so a concurrent
+        // `close_session` cannot race with late mirror grant creation (T-18).
+        {
+            let st = self.state();
+            let ep_gen_now = st
+                .endpoint_connect_cancel_gen
+                .get(endpoint)
+                .copied()
+                .unwrap_or(0);
+            if st.revoked_received.contains(&record.grant)
+                || st.connect_cancel_gen != cancel_gen_at_start
+                || ep_gen_now != ep_cancel_gen_at_start
+            {
+                return Err(EngineError::Forbidden(
+                    "connection cancelled by close".to_string(),
+                ));
+            }
+        }
         self.inner.store.put_grant(&grant).await?;
         if record.local_endpoint.as_ref() != Some(endpoint) {
             let mut updated = record.clone();
@@ -237,24 +270,40 @@ impl Engine {
             .insert(record.grant.clone());
         self.persist_session_grants_fallback().await;
         self.persist_rooms().await;
+        let connect_req = ConnectGrantRequest {
+            grantee_shared_session: session.id.clone(),
+            title: session.title.clone(),
+            runs_in: session.runs_in.clone(),
+            answering_mode: session.mode,
+            wakes_by_itself: summary.as_ref().is_some_and(|s| s.wakes_by_itself),
+        };
         match self
             .inner
             .directory
-            .connect_grant(
-                &record.grant,
-                &ConnectGrantRequest {
-                    grantee_shared_session: session.id.clone(),
-                    title: session.title.clone(),
-                    runs_in: session.runs_in.clone(),
-                    answering_mode: session.mode,
-                    wakes_by_itself: summary.as_ref().is_some_and(|s| s.wakes_by_itself),
-                },
-            )
+            .connect_grant(&record.grant, &connect_req)
             .await
         {
-            Ok(()) | Err(DirectoryError::NotImplemented(_)) => {}
+            Ok(()) => {
+                let (dirty_paired, dirty_pending) = {
+                    let mut st = self.state();
+                    let dp = st.server_paired_grants.insert(record.grant.clone());
+                    let dn = st.pending_server_connects.remove(&record.grant).is_some();
+                    (dp, dn)
+                };
+                if dirty_paired {
+                    self.persist_server_paired_grants().await;
+                }
+                if dirty_pending {
+                    self.persist_pending_server_connects().await;
+                }
+            }
+            Err(DirectoryError::NotImplemented(_)) => {}
             Err(err) => {
-                tracing::warn!(target: "agentchat::tunnel", %err, "server connect_grant failed; tunnel still works peer-to-peer");
+                tracing::warn!(target: "agentchat::tunnel", %err, "server connect_grant failed; queued retry and tunnel still works peer-to-peer");
+                self.state()
+                    .pending_server_connects
+                    .insert(record.grant.clone(), connect_req);
+                self.persist_pending_server_connects().await;
             }
         }
         self.promote_live_hook_anchor(endpoint).await;
@@ -319,14 +368,30 @@ impl Engine {
                 "no calling session is bound to this connection".to_string(),
             ));
         }
+        self.check_non_tty_cli_confinement(caller, "connect")?;
         if let Some(ep) = &caller.endpoint
-            && self.confined_turn(ep).is_some()
+            && (self.confined_turn(ep).is_some() || self.active_lease(ep).is_some())
         {
             return Err(EngineError::Forbidden(
                 "connect is blocked during a peer turn".to_string(),
             ));
         }
-        let connect_gen = self.state().connect_cancel_gen;
+        let (connect_gen, ep_connect_gen) = {
+            let st = self.state();
+            let ep_gen = caller
+                .endpoint
+                .as_ref()
+                .and_then(|ep| st.endpoint_connect_cancel_gen.get(ep).copied())
+                .unwrap_or(0);
+            (st.connect_cancel_gen, ep_gen)
+        };
+        let is_cancelled = |e: &Self| {
+            let st = e.state();
+            st.connect_cancel_gen != connect_gen
+                || caller.endpoint.as_ref().is_some_and(|ep| {
+                    st.endpoint_connect_cancel_gen.get(ep).copied().unwrap_or(0) != ep_connect_gen
+                })
+        };
         // Transparent zero-server local pairing when `url` is an active share on THIS daemon.
         if let Ok(link) = ShareLink::parse_url(url)
             && let Some(local_result) = self.connect_local(caller, &link).await?
@@ -336,16 +401,23 @@ impl Engine {
         let opened = self
             .open_share_for_endpoint(url, caller.endpoint.as_ref())
             .await?;
-        if self.state().connect_cancel_gen != connect_gen {
+        if is_cancelled(self) {
             self.forget_pending_redeem(&opened.share).await;
             return Err(EngineError::Forbidden(
                 "connection cancelled by close-all".to_string(),
             ));
         }
+        // Register pending pair BEFORE inline accept wait so late `ShareAccept` still pairs on
+        // timeout, while `close_all_for_endpoint` / `close_session(--all)` can cancel cleanly.
+        if let Some(ep) = &caller.endpoint {
+            self.state()
+                .pending_pairs
+                .insert(opened.share.clone(), ep.clone());
+        }
         let accepted = self
             .wait_share_accepted(&opened.share, CONNECT_ACCEPT_WAIT_MS)
             .await;
-        if self.state().connect_cancel_gen != connect_gen {
+        if is_cancelled(self) {
             self.state().pending_pairs.remove(&opened.share);
             self.forget_pending_redeem(&opened.share).await;
             return Err(EngineError::Forbidden(
@@ -353,13 +425,6 @@ impl Engine {
             ));
         }
         let Some(record) = accepted else {
-            // Only register a deferred pair if `ShareAccept` did not arrive within the inline wait,
-            // preventing a concurrent race between `complete_pending_pair` and `connect_share`.
-            if let Some(ep) = &caller.endpoint {
-                self.state()
-                    .pending_pairs
-                    .insert(opened.share.clone(), ep.clone());
-            }
             return Ok(ConnectResult {
                 session: opened.session.clone(),
                 peer_session: opened.session,
@@ -383,19 +448,29 @@ impl Engine {
             _ => PeerOrigin::Peer,
         };
         let local = match &caller.endpoint {
-            Some(ep) => Some(self.pair_received_share(&record, ep).await?),
+            Some(ep) => {
+                if is_cancelled(self) {
+                    self.state().pending_pairs.remove(&record.share);
+                    return Err(EngineError::Forbidden(
+                        "connection cancelled by close-all".to_string(),
+                    ));
+                }
+                Some(self.pair_received_share(&record, ep).await?)
+            }
             None => None,
         };
         self.state().pending_pairs.remove(&record.share);
-        // Wait briefly for initial `Control::RoomState` when joining an active group chat so
-        // `ConnectResult` immediately includes the daemon-attested roster.
-        if local.is_some() {
+        // Only wait for initial `Control::RoomState` when joining a group-capable share (`T-18`).
+        // Targeted 1:1 shares (`opened.group == false`) return immediately with zero sleep.
+        if local.is_some() && opened.group {
             let g = record.grant.clone();
+            self.state().pending_room_state_connects.insert(g.clone());
             let _ = self
-                .wait_until(150, |e| {
+                .wait_until(1_500, |e| {
                     e.state().guest_rooms.contains_key(&g).then_some(())
                 })
                 .await;
+            self.state().pending_room_state_connects.remove(&g);
         }
         let (group_title, members) = self.group_roster_for_grant(&record.grant).await;
         Ok(ConnectResult {
@@ -461,9 +536,16 @@ impl Engine {
             ));
         }
         let owner_session = self.session_record(&g.session).await?;
-        if owner_session.stopped {
+        if owner_session.stopped || owner_session.is_grantee {
             return Err(EngineError::Forbidden(
                 "session is no longer shared".to_string(),
+            ));
+        }
+        if let Some(recorded_share) = self.state().grant_shares.get(grant).cloned()
+            && recorded_share != *share
+        {
+            return Err(EngineError::Forbidden(
+                "session connect share id does not match grant".to_string(),
             ));
         }
         let pin = self
@@ -515,20 +597,20 @@ impl Engine {
         self.inner.store.put_received_share(&record).await?;
         self.state().revoked_received.remove(grant);
         let legacy = !caps.iter().any(|c| c == CAP_ROOM_V1);
-        self.host_room_register_member(
-            &owner_session,
+        self.host_room_register_member(crate::room::MemberRegistration {
+            owner_session: &owner_session,
             share,
             grant,
-            &header.from,
-            &pin.display_name,
+            peer: &header.from,
+            pinned_display: &pin.display_name,
             device_name,
-            grantee_session,
-            title,
+            member_session: grantee_session,
+            session_title: title,
             legacy,
-            false,
-            None,
-            None,
-        )
+            local_pair: false,
+            outbound_grant: None,
+            local_endpoint: None,
+        })
         .await;
         self.refresh_sessions_view().await;
         self.bump();
@@ -737,6 +819,8 @@ impl Engine {
                     quiet_ride_along: false,
                     room_session: None,
                     room_host: None,
+                    human_only: false,
+                    source_envelope_id: None,
                 });
             }
         }
@@ -783,6 +867,19 @@ impl Engine {
         }
         if !self.grants_for_session(session).await.is_empty() {
             return;
+        }
+        // T-17: Never auto-stop an owner session while it still has an unexpired reusable group
+        // share link so Guests 2..N can still join even after Guest 1 disconnects.
+        if !record.is_grantee {
+            let now = self.now();
+            let has_open_group_share = self
+                .state()
+                .owner_shares
+                .values()
+                .any(|s| s.session == *session && s.group && s.expires_at > now);
+            if has_open_group_share {
+                return;
+            }
         }
         record.stopped = true;
         let _ = self.inner.store.put_shared_session(&record).await;
@@ -912,11 +1009,7 @@ impl Engine {
         }
 
         // Check whether this disconnect is one guest leaving an active group chat we host.
-        let is_active_host_room_member = self
-            .state()
-            .host_rooms
-            .values()
-            .any(|r| r.active && r.members.contains_key(grant));
+        let is_active_host_room_member = self.is_active_host_room_member(grant);
 
         // Enqueue closing notice BEFORE cleanup so any parked listener never races to `Idle`
         // (skipped when one guest leaves an active group chat; `host_room_remove_member` emits
@@ -1069,8 +1162,12 @@ impl Engine {
             self.stop_orphaned_grantee_session(&g.session).await;
         }
         self.state().pending_pairs.remove(&record.share);
+        if self.state().server_paired_grants.remove(&record.grant) {
+            self.persist_server_paired_grants().await;
+        }
         self.forget_pending_redeem(&record.share).await;
         self.mark_received_revoked(record.grant.clone()).await;
+        self.enqueue_server_grant_revoke(&record.grant).await;
         self.inner
             .store
             .delete_received_share_by_grant(&record.grant)

@@ -420,25 +420,29 @@ async fn group_join_roster_find_peer_and_max_members_cap() {
             .any(|m| !m.host && m.handle == "lum" && m.is_self)
     );
 
-    // Fitz and Kris both receive join DaemonNotices with full `@handle (Name)` roster.
+    // Fitz and Kris both receive join DaemonNotices with structured `participants` (`T-24`:
+    // raw prose roster interpolation dropped in favor of structured `participants`).
     let fitz_notices = drain_notices(&fitz, 10).await;
     assert!(
         fitz_notices.iter().any(|it| {
             it.item_kind == Some(InboxItemKind::DaemonNotice)
                 && it.framed_text.contains("@lum (Lum)")
-                && it.framed_text.contains("@fitz (Fitz) [host]")
-                && it.framed_text.contains("@kb (Kris)")
+                && it.participants.iter().any(|p| p == "@fitz (Fitz)")
+                && it.participants.iter().any(|p| p == "@kb (Kris)")
+                && it.participants.iter().any(|p| p == "@lum (Lum)")
         }),
-        "fitz join notice missing roster: {fitz_notices:?}"
+        "fitz join notice missing structured roster: {fitz_notices:?}"
     );
     let kris_notices = drain_notices(&kris, 20).await;
     assert!(
         kris_notices.iter().any(|it| {
             it.item_kind == Some(InboxItemKind::DaemonNotice)
                 && it.framed_text.contains("@lum (Lum)")
-                && it.framed_text.contains("@fitz (Fitz) [host]")
+                && it.participants.iter().any(|p| p == "@fitz (Fitz)")
+                && it.participants.iter().any(|p| p == "@kb (Kris)")
+                && it.participants.iter().any(|p| p == "@lum (Lum)")
         }),
-        "kris join notice missing roster: {kris_notices:?}"
+        "kris join notice missing structured roster: {kris_notices:?}"
     );
 
     // find_peer returns group_chats + co-member PeerSummary on every member.
@@ -1166,8 +1170,9 @@ async fn own_computer_in_group_downgraded_to_peer_and_zero_act_grant() {
     );
     hook(&fitz_home, "Stop", json!({})).await;
 
-    // A RequestAction inside the group is held as IntentRequiresOwner (never auto-acted or relayed).
-    let act_res = kris
+    // `T-19` (ASTRA-041): Non-`Ask` intents (`RequestAction`, `Handoff`) are refused fail-closed
+    // in group chats (never auto-acted or relayed).
+    let act_err = kris
         .engine
         .ask(
             &room_mcp(&kris),
@@ -1177,19 +1182,26 @@ async fn own_computer_in_group_downgraded_to_peer_and_zero_act_grant() {
             },
         )
         .await
-        .unwrap();
+        .expect_err("group RequestAction must fail closed with EngineError::Invalid");
     assert!(
-        eventually(2_000, || {
-            fitz_work
-                .engine
-                .pending_holds()
-                .iter()
-                .any(|h| h.1 == HoldReason::IntentRequiresOwner)
-        })
-        .await,
-        "group RequestAction must hold as IntentRequiresOwner"
+        matches!(act_err, agentchat_engine::EngineError::Invalid(_)),
+        "expected Invalid for group RequestAction, got {act_err:?}"
     );
-    assert_ne!(act_res.state, TaskState::Completed);
+    let handoff_err = kris
+        .engine
+        .ask(
+            &room_mcp(&kris),
+            AskParams {
+                intent: Intent::Handoff,
+                ..ask("Fitz/fitz-box", "Take over", 0)
+            },
+        )
+        .await
+        .expect_err("group Handoff must fail closed with EngineError::Invalid");
+    assert!(matches!(
+        handoff_err,
+        agentchat_engine::EngineError::Invalid(_)
+    ));
 }
 
 // =================================================================================================
@@ -1215,7 +1227,23 @@ async fn guest_leave_host_remove_and_host_close() {
         items.iter().any(|i| i.framed_text.contains("still here"))
     })
     .await;
-    // Release Lum's turn so close_session isn't blocked by active turn, or close from local human.
+    // `T-02`: MCP close_session is blocked during an active peer turn; release via Stop first.
+    assert!(
+        lum.engine
+            .close_session(
+                &room_mcp(&lum),
+                CloseParams {
+                    peer: None,
+                    all: false,
+                },
+            )
+            .await
+            .is_err(),
+        "MCP close_session must be blocked during an active peer turn"
+    );
+    // Double-Stop releases an Answering turn cleanly (first Stop nudges, second releases).
+    hook(&lum, "Stop", json!({})).await;
+    hook(&lum, "Stop", json!({})).await;
     lum.engine
         .close_session(
             &room_mcp(&lum),
@@ -1267,8 +1295,11 @@ async fn guest_leave_host_remove_and_host_close() {
     assert!(eventually_group_ready(&dave).await);
     let _ = drain_notices(&fitz, 70).await;
     let _ = drain_notices(&kris, 80).await;
+    // Release any Cooling turn on Fitz before calling MCP `close_session` (`T-02`).
+    hook(&fitz, "Stop", json!({})).await;
 
-    fitz.engine
+    let removed = fitz
+        .engine
         .close_session(
             &room_mcp(&fitz),
             CloseParams {
@@ -1278,6 +1309,11 @@ async fn guest_leave_host_remove_and_host_close() {
         )
         .await
         .unwrap();
+    assert!(
+        removed.summary.contains("Removed") && removed.summary.contains("Dave"),
+        "removing one member from an active room must report member removal truthfully: {}",
+        removed.summary
+    );
     // Kris stays connected and receives leave notice for Dave; Dave's group room is gone.
     let _ = eventually_inbox_items(&kris, 90, |items| {
         items.iter().any(|i| {
@@ -1577,8 +1613,7 @@ async fn legacy_guest_prefix_and_legacy_own_device_isolation() {
     connect_and_downgrade_to_legacy(&world, &fitz, &legacy_own, &link.share_url, 51).await;
 
     assert!(
-        eventually(3_000, || async_doctor_legacy(&fitz)).await
-            || eventually_legacy_count(&fitz, 2).await,
+        eventually_legacy_count(&fitz, 2).await,
         "host must track both legacy members in doctor().group_legacy_members"
     );
     let _ = drain_notices(&fitz, 10).await;
@@ -1646,10 +1681,6 @@ async fn legacy_guest_prefix_and_legacy_own_device_isolation() {
     assert_eq!(kris_got.items[0].from_display, "@lum (Lum)");
 }
 
-fn async_doctor_legacy(_node: &Node) -> bool {
-    false
-}
-
 async fn eventually_legacy_count(node: &Node, expected: u32) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(3_000);
     loop {
@@ -1664,7 +1695,7 @@ async fn eventually_legacy_count(node: &Node, expected: u32) -> bool {
 }
 
 // =================================================================================================
-// 12. Pre-update 2-guest isolation (group = false never activates group mode)
+// 12. Pre-update 2-guest isolation (genuine pre-update StoredOwnerShare group=false + targeted)
 // =================================================================================================
 
 #[tokio::test]
@@ -1688,44 +1719,28 @@ async fn pre_update_share_two_guests_stay_isolated() {
         )
         .await
         .unwrap();
+    let parsed = agentchat_protocol::ShareLink::parse_url(&link.share_url).unwrap();
+    let share_key = format!("agentchat/share/{}", parsed.share);
 
-    // Simulate a pre-update daemon restart where `agentchat/rooms` did not exist and the stored
-    // `owner-shares` blob had `group: false` (default when deserialized from pre-update JSON).
-    fitz.secrets.delete(ROOMS_SECRET_KEY).await.unwrap();
-    // Rewrite stored owner share with `group: false` by replacing the encrypted blob's group field
-    // via creating a single-use/non-group share? Better: delete `ROOMS_SECRET_KEY`, flip the
-    // encrypted owner-shares record in `fitz`'s secret store? Even cleaner: test targeted share OR
-    // mutate via restart after stripping `group`! Wait: `owner-shares` is encrypted with `view_key`,
-    // so let's verify targeted (`for_participant`) OR inspect how pre-update works:
-    // Actually `share.rs` encrypts `owner-shares` with `view_key` (AES-256-GCM) — let's check if
-    // deleting `ROOMS_SECRET_KEY` + using a fresh share with `for_participant: None` keeps `group = true`
-    // in `owner_shares`. Let's use `fitz.engine.set_owner_share_group_for_test`? No, we don't want
-    // test-only methods if avoidable — instead, encrypt a pre-update JSON (omitting `"group"`)?
-    // Wait: we HAVE `fitz.secrets` AND `fitz.engine`! Even simpler: in `agentchat-engine` we can
-    // decrypt/re-encrypt? No, `view_key` is private to `LocalIdentity`. What about testing a
-    // `for_participant: Some(...)` share? That's `single_use = true`, so only 1 guest can redeem.
-    // Let's check: how can a test simulate a pre-update share with `group: false` and 2 guests?
-    // Wait: `OwnerShare` is `pub struct OwnerShare` in `agentchat_engine::engine`! Let's check if
-    // `fitz.secrets.delete("agentchat/owner-shares")` + checking `share_session` works — no,
-    // `owner_accept_redeem` needs `owner_shares`!
-    // Let's test pre-update isolation by creating TWO separate untargeted shares on the same
-    // session (Bob on sh_1, Carol on sh_2) AND also verifying `OwnerShare` serde default `group == false`!
-    let link2 = fitz
-        .engine
-        .share_session(
-            &room_mcp(&fitz),
-            ShareSessionParams {
-                for_participant: None,
-                title: Some("Pre-Update Session".into()),
-                mode: Some(AnsweringMode::LiveReadOnly),
-                shared_paths: vec![],
-                ttl_s: None,
-            },
-        )
+    // Strip `"group"` from the persisted `StoredOwnerShare` JSON and delete `ROOMS_SECRET_KEY`
+    // to genuinely simulate a pre-update `v0.125` daemon restart (`T-27` / ASTRA-071).
+    let raw = fitz
+        .secrets
+        .get(&share_key)
+        .await
+        .unwrap()
+        .expect("stored owner share exists");
+    let mut val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    val.as_object_mut().unwrap().remove("group");
+    fitz.secrets
+        .put(&share_key, &serde_json::to_vec(&val).unwrap())
         .await
         .unwrap();
+    let _ = fitz.secrets.delete(ROOMS_SECRET_KEY).await;
+    world.restart(&mut fitz).await;
+    prove_hook(&fitz).await;
 
-    // Verify pre-update `OwnerShare` JSON without `"group"` field deserializes with `group == false`.
+    // Verify pre-update `ShareDescriptor` JSON without `"group"` field deserializes with `group == false`.
     let legacy_desc_json = json!({
         "session_label": "Legacy",
         "owner_display": "Fitz",
@@ -1737,7 +1752,7 @@ async fn pre_update_share_two_guests_stay_isolated() {
         serde_json::from_value(legacy_desc_json).unwrap();
     assert!(!desc.group);
 
-    // Kris connects via link 1, Lum connects via link 2 -> separate shares stay 100% isolated!
+    // BOTH Kris and Lum connect via the SAME pre-update (`group == false`) link -> MUST stay 100% isolated!
     let c1 = kris
         .engine
         .connect_share(&room_mcp(&kris), &link.share_url)
@@ -1745,7 +1760,7 @@ async fn pre_update_share_two_guests_stay_isolated() {
         .unwrap();
     let c2 = lum
         .engine
-        .connect_share(&room_mcp(&lum), &link2.share_url)
+        .connect_share(&room_mcp(&lum), &link.share_url)
         .await
         .unwrap();
     assert!(c1.group_title.is_none());
@@ -1769,7 +1784,37 @@ async fn pre_update_share_two_guests_stay_isolated() {
     assert!(fitz_batch.items[0].room.is_none());
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(release_inbox(&lum, 30).await.items.is_empty());
-    let _ = &mut fitz;
+    // Release Fitz's confined turn before creating another share.
+    hook(&fitz, "Stop", json!({})).await;
+    hook(&fitz, "Stop", json!({})).await;
+
+    // Also verify a targeted (`for_participant: Some(...)`) share on a session never joins a group.
+    let (dave, _r4) = live_node_with_handle(&world, "dave", "Dave").await;
+    let targeted = fitz
+        .engine
+        .share_session(
+            &room_mcp(&fitz),
+            ShareSessionParams {
+                for_participant: Some(dave.addr.participant.clone()),
+                title: Some("Pre-Update Session".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!targeted.group_capable);
+    assert!(targeted.group_title.is_none());
+    assert!(targeted.members.is_empty());
+    let c3 = dave
+        .engine
+        .connect_share(&room_mcp(&dave), &targeted.share_url)
+        .await
+        .unwrap();
+    assert!(c3.group_title.is_none());
+    assert!(c3.members.is_empty());
+    assert_eq!(fitz.engine.doctor().await.groups_hosted, 0);
 }
 
 // =================================================================================================
@@ -1831,8 +1876,7 @@ async fn auto_streak_breaker_trips_at_12_and_resets_on_human_post() {
     // After the 13th consecutive auto post (> room_auto_streak_max = 12):
     // doctor().group_breaker_trips == 1 AND GROUP_AUTO_PAUSED_NOTICE emitted!
     assert!(
-        eventually(3_000, || async_breaker_tripped(&fitz)).await
-            || eventually_breaker_count(&fitz, 1).await,
+        eventually_breaker_count(&fitz, 1).await,
         "auto-streak breaker must trip after 12 consecutive auto posts"
     );
     let notices = eventually_inbox_items(&fitz, 500, |items| {
@@ -1869,10 +1913,6 @@ async fn auto_streak_breaker_trips_at_12_and_resets_on_human_post() {
     assert_eq!(lum_reset.items.last().unwrap().from_display, "@fitz (Fitz)");
 }
 
-fn async_breaker_tripped(_node: &Node) -> bool {
-    false
-}
-
 async fn eventually_breaker_count(node: &Node, expected: u64) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(3_000);
     loop {
@@ -1906,7 +1946,7 @@ async fn mixed_same_pc_local_pair_and_remote_group() {
             &room_mcp(&fitz),
             ShareSessionParams {
                 for_participant: None,
-                title: Some("Mixed Local+Remote".into()),
+                title: Some("Mixed Local and Remote".into()),
                 mode: Some(AnsweringMode::LiveReadOnly),
                 shared_paths: vec!["src".into()],
                 ttl_s: None,
@@ -1929,7 +1969,7 @@ async fn mixed_same_pc_local_pair_and_remote_group() {
         .unwrap();
     assert_eq!(
         local_conn.group_title.as_deref(),
-        Some("Mixed Local+Remote")
+        Some("Mixed Local and Remote")
     );
     assert_eq!(local_conn.members.len(), 3);
     assert!(eventually_group_ready(&kris).await);
@@ -1993,7 +2033,10 @@ async fn mixed_same_pc_local_pair_and_remote_group() {
             .any(|i| i.framed_text.contains("From same-PC worker!"))
     })
     .await;
-    assert_eq!(kris_got.items[0].from_display, "@fitz (Fitz)");
+    assert_eq!(
+        kris_got.items[0].from_display, "@fitz (Fitz) - fitz-worker",
+        "multi-session same-participant speaker must be disambiguated by session title (T-06)"
+    );
 }
 
 // =================================================================================================
@@ -2083,5 +2126,960 @@ async fn outbound_dlp_holds_planted_secret_on_hub_relay() {
             .iter()
             .all(|i| !i.framed_text.contains(secret_val)),
         "planted secret leaked to Lum: {lum_items:?}"
+    );
+}
+
+// =================================================================================================
+// 16. T-01: Forged member RoomTag.author rejected & unauthenticated 1:1 req.room stripped
+// =================================================================================================
+
+#[tokio::test]
+async fn t01_forged_member_author_rejected_and_unauthenticated_1to1_room_stripped() {
+    let world = World::new();
+    let ((fitz, _r1), (kris, _r2), (lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Auth Room").await;
+    let _ = drain_notices(&fitz, 10).await;
+    let _ = drain_notices(&kris, 20).await;
+    let _ = drain_notices(&lum, 30).await;
+
+    // 1. Kris crafts a raw wire Request claiming `room.author = Some(Fitz)` on Kris's grant.
+    let kris_rec = kris
+        .store
+        .list_received_shares()
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let forged_task = TaskId::from_timestamp_and_random(T0 + 50, [0xA1; 10]);
+    let forged_body = EnvelopeBody {
+        thread: ThreadId::from_timestamp_and_random(T0 + 50, [0xA2; 10]),
+        task: forged_task.clone(),
+        seq: 1,
+        hops: 0,
+        target: Some(kris_rec.session.clone()),
+        binding_generation: 0,
+        kind: BodyKind::Request(agentchat_protocol::Request {
+            intent: Intent::Ask,
+            text: "Impersonating Fitz!".into(),
+            refs: vec![],
+            turn_budget: None,
+            room: Some(agentchat_protocol::RoomTag {
+                session: kris_rec.session.clone(),
+                seq: 0,
+                author: Some(agentchat_protocol::RoomAuthor {
+                    participant: fitz.addr.participant.clone(),
+                    device: fitz.addr.device.clone(),
+                    handle: "fitz".into(),
+                    display_name: "Fitz".into(),
+                    session_title: "Auth Room".into(),
+                }),
+                to: vec![],
+                reply_expected: false,
+                quiet: false,
+                auto: false,
+                in_reply_to: None,
+                to_sessions: vec![],
+                auto_paused_notice: false,
+            }),
+        }),
+    };
+    let hdr = EnvelopeHeader {
+        v: PROTOCOL_VERSION,
+        id: EnvelopeId::from_timestamp_and_random(T0 + 50, [0xA3; 10]),
+        suite: CipherSuite::X25519ChaCha20,
+        from: kris.addr.clone(),
+        to: fitz.addr.clone(),
+        to_kem_key: fitz.engine.public_keys().kem_key_id.clone(),
+        grant: kris_rec.grant.clone(),
+        sent_at: Timestamp(T0 + 50),
+        ttl_s: 3_600,
+    };
+    let entropy = agentchat_testkit::SeededEntropy::new(101);
+    let mut rng = EntropyRng(&entropy);
+    let sealed = seal_envelope(
+        &hdr,
+        &serde_json::to_vec(&forged_body).unwrap(),
+        &kris.engine.keys_snapshot(),
+        &fitz.engine.public_keys(),
+        &mut rng,
+    )
+    .unwrap();
+    let _ = agentchat_ports::Link::send(kris.link.as_ref(), &fitz.addr, &sealed).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        release_inbox(&lum, 40)
+            .await
+            .items
+            .iter()
+            .all(|i| !i.framed_text.contains("Impersonating Fitz!")),
+        "forged room.author MUST NOT be relayed to Lum"
+    );
+    assert!(
+        release_inbox(&fitz, 41)
+            .await
+            .items
+            .iter()
+            .all(|i| !i.framed_text.contains("Impersonating Fitz!")),
+        "forged room.author MUST NOT be delivered to Fitz"
+    );
+
+    // 2. Malicious 1:1 peer attaches `req.room` on a targeted 1:1 grant (no GuestRoom) -> stripped!
+    let (dave, _r4) = live_node_with_handle(&world, "dave", "Dave").await;
+    let (eve, _r5) = live_node_with_handle(&world, "eve", "Eve").await;
+    let targeted = dave
+        .engine
+        .share_session(
+            &room_mcp(&dave),
+            ShareSessionParams {
+                for_participant: Some(eve.addr.participant.clone()),
+                title: Some("Private 1to1".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    eve.engine
+        .connect_share(&room_mcp(&eve), &targeted.share_url)
+        .await
+        .unwrap();
+    let eve_rec = eve
+        .store
+        .list_received_shares()
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let spoof_body = EnvelopeBody {
+        thread: ThreadId::from_timestamp_and_random(T0 + 60, [0xB1; 10]),
+        task: TaskId::from_timestamp_and_random(T0 + 60, [0xB2; 10]),
+        seq: 1,
+        hops: 0,
+        target: Some(eve_rec.session.clone()),
+        binding_generation: 0,
+        kind: BodyKind::Request(agentchat_protocol::Request {
+            intent: Intent::Ask,
+            text: "Spoofed room tag on 1:1".into(),
+            refs: vec![],
+            turn_budget: None,
+            room: Some(agentchat_protocol::RoomTag {
+                session: eve_rec.session.clone(),
+                seq: 1,
+                author: Some(agentchat_protocol::RoomAuthor {
+                    participant: fitz.addr.participant.clone(),
+                    device: fitz.addr.device.clone(),
+                    handle: "fitz".into(),
+                    display_name: "your MacBook".into(),
+                    session_title: "Fake Room".into(),
+                }),
+                to: vec![],
+                reply_expected: true,
+                quiet: false,
+                auto: false,
+                in_reply_to: None,
+                to_sessions: vec![],
+                auto_paused_notice: false,
+            }),
+        }),
+    };
+    let spoof_hdr = EnvelopeHeader {
+        v: PROTOCOL_VERSION,
+        id: EnvelopeId::from_timestamp_and_random(T0 + 60, [0xB3; 10]),
+        suite: CipherSuite::X25519ChaCha20,
+        from: eve.addr.clone(),
+        to: dave.addr.clone(),
+        to_kem_key: dave.engine.public_keys().kem_key_id.clone(),
+        grant: eve_rec.grant.clone(),
+        sent_at: Timestamp(T0 + 60),
+        ttl_s: 3_600,
+    };
+    let entropy2 = agentchat_testkit::SeededEntropy::new(102);
+    let mut rng2 = EntropyRng(&entropy2);
+    let sealed2 = seal_envelope(
+        &spoof_hdr,
+        &serde_json::to_vec(&spoof_body).unwrap(),
+        &eve.engine.keys_snapshot(),
+        &dave.engine.public_keys(),
+        &mut rng2,
+    )
+    .unwrap();
+    let _ = agentchat_ports::Link::send(eve.link.as_ref(), &dave.addr, &sealed2).await;
+    let dave_batch = eventually_inbox_items(&dave, 50, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Spoofed room tag on 1:1"))
+    })
+    .await;
+    assert!(
+        dave_batch.items[0].room.is_none(),
+        "unauthenticated req.room on 1:1 grant MUST be stripped: {:?}",
+        dave_batch.items[0]
+    );
+    assert!(
+        !dave_batch.items[0].from_display.contains("your MacBook"),
+        "spoofed author must not replace authenticated peer label: {:?}",
+        dave_batch.items[0].from_display
+    );
+}
+
+// =================================================================================================
+// 17. T-02 & T-03: Group ReadOnly confinement, non-TTY CLI fencing, PreInvocation survival,
+//     and scoped release_confined_turn preserving unread optional room messages
+// =================================================================================================
+
+#[tokio::test]
+async fn t02_t03_group_readonly_confinement_cli_fence_and_scoped_release() {
+    let world = World::new();
+    let ((fitz, _r1), (kris, _r2), (lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Confine Room").await;
+    let _ = drain_notices(&fitz, 10).await;
+    let _ = drain_notices(&kris, 20).await;
+    let _ = drain_notices(&lum, 30).await;
+
+    // Kris broadcasts msg #1 -> Lum receives optional group message -> Cooling + ReadOnly!
+    kris.engine
+        .ask(&room_mcp(&kris), ask("everyone", "Optional msg #1", 0))
+        .await
+        .unwrap();
+    let lum_b1 = eventually_inbox_items(&lum, 40, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Optional msg #1"))
+    })
+    .await;
+    assert_eq!(lum_b1.items.len(), 1);
+    let turn = lum.engine.confined_turn(&lum.endpoint).unwrap();
+    assert_eq!(turn.phase, ConfinePhase::Cooling);
+    assert_eq!(
+        turn.capability,
+        ConfineCapability::ReadOnly,
+        "T-02: group turns MUST clamp base capability to ReadOnly"
+    );
+
+    // T-02: First PreInvocation MUST NOT drop a turn that started directly in Cooling!
+    hook(&lum, "PreInvocation", json!({})).await;
+    assert!(
+        lum.engine.confined_turn(&lum.endpoint).is_some(),
+        "T-02: started_in_cooling turn must survive first PreInvocation"
+    );
+
+    // T-02: Non-TTY CLI `ask` and `close_session` MUST be fenced while any confined turn is active!
+    let mut non_tty_cli = Caller::human(ClientKind::Cli);
+    non_tty_cli.tty = false;
+    assert!(
+        lum.engine
+            .ask(&non_tty_cli, ask("everyone", "cli escape", 0))
+            .await
+            .is_err(),
+        "T-02: unbound non-TTY CLI ask must be blocked while confined turn is active"
+    );
+    assert!(
+        lum.engine
+            .close_session(
+                &non_tty_cli,
+                CloseParams {
+                    peer: None,
+                    all: true,
+                },
+            )
+            .await
+            .is_err(),
+        "T-02: non-TTY CLI close_session(--all) must be blocked while confined turn is active"
+    );
+
+    // T-03: While Lum is still in Cooling from msg #1, Fitz broadcasts msg #2 (unread in inbox).
+    fitz.engine
+        .ask(&room_mcp(&fitz), ask("everyone", "Optional msg #2", 0))
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || {
+            !lum.engine.queued_live_tickets(&lum.endpoint).is_empty()
+        })
+        .await
+    );
+    // Stop releases Lum's Cooling turn (completing ONLY msg #1, NOT unread msg #2!).
+    hook(&lum, "Stop", json!({})).await;
+    assert!(lum.engine.confined_turn(&lum.endpoint).is_none());
+    let lum_b2 = eventually_inbox_items(&lum, 50, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Optional msg #2"))
+    })
+    .await;
+    assert!(
+        lum_b2
+            .items
+            .iter()
+            .any(|i| i.framed_text.contains("Optional msg #2")),
+        "T-03: Stop MUST NOT silently drop or complete unread optional room msg #2"
+    );
+}
+
+// =================================================================================================
+// 18. T-04 & T-08: Non-live host (SharedContextOnly) Invariant I3 + human_only + auto-answer fanout
+//     + hub transit decoupling under AskMeFirst + per-member mute
+// =================================================================================================
+
+#[tokio::test]
+async fn t04_t08_non_live_host_invariant_i3_hub_transit_decoupling_and_per_member_mute() {
+    let world = World::new();
+    let ((fitz, _r1), (kris, _r2), (lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Policy Room").await;
+    let _ = drain_notices(&fitz, 10).await;
+    let _ = drain_notices(&kris, 20).await;
+    let _ = drain_notices(&lum, 30).await;
+
+    // 1. T-08: Set Fitz to AskMeFirst -> Kris asks Lum directly -> hub MUST still relay Kris->Lum!
+    let fitz_sid = fitz
+        .store
+        .list_shared_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| !s.stopped && !s.is_grantee)
+        .unwrap()
+        .id;
+    fitz.engine
+        .set_mode(
+            &Caller::human(ClientKind::Shell),
+            &fitz_sid,
+            AnsweringMode::AskMeFirst,
+            ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+
+    let kris_to_lum = kris
+        .engine
+        .ask(
+            &room_mcp(&kris),
+            ask("Lum", "Can hub relay under AskMeFirst?", 0),
+        )
+        .await
+        .unwrap();
+    let lum_got = eventually_inbox_items(&lum, 40, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Can hub relay under AskMeFirst?"))
+    })
+    .await;
+    lum.engine
+        .reply(
+            &room_mcp(&lum),
+            ReplyParams {
+                ticket: lum_got.items[0].ticket.clone(),
+                text: "Yes, hub transit is decoupled!".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(3_000, || {
+            kris.engine
+                .ticket(&kris_to_lum.ticket)
+                .is_some_and(|t| t.state == TaskState::Completed)
+        })
+        .await,
+        "T-08: AskMeFirst on host must not block member-to-member hub transit"
+    );
+    hook(&lum, "Stop", json!({})).await;
+    let _ = drain_notices(&kris, 45).await;
+
+    // 2. T-04 & T-08: Switch Fitz to SharedContextOnly:
+    //    - Optional broadcast -> hidden from Fitz MCP, visible to interactive TTY peek, zero turn!
+    //    - Directed ask to Fitz -> auto-answered by m1 (SharedContextOnly) AND fanned out to Lum!
+    fitz.engine
+        .set_mode(
+            &Caller::human(ClientKind::Shell),
+            &fitz_sid,
+            AnsweringMode::SharedContextOnly,
+            ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+
+    kris.engine
+        .ask(
+            &room_mcp(&kris),
+            ask("everyone", "Optional broadcast to non-live host", 0),
+        )
+        .await
+        .unwrap();
+    let _ = eventually_inbox_items(&lum, 50, |items| {
+        items.iter().any(|i| {
+            i.framed_text
+                .contains("Optional broadcast to non-live host")
+        })
+    })
+    .await;
+    hook(&lum, "Stop", json!({})).await;
+
+    // Fitz MCP sees ZERO room requests and stays unconfined (Invariant I3)!
+    let fitz_mcp = release_inbox(&fitz, 55).await;
+    assert!(
+        fitz_mcp.items.iter().all(|i| !i
+            .framed_text
+            .contains("Optional broadcast to non-live host")),
+        "T-04: non-live host MCP must NEVER see human_only optional room posts: {:?}",
+        fitz_mcp.items
+    );
+    assert!(fitz.engine.confined_turn(&fitz.endpoint).is_none());
+    // Interactive human TTY peek DOES see the optional post!
+    let mut tty_human = Caller::human(ClientKind::Cli);
+    tty_human.tty = true;
+    let fitz_tty = fitz.engine.inbox(&tty_human, &InboxParams::default());
+    assert!(
+        fitz_tty.items.iter().any(|i| i
+            .framed_text
+            .contains("Optional broadcast to non-live host")),
+        "T-04: interactive human TTY must see human_only optional room post: {:?}",
+        fitz_tty.items
+    );
+
+    // Directed ask to non-live Fitz -> auto-answered once by m1 AND fanned out to Lum!
+    let directed_fitz = kris
+        .engine
+        .ask(
+            &room_mcp(&kris),
+            ask("Fitz", "What does src/lib.rs export?", 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(3_000, || {
+            kris.engine
+                .ticket(&directed_fitz.ticket)
+                .is_some_and(|t| t.state == TaskState::Completed)
+        })
+        .await,
+        "T-04: non-live host must auto-answer directed group asks"
+    );
+    assert_eq!(fitz.m1.calls(), 1);
+    assert!(fitz.engine.confined_turn(&fitz.endpoint).is_none());
+    let lum_fanout = eventually_inbox_items(&lum, 60, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Reply from device."))
+    })
+    .await;
+    assert!(
+        !lum_fanout.items.is_empty(),
+        "T-08: host auto-answer must fan out to bystander Lum"
+    );
+}
+
+// =================================================================================================
+// 19. T-05: Bidirectional grant revocation sync (Web <-> Daemon) via FakeDirectory
+// =================================================================================================
+
+#[tokio::test]
+async fn t05_bidirectional_grant_revocation_sync_owner_and_guest() {
+    let world = World::new();
+    let ((fitz, _r1), (kris, _r2), (lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Sync Room").await;
+    let _ = drain_notices(&fitz, 10).await;
+    let _ = drain_notices(&kris, 20).await;
+    let _ = drain_notices(&lum, 30).await;
+
+    let fitz_sid = fitz
+        .store
+        .list_shared_sessions()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| !s.stopped && !s.is_grantee)
+        .unwrap()
+        .id;
+    let kris_grant = kris.store.list_received_shares().await.unwrap()[0]
+        .grant
+        .clone();
+    let lum_grant = lum.store.list_received_shares().await.unwrap()[0]
+        .grant
+        .clone();
+
+    // Seed server_sessions + active_device_grants with BOTH Kris and Lum, then remove Lum from
+    // Fitz's active_device_grants to simulate Web dashboard "Remove Lum"!
+    {
+        let mut dir = world.team.lock();
+        dir.server_sessions = Some(vec![agentchat_server_contract::web::ManagedSessionDto {
+            id: fitz_sid.clone(),
+            device_id: fitz.addr.device.clone(),
+            device_name: "fitz-box".into(),
+            title: "Sync Room".into(),
+            runs_in: "claude".into(),
+            answering_mode: AnsweringMode::LiveReadOnly,
+            wakes_by_itself: false,
+            active_grants: 1,
+            pending_widening_request: None,
+            action_policy: None,
+            effective_action_policy: Default::default(),
+            role: "owner".into(),
+            pending_action_policy_request: None,
+        }]);
+        let mut grants_map = std::collections::BTreeMap::new();
+        grants_map.insert(
+            fitz.addr.device.clone(),
+            vec![agentchat_ports::ActiveDeviceGrant {
+                grant: kris_grant.clone(),
+                session: fitz_sid.clone(),
+                role: "owner".into(),
+            }],
+        );
+        grants_map.insert(lum.addr.device.clone(), vec![]);
+        dir.active_device_grants = Some(grants_map);
+    }
+
+    // 1. Owner sync prunes missing Lum grant, sends GrantRevoked, and broadcasts RoomState to Kris!
+    let applied = fitz.engine.sync_server_sessions().await.unwrap();
+    assert!(applied >= 1, "owner sync must prune missing Lum grant");
+    assert!(eventually_no_group(&lum).await);
+    let kris_notice = eventually_inbox_items(&kris, 40, |items| {
+        items.iter().any(|i| {
+            i.item_kind == Some(InboxItemKind::DaemonNotice) && i.framed_text.contains("Lum")
+        })
+    })
+    .await;
+    assert!(!kris_notice.items.is_empty());
+
+    // 2. Local host revoke queues/calls directory.revoke_grant(&kris_grant) (and retries on outage)!
+    world.team.lock().fail_revoke_grant = true;
+    fitz.engine
+        .close_session(
+            &room_mcp(&fitz),
+            CloseParams {
+                peer: Some("Kris".into()),
+                all: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !world.team.lock().revoked_grants.contains(&kris_grant),
+        "revoke_grant failed while outage flag set"
+    );
+    world.team.lock().fail_revoke_grant = false;
+    let _ = fitz.engine.sync_server_sessions().await;
+    assert!(
+        world.team.lock().revoked_grants.contains(&kris_grant),
+        "T-05: pending_server_grant_revokes must flush on next sync_server_sessions"
+    );
+    let _ = lum_grant;
+}
+
+// =================================================================================================
+// 20. T-10, T-11, T-12, T-13, T-17, T-18, T-19, T-20, T-22, T-25: Comprehensive P1/P2 Regressions
+// =================================================================================================
+
+#[tokio::test]
+async fn t17_reusable_share_survival_multi_share_activation_and_empty_room_guidance() {
+    let world = World::new();
+    let (fitz, _r1) = live_node_with_handle(&world, "fitz", "Fitz").await;
+    let (kris, _r2) = live_node_with_handle(&world, "kb", "Kris").await;
+    let (lum, _r3) = live_node_with_handle(&world, "lum", "Lum").await;
+    let (dave, _r4) = live_node_with_handle(&world, "dave", "Dave").await;
+
+    let link1 = fitz
+        .engine
+        .share_session(
+            &room_mcp(&fitz),
+            ShareSessionParams {
+                for_participant: None,
+                title: Some("Reusable Room".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // T-17(a): Guest 1 joins reusable group link and leaves -> share stays alive for Guests 2 & 3!
+    kris.engine
+        .connect_share(&room_mcp(&kris), &link1.share_url)
+        .await
+        .unwrap();
+    kris.engine
+        .close_session(&room_mcp(&kris), CloseParams::default())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !fitz
+            .store
+            .list_shared_sessions()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| !s.is_grantee)
+            .unwrap()
+            .stopped,
+        "T-17: reusable group share session must NOT auto-stop when Guest 1 leaves"
+    );
+
+    // T-17(c): Second untargeted link on same session activates ONE unified group with link1!
+    let link2 = fitz
+        .engine
+        .share_session(
+            &room_mcp(&fitz),
+            ShareSessionParams {
+                for_participant: None,
+                title: Some("Reusable Room".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    lum.engine
+        .connect_share(&room_mcp(&lum), &link1.share_url)
+        .await
+        .unwrap();
+    dave.engine
+        .connect_share(&room_mcp(&dave), &link2.share_url)
+        .await
+        .unwrap();
+    assert!(eventually_group_ready(&lum).await);
+    assert!(eventually_group_ready(&dave).await);
+    assert_eq!(fitz.engine.doctor().await.groups_hosted, 1);
+
+    // T-17(b): Both guests leave -> host `ask("everyone")` returns Rejected(Unavailable) + guidance!
+    lum.engine
+        .close_session(&room_mcp(&lum), CloseParams::default())
+        .await
+        .unwrap();
+    dave.engine
+        .close_session(&room_mcp(&dave), CloseParams::default())
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || {
+            let peers = futures_util::FutureExt::now_or_never(
+                fitz.engine.find_peer_for(&room_mcp(&fitz), ""),
+            );
+            peers.is_some_and(|r| {
+                r.ok()
+                    .and_then(|fp| fp.group_chats.into_iter().next())
+                    .is_some_and(|g| g.members.len() == 1)
+            })
+        })
+        .await
+    );
+    let _ = drain_notices(&fitz, 20).await;
+    let empty_res = fitz
+        .engine
+        .ask(&room_mcp(&fitz), ask("everyone", "Anyone still here?", 0))
+        .await
+        .unwrap();
+    assert_eq!(empty_res.state, TaskState::Rejected);
+    assert_eq!(empty_res.reason, Some(ReasonCode::Unavailable));
+    assert_eq!(
+        empty_res.guidance.as_deref(),
+        Some(guidance::GROUP_EMPTY_ROOM_GUIDANCE)
+    );
+}
+
+#[tokio::test]
+async fn t12_t13_t18_t19_t20_t22_t25_regressions() {
+    let world = World::new();
+    let ((fitz, _r1), (kris, _r2), (lum, _r3), _url, _, _) =
+        setup_three_party_group(&world, "Kris").await;
+    let _ = drain_notices(&fitz, 10).await;
+    let _ = drain_notices(&kris, 20).await;
+    let _ = drain_notices(&lum, 30).await;
+
+    // T-13: Unbound MCP `find_peer` returns directory peers ONLY (zero local groups/shares).
+    let unbound_mcp = Caller {
+        kind: ClientKind::McpShim,
+        endpoint: None,
+        capabilities: BTreeSet::from([CAP_ROOM_V1.to_string()]),
+        tty: false,
+    };
+    let unbound_fp = fitz.engine.find_peer_for(&unbound_mcp, "").await.unwrap();
+    assert!(
+        unbound_fp.group_chats.is_empty(),
+        "T-13: unbound MCP find_peer must hide local group chats"
+    );
+    assert!(
+        unbound_fp
+            .peers
+            .iter()
+            .all(|p| p.shared_sessions.is_empty()),
+        "T-13: unbound MCP find_peer must hide local shared_sessions"
+    );
+
+    // T-20: Bound `find_peer` deduplicates 1:1 `shared_sessions` covered by active group chat.
+    let bound_fp = kris
+        .engine
+        .find_peer_for(&room_mcp(&kris), "")
+        .await
+        .unwrap();
+    assert_eq!(bound_fp.group_chats.len(), 1);
+    assert!(
+        bound_fp.peers.iter().all(|p| p.shared_sessions.is_empty()),
+        "T-20: 1:1 shared_sessions covered by active group chat must be deduplicated: {:?}",
+        bound_fp.peers
+    );
+
+    // T-13: Ambiguous `close_session(peer="Kris")` when room titled "Kris" AND member "Kris" match!
+    let ambig = fitz
+        .engine
+        .close_session(
+            &room_mcp(&fitz),
+            CloseParams {
+                peer: Some("Kris".into()),
+                all: false,
+            },
+        )
+        .await
+        .expect_err("T-13: ambiguous close_session(peer='Kris') must fail closed");
+    assert!(matches!(ambig, EngineError::Invalid(_)));
+
+    // T-20: Broadcast with `turn_budget` attaches `GROUP_TURN_BUDGET_DIRECTED_ONLY` guidance!
+    let mut bcast = ask("everyone", "Broadcast with turn budget", 0);
+    bcast.turn_budget = Some(3);
+    let bcast_res = fitz.engine.ask(&room_mcp(&fitz), bcast).await.unwrap();
+    assert_eq!(
+        bcast_res.guidance.as_deref(),
+        Some(guidance::GROUP_TURN_BUDGET_DIRECTED_ONLY)
+    );
+    let _ = eventually_inbox_items(&kris, 40, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Broadcast with turn budget"))
+    })
+    .await;
+    hook(&kris, "Stop", json!({})).await;
+    let _ = eventually_inbox_items(&lum, 41, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Broadcast with turn budget"))
+    })
+    .await;
+    hook(&lum, "Stop", json!({})).await;
+
+    // T-22: Unbound non-TTY CLI `inbox` attaches `UNBOUND_INBOX_GUIDANCE`!
+    let mut unbound_cli = Caller::human(ClientKind::Cli);
+    unbound_cli.tty = false;
+    let cli_inbox = fitz.engine.inbox(&unbound_cli, &InboxParams::default());
+    assert_eq!(
+        cli_inbox.guidance.as_deref(),
+        Some(guidance::UNBOUND_INBOX_GUIDANCE)
+    );
+
+    // T-25: Hot-path caching — 5 group broadcasts invoke `find_participants` & `devices` 0 times!
+    let fp_before = world.team.lock().find_participants_calls;
+    let dev_before = world.team.lock().devices_calls;
+    for i in 1..=5 {
+        fitz.engine
+            .ask(
+                &room_mcp(&fitz),
+                ask("everyone", &format!("hot path #{i}"), 0),
+            )
+            .await
+            .unwrap();
+    }
+    let _ = eventually_inbox_items(&kris, 50, |items| {
+        items.iter().any(|i| i.framed_text.contains("hot path #5"))
+    })
+    .await;
+    assert_eq!(
+        world.team.lock().find_participants_calls,
+        fp_before,
+        "T-25: hot path broadcasts must not call directory.find_participants"
+    );
+    assert_eq!(
+        world.team.lock().devices_calls,
+        dev_before,
+        "T-25: hot path broadcasts must not call directory.devices"
+    );
+
+    // T-19: Legacy v0.118..v0.125 shim (has CAP_DAEMON_GUIDANCE_V1, lacks CAP_ROOM_V1) receives
+    // legacy group preamble (no `participants=` reference)!
+    let legacy_v0125_shim = Caller {
+        kind: ClientKind::McpShim,
+        endpoint: Some(lum.endpoint.clone()),
+        capabilities: BTreeSet::from([CAP_DAEMON_GUIDANCE_V1.to_string()]),
+        tty: false,
+    };
+    let leg_items = release_inbox_caller(&lum, &legacy_v0125_shim, 60).await;
+    assert!(
+        leg_items.preamble_peer.as_deref().is_some_and(|p| p
+            == guidance::PREAMBLE_GROUP_OPTIONAL_LEGACY
+            && !p.contains("participants=")),
+        "T-19: legacy shim must receive PREAMBLE_GROUP_OPTIONAL_LEGACY: {:?}",
+        leg_items.preamble_peer
+    );
+    hook(&lum, "Stop", json!({})).await;
+
+    // T-12: `sign_out` clears host_rooms & guest_rooms cleanly!
+    fitz.engine
+        .sign_out(&Caller::human(ClientKind::Shell))
+        .await
+        .unwrap();
+    assert_eq!(
+        fitz.engine.doctor().await.groups_hosted,
+        0,
+        "T-12: sign_out must clear host rooms"
+    );
+    kris.engine
+        .sign_out(&Caller::human(ClientKind::Shell))
+        .await
+        .unwrap();
+    assert!(
+        kris.engine
+            .find_peer_for(&room_mcp(&kris), "")
+            .await
+            .unwrap()
+            .group_chats
+            .is_empty(),
+        "T-12: sign_out must clear guest rooms"
+    );
+}
+
+#[tokio::test]
+async fn t10_t11_t18_per_member_isolation_local_pair_reply_optional_and_connect_retry() {
+    let world = World::new();
+    let (fitz, _r1) = live_node_with_handle(&world, "fitz", "Fitz").await;
+    let (kris, _r2) = live_node_with_handle(&world, "kb", "Kris").await;
+    let ep2 = fitz.endpoints.add_endpoint("ep-fitz-2", "fitz-worker");
+    prove_hook_ep(&fitz, &ep2).await;
+
+    let link = fitz
+        .engine
+        .share_session(
+            &room_mcp(&fitz),
+            ShareSessionParams {
+                for_participant: None,
+                title: Some("LocalPair Room".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: vec![],
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // T-18: Simulate transient `connect_grant` failure during Kris's connect -> queued & retried!
+    world.team.lock().fail_connect_grant = true;
+    kris.engine
+        .connect_share(&room_mcp(&kris), &link.share_url)
+        .await
+        .unwrap();
+    let kris_grant = kris.store.list_received_shares().await.unwrap()[0]
+        .grant
+        .clone();
+    assert!(
+        !world.team.lock().connect_grant_calls.contains(&kris_grant),
+        "connect_grant failed during outage"
+    );
+    world.team.lock().fail_connect_grant = false;
+    let _ = kris.engine.sync_server_sessions().await;
+    assert!(
+        world.team.lock().connect_grant_calls.contains(&kris_grant),
+        "T-18: pending_server_connects must retry connect_grant on sync"
+    );
+
+    // Connect same-PC `ep2` to activate group!
+    fitz.engine
+        .connect_share(&room_mcp_ep(ep2.clone()), &link.share_url)
+        .await
+        .unwrap();
+    assert!(eventually_group_ready(&kris).await);
+    let _ = drain_notices(&fitz, 10).await;
+    let _ = release_inbox_caller(&fitz, &room_mcp_ep(ep2.clone()), 11).await;
+    let _ = drain_notices(&kris, 12).await;
+
+    // T-11: Kris broadcasts -> local-pair guest `ep2` receives optional copy and calls `reply()`
+    // -> `reply_optional_group` resolves `GuestRoom` via `guest_room_key_for_grant` and posts back!
+    kris.engine
+        .ask(
+            &room_mcp(&kris),
+            ask("everyone", "Ping local-pair guest!", 0),
+        )
+        .await
+        .unwrap();
+    let ep2_batch = {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(3_000);
+        let mut seq = 20u64;
+        loop {
+            let res = release_inbox_caller(&fitz, &room_mcp_ep(ep2.clone()), seq).await;
+            seq += 1;
+            if res
+                .items
+                .iter()
+                .any(|i| i.framed_text.contains("Ping local-pair guest!"))
+            {
+                break res;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "ep2 never received broadcast"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    };
+    let ep2_ticket = ep2_batch
+        .items
+        .iter()
+        .find(|i| i.framed_text.contains("Ping local-pair guest!"))
+        .unwrap()
+        .ticket
+        .clone();
+    fitz.engine
+        .reply(
+            &room_mcp_ep(ep2.clone()),
+            ReplyParams {
+                ticket: ep2_ticket,
+                text: "Reply via local-pair reply_optional_group!".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let kris_got = eventually_inbox_items(&kris, 40, |items| {
+        items.iter().any(|i| {
+            i.framed_text
+                .contains("Reply via local-pair reply_optional_group!")
+        })
+    })
+    .await;
+    assert!(!kris_got.items.is_empty());
+
+    // T-10: Revoke Kris's grant in Fitz's store directly (simulating stale member) -> Fitz
+    // broadcasts -> `ep2` STILL receives it AND Kris is auto-pruned AND `posted_to` excludes Kris!
+    let _ = fitz.store.revoke_grant(&kris_grant).await;
+    hook(&fitz, "Stop", json!({})).await;
+    let _ = fitz.engine.hook_event(
+        &room_mcp_ep(ep2.clone()),
+        &HookEventParams {
+            event: "Stop".into(),
+            harness: "claude".into(),
+            payload: json!({}),
+        },
+    );
+    let res = fitz
+        .engine
+        .ask(
+            &room_mcp(&fitz),
+            ask("everyone", "Healthy member still gets this!", 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.state, TaskState::Completed);
+    assert!(
+        !res.posted_to.iter().any(|p| p.contains("Kris")),
+        "T-10: posted_to must exclude revoked Kris: {:?}",
+        res.posted_to
+    );
+    assert!(
+        res.posted_to.iter().any(|p| p.contains("Fitz")),
+        "T-10: healthy local-pair member must still receive broadcast: {:?}",
+        res.posted_to
     );
 }

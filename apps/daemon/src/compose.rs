@@ -1017,6 +1017,7 @@ mod tests {
                 endpoint: Some(ep.id.clone()),
                 intent: Intent::Ask,
                 created_at: now,
+                room: Default::default(),
             },
         );
         let pt = serde_json::to_vec(&outbound).unwrap();

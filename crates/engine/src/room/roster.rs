@@ -1,0 +1,1342 @@
+//! Host/guest room roster management, identity caching off the hot path, `Control::RoomState`
+//! validation & broadcasting, and inbound room authority helpers (`T-01`, `T-06`, `T-08`, `T-11`,
+//! `T-17`, `T-18`, `T-19`, `T-20`, `T-24`, `T-25`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use agentchat_connector_api::RingMode;
+use agentchat_ipc_contract::{GroupMemberSummary, InboxItem};
+use agentchat_policy::{InboxItemKind, PeerOrigin, SafeLabel, build_daemon_notice_doorbell};
+use agentchat_ports::{EndpointId, SharedSessionRecord};
+use agentchat_protocol::{
+    BodyKind, Control, DeviceAddr, DeviceId, EnvelopeBody, EnvelopeHeader, GrantId, Intent,
+    ParticipantId, ReasonCode, RoomAuthor, RoomMember, RoomTag, ShareId, SharedSessionId, ThreadId,
+};
+use agentchat_server_contract::DirectoryParticipant;
+
+use super::model::{GuestRoom, HostRoom, HostRoomMember, MAX_ROOM_THREADS, MemberRegistration};
+use super::{
+    format_member_label, format_safe_peer_member_label, member_disambiguator, resolve_to_label,
+    roster_participant_labels, split_handle_and_display,
+};
+use crate::engine::{
+    Caller, Direction, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS, State, Ticket,
+    sanitize_label,
+};
+
+/// Liveness window (seconds) for marking remote directory devices `online` (`T-20`).
+const DEVICE_ONLINE_WINDOW_SECS: u64 = 90;
+
+/// Parameter object for `Engine::handle_room_state` (`T-26`).
+pub(crate) struct InboundRoomState<'a> {
+    pub header: &'a EnvelopeHeader,
+    pub grant: &'a GrantId,
+    pub session: &'a SharedSessionId,
+    pub rev: u64,
+    pub epoch: u64,
+    pub title: &'a str,
+    pub members: Vec<RoomMember>,
+}
+
+impl Engine {
+    /// Generates a fresh non-zero random epoch for a new `HostRoom` incarnation (`T-19`).
+    pub(crate) fn next_room_epoch(&self) -> u64 {
+        self.inner.ids.u64().max(1)
+    }
+
+    /// Refreshes cached own handle, display name, and device name off the message hot path (`T-25`).
+    pub(crate) async fn refresh_own_identity_cache(&self) {
+        let me = self.me();
+        let fallback_display = self.display_name();
+        if let Ok(people) = self.inner.directory.find_participants("").await
+            && let Some(mine) = people.into_iter().find(|p| p.id == me.participant)
+        {
+            let (handle, display) = split_handle_and_display(
+                Some(mine.handle.as_str()),
+                Some(mine.display_name.as_str()),
+                &fallback_display,
+            );
+            let dev_name = mine
+                .devices
+                .iter()
+                .find(|d| d.id == me.device && !d.revoked)
+                .map(|d| sanitize_label(&d.name, MAX_LABEL_CHARS, ""))
+                .filter(|s| !s.is_empty());
+            let mut st = self.state();
+            if !handle.is_empty() {
+                st.own_handle_cache = Some(handle);
+            }
+            if !display.is_empty() {
+                st.own_display_name_cache = Some(display);
+            }
+            if let Some(dn) = dev_name {
+                st.own_device_name_cache = Some(dn);
+            }
+        }
+        if self.state().own_device_name_cache.is_none() {
+            let dn = self.display_device_name().await;
+            if !dn.is_empty() {
+                self.state().own_device_name_cache = Some(dn);
+            }
+        }
+    }
+
+    /// Returns this participant's directory handle (without `@`) when known, preferring cache (`T-25`).
+    pub(crate) async fn own_handle(&self) -> Option<String> {
+        if let Some(h) = self.state().own_handle_cache.clone() {
+            return Some(h);
+        }
+        self.refresh_own_identity_cache().await;
+        self.state().own_handle_cache.clone()
+    }
+
+    pub(crate) async fn directory_participant(
+        &self,
+        participant: &ParticipantId,
+    ) -> Option<DirectoryParticipant> {
+        let people = self.inner.directory.find_participants("").await.ok()?;
+        people.into_iter().find(|p| &p.id == participant)
+    }
+
+    /// Synchronous zero-I/O own `RoomAuthor` builder using cached identity (`T-25`).
+    #[must_use]
+    pub(crate) fn own_room_author(&self, session_title: &str) -> RoomAuthor {
+        let me = self.me();
+        let (cached_handle, cached_display) = {
+            let st = self.state();
+            (
+                st.own_handle_cache.clone(),
+                st.own_display_name_cache.clone(),
+            )
+        };
+        let (handle, display_name) = split_handle_and_display(
+            cached_handle.as_deref(),
+            cached_display.as_deref(),
+            &self.display_name(),
+        );
+        RoomAuthor {
+            participant: me.participant,
+            device: me.device,
+            handle,
+            display_name,
+            session_title: sanitize_label(session_title, MAX_LABEL_CHARS, "Shared session"),
+        }
+    }
+
+    /// Synchronous zero-I/O host roster builder using cached own identity (`T-06`, `T-25`).
+    #[must_use]
+    pub(crate) fn host_room_roster_members(&self, room: &HostRoom) -> Vec<RoomMember> {
+        let me = self.me();
+        let own_author = self.own_room_author(&room.title);
+        let own_device_name = self
+            .state()
+            .own_device_name_cache
+            .clone()
+            .unwrap_or_else(|| sanitize_label(&self.display_name(), MAX_LABEL_CHARS, ""));
+        let mut out = Vec::with_capacity(room.members.len() + 1);
+        out.push(RoomMember {
+            participant: me.participant,
+            device: me.device,
+            handle: own_author.handle,
+            display_name: own_author.display_name,
+            device_name: own_device_name,
+            session_title: sanitize_label(&room.title, MAX_LABEL_CHARS, "Shared session"),
+            host: true,
+            legacy: false,
+            session: Some(room.session.clone()),
+        });
+        let mut ordered: Vec<&HostRoomMember> = room.members.values().collect();
+        ordered.sort_by(|a, b| a.join_order.cmp(&b.join_order).then(a.grant.cmp(&b.grant)));
+        for m in ordered {
+            out.push(m.to_room_member());
+        }
+        out
+    }
+
+    /// Fetches a `(ParticipantId, DeviceId) -> online` liveness map from the directory (`T-20`).
+    pub(crate) async fn directory_device_online_map(
+        &self,
+    ) -> BTreeMap<(ParticipantId, DeviceId), bool> {
+        let now = self.now();
+        let cutoff = now.saturating_sub_secs(DEVICE_ONLINE_WINDOW_SECS);
+        let Ok(people) = self.inner.directory.find_participants("").await else {
+            return BTreeMap::new();
+        };
+        let mut map = BTreeMap::new();
+        for p in people {
+            for d in p.devices {
+                let is_online = !d.revoked && d.last_seen_at >= cutoff;
+                map.insert((p.id.clone(), d.id), is_online);
+            }
+        }
+        map
+    }
+
+    pub(crate) async fn host_room_member_summaries(
+        &self,
+        room: &HostRoom,
+        online_map: Option<&BTreeMap<(ParticipantId, DeviceId), bool>>,
+    ) -> Vec<GroupMemberSummary> {
+        let fetched;
+        let online_lookup = match online_map {
+            Some(m) => m,
+            None => {
+                fetched = self.directory_device_online_map().await;
+                &fetched
+            }
+        };
+        let roster = self.host_room_roster_members(room);
+        let me = self.me();
+        roster
+            .into_iter()
+            .map(|m| {
+                let is_self = m.session.as_ref() == Some(&room.session)
+                    || (m.host && m.participant == me.participant && m.device == me.device);
+                let is_local = m.participant == me.participant && m.device == me.device;
+                let online = if is_self || is_local {
+                    true
+                } else {
+                    online_lookup
+                        .get(&(m.participant.clone(), m.device.clone()))
+                        .copied()
+                        .unwrap_or(false)
+                };
+                GroupMemberSummary {
+                    is_self,
+                    participant: m.participant,
+                    handle: m.handle,
+                    display_name: m.display_name,
+                    device: (!m.device_name.is_empty()).then_some(m.device_name),
+                    session_title: (!m.session_title.is_empty()).then_some(m.session_title),
+                    host: m.host,
+                    online,
+                    legacy: m.legacy,
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn guest_room_member_summaries(
+        &self,
+        room: &GuestRoom,
+        online_map: Option<&BTreeMap<(ParticipantId, DeviceId), bool>>,
+    ) -> Vec<GroupMemberSummary> {
+        let me = self.me();
+        let is_local_guest = room.host == me;
+        room.members
+            .iter()
+            .map(|m| {
+                let is_self = is_self_member(
+                    m,
+                    &me,
+                    room.self_session.as_ref(),
+                    if is_local_guest {
+                        room.self_session_title.as_deref()
+                    } else {
+                        None
+                    },
+                );
+                let is_local = m.participant == me.participant && m.device == me.device;
+                let online = if is_self || is_local {
+                    true
+                } else if let Some(lookup) = online_map {
+                    lookup
+                        .get(&(m.participant.clone(), m.device.clone()))
+                        .copied()
+                        .unwrap_or(false)
+                } else {
+                    true
+                };
+                GroupMemberSummary {
+                    participant: m.participant.clone(),
+                    handle: m.handle.clone(),
+                    display_name: m.display_name.clone(),
+                    device: (!m.device_name.is_empty()).then(|| m.device_name.clone()),
+                    session_title: (!m.session_title.is_empty()).then(|| m.session_title.clone()),
+                    host: m.host,
+                    is_self,
+                    online,
+                    legacy: m.legacy,
+                }
+            })
+            .collect()
+    }
+
+    /// Resolves the canonical `GuestRoom` map key for `grant` (direct hit OR `local_pairs`
+    /// `grant_a_to_b` -> `grant_b_to_a`, `T-11`).
+    #[must_use]
+    pub(crate) fn guest_room_key_for_grant(st: &State, grant: &GrantId) -> Option<GrantId> {
+        if st.guest_rooms.contains_key(grant) {
+            return Some(grant.clone());
+        }
+        st.local_pairs
+            .values()
+            .find(|p| p.contains_grant(grant))
+            .and_then(|p| {
+                st.guest_rooms
+                    .contains_key(&p.grant_b_to_a)
+                    .then(|| p.grant_b_to_a.clone())
+            })
+    }
+
+    /// Verifies that an inbound envelope with `RoomTag.session == tag_session` arrived on an
+    /// authenticated `GuestRoom` whose `host == header.from` and `host_session == tag_session`
+    /// (`T-01`). Returns `None` on any spoofed or 1:1 envelope.
+    #[must_use]
+    pub(crate) fn room_binding_for_inbound(
+        &self,
+        header: &EnvelopeHeader,
+        tag_session: &SharedSessionId,
+    ) -> Option<GrantId> {
+        let st = self.state();
+        let key = Self::guest_room_key_for_grant(&st, &header.grant)?;
+        let gr = st.guest_rooms.get(&key)?;
+        if st.revoked_received.contains(&key) {
+            return None;
+        }
+        if gr.host == header.from && gr.host_session == *tag_session {
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `Some(room_session)` iff `caller` is the host endpoint answering an inbound
+    /// ticket from an active member of that `HostRoom` (`T-11`).
+    #[must_use]
+    pub(crate) fn host_room_for_caller(
+        &self,
+        caller: &Caller,
+        ticket: &Ticket,
+    ) -> Option<SharedSessionId> {
+        if ticket.direction != Direction::Inbound {
+            return None;
+        }
+        let room_sid = ticket.room.room_session.as_ref()?;
+        let caller_ep = caller.endpoint.as_ref().or(ticket.endpoint.as_ref())?;
+        let st = self.state();
+        let hr = st.host_rooms.get(room_sid)?;
+        if !hr.active || &hr.endpoint != caller_ep {
+            return None;
+        }
+        let is_member = hr.members.contains_key(&ticket.grant)
+            || hr
+                .members
+                .values()
+                .any(|m| m.outbound_grant.as_ref() == Some(&ticket.grant));
+        is_member.then(|| room_sid.clone())
+    }
+
+    /// Records a bounded non-default thread -> `(host, host_session)` association (`T-13`).
+    pub(crate) fn record_room_thread(
+        &self,
+        thread: &ThreadId,
+        host: &DeviceAddr,
+        room_session: &SharedSessionId,
+    ) -> bool {
+        let mut st = self.state();
+        let val = (host.clone(), room_session.clone());
+        if st.room_threads.get(thread) == Some(&val) {
+            return false;
+        }
+        while st.room_threads.len() >= MAX_ROOM_THREADS {
+            if let Some(oldest) = st.room_threads_order.pop_front() {
+                st.room_threads.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        st.room_threads.insert(thread.clone(), val);
+        st.room_threads_order.push_back(thread.clone());
+        true
+    }
+
+    pub(crate) async fn emit_room_daemon_notice(
+        &self,
+        ep: &EndpointId,
+        room_title: &str,
+        text: String,
+        participants: Vec<String>,
+        room_session: Option<SharedSessionId>,
+        room_host: Option<DeviceAddr>,
+    ) {
+        let ticket = self.inner.ids.task();
+        let thread = self.inner.ids.thread();
+        let now = self.now();
+        let safe_title = SafeLabel::new(room_title).as_str().to_string();
+        let entry = InboxEntry {
+            endpoint: Some(ep.clone()),
+            item: InboxItem {
+                ticket: ticket.clone(),
+                thread,
+                from_display: self.inner.cfg.brand.product_name.to_string(),
+                intent: Intent::Inform,
+                framed_text: text,
+                received_at: now,
+                turns_remaining: None,
+                source: PeerOrigin::Peer,
+                from_device: None,
+                item_kind: Some(InboxItemKind::DaemonNotice),
+                room: Some(safe_title.clone()),
+                to: None,
+                participants,
+                reply_expected: None,
+            },
+            is_note: false,
+            human_only: false,
+            lease: None,
+            nudged: false,
+            last_ring_floor: false,
+            peer: None,
+            live_capability: None,
+            session_closed_title: None,
+            origin_evidence: None,
+            peer_route_grant: None,
+            session: None,
+            seq: 0,
+            reply_optional: false,
+            quiet_ride_along: false,
+            room_session,
+            room_host,
+            source_envelope_id: None,
+        };
+        self.state().inbox.push(entry);
+        self.persist_inbox().await;
+        if self.confined_turn(ep).is_none() {
+            let bell = build_daemon_notice_doorbell(
+                self.inner.ids.envelope(),
+                self.inner.cfg.brand.product_name,
+                &safe_title,
+                ticket,
+                now,
+            );
+            let _ = self
+                .inner
+                .endpoints
+                .ring(ep, bell, RingMode::IdleOrQueue)
+                .await;
+        }
+        self.bump();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Host-hub room lifecycle (share, redeem cap, join, leave, remove, close)
+    // -----------------------------------------------------------------------------------------
+
+    /// Creates or updates the `HostRoom` record when an untargeted share (`group = true`) is
+    /// created on `session` (`T-17`, `T-24`, `T-25`, `T-26`). Records `share_id` in
+    /// `room.group_shares` strictly at `share_session` issuance.
+    pub(crate) async fn ensure_host_room_for_share(
+        &self,
+        session: &SharedSessionRecord,
+        share_id: &ShareId,
+        group_capable: bool,
+    ) {
+        if !group_capable {
+            return;
+        }
+        if self.state().own_handle_cache.is_none() || self.state().own_device_name_cache.is_none() {
+            self.refresh_own_identity_cache().await;
+        }
+        let safe_title = SafeLabel::new(&session.title).as_str().to_string();
+        let epoch = self.next_room_epoch();
+        let should_rebroadcast = {
+            let mut st = self.state();
+            let entry = st
+                .host_rooms
+                .entry(session.id.clone())
+                .or_insert_with(|| HostRoom::new(session, epoch));
+            entry.group_capable = true;
+            let title_changed = entry.title != safe_title;
+            entry.title = safe_title;
+            entry.endpoint = session.endpoint.clone();
+            entry.group_shares.insert(share_id.clone());
+            if entry.active && title_changed {
+                entry.rev = entry.rev.saturating_add(1);
+                Some(entry.clone())
+            } else {
+                None
+            }
+        };
+        self.persist_rooms().await;
+        if let Some(room_snapshot) = should_rebroadcast {
+            let roster = self.host_room_roster_members(&room_snapshot);
+            self.broadcast_room_state(&room_snapshot, &roster, None)
+                .await;
+        }
+    }
+
+    /// Enforces `Limits.room_max_members` (total participants including host) on `ShareRedeem`
+    /// and local-pair connects for group-eligible shares (`T-17`: counts ONLY `group_shares`
+    /// grants, never targeted 1:1 shares on the same session).
+    pub(crate) async fn host_room_can_accept_member(
+        &self,
+        session_id: &SharedSessionId,
+        incoming_grant: &GrantId,
+    ) -> Result<(), EngineError> {
+        let max_members = usize::from(self.limits().room_max_members);
+        let active_grants = self.grants_for_session(session_id).await;
+        let mut distinct_other_grants: BTreeSet<GrantId> = BTreeSet::new();
+        {
+            let st = self.state();
+            if let Some(room) = st.host_rooms.get(session_id) {
+                for g in &active_grants {
+                    if g == incoming_grant {
+                        continue;
+                    }
+                    let is_group_grant = room.members.contains_key(g)
+                        || st
+                            .grant_shares
+                            .get(g)
+                            .is_some_and(|sh| room.group_shares.contains(sh))
+                        || st
+                            .local_pairs
+                            .get(g)
+                            .is_some_and(|p| room.group_shares.contains(&p.share));
+                    if is_group_grant {
+                        distinct_other_grants.insert(g.clone());
+                    }
+                }
+                for g in room.members.keys() {
+                    if g != incoming_grant {
+                        distinct_other_grants.insert(g.clone());
+                    }
+                }
+            }
+        }
+        // Host occupies 1 slot; total members after admitting `incoming_grant` would be 1 + others + 1.
+        if distinct_other_grants.len() + 2 > max_members {
+            return Err(EngineError::Forbidden(format!(
+                "group chat has reached the maximum of {max_members} members"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Registers or updates a member on a group-capable owner session (`T-17`, `T-19`, `T-24`, `T-25`, `T-26`).
+    pub(crate) async fn host_room_register_member(&self, reg: MemberRegistration<'_>) {
+        let share_allows_group = {
+            let st = self.state();
+            let in_group_shares = st.host_rooms.get(&reg.owner_session.id).is_some_and(|r| {
+                r.group_shares.contains(reg.share) || r.members.contains_key(reg.grant)
+            });
+            let share_is_group = st
+                .owner_shares
+                .get(reg.share)
+                .map(|s| s.group)
+                .unwrap_or(in_group_shares);
+            share_is_group || in_group_shares
+        };
+        if !share_allows_group {
+            return;
+        }
+        // Skip directory round-trip for same-PC local pairs (`T-25`).
+        let (handle, display_name) = if reg.local_pair {
+            let own = self.own_room_author(reg.session_title);
+            (own.handle, own.display_name)
+        } else {
+            let dir = self.directory_participant(&reg.peer.participant).await;
+            split_handle_and_display(
+                dir.as_ref().map(|p| p.handle.as_str()),
+                dir.as_ref().map(|p| p.display_name.as_str()),
+                reg.pinned_display,
+            )
+        };
+
+        // Re-check session-not-stopped and grant-not-revoked AFTER directory await (`T-17`).
+        let still_valid = self
+            .session_record(&reg.owner_session.id)
+            .await
+            .is_ok_and(|s| !s.stopped)
+            && self
+                .inner
+                .store
+                .grant(reg.grant)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|g| !g.revoked && g.expires_at.is_none_or(|e| e > self.now()));
+        if !still_valid {
+            return;
+        }
+
+        let safe_dev = sanitize_label(reg.device_name, MAX_LABEL_CHARS, "");
+        let safe_title = SafeLabel::new(reg.session_title).as_str().to_string();
+        let epoch = self.next_room_epoch();
+
+        let (
+            became_active,
+            is_new_member,
+            should_broadcast,
+            should_unicast_resync,
+            room_snapshot,
+            newcomer_label,
+        ) = {
+            let mut st = self.state();
+            let room = st
+                .host_rooms
+                .entry(reg.owner_session.id.clone())
+                .or_insert_with(|| HostRoom::new(reg.owner_session, epoch));
+            room.title = SafeLabel::new(&reg.owner_session.title)
+                .as_str()
+                .to_string();
+            let was_active = room.active;
+            let prev_member = room.members.get(reg.grant).cloned();
+            let existed = prev_member.is_some();
+            let join_order = prev_member.as_ref().map_or_else(
+                || {
+                    let next = room.next_join_order;
+                    room.next_join_order = room.next_join_order.saturating_add(1);
+                    next
+                },
+                |m| m.join_order,
+            );
+            let member = HostRoomMember {
+                grant: reg.grant.clone(),
+                participant: reg.peer.participant.clone(),
+                device: reg.peer.device.clone(),
+                handle,
+                display_name,
+                device_name: safe_dev,
+                session: reg.member_session.clone(),
+                session_title: safe_title,
+                legacy: reg.legacy,
+                local_pair: reg.local_pair,
+                outbound_grant: reg.outbound_grant,
+                local_endpoint: reg.local_endpoint,
+                join_order,
+                share: Some(reg.share.clone()),
+            };
+            let metadata_changed = prev_member.as_ref().is_some_and(|old| {
+                old.legacy != member.legacy
+                    || old.session_title != member.session_title
+                    || old.device_name != member.device_name
+                    || old.display_name != member.display_name
+                    || old.handle != member.handle
+                    || old.session != member.session
+            });
+            let newcomer_label = member.label();
+            room.members.insert(reg.grant.clone(), member);
+            if !room.active {
+                // Activate when 2+ members hold grants from ANY share in `room.group_shares` (`T-17`),
+                // never evicting other `group_shares` members!
+                let eligible_count = room
+                    .members
+                    .values()
+                    .filter(|m| {
+                        m.share
+                            .as_ref()
+                            .is_some_and(|sh| room.group_shares.contains(sh))
+                    })
+                    .count();
+                if eligible_count >= 2 {
+                    room.active = true;
+                }
+            }
+            let became_active = !was_active && room.active;
+            let is_new = !existed;
+            let should_broadcast = room.active && (became_active || is_new || metadata_changed);
+            let should_unicast_resync =
+                room.active && !should_broadcast && !reg.legacy && !reg.local_pair;
+            if should_broadcast {
+                room.rev = room.rev.saturating_add(1);
+            }
+            (
+                became_active,
+                is_new,
+                should_broadcast,
+                should_unicast_resync,
+                room.clone(),
+                newcomer_label,
+            )
+        };
+
+        self.persist_rooms().await;
+
+        if should_unicast_resync {
+            // Unicast current `RoomState` on every `SessionConnect` from a `room_v1` member (`T-19`).
+            let roster = self.host_room_roster_members(&room_snapshot);
+            if let Some(member) = room_snapshot.members.get(reg.grant) {
+                self.unicast_room_state(&room_snapshot, member, &roster)
+                    .await;
+            }
+            return;
+        }
+
+        if !should_broadcast {
+            return;
+        }
+        let roster = self.host_room_roster_members(&room_snapshot);
+        self.broadcast_room_state(&room_snapshot, &roster, Some(reg.grant))
+            .await;
+
+        if became_active || is_new_member {
+            // Structured `participants` carries the full roster; keep notice text clean (`T-24`).
+            let safe_room_title = SafeLabel::new(&room_snapshot.title);
+            let notice_text =
+                format!("[agent-chat] {newcomer_label} joined \"{safe_room_title}\".");
+            self.emit_room_daemon_notice(
+                &room_snapshot.endpoint,
+                &room_snapshot.title,
+                notice_text,
+                roster_participant_labels(&roster),
+                Some(room_snapshot.session.clone()),
+                Some(self.me()),
+            )
+            .await;
+        }
+    }
+
+    pub(crate) async fn unicast_room_state(
+        &self,
+        room: &HostRoom,
+        member: &HostRoomMember,
+        roster: &[RoomMember],
+    ) {
+        if member.legacy || member.local_pair {
+            return;
+        }
+        let body = EnvelopeBody {
+            thread: self.inner.ids.thread(),
+            task: self.inner.ids.task(),
+            seq: 0,
+            hops: 0,
+            target: Some(member.session.clone()),
+            binding_generation: 0,
+            kind: BodyKind::Control(Control::RoomState {
+                grant: member.grant.clone(),
+                session: room.session.clone(),
+                rev: room.rev,
+                title: SafeLabel::new(&room.title).as_str().to_string(),
+                members: roster.to_vec(),
+                epoch: room.epoch,
+            }),
+        };
+        let _ = self
+            .send_body(&member.device_addr(), &member.grant, body, false)
+            .await;
+    }
+
+    pub(crate) async fn broadcast_room_state(
+        &self,
+        room: &HostRoom,
+        roster: &[RoomMember],
+        just_joined_grant: Option<&GrantId>,
+    ) {
+        let me = self.me();
+        let safe_title = SafeLabel::new(&room.title).as_str().to_string();
+        let mut local_notices: Vec<(EndpointId, String)> = Vec::new();
+        // Update in-memory GuestRoom for every same-PC local-pair member.
+        {
+            let mut st = self.state();
+            for member in room.members.values() {
+                if !member.local_pair {
+                    continue;
+                }
+                let Some(ep_b) = member.local_endpoint.clone() else {
+                    continue;
+                };
+                let prev = st.guest_rooms.get(&member.grant).cloned();
+                let gr = GuestRoom {
+                    grant: member.grant.clone(),
+                    host: me.clone(),
+                    host_session: room.session.clone(),
+                    local_endpoint: ep_b.clone(),
+                    rev: room.rev,
+                    title: safe_title.clone(),
+                    default_thread: prev
+                        .as_ref()
+                        .and_then(|p| p.default_thread.clone())
+                        .or_else(|| room.default_thread.clone()),
+                    last_seq: prev.as_ref().map_or(0, |p| p.last_seq),
+                    members: roster.to_vec(),
+                    self_session: Some(member.session.clone()),
+                    self_session_title: Some(member.session_title.clone()),
+                    epoch: room.epoch,
+                    muted_members: prev
+                        .as_ref()
+                        .map_or_else(BTreeSet::new, |p| p.muted_members.clone()),
+                };
+                if just_joined_grant != Some(&member.grant)
+                    && let Some(notice) = diff_roster_notice(
+                        &safe_title,
+                        prev.as_ref().map(|p| p.members.as_slice()),
+                        roster,
+                        &me,
+                        Some(&member.session),
+                        Some(&member.session_title),
+                        false,
+                    )
+                {
+                    local_notices.push((ep_b, notice));
+                }
+                st.guest_rooms.insert(member.grant.clone(), gr);
+            }
+        }
+        if !local_notices.is_empty() {
+            let participants = roster_participant_labels(roster);
+            for (ep, text) in local_notices {
+                self.emit_room_daemon_notice(
+                    &ep,
+                    &safe_title,
+                    text,
+                    participants.clone(),
+                    Some(room.session.clone()),
+                    Some(me.clone()),
+                )
+                .await;
+            }
+        }
+        self.persist_rooms().await;
+
+        // Send `Control::RoomState` ONLY to remote, non-legacy (`room_v1`-capable) members.
+        for member in room.members.values() {
+            self.unicast_room_state(room, member, roster).await;
+        }
+    }
+
+    /// Removes one member from a `HostRoom`, fails open bridged tickets aimed at the leaver with
+    /// `TaskState::Rejected(ReasonCode::Unavailable)`, broadcasts updated `Control::RoomState`,
+    /// and emits a group-leave `DaemonNotice` on the host.
+    ///
+    /// Returns `Some(leaver_label)` iff `grant` belonged to an active `HostRoom`.
+    pub(crate) async fn host_room_remove_member(&self, grant: &GrantId) -> Option<String> {
+        let (removed_member, room_snapshot, was_active) = {
+            let mut st = self.state();
+            let room_sid = st
+                .host_rooms
+                .iter()
+                .find(|(_, r)| {
+                    r.members.contains_key(grant)
+                        || r.members
+                            .values()
+                            .any(|m| m.outbound_grant.as_ref() == Some(grant))
+                })
+                .map(|(sid, _)| sid.clone())?;
+            let room = st.host_rooms.get_mut(&room_sid)?;
+            let member_key = if room.members.contains_key(grant) {
+                grant.clone()
+            } else {
+                room.members
+                    .iter()
+                    .find(|(_, m)| m.outbound_grant.as_ref() == Some(grant))
+                    .map(|(k, _)| k.clone())?
+            };
+            let member = room.members.remove(&member_key)?;
+            room.next_seq_by_member.remove(&member_key);
+            room.recent_optional_tasks.remove(&member_key);
+            let was_active = room.active;
+            if was_active {
+                room.rev = room.rev.saturating_add(1);
+            }
+            let room_cloned = room.clone();
+            if member.local_pair {
+                st.guest_rooms.remove(&member.grant);
+            }
+            (member, room_cloned, was_active)
+        };
+
+        self.fail_room_relays_for_grant(&removed_member.grant, ReasonCode::Unavailable)
+            .await;
+        self.persist_rooms().await;
+
+        if !was_active {
+            return None;
+        }
+
+        let leaver_label = removed_member.label();
+        let roster = self.host_room_roster_members(&room_snapshot);
+        self.broadcast_room_state(&room_snapshot, &roster, None)
+            .await;
+
+        let safe_title = SafeLabel::new(&room_snapshot.title);
+        let notice_text = format!("[agent-chat] {leaver_label} left \"{safe_title}\".");
+        self.emit_room_daemon_notice(
+            &room_snapshot.endpoint,
+            &room_snapshot.title,
+            notice_text,
+            roster_participant_labels(&roster),
+            Some(room_snapshot.session.clone()),
+            Some(self.me()),
+        )
+        .await;
+        Some(leaver_label)
+    }
+
+    /// Returns `true` iff `grant` currently belongs to an active `HostRoom` member (`T-17`).
+    #[must_use]
+    pub(crate) fn is_active_host_room_member(&self, grant: &GrantId) -> bool {
+        let st = self.state();
+        st.host_rooms.values().any(|r| {
+            r.active
+                && (r.members.contains_key(grant)
+                    || r.members
+                        .values()
+                        .any(|m| m.outbound_grant.as_ref() == Some(grant)))
+        })
+    }
+
+    /// Tears down a `HostRoom` completely when the host closes the shared session.
+    pub(crate) async fn host_room_close(&self, session_id: &SharedSessionId) {
+        let removed_room = self.state().host_rooms.remove(session_id);
+        if let Some(room) = removed_room {
+            {
+                let mut st = self.state();
+                for m in room.members.values() {
+                    if m.local_pair {
+                        st.guest_rooms.remove(&m.grant);
+                    }
+                }
+            }
+            self.fail_room_relays_for_session(session_id, ReasonCode::Unavailable)
+                .await;
+            self.persist_rooms().await;
+        }
+    }
+
+    pub(crate) async fn forget_guest_room(&self, grant: &GrantId) {
+        if self.state().guest_rooms.remove(grant).is_some() {
+            self.persist_rooms().await;
+        }
+    }
+
+    /// Guest side: handles an authenticated `Control::RoomState` roster broadcast from the host hub
+    /// (`T-01`, `T-06`, `T-18`, `T-19`, `T-24`).
+    pub(crate) async fn handle_room_state(
+        &self,
+        inbound: InboundRoomState<'_>,
+    ) -> Result<(), EngineError> {
+        let InboundRoomState {
+            header,
+            grant,
+            session,
+            rev,
+            epoch,
+            title,
+            members,
+        } = inbound;
+        if &header.grant != grant {
+            return Err(EngineError::Forbidden(
+                "room_state grant mismatch".to_string(),
+            ));
+        }
+        if members.len() > usize::from(self.limits().room_max_members) {
+            return Err(EngineError::Invalid(
+                "room_state exceeds member cap".to_string(),
+            ));
+        }
+        if self.state().revoked_received.contains(grant) {
+            return Err(EngineError::Forbidden("grant revoked".to_string()));
+        }
+        // Reject explicitly non-group (targeted / pre-update) grants (`T-01`).
+        if self.state().grant_group_eligible.get(grant).copied() == Some(false) {
+            return Err(EngineError::Forbidden(
+                "grant is not group-eligible".to_string(),
+            ));
+        }
+        // Verify local mirror grant is active, non-expired, and belongs to a grantee session (`T-01`).
+        let now = self.now();
+        let local_grant = self
+            .inner
+            .store
+            .grant(grant)
+            .await?
+            .filter(|g| !g.revoked && g.expires_at.is_none_or(|e| e > now))
+            .ok_or_else(|| {
+                EngineError::Forbidden(
+                    "room_state grant is missing, revoked, or expired".to_string(),
+                )
+            })?;
+        let local_session = self
+            .inner
+            .store
+            .get_shared_session(&local_grant.session)
+            .await?
+            .filter(|s| !s.stopped && s.is_grantee)
+            .ok_or_else(|| {
+                EngineError::Forbidden(
+                    "room_state rejected on owner reverse route or stopped session".to_string(),
+                )
+            })?;
+
+        let received = self
+            .inner
+            .store
+            .list_received_shares()
+            .await?
+            .into_iter()
+            .find(|r| &r.grant == grant && r.owner == header.from && &r.session == session)
+            .ok_or_else(|| {
+                EngineError::Forbidden(
+                    "room_state does not match any active received share".to_string(),
+                )
+            })?;
+        let local_endpoint = self
+            .received_share_owner_endpoint(&received)
+            .await
+            .unwrap_or(local_session.endpoint.clone());
+
+        let me = self.me();
+        let clean_title = SafeLabel::new(title).as_str().to_string();
+        let clean_members: Vec<RoomMember> = members
+            .into_iter()
+            .map(|m| RoomMember {
+                participant: m.participant,
+                device: m.device,
+                handle: sanitize_label(m.handle.trim().trim_start_matches('@'), 40, ""),
+                display_name: sanitize_label(&m.display_name, MAX_LABEL_CHARS, "unnamed"),
+                device_name: sanitize_label(&m.device_name, MAX_LABEL_CHARS, ""),
+                session_title: sanitize_label(&m.session_title, MAX_LABEL_CHARS, ""),
+                host: m.host,
+                legacy: m.legacy,
+                session: m.session,
+            })
+            .collect();
+
+        // Validate roster structural invariants (`T-01`):
+        // 1. Exactly 1 host matching `header.from`.
+        let hosts: Vec<&RoomMember> = clean_members.iter().filter(|m| m.host).collect();
+        if hosts.len() != 1
+            || hosts[0].participant != header.from.participant
+            || hosts[0].device != header.from.device
+        {
+            return Err(EngineError::Forbidden(
+                "room_state roster must contain exactly one host matching sender".to_string(),
+            ));
+        }
+        // 2. Roster includes self (`me`).
+        let includes_self = clean_members.iter().any(|m| {
+            m.session.as_ref() == Some(&local_session.id)
+                || (m.participant == me.participant && m.device == me.device)
+        });
+        if !includes_self {
+            return Err(EngineError::Forbidden(
+                "room_state roster does not include this device".to_string(),
+            ));
+        }
+        // 3. Zero duplicate member keys.
+        let mut seen_keys = BTreeSet::new();
+        for m in &clean_members {
+            if !seen_keys.insert(member_identity_key(m)) {
+                return Err(EngineError::Invalid(
+                    "room_state roster contains duplicate members".to_string(),
+                ));
+            }
+        }
+
+        let late_arrival = !self.state().pending_room_state_connects.contains(grant);
+        let notice = {
+            let mut st = self.state();
+            if let Some(existing) = st.guest_rooms.get(grant) {
+                // Accept any `rev` when `epoch` differs (`T-19`), otherwise require strictly increasing `rev`.
+                let same_epoch = existing.epoch == epoch;
+                if same_epoch && existing.rev >= rev {
+                    return Ok(());
+                }
+            }
+            let prev = st.guest_rooms.get(grant).cloned();
+            let notice = diff_roster_notice(
+                &clean_title,
+                prev.as_ref().map(|p| p.members.as_slice()),
+                &clean_members,
+                &me,
+                Some(&local_session.id),
+                None,
+                late_arrival,
+            );
+            st.guest_rooms.insert(
+                grant.clone(),
+                GuestRoom {
+                    grant: grant.clone(),
+                    host: header.from.clone(),
+                    host_session: session.clone(),
+                    local_endpoint: local_endpoint.clone(),
+                    rev,
+                    title: clean_title.clone(),
+                    default_thread: prev.as_ref().and_then(|p| p.default_thread.clone()),
+                    last_seq: if prev.as_ref().is_some_and(|p| p.epoch != epoch) {
+                        0
+                    } else {
+                        prev.as_ref().map_or(0, |p| p.last_seq)
+                    },
+                    members: clean_members.clone(),
+                    self_session: Some(local_session.id.clone()),
+                    self_session_title: Some(local_session.title.clone()),
+                    epoch,
+                    muted_members: prev
+                        .as_ref()
+                        .map_or_else(BTreeSet::new, |p| p.muted_members.clone()),
+                },
+            );
+            notice
+        };
+        self.persist_rooms().await;
+
+        if let Some(text) = notice {
+            self.emit_room_daemon_notice(
+                &local_endpoint,
+                &clean_title,
+                text,
+                roster_participant_labels(&clean_members),
+                Some(session.clone()),
+                Some(header.from.clone()),
+            )
+            .await;
+        } else {
+            self.bump();
+        }
+        Ok(())
+    }
+
+    /// Extracts group-chat display metadata on a guest receiving a verified `req.room = Some(tag)`
+    /// envelope, tracks `last_seq` gaps with checked math (`T-20`), resolves speaker labels
+    /// against `GuestRoom.members` + `sender_label(PeerOrigin::Peer, ...)` (`T-01`), and returns
+    /// `(room_title, from_label, to_label, participants, host_addr, needs_persist)`.
+    pub(crate) fn guest_room_inbound_meta(
+        &self,
+        header: &EnvelopeHeader,
+        thread: &ThreadId,
+        tag: &RoomTag,
+    ) -> (String, String, String, Vec<String>, DeviceAddr, bool) {
+        let mut st = self.state();
+        let mut gap = 0u64;
+        let mut needs_persist = false;
+        let guest_key = Self::guest_room_key_for_grant(&st, &header.grant);
+        let (title, roster, host_addr) = if let Some(ref gk) = guest_key
+            && let Some(gr) = st.guest_rooms.get_mut(gk)
+        {
+            if tag.seq > 0 {
+                if gr.last_seq > 0 && tag.seq > gr.last_seq.saturating_add(1) {
+                    gap = tag.seq.saturating_sub(gr.last_seq).saturating_sub(1);
+                }
+                if tag.seq > gr.last_seq {
+                    gr.last_seq = tag.seq;
+                    needs_persist = true;
+                }
+            }
+            if gr.default_thread.is_none() {
+                gr.default_thread = Some(thread.clone());
+                needs_persist = true;
+            }
+            (gr.title.clone(), gr.members.clone(), gr.host.clone())
+        } else {
+            ("group chat".to_string(), Vec::new(), header.from.clone())
+        };
+        if gap > 0 {
+            st.group_seq_gaps = st.group_seq_gaps.saturating_add(gap);
+        }
+        drop(st);
+
+        if self.record_room_thread(thread, &host_addr, &tag.session) {
+            needs_persist = true;
+        }
+
+        let own_display = self.display_name();
+        let from_label = match &tag.author {
+            Some(author) => {
+                // Resolve against roster by `(participant, device, session_title)` first so
+                // same-PC sibling sessions disambiguate accurately (`T-01`, `T-06`).
+                let matched = roster
+                    .iter()
+                    .find(|m| {
+                        m.participant == author.participant
+                            && m.device == author.device
+                            && !author.session_title.is_empty()
+                            && m.session_title == author.session_title
+                    })
+                    .or_else(|| {
+                        roster.iter().find(|m| {
+                            m.participant == author.participant && m.device == author.device
+                        })
+                    });
+                if let Some(m) = matched {
+                    let disambig = member_disambiguator(m, &roster);
+                    format_safe_peer_member_label(
+                        &m.handle,
+                        &m.display_name,
+                        disambig,
+                        &own_display,
+                    )
+                } else {
+                    format_safe_peer_member_label(
+                        &author.handle,
+                        &author.display_name,
+                        None,
+                        &own_display,
+                    )
+                }
+            }
+            None => roster
+                .iter()
+                .find(|m| m.host)
+                .map(|m| {
+                    let disambig = member_disambiguator(m, &roster);
+                    format_safe_peer_member_label(
+                        &m.handle,
+                        &m.display_name,
+                        disambig,
+                        &own_display,
+                    )
+                })
+                .unwrap_or_else(|| "host".to_string()),
+        };
+        let to_label = resolve_to_label(&tag.to, &tag.to_sessions, &roster);
+        let participants = roster_participant_labels(&roster);
+        (
+            title,
+            from_label,
+            to_label,
+            participants,
+            host_addr,
+            needs_persist,
+        )
+    }
+
+    /// Formats a safe verified speaker label for a `RoomAuthor` against a `GuestRoom` roster (`T-01`).
+    #[must_use]
+    pub(crate) fn guest_room_author_label(
+        &self,
+        author: &RoomAuthor,
+        roster: &[RoomMember],
+    ) -> String {
+        let own_display = self.display_name();
+        let matched = roster
+            .iter()
+            .find(|m| {
+                m.participant == author.participant
+                    && m.device == author.device
+                    && !author.session_title.is_empty()
+                    && m.session_title == author.session_title
+            })
+            .or_else(|| {
+                roster
+                    .iter()
+                    .find(|m| m.participant == author.participant && m.device == author.device)
+            });
+        if let Some(m) = matched {
+            let disambig = member_disambiguator(m, roster);
+            format_safe_peer_member_label(&m.handle, &m.display_name, disambig, &own_display)
+        } else {
+            format_safe_peer_member_label(&author.handle, &author.display_name, None, &own_display)
+        }
+    }
+
+    /// Populates `group_title` and `members` for `ConnectResult` / `ShareSessionResult` (`T-11`).
+    pub(crate) async fn group_roster_for_grant(
+        &self,
+        grant: &GrantId,
+    ) -> (Option<String>, Vec<GroupMemberSummary>) {
+        let gr = {
+            let st = self.state();
+            Self::guest_room_key_for_grant(&st, grant).and_then(|k| st.guest_rooms.get(&k).cloned())
+        };
+        if let Some(gr) = gr {
+            let online_map = self.directory_device_online_map().await;
+            let members = self.guest_room_member_summaries(&gr, Some(&online_map));
+            return (Some(gr.title), members);
+        }
+        (None, Vec::new())
+    }
+
+    pub(crate) async fn group_roster_for_host_session(
+        &self,
+        session: &SharedSessionId,
+    ) -> (Option<String>, Vec<GroupMemberSummary>) {
+        let Some(hr) = self
+            .state()
+            .host_rooms
+            .get(session)
+            .filter(|r| r.active)
+            .cloned()
+        else {
+            return (None, Vec::new());
+        };
+        let members = self.host_room_member_summaries(&hr, None).await;
+        (Some(hr.title), members)
+    }
+}
+
+/// Unique identity key for a `RoomMember`, preferring `session` when present (`T-06`).
+pub(crate) fn member_identity_key(m: &RoomMember) -> (ParticipantId, DeviceId, String) {
+    let discriminator = m
+        .session
+        .as_ref()
+        .map_or_else(|| m.session_title.clone(), |s| s.as_str().to_string());
+    (m.participant.clone(), m.device.clone(), discriminator)
+}
+
+/// Exact self-membership test preferring `RoomMember.session == self_session` (`T-06`).
+pub(crate) fn is_self_member(
+    m: &RoomMember,
+    me: &DeviceAddr,
+    self_session: Option<&SharedSessionId>,
+    local_session_title: Option<&str>,
+) -> bool {
+    if let (Some(ms), Some(ss)) = (m.session.as_ref(), self_session) {
+        return ms == ss;
+    }
+    if let Some(st) = local_session_title {
+        !m.host && m.participant == me.participant && m.device == me.device && m.session_title == st
+    } else {
+        m.participant == me.participant && m.device == me.device
+    }
+}
+
+fn diff_roster_notice(
+    title: &str,
+    prev: Option<&[RoomMember]>,
+    next: &[RoomMember],
+    me: &DeviceAddr,
+    self_session: Option<&SharedSessionId>,
+    local_session_title: Option<&str>,
+    late_initial_arrival: bool,
+) -> Option<String> {
+    let safe_title = SafeLabel::new(title);
+    match prev {
+        None => {
+            let newest = next.iter().rev().find(|m| !m.host)?;
+            if is_self_member(newest, me, self_session, local_session_title) {
+                if late_initial_arrival && next.len() >= 2 {
+                    return Some(format!("[agent-chat] Joined group chat \"{safe_title}\"."));
+                }
+                return None;
+            }
+            let who = format_member_label(&newest.handle, &newest.display_name);
+            Some(format!("[agent-chat] {who} joined \"{safe_title}\"."))
+        }
+        Some(old) => {
+            let old_keys: BTreeSet<_> = old.iter().map(member_identity_key).collect();
+            let new_keys: BTreeSet<_> = next.iter().map(member_identity_key).collect();
+
+            let added: Vec<String> = next
+                .iter()
+                .filter(|m| {
+                    !old_keys.contains(&member_identity_key(m))
+                        && !is_self_member(m, me, self_session, local_session_title)
+                })
+                .map(|m| format_member_label(&m.handle, &m.display_name))
+                .collect();
+            if !added.is_empty() {
+                return Some(format!(
+                    "[agent-chat] {} joined \"{safe_title}\".",
+                    added.join(", ")
+                ));
+            }
+            let removed: Vec<String> = old
+                .iter()
+                .filter(|m| {
+                    !new_keys.contains(&member_identity_key(m))
+                        && !is_self_member(m, me, self_session, local_session_title)
+                })
+                .map(|m| format_member_label(&m.handle, &m.display_name))
+                .collect();
+            if !removed.is_empty() {
+                return Some(format!(
+                    "[agent-chat] {} left \"{safe_title}\".",
+                    removed.join(", ")
+                ));
+            }
+            None
+        }
+    }
+}

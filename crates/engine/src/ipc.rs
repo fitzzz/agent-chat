@@ -910,7 +910,7 @@ impl IpcServer {
             }
             IpcMethod::ShareOpen => {
                 let p: ShareOpenParams = params(raw)?;
-                to_value(&engine.open_share(&p.url).await?)
+                to_value(&engine.open_share_for_caller(&caller, &p.url).await?)
             }
             IpcMethod::ShareRevoke => {
                 let p: ShareRevokeParams = params(raw)?;

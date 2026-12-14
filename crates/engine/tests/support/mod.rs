@@ -24,9 +24,9 @@ use agentchat_platform_api::{
 };
 use agentchat_policy::{Cleared, Doorbell, InboundDelivery, QuietNote};
 use agentchat_ports::{
-    AckToken, AnswerError, AnswerOutcome, AnswerScope, Answerer, Directory, DirectoryError,
-    Disposition, EndpointId, EndpointSummary, Endpoints, Incoming, Link, LinkError, LinkKind,
-    ListenerId, ListenerWake, LiveListener, Reachability, Readiness,
+    AckToken, ActiveDeviceGrant, AnswerError, AnswerOutcome, AnswerScope, Answerer, Directory,
+    DirectoryError, Disposition, EndpointId, EndpointSummary, Endpoints, Incoming, Link, LinkError,
+    LinkKind, ListenerId, ListenerWake, LiveListener, Reachability, Readiness,
 };
 use agentchat_protocol::{
     AnsweringMode, B64, DeviceAddr, DeviceId, GrantId, ParticipantId, SealedEnvelope, ShareId,
@@ -68,6 +68,13 @@ pub struct DirState {
     pub fail_devices_network: bool,
     pub fail_update_keys: bool,
     pub update_keys_calls: usize,
+    pub find_participants_calls: usize,
+    pub devices_calls: usize,
+    pub active_device_grants: Option<BTreeMap<DeviceId, Vec<ActiveDeviceGrant>>>,
+    pub revoked_grants: Vec<GrantId>,
+    pub fail_revoke_grant: bool,
+    pub connect_grant_calls: Vec<GrantId>,
+    pub fail_connect_grant: bool,
     pub event_log: Vec<String>,
     pub reconfigured_urls: Vec<String>,
     pub credentials_cleared: usize,
@@ -178,10 +185,10 @@ impl Directory for NodeDirectory {
         Self: 'b,
     {
         Box::pin(async move {
+            let mut st = self.team.lock();
+            st.find_participants_calls += 1;
             let q = query.to_lowercase();
-            Ok(self
-                .team
-                .lock()
+            Ok(st
                 .participants
                 .iter()
                 .filter(|p| {
@@ -202,7 +209,8 @@ impl Directory for NodeDirectory {
         Self: 'b,
     {
         Box::pin(async move {
-            let st = self.team.lock();
+            let mut st = self.team.lock();
+            st.devices_calls += 1;
             if st.fail_devices_network {
                 return Err(DirectoryError::Network(
                     "simulated transient directory outage".into(),
@@ -533,6 +541,67 @@ impl Directory for NodeDirectory {
                 Some(settings) => Ok(settings),
                 None => Err(DirectoryError::NotImplemented("fetch_user_settings")),
             }
+        })
+    }
+    fn connect_grant<'a, 'g, 'r, 'b>(
+        &'a self,
+        grant: &'g GrantId,
+        _req: &'r agentchat_server_contract::ConnectGrantRequest,
+    ) -> BoxFuture<'b, Result<(), DirectoryError>>
+    where
+        'a: 'b,
+        'g: 'b,
+        'r: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            let mut st = self.team.lock();
+            if st.fail_connect_grant {
+                return Err(DirectoryError::Network(
+                    "simulated connect_grant outage".into(),
+                ));
+            }
+            st.connect_grant_calls.push(grant.clone());
+            Ok(())
+        })
+    }
+    fn active_device_grants<'a, 'b>(
+        &'a self,
+    ) -> BoxFuture<'b, Result<Vec<ActiveDeviceGrant>, DirectoryError>>
+    where
+        'a: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            match &self.team.lock().active_device_grants {
+                Some(map) => Ok(map.get(&self.me.device).cloned().unwrap_or_default()),
+                None => Err(DirectoryError::NotImplemented("active_device_grants")),
+            }
+        })
+    }
+    fn revoke_grant<'a, 'g, 'b>(
+        &'a self,
+        grant: &'g GrantId,
+    ) -> BoxFuture<'b, Result<(), DirectoryError>>
+    where
+        'a: 'b,
+        'g: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            let mut st = self.team.lock();
+            if st.fail_revoke_grant {
+                return Err(DirectoryError::Network(
+                    "simulated revoke_grant outage".into(),
+                ));
+            }
+            st.revoked_grants.push(grant.clone());
+            if let Some(map) = st.active_device_grants.as_mut() {
+                for list in map.values_mut() {
+                    list.retain(|g| &g.grant != grant);
+                }
+            }
+            Ok(())
         })
     }
 }

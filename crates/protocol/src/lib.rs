@@ -378,6 +378,14 @@ const fn is_false(v: &bool) -> bool {
     !*v
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if signature"
+)]
+const fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Daemon-attested speaker identity stamped ONLY by the host hub on relayed group messages
 /// (ICR GROUP-CHAT-001). Recipients never trust relayed content above `PeerOrigin::Peer`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -417,6 +425,13 @@ pub struct RoomTag {
     /// Optional parent ticket when a member answers a reply-optional group post via `reply`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_reply_to: Option<TaskId>,
+    /// Exact addressed member session IDs (disambiguates multi-device and same-PC siblings).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to_sessions: Vec<SharedSessionId>,
+    /// `true` iff this envelope carries the hub's auto-streak pause notice (intercepted pre-policy
+    /// on `v0.129+` daemons and rendered from local Ring-0 static guidance; ignored by `v0.128`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_paused_notice: bool,
 }
 
 /// One connected member inside a `Control::RoomState` roster broadcast (ICR GROUP-CHAT-001).
@@ -435,6 +450,9 @@ pub struct RoomMember {
     pub host: bool,
     #[serde(default)]
     pub legacy: bool,
+    /// Globally unique session ID for this member (host's session or guest's paired session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SharedSessionId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -634,6 +652,9 @@ pub enum Control {
         rev: u64,
         title: String,
         members: Vec<RoomMember>,
+        /// Random per-`HostRoom` incarnation epoch; guests accept any `rev` when `epoch` changes.
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        epoch: u64,
     },
 }
 
@@ -1013,7 +1034,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<Control>(v).unwrap(), disconnect);
         let room_state = Control::RoomState {
             grant,
-            session,
+            session: session.clone(),
             rev: 1,
             title: "Business Automation Plan".into(),
             members: vec![RoomMember {
@@ -1025,11 +1046,31 @@ mod tests {
                 session_title: "Business Automation Plan".into(),
                 host: true,
                 legacy: false,
+                session: Some(session.clone()),
             }],
+            epoch: 42,
         };
         let v = serde_json::to_value(&room_state).unwrap();
         assert_eq!(v["control"], "room_state");
         assert_eq!(serde_json::from_value::<Control>(v).unwrap(), room_state);
+        // v0.128.0 RoomState without `epoch` or member `session` deserializes cleanly.
+        let v128_room_state: Control = serde_json::from_value(serde_json::json!({
+            "control": "room_state",
+            "grant": GrantId::from_timestamp_and_random(1, [1; 10]),
+            "session": session,
+            "rev": 2,
+            "title": "Plan",
+            "members": [{
+                "participant": ParticipantId::from_timestamp_and_random(1, [4; 10]),
+                "device": DeviceId::from_timestamp_and_random(1, [5; 10]),
+                "display_name": "Fitz"
+            }]
+        }))
+        .unwrap();
+        assert!(matches!(
+            v128_room_state,
+            Control::RoomState { epoch: 0, ref members, .. } if members[0].session.is_none()
+        ));
     }
 
     #[test]
@@ -1082,14 +1123,25 @@ mod tests {
             quiet: false,
             auto: true,
             in_reply_to: Some(TaskId::from_timestamp_and_random(1, [5; 10])),
+            to_sessions: vec![SharedSessionId::from_timestamp_and_random(1, [3; 10])],
+            auto_paused_notice: false,
         };
         let req = Request {
             room: Some(room_tag),
             ..legacy_req
         };
-        let roundtrip_req: Request =
-            serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+        let req_val = serde_json::to_value(&req).unwrap();
+        assert!(req_val["room"].get("auto_paused_notice").is_none());
+        let roundtrip_req: Request = serde_json::from_value(req_val).unwrap();
         assert_eq!(roundtrip_req, req);
+        // v0.128.0 RoomTag without `to_sessions` or `auto_paused_notice` deserializes cleanly.
+        let v128_tag: RoomTag = serde_json::from_value(serde_json::json!({
+            "session": SharedSessionId::from_timestamp_and_random(1, [9; 10]),
+            "seq": 1
+        }))
+        .unwrap();
+        assert!(v128_tag.to_sessions.is_empty());
+        assert!(!v128_tag.auto_paused_notice);
     }
 
     #[test]

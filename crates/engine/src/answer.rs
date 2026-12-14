@@ -577,13 +577,14 @@ impl Engine {
                     needs_owner: false,
                     redactions: 0,
                     binding_generation: session.binding_generation,
-                    sources,
+                    sources: sources.clone(),
                 },
                 author: None,
             }),
         };
         match self.send_body(&d.from, &d.grant, body, false).await {
             Ok(SendOutcome::Sent { redactions, .. }) => {
+                let ticket_snap = self.ticket(&d.body.task);
                 self.remove_local_task_bridge(&d.body.task).await;
                 let _ = self
                     .inner
@@ -591,6 +592,12 @@ impl Engine {
                     .task_set(&d.body.task, TaskState::Completed, None, None)
                     .await;
                 self.set_ticket_state(&d.body.task, TaskState::Completed, None);
+                // `T-08`: Fan out host's automatic answer (`SharedContextOnly` /
+                // `ReadOnlySideHelper`) to group bystanders!
+                if let Some(ref tk) = ticket_snap {
+                    self.finalize_host_reply_fanout(None, tk, &text, &sources)
+                        .await;
+                }
                 let (from_display, _) = self.peer_display(&d.from).await;
                 let safe_title =
                     sanitize_label(&session.title, MAX_LABEL_CHARS, "a shared session");
@@ -690,6 +697,8 @@ impl Engine {
                         quiet_ride_along: false,
                         room_session: None,
                         room_host: None,
+                        human_only: false,
+                        source_envelope_id: None,
                     });
                     true
                 } else {

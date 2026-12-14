@@ -346,6 +346,8 @@ impl Engine {
                 .await;
             self.bump();
         }
+        // `T-07`: Also fail & forward any hub `RoomRelayBridge` keyed by this `hub_task`.
+        Box::pin(self.fail_room_relay_for_hub_task(task, state, reason)).await;
     }
 
     /// Re-sends every due `Reserved`/`Sent` outbox record with its IDENTICAL sealed envelope
@@ -372,6 +374,36 @@ impl Engine {
                     .outbox_set(&rec.envelope_id, OutboxState::Failed, rec.attempts, now)
                     .await;
                 continue;
+            }
+            // `T-10`: Drop queued non-control room data envelopes whose grant is now revoked so
+            // removed/revoked peers never receive stale outbox retries!
+            if let Ok(hdr) = serde_json::from_slice::<agentchat_protocol::EnvelopeHeader>(
+                rec.sealed.hdr.as_bytes(),
+            ) {
+                let grant_revoked = self.state().revoked_received.contains(&hdr.grant)
+                    || matches!(
+                        self.inner.store.grant(&hdr.grant).await,
+                        Ok(Some(g)) if g.revoked
+                    );
+                let is_non_control_data = self
+                    .state()
+                    .outbox_meta
+                    .get(&rec.envelope_id)
+                    .is_some_and(|m| m.task.is_some());
+                if grant_revoked && is_non_control_data {
+                    if let Some(meta) = self.state().outbox_meta.remove(&rec.envelope_id) {
+                        pruned_meta = true;
+                        if let Some(task) = meta.task {
+                            expired_tasks.push(task);
+                        }
+                    }
+                    let _ = self
+                        .inner
+                        .store
+                        .outbox_set(&rec.envelope_id, OutboxState::Failed, rec.attempts, now)
+                        .await;
+                    continue;
+                }
             }
             let attempts = rec.attempts.saturating_add(1);
             let needs_receipt = self

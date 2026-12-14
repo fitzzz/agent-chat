@@ -64,9 +64,25 @@ impl Engine {
                 report.uncertain_rings += 1;
             }
         }
+        if let Ok(Some(url)) = self
+            .inner
+            .platform
+            .secrets
+            .get("agentchat/server-url")
+            .await
+            && let Ok(url) = String::from_utf8(url.to_vec())
+        {
+            self.state().server_url.get_or_insert(url);
+        }
         self.load_own_devices().await;
         self.load_local_pairs().await;
         self.load_local_task_bridges().await;
+        self.load_grant_expiries().await;
+        self.load_grant_shares().await;
+        self.load_grant_group_eligible().await;
+        self.load_server_paired_grants().await;
+        self.load_pending_server_grant_revokes().await;
+        self.load_pending_server_connects().await;
         self.load_rooms().await;
         self.load_room_relays().await;
         let before = self.state().holds.len();
@@ -76,6 +92,7 @@ impl Engine {
         self.load_pending_redeems().await;
         self.load_session_grants().await;
         self.load_revoked_received().await;
+        self.prune_stale_rooms_and_members().await;
         self.load_leases().await;
         self.load_rate_state().await;
         self.load_outbox_meta().await;
@@ -90,16 +107,6 @@ impl Engine {
         self.load_confined_turns().await;
         self.reap_dead_sessions().await;
         let _ = self.inner.store.prune(self.now()).await;
-        if let Ok(Some(url)) = self
-            .inner
-            .platform
-            .secrets
-            .get("agentchat/server-url")
-            .await
-            && let Ok(url) = String::from_utf8(url.to_vec())
-        {
-            self.state().server_url.get_or_insert(url);
-        }
         let server_url = self.state().server_url.clone();
         // Verify stored enrollment/bearer origin matches the active server URL (ES-14).
         let current_origin = server_url
@@ -169,6 +176,7 @@ impl Engine {
         report.resumed_envelopes += self.resume_pending_loopback().await;
         report.resumed_envelopes += self.resume_pending_answer_jobs().await;
         report.resent_envelopes = self.retry_outbox().await;
+        self.refresh_own_identity_cache().await;
         self.reannounce_room_caps().await;
         if self.inner.identity.rotated || self.inner.identity.keys_unpublished() {
             self.publish_device_keys().await;
@@ -385,6 +393,7 @@ impl Engine {
                         self.refresh_sessions_view().await;
                     }
                     if n % SETTINGS_EVERY_TICKS == 1 {
+                        self.refresh_own_identity_cache().await;
                         let _ = self.sync_server_sessions().await;
                         let _ = self.sync_setting_requests().await;
                         self.publish_local_presence().await;
@@ -392,6 +401,7 @@ impl Engine {
                     }
                     if n.is_multiple_of(PRUNE_EVERY_TICKS) {
                         let _ = self.inner.store.prune(self.now()).await;
+                        self.sweep_expired_room_relays().await;
                         self.prune_terminal_tickets();
                     }
                 }

@@ -57,9 +57,8 @@ use crate::engine::{
     MAX_TRACKED_THREADS, Ticket, sanitize_label,
 };
 use crate::holds::DecideOutcome;
-use crate::local::LocalPair;
 use crate::origin::{OriginEvidence, PeerRouteKey};
-use crate::room::{GuestRoom, HostRoom, route_key_with_rooms};
+use crate::room::route_key_for_live_item;
 
 /// `local_settings` key of the account-wide "Actions from my other computers" default.
 pub const ACCOUNT_OWN_COMPUTERS_KEY: &str = "account_allow_own_computer_actions";
@@ -133,6 +132,14 @@ pub struct ConfinedTurn {
     /// Host device address when this turn belongs to a group chat (ICR GROUP-CHAT-001).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_host: Option<DeviceAddr>,
+    /// `true` when this turn started directly in `Cooling` (optional-only group wake); the first
+    /// `PreInvocation` clears this flag instead of releasing confinement (`T-02`).
+    #[serde(default)]
+    pub started_in_cooling: bool,
+    /// Exact set of inbound tickets released into this confined turn so `release_confined_turn`
+    /// never prematurely completes unread later arrivals (`T-03`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub released_tickets: BTreeSet<TaskId>,
 }
 
 /// A pending action escalation (Wait-or-Park decision card).
@@ -235,26 +242,18 @@ pub(crate) struct LiveBatchState {
 /// Decides whether `entry` may be released under `filter`; `batch` enforces at most one directed
 /// live request per release while coalescing `reply_optional` / quiet ride-along entries from the
 /// same group room.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "pure inbox filter over borrowed Engine::state maps"
-)]
 pub(crate) fn live_entry_visible(
     filter: &LiveFilter,
     me: &DeviceAddr,
-    local_pairs: &BTreeMap<GrantId, LocalPair>,
-    host_rooms: &BTreeMap<SharedSessionId, HostRoom>,
-    guest_rooms: &BTreeMap<GrantId, GuestRoom>,
+    st: &crate::engine::State,
     entry: &InboxEntry,
     batch: &mut LiveBatchState,
 ) -> bool {
     let is_live = entry.live_capability.is_some();
     let entry_route = entry.peer.as_ref().map(|p| {
-        route_key_with_rooms(
+        route_key_for_live_item(
             me,
-            local_pairs,
-            host_rooms,
-            guest_rooms,
+            st,
             p,
             entry.peer_route_grant.as_ref(),
             entry.room_host.as_ref(),
@@ -1750,11 +1749,9 @@ impl Engine {
             Some(t) if t.phase == ConfinePhase::Answering => {
                 LiveFilter::OnlyTicket(t.ticket.clone())
             }
-            Some(t) => LiveFilter::SamePeer(route_key_with_rooms(
+            Some(t) => LiveFilter::SamePeer(route_key_for_live_item(
                 &me,
-                &st.local_pairs,
-                &st.host_rooms,
-                &st.guest_rooms,
+                &st,
                 &t.peer,
                 t.peer_route_grant.as_ref(),
                 t.room_host.as_ref(),
@@ -1957,15 +1954,14 @@ impl Engine {
                             | TaskState::Canceled
                             | TaskState::Failed,
                         ) => {
-                            let base_cap = match &turn.session {
-                                Some(sid) => self
-                                    .session_record(sid)
-                                    .await
-                                    .map_or(ConfineCapability::ReadOnly, |s| {
-                                        self.live_ask_capability(&s)
-                                    }),
-                                None => ConfineCapability::ReadOnly,
+                            let session_rec = match &turn.session {
+                                Some(sid) => self.session_record(sid).await.ok(),
+                                None => None,
                             };
+                            let base_cap = self.turn_base_capability(
+                                session_rec.as_ref(),
+                                turn.room_session.is_some(),
+                            );
                             turn.phase = ConfinePhase::Cooling;
                             turn.capability = base_cap;
                             turn.allow_once_digests.clear();
@@ -1996,10 +1992,12 @@ impl Engine {
                                     waiting: 0,
                                     content_waiters: 0,
                                     live_approved: true,
-                                    reply_optional: false,
-                                    room_session: turn.room_session.clone(),
-                                    room_host: turn.room_host.clone(),
-                                    room_author_label: None,
+                                    room: crate::room::RoomTicketMeta {
+                                        reply_optional: false,
+                                        room_session: turn.room_session.clone(),
+                                        room_host: turn.room_host.clone(),
+                                        room_author_label: None,
+                                    },
                                 });
                         }
                     }
@@ -2008,12 +2006,13 @@ impl Engine {
                 restored.push(turn);
             }
         }
-        // Restore parked action holds whose turn survived restart (ES-33).
+        // Restore parked action holds whose turn survived restart (both Answering & Cooling, `T-02`).
         for (hold_id, saved) in saved_actions {
-            let turn_active =
-                self.state().turns.get(&saved.endpoint).is_some_and(|t| {
-                    t.ticket == saved.ticket && t.phase == ConfinePhase::Answering
-                });
+            let turn_active = self
+                .state()
+                .turns
+                .get(&saved.endpoint)
+                .is_some_and(|t| t.ticket == saved.ticket);
             if !turn_active {
                 actions_pruned = true;
                 continue;
@@ -2090,9 +2089,27 @@ impl Engine {
         }
     }
 
+    /// Canonical base confinement capability for a live turn: ALWAYS `ReadOnly` for group-chat
+    /// turns regardless of standing session `ActionPolicy` (`T-02`).
+    #[must_use]
+    pub(crate) fn turn_base_capability(
+        &self,
+        session: Option<&agentchat_ports::SharedSessionRecord>,
+        is_room: bool,
+    ) -> ConfineCapability {
+        if is_room {
+            return ConfineCapability::ReadOnly;
+        }
+        match session {
+            Some(s) => self.live_ask_capability(s),
+            None => ConfineCapability::ReadOnly,
+        }
+    }
+
     /// Mints (or advances) the confined turn when live peer content is released to the agent.
     /// Fails closed if the private confine marker or encrypted turn state cannot be persisted
-    /// (ES-30), and resumes `DeliveryUncertain` inbound tickets to `Working` on content pull (ES-66).
+    /// (ES-30), isolates per-ticket resume failures (`T-18`), and resumes `DeliveryUncertain`
+    /// inbound tickets to `Working` on content pull (ES-66).
     pub(crate) async fn begin_confined_turns(
         &self,
         endpoint: &EndpointId,
@@ -2101,23 +2118,74 @@ impl Engine {
         if released.is_empty() {
             return Ok(());
         }
-        // Choose the primary ticket for this confined turn: if ANY released entry is a directed
-        // ticket (`!reply_optional`), start in `ConfinePhase::Answering` on that ticket; if ALL
-        // released entries are `reply_optional`, start directly in `ConfinePhase::Cooling` (full
-        // PreToolUse fences + 0600 marker ON, zero Stop nudge, zero NoAnswer escalation).
+        // Isolate per-ticket resume failures (`T-18`) so one vanished/closed ticket in a coalesced
+        // batch never drops confinement for the healthy tickets!
         let mut resolved: Vec<(Ticket, ConfineCapability)> = Vec::with_capacity(released.len());
+        let mut first_missing: Option<TaskId> = None;
         for (ticket_id, capability) in released {
-            let Some(t) = self.ticket(&ticket_id).filter(|t| t.can_resume_inbound()) else {
-                return Err(EngineError::NotFound(format!("inbound ticket {ticket_id}")));
-            };
-            resolved.push((t, capability));
+            if let Some(t) = self.ticket(&ticket_id).filter(|t| t.can_resume_inbound()) {
+                resolved.push((t, capability));
+            } else if first_missing.is_none() {
+                first_missing = Some(ticket_id);
+            }
         }
+        if resolved.is_empty() {
+            let missing = first_missing.map_or_else(String::new, |id| id.to_string());
+            return Err(EngineError::NotFound(format!("inbound ticket {missing}")));
+        }
+
+        // If an active `Cooling` turn is already running for this endpoint and ALL newly released
+        // items are `reply_optional` in the same room, append them to `released_tickets` (`T-03`).
+        let all_optional = resolved.iter().all(|(t, _)| t.room.reply_optional);
+        let appended_existing_cooling = if all_optional {
+            let mut st = self.state();
+            if let Some(existing) = st.turns.get_mut(endpoint)
+                && existing.phase == ConfinePhase::Cooling
+                && existing.room_session.is_some()
+                && resolved
+                    .iter()
+                    .all(|(t, _)| t.room.room_session == existing.room_session)
+            {
+                for (t, _) in &resolved {
+                    existing.released_tickets.insert(t.task.clone());
+                }
+                st.live_turn_reservations.remove(endpoint);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if appended_existing_cooling {
+            self.persist_confined_turns_strict().await?;
+            for (t, _) in &resolved {
+                if t.state == TaskState::DeliveryUncertain {
+                    let _ = self
+                        .inner
+                        .store
+                        .task_set(&t.task, TaskState::Working, None, None)
+                        .await;
+                    self.set_ticket_state(&t.task, TaskState::Working, None);
+                }
+            }
+            self.bump();
+            return Ok(());
+        }
+
         let primary_idx = resolved
             .iter()
-            .position(|(t, _)| !t.reply_optional)
+            .position(|(t, _)| !t.room.reply_optional)
             .unwrap_or(resolved.len() - 1);
-        let (primary_ticket, primary_cap) = resolved[primary_idx].clone();
-        let phase = if primary_ticket.reply_optional {
+        let (primary_ticket, raw_cap) = resolved[primary_idx].clone();
+        let is_room = primary_ticket.room.room_session.is_some();
+        let primary_cap = if is_room {
+            ConfineCapability::ReadOnly
+        } else {
+            raw_cap
+        };
+        let started_in_cooling = primary_ticket.room.reply_optional;
+        let phase = if started_in_cooling {
             ConfinePhase::Cooling
         } else {
             ConfinePhase::Answering
@@ -2128,6 +2196,8 @@ impl Engine {
             .get(endpoint)
             .map_or(HarnessKind::Claude, |h| h.harness);
         let now = self.now();
+        let released_tickets: BTreeSet<TaskId> =
+            resolved.iter().map(|(t, _)| t.task.clone()).collect();
         let turn = ConfinedTurn {
             endpoint: endpoint.clone(),
             ticket: primary_ticket.task.clone(),
@@ -2143,14 +2213,16 @@ impl Engine {
             marker_expires_at: now.saturating_add_secs(self.marker_ttl_s()),
             allow_once_digests: Vec::new(),
             stop_nudged: false,
-            origin_evidence: if primary_ticket.room_session.is_some() {
+            origin_evidence: if is_room {
                 None
             } else {
                 primary_ticket.origin_evidence.clone()
             },
             peer_route_grant: Some(primary_ticket.grant.clone()),
-            room_session: primary_ticket.room_session.clone(),
-            room_host: primary_ticket.room_host.clone(),
+            room_session: primary_ticket.room.room_session.clone(),
+            room_host: primary_ticket.room.room_host.clone(),
+            started_in_cooling,
+            released_tickets,
         };
         // Write the private fail-closed marker FIRST (ES-30).
         self.write_marker(&turn).await?;
@@ -2188,7 +2260,7 @@ impl Engine {
                 self.set_ticket_state(&t.task, TaskState::Working, None);
             }
         }
-        let display = if let Some(author) = &primary_ticket.room_author_label {
+        let display = if let Some(author) = &primary_ticket.room.room_author_label {
             author.clone()
         } else {
             let (peer_display, _) = self.peer_display(&primary_ticket.peer).await;
@@ -2233,22 +2305,20 @@ impl Engine {
 
     /// Moves the turn to `Cooling` after a successful `reply` to its ticket.
     pub(crate) async fn cool_confined_turn(&self, endpoint: &EndpointId, ticket: &TaskId) {
-        let session_id = {
+        let (session_id, is_room) = {
             let st = self.state();
             st.turns
                 .get(endpoint)
                 .filter(|t| &t.ticket == ticket)
-                .and_then(|t| t.session.clone())
+                .map_or((None, false), |t| {
+                    (t.session.clone(), t.room_session.is_some())
+                })
         };
-        let base_cap = match &session_id {
-            Some(sid) => self
-                .session_record(sid)
-                .await
-                .map_or(ConfineCapability::ReadOnly, |s| {
-                    self.live_ask_capability(&s)
-                }),
-            None => ConfineCapability::ReadOnly,
+        let session_rec = match &session_id {
+            Some(sid) => self.session_record(sid).await.ok(),
+            None => None,
         };
+        let base_cap = self.turn_base_capability(session_rec.as_ref(), is_room);
         let (updated, removed_live) = {
             let mut st = self.state();
             let removed_live = st.live_deliveries.remove(ticket).is_some();
@@ -2256,6 +2326,7 @@ impl Engine {
                 Some(turn) if &turn.ticket == ticket => {
                     turn.phase = ConfinePhase::Cooling;
                     turn.capability = base_cap;
+                    turn.started_in_cooling = false;
                     turn.allow_once_digests.clear();
                     Some(turn.clone())
                 }
@@ -2307,44 +2378,66 @@ impl Engine {
         if turn.phase == ConfinePhase::Answering {
             tracing::info!(target: "agentchat::live", ?reason, ticket = %turn.ticket, "live turn ended without a reply; escalating");
             self.escalate_no_answer(&turn.ticket).await;
-        } else {
-            // Silently complete any open `reply_optional` group tickets on this endpoint/room so
-            // they never escalate as `NoAnswer` or linger open (ICR GROUP-CHAT-001).
-            let optional_tickets: Vec<TaskId> = {
-                let mut st = self.state();
-                let ids: Vec<TaskId> = st
-                    .tickets
-                    .values()
-                    .filter(|t| {
-                        t.direction == Direction::Inbound
-                            && t.reply_optional
-                            && t.is_open()
-                            && t.endpoint.as_ref() == Some(endpoint)
-                            && (turn.room_session.is_none() || t.room_session == turn.room_session)
-                    })
-                    .map(|t| t.task.clone())
-                    .collect();
-                for tk in &ids {
-                    if let Some(t) = st.tickets.get_mut(tk) {
-                        t.state = TaskState::Completed;
-                        t.reason = None;
+        }
+        // `T-03`: Complete ONLY open inbound `reply_optional` tickets that were actually released
+        // into THIS turn (in BOTH `Answering` for non-primary optional siblings AND `Cooling`),
+        // NEVER wildcarding `room_session.is_none()` and NEVER deleting unread `live_deliveries`!
+        let optional_tickets: Vec<TaskId> = {
+            let mut st = self.state();
+            let unread_unleased: BTreeSet<TaskId> = st
+                .inbox
+                .iter()
+                .filter(|e| e.endpoint.as_ref() == Some(endpoint) && e.lease.is_none())
+                .map(|e| e.item.ticket.clone())
+                .collect();
+            let ids: Vec<TaskId> = st
+                .tickets
+                .values()
+                .filter(|t| {
+                    if t.direction != Direction::Inbound
+                        || !t.room.reply_optional
+                        || !t.is_open()
+                        || t.endpoint.as_ref() != Some(endpoint)
+                    {
+                        return false;
                     }
+                    if turn.phase == ConfinePhase::Answering && t.task == turn.ticket {
+                        return false;
+                    }
+                    if !turn.released_tickets.is_empty() {
+                        turn.released_tickets.contains(&t.task)
+                    } else {
+                        // Legacy persisted turn fallback: never wildcard `room_session.is_none()`,
+                        // and never complete entries still unread in `st.inbox`!
+                        turn.room_session.is_some()
+                            && t.room.room_session == turn.room_session
+                            && !unread_unleased.contains(&t.task)
+                    }
+                })
+                .map(|t| t.task.clone())
+                .collect();
+            for tk in &ids {
+                if let Some(t) = st.tickets.get_mut(tk) {
+                    t.state = TaskState::Completed;
+                    t.reason = None;
+                }
+                if !unread_unleased.contains(tk) {
                     st.live_deliveries.remove(tk);
                     st.inbound_tickets.remove(tk);
                 }
-                ids
-            };
-            if !optional_tickets.is_empty() {
-                for tk in &optional_tickets {
-                    let _ = self
-                        .inner
-                        .store
-                        .task_set(tk, TaskState::Completed, None, None)
-                        .await;
-                }
-                self.persist_live_deliveries().await;
-                self.persist_inbound_tickets().await;
             }
+            ids
+        };
+        if !optional_tickets.is_empty() {
+            for tk in &optional_tickets {
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(tk, TaskState::Completed, None, None)
+                    .await;
+            }
+            self.persist_live_deliveries().await;
+            self.persist_inbound_tickets().await;
         }
         self.inner.views.emit(&DomainEvent::ActiveTurnChanged(None));
         self.bump();
@@ -2379,7 +2472,8 @@ impl Engine {
         }
     }
 
-    /// Rings the oldest queued live request for `endpoint` once it is free (FIFO queue).
+    /// Rings the oldest queued live request for `endpoint` once it is free (FIFO queue),
+    /// preserving queued group speaker label and room title metadata (`T-18`).
     pub(crate) async fn ring_next_live(&self, endpoint: &EndpointId) {
         if self.state().turns.contains_key(endpoint) {
             return;
@@ -2393,25 +2487,41 @@ impl Engine {
                         && e.live_capability.is_some()
                         && e.lease.is_none()
                         && !e.quiet_ride_along
+                        && !e.human_only
                 })
-                .map(|e| e.item.ticket.clone())
+                .map(|e| {
+                    (
+                        e.item.ticket.clone(),
+                        e.room_session
+                            .is_some()
+                            .then(|| e.item.from_display.clone()),
+                        e.item.room.clone(),
+                    )
+                })
         };
-        let Some(ticket) = next else {
+        let Some((ticket, from_override, title_override)) = next else {
             return;
         };
         let delivery = self.state().live_deliveries.get(&ticket).cloned();
         let Some(delivery) = delivery else {
             return;
         };
-        self.ring_live(endpoint, &delivery, None).await;
+        self.ring_live_with_title(
+            endpoint,
+            &delivery,
+            from_override.as_deref(),
+            title_override.as_deref(),
+        )
+        .await;
     }
 
     /// Rings the live session with a zero-free-text `LiveQuestion` doorbell.
-    pub(crate) async fn ring_live(
+    pub(crate) async fn ring_live_with_title(
         &self,
         endpoint: &EndpointId,
         delivery: &Cleared<InboundDelivery>,
         from_override: Option<&str>,
+        title_override: Option<&str>,
     ) {
         let d = delivery.get();
         let from_display = match from_override {
@@ -2424,12 +2534,15 @@ impl Engine {
                     .0
             }
         };
-        let title = match &d.body.target {
-            Some(s) => self.session_record(s).await.map_or_else(
-                |_| "a shared session".to_string(),
-                |r| sanitize_label(&r.title, MAX_LABEL_CHARS, "a shared session"),
-            ),
-            None => "a shared session".to_string(),
+        let title = match title_override {
+            Some(t) => sanitize_label(t, MAX_LABEL_CHARS, "a shared session"),
+            None => match &d.body.target {
+                Some(s) => self.session_record(s).await.map_or_else(
+                    |_| "a shared session".to_string(),
+                    |r| sanitize_label(&r.title, MAX_LABEL_CHARS, "a shared session"),
+                ),
+                None => "a shared session".to_string(),
+            },
         };
         let Some(bell) = build_doorbell(delivery, &from_display, &title) else {
             return;
@@ -2486,7 +2599,18 @@ impl Engine {
                         expired.push((t.endpoint.clone(), t.ticket.clone()));
                     }
                 } else if t.phase == ConfinePhase::Cooling && t.marker_expires_at <= now {
-                    expired.push((t.endpoint.clone(), t.ticket.clone()));
+                    if awaiting_action {
+                        t.marker_expires_at = now.saturating_add_secs(marker_ttl);
+                        refreshed.push(t.clone());
+                    } else {
+                        expired.push((t.endpoint.clone(), t.ticket.clone()));
+                    }
+                } else if t.phase == ConfinePhase::Cooling
+                    && awaiting_action
+                    && t.marker_expires_at <= now.saturating_add_secs(30)
+                {
+                    t.marker_expires_at = now.saturating_add_secs(marker_ttl);
+                    refreshed.push(t.clone());
                 }
             }
             (expired, refreshed)
@@ -2512,7 +2636,9 @@ impl Engine {
                         && ((t.phase == ConfinePhase::Answering
                             && t.shadow_deadline <= now
                             && !awaiting_action)
-                            || (t.phase == ConfinePhase::Cooling && t.marker_expires_at <= now))
+                            || (t.phase == ConfinePhase::Cooling
+                                && t.marker_expires_at <= now
+                                && !awaiting_action))
                 })
             };
             if still_expired {
@@ -2590,10 +2716,19 @@ impl Engine {
                 .and_then(Value::as_u64)
                 .is_none_or(|n| n == 0);
             // Release only once the agent already replied (`Cooling`); an `Answering` turn starts
-            // its own `invocationNum == 0` model call immediately after `listen` wakes the agent.
+            // its own `invocationNum == 0` model call immediately after `listen` wakes the agent,
+            // and an optional-only group turn (`started_in_cooling == true`) also consumes its
+            // initial waking `PreInvocation` without releasing confinement (`T-02`).
             if first && turn.phase == ConfinePhase::Cooling {
-                self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
-                    .await;
+                if turn.started_in_cooling {
+                    if let Some(t) = self.state().turns.get_mut(endpoint) {
+                        t.started_in_cooling = false;
+                    }
+                    self.persist_confined_turns().await;
+                } else {
+                    self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
+                        .await;
+                }
             }
             return None;
         }
@@ -2698,9 +2833,13 @@ impl Engine {
             }
         };
         let turn_route = self.peer_route_key_for_turn(&turn);
+        let thread_hint = tool_input
+            .get("thread")
+            .and_then(Value::as_str)
+            .and_then(|s| ThreadId::parse(s).ok());
         let same_peer_target = match tool_input.get("peer").and_then(Value::as_str) {
             Some(peer) => self
-                .resolve_peer_route_key(Some(endpoint), peer)
+                .resolve_peer_route_key(Some(endpoint), peer, thread_hint.as_ref())
                 .await
                 .is_some_and(|route| route == turn_route),
             None => false,
@@ -2744,7 +2883,10 @@ impl Engine {
             return allow();
         }
         // Standing policy: an unforgeable ActGrant upgrades the turn without asking.
-        if let Some(record) = &session {
+        // NEVER auto-upgrade group-chat turns (`T-02`, ICR GROUP-CHAT-001).
+        if turn.room_session.is_none()
+            && let Some(record) = &session
+        {
             let policy = self.effective_action_policy(record);
             let own = self
                 .classify_origin(&turn.peer, turn.origin_evidence.as_ref())
@@ -2796,7 +2938,13 @@ impl Engine {
             let _ = self.write_marker(&turn).await;
             self.persist_confined_turns().await;
             if let Some(session) = turn.session.clone() {
-                let (peer_display, _) = self.peer_display(&turn.peer).await;
+                let peer_display = if turn.room_session.is_some() {
+                    self.ticket(&turn.ticket)
+                        .and_then(|t| t.room.room_author_label)
+                        .unwrap_or_else(|| "group member".to_string())
+                } else {
+                    self.peer_display(&turn.peer).await.0
+                };
                 self.inner
                     .views
                     .emit(&DomainEvent::ActiveTurnChanged(Some(ActiveTurnBanner {
@@ -2820,7 +2968,19 @@ impl Engine {
         let now = self.now();
         let wait_s = u64::from(self.limits().inbox_wait_max_s);
         let confirm_code = format!("{:06}", self.inner.ids.u64() % 1_000_000);
-        let (from_display, from_verified) = self.peer_display(&turn.peer).await;
+        let (from_display, from_verified, peer_device) = if turn.room_session.is_some() {
+            // `T-08`: Attribute group action cards to verified RoomAuthor (`from_verified = false`),
+            // never misattributing relayed messages to the host!
+            let author = self
+                .ticket(&turn.ticket)
+                .and_then(|t| t.room.room_author_label)
+                .unwrap_or_else(|| "group member".to_string());
+            (author, false, None)
+        } else {
+            let (d, v) = self.peer_display(&turn.peer).await;
+            let dev = self.peer_device_label(&turn.peer).await;
+            (d, v, dev)
+        };
         let session_title = match &turn.session {
             Some(s) => self.session_record(s).await.map_or_else(
                 |_| "a shared session".to_string(),
@@ -2844,7 +3004,7 @@ impl Engine {
             draft: None,
             choices: Vec::new(),
             received_at: now,
-            peer_device: self.peer_device_label(&turn.peer).await,
+            peer_device,
             action_request: Some(ActionRequestView {
                 verb: preview.verb.clone(),
                 summary: preview.summary.clone(),
@@ -2915,22 +3075,21 @@ impl Engine {
                 "only a local human surface can decide an action".to_string(),
             ));
         }
-        let (endpoint, ticket, session, expected_code, turn_still_current) = {
+        let (endpoint, ticket, session, expected_code, turn_still_current, is_room_turn) = {
             let st = self.state();
             let h = st
                 .action_holds
                 .get(hold)
                 .ok_or_else(|| EngineError::NotFound(format!("hold {hold}")))?;
-            let current = st
-                .turns
-                .get(&h.endpoint)
-                .is_some_and(|t| t.ticket == h.ticket && t.phase == ConfinePhase::Answering);
+            // `T-02`: Accept decisions during both `Answering` AND `Cooling` phases.
+            let matching_turn = st.turns.get(&h.endpoint).filter(|t| t.ticket == h.ticket);
             (
                 h.endpoint.clone(),
                 h.ticket.clone(),
                 h.session.clone(),
                 h.confirm_code.clone(),
-                current,
+                matching_turn.is_some(),
+                matching_turn.is_some_and(|t| t.room_session.is_some()),
             )
         };
         if caller.kind == ClientKind::Cli && confirm_code != Some(expected_code.as_str()) {
@@ -2947,7 +3106,15 @@ impl Engine {
                 "this action approval is no longer active".to_string(),
             ));
         }
-        if decision == OwnerDecision::AllowActionForSession {
+        // `T-02`: For group-chat turns, clamp `AllowActionForSession` -> `AllowActionForTurn` so
+        // a group action card can never widen standing session policy.
+        let effective_decision = if is_room_turn && decision == OwnerDecision::AllowActionForSession
+        {
+            OwnerDecision::AllowActionForTurn
+        } else {
+            decision
+        };
+        if effective_decision == OwnerDecision::AllowActionForSession {
             if let Some(session_id) = &session {
                 self.set_session_action_policy(
                     caller,
@@ -2962,7 +3129,7 @@ impl Engine {
             }
         }
         let allowed = matches!(
-            decision,
+            effective_decision,
             OwnerDecision::AllowActionOnce
                 | OwnerDecision::AllowActionForTurn
                 | OwnerDecision::AllowActionForSession
@@ -3000,14 +3167,14 @@ impl Engine {
         self.inner
             .views
             .emit(&DomainEvent::HoldResolved { hold: hold.clone() });
-        if allowed && decision != OwnerDecision::AllowActionOnce {
+        if allowed && effective_decision != OwnerDecision::AllowActionOnce {
             self.upgrade_turn(&entry.endpoint, &entry.ticket).await;
         }
         let waiter = entry.waiter.take();
-        let delivered_inline = waiter.is_some_and(|tx| tx.send(decision).is_ok());
+        let delivered_inline = waiter.is_some_and(|tx| tx.send(effective_decision).is_ok());
         if allowed && !delivered_inline {
             // Parked: bind the one-shot allowance to THIS exact action digest (ES-32) and wake.
-            if decision == OwnerDecision::AllowActionOnce {
+            if effective_decision == OwnerDecision::AllowActionOnce {
                 let mut changed = false;
                 {
                     let mut st = self.state();
@@ -3085,11 +3252,9 @@ impl Engine {
                 && e.lease.is_none()
                 && !e.quiet_ride_along
                 && e.peer.as_ref().is_some_and(|p| {
-                    route_key_with_rooms(
+                    route_key_for_live_item(
                         &me,
-                        &st.local_pairs,
-                        &st.host_rooms,
-                        &st.guest_rooms,
+                        &st,
                         p,
                         e.peer_route_grant.as_ref(),
                         e.room_host.as_ref(),
@@ -3261,6 +3426,8 @@ mod tests {
             quiet_ride_along: false,
             room_session: None,
             room_host: None,
+            human_only: false,
+            source_envelope_id: None,
         }
     }
 
@@ -3268,23 +3435,11 @@ mod tests {
     fn open_filter_releases_only_one_live_request_fifo() {
         let entries = [entry(1, 1, true), entry(2, 2, true), entry(3, 1, false)];
         let me = test_me();
-        let pairs = BTreeMap::new();
-        let host_rooms = BTreeMap::new();
-        let guest_rooms = BTreeMap::new();
+        let st = crate::engine::State::default();
         let mut batch = LiveBatchState::default();
         let visible: Vec<bool> = entries
             .iter()
-            .map(|e| {
-                live_entry_visible(
-                    &LiveFilter::Open,
-                    &me,
-                    &pairs,
-                    &host_rooms,
-                    &guest_rooms,
-                    e,
-                    &mut batch,
-                )
-            })
+            .map(|e| live_entry_visible(&LiveFilter::Open, &me, &st, e, &mut batch))
             .collect();
         assert_eq!(visible, [true, false, true]);
     }
@@ -3293,24 +3448,12 @@ mod tests {
     fn answering_filter_shows_only_the_turn_ticket() {
         let entries = [entry(1, 1, true), entry(2, 1, true), entry(3, 1, false)];
         let me = test_me();
-        let pairs = BTreeMap::new();
-        let host_rooms = BTreeMap::new();
-        let guest_rooms = BTreeMap::new();
+        let st = crate::engine::State::default();
         let filter = LiveFilter::OnlyTicket(entries[0].item.ticket.clone());
         let mut batch = LiveBatchState::default();
         let visible: Vec<bool> = entries
             .iter()
-            .map(|e| {
-                live_entry_visible(
-                    &filter,
-                    &me,
-                    &pairs,
-                    &host_rooms,
-                    &guest_rooms,
-                    e,
-                    &mut batch,
-                )
-            })
+            .map(|e| live_entry_visible(&filter, &me, &st, e, &mut batch))
             .collect();
         assert_eq!(visible, [true, false, false]);
     }
@@ -3324,9 +3467,7 @@ mod tests {
             entry(4, 1, true),
         ];
         let me = test_me();
-        let pairs = BTreeMap::new();
-        let host_rooms = BTreeMap::new();
-        let guest_rooms = BTreeMap::new();
+        let st = crate::engine::State::default();
         let filter = LiveFilter::SamePeer(crate::origin::PeerRouteKey::Remote {
             addr: entries[1].peer.clone().unwrap_or_else(|| unreachable!()),
             grant: None,
@@ -3334,17 +3475,7 @@ mod tests {
         let mut batch = LiveBatchState::default();
         let visible: Vec<bool> = entries
             .iter()
-            .map(|e| {
-                live_entry_visible(
-                    &filter,
-                    &me,
-                    &pairs,
-                    &host_rooms,
-                    &guest_rooms,
-                    e,
-                    &mut batch,
-                )
-            })
+            .map(|e| live_entry_visible(&filter, &me, &st, e, &mut batch))
             .collect();
         assert_eq!(visible, [false, true, true, false]);
     }

@@ -14,8 +14,8 @@
 use std::time::Duration;
 
 use agentchat_ipc_contract::{
-    AckParams, CAP_DOORBELL_FALLBACK_V1, DeliveryId, InboxItem, ListenerKind, TicketStatusResult,
-    WaitParams, WaitResult, WakeNotice,
+    AckParams, CAP_DOORBELL_FALLBACK_V1, CAP_ROOM_V1, ClientKind, DeliveryId, InboxItem,
+    ListenerKind, TicketStatusResult, WaitParams, WaitResult, WakeNotice,
 };
 use agentchat_platform_api::Pid;
 use agentchat_policy::confine::ConfinePhase;
@@ -104,8 +104,15 @@ pub(crate) fn classify_inbox_doorbell(entry: &InboxEntry) -> (DoorbellKind, Safe
     }
 }
 
-fn notice_for_entry(entry: &InboxEntry) -> WakeNotice {
-    let (kind, thread_label) = classify_inbox_doorbell(entry);
+fn notice_for_entry(entry: &InboxEntry, caller: Option<&Caller>) -> WakeNotice {
+    let (mut kind, thread_label) = classify_inbox_doorbell(entry);
+    // T-19: Legacy MCP shims lacking `CAP_ROOM_V1` receive `NoteAvailable` for optional room
+    // messages so they don't misinterpret an optional room broadcast as a directed LiveQuestion.
+    if entry.reply_optional
+        && caller.is_some_and(|c| c.kind == ClientKind::McpShim && !c.has_capability(CAP_ROOM_V1))
+    {
+        kind = DoorbellKind::NoteAvailable;
+    }
     let bell = Doorbell {
         kind,
         from: SafeLabel::new(&entry.item.from_display),
@@ -364,7 +371,14 @@ impl Engine {
             notified.as_mut().enable();
 
             if let Some((delivery, notices, mut items)) = self
-                .collect_ready_for_wait(&ep, conn, params.kind, params.include_notes, None)
+                .collect_ready_for_wait(
+                    &ep,
+                    conn,
+                    params.kind,
+                    params.include_notes,
+                    None,
+                    Some(caller),
+                )
                 .await
             {
                 let has_active_interest = self.has_active_interest(&ep).await;
@@ -408,6 +422,7 @@ impl Engine {
                                 params.kind,
                                 params.include_notes,
                                 Some(bell.get()),
+                                Some(caller),
                             )
                             .await
                         {
@@ -472,21 +487,14 @@ impl Engine {
         st.inbox.iter().any(|entry| {
             entry.endpoint.as_ref() == Some(ep)
                 && entry.lease.is_none()
+                && !entry.human_only
                 && !entry.quiet_ride_along
                 && (include_notes || !entry.is_note)
                 && (kind == ListenerKind::ToolResult || !entry.nudged)
                 && lease_ticket
                     .as_ref()
                     .is_none_or(|tk| entry.item.ticket == *tk)
-                && live_entry_visible(
-                    &filter,
-                    &me,
-                    &st.local_pairs,
-                    &st.host_rooms,
-                    &st.guest_rooms,
-                    entry,
-                    &mut batch,
-                )
+                && live_entry_visible(&filter, &me, &st, entry, &mut batch)
         })
     }
 
@@ -497,6 +505,7 @@ impl Engine {
         kind: ListenerKind,
         include_notes: bool,
         explicit_bell: Option<&Doorbell>,
+        caller: Option<&Caller>,
     ) -> Option<Collected> {
         let delivery = self.next_delivery_id();
         if kind == ListenerKind::ToolResult {
@@ -531,7 +540,7 @@ impl Engine {
                 return None;
             }
             for entry in &entries {
-                notices.push(notice_for_entry(entry));
+                notices.push(notice_for_entry(entry, caller));
             }
             return Some((delivery, notices, items));
         }
@@ -549,12 +558,11 @@ impl Engine {
 
         {
             let mut st = self.state();
-            let local_pairs = st.local_pairs.clone();
-            let host_rooms = st.host_rooms.clone();
-            let guest_rooms = st.guest_rooms.clone();
-            for entry in &mut st.inbox {
+            let mut matched_indices: Vec<usize> = Vec::new();
+            for (idx, entry) in st.inbox.iter().enumerate() {
                 if entry.endpoint.as_ref() != Some(ep)
                     || entry.lease.is_some()
+                    || entry.human_only
                     || entry.quiet_ride_along
                 {
                     continue;
@@ -567,19 +575,11 @@ impl Engine {
                 {
                     continue;
                 }
-                if !live_entry_visible(
-                    &filter,
-                    &me,
-                    &local_pairs,
-                    &host_rooms,
-                    &guest_rooms,
-                    entry,
-                    &mut batch,
-                ) {
+                if !live_entry_visible(&filter, &me, &st, entry, &mut batch) {
                     continue;
                 }
                 if explicit_bell.is_some() || !entry.nudged {
-                    let notice = notice_for_entry(entry);
+                    let notice = notice_for_entry(entry, caller);
                     let notice_bytes = serde_json::to_vec(&notice)
                         .map_or(0, |v| v.len())
                         .saturating_add(16);
@@ -588,12 +588,15 @@ impl Engine {
                         break;
                     }
                     matched_any = true;
-                    entry.nudged = true;
+                    matched_indices.push(idx);
                     if explicit_bell.is_none() {
                         used_bytes = used_bytes.saturating_add(notice_bytes);
                         notices.push(notice);
                     }
                 }
+            }
+            for idx in matched_indices {
+                st.inbox[idx].nudged = true;
             }
         }
 
@@ -810,6 +813,8 @@ mod tests {
                     quiet_ride_along: false,
                     room_session: None,
                     room_host: None,
+                    human_only: false,
+                    source_envelope_id: None,
                 });
                 eng_p.bump();
             });
@@ -866,10 +871,7 @@ mod tests {
                 waiting: 0,
                 content_waiters: 0,
                 live_approved: false,
-                reply_optional: false,
-                room_session: None,
-                room_host: None,
-                room_author_label: None,
+                room: crate::room::RoomTicketMeta::default(),
             },
         );
         engine
@@ -925,6 +927,8 @@ mod tests {
                 quiet_ride_along: false,
                 room_session: None,
                 room_host: None,
+                human_only: false,
+                source_envelope_id: None,
             };
 
         // Rescued pre-upgrade Inform note (`is_note: false`, `item_kind: Some(Inform)`) MUST map

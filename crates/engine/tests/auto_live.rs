@@ -919,7 +919,7 @@ async fn concurrent_live_asks_queue_fifo_and_ring_after_release() {
         .share_session(
             &alice.me_mcp(),
             agentchat_ipc_contract::ShareSessionParams {
-                for_participant: None,
+                for_participant: Some(carol.addr.participant.clone()),
                 title: None,
                 mode: None,
                 shared_paths: vec![],

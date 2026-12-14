@@ -1,0 +1,1557 @@
+//! Outbound group-chat send paths (`ask_group`, `ask_as_host_room`, `ask_as_guest_room`,
+//! `reply_optional_group`, `finalize_host_reply_fanout`, and shared helpers `maybe_bridge_local_room_task`
+//! / `settle_outbound_send_outcome`) (`T-02`, `T-06`, `T-08`, `T-10`, `T-11`, `T-12`, `T-15`, `T-16`,
+//! `T-17`, `T-19`, `T-20`, `T-26`).
+
+use agentchat_ipc_contract::{AskParams, AskResult, ClientKind, ReplyResult};
+use agentchat_policy::{InboxItemKind, PeerOrigin, guidance};
+use agentchat_ports::EndpointId;
+use agentchat_protocol::{
+    BodyKind, ContentRef, DeviceAddr, EnvelopeBody, GrantId, Intent, ParticipantId, ReasonCode,
+    Request, RoomTag, SharedSessionId, TaskId, TaskState, ThreadId,
+};
+use agentchat_server_contract::ActivityEventKind;
+
+use super::model::{
+    AskResultExt, DeliveryClass, FanoutSpec, HostRoomMember, PostedAskOutcome, ResolvedRoomTarget,
+    RoomTargetMember, RoomTicketMeta,
+};
+use super::{format_legacy_group_prefix, format_member_label};
+use crate::ask::preambles_for_reply;
+use crate::engine::{Caller, Direction, Engine, EngineError, StoredOutboundTicket, Ticket};
+use crate::live::ConfinedTurn;
+use crate::local::LocalTaskBridge;
+use crate::origin::PeerRouteKey;
+use crate::pipeline::outbound::SendOutcome;
+
+/// Outcome of `Engine::settle_outbound_send_outcome` (`T-26`).
+pub(crate) enum OutboundSendSettlement {
+    Sent {
+        delivered_live: bool,
+        redactions: u32,
+    },
+    Rejected(ReasonCode),
+}
+
+struct TerminalBroadcastTicket<'a> {
+    task: &'a TaskId,
+    thread: &'a ThreadId,
+    endpoint: Option<EndpointId>,
+    room_session: &'a SharedSessionId,
+    host: &'a DeviceAddr,
+    state: TaskState,
+    reason: Option<ReasonCode>,
+}
+
+impl Engine {
+    /// Registers a `LocalTaskBridge` when `is_local` is true and returns the wire `TaskId` (`T-26`).
+    pub(crate) async fn maybe_bridge_local_room_task(
+        &self,
+        is_local: bool,
+        asker_task: &TaskId,
+        send_grant: &GrantId,
+        asker_is_host: bool,
+    ) -> TaskId {
+        if !is_local {
+            return asker_task.clone();
+        }
+        let tk_in = self.inner.ids.task();
+        if let Some(pair) = self.local_pair_by_grant(send_grant) {
+            let (asker_ep, receiver_ep, reply_grant) = if asker_is_host {
+                (pair.ep_a, pair.ep_b, pair.grant_b_to_a)
+            } else {
+                (pair.ep_b, pair.ep_a, pair.grant_a_to_b)
+            };
+            self.register_local_task_bridge(LocalTaskBridge {
+                asker_task: asker_task.clone(),
+                receiver_task: tk_in.clone(),
+                asker_endpoint: asker_ep,
+                receiver_endpoint: receiver_ep,
+                request_grant: send_grant.clone(),
+                reply_grant,
+            })
+            .await;
+        }
+        tk_in
+    }
+
+    /// Settles an outbound `send_body` result uniformly, cleaning up local bridges and persisted
+    /// outbound ticket state on `Held` / `Blocked` / `Err` (`T-26`).
+    pub(crate) async fn settle_outbound_send_outcome(
+        &self,
+        result: Result<SendOutcome, EngineError>,
+        task: &TaskId,
+        wire_task: &TaskId,
+        is_local: bool,
+    ) -> Result<OutboundSendSettlement, EngineError> {
+        match result {
+            Ok(SendOutcome::Sent {
+                delivered_live,
+                redactions,
+                ..
+            }) => Ok(OutboundSendSettlement::Sent {
+                delivered_live,
+                redactions,
+            }),
+            Ok(SendOutcome::Held { .. }) => {
+                if is_local {
+                    self.remove_local_task_bridge(wire_task).await;
+                }
+                self.state().outbound_tickets.remove(task);
+                self.persist_outbound_tickets().await;
+                self.set_ticket_state(task, TaskState::Rejected, Some(ReasonCode::HeldForOwner));
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(
+                        task,
+                        TaskState::Rejected,
+                        Some(ReasonCode::HeldForOwner),
+                        None,
+                    )
+                    .await;
+                Ok(OutboundSendSettlement::Rejected(ReasonCode::HeldForOwner))
+            }
+            Ok(SendOutcome::Blocked(code)) => {
+                if is_local {
+                    self.remove_local_task_bridge(wire_task).await;
+                }
+                self.state().outbound_tickets.remove(task);
+                self.persist_outbound_tickets().await;
+                self.set_ticket_state(task, TaskState::Rejected, Some(code));
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(task, TaskState::Rejected, Some(code), None)
+                    .await;
+                Ok(OutboundSendSettlement::Rejected(code))
+            }
+            Err(e) => {
+                if is_local {
+                    self.remove_local_task_bridge(wire_task).await;
+                }
+                self.state().outbound_tickets.remove(task);
+                self.persist_outbound_tickets().await;
+                self.set_ticket_state(task, TaskState::Failed, None);
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(task, TaskState::Failed, None, None)
+                    .await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Executes `Engine::ask` when `params.peer` resolved to an active group chat.
+    pub(crate) async fn ask_group(
+        &self,
+        caller: &Caller,
+        params: AskParams,
+        resolved: ResolvedRoomTarget,
+        confined: Option<&ConfinedTurn>,
+        legacy_inform_coerced: bool,
+    ) -> Result<AskResult, EngineError> {
+        // Refuse non-`Ask` intents (`RequestAction`, `Handoff`) in group chats (`T-19`).
+        let effective_intent = agentchat_policy::canonical_request_intent(params.intent);
+        if effective_intent != Intent::Ask {
+            return Err(EngineError::Invalid(
+                "group chats only support normal messages (`ask`), not action or handoff intents"
+                    .to_string(),
+            ));
+        }
+        let auto = confined.is_some();
+        let room = resolved.room().clone();
+
+        if room.is_host {
+            return self
+                .ask_as_host_room(
+                    caller,
+                    params,
+                    resolved,
+                    effective_intent,
+                    auto,
+                    legacy_inform_coerced,
+                )
+                .await;
+        }
+        self.ask_as_guest_room(
+            caller,
+            params,
+            resolved,
+            effective_intent,
+            auto,
+            legacy_inform_coerced,
+        )
+        .await
+    }
+
+    async fn ask_as_host_room(
+        &self,
+        caller: &Caller,
+        params: AskParams,
+        resolved: ResolvedRoomTarget,
+        effective_intent: Intent,
+        auto: bool,
+        legacy_inform_coerced: bool,
+    ) -> Result<AskResult, EngineError> {
+        let room_session = resolved.room().session.clone();
+        let room_title = resolved.room().title.clone();
+        let me = self.me();
+        let thread = {
+            let mut st = self.state();
+            let hr = st
+                .host_rooms
+                .get_mut(&room_session)
+                .ok_or_else(|| EngineError::NotFound("group chat no longer active".to_string()))?;
+            params.thread.clone().unwrap_or_else(|| {
+                hr.default_thread
+                    .get_or_insert_with(|| self.inner.ids.thread())
+                    .clone()
+            })
+        };
+        let _ = self.record_room_thread(&thread, &me, &room_session);
+
+        let host_author = self.own_room_author(&room_title);
+        let host_label = format_member_label(&host_author.handle, &host_author.display_name);
+
+        let is_broadcast = matches!(resolved, ResolvedRoomTarget::Broadcast { .. });
+        match resolved {
+            ResolvedRoomTarget::Broadcast { targets, .. }
+            | ResolvedRoomTarget::Subset { targets, .. } => {
+                // Prune any stale/revoked members before fan-out (`T-10`).
+                self.prune_stale_rooms_and_members().await;
+                let members: Vec<HostRoomMember> = {
+                    let st = self.state();
+                    let hr = st.host_rooms.get(&room_session).ok_or_else(|| {
+                        EngineError::NotFound("group chat no longer active".to_string())
+                    })?;
+                    hr.members.values().cloned().collect()
+                };
+
+                let task = self.inner.ids.task();
+                let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+                let has_active_interest = match caller.endpoint.as_ref() {
+                    Some(ep) => self.has_active_interest(ep).await,
+                    None => false,
+                };
+
+                // Empty room guard (`T-17`): return clear static guidance and Rejected(Unavailable).
+                if members.is_empty() {
+                    self.record_terminal_broadcast_ticket(TerminalBroadcastTicket {
+                        task: &task,
+                        thread: &thread,
+                        endpoint: caller.endpoint.clone(),
+                        room_session: &room_session,
+                        host: &me,
+                        state: TaskState::Rejected,
+                        reason: Some(ReasonCode::Unavailable),
+                    })
+                    .await;
+                    return Ok(AskResult::rejected(
+                        task,
+                        thread,
+                        ReasonCode::Unavailable,
+                        wake,
+                        has_active_interest,
+                        Some(room_title),
+                        Some(guidance::GROUP_EMPTY_ROOM_GUIDANCE.to_string()),
+                    ));
+                }
+
+                let to_participants: Vec<ParticipantId> = if is_broadcast {
+                    Vec::new()
+                } else {
+                    targets.iter().map(|t| t.participant.clone()).collect()
+                };
+                let to_sessions: Vec<SharedSessionId> = if is_broadcast {
+                    Vec::new()
+                } else {
+                    targets
+                        .iter()
+                        .filter_map(|t| t.member_session.clone())
+                        .collect()
+                };
+                let to_label = if to_participants.is_empty() {
+                    "everyone".to_string()
+                } else {
+                    targets
+                        .iter()
+                        .map(RoomTargetMember::label)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+
+                // Phase 1 (`T-10`): pre-flight canonical DLP BEFORE mutating next_seq / auto_streak!
+                let canonical_body = EnvelopeBody {
+                    thread: thread.clone(),
+                    task: task.clone(),
+                    seq: 0,
+                    hops: 0,
+                    target: Some(room_session.clone()),
+                    binding_generation: 0,
+                    kind: BodyKind::Request(Request {
+                        intent: effective_intent,
+                        text: params.text.clone(),
+                        refs: params.refs.clone(),
+                        turn_budget: None,
+                        room: Some(RoomTag {
+                            session: room_session.clone(),
+                            seq: 0,
+                            author: None,
+                            to: to_participants.clone(),
+                            reply_expected: false,
+                            quiet: false,
+                            auto,
+                            in_reply_to: None,
+                            to_sessions: to_sessions.clone(),
+                            auto_paused_notice: false,
+                        }),
+                    }),
+                };
+                if let Err(code) = self.preflight_outbound_dlp(&canonical_body, false) {
+                    self.record_terminal_broadcast_ticket(TerminalBroadcastTicket {
+                        task: &task,
+                        thread: &thread,
+                        endpoint: caller.endpoint.clone(),
+                        room_session: &room_session,
+                        host: &me,
+                        state: TaskState::Rejected,
+                        reason: Some(code),
+                    })
+                    .await;
+                    return Ok(AskResult::rejected(
+                        task,
+                        thread,
+                        code,
+                        wake,
+                        has_active_interest,
+                        Some(room_title),
+                        None,
+                    ));
+                }
+
+                let streak = {
+                    let mut st = self.state();
+                    let advance = {
+                        let hr = st.host_rooms.get_mut(&room_session).ok_or_else(|| {
+                            EngineError::NotFound("group chat no longer active".to_string())
+                        })?;
+                        hr.next_seq = hr.next_seq.saturating_add(1);
+                        hr.advance_auto_streak(Some(auto), self.limits().room_auto_streak_max)
+                    };
+                    if advance.emit_notice {
+                        st.group_breaker_trips = st.group_breaker_trips.saturating_add(1);
+                    }
+                    advance
+                };
+                self.persist_rooms().await;
+
+                let delivery_class = if streak.tripped {
+                    DeliveryClass::QuietRideAlong
+                } else {
+                    DeliveryClass::Optional
+                };
+                let fanout_res = self
+                    .hub_fanout_members(FanoutSpec {
+                        room_session: &room_session,
+                        room_title: &room_title,
+                        thread: &thread,
+                        author: None,
+                        author_label: &host_label,
+                        to_participants: &to_participants,
+                        to_sessions: &to_sessions,
+                        to_label: &to_label,
+                        text: &params.text,
+                        refs: &params.refs,
+                        intent: effective_intent,
+                        delivery_class,
+                        auto,
+                        in_reply_to: None,
+                        recipients: &members,
+                        exclude_grant: None,
+                        skip_legacy_recipients: false,
+                    })
+                    .await;
+
+                let report = match fanout_res {
+                    Ok(report) => report,
+                    Err(code) => {
+                        self.record_terminal_broadcast_ticket(TerminalBroadcastTicket {
+                            task: &task,
+                            thread: &thread,
+                            endpoint: caller.endpoint.clone(),
+                            room_session: &room_session,
+                            host: &me,
+                            state: TaskState::Rejected,
+                            reason: Some(code),
+                        })
+                        .await;
+                        return Ok(AskResult::rejected(
+                            task,
+                            thread,
+                            code,
+                            wake,
+                            has_active_interest,
+                            Some(room_title),
+                            None,
+                        ));
+                    }
+                };
+
+                if streak.emit_notice {
+                    self.emit_breaker_pause_notice(&room_session).await;
+                }
+
+                // Persist terminal Completed ticket so `mcp.status` resolves host broadcasts (`T-20`).
+                self.record_terminal_broadcast_ticket(TerminalBroadcastTicket {
+                    task: &task,
+                    thread: &thread,
+                    endpoint: caller.endpoint.clone(),
+                    room_session: &room_session,
+                    host: &me,
+                    state: TaskState::Completed,
+                    reason: None,
+                })
+                .await;
+                self.record_activity(
+                    ActivityEventKind::RequestSent,
+                    format!("Posted to group chat {room_title}"),
+                    None,
+                    0,
+                    None,
+                    Some(&room_session),
+                );
+
+                let guidance_str = if legacy_inform_coerced {
+                    Some(guidance::INTENT_RETIRED_NOTICE.to_string())
+                } else if params.turn_budget.is_some() {
+                    // `T-20`: note that turn_budget applies only to directed 1-member messages.
+                    Some(guidance::GROUP_TURN_BUDGET_DIRECTED_ONLY.to_string())
+                } else {
+                    Some(guidance::GROUP_POSTED_GUIDANCE.to_string())
+                };
+                Ok(AskResult::posted(PostedAskOutcome {
+                    ticket: task,
+                    thread,
+                    state: TaskState::Completed,
+                    wake,
+                    has_active_interest,
+                    guidance: guidance_str,
+                    posted_to: report.delivered_labels,
+                    room_title: Some(room_title),
+                }))
+            }
+            ResolvedRoomTarget::Directed { target, .. } => {
+                let target_grant = target.member_grant.clone().ok_or_else(|| {
+                    EngineError::NotFound("group member grant missing".to_string())
+                })?;
+                let (target_member, bystanders) = {
+                    let st = self.state();
+                    let hr = st.host_rooms.get(&room_session).ok_or_else(|| {
+                        EngineError::NotFound("group chat no longer active".to_string())
+                    })?;
+                    let target_member =
+                        hr.members.get(&target_grant).cloned().ok_or_else(|| {
+                            EngineError::NotFound(
+                                "target member is no longer connected".to_string(),
+                            )
+                        })?;
+                    let bystanders: Vec<HostRoomMember> = hr
+                        .members
+                        .values()
+                        .filter(|m| m.grant != target_grant)
+                        .cloned()
+                        .collect();
+                    (target_member, bystanders)
+                };
+
+                if target_member.legacy && target_member.participant == me.participant {
+                    return Err(EngineError::Unavailable(
+                        "legacy own device cannot receive group messages until updated".to_string(),
+                    ));
+                }
+
+                // Apply `turn_budget` on directed group asks (`T-20`).
+                let turn_budget = params
+                    .turn_budget
+                    .map(|b| self.clamp_turn_budget(b))
+                    .or_else(|| self.thread_budget(&thread));
+                let reserved_budget = self.try_reserve_thread_turn(&thread, turn_budget);
+                let Some(inserted_budget) = reserved_budget else {
+                    let task = self.inner.ids.task();
+                    let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+                    let has_active_interest = match caller.endpoint.as_ref() {
+                        Some(ep) => self.has_active_interest(ep).await,
+                        None => false,
+                    };
+                    let mut res = AskResult::rejected(
+                        task,
+                        thread,
+                        ReasonCode::RateLimited,
+                        wake,
+                        has_active_interest,
+                        Some(room_title),
+                        None,
+                    );
+                    res.turns_remaining = Some(0);
+                    return Ok(res);
+                };
+
+                let task = self.inner.ids.task();
+                let is_local = target_member.local_pair;
+                let send_grant = target_member.send_grant().clone();
+                let target_label = target_member.label();
+
+                // Allocate per-recipient seq (`T-20`) & advance auto-streak (`T-15`) after preflight DLP.
+                let preflight_body = EnvelopeBody {
+                    thread: thread.clone(),
+                    task: task.clone(),
+                    seq: 0,
+                    hops: 0,
+                    target: Some(target_member.session.clone()),
+                    binding_generation: 0,
+                    kind: BodyKind::Request(Request {
+                        intent: effective_intent,
+                        text: params.text.clone(),
+                        refs: params.refs.clone(),
+                        turn_budget,
+                        room: None,
+                    }),
+                };
+                if let Err(code) = self.preflight_outbound_dlp(&preflight_body, false) {
+                    self.rollback_thread_turn(&thread, inserted_budget);
+                    let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+                    let has_active_interest = match caller.endpoint.as_ref() {
+                        Some(ep) => self.has_active_interest(ep).await,
+                        None => false,
+                    };
+                    return Ok(AskResult::rejected(
+                        task,
+                        thread,
+                        code,
+                        wake,
+                        has_active_interest,
+                        Some(room_title),
+                        None,
+                    ));
+                }
+
+                let (target_seq, streak) = {
+                    let mut st = self.state();
+                    let (t_seq, advance) = {
+                        let hr = st.host_rooms.get_mut(&room_session).ok_or_else(|| {
+                            EngineError::NotFound("group chat no longer active".to_string())
+                        })?;
+                        hr.next_seq = hr.next_seq.saturating_add(1);
+                        let t_seq = hr.next_seq_for_member(&target_member.grant);
+                        let adv =
+                            hr.advance_auto_streak(Some(auto), self.limits().room_auto_streak_max);
+                        (t_seq, adv)
+                    };
+                    if advance.emit_notice {
+                        st.group_breaker_trips = st.group_breaker_trips.saturating_add(1);
+                    }
+                    (t_seq, advance)
+                };
+                self.persist_rooms().await;
+
+                let wire_task = self
+                    .maybe_bridge_local_room_task(is_local, &task, &send_grant, true)
+                    .await;
+
+                let (req_text, req_room) = if target_member.legacy {
+                    (
+                        format_legacy_group_prefix(
+                            &room_title,
+                            &host_label,
+                            &target_label,
+                            &params.text,
+                            self.limits().max_body_bytes as usize,
+                        ),
+                        None,
+                    )
+                } else {
+                    (
+                        params.text.clone(),
+                        Some(RoomTag {
+                            session: room_session.clone(),
+                            seq: target_seq,
+                            author: None,
+                            to: vec![target_member.participant.clone()],
+                            reply_expected: true,
+                            quiet: false,
+                            auto,
+                            in_reply_to: None,
+                            to_sessions: vec![target_member.session.clone()],
+                            auto_paused_notice: false,
+                        }),
+                    )
+                };
+                let body = EnvelopeBody {
+                    thread: thread.clone(),
+                    task: wire_task.clone(),
+                    seq: 0,
+                    hops: 0,
+                    target: Some(target_member.session.clone()),
+                    binding_generation: 0,
+                    kind: BodyKind::Request(Request {
+                        intent: effective_intent,
+                        text: req_text,
+                        refs: params.refs.clone(),
+                        turn_budget,
+                        room: req_room,
+                    }),
+                };
+                let target_device = if is_local {
+                    me.clone()
+                } else {
+                    target_member.device_addr()
+                };
+                let now = self.now();
+                let room_meta = RoomTicketMeta {
+                    reply_optional: false,
+                    room_session: Some(room_session.clone()),
+                    room_host: Some(me.clone()),
+                    room_author_label: Some(target_label.clone()),
+                };
+                {
+                    let mut st = self.state();
+                    st.tickets.insert(
+                        task.clone(),
+                        Ticket {
+                            task: task.clone(),
+                            thread: thread.clone(),
+                            direction: Direction::Outbound,
+                            peer: target_device.clone(),
+                            grant: send_grant.clone(),
+                            session: Some(target_member.session.clone()),
+                            endpoint: caller.endpoint.clone(),
+                            intent: effective_intent,
+                            state: TaskState::Submitted,
+                            reason: None,
+                            reply_text: None,
+                            provenance: None,
+                            reply_source: PeerOrigin::Peer,
+                            reply_from: Some(target_label.clone()),
+                            origin_evidence: None,
+                            seq: 0,
+                            created_at: now,
+                            waiting: 0,
+                            content_waiters: 0,
+                            live_approved: false,
+                            room: room_meta.clone(),
+                        },
+                    );
+                    st.outbound_tickets.insert(
+                        task.clone(),
+                        StoredOutboundTicket {
+                            thread: thread.clone(),
+                            peer: target_device.clone(),
+                            grant: send_grant.clone(),
+                            session: Some(target_member.session.clone()),
+                            endpoint: caller.endpoint.clone(),
+                            intent: effective_intent,
+                            created_at: now,
+                            room: room_meta,
+                        },
+                    );
+                }
+                self.persist_outbound_tickets().await;
+                let wait_s = params
+                    .wait_s
+                    .unwrap_or(0)
+                    .min(self.limits().inbox_wait_max_s);
+                let _wait_guard = (wait_s > 0).then(|| crate::ask::WaitGuard::enter(self, &task));
+                let _ = self
+                    .inner
+                    .store
+                    .task_set(&task, TaskState::Submitted, None, None)
+                    .await;
+
+                let send_res = self
+                    .send_body(&target_device, &send_grant, body, false)
+                    .await;
+                match self
+                    .settle_outbound_send_outcome(send_res, &task, &wire_task, is_local)
+                    .await
+                {
+                    Ok(OutboundSendSettlement::Sent { .. }) => {
+                        self.record_activity(
+                            ActivityEventKind::RequestSent,
+                            format!("Asked {target_label} in {room_title}"),
+                            None,
+                            0,
+                            Some(&target_device),
+                            Some(&room_session),
+                        );
+                        // Send quiet ride-along of host's question to all other non-legacy members.
+                        let _ = self
+                            .hub_fanout_members(FanoutSpec {
+                                room_session: &room_session,
+                                room_title: &room_title,
+                                thread: &thread,
+                                author: None,
+                                author_label: &host_label,
+                                to_participants: std::slice::from_ref(&target_member.participant),
+                                to_sessions: std::slice::from_ref(&target_member.session),
+                                to_label: &target_label,
+                                text: &params.text,
+                                refs: &params.refs,
+                                intent: effective_intent,
+                                delivery_class: DeliveryClass::QuietRideAlong,
+                                auto,
+                                in_reply_to: None,
+                                recipients: &bystanders,
+                                exclude_grant: None,
+                                skip_legacy_recipients: false,
+                            })
+                            .await;
+                        if streak.emit_notice {
+                            self.emit_breaker_pause_notice(&room_session).await;
+                        }
+                    }
+                    Ok(OutboundSendSettlement::Rejected(code)) => {
+                        self.rollback_thread_turn(&thread, inserted_budget);
+                        let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+                        let has_active_interest = match caller.endpoint.as_ref() {
+                            Some(ep) => self.has_active_interest(ep).await,
+                            None => false,
+                        };
+                        return Ok(AskResult::rejected(
+                            task,
+                            thread,
+                            code,
+                            wake,
+                            has_active_interest,
+                            Some(room_title),
+                            None,
+                        ));
+                    }
+                    Err(e) => {
+                        self.rollback_thread_turn(&thread, inserted_budget);
+                        return Err(e);
+                    }
+                }
+
+                let target_route = PeerRouteKey::Room {
+                    host: me,
+                    session: room_session,
+                };
+                let ticket = if wait_s > 0 {
+                    self.wait_settled_or_crossing_pub(
+                        &task,
+                        caller.endpoint.as_ref(),
+                        &target_route,
+                        u64::from(wait_s) * 1_000,
+                    )
+                    .await
+                } else {
+                    self.ticket(&task)
+                }
+                .ok_or_else(|| EngineError::Internal("ticket vanished".to_string()))?;
+
+                if wait_s > 0 && ticket.reply_text.is_some() {
+                    let removed = {
+                        let mut st = self.state();
+                        let before = st.inbox.len();
+                        st.inbox.retain(|e| {
+                            !(e.endpoint == caller.endpoint
+                                && e.item.ticket == task
+                                && e.item.item_kind == Some(InboxItemKind::Reply))
+                        });
+                        st.inbox.len() < before
+                    };
+                    if removed {
+                        self.persist_inbox().await;
+                    }
+                }
+                let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+                let has_active_interest = match caller.endpoint.as_ref() {
+                    Some(ep) => self.has_active_interest(ep).await,
+                    None => false,
+                };
+                let reply_from = ticket
+                    .reply_text
+                    .as_ref()
+                    .and_then(|_| ticket.reply_from.clone().or(Some(target_label)));
+                let (preamble_own, preamble_peer) =
+                    preambles_for_reply(caller, ticket.reply_text.is_some(), PeerOrigin::Peer);
+                let turns_remaining = self.turns_remaining(&thread);
+                Ok(AskResult {
+                    ticket: task,
+                    thread,
+                    state: ticket.state,
+                    reply_text: ticket.reply_text,
+                    provenance: ticket.provenance,
+                    reason: ticket.reason,
+                    wake,
+                    has_active_interest,
+                    turns_remaining,
+                    reply_source: PeerOrigin::Peer,
+                    reply_from,
+                    guidance: legacy_inform_coerced
+                        .then(|| guidance::INTENT_RETIRED_NOTICE.to_string()),
+                    preamble_own,
+                    preamble_peer,
+                    posted_to: Vec::new(),
+                    room_title: Some(room_title),
+                })
+            }
+        }
+    }
+
+    async fn ask_as_guest_room(
+        &self,
+        caller: &Caller,
+        params: AskParams,
+        resolved: ResolvedRoomTarget,
+        effective_intent: Intent,
+        auto: bool,
+        legacy_inform_coerced: bool,
+    ) -> Result<AskResult, EngineError> {
+        let room = resolved.room().clone();
+        let grant = room
+            .guest_grant
+            .clone()
+            .ok_or_else(|| EngineError::NotFound("guest room grant missing".to_string()))?;
+        let (thread, thread_persisted) = {
+            let mut st = self.state();
+            if let Some(gr) = st.guest_rooms.get_mut(&grant) {
+                if let Some(th) = params.thread.clone() {
+                    (th, false)
+                } else if let Some(existing) = gr.default_thread.clone() {
+                    (existing, false)
+                } else {
+                    let fresh = self.inner.ids.thread();
+                    gr.default_thread = Some(fresh.clone());
+                    (fresh, true)
+                }
+            } else {
+                (
+                    params
+                        .thread
+                        .clone()
+                        .unwrap_or_else(|| self.inner.ids.thread()),
+                    false,
+                )
+            }
+        };
+        let recorded_thread = self.record_room_thread(&thread, &room.host, &room.session);
+        if thread_persisted || recorded_thread {
+            self.persist_rooms().await;
+        }
+
+        let (to_participants, to_sessions, reply_expected, posted_to, target_label_opt) =
+            match &resolved {
+                ResolvedRoomTarget::Broadcast { targets, .. } => (
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                    targets.iter().map(RoomTargetMember::label).collect(),
+                    None,
+                ),
+                ResolvedRoomTarget::Subset { targets, .. } => (
+                    targets.iter().map(|t| t.participant.clone()).collect(),
+                    targets
+                        .iter()
+                        .filter_map(|t| t.member_session.clone())
+                        .collect(),
+                    false,
+                    targets.iter().map(RoomTargetMember::label).collect(),
+                    None,
+                ),
+                ResolvedRoomTarget::Directed { target, .. } => (
+                    vec![target.participant.clone()],
+                    target.member_session.iter().cloned().collect(),
+                    true,
+                    Vec::new(),
+                    Some(target.label()),
+                ),
+            };
+
+        // Apply `turn_budget` on directed guest asks (`T-20`).
+        let turn_budget = if reply_expected {
+            params
+                .turn_budget
+                .map(|b| self.clamp_turn_budget(b))
+                .or_else(|| self.thread_budget(&thread))
+        } else {
+            None
+        };
+        let mut inserted_budget_opt: Option<bool> = None;
+        if reply_expected {
+            match self.try_reserve_thread_turn(&thread, turn_budget) {
+                Some(inserted) => inserted_budget_opt = Some(inserted),
+                None => {
+                    let task = self.inner.ids.task();
+                    let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+                    let has_active_interest = match caller.endpoint.as_ref() {
+                        Some(ep) => self.has_active_interest(ep).await,
+                        None => false,
+                    };
+                    let mut res = AskResult::rejected(
+                        task,
+                        thread,
+                        ReasonCode::RateLimited,
+                        wake,
+                        has_active_interest,
+                        Some(room.title),
+                        None,
+                    );
+                    res.turns_remaining = Some(0);
+                    return Ok(res);
+                }
+            }
+        }
+
+        let task = self.inner.ids.task();
+        let is_local = room.host == self.me() && self.is_local_pair_grant(&grant);
+        let wire_task = self
+            .maybe_bridge_local_room_task(is_local, &task, &grant, false)
+            .await;
+
+        let body = EnvelopeBody {
+            thread: thread.clone(),
+            task: wire_task.clone(),
+            seq: 0,
+            hops: 0,
+            target: Some(room.session.clone()),
+            binding_generation: 0,
+            kind: BodyKind::Request(Request {
+                intent: effective_intent,
+                text: params.text.clone(),
+                refs: params.refs.clone(),
+                turn_budget,
+                room: Some(RoomTag {
+                    session: room.session.clone(),
+                    seq: 0,
+                    author: None,
+                    to: to_participants,
+                    reply_expected,
+                    quiet: false,
+                    auto,
+                    in_reply_to: None,
+                    to_sessions,
+                    auto_paused_notice: false,
+                }),
+            }),
+        };
+
+        let now = self.now();
+        let room_meta = RoomTicketMeta {
+            reply_optional: !reply_expected,
+            room_session: Some(room.session.clone()),
+            room_host: Some(room.host.clone()),
+            room_author_label: target_label_opt,
+        };
+        {
+            let mut st = self.state();
+            st.tickets.insert(
+                task.clone(),
+                Ticket {
+                    task: task.clone(),
+                    thread: thread.clone(),
+                    direction: Direction::Outbound,
+                    peer: room.host.clone(),
+                    grant: grant.clone(),
+                    session: Some(room.session.clone()),
+                    endpoint: caller.endpoint.clone(),
+                    intent: effective_intent,
+                    state: TaskState::Submitted,
+                    reason: None,
+                    reply_text: None,
+                    provenance: None,
+                    reply_source: PeerOrigin::Peer,
+                    reply_from: None,
+                    origin_evidence: None,
+                    seq: 0,
+                    created_at: now,
+                    waiting: 0,
+                    content_waiters: 0,
+                    live_approved: false,
+                    room: room_meta.clone(),
+                },
+            );
+            st.outbound_tickets.insert(
+                task.clone(),
+                StoredOutboundTicket {
+                    thread: thread.clone(),
+                    peer: room.host.clone(),
+                    grant: grant.clone(),
+                    session: Some(room.session.clone()),
+                    endpoint: caller.endpoint.clone(),
+                    intent: effective_intent,
+                    created_at: now,
+                    room: room_meta,
+                },
+            );
+        }
+        self.persist_outbound_tickets().await;
+        let wait_s = if reply_expected {
+            params
+                .wait_s
+                .unwrap_or(0)
+                .min(self.limits().inbox_wait_max_s)
+        } else {
+            0
+        };
+        let _wait_guard = (wait_s > 0).then(|| crate::ask::WaitGuard::enter(self, &task));
+        let _ = self
+            .inner
+            .store
+            .task_set(&task, TaskState::Submitted, None, None)
+            .await;
+
+        let send_res = self.send_body(&room.host, &grant, body, false).await;
+        let delivered_live = match self
+            .settle_outbound_send_outcome(send_res, &task, &wire_task, is_local)
+            .await
+        {
+            Ok(OutboundSendSettlement::Sent { delivered_live, .. }) => delivered_live,
+            Ok(OutboundSendSettlement::Rejected(code)) => {
+                if let Some(inserted) = inserted_budget_opt {
+                    self.rollback_thread_turn(&thread, inserted);
+                }
+                let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+                let has_active_interest = match caller.endpoint.as_ref() {
+                    Some(ep) => self.has_active_interest(ep).await,
+                    None => false,
+                };
+                return Ok(AskResult::rejected(
+                    task,
+                    thread,
+                    code,
+                    wake,
+                    has_active_interest,
+                    Some(room.title),
+                    None,
+                ));
+            }
+            Err(e) => {
+                if let Some(inserted) = inserted_budget_opt {
+                    self.rollback_thread_turn(&thread, inserted);
+                }
+                return Err(e);
+            }
+        };
+
+        self.record_activity(
+            ActivityEventKind::RequestSent,
+            format!("Posted to group chat {}", room.title),
+            None,
+            0,
+            Some(&room.host),
+            Some(&room.session),
+        );
+
+        if !reply_expected {
+            // Keep ticket state aligned with hub Status / delivery (`T-20`): if hub already
+            // replied `Completed`/`Rejected` synchronously (e.g. local pair), reflect that;
+            // otherwise keep `Submitted` until hub `Status` arrives (while `AskResult.state`
+            // reports `Completed` when `delivered_live` for UX parity).
+            let current_state = self.ticket(&task).map_or(TaskState::Submitted, |t| t.state);
+            let reported_state = if matches!(
+                current_state,
+                TaskState::Rejected | TaskState::Failed | TaskState::Canceled
+            ) {
+                current_state
+            } else if delivered_live {
+                TaskState::Completed
+            } else {
+                TaskState::Submitted
+            };
+            let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+            let has_active_interest = match caller.endpoint.as_ref() {
+                Some(ep) => self.has_active_interest(ep).await,
+                None => false,
+            };
+            let guidance_str = if !delivered_live {
+                Some(guidance::GROUP_HOST_OFFLINE_GUIDANCE.to_string())
+            } else if legacy_inform_coerced {
+                Some(guidance::INTENT_RETIRED_NOTICE.to_string())
+            } else if params.turn_budget.is_some() {
+                Some(guidance::GROUP_TURN_BUDGET_DIRECTED_ONLY.to_string())
+            } else {
+                Some(guidance::GROUP_POSTED_GUIDANCE.to_string())
+            };
+            return Ok(AskResult::posted(PostedAskOutcome {
+                ticket: task,
+                thread,
+                state: reported_state,
+                wake,
+                has_active_interest,
+                guidance: guidance_str,
+                posted_to: if delivered_live {
+                    posted_to
+                } else {
+                    Vec::new()
+                },
+                room_title: Some(room.title),
+            }));
+        }
+
+        let target_route = room.route_key();
+        let ticket = if wait_s > 0 {
+            self.wait_settled_or_crossing_pub(
+                &task,
+                caller.endpoint.as_ref(),
+                &target_route,
+                u64::from(wait_s) * 1_000,
+            )
+            .await
+        } else {
+            self.ticket(&task)
+        }
+        .ok_or_else(|| EngineError::Internal("ticket vanished".to_string()))?;
+
+        if wait_s > 0 && ticket.reply_text.is_some() {
+            let removed = {
+                let mut st = self.state();
+                let before = st.inbox.len();
+                st.inbox.retain(|e| {
+                    !(e.endpoint == caller.endpoint
+                        && e.item.ticket == task
+                        && e.item.item_kind == Some(InboxItemKind::Reply))
+                });
+                st.inbox.len() < before
+            };
+            if removed {
+                self.persist_inbox().await;
+            }
+        }
+        let wake = self.endpoint_wake_path(caller.endpoint.as_ref()).await;
+        let has_active_interest = match caller.endpoint.as_ref() {
+            Some(ep) => self.has_active_interest(ep).await,
+            None => false,
+        };
+        let (preamble_own, preamble_peer) =
+            preambles_for_reply(caller, ticket.reply_text.is_some(), PeerOrigin::Peer);
+        let guidance_str = if !delivered_live && ticket.reply_text.is_none() && ticket.is_open() {
+            Some(guidance::GROUP_HOST_OFFLINE_GUIDANCE.to_string())
+        } else if legacy_inform_coerced {
+            Some(guidance::INTENT_RETIRED_NOTICE.to_string())
+        } else {
+            None
+        };
+        let turns_remaining = self.turns_remaining(&thread);
+        Ok(AskResult {
+            ticket: task,
+            thread,
+            state: ticket.state,
+            reply_text: ticket.reply_text,
+            provenance: ticket.provenance,
+            reason: ticket.reason,
+            wake,
+            has_active_interest,
+            turns_remaining,
+            reply_source: PeerOrigin::Peer,
+            reply_from: ticket.reply_from,
+            guidance: guidance_str,
+            preamble_own,
+            preamble_peer,
+            posted_to: Vec::new(),
+            room_title: Some(room.title),
+        })
+    }
+
+    async fn record_terminal_broadcast_ticket(&self, spec: TerminalBroadcastTicket<'_>) {
+        let TerminalBroadcastTicket {
+            task,
+            thread,
+            endpoint,
+            room_session,
+            host,
+            state,
+            reason,
+        } = spec;
+        let now = self.now();
+        let meta = RoomTicketMeta {
+            reply_optional: true,
+            room_session: Some(room_session.clone()),
+            room_host: Some(host.clone()),
+            room_author_label: None,
+        };
+        self.state().tickets.insert(
+            task.clone(),
+            Ticket {
+                task: task.clone(),
+                thread: thread.clone(),
+                direction: Direction::Outbound,
+                peer: host.clone(),
+                grant: GrantId::from_timestamp_and_random(now.as_millis(), [0; 10]),
+                session: Some(room_session.clone()),
+                endpoint,
+                intent: Intent::Ask,
+                state,
+                reason,
+                reply_text: None,
+                provenance: None,
+                reply_source: PeerOrigin::Peer,
+                reply_from: None,
+                origin_evidence: None,
+                seq: 0,
+                created_at: now,
+                waiting: 0,
+                content_waiters: 0,
+                live_approved: false,
+                room: meta,
+            },
+        );
+        let _ = self.inner.store.task_set(task, state, reason, None).await;
+    }
+
+    /// Converts `Engine::reply` on a `reply_optional` group ticket into a group post (`in_reply_to`)
+    /// (`T-02`, `T-10`, `T-11`, `T-15`, `T-16`, `T-20`).
+    pub(crate) async fn reply_optional_group(
+        &self,
+        caller: &Caller,
+        ticket: &Ticket,
+        text: String,
+        refs: Vec<ContentRef>,
+    ) -> Result<ReplyResult, EngineError> {
+        // `T-02`: Forbid sending a new group broadcast under an active `TaintedTurnLease`.
+        if caller
+            .endpoint
+            .as_ref()
+            .is_some_and(|ep| self.active_lease(ep).is_some())
+        {
+            return Err(EngineError::Forbidden(
+                "cannot post to a group chat during an active tainted turn (max_hops = 1)"
+                    .to_string(),
+            ));
+        }
+
+        let room_session = ticket
+            .room
+            .room_session
+            .clone()
+            .ok_or_else(|| EngineError::NotFound("group chat session missing".to_string()))?;
+        let auto = caller
+            .endpoint
+            .as_ref()
+            .is_some_and(|ep| self.confined_turn(ep).is_some());
+
+        let is_host_room = self
+            .state()
+            .host_rooms
+            .get(&room_session)
+            .is_some_and(|r| r.active && caller.endpoint.as_ref() == Some(&r.endpoint));
+
+        let mut redactions = 0u32;
+        if is_host_room {
+            self.prune_stale_rooms_and_members().await;
+            let (room_title, members) = {
+                let st = self.state();
+                let hr = st
+                    .host_rooms
+                    .get(&room_session)
+                    .ok_or_else(|| EngineError::NotFound("group chat closed".to_string()))?;
+                (
+                    hr.title.clone(),
+                    hr.members.values().cloned().collect::<Vec<_>>(),
+                )
+            };
+            // Pre-flight DLP BEFORE mutating auto_streak (`T-10`, `T-15`).
+            let preflight_body = EnvelopeBody {
+                thread: ticket.thread.clone(),
+                task: self.inner.ids.task(),
+                seq: 0,
+                hops: 0,
+                target: Some(room_session.clone()),
+                binding_generation: 0,
+                kind: BodyKind::Request(Request {
+                    intent: Intent::Ask,
+                    text: text.clone(),
+                    refs: refs.clone(),
+                    turn_budget: None,
+                    room: Some(RoomTag {
+                        session: room_session.clone(),
+                        seq: 0,
+                        author: None,
+                        to: Vec::new(),
+                        reply_expected: false,
+                        quiet: false,
+                        auto,
+                        in_reply_to: Some(ticket.task.clone()),
+                        to_sessions: Vec::new(),
+                        auto_paused_notice: false,
+                    }),
+                }),
+            };
+            if let Err(code) = self.preflight_outbound_dlp(&preflight_body, false) {
+                return Err(if code == ReasonCode::HeldForOwner {
+                    EngineError::HeldForOwner(
+                        "reply contains a secret and was not sent".to_string(),
+                    )
+                } else {
+                    EngineError::Policy(code)
+                });
+            }
+
+            let streak = {
+                let mut st = self.state();
+                let adv = {
+                    let hr = st
+                        .host_rooms
+                        .get_mut(&room_session)
+                        .ok_or_else(|| EngineError::NotFound("group chat closed".to_string()))?;
+                    hr.next_seq = hr.next_seq.saturating_add(1);
+                    hr.advance_auto_streak(Some(auto), self.limits().room_auto_streak_max)
+                };
+                if adv.emit_notice {
+                    st.group_breaker_trips = st.group_breaker_trips.saturating_add(1);
+                }
+                adv
+            };
+            self.persist_rooms().await;
+
+            let host_author = self.own_room_author(&room_title);
+            let host_label = format_member_label(&host_author.handle, &host_author.display_name);
+            let delivery_class = if streak.tripped {
+                DeliveryClass::QuietRideAlong
+            } else {
+                DeliveryClass::Optional
+            };
+            if let Err(code) = self
+                .hub_fanout_members(FanoutSpec {
+                    room_session: &room_session,
+                    room_title: &room_title,
+                    thread: &ticket.thread,
+                    author: None,
+                    author_label: &host_label,
+                    to_participants: &[],
+                    to_sessions: &[],
+                    to_label: "everyone",
+                    text: &text,
+                    refs: &refs,
+                    intent: Intent::Ask,
+                    delivery_class,
+                    auto,
+                    in_reply_to: Some(ticket.task.clone()),
+                    recipients: &members,
+                    exclude_grant: None,
+                    skip_legacy_recipients: false,
+                })
+                .await
+            {
+                return Err(if code == ReasonCode::HeldForOwner {
+                    EngineError::HeldForOwner(
+                        "reply contains a secret and was not sent".to_string(),
+                    )
+                } else {
+                    EngineError::Policy(code)
+                });
+            }
+            if streak.emit_notice {
+                self.emit_breaker_pause_notice(&room_session).await;
+            }
+            self.record_activity(
+                ActivityEventKind::RequestSent,
+                format!("Posted reply to group chat {room_title}"),
+                None,
+                0,
+                None,
+                Some(&room_session),
+            );
+        } else {
+            // `T-11`: Support local-pair guests via `guest_room_key_for_grant`!
+            let guest_room = {
+                let st = self.state();
+                Self::guest_room_key_for_grant(&st, &ticket.grant)
+                    .and_then(|k| st.guest_rooms.get(&k).cloned())
+            }
+            .ok_or_else(|| EngineError::NotFound("group chat closed".to_string()))?;
+
+            let out_task = self.inner.ids.task();
+            let is_local =
+                guest_room.host == self.me() && self.is_local_pair_grant(&guest_room.grant);
+            let wire_task = self
+                .maybe_bridge_local_room_task(is_local, &out_task, &guest_room.grant, false)
+                .await;
+
+            // `T-16`: Insert outbound `Ticket` + `StoredOutboundTicket` so hub `Status::Completed`
+            // settles cleanly with zero G4 `BlockedByPolicy` noise and `Status::Rejected` surfaces
+            // a scoped `DaemonNotice`.
+            let now = self.now();
+            let room_meta = RoomTicketMeta {
+                reply_optional: true,
+                room_session: Some(guest_room.host_session.clone()),
+                room_host: Some(guest_room.host.clone()),
+                room_author_label: None,
+            };
+            {
+                let mut st = self.state();
+                st.tickets.insert(
+                    out_task.clone(),
+                    Ticket {
+                        task: out_task.clone(),
+                        thread: ticket.thread.clone(),
+                        direction: Direction::Outbound,
+                        peer: guest_room.host.clone(),
+                        grant: guest_room.grant.clone(),
+                        session: Some(guest_room.host_session.clone()),
+                        endpoint: caller.endpoint.clone().or_else(|| ticket.endpoint.clone()),
+                        intent: Intent::Ask,
+                        state: TaskState::Submitted,
+                        reason: None,
+                        reply_text: None,
+                        provenance: None,
+                        reply_source: PeerOrigin::Peer,
+                        reply_from: None,
+                        origin_evidence: None,
+                        seq: 0,
+                        created_at: now,
+                        waiting: 0,
+                        content_waiters: 0,
+                        live_approved: false,
+                        room: room_meta.clone(),
+                    },
+                );
+                st.outbound_tickets.insert(
+                    out_task.clone(),
+                    StoredOutboundTicket {
+                        thread: ticket.thread.clone(),
+                        peer: guest_room.host.clone(),
+                        grant: guest_room.grant.clone(),
+                        session: Some(guest_room.host_session.clone()),
+                        endpoint: caller.endpoint.clone().or_else(|| ticket.endpoint.clone()),
+                        intent: Intent::Ask,
+                        created_at: now,
+                        room: room_meta,
+                    },
+                );
+            }
+            self.persist_outbound_tickets().await;
+            let _ = self
+                .inner
+                .store
+                .task_set(&out_task, TaskState::Submitted, None, None)
+                .await;
+
+            let body = EnvelopeBody {
+                thread: ticket.thread.clone(),
+                task: wire_task.clone(),
+                seq: 0,
+                hops: 0,
+                target: Some(guest_room.host_session.clone()),
+                binding_generation: 0,
+                kind: BodyKind::Request(Request {
+                    intent: Intent::Ask,
+                    text,
+                    refs,
+                    turn_budget: None,
+                    room: Some(RoomTag {
+                        session: guest_room.host_session.clone(),
+                        seq: 0,
+                        author: None,
+                        to: Vec::new(),
+                        reply_expected: false,
+                        quiet: false,
+                        auto,
+                        in_reply_to: Some(ticket.task.clone()),
+                        to_sessions: Vec::new(),
+                        auto_paused_notice: false,
+                    }),
+                }),
+            };
+            let send_res = self
+                .send_body(&guest_room.host, &guest_room.grant, body, false)
+                .await;
+            match self
+                .settle_outbound_send_outcome(send_res, &out_task, &wire_task, is_local)
+                .await?
+            {
+                OutboundSendSettlement::Sent { redactions: r, .. } => {
+                    redactions = r;
+                    self.record_activity(
+                        ActivityEventKind::RequestSent,
+                        format!("Posted reply to group chat {}", guest_room.title),
+                        None,
+                        r,
+                        Some(&guest_room.host),
+                        Some(&guest_room.host_session),
+                    );
+                }
+                OutboundSendSettlement::Rejected(ReasonCode::HeldForOwner) => {
+                    return Err(EngineError::HeldForOwner(
+                        "reply contains a secret and was not sent".to_string(),
+                    ));
+                }
+                OutboundSendSettlement::Rejected(code) => {
+                    return Err(EngineError::Policy(code));
+                }
+            }
+        }
+
+        let _ = self
+            .inner
+            .store
+            .task_set(&ticket.task, TaskState::Completed, None, None)
+            .await;
+        self.set_ticket_state(&ticket.task, TaskState::Completed, None);
+        self.forget_stored_inbound_ticket(&ticket.task).await;
+        self.state().live_deliveries.remove(&ticket.task);
+        self.persist_live_deliveries().await;
+
+        let ep = caller.endpoint.as_ref().or(ticket.endpoint.as_ref());
+        let wake = self.endpoint_wake_path(ep).await;
+        let has_active_interest = match ep {
+            Some(ep) => self.has_active_interest(ep).await,
+            None => false,
+        };
+        Ok(ReplyResult {
+            ticket: ticket.task.clone(),
+            state: TaskState::Completed,
+            redactions,
+            wake,
+            has_active_interest,
+            guidance: (caller.kind == ClientKind::McpShim)
+                .then(|| guidance::REPLY_GUIDANCE.to_string()),
+        })
+    }
+
+    /// Unified host-directed reply bystander fan-out called from `Engine::reply`,
+    /// `answer::send_auto_reply`, AND `holds::send_edited_reply` (`T-08`, `T-11`).
+    pub(crate) async fn finalize_host_reply_fanout(
+        &self,
+        caller: Option<&Caller>,
+        ticket: &Ticket,
+        text: &str,
+        refs: &[ContentRef],
+    ) {
+        let room_sid = match caller {
+            Some(c) => self.host_room_for_caller(c, ticket),
+            None => {
+                // Automated (`send_auto_reply`) or owner-edited (`send_edited_reply`) reply on host:
+                // verify `ticket.direction == Inbound` and `ticket.grant` is an active member of `room_session`.
+                if ticket.direction != Direction::Inbound {
+                    None
+                } else {
+                    ticket.room.room_session.as_ref().and_then(|sid| {
+                        let st = self.state();
+                        let hr = st.host_rooms.get(sid)?;
+                        let is_member = hr.active
+                            && (hr.members.contains_key(&ticket.grant)
+                                || hr
+                                    .members
+                                    .values()
+                                    .any(|m| m.outbound_grant.as_ref() == Some(&ticket.grant)));
+                        is_member.then(|| sid.clone())
+                    })
+                }
+            }
+        };
+        if let Some(room_sid) = room_sid {
+            self.hub_fanout_host_reply(
+                &room_sid,
+                &ticket.grant,
+                &ticket.peer.participant,
+                &ticket.thread,
+                text,
+                refs,
+            )
+            .await;
+        }
+    }
+}

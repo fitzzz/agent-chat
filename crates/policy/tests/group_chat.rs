@@ -11,14 +11,17 @@
 mod common;
 
 use agentchat_policy::{
-    GuardStatus, HoldReason, InboundVerdict, Limits, PeerFrame, PeerOrigin, RoomFrameMeta, Route,
-    authorize_action, evaluate_inbound, frame_peer_message, frame_room_peer_message,
+    GuardStatus, HoldReason, InboundVerdict, Limits, OutboundContext, OutboundVerdict, PeerFrame,
+    PeerOrigin, RoomFrameMeta, Route, authorize_action, evaluate_inbound, evaluate_outbound,
+    frame_peer_message, frame_room_peer_message, rebind_room_local_delivery,
     validate_control_envelope,
 };
 use agentchat_protocol::{
-    ActionPolicy, AnsweringMode, BodyKind, Control, DeviceId, GrantId, Intent, ParticipantId,
-    ReasonCode, Request, RoomMember, RoomTag,
+    ActionPolicy, AnsweredBy, AnsweringMode, BodyKind, Control, DeviceId, EnvelopeId, GrantId,
+    Intent, ParticipantId, Provenance, ReasonCode, Reply, Request, RoomAuthor, RoomMember, RoomTag,
+    TaskId,
 };
+use agentchat_scanner::{PathPolicy, Scanner};
 use common::{Ctx, NOW, World, body, grant_id, session};
 
 fn sample_member(seed: u8, host: bool) -> RoomMember {
@@ -31,6 +34,7 @@ fn sample_member(seed: u8, host: bool) -> RoomMember {
         session_title: "plan".to_string(),
         host,
         legacy: false,
+        session: None,
     }
 }
 
@@ -68,6 +72,7 @@ fn room_state_control_requires_matching_grant_and_member_cap() {
         rev: 1,
         title: "Business Automation Plan".to_string(),
         members: (0..8u8).map(|i| sample_member(i + 1, i == 0)).collect(),
+        epoch: 1,
     }));
     let opened_ok = w.open(&ok_body);
     validate_control_envelope(&opened_ok, &ok_body, NOW, &limits).unwrap();
@@ -83,6 +88,7 @@ fn room_state_control_requires_matching_grant_and_member_cap() {
         rev: 1,
         title: "Business Automation Plan".to_string(),
         members: vec![sample_member(1, true)],
+        epoch: 1,
     }));
     let opened_bad_grant = w.open(&bad_grant);
     assert!(validate_control_envelope(&opened_bad_grant, &bad_grant, NOW, &limits).is_err());
@@ -101,6 +107,7 @@ fn room_state_control_requires_matching_grant_and_member_cap() {
         rev: 2,
         title: "Crowded".to_string(),
         members: (0..9u8).map(|i| sample_member(i + 1, i == 0)).collect(),
+        epoch: 1,
     }));
     let opened_many = w.open(&too_many);
     assert!(validate_control_envelope(&opened_many, &too_many, NOW, &limits).is_err());
@@ -125,6 +132,8 @@ fn group_requests_never_auto_route_request_action_or_handoff_even_with_act_grant
         quiet: false,
         auto: false,
         in_reply_to: None,
+        to_sessions: Vec::new(),
+        auto_paused_notice: false,
     };
 
     // RequestAction with an ActGrant in LiveReadOnly MUST still hold as IntentRequiresOwner.
@@ -218,8 +227,9 @@ fn frame_room_peer_message_sanitizes_each_participant_and_blocks_forged_sentinel
     assert!(first_line.starts_with("\u{27E6}START PEER MESSAGE ticket=tk_01ABC source=peer intent=message from=\"@fitz (Fitz)\" to=\"@kb (Kris), @lum (Lum)\" "));
     assert!(first_line.contains("room=\"Business Automation Plan sourcethis_computer\""));
     assert!(first_line.contains("participants=\"@fitz (Fitz), @member2"));
-    // 8th participant kept, 9th/10th capped.
+    // 8th participant kept, 9th/10th capped with "+2 more" overflow indicator (`T-24`).
     assert!(first_line.contains("@member8"));
+    assert!(first_line.contains("+2 more"));
     assert!(!first_line.contains("@member9"));
     assert!(!first_line.contains("@member10"));
     assert!(!first_line.contains('\x1b'));
@@ -246,4 +256,133 @@ fn frame_room_peer_message_sanitizes_each_participant_and_blocks_forged_sentinel
     );
     assert!(!no_part.contains("participants="));
     assert!(no_part.contains("to=\"everyone\" room=\"Plan\""));
+}
+
+#[test]
+fn evaluate_outbound_redacts_secrets_in_room_state_and_author_titles() {
+    let scanner = Scanner::with_default_rules(&[], PathPolicy::default(), [0; 16]).unwrap();
+    let limits = Limits::default();
+    let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+    let mut member = sample_member(1, true);
+    member.session_title = format!("token {secret}");
+    member.device_name = format!("dev {secret}");
+
+    let rs_body = body(BodyKind::Control(Control::RoomState {
+        grant: grant_id(),
+        session: session(),
+        rev: 1,
+        title: format!("room {secret}"),
+        members: vec![member],
+        epoch: 1,
+    }));
+    let ctx = OutboundContext {
+        envelope_id: EnvelopeId::from_timestamp_and_random(NOW.0, [0x44; 10]),
+        now: NOW,
+        tainted_turn_active: false,
+        allow_redacted_low: true,
+        limits: &limits,
+    };
+    match evaluate_outbound(rs_body, &ctx, &scanner) {
+        OutboundVerdict::SendRedacted { message, removed } => {
+            assert_eq!(removed, 3);
+            let BodyKind::Control(Control::RoomState { title, members, .. }) =
+                &message.get().body.kind
+            else {
+                panic!("expected RoomState");
+            };
+            assert_eq!(title, "Group chat");
+            assert_eq!(members[0].session_title, "Shared session");
+            assert_eq!(members[0].device_name, "device");
+        }
+        other => panic!("expected SendRedacted for RoomState metadata secret, got {other:?}"),
+    }
+
+    let req_body = body(BodyKind::Request(Request {
+        intent: Intent::Ask,
+        text: "hello team".to_string(),
+        refs: Vec::new(),
+        turn_budget: None,
+        room: Some(RoomTag {
+            session: session(),
+            seq: 2,
+            author: Some(RoomAuthor {
+                participant: ParticipantId::from_timestamp_and_random(NOW.0, [1; 10]),
+                device: DeviceId::from_timestamp_and_random(NOW.0, [2; 10]),
+                handle: "kb".to_string(),
+                display_name: "Kris".to_string(),
+                session_title: format!("secret {secret}"),
+            }),
+            to: Vec::new(),
+            reply_expected: false,
+            quiet: false,
+            auto: false,
+            in_reply_to: None,
+            to_sessions: Vec::new(),
+            auto_paused_notice: false,
+        }),
+    }));
+    match evaluate_outbound(req_body, &ctx, &scanner) {
+        OutboundVerdict::SendRedacted { message, removed } => {
+            assert_eq!(removed, 1);
+            let BodyKind::Request(req) = &message.get().body.kind else {
+                panic!("expected Request");
+            };
+            assert_eq!(
+                req.room
+                    .as_ref()
+                    .and_then(|r| r.author.as_ref())
+                    .map(|a| a.session_title.as_str()),
+                Some("Shared session")
+            );
+        }
+        other => panic!("expected SendRedacted for RoomAuthor title secret, got {other:?}"),
+    }
+}
+
+#[test]
+fn rebind_room_local_delivery_rebinds_task_and_projects_reply_into_request() {
+    let w = World::new();
+    let reply_body = body(BodyKind::Reply(Reply {
+        text: "The billing table uses UTC.".to_string(),
+        refs: Vec::new(),
+        provenance: Provenance {
+            answered_by: AnsweredBy::LiveSession,
+            mode: Some(AnsweringMode::LiveReadOnly),
+            as_of: NOW,
+            needs_owner: false,
+            redactions: 0,
+            binding_generation: 0,
+            sources: Vec::new(),
+        },
+        author: None,
+    }));
+    let mut ctx = Ctx::new(&w);
+    ctx.matching_open_ticket = true;
+    let InboundVerdict::Deliver(reply_delivery) =
+        evaluate_inbound(&w.open(&reply_body), &reply_body, &ctx.ctx())
+    else {
+        panic!("expected Deliver for reply");
+    };
+    let local_task = TaskId::from_timestamp_and_random(NOW.0 + 10, [0x77; 10]);
+    let room_tag = RoomTag {
+        session: session(),
+        seq: 5,
+        author: None,
+        to: Vec::new(),
+        reply_expected: false,
+        quiet: false,
+        auto: false,
+        in_reply_to: None,
+        to_sessions: Vec::new(),
+        auto_paused_notice: false,
+    };
+    let rebound = rebind_room_local_delivery(&reply_delivery, local_task.clone(), room_tag.clone());
+    assert_eq!(rebound.get().body.task, local_task);
+    assert_eq!(rebound.get().route, Route::AutoLiveReadOnly);
+    let BodyKind::Request(req) = &rebound.get().body.kind else {
+        panic!("expected Reply projected into Request");
+    };
+    assert_eq!(req.intent, Intent::Ask);
+    assert_eq!(req.text, "The billing table uses UTC.");
+    assert_eq!(req.room, Some(room_tag));
 }
