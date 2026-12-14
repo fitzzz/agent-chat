@@ -80,6 +80,7 @@ fn cleared(id: &EnvelopeId) -> Cleared<OutboundMessage> {
             text: "which field?".into(),
             refs: Vec::new(),
             turn_budget: None,
+            room: None,
         }),
     };
     match evaluate_outbound(body, &ctx, &scanner) {

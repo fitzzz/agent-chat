@@ -12,7 +12,7 @@
 //!   `TaskId`s per request (`tk_out` on asker, `tk_in` on receiver) so `State.tickets` and
 //!   SQLite `tasks` NEVER collide and PolicyGuard G0 + G4 pass cleanly.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use agentchat_crypto::{derive_share_link_keys, proofs_match};
 use agentchat_ipc_contract::ConnectResult;
@@ -93,25 +93,6 @@ pub struct LoopbackEnvelope {
     pub envelope_id: EnvelopeId,
     pub sealed: SealedEnvelope,
     pub from_endpoint: EndpointId,
-}
-
-/// Lock-free route key computation using an already-borrowed `local_pairs` map.
-pub(crate) fn route_key_with_pairs(
-    me: &DeviceAddr,
-    local_pairs: &BTreeMap<GrantId, LocalPair>,
-    addr: &DeviceAddr,
-    grant: Option<&GrantId>,
-) -> PeerRouteKey {
-    if addr == me
-        && let Some(g) = grant
-    {
-        let canonical = local_pairs
-            .values()
-            .find(|p| p.contains_grant(g))
-            .map_or_else(|| g.clone(), |p| p.grant_b_to_a.clone());
-        return PeerRouteKey::Local(canonical);
-    }
-    PeerRouteKey::Remote(addr.clone())
 }
 
 impl Engine {
@@ -326,7 +307,16 @@ impl Engine {
     ) -> PeerRouteKey {
         let me = self.me();
         let st = self.state();
-        route_key_with_pairs(&me, &st.local_pairs, addr, grant)
+        crate::room::route_key_with_rooms(
+            &me,
+            &st.local_pairs,
+            &st.host_rooms,
+            &st.guest_rooms,
+            addr,
+            grant,
+            None,
+            None,
+        )
     }
 
     /// Enforces endpoint scoping on received shares:
@@ -449,21 +439,23 @@ impl Engine {
         let session_b = self.ensure_local_session(&ep_b).await?;
 
         // Idempotent reuse when these two sessions are already paired locally.
-        if let Some(existing) = self
-            .state()
-            .local_pairs
-            .values()
-            .find(|p| {
-                (p.session_a == session_a.id && p.session_b == session_b.id)
-                    || (p.session_a == session_b.id && p.session_b == session_a.id)
-            })
-            .cloned()
-        {
+        let existing_pair = {
+            let st = self.state();
+            st.local_pairs
+                .values()
+                .find(|p| {
+                    (p.session_a == session_a.id && p.session_b == session_b.id)
+                        || (p.session_a == session_b.id && p.session_b == session_a.id)
+                })
+                .cloned()
+        };
+        if let Some(existing) = existing_pair {
             let (my_sid, peer_sid) = if existing.ep_b == ep_b {
                 (existing.session_b, existing.session_a)
             } else {
                 (existing.session_a, existing.session_b)
             };
+            let (group_title, members) = self.group_roster_for_grant(&existing.grant_b_to_a).await;
             return Ok(Some(ConnectResult {
                 session: my_sid,
                 peer_session: peer_sid,
@@ -472,12 +464,20 @@ impl Engine {
                 bidirectional: true,
                 peer_source: PeerOrigin::ThisComputer,
                 guidance: None,
+                group_title,
+                members,
             }));
         }
 
         let me = self.me();
         let grant_b_to_a = self.inner.ids.grant();
         let grant_a_to_b = self.inner.ids.grant();
+        if owner_share.group {
+            self.host_room_can_accept_member(&session_a.id, &grant_b_to_a)
+                .await?;
+            self.ensure_host_room_for_share(&session_a, &link.share, true)
+                .await;
+        }
 
         let snap_b_to_a = GrantSnapshot {
             id: grant_b_to_a.clone(),
@@ -538,7 +538,7 @@ impl Engine {
             ep_a: session_a.endpoint.clone(),
             grant_a_to_b: grant_a_to_b.clone(),
             session_b: session_b.id.clone(),
-            ep_b,
+            ep_b: ep_b.clone(),
         };
         {
             let mut st = self.state();
@@ -556,11 +556,29 @@ impl Engine {
         }
         self.persist_local_pairs().await;
         self.persist_session_grants_fallback().await;
+        if owner_share.group {
+            self.host_room_register_member(
+                &session_a,
+                &link.share,
+                &grant_b_to_a,
+                &self.me(),
+                &display_name,
+                "this computer",
+                &session_b.id,
+                &session_b.title,
+                false,
+                true,
+                Some(grant_a_to_b.clone()),
+                Some(ep_b),
+            )
+            .await;
+        }
         if owner_share.single_use {
             self.forget_owner_share(&link.share).await;
         }
         self.refresh_sessions_view().await;
         self.bump();
+        let (group_title, members) = self.group_roster_for_grant(&grant_b_to_a).await;
         Ok(Some(ConnectResult {
             session: session_b.id,
             peer_session: session_a.id,
@@ -569,6 +587,8 @@ impl Engine {
             bidirectional: true,
             peer_source: PeerOrigin::ThisComputer,
             guidance: None,
+            group_title,
+            members,
         }))
     }
 
@@ -602,23 +622,32 @@ impl Engine {
             )
         };
 
+        let in_active_group = self
+            .state()
+            .host_rooms
+            .values()
+            .any(|r| r.active && r.members.contains_key(&pair.grant_b_to_a));
         // Seal & enqueue loopback SessionDisconnect BEFORE removing `pair` so `send_body`
         // accepts `notify_grant` and seals it via the sole `seal(...)` call site.
-        let disconnect_body = EnvelopeBody {
-            thread: self.inner.ids.thread(),
-            task: self.inner.ids.task(),
-            seq: 0,
-            hops: 0,
-            target: Some(target_session.clone()),
-            binding_generation: 0,
-            kind: BodyKind::Control(Control::SessionDisconnect {
-                grant: notify_grant.clone(),
-                session: initiator_session.clone(),
-            }),
-        };
-        let _ = self
-            .send_body(&self.me(), &notify_grant, disconnect_body, false)
-            .await;
+        // When a local-pair member leaves an active group, `host_room_remove_member` emits the
+        // group-leave DaemonNotice instead of a 1:1 `SessionClosed` notice on the host.
+        if initiator_is_a || !in_active_group {
+            let disconnect_body = EnvelopeBody {
+                thread: self.inner.ids.thread(),
+                task: self.inner.ids.task(),
+                seq: 0,
+                hops: 0,
+                target: Some(target_session.clone()),
+                binding_generation: 0,
+                kind: BodyKind::Control(Control::SessionDisconnect {
+                    grant: notify_grant.clone(),
+                    session: initiator_session.clone(),
+                }),
+            };
+            let _ = self
+                .send_body(&self.me(), &notify_grant, disconnect_body, false)
+                .await;
+        }
 
         {
             let mut st = self.state();
@@ -646,6 +675,8 @@ impl Engine {
             self.mark_received_revoked(g.clone()).await;
             self.cleanup_closed_grant(g, None).await;
         }
+        let _ = self.host_room_remove_member(&pair.grant_b_to_a).await;
+        self.forget_guest_room(&pair.grant_b_to_a).await;
         self.stop_orphaned_grantee_session(&pair.session_b).await;
         self.refresh_sessions_view().await;
         self.bump();

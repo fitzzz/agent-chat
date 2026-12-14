@@ -1917,6 +1917,7 @@ mod tests {
                     binding_generation: 1,
                     sources: Vec::new(),
                 },
+                author: None,
             }),
         };
         let sealed = seal_envelope(
@@ -2056,6 +2057,7 @@ mod tests {
                 text: "hello".to_string(),
                 refs: Vec::new(),
                 turn_budget: None,
+                room: None,
             }),
         };
         let scanner = Scanner::with_default_rules(&[], PathPolicy::default(), [0; 16]).unwrap();

@@ -26,7 +26,7 @@ use futures_util::StreamExt as _;
 
 use crate::ask::{WaitGuard, preambles_for_items, preambles_for_reply};
 use crate::engine::{Caller, ConnId, Direction, Engine, EngineError, InboxEntry};
-use crate::live::live_entry_visible;
+use crate::live::{LiveBatchState, live_entry_visible};
 
 /// Legacy `DoorbellKind` variants known to `v0.116`/`v0.117` shims before `doorbell_fallback_v1`
 /// negotiation (Invariant U3). Any future post-v0.117 variant MUST stay outside this set so
@@ -363,7 +363,7 @@ impl Engine {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            if let Some((delivery, notices, items)) = self
+            if let Some((delivery, notices, mut items)) = self
                 .collect_ready_for_wait(&ep, conn, params.kind, params.include_notes, None)
                 .await
             {
@@ -373,6 +373,7 @@ impl Engine {
                     .map(|n| gate_wake_notice(n, caller))
                     .collect();
                 let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
+                crate::room::gate_inbox_items_for_caller(caller, &mut items);
                 return Ok((
                     WaitResult::Ready {
                         delivery: delivery.clone(),
@@ -400,7 +401,7 @@ impl Engine {
                     Some(ListenerWake::Doorbell { bell, accept }) => {
                         // Wrap immediately so any cancellation before IPC write flushes sends `false`.
                         let guard = WakeAcceptGuard::new(accept);
-                        let (delivery, notices, items) = match self
+                        let (delivery, notices, mut items) = match self
                             .collect_ready_for_wait(
                                 &ep,
                                 conn,
@@ -427,6 +428,7 @@ impl Engine {
                             .map(|n| gate_wake_notice(n, caller))
                             .collect();
                         let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
+                        crate::room::gate_inbox_items_for_caller(caller, &mut items);
                         return Ok((
                             WaitResult::Ready {
                                 delivery: delivery.clone(),
@@ -466,16 +468,25 @@ impl Engine {
         let filter = self.live_filter(ep);
         let me = self.me();
         let st = self.state();
-        let mut live_taken = false;
+        let mut batch = LiveBatchState::default();
         st.inbox.iter().any(|entry| {
             entry.endpoint.as_ref() == Some(ep)
                 && entry.lease.is_none()
+                && !entry.quiet_ride_along
                 && (include_notes || !entry.is_note)
                 && (kind == ListenerKind::ToolResult || !entry.nudged)
                 && lease_ticket
                     .as_ref()
                     .is_none_or(|tk| entry.item.ticket == *tk)
-                && live_entry_visible(&filter, &me, &st.local_pairs, entry, &mut live_taken)
+                && live_entry_visible(
+                    &filter,
+                    &me,
+                    &st.local_pairs,
+                    &st.host_rooms,
+                    &st.guest_rooms,
+                    entry,
+                    &mut batch,
+                )
         })
     }
 
@@ -489,6 +500,12 @@ impl Engine {
     ) -> Option<Collected> {
         let delivery = self.next_delivery_id();
         if kind == ListenerKind::ToolResult {
+            // Quiet ride-alongs never wake a parked listener on their own; once a waking entry
+            // (or explicit doorbell) arrives, `collect_leased_inbox_batch` releases all ride-alongs
+            // from the same room together with the waking entry in chronological order.
+            if explicit_bell.is_none() && !self.has_eligible_inbox(ep, kind, include_notes) {
+                return None;
+            }
             let (entries, items) = self
                 .collect_leased_inbox_batch(
                     ep,
@@ -524,7 +541,7 @@ impl Engine {
         let filter = self.live_filter(ep);
         let me = self.me();
         let mut notices = Vec::new();
-        let mut live_taken = false;
+        let mut batch = LiveBatchState::default();
         let mut matched_any = false;
         let max_frame = self.limits().ipc_max_frame_bytes;
         let byte_budget = max_frame.saturating_sub(4096).max(512);
@@ -533,8 +550,13 @@ impl Engine {
         {
             let mut st = self.state();
             let local_pairs = st.local_pairs.clone();
+            let host_rooms = st.host_rooms.clone();
+            let guest_rooms = st.guest_rooms.clone();
             for entry in &mut st.inbox {
-                if entry.endpoint.as_ref() != Some(ep) || entry.lease.is_some() {
+                if entry.endpoint.as_ref() != Some(ep)
+                    || entry.lease.is_some()
+                    || entry.quiet_ride_along
+                {
                     continue;
                 }
                 if !include_notes && entry.is_note {
@@ -545,7 +567,15 @@ impl Engine {
                 {
                     continue;
                 }
-                if !live_entry_visible(&filter, &me, &local_pairs, entry, &mut live_taken) {
+                if !live_entry_visible(
+                    &filter,
+                    &me,
+                    &local_pairs,
+                    &host_rooms,
+                    &guest_rooms,
+                    entry,
+                    &mut batch,
+                ) {
                     continue;
                 }
                 if explicit_bell.is_some() || !entry.nudged {
@@ -760,6 +790,10 @@ mod tests {
                         source: PeerOrigin::Peer,
                         from_device: None,
                         item_kind: Some(InboxItemKind::Inform),
+                        room: None,
+                        to: None,
+                        participants: Vec::new(),
+                        reply_expected: None,
                     },
                     is_note: true,
                     lease: None,
@@ -772,6 +806,10 @@ mod tests {
                     peer_route_grant: None,
                     session: None,
                     seq: 0,
+                    reply_optional: false,
+                    quiet_ride_along: false,
+                    room_session: None,
+                    room_host: None,
                 });
                 eng_p.bump();
             });
@@ -828,6 +866,10 @@ mod tests {
                 waiting: 0,
                 content_waiters: 0,
                 live_approved: false,
+                reply_optional: false,
+                room_session: None,
+                room_host: None,
+                room_author_label: None,
             },
         );
         engine
@@ -863,6 +905,10 @@ mod tests {
                     source: PeerOrigin::Peer,
                     from_device: None,
                     item_kind,
+                    room: None,
+                    to: None,
+                    participants: Vec::new(),
+                    reply_expected: None,
                 },
                 is_note,
                 lease: None,
@@ -875,6 +921,10 @@ mod tests {
                 peer_route_grant: None,
                 session: None,
                 seq: 0,
+                reply_optional: false,
+                quiet_ride_along: false,
+                room_session: None,
+                room_host: None,
             };
 
         // Rescued pre-upgrade Inform note (`is_note: false`, `item_kind: Some(Inform)`) MUST map

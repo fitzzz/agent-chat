@@ -346,6 +346,10 @@ impl Engine {
                         waiting: 0,
                         content_waiters: 0,
                         live_approved: false,
+                        reply_optional: false,
+                        room_session: None,
+                        room_host: None,
+                        room_author_label: None,
                     };
                     self.write_hold_popup_token(&id);
                     self.inner
@@ -709,6 +713,10 @@ impl Engine {
                 waiting: 0,
                 content_waiters: 0,
                 live_approved: true,
+                reply_optional: false,
+                room_session: None,
+                room_host: None,
+                room_author_label: None,
             });
             ticket.live_approved = true;
             ticket.endpoint = Some(record.endpoint.clone());
@@ -728,6 +736,10 @@ impl Engine {
                     source,
                     from_device,
                     item_kind: Some(InboxItemKind::Request),
+                    room: None,
+                    to: None,
+                    participants: Vec::new(),
+                    reply_expected: None,
                 },
                 is_note: false,
                 lease: None,
@@ -740,6 +752,10 @@ impl Engine {
                 peer_route_grant: Some(d.grant.clone()),
                 session: Some(session_id.clone()),
                 seq: d.body.seq,
+                reply_optional: false,
+                quiet_ride_along: false,
+                room_session: None,
+                room_host: None,
             });
             ticket_snap
         };
@@ -840,6 +856,7 @@ impl Engine {
                     binding_generation: body.binding_generation,
                     sources: Vec::new(),
                 },
+                author: None,
             }),
         };
         match self.send_body(&from, &grant, reply, false).await {

@@ -18,7 +18,8 @@ use agentchat_policy::confine::ConfineCapability;
 use agentchat_policy::{InboxItemKind, PeerOrigin, sender_label};
 use agentchat_ports::{EndpointId, PinnedPeerDevice};
 use agentchat_protocol::{
-    B64, DeviceAddr, DeviceId, GrantId, HoldId, ParticipantId, Timestamp, TrustLevel,
+    B64, DeviceAddr, DeviceId, GrantId, HoldId, ParticipantId, SharedSessionId, Timestamp,
+    TrustLevel,
 };
 use agentchat_viewmodel::{ActiveTurnBanner, DomainEvent};
 use serde::{Deserialize, Serialize};
@@ -57,12 +58,20 @@ pub struct OwnDeviceConfirmation {
     pub confirmed_at: Timestamp,
 }
 
-/// Route key isolating same-PC local pairs (`A <-> B` vs `B <-> C`) under `Cooling`,
-/// `LiveFilter::SamePeer`, `same_peer_target`, `has_crossing_request`, and `on_auto_live`.
+/// Route key isolating 1:1 remote grants, same-PC local pairs (`A <-> B` vs `B <-> C`), and
+/// group-chat rooms under `Cooling`, `LiveFilter::SamePeer`, `same_peer_target`,
+/// `has_crossing_request`, and `on_auto_live` (ICR GROUP-CHAT-001).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum PeerRouteKey {
-    Remote(DeviceAddr),
+    Remote {
+        addr: DeviceAddr,
+        grant: Option<GrantId>,
+    },
     Local(GrantId),
+    Room {
+        host: DeviceAddr,
+        session: SharedSessionId,
+    },
 }
 
 fn hold_origin_key(hold: &HoldId) -> String {
@@ -399,6 +408,11 @@ impl Engine {
         if item.item_kind == Some(InboxItemKind::DaemonNotice) {
             return item;
         }
+        // Group-chat traffic is ALWAYS fail-closed `PeerOrigin::Peer` (ICR GROUP-CHAT-001).
+        if entry.room_session.is_some() || item.room.is_some() {
+            item.source = PeerOrigin::Peer;
+            return item;
+        }
         let current = match &entry.peer {
             Some(peer) => {
                 self.classify_origin(peer, entry.origin_evidence.as_ref())
@@ -430,6 +444,11 @@ impl Engine {
     pub(crate) fn reclassify_inbox_entry_sync(&self, entry: &InboxEntry) -> InboxItem {
         let mut item = entry.item.clone();
         if item.item_kind == Some(InboxItemKind::DaemonNotice) {
+            return item;
+        }
+        // Group-chat traffic is ALWAYS fail-closed `PeerOrigin::Peer` (ICR GROUP-CHAT-001).
+        if entry.room_session.is_some() || item.room.is_some() {
+            item.source = PeerOrigin::Peer;
             return item;
         }
         let current = match &entry.peer {

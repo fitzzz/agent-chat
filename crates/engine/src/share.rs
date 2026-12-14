@@ -82,6 +82,8 @@ struct StoredOwnerShare {
     single_use: bool,
     #[serde(default)]
     for_participant: Option<ParticipantId>,
+    #[serde(default)]
+    group: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -289,12 +291,19 @@ impl Engine {
         let mut k = Zeroizing::new([0u8; 32]);
         self.inner.entropy.fill(k.as_mut_slice());
         let derived = derive_share_link_keys(&k, &share_id);
+        let ttl = params.ttl_s.unwrap_or(DEFAULT_SHARE_TTL_S);
+        let expires_at = now.saturating_add_secs(u64::from(ttl));
+        let single_use = params.for_participant.is_some();
+        let group = !single_use;
+        let owner_handle = self.own_handle().await;
         let descriptor = ShareDescriptor {
             session_label: session.title.clone(),
             owner_display: self.display_name(),
             harness: session.runs_in.clone(),
             answering_hint: mode,
             created_at: now,
+            group,
+            owner_handle,
         };
         let plaintext = serde_json::to_vec(&descriptor)
             .map_err(|e| EngineError::Internal(format!("descriptor encode: {e}")))?;
@@ -304,9 +313,6 @@ impl Engine {
             &plaintext,
             &mut EntropyRng(self.inner.entropy.as_ref()),
         )?;
-        let ttl = params.ttl_s.unwrap_or(DEFAULT_SHARE_TTL_S);
-        let expires_at = now.saturating_add_secs(u64::from(ttl));
-        let single_use = params.for_participant.is_some();
         let max_redemptions = if single_use {
             1
         } else {
@@ -318,6 +324,7 @@ impl Engine {
             .create_share_with_id(
                 Some(&share_id),
                 &CreateShareRequest {
+                    // INTEGRATION(WP-GROUP-1+3): set group: !single_use
                     shared_session: session.id.clone(),
                     title: session.title.clone(),
                     runs_in: session.runs_in.clone(),
@@ -349,6 +356,7 @@ impl Engine {
             expires_at: effective_expiry,
             single_use,
             for_participant: params.for_participant.clone(),
+            group,
         };
         // Persist owner share proof BEFORE mutating local session or returning the URL; compensate
         // at the directory if SecretStore persistence fails (ES-48).
@@ -397,13 +405,16 @@ impl Engine {
             .unwrap_or_else(|| "https://agent-chat.invalid".to_string());
         let link = ShareLink {
             server,
-            share: record.id,
+            share: record.id.clone(),
             secret: *k,
         };
+        self.ensure_host_room_for_share(&session, &record.id, group)
+            .await;
         self.promote_live_hook_anchor(&endpoint_id).await;
         self.refresh_sessions_view().await;
         let wake = self.endpoint_wake_path(Some(&endpoint_id)).await;
         let wakes_by_itself = wake != WakePath::NextTurn || endpoint.wakes_by_itself;
+        let (group_title, members) = self.group_roster_for_host_session(&session.id).await;
         Ok(ShareSessionResult {
             session: session.id,
             share_url: link.to_https_url(),
@@ -412,6 +423,9 @@ impl Engine {
             wake,
             has_active_interest: true,
             guidance: None,
+            group_title,
+            members,
+            group_capable: group,
         })
     }
 
@@ -425,6 +439,7 @@ impl Engine {
             expires_at: share.expires_at,
             single_use: share.single_use,
             for_participant: share.for_participant.clone(),
+            group: share.group,
         };
         let share_json = serde_json::to_vec(&stored)
             .map_err(|e| EngineError::Internal(format!("encode owner share: {e}")))?;
@@ -496,6 +511,7 @@ impl Engine {
                     expires_at: stored.expires_at,
                     single_use: stored.single_use,
                     for_participant: stored.for_participant,
+                    group: stored.group,
                 },
             );
         }
@@ -1083,6 +1099,12 @@ impl Engine {
                 "session is no longer shared".to_string(),
             ));
         }
+        if owner_share.group {
+            self.host_room_can_accept_member(&owner_share.session, &header.grant)
+                .await?;
+            self.ensure_host_room_for_share(&session, &owner_share.share, true)
+                .await;
+        }
         let devices = self
             .inner
             .directory
@@ -1538,6 +1560,7 @@ impl Engine {
 
             session.stopped = true;
             self.inner.store.put_shared_session(&session).await?;
+            self.host_room_close(session_id).await;
             let _ = self
                 .inner
                 .store
@@ -1796,6 +1819,7 @@ impl Engine {
             }
         }
         self.cleanup_closed_grant(grant_id, None).await;
+        let _ = self.host_room_remove_member(grant_id).await;
         let _ = self
             .inner
             .store

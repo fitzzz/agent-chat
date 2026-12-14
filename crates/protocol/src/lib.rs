@@ -370,6 +370,73 @@ pub enum Intent {
     Handoff,
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if signature"
+)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Daemon-attested speaker identity stamped ONLY by the host hub on relayed group messages
+/// (ICR GROUP-CHAT-001). Recipients never trust relayed content above `PeerOrigin::Peer`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct RoomAuthor {
+    pub participant: ParticipantId,
+    pub device: DeviceId,
+    #[serde(default)]
+    pub handle: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub session_title: String,
+}
+
+/// Additive group-chat metadata carried inside an encrypted `Request` (ICR GROUP-CHAT-001).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct RoomTag {
+    /// Host's shared session identifier (canonical room anchor).
+    pub session: SharedSessionId,
+    /// Hub-assigned monotonic sequence number (`0` on guest -> hub posts).
+    #[serde(default)]
+    pub seq: u64,
+    /// Present ONLY on hub-relayed messages; absent means `header.from` is the author.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<RoomAuthor>,
+    /// Addressed member participants (empty = everyone in the group chat).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<ParticipantId>,
+    /// `true` iff this recipient owes a `reply` on this ticket; `false` = optional (`Cooling`).
+    #[serde(default)]
+    pub reply_expected: bool,
+    /// `true` = quiet ride-along (store in inbox in order without ringing until next wake).
+    #[serde(default)]
+    pub quiet: bool,
+    /// Daemon-set flag: `true` iff posted during a peer-triggered confined turn (hub breaker).
+    #[serde(default)]
+    pub auto: bool,
+    /// Optional parent ticket when a member answers a reply-optional group post via `reply`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<TaskId>,
+}
+
+/// One connected member inside a `Control::RoomState` roster broadcast (ICR GROUP-CHAT-001).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct RoomMember {
+    pub participant: ParticipantId,
+    pub device: DeviceId,
+    #[serde(default)]
+    pub handle: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub session_title: String,
+    #[serde(default)]
+    pub host: bool,
+    #[serde(default)]
+    pub legacy: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct Request {
     pub intent: Intent,
@@ -380,6 +447,9 @@ pub struct Request {
     /// by the receiver to `Limits::max_auto_round_trips_per_thread` (AUTO-LIVE-001).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_budget: Option<u16>,
+    /// Additive group-chat tag (ICR GROUP-CHAT-001). Absent on 1:1 messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<RoomTag>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -388,6 +458,9 @@ pub struct Reply {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<ContentRef>,
     pub provenance: Provenance,
+    /// Present ONLY on hub-bridged group replies (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<RoomAuthor>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -544,11 +617,23 @@ pub enum Control {
         grantee_session_title: String,
         grantee_runs_in: String,
         proof: B64,
+        /// Negotiated peer-daemon capabilities (e.g. `["room_v1"]`, ICR GROUP-CHAT-001).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        caps: Vec<String>,
     },
     /// Either side: tears down a paired session route without revoking the whole grant.
     SessionDisconnect {
         grant: GrantId,
         session: SharedSessionId,
+    },
+    /// Host hub -> room_v1-capable guest: authoritative group-chat roster snapshot
+    /// (ICR GROUP-CHAT-001). Sent ONLY to peers advertising `"room_v1"` in `SessionConnect.caps`.
+    RoomState {
+        grant: GrantId,
+        session: SharedSessionId,
+        rev: u64,
+        title: String,
+        members: Vec<RoomMember>,
     },
 }
 
@@ -577,6 +662,12 @@ pub struct ShareDescriptor {
     pub harness: String,
     pub answering_hint: AnsweringMode,
     pub created_at: Timestamp,
+    /// `true` iff this link activates group mode when 2+ guests connect (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub group: bool,
+    /// Optional owner `@handle` for landing card / initial display (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_handle: Option<String>,
 }
 
 #[derive(
@@ -892,14 +983,113 @@ mod tests {
             grantee_session_title: "billing".into(),
             grantee_runs_in: "Claude Code".into(),
             proof: B64(vec![1, 2, 3]),
+            caps: vec!["room_v1".into()],
         };
         let v = serde_json::to_value(&connect).unwrap();
         assert_eq!(v["control"], "session_connect");
         assert_eq!(serde_json::from_value::<Control>(v).unwrap(), connect);
-        let disconnect = Control::SessionDisconnect { grant, session };
+        // Legacy SessionConnect without `caps` deserializes with empty caps.
+        let legacy_connect: Control = serde_json::from_value(serde_json::json!({
+            "control": "session_connect",
+            "share": ShareId::from_timestamp_and_random(1, [3; 10]),
+            "grant": grant,
+            "grantee_session": session,
+            "grantee_device_name": "office-pc",
+            "grantee_session_title": "billing",
+            "grantee_runs_in": "Claude Code",
+            "proof": B64(vec![1, 2, 3])
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy_connect,
+            Control::SessionConnect { ref caps, .. } if caps.is_empty()
+        ));
+        let disconnect = Control::SessionDisconnect {
+            grant: grant.clone(),
+            session: session.clone(),
+        };
         let v = serde_json::to_value(&disconnect).unwrap();
         assert_eq!(v["control"], "session_disconnect");
         assert_eq!(serde_json::from_value::<Control>(v).unwrap(), disconnect);
+        let room_state = Control::RoomState {
+            grant,
+            session,
+            rev: 1,
+            title: "Business Automation Plan".into(),
+            members: vec![RoomMember {
+                participant: ParticipantId::from_timestamp_and_random(1, [4; 10]),
+                device: DeviceId::from_timestamp_and_random(1, [5; 10]),
+                handle: "fitz".into(),
+                display_name: "Fitz".into(),
+                device_name: "omarchy".into(),
+                session_title: "Business Automation Plan".into(),
+                host: true,
+                legacy: false,
+            }],
+        };
+        let v = serde_json::to_value(&room_state).unwrap();
+        assert_eq!(v["control"], "room_state");
+        assert_eq!(serde_json::from_value::<Control>(v).unwrap(), room_state);
+    }
+
+    #[test]
+    fn group_chat_additive_fields_default_and_roundtrip() {
+        let legacy_req: Request =
+            serde_json::from_value(serde_json::json!({"intent": "ask", "text": "hello"})).unwrap();
+        assert_eq!(legacy_req.room, None);
+        assert!(
+            serde_json::to_value(&legacy_req)
+                .unwrap()
+                .get("room")
+                .is_none()
+        );
+
+        let legacy_desc: ShareDescriptor = serde_json::from_value(serde_json::json!({
+            "session_label": "plan",
+            "owner_display": "Fitz",
+            "harness": "Claude Code",
+            "answering_hint": "live_read_only",
+            "created_at": 100
+        }))
+        .unwrap();
+        assert!(!legacy_desc.group);
+        assert_eq!(legacy_desc.owner_handle, None);
+        let desc_json = serde_json::to_value(&legacy_desc).unwrap();
+        assert!(desc_json.get("group").is_none());
+        assert!(desc_json.get("owner_handle").is_none());
+
+        let group_desc = ShareDescriptor {
+            group: true,
+            owner_handle: Some("fitz".into()),
+            ..legacy_desc
+        };
+        let roundtrip: ShareDescriptor =
+            serde_json::from_value(serde_json::to_value(&group_desc).unwrap()).unwrap();
+        assert_eq!(roundtrip, group_desc);
+
+        let room_tag = RoomTag {
+            session: SharedSessionId::from_timestamp_and_random(1, [9; 10]),
+            seq: 3,
+            author: Some(RoomAuthor {
+                participant: ParticipantId::from_timestamp_and_random(1, [7; 10]),
+                device: DeviceId::from_timestamp_and_random(1, [8; 10]),
+                handle: "kb".into(),
+                display_name: "Kris".into(),
+                session_title: "crm".into(),
+            }),
+            to: vec![ParticipantId::from_timestamp_and_random(1, [6; 10])],
+            reply_expected: true,
+            quiet: false,
+            auto: true,
+            in_reply_to: Some(TaskId::from_timestamp_and_random(1, [5; 10])),
+        };
+        let req = Request {
+            room: Some(room_tag),
+            ..legacy_req
+        };
+        let roundtrip_req: Request =
+            serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+        assert_eq!(roundtrip_req, req);
     }
 
     #[test]

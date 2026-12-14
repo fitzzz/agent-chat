@@ -288,6 +288,15 @@ pub struct Ticket {
     pub content_waiters: u32,
     /// Owner explicitly approved a live-session turn for this ticket.
     pub live_approved: bool,
+    /// `true` iff this inbound group-chat ticket is reply-optional (starts in `Cooling`, never
+    /// nudges on Stop, never escalates `NoAnswer`; ICR GROUP-CHAT-001).
+    pub reply_optional: bool,
+    /// Canonical host `SharedSessionId` when this ticket belongs to a group chat.
+    pub room_session: Option<SharedSessionId>,
+    /// Host device address when this ticket belongs to a group chat.
+    pub room_host: Option<DeviceAddr>,
+    /// Daemon-attested author label (`@handle (Name)`) for group-chat tickets.
+    pub room_author_label: Option<String>,
 }
 
 impl Ticket {
@@ -358,6 +367,18 @@ pub struct InboxEntry {
     /// Wire sequence number for rebuilding inbound `st.tickets` across daemon restarts.
     #[serde(default)]
     pub seq: u32,
+    /// `true` iff this group-chat entry is reply-optional (`Cooling`, zero Stop nudge / NoAnswer).
+    #[serde(default)]
+    pub reply_optional: bool,
+    /// `true` iff this entry is a quiet ride-along (stored in order without ringing until next wake).
+    #[serde(default)]
+    pub quiet_ride_along: bool,
+    /// Canonical host `SharedSessionId` when this entry belongs to a group chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_session: Option<SharedSessionId>,
+    /// Host device address when this entry belongs to a group chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_host: Option<DeviceAddr>,
 }
 
 /// Live connected `agentchat-mcp` process tracked for kernel-attested staleness reporting
@@ -392,6 +413,8 @@ pub struct OwnerShare {
     pub expires_at: Timestamp,
     pub single_use: bool,
     pub for_participant: Option<ParticipantId>,
+    /// `true` iff this untargeted share activates sticky group mode when 2+ guests connect.
+    pub group: bool,
 }
 
 impl fmt::Debug for OwnerShare {
@@ -404,6 +427,7 @@ impl fmt::Debug for OwnerShare {
             .field("expires_at", &self.expires_at)
             .field("single_use", &self.single_use)
             .field("for_participant", &self.for_participant)
+            .field("group", &self.group)
             .finish()
     }
 }
@@ -467,6 +491,14 @@ pub struct StoredInboundTicket {
     pub live_approved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_evidence: Option<OriginEvidence>,
+    #[serde(default)]
+    pub reply_optional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_session: Option<SharedSessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_host: Option<DeviceAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_author_label: Option<String>,
 }
 
 /// Durable outbound ticket metadata persisted across daemon restarts so asynchronous replies
@@ -622,6 +654,18 @@ pub struct State {
     /// LEGACY-INFORM-COMPAT (L-011): content-free count of authorized inbound wire `Intent::Inform`
     /// envelopes unified onto `Intent::Ask` during this daemon boot (exit evidence in `doctor`).
     pub legacy_inform_inbound: u64,
+    /// Host-side group-chat rooms keyed by canonical host `SharedSessionId` (ICR GROUP-CHAT-001).
+    pub host_rooms: BTreeMap<SharedSessionId, crate::room::HostRoom>,
+    /// Guest-side group-chat rooms keyed by the guest's `GrantId` to the host (ICR GROUP-CHAT-001).
+    pub guest_rooms: BTreeMap<GrantId, crate::room::GuestRoom>,
+    /// Grants for which this daemon has already announced `CAP_ROOM_V1` via `SessionConnect`.
+    pub announced_room_caps: BTreeSet<GrantId>,
+    /// Active hub two-`TaskId` group relay bridges keyed by `hub_task` (`T_Y`).
+    pub room_relays: BTreeMap<TaskId, crate::room::RoomRelayBridge>,
+    /// Cumulative sequence gaps observed across guest group chats during this boot.
+    pub group_seq_gaps: u64,
+    /// Cumulative hub auto-streak breaker trips during this boot.
+    pub group_breaker_trips: u64,
 }
 
 /// Shared engine internals (all ports are injected; zero concrete adapters, Law L4).
@@ -1164,6 +1208,10 @@ impl Engine {
                 source: PeerOrigin::OwnComputer,
                 from_device: None,
                 item_kind: Some(InboxItemKind::DaemonNotice),
+                room: None,
+                to: None,
+                participants: Vec::new(),
+                reply_expected: None,
             },
             is_note: false,
             lease: None,
@@ -1176,6 +1224,10 @@ impl Engine {
             peer_route_grant: None,
             session: None,
             seq: 0,
+            reply_optional: false,
+            quiet_ride_along: false,
+            room_session: None,
+            room_host: None,
         };
         self.state().inbox.push(entry);
         self.persist_inbox().await;
@@ -2182,6 +2234,10 @@ impl Engine {
                 waiting: 0,
                 content_waiters: 0,
                 live_approved: false,
+                reply_optional: false,
+                room_session: None,
+                room_host: None,
+                room_author_label: None,
             });
         }
         if pruned {
@@ -2220,6 +2276,10 @@ impl Engine {
                 created_at: ticket.created_at,
                 live_approved: ticket.live_approved,
                 origin_evidence: ticket.origin_evidence.clone(),
+                reply_optional: ticket.reply_optional,
+                room_session: ticket.room_session.clone(),
+                room_host: ticket.room_host.clone(),
+                room_author_label: ticket.room_author_label.clone(),
             },
         );
         self.persist_inbound_tickets().await;
@@ -2300,6 +2360,10 @@ impl Engine {
                 waiting: 0,
                 content_waiters: 0,
                 live_approved: rec.live_approved,
+                reply_optional: rec.reply_optional,
+                room_session: rec.room_session,
+                room_host: rec.room_host,
+                room_author_label: rec.room_author_label,
             });
         }
         if pruned {
@@ -2401,6 +2465,9 @@ impl Engine {
         for tk in st.replying_tickets.iter() {
             pinned.insert(tk.clone());
         }
+        for tk in st.room_relays.keys() {
+            pinned.insert(tk.clone());
+        }
         // First drop old terminal tickets past the retention threshold.
         st.tickets.retain(|tk, t| {
             t.is_open() || t.waiting > 0 || pinned.contains(tk) || t.created_at >= cutoff
@@ -2492,6 +2559,10 @@ impl Engine {
                         waiting: 0,
                         content_waiters: 0,
                         live_approved: false,
+                        reply_optional: false,
+                        room_session: entry.room_session.clone(),
+                        room_host: entry.room_host.clone(),
+                        room_author_label: None,
                     });
                 }
                 kept_entries.push(entry);
@@ -2641,6 +2712,14 @@ impl Engine {
                 waiting: 0,
                 content_waiters: 0,
                 live_approved,
+                reply_optional: entry.reply_optional,
+                room_session: entry.room_session.clone(),
+                room_host: entry.room_host.clone(),
+                room_author_label: entry
+                    .item
+                    .room
+                    .as_ref()
+                    .map(|_| entry.item.from_display.clone()),
             });
             kept_entries.push(entry);
         }

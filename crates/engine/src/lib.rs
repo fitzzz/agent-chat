@@ -31,6 +31,7 @@ pub mod local;
 pub mod origin;
 pub mod pipeline;
 pub mod rng;
+pub mod room;
 pub mod settings;
 pub mod share;
 pub mod tripwire;

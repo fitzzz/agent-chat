@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 
 use agentchat_connector_api::RingMode;
 use agentchat_crypto::{Opened, proofs_match, share_link_proof};
-use agentchat_ipc_contract::{ConnectResult, InboxItem};
+use agentchat_ipc_contract::{CAP_ROOM_V1, ConnectResult, InboxItem};
 use agentchat_policy::{
     Cleared, Doorbell, GrantSnapshot, InboxItemKind, PeerOrigin, build_session_closed_doorbell,
 };
@@ -203,6 +203,7 @@ impl Engine {
                 grantee_session_title: session.title.clone(),
                 grantee_runs_in: session.runs_in.clone(),
                 proof: B64(proof),
+                caps: vec![CAP_ROOM_V1.to_string()],
             }),
         };
         // Persist mirror grant only after verifying SessionConnect is accepted by outbound policy
@@ -231,7 +232,11 @@ impl Engine {
             .entry(session.id.clone())
             .or_default()
             .insert(grant.id.clone());
+        self.state()
+            .announced_room_caps
+            .insert(record.grant.clone());
         self.persist_session_grants_fallback().await;
+        self.persist_rooms().await;
         match self
             .inner
             .directory
@@ -363,6 +368,8 @@ impl Engine {
                 bidirectional: false,
                 peer_source: PeerOrigin::Peer,
                 guidance: None,
+                group_title: None,
+                members: Vec::new(),
             });
         };
         let peer_device = self.peer_device_label(&record.owner).await;
@@ -380,6 +387,17 @@ impl Engine {
             None => None,
         };
         self.state().pending_pairs.remove(&record.share);
+        // Wait briefly for initial `Control::RoomState` when joining an active group chat so
+        // `ConnectResult` immediately includes the daemon-attested roster.
+        if local.is_some() {
+            let g = record.grant.clone();
+            let _ = self
+                .wait_until(150, |e| {
+                    e.state().guest_rooms.contains_key(&g).then_some(())
+                })
+                .await;
+        }
+        let (group_title, members) = self.group_roster_for_grant(&record.grant).await;
         Ok(ConnectResult {
             bidirectional: local.is_some(),
             session: local.unwrap_or_else(|| record.session.clone()),
@@ -388,6 +406,8 @@ impl Engine {
             peer_device,
             peer_source,
             guidance: None,
+            group_title,
+            members,
         })
     }
 
@@ -421,6 +441,7 @@ impl Engine {
         title: &str,
         runs_in: &str,
         proof: &[u8],
+        caps: &[String],
     ) -> Result<(), EngineError> {
         if &header.grant != grant {
             return Err(EngineError::Forbidden("grant mismatch".to_string()));
@@ -493,6 +514,22 @@ impl Engine {
         let _ = runs_in;
         self.inner.store.put_received_share(&record).await?;
         self.state().revoked_received.remove(grant);
+        let legacy = !caps.iter().any(|c| c == CAP_ROOM_V1);
+        self.host_room_register_member(
+            &owner_session,
+            share,
+            grant,
+            &header.from,
+            &pin.display_name,
+            device_name,
+            grantee_session,
+            title,
+            legacy,
+            false,
+            None,
+            None,
+        )
+        .await;
         self.refresh_sessions_view().await;
         self.bump();
         Ok(())
@@ -680,6 +717,10 @@ impl Engine {
                         source: PeerOrigin::Peer,
                         from_device: None,
                         item_kind: Some(InboxItemKind::DaemonNotice),
+                        room: None,
+                        to: None,
+                        participants: Vec::new(),
+                        reply_expected: None,
                     },
                     is_note: false,
                     lease: None,
@@ -692,6 +733,10 @@ impl Engine {
                     peer_route_grant: None,
                     session: None,
                     seq: 0,
+                    reply_optional: false,
+                    quiet_ride_along: false,
+                    room_session: None,
+                    room_host: None,
                 });
             }
         }
@@ -741,6 +786,7 @@ impl Engine {
         }
         record.stopped = true;
         let _ = self.inner.store.put_shared_session(&record).await;
+        self.host_room_close(session).await;
         let _ = self
             .inner
             .store
@@ -865,15 +911,26 @@ impl Engine {
             }
         }
 
-        // Enqueue closing notice BEFORE cleanup so any parked listener never races to `Idle`.
-        self.enqueue_session_closed_notice(
-            &affected_endpoints,
-            &header.from,
-            &peer_display,
-            &session_title,
-            body,
-        )
-        .await;
+        // Check whether this disconnect is one guest leaving an active group chat we host.
+        let is_active_host_room_member = self
+            .state()
+            .host_rooms
+            .values()
+            .any(|r| r.active && r.members.contains_key(grant));
+
+        // Enqueue closing notice BEFORE cleanup so any parked listener never races to `Idle`
+        // (skipped when one guest leaves an active group chat; `host_room_remove_member` emits
+        // the group-leave `DaemonNotice` with the remaining roster instead).
+        if !is_active_host_room_member {
+            self.enqueue_session_closed_notice(
+                &affected_endpoints,
+                &header.from,
+                &peer_display,
+                &session_title,
+                body,
+            )
+            .await;
+        }
 
         if route.is_some() {
             self.inner
@@ -900,6 +957,8 @@ impl Engine {
             self.inner.store.put_grant(&g).await?;
         }
         self.cleanup_closed_grant(grant, Some(&header.from)).await;
+        let _ = self.host_room_remove_member(grant).await;
+        self.forget_guest_room(grant).await;
         if let Some(local_sid) = grant_revoked_session {
             self.stop_session_if_no_grants(&local_sid).await;
         }
@@ -908,10 +967,22 @@ impl Engine {
         self.prune_revoked_peer_routes(&gone).await;
         self.refresh_sessions_view().await;
 
-        let bell =
-            build_session_closed_doorbell(opened, body, &peer_display, &session_title, self.now());
-        self.ring_session_closed_notice(&affected_endpoints, &peer_display, &session_title, bell)
+        if !is_active_host_room_member {
+            let bell = build_session_closed_doorbell(
+                opened,
+                body,
+                &peer_display,
+                &session_title,
+                self.now(),
+            );
+            self.ring_session_closed_notice(
+                &affected_endpoints,
+                &peer_display,
+                &session_title,
+                bell,
+            )
             .await;
+        }
         Ok(())
     }
 
@@ -986,6 +1057,7 @@ impl Engine {
         );
         self.cleanup_closed_grant(&record.grant, Some(&record.owner))
             .await;
+        self.forget_guest_room(&record.grant).await;
         if let Some(g) = &local {
             let _ = self.inner.store.revoke_grant(&record.grant).await;
             self.state()

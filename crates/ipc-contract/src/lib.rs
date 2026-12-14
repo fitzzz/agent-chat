@@ -36,6 +36,10 @@ pub const CAP_RESTARTING_NOTIF_V1: &str = "restarting_notif_v1";
 /// Negotiated client capability: shim omits retired `intent` from the `ask` MCP tool schema and
 /// treats every peer send as a unified waking message (ICR MSG-UNIFY-001).
 pub const CAP_MESSAGE_V1: &str = "message_v1";
+/// Negotiated client capability: shim renders group-chat attributes (`room=`, `to=`,
+/// `participants=`), reply-optional items, `ConnectResult`/`ShareSessionResult` rosters, and
+/// `AskResult.posted_to` (ICR GROUP-CHAT-001).
+pub const CAP_ROOM_V1: &str = "room_v1";
 
 /// Caller identity class attested by local IPC handshake + OS peer credentials (Law L9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
@@ -517,9 +521,42 @@ pub struct PeerSummary {
     pub shared_sessions: Vec<PeerSharedSessionSummary>,
 }
 
+/// One connected member inside a group-chat roster surfaced over local IPC (ICR GROUP-CHAT-001).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct GroupMemberSummary {
+    pub participant: ParticipantId,
+    #[serde(default)]
+    pub handle: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
+    #[serde(default)]
+    pub host: bool,
+    #[serde(default)]
+    pub is_self: bool,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub legacy: bool,
+}
+
+/// Active group chat visible to the calling session (ICR GROUP-CHAT-001).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct GroupChatSummary {
+    pub session: SharedSessionId,
+    pub title: String,
+    pub host_display: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<GroupMemberSummary>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct FindPeerResult {
     pub peers: Vec<PeerSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_chats: Vec<GroupChatSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -548,6 +585,12 @@ pub struct ShareSessionResult {
     pub has_active_interest: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<GroupMemberSummary>,
+    #[serde(default)]
+    pub group_capable: bool,
 }
 
 impl core::fmt::Debug for ShareSessionResult {
@@ -559,6 +602,9 @@ impl core::fmt::Debug for ShareSessionResult {
             .field("wakes_by_itself", &self.wakes_by_itself)
             .field("wake", &self.wake)
             .field("has_active_interest", &self.has_active_interest)
+            .field("group_title", &self.group_title)
+            .field("members", &self.members)
+            .field("group_capable", &self.group_capable)
             .finish()
     }
 }
@@ -618,6 +664,12 @@ pub struct AskResult {
     pub preamble_own: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preamble_peer: Option<String>,
+    /// Addressed member labels when posted to a group chat (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub posted_to: Vec<String>,
+    /// Group chat title when posted to a group chat (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_title: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -672,6 +724,18 @@ pub struct InboxItem {
     /// Distinguishes inbound requests, async replies, peer informs, and daemon-authored notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_kind: Option<InboxItemKind>,
+    /// Group chat title when this item belongs to a group chat (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
+    /// Addressed recipient label(s) in a group chat (e.g. `"everyone"`, `"@lum (Lum)"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Connected owner labels in the group chat (ICR GROUP-CHAT-001).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participants: Vec<String>,
+    /// `Some(true)` = directed group ticket requiring `reply`; `Some(false)` = reply-optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_expected: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -891,6 +955,10 @@ pub struct ConnectResult {
     pub peer_source: PeerOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<GroupMemberSummary>,
 }
 
 /// `close_session` MCP tool params — ZERO caller-session args (Law L9).
@@ -1237,6 +1305,11 @@ mod tests {
             "caller_session",
         ];
         for (name, schema) in [
+            ("FindPeerParams", schemars::schema_for!(FindPeerParams)),
+            (
+                "ShareSessionParams",
+                schemars::schema_for!(ShareSessionParams),
+            ),
             ("ConnectParams", schemars::schema_for!(ConnectParams)),
             (
                 "CloseSessionParams",
@@ -1249,6 +1322,12 @@ mod tests {
                 schemars::schema_for!(SearchSharedParams),
             ),
             ("AskParams", schemars::schema_for!(AskParams)),
+            ("ReplyParams", schemars::schema_for!(ReplyParams)),
+            ("InboxParams", schemars::schema_for!(InboxParams)),
+            (
+                "TicketStatusParams",
+                schemars::schema_for!(TicketStatusParams),
+            ),
         ] {
             let val = serde_json::to_value(schema).unwrap_or_default();
             if let Some(props) = val.get("properties").and_then(|v| v.as_object()) {
@@ -1423,6 +1502,9 @@ mod tests {
             wake: WakePath::Listening,
             has_active_interest: true,
             guidance: None,
+            group_title: None,
+            members: Vec::new(),
+            group_capable: true,
         };
         for dbg in [
             format!("{open:?}"),
@@ -1621,5 +1703,74 @@ mod tests {
         assert_eq!(legacy_status.daemon_version, None);
         assert_eq!(legacy_status.boot_id, None);
         assert!(legacy_status.connected_shims.is_empty());
+    }
+
+    #[test]
+    fn group_chat_ipc_additive_fields_default_and_roundtrip() {
+        assert_eq!(CAP_ROOM_V1, "room_v1");
+
+        let legacy_find: FindPeerResult =
+            serde_json::from_value(serde_json::json!({"peers": []})).unwrap();
+        assert!(legacy_find.group_chats.is_empty());
+        assert!(
+            serde_json::to_value(&legacy_find)
+                .unwrap()
+                .get("group_chats")
+                .is_none()
+        );
+
+        let legacy_connect: ConnectResult = serde_json::from_value(serde_json::json!({
+            "session": SharedSessionId::from_timestamp_and_random(1, [1; 10]),
+            "peer_session": SharedSessionId::from_timestamp_and_random(1, [2; 10]),
+            "peer_display": "Fitz",
+            "bidirectional": true
+        }))
+        .unwrap();
+        assert_eq!(legacy_connect.group_title, None);
+        assert!(legacy_connect.members.is_empty());
+
+        let legacy_share: ShareSessionResult = serde_json::from_value(serde_json::json!({
+            "session": SharedSessionId::from_timestamp_and_random(1, [3; 10]),
+            "share_url": "https://chat.test/s/sh_01#v=1&k=abc",
+            "mode": "live_read_only",
+            "wakes_by_itself": true
+        }))
+        .unwrap();
+        assert_eq!(legacy_share.group_title, None);
+        assert!(legacy_share.members.is_empty());
+        assert!(!legacy_share.group_capable);
+
+        let legacy_ask: AskResult = serde_json::from_value(serde_json::json!({
+            "ticket": TaskId::from_timestamp_and_random(1, [4; 10]),
+            "thread": ThreadId::from_timestamp_and_random(1, [5; 10]),
+            "state": "completed"
+        }))
+        .unwrap();
+        assert!(legacy_ask.posted_to.is_empty());
+        assert_eq!(legacy_ask.room_title, None);
+        assert!(
+            serde_json::to_value(&legacy_ask)
+                .unwrap()
+                .get("posted_to")
+                .is_none()
+        );
+
+        let item: InboxItem = serde_json::from_value(serde_json::json!({
+            "ticket": TaskId::from_timestamp_and_random(1, [6; 10]),
+            "thread": ThreadId::from_timestamp_and_random(1, [7; 10]),
+            "from_display": "@fitz (Fitz)",
+            "intent": "ask",
+            "framed_text": "hello group",
+            "received_at": 100,
+            "room": "Business Automation Plan",
+            "to": "everyone",
+            "participants": ["@fitz (Fitz)", "@kb (Kris)", "@lum (Lum)"],
+            "reply_expected": false
+        }))
+        .unwrap();
+        assert_eq!(item.room.as_deref(), Some("Business Automation Plan"));
+        assert_eq!(item.to.as_deref(), Some("everyone"));
+        assert_eq!(item.participants.len(), 3);
+        assert_eq!(item.reply_expected, Some(false));
     }
 }

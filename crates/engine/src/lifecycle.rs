@@ -67,6 +67,8 @@ impl Engine {
         self.load_own_devices().await;
         self.load_local_pairs().await;
         self.load_local_task_bridges().await;
+        self.load_rooms().await;
+        self.load_room_relays().await;
         let before = self.state().holds.len();
         report.tampered_holds = self.restore_holds().await;
         report.restored_holds = self.state().holds.len().saturating_sub(before);
@@ -167,6 +169,7 @@ impl Engine {
         report.resumed_envelopes += self.resume_pending_loopback().await;
         report.resumed_envelopes += self.resume_pending_answer_jobs().await;
         report.resent_envelopes = self.retry_outbox().await;
+        self.reannounce_room_caps().await;
         if self.inner.identity.rotated || self.inner.identity.keys_unpublished() {
             self.publish_device_keys().await;
         }

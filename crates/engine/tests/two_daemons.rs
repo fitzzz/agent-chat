@@ -1911,6 +1911,7 @@ async fn grant_expiry_enforced_and_muted_grant_cannot_be_overwritten_by_re_redee
             text: "Are you still open?".into(),
             refs: vec![],
             turn_budget: None,
+            room: None,
         }),
     };
     let raw_hdr = agentchat_protocol::EnvelopeHeader {
@@ -2549,6 +2550,7 @@ async fn sign_out_teardown_set_server_strict_url_and_k_auth_redaction() {
         expires_at: Timestamp(T0 + 1000),
         single_use: true,
         for_participant: None,
+        group: false,
     };
     let dbg = format!("{os:?}");
     assert!(dbg.contains("REDACTED"), "{dbg}");
@@ -3285,6 +3287,7 @@ async fn audit_append_failure_fails_closed_on_outbound_and_inbound() {
             text: "can you check?".into(),
             refs: vec![],
             turn_budget: None,
+            room: None,
         }),
     };
     let header = agentchat_protocol::EnvelopeHeader {
@@ -4206,6 +4209,7 @@ async fn raw_legacy_wire_inform_wakes_live_session_enforces_modes_g4_g9_and_clos
                 text: text.to_string(),
                 refs: vec![],
                 turn_budget: None,
+                room: None,
             }),
         };
         let hdr = agentchat_protocol::EnvelopeHeader {
@@ -4540,6 +4544,7 @@ async fn load_inbox_rescues_pre_upgrade_inform_notes_while_mode2_digests_stay_qu
             text: "Crash-interrupted pre-upgrade note.".into(),
             refs: vec![],
             turn_budget: None,
+            room: None,
         }),
     };
     let crash_hdr = agentchat_protocol::EnvelopeHeader {
