@@ -33,6 +33,9 @@ pub const CAP_TOOL_CATALOG_V1: &str = "tool_catalog_v1";
 pub const CAP_DOORBELL_FALLBACK_V1: &str = "doorbell_fallback_v1";
 /// Negotiated client capability: handles `daemon.restarting` JSON-RPC notifications cleanly.
 pub const CAP_RESTARTING_NOTIF_V1: &str = "restarting_notif_v1";
+/// Negotiated client capability: shim omits retired `intent` from the `ask` MCP tool schema and
+/// treats every peer send as a unified waking message (ICR MSG-UNIFY-001).
+pub const CAP_MESSAGE_V1: &str = "message_v1";
 
 /// Caller identity class attested by local IPC handshake + OS peer credentials (Law L9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
@@ -564,6 +567,9 @@ impl core::fmt::Debug for ShareSessionResult {
 pub struct AskParams {
     pub peer: String,
     pub text: String,
+    // LEGACY-INFORM-COMPAT (L-011): retained in IPC v1 for older shims/CLI callers (ICR
+    // MSG-UNIFY-001). Omitted from the epoch-2 MCP tool schema; `Intent::Inform` is canonicalized
+    // to `Intent::Ask` on send and receive. Non-doc comment keeps generated JSON Schema identical.
     #[serde(default = "default_ask_intent")]
     pub intent: Intent,
     #[serde(default, skip_serializing_if = "Option::is_none")]

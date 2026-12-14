@@ -1137,3 +1137,71 @@ async fn mcp_close_session_enforces_law_l9_and_cli_close_targets() {
             .all(|s| s.stopped)
     );
 }
+
+#[tokio::test]
+async fn mcp_guidance_serves_legacy_intent_copy_only_when_message_v1_absent() {
+    let f = fixture().await;
+
+    // 1. Legacy v0.121..v0.123 shim (no `message_v1` capability) receives the legacy-intent `ask`
+    //    description explicitly warning that `intent` is retired and should be left unset.
+    let mut legacy = connect(&f.server, peer(4001));
+    let mut legacy_hello = hello(ClientKind::McpShim, false, &f.cookie, None);
+    legacy_hello["client_build"] = json!({
+        "release": "0.123",
+        "shim_epoch": 1,
+        "capabilities": [
+            agentchat_ipc_contract::CAP_DAEMON_GUIDANCE_V1,
+            agentchat_ipc_contract::CAP_TOOL_CATALOG_V1
+        ]
+    });
+    assert!(
+        legacy
+            .call("daemon.hello", legacy_hello)
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+    let legacy_bundle = legacy
+        .call("mcp.guidance", json!({}))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(
+        legacy_bundle["tool_descriptions"]["ask"],
+        json!(agentchat_policy::guidance::TOOL_DESC_ASK_LEGACY_INTENT)
+    );
+
+    // 2. Epoch-2 shim advertising `CAP_MESSAGE_V1` receives clean unified `TOOL_DESC_ASK` copy
+    //    with zero mention of the retired `intent` argument.
+    let mut modern = connect(&f.server, peer(4002));
+    let mut modern_hello = hello(ClientKind::McpShim, false, &f.cookie, None);
+    modern_hello["client_build"] = json!({
+        "release": agentchat_brand::RELEASE_VERSION,
+        "shim_epoch": agentchat_brand::SHIM_EPOCH,
+        "capabilities": [
+            agentchat_ipc_contract::CAP_DAEMON_GUIDANCE_V1,
+            agentchat_ipc_contract::CAP_TOOL_CATALOG_V1,
+            agentchat_ipc_contract::CAP_MESSAGE_V1
+        ]
+    });
+    assert!(
+        modern
+            .call("daemon.hello", modern_hello)
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+    let modern_bundle = modern
+        .call("mcp.guidance", json!({}))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(
+        modern_bundle["tool_descriptions"]["ask"],
+        json!(agentchat_policy::guidance::TOOL_DESC_ASK)
+    );
+}

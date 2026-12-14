@@ -73,20 +73,39 @@ pub fn gate_wake_notice(mut notice: WakeNotice, caller: &Caller) -> WakeNotice {
 /// Items collected for one wait response.
 type Collected = (DeliveryId, Vec<WakeNotice>, Vec<InboxItem>);
 
-fn notice_for_entry(entry: &InboxEntry) -> WakeNotice {
-    let (kind, thread_label) = if let Some(ref title) = entry.session_closed_title {
+/// Shared doorbell classification for queued `InboxEntry` items (used by `mcp.wait` and hooks).
+///
+/// Explicit precedence prevents historical `intent=inform` markers from shadowing an owner-approved
+/// `Request`, and maps rescued pre-upgrade `InboxItemKind::Inform` notes and `DaemonNotice` items
+/// to `DoorbellKind::NoteAvailable` rather than `ReplyReady`.
+pub(crate) fn classify_inbox_doorbell(entry: &InboxEntry) -> (DoorbellKind, SafeLabel) {
+    if let Some(ref title) = entry.session_closed_title {
         (DoorbellKind::SessionClosed, SafeLabel::new(title))
     } else if entry.is_note {
         (DoorbellKind::NoteAvailable, SafeLabel::new("inbox"))
     } else if entry.live_capability.is_some() {
         (DoorbellKind::LiveQuestion, SafeLabel::new("inbox"))
-    } else if entry.item.item_kind == Some(InboxItemKind::Reply)
-        || entry.item.intent == Intent::Inform
-    {
-        (DoorbellKind::ReplyReady, SafeLabel::new("inbox"))
     } else {
-        (DoorbellKind::ApprovedRequest, SafeLabel::new("inbox"))
-    };
+        let kind = match entry.item.item_kind {
+            Some(InboxItemKind::Request) => DoorbellKind::ApprovedRequest,
+            Some(InboxItemKind::Reply) => DoorbellKind::ReplyReady,
+            Some(InboxItemKind::Inform | InboxItemKind::DaemonNotice) => {
+                DoorbellKind::NoteAvailable
+            }
+            None => {
+                if entry.item.intent == Intent::Inform {
+                    DoorbellKind::ReplyReady
+                } else {
+                    DoorbellKind::ApprovedRequest
+                }
+            }
+        };
+        (kind, SafeLabel::new("inbox"))
+    }
+}
+
+fn notice_for_entry(entry: &InboxEntry) -> WakeNotice {
+    let (kind, thread_label) = classify_inbox_doorbell(entry);
     let bell = Doorbell {
         kind,
         from: SafeLabel::new(&entry.item.from_display),
@@ -826,5 +845,82 @@ mod tests {
         let (st, _, reply) = engine.inner.store.task_get(&tk).await.unwrap().unwrap();
         assert_eq!(st, TaskState::DeliveryUncertain);
         assert_eq!(reply.as_deref(), Some("The answer is 42."));
+    }
+
+    #[test]
+    fn classify_inbox_doorbell_precedence_and_rescued_inform_mapping() {
+        let base_entry =
+            |intent: Intent, item_kind: Option<InboxItemKind>, is_note: bool| InboxEntry {
+                endpoint: Some(EndpointId("ep-1".into())),
+                item: InboxItem {
+                    ticket: TaskId::from_timestamp_and_random(100, [1; 10]),
+                    thread: ThreadId::from_timestamp_and_random(100, [2; 10]),
+                    from_display: "Fitz".into(),
+                    intent,
+                    framed_text: "hello".into(),
+                    received_at: Timestamp(100),
+                    turns_remaining: None,
+                    source: PeerOrigin::Peer,
+                    from_device: None,
+                    item_kind,
+                },
+                is_note,
+                lease: None,
+                nudged: false,
+                last_ring_floor: false,
+                live_capability: None,
+                peer: None,
+                session_closed_title: None,
+                origin_evidence: None,
+                peer_route_grant: None,
+                session: None,
+                seq: 0,
+            };
+
+        // Rescued pre-upgrade Inform note (`is_note: false`, `item_kind: Some(Inform)`) MUST map
+        // to NoteAvailable rather than ReplyReady.
+        let rescued = base_entry(Intent::Inform, Some(InboxItemKind::Inform), false);
+        assert_eq!(
+            classify_inbox_doorbell(&rescued).0,
+            DoorbellKind::NoteAvailable
+        );
+
+        // Owner-approved Request wins even if a legacy item carried `intent: Inform`.
+        let approved = base_entry(Intent::Inform, Some(InboxItemKind::Request), false);
+        assert_eq!(
+            classify_inbox_doorbell(&approved).0,
+            DoorbellKind::ApprovedRequest
+        );
+
+        // DaemonNotice (both quiet and non-quiet) maps to NoteAvailable.
+        let notice = base_entry(Intent::Inform, Some(InboxItemKind::DaemonNotice), false);
+        assert_eq!(
+            classify_inbox_doorbell(&notice).0,
+            DoorbellKind::NoteAvailable
+        );
+
+        // Reply maps to ReplyReady.
+        let reply = base_entry(Intent::Inform, Some(InboxItemKind::Reply), false);
+        assert_eq!(classify_inbox_doorbell(&reply).0, DoorbellKind::ReplyReady);
+
+        // Legacy missing `item_kind` keeps pre-v0.116 fallback.
+        let legacy_reply = base_entry(Intent::Inform, None, false);
+        assert_eq!(
+            classify_inbox_doorbell(&legacy_reply).0,
+            DoorbellKind::ReplyReady
+        );
+        let legacy_ask = base_entry(Intent::Ask, None, false);
+        assert_eq!(
+            classify_inbox_doorbell(&legacy_ask).0,
+            DoorbellKind::ApprovedRequest
+        );
+
+        // SessionClosed takes top precedence.
+        let mut closed = base_entry(Intent::Inform, Some(InboxItemKind::DaemonNotice), false);
+        closed.session_closed_title = Some("work".into());
+        assert_eq!(
+            classify_inbox_doorbell(&closed).0,
+            DoorbellKind::SessionClosed
+        );
     }
 }

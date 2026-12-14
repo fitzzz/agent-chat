@@ -7,25 +7,15 @@
 
 use agentchat_ipc_contract::{HookEventParams, WakePath};
 use agentchat_platform_api::Pid;
-use agentchat_policy::{Doorbell, DoorbellKind, SafeLabel};
-use agentchat_protocol::Intent;
+use agentchat_policy::{Doorbell, SafeLabel};
 use serde_json::{Value, json};
 
 use crate::engine::{Caller, Engine, EngineError, InboxEntry};
 use crate::tripwire::tainted_tool_block_reason;
+use crate::wait::classify_inbox_doorbell;
 
 fn doorbell_for_entry(entry: &InboxEntry) -> String {
-    let (kind, thread_label) = if let Some(ref title) = entry.session_closed_title {
-        (DoorbellKind::SessionClosed, SafeLabel::new(title))
-    } else if entry.is_note {
-        (DoorbellKind::NoteAvailable, SafeLabel::new("inbox"))
-    } else if entry.live_capability.is_some() {
-        (DoorbellKind::LiveQuestion, SafeLabel::new("inbox"))
-    } else if entry.item.intent == Intent::Inform {
-        (DoorbellKind::ReplyReady, SafeLabel::new("inbox"))
-    } else {
-        (DoorbellKind::ApprovedRequest, SafeLabel::new("inbox"))
-    };
+    let (kind, thread_label) = classify_inbox_doorbell(entry);
     Doorbell {
         kind,
         from: SafeLabel::new(&entry.item.from_display),

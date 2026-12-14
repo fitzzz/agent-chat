@@ -388,7 +388,7 @@ async fn tray_and_notifications_follow_snapshots_and_clicks_dispatch_tokens() {
         .find(|n| n.key == view.waiting[0].hold.to_string())
         .unwrap();
     assert!(!plain.urgent);
-    assert_eq!(plain.title, "Bob Tanaka is asking a question");
+    assert_eq!(plain.title, "Bob Tanaka sent a message");
     assert!(plain.actions.iter().any(|a| a.id == "shared-files"));
 
     // A tray click sends the presenter-minted token for exactly that choice.

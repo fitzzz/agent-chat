@@ -1148,3 +1148,84 @@ fn workspace_dotenv_secret_collector_parses_secret_keys_safely() {
     assert_eq!(secrets[0].0, "dotenv:.env:CUSTOM_API_TOKEN");
     assert_eq!(secrets[0].1, b"workspace-low-entropy-secret-999");
 }
+
+#[tokio::test]
+async fn mode1_and_mode2_handle_legacy_inform_deliveries_and_still_hold_actions() {
+    let runtime = RecordingRuntime::answering("api:test", "Noted, staging is ready.", false);
+    let s = session();
+    let notes = vec![SharedNote {
+        id: NoteId::from_timestamp_and_random(1, [9; 10]),
+        session: s.id.clone(),
+        title: "Staging environment".into(),
+        body: "Staging environment is used for webhook verification.".into(),
+        created_at: Timestamp(1),
+    }];
+    let (_repo1, reader1) = sample_repo();
+    let mode1 = SharedContextAnswerer::new(
+        runtime.clone(),
+        crate::default_scanner(),
+        AnsweringConfig::default(),
+    );
+    let out1 = mode1
+        .answer_delivery(
+            &delivery(
+                "Staging environment is ready for webhook verification.",
+                Intent::Inform,
+                AnsweringMode::SharedContextOnly,
+            ),
+            scope(&s, Arc::new(reader1), &notes, None),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(out1, AnswerOutcome::Draft { .. }));
+
+    let (_repo2, reader2) = sample_repo();
+    let mode2 = SideHelperAnswerer::new(
+        runtime.clone(),
+        crate::default_scanner(),
+        sandbox(SandboxStrength::None),
+        AnsweringConfig::default(),
+    );
+    let out2 = mode2
+        .answer_delivery(
+            &delivery(
+                "Staging environment is ready for webhook verification.",
+                Intent::Inform,
+                AnsweringMode::ReadOnlySideHelper,
+            ),
+            scope(&s, Arc::new(reader2), &notes, None),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        out2,
+        AnswerOutcome::Draft {
+            emit_quiet_note: true,
+            ..
+        }
+    ));
+
+    // RequestAction without owner_released still escalates as IntentRequiresOwner.
+    let (_repo3, reader3) = sample_repo();
+    let out_act = mode1
+        .answer_delivery(
+            &delivery(
+                "Please deploy staging now.",
+                Intent::RequestAction,
+                AnsweringMode::SharedContextOnly,
+            ),
+            scope(&s, Arc::new(reader3), &notes, None),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        out_act,
+        AnswerOutcome::AskOwner {
+            reason: agentchat_policy::HoldReason::IntentRequiresOwner,
+            ..
+        }
+    ));
+}

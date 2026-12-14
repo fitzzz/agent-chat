@@ -572,6 +572,7 @@ fn card_choices(card: &ApprovalCard) -> Vec<(&'static str, ActionStyle, Binding)
                 decide(card, OwnerDecision::ApproveSideHelper, None),
             ));
         }
+        // LEGACY-INFORM-COMPAT (L-011): kept for pre-upgrade restored hold cards.
         Intent::Inform => choices.push((
             copy::CHOICE_PASS_TO_SESSION,
             first_style,

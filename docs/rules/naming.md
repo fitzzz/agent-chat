@@ -39,7 +39,7 @@ While user-facing product copy comes from `brand.toml`, the following public URL
 | **Thread** | Entity | A correlated cross-agent conversation (`ThreadId` `th_`, A2A `contextId`). | room, chat-channel |
 | **Ticket** | Entity | A tracked asynchronous request/reply lifecycle (`TaskId` `tk_`, A2A `Task.id`) returned by MCP `ask`. | job-id, request-handle |
 | **Envelope** | Value Object | A signed, HPKE-encrypted wire message (`SealedEnvelope` / `EnvelopeHeader` / `EnvelopeBody`) identical across LAN and Relay. | packet, payload, prompt-blob |
-| **Intent** | Enum | The explicit purpose of a peer `Request`: `ask`, `inform`, `request_action`, or `handoff`. | action-type, verb |
+| **Intent** | Enum | Wire v1 purpose of a peer `Request`: `ask` (the unified waking peer message for questions, work requests, and status updates), `request_action`, `handoff`, and legacy `inform` (retired as a non-waking split under ICR [MSG-UNIFY-001](../architecture/icr/MSG-UNIFY-001.md) / Loop `L-011` and canonicalized to `ask`). | action-type, verb |
 | **Policy Guard** | Domain Service | The pure deterministic 13-stage inbound/outbound enforcement gate (`crates/policy`) executing outside every LLM context window. | firewall, filter-hook, moderator |
 | **Outbound Scanner** | Domain Service | The pure deterministic DLP and git-tracked path scanner (`crates/scanner`) inspecting every outbound payload and file excerpt. | secret-filter, regex-checker |
 | **Doorbell** | Value Object | A zero-free-text daemon-authored wake notice (`Cleared<Doorbell>`) — the ONLY payload permitted on `Connector::ring` (Law L6). | prompt-injection, wake-text |

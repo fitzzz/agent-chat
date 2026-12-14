@@ -331,12 +331,24 @@ async fn es05_es06_unread_live_and_mid_turn_delivery_survive_restart() {
 #[tokio::test]
 async fn es08_batched_inbox_fits_within_ipc_frame_limit() {
     let w = World::new();
-    let alice = w.node("Alice").await;
+    let payload_60k = "word ".repeat(12 * 1024);
+    let alice = w
+        .node_with(
+            "Alice",
+            DaemonConfig::default(),
+            Some(support::ScriptedAnswerer::new(
+                AnsweringMode::SharedContextOnly,
+                &payload_60k,
+                false,
+            )),
+            None,
+        )
+        .await;
     let bob = w.node("Bob").await;
     let share = share_between(&alice, &bob, Some(AnsweringMode::SharedContextOnly)).await;
     let max_frame = Limits::default().ipc_max_frame_bytes;
-    let payload_60k = "x".repeat(60 * 1024);
 
+    // Queue 20 async 60 KiB replies into Bob's inbox (`wait_s: 0` so replies land in inbox).
     for i in 0..20u32 {
         let res = bob
             .engine
@@ -344,31 +356,40 @@ async fn es08_batched_inbox_fits_within_ipc_frame_limit() {
                 &bob.me_mcp(),
                 AskParams {
                     peer: share.title.clone(),
-                    text: format!("item-{i}:{payload_60k}"),
-                    intent: Intent::Inform,
+                    text: format!("item-{i}: please return the large fixture"),
+                    intent: Intent::Ask,
                     thread: None,
                     refs: vec![],
-                    wait_s: Some(2),
+                    wait_s: Some(0),
                     turn_budget: None,
                 },
             )
             .await
             .unwrap();
-        assert_eq!(res.state, TaskState::Completed);
+        assert_eq!(res.state, TaskState::Submitted);
+        assert!(
+            support::eventually(3_000, || {
+                bob.engine
+                    .ticket(&res.ticket)
+                    .is_some_and(|t| t.state == TaskState::Completed)
+            })
+            .await,
+            "async reply {i} must arrive in Bob's inbox"
+        );
     }
 
     let mut total_received = 0usize;
     let mut batches = 0usize;
     while total_received < 20 {
         let conn = ConnId(100 + batches as u64);
-        let (res, delivery) = alice
+        let (res, delivery) = bob
             .engine
             .inbox_leased(
-                &alice.me_mcp(),
+                &bob.me_mcp(),
                 conn,
                 &InboxParams {
                     limit: Some(100),
-                    include_notes: true,
+                    include_notes: false,
                     ticket: None,
                 },
             )
@@ -382,9 +403,8 @@ async fn es08_batched_inbox_fits_within_ipc_frame_limit() {
         total_received += res.items.len();
         batches += 1;
         if let Some(d) = delivery {
-            alice
-                .engine
-                .ack(&alice.me_mcp(), conn, &AckParams { delivery: d })
+            bob.engine
+                .ack(&bob.me_mcp(), conn, &AckParams { delivery: d })
                 .await
                 .unwrap();
         }
@@ -550,7 +570,9 @@ async fn es09_es10_loopback_last_turn_budget_and_restart_persistence() {
     assert_eq!(engine2.turns_remaining(&thread), Some(0));
 }
 
-/// ES-11: Clean delivered `Intent::Inform` completes the sender's outbound ticket.
+/// ES-11 (updated for MSG-UNIFY-001): Legacy `Intent::Inform` is canonicalized to a normal
+/// waking/auto-answered message, completes the sender's outbound ticket with a `Reply`, carries
+/// the retired-intent guidance notice, and leaves zero lingering active interest after close.
 #[tokio::test]
 async fn es11_delivered_inform_completes_outbound_ticket() {
     let w = World::new();
@@ -575,10 +597,20 @@ async fn es11_delivered_inform_completes_outbound_ticket() {
         .await
         .unwrap();
     assert_eq!(res.state, TaskState::Completed);
+    assert!(
+        res.reply_text.is_some(),
+        "canonicalized inform completes via a Reply rather than a silent note Status::Completed"
+    );
+    assert_eq!(
+        res.guidance.as_deref(),
+        Some(agentchat_policy::guidance::INTENT_RETIRED_NOTICE),
+        "legacy inform sends surface the retired-intent guidance notice"
+    );
     let ticket = bob.engine.ticket(&res.ticket).unwrap();
+    assert_eq!(ticket.intent, Intent::Ask);
     assert!(
         !ticket.is_open(),
-        "completed inform must not leave an open outbound ticket"
+        "completed canonicalized inform must not leave an open outbound ticket"
     );
     // Close Bob's reciprocal session and confirm zero lingering active interest from the Inform.
     bob.engine

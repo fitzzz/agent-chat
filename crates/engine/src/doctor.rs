@@ -21,6 +21,14 @@ pub struct DoctorReport {
     pub sandbox: SandboxStrength,
     pub answerers: Vec<(AnsweringMode, Readiness)>,
     pub problems: Vec<String>,
+    /// LEGACY-INFORM-COMPAT (L-011): content-free count of outbound `Intent::Inform` calls
+    /// coerced to `Intent::Ask` in this daemon boot.
+    #[serde(default)]
+    pub legacy_inform_outbound: u64,
+    /// LEGACY-INFORM-COMPAT (L-011): content-free count of authorized inbound wire `Intent::Inform`
+    /// envelopes unified onto `Intent::Ask` in this daemon boot.
+    #[serde(default)]
+    pub legacy_inform_inbound: u64,
 }
 
 impl Engine {
@@ -65,7 +73,13 @@ impl Engine {
             }
             answerers.push((a.mode(), readiness));
         }
-        let (pending_holds, tampered_holds, degraded_recovery_keys) = {
+        let (
+            pending_holds,
+            tampered_holds,
+            degraded_recovery_keys,
+            legacy_inform_outbound,
+            legacy_inform_inbound,
+        ) = {
             let st = self.state();
             (
                 st.holds.len().saturating_add(st.action_holds.len()),
@@ -74,6 +88,8 @@ impl Engine {
                     .iter()
                     .cloned()
                     .collect::<Vec<_>>(),
+                st.legacy_inform_outbound,
+                st.legacy_inform_inbound,
             )
         };
         if tampered_holds > 0 {
@@ -99,6 +115,8 @@ impl Engine {
             sandbox,
             answerers,
             problems,
+            legacy_inform_outbound,
+            legacy_inform_inbound,
         }
     }
 }

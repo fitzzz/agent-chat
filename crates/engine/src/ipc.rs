@@ -1031,7 +1031,7 @@ impl IpcServer {
                 engine.forget_own_device(&caller, &p.device).await?;
                 Ok(json!({ "forgotten": true }))
             }
-            IpcMethod::McpGuidance => to_value(&engine.guidance_bundle()),
+            IpcMethod::McpGuidance => to_value(&engine.guidance_bundle_for(&caller)),
             IpcMethod::DaemonPrepareRestart => to_value(&engine.prepare_restart()),
             IpcMethod::DaemonShutdown => {
                 let p: DaemonShutdownParams = if raw.is_null() {

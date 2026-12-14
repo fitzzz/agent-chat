@@ -838,7 +838,7 @@ mod tests {
     fn question_card_promotes_first_choice_and_offers_reply() {
         let m = card_model(&ask_card(), CardLayout::Floating);
         assert_eq!(m.sender, "Bob Tanaka");
-        assert_eq!(m.title, "Bob Tanaka is asking a question");
+        assert_eq!(m.title, "Bob Tanaka sent a message");
         assert_eq!(
             m.detail.as_deref(),
             Some("How does the retry backoff work?")
