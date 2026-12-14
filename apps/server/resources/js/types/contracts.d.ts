@@ -223,7 +223,17 @@ session_runs_in?: string | null,
  * `"host"` or `"member"` on group chats; `None` on 1:1 sessions (ICR GROUP-CHAT-001,
  * additive).
  */
-role?: string | null, };
+role?: string | null, 
+/**
+ * The peer's connected device id, when known (ICR GROUP-CHAT-001, additive).
+ */
+device_id?: DeviceId | null, 
+/**
+ * Whether the viewer may remove this member entry from this session (owner-side member
+ * grants on this session only; never `true` for foreign co-members on dual-role
+ * sessions).
+ */
+removable: boolean, };
 
 export type SessionWebMetaDto = { peers: Array<SessionPeerDto>, answered_count: number, needs_you_count: number, sent_count: number, received_count: number, 
 /**

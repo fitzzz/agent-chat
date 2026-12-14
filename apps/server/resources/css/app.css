@@ -2341,13 +2341,28 @@ svg {
   }
 
   .group-peer-subrow {
-    display: grid;
-    grid-template-columns: 1fr;
+    display: flex;
+    flex-direction: column;
     gap: 8px;
     padding: 12px;
     border: 1px solid var(--line);
     border-radius: 8px;
     background: var(--subtle);
+  }
+
+  .group-your-card,
+  .group-their-card,
+  .group-peer-node,
+  .group-peer-subrow .session-card,
+  .group-peer-subrow .peer-node {
+    grid-column: auto;
+    grid-row: auto;
+  }
+
+  .group-peer-subrow .session-card {
+    margin: 0;
+    width: 100%;
+    background: var(--surface);
   }
 
   .peer-node {

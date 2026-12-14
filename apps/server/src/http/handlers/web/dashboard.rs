@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use agentchat_protocol::{AnsweringMode, ParticipantId};
+use agentchat_protocol::{AnsweringMode, DeviceId, ParticipantId};
 use agentchat_server_contract::SettingRequestKind;
 use agentchat_server_contract::web::{
     ActivityPage, ConnectorInfoDto, DashboardPage, DevicesPage, InactiveSessionDto, InstallPage,
@@ -34,13 +34,14 @@ use crate::domain::settings::{
 use crate::domain::{
     clean_label, is_valid_email, is_valid_handle, now_ms, to_ts, validate_password,
 };
+use crate::http::extract::QueryParams;
 use crate::http::handlers::api::friends::{
     check_friend_request_throttle, load_friends_overview, normalize_handle_input,
 };
 use crate::http::handlers::api::policy;
 use crate::http::handlers::api::sync::{WidenModePayload, managed_sessions, notify_stopped};
 use crate::http::support::{
-    directory_entries, install_commands, notify_device, notify_user, server_url,
+    directory_entries, install_commands, notify_device, notify_user, notify_users_bulk, server_url,
 };
 use crate::relay::hub::{Hub, HubEvent, Signal};
 use crate::store::friends::FriendRequestOutcome;
@@ -121,22 +122,29 @@ fn connector_catalog(active_sessions: &[SessionRow]) -> Vec<ConnectorInfoDto> {
 fn map_peer_rows(
     viewer_user_id: i64,
     now: i64,
+    is_active: bool,
     rows: Option<&Vec<shares::SessionPeerRow>>,
 ) -> Vec<SessionPeerDto> {
     let mut peers = Vec::new();
     if let Some(rows) = rows {
         for row in rows {
             if let Ok(participant) = ParticipantId::parse(&row.user_public_id) {
+                let device_id = row
+                    .device_public_id
+                    .as_deref()
+                    .and_then(|raw| DeviceId::parse(raw).ok());
                 peers.push(SessionPeerDto {
                     participant,
                     display_name: row.display_name.clone(),
                     handle: row.handle.clone(),
-                    online: row.online(now),
+                    online: is_active && row.online(now),
                     device_name: row.device_name.clone().unwrap_or_default(),
                     session_title: row.session_title.clone(),
                     own_device: row.user_id == viewer_user_id,
                     session_runs_in: row.session_runs_in.clone(),
                     role: row.role.clone(),
+                    device_id,
+                    removable: is_active && row.removable,
                 });
             }
         }
@@ -187,7 +195,7 @@ async fn session_web_data(
             .collect();
 
         for session in active {
-            let peers = map_peer_rows(viewer_user_id, now, peers_by_session.get(&session.id));
+            let peers = map_peer_rows(viewer_user_id, now, true, peers_by_session.get(&session.id));
             let counts = counts_by_session
                 .get(&session.id)
                 .copied()
@@ -202,7 +210,12 @@ async fn session_web_data(
                 .unwrap_or(0);
             let is_group = session.group_chat || peers.iter().any(|p| p.role.is_some());
             let member_count = if is_group {
-                u32::try_from(peers.len().saturating_add(1)).unwrap_or(u32::MAX)
+                let distinct_others: HashSet<&ParticipantId> = peers
+                    .iter()
+                    .filter(|p| !p.own_device)
+                    .map(|p| &p.participant)
+                    .collect();
+                u32::try_from(distinct_others.len().saturating_add(1)).unwrap_or(u32::MAX)
             } else {
                 0
             };
@@ -247,7 +260,7 @@ async fn session_web_data(
                 .get(&session.id)
                 .copied()
                 .unwrap_or_default();
-            let peers = map_peer_rows(viewer_user_id, now, inactive_peers.get(&session.id));
+            let peers = map_peer_rows(viewer_user_id, now, false, inactive_peers.get(&session.id));
             inactive_dtos.push(InactiveSessionDto {
                 id: session.session_id()?,
                 device_id: device.device_id()?,
@@ -310,8 +323,16 @@ fn map_recipient(
     session: &ManagedSessionDto,
     meta: Option<&SessionWebMetaDto>,
 ) -> (MapGroup, String) {
-    if meta.is_some_and(|m| m.group && m.peers.len() >= 2) {
-        return (MapGroup::Teammate, format!("group:{}", session.id.as_str()));
+    if let Some(m) = meta
+        && m.group
+        && m.peers.len() >= 2
+    {
+        let group = if m.peers.iter().all(|p| p.own_device) {
+            MapGroup::OwnComputers
+        } else {
+            MapGroup::Teammate
+        };
+        return (group, format!("group:{}", session.id.as_str()));
     }
     let peers = meta.map_or(&[][..], |m| m.peers.as_slice());
     let primary = peers
@@ -926,13 +947,61 @@ pub async fn stop_session(
     Ok(Redirect::back().with("status", status))
 }
 
+#[derive(serde::Deserialize)]
+struct RemoveMemberBody {
+    #[serde(default)]
+    device: Option<String>,
+}
+
+async fn extract_optional_device(
+    query: &QueryParams,
+    request: Request,
+) -> laravel::Result<Option<String>> {
+    let raw = if let Some(dev) = query
+        .string("device")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(dev.to_owned())
+    } else {
+        let body = request.into_http().into_body();
+        let bytes = laravel::axum::body::to_bytes(body, 4096)
+            .await
+            .map_err(|_| laravel::abort_with(413, "the request body is too large"))?;
+        if bytes.is_empty() {
+            None
+        } else if let Ok(parsed) = serde_json::from_slice::<RemoveMemberBody>(&bytes) {
+            parsed
+                .device
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        } else if let Ok(text) = std::str::from_utf8(&bytes) {
+            QueryParams::parse(text)
+                .string("device")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        }
+    };
+    if let Some(ref dev) = raw {
+        DeviceId::parse(dev).map_err(|_| laravel::abort_with(422, "invalid device id"))?;
+    }
+    Ok(raw)
+}
+
 /// `POST /sessions/{id}/members/{participant}/remove`: host-only tightening (Law L8) revoking one
-/// participant's grant(s) on a `group_chat = TRUE` session and notifying everyone live.
+/// participant's grant(s) (or one specific device's grant when optional `device` query/form/JSON
+/// param is given) on a `group_chat = TRUE` session and notifying everyone live.
 pub async fn remove_group_member(
     Authenticated(user): Authenticated<UserRow>,
     hub: Inject<Hub>,
     Params((id, participant_id)): Params<(String, String)>,
+    query: QueryParams,
+    request: Request,
 ) -> laravel::Result<Redirect> {
+    let device_filter = extract_optional_device(&query, request).await?;
     let session = shares::find_session_by_public_id(&id)
         .await?
         .filter(|session| session.role() == ROLE_OWNER && session.group_chat)
@@ -947,22 +1016,20 @@ pub async fn remove_group_member(
     let target = users::find_by_public_id(&participant_id)
         .await?
         .ok_or_else(|| laravel::abort(404))?;
-    let outcome = shares::revoke_group_member(session.id, target.id).await?;
+    let outcome =
+        shares::revoke_group_member(session.id, target.id, device_filter.as_deref()).await?;
     if !outcome.revoked {
         return Err(laravel::abort(404));
     }
     notify_device(&hub, device.id, "grants").await;
     notify_device(&hub, device.id, "sessions").await;
     notify_user(&hub, target.id, "grants").await?;
-    notify_user(&hub, target.id, "sessions").await?;
+    let mut session_users = vec![target.id];
+    session_users.extend(outcome.remaining_co_members.iter().copied());
+    notify_users_bulk(&hub, &session_users, "sessions").await?;
     for retired in &outcome.retired_grantee_devices {
         notify_device(&hub, *retired, "sessions").await;
         notify_device(&hub, *retired, "setting_requests").await;
-    }
-    for co_member in &outcome.remaining_co_members {
-        if *co_member != target.id {
-            notify_user(&hub, *co_member, "sessions").await?;
-        }
     }
     Ok(Redirect::back().with("status", format!("Removed {} from the chat.", target.name)))
 }
@@ -1046,7 +1113,8 @@ pub async fn revoke_device(
     let (newly_revoked, stopped) = devices::revoke_with_cleanup(device.id, user.id).await?;
     let had_children = !stopped.grantees.is_empty()
         || !stopped.paired_owner_devices.is_empty()
-        || !stopped.retired_grantee_devices.is_empty();
+        || !stopped.retired_grantee_devices.is_empty()
+        || !stopped.group_co_members.is_empty();
     if newly_revoked || had_children {
         hub.notify(HubEvent {
             device: device.id,
@@ -1407,6 +1475,8 @@ mod tests {
             own_device,
             session_runs_in: None,
             role: None,
+            device_id: None,
+            removable: false,
         }
     }
 
@@ -1668,5 +1738,25 @@ mod tests {
         order_for_map(&mut managed, &metas, &[dm_row, group_row]);
         assert_eq!(managed[0].title, "Business Automation Plan");
         assert_eq!(managed[1].title, "Lum 1:1");
+    }
+
+    #[test]
+    fn map_recipient_classifies_all_own_device_groups_under_own_computers() {
+        let mut laptop = peer_at(3, "Fitz", "fitz-laptop", true);
+        laptop.role = Some("member".to_owned());
+        let mut mini = peer_at(3, "Fitz", "fitz-mini", true);
+        mini.role = Some("member".to_owned());
+        let (own_group_dto, _) = session(1, "Own Devices Group", 2);
+        let mut own_group_meta = meta(vec![laptop, mini], 2, 1);
+        own_group_meta.group = true;
+        own_group_meta.member_count = 1;
+
+        assert_eq!(
+            map_recipient(&own_group_dto, Some(&own_group_meta)),
+            (
+                MapGroup::OwnComputers,
+                format!("group:{}", own_group_dto.id.as_str())
+            )
+        );
     }
 }

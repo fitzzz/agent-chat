@@ -488,7 +488,9 @@ async fn group_chat_co_members_see_each_other_only_when_group_chat_is_true(app: 
     let _g_kris_grp = support::redeem(&app, &kris, &group_share).await;
     let _g_lum_grp = support::redeem(&app, &lum, &group_share).await;
 
-    // Kris sees Fitz + Lum in directory, devices, and presence; Dave stays invisible.
+    // Kris sees Fitz + Lum in directory and devices; Dave stays invisible.
+    // Presence is strictly scoped to direct grants so co-members never leak LAN direct_candidates
+    // (`GC-13` / T-14): Kris cannot query Lum's presence without a direct grant, nor Dave's.
     app.get("/api/v1/directory?q=lum")
         .token(&kris.token)
         .await
@@ -516,8 +518,7 @@ async fn group_chat_co_members_see_each_other_only_when_group_chat_is_true(app: 
     .token(&kris.token)
     .await
     .assert_ok()
-    .assert_json_count(1)
-    .assert_json_path("0.device", lum.id.as_str());
+    .assert_json_count(0);
     app.get(format!(
         "/api/v1/presence?participant={}",
         dave_user.public_id

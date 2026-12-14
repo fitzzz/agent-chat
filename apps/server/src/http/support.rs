@@ -108,6 +108,23 @@ pub async fn notify_user(hub: &Hub, user_id: i64, what: &str) -> laravel::Result
     Ok(())
 }
 
+/// Tells every active device of a batch of participants that `what` changed in one device query
+/// per chunk (zero N+1 queries).
+pub async fn notify_users_bulk(hub: &Hub, user_ids: &[i64], what: &str) -> laravel::Result<()> {
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    let mut unique: Vec<i64> = user_ids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    for chunk in unique.chunks(500) {
+        for device in devices::for_users_active(chunk).await? {
+            notify_device(hub, device.id, what).await;
+        }
+    }
+    Ok(())
+}
+
 /// Tells one device that `what` changed.
 pub async fn notify_device(hub: &Hub, device: i64, what: &str) {
     hub.notify(HubEvent {

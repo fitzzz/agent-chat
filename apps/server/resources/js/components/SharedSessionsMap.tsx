@@ -124,6 +124,11 @@ function isGroupBlock(meta: SessionWebMetaDto | undefined, peers: SessionPeerDto
   return Boolean(meta?.group && peers.length >= 2);
 }
 
+function countDistinctMembers(peers: SessionPeerDto[]): number {
+  const others = new Set(peers.filter((peer) => !peer.own_device).map((peer) => peer.participant));
+  return others.size + 1;
+}
+
 /** The recipient a row is drawn to (and grouped by): mirrors `dashboard::map_recipient`. */
 function recipientKey(
   session: ManagedSessionDto,
@@ -193,7 +198,7 @@ function buildRows(
     const visiblePeers = isGroup ? (peers.length <= 4 ? peers : peers.slice(0, 3)) : [];
     const overflowCount = isGroup && peers.length > 4 ? peers.length - 3 : 0;
     const gridSpan = isGroup ? visiblePeers.length + (overflowCount > 0 ? 1 : 0) : 1;
-    const memberCount = isGroup ? meta?.member_count || peers.length + 1 : 0;
+    const memberCount = isGroup ? meta?.member_count || countDistinctMembers(peers) : 0;
     return {
       session,
       peers,
@@ -505,8 +510,16 @@ export function SharedSessionsMap({
     : 0;
   const selectedIsGroup = Boolean(selectedMeta && isGroupBlock(selectedMeta, selectedMeta.peers));
   const selectedMemberCount = selectedIsGroup
-    ? selectedMeta?.member_count || (selectedMeta ? selectedMeta.peers.length + 1 : 0)
+    ? selectedMeta?.member_count || (selectedMeta ? countDistinctMembers(selectedMeta.peers) : 0)
     : 0;
+  const selectedHostCount = selectedMeta
+    ? selectedMeta.peers.filter((peer) => peer.role === 'host').length
+    : 0;
+  const selectedIsMultiRoomGuest = Boolean(
+    selectedSession &&
+      isGrantee(selectedSession) &&
+      (selectedSession.active_grants > 1 || selectedHostCount > 1),
+  );
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -542,7 +555,7 @@ export function SharedSessionsMap({
   const removeMember = (session: ManagedSessionDto, peer: SessionPeerDto) => {
     router.post(
       `/sessions/${session.id}/members/${peer.participant}/remove`,
-      {},
+      peer.device_id ? { device: peer.device_id } : {},
       { preserveScroll: true },
     );
   };
@@ -638,7 +651,8 @@ export function SharedSessionsMap({
                           <RunsIn value={session.runs_in} />
                           <span className="group-card-pills">
                             <span className="pill group-pill tabular">
-                              Group {'\u00B7'} {row.memberCount} people
+                              Group {'\u00B7'} {row.memberCount}{' '}
+                              {row.memberCount === 1 ? 'person' : 'people'}
                             </span>
                             {(row.sent > 0 || row.received > 0) && (
                               <EdgeLabel text={trafficLabel(row.sent, row.received)} />
@@ -657,7 +671,7 @@ export function SharedSessionsMap({
                             : onlineLabel(peer.online);
                           return (
                             <div
-                              key={`${peer.participant}:${peer.device_name}:${peer.session_title ?? ''}:${subIndex}`}
+                              key={`${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_title ?? ''}:${subIndex}`}
                               className="group-peer-subrow"
                             >
                               <div
@@ -719,7 +733,8 @@ export function SharedSessionsMap({
                                 +{row.overflowCount} more
                               </span>
                               <span className="session-card-note">
-                                Open details to see all {row.memberCount} people
+                                Open details to see all {row.memberCount}{' '}
+                                {row.memberCount === 1 ? 'person' : 'people'}
                               </span>
                             </button>
 
@@ -927,7 +942,7 @@ export function SharedSessionsMap({
                   </div>
                   {selectedMeta.peers.map((peer, peerIndex) => (
                     <div
-                      key={`${peer.participant}:${peer.device_name}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
+                      key={`${peer.participant}:${peer.device_id ?? peer.device_name}:${peer.session_title ?? ''}:${peer.session_runs_in ?? ''}:${peerIndex}`}
                       className="peer-conn-row"
                     >
                       <span className="peer-conn-name">
@@ -935,6 +950,9 @@ export function SharedSessionsMap({
                           <span>{peer.display_name}</span>
                           {peer.handle && (
                             <span className="peer-conn-handle">@{peer.handle}</span>
+                          )}
+                          {peer.own_device && (
+                            <span className="pill pill-you">(Own computer)</span>
                           )}
                           {peer.role === 'host' && (
                             <span className="pill group-role-pill">Host</span>
@@ -956,17 +974,15 @@ export function SharedSessionsMap({
                           <span className={`status-dot${peer.online ? ' online' : ''}`} />
                           <span>{onlineLabel(peer.online)}</span>
                         </span>
-                        {!isGrantee(selectedSession) &&
-                          !peer.own_device &&
-                          peer.role !== 'host' && (
-                            <button
-                              type="button"
-                              className="btn small danger-outline"
-                              onClick={() => removeMember(selectedSession, peer)}
-                            >
-                              Remove
-                            </button>
-                          )}
+                        {peer.removable && (
+                          <button
+                            type="button"
+                            className="btn small danger-outline"
+                            onClick={() => removeMember(selectedSession, peer)}
+                          >
+                            Remove
+                          </button>
+                        )}
                       </span>
                     </div>
                   ))}
@@ -1102,12 +1118,16 @@ export function SharedSessionsMap({
                   onClick={() => stopSharing(selectedSession)}
                 >
                   {selectedIsGroup
-                    ? isGrantee(selectedSession)
-                      ? 'Leave chat'
-                      : 'End chat for everyone'
-                    : isGrantee(selectedSession)
-                      ? 'Disconnect session'
-                      : 'Stop sharing session'}
+                    ? selectedIsMultiRoomGuest
+                      ? 'Leave all connected chats'
+                      : isGrantee(selectedSession)
+                        ? 'Leave chat'
+                        : 'End chat for everyone'
+                    : selectedIsMultiRoomGuest
+                      ? 'Leave all connected chats'
+                      : isGrantee(selectedSession)
+                        ? 'Disconnect session'
+                        : 'Stop sharing session'}
                 </button>
               </div>
             </section>

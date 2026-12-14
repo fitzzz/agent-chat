@@ -271,14 +271,15 @@ pub struct PresenceQuery {
     pub participant: Option<String>,
 }
 
-/// `GET /api/v1/presence`: LAN hints for my other devices and for peers I share an active grant
-/// with. Honors optional `?participant=pt_...` filtering and batches lookups to avoid N+1 queries.
+/// `GET /api/v1/presence`: LAN hints for my other devices and for peers I share an active direct
+/// grant with (excluding group co-member-only relations). Honors optional `?participant=pt_...`
+/// filtering and batches lookups to avoid N+1 queries.
 pub async fn get_presence(
     Authenticated(me): Authenticated<DeviceUser>,
     query: Query<PresenceQuery>,
 ) -> laravel::Result<Json<Vec<PeerPresence>>> {
     let now = now_ms();
-    let mut allowed_user_ids = shares::related_user_ids(me.user_pk()).await?;
+    let mut allowed_user_ids = shares::direct_grant_related_user_ids(me.user_pk()).await?;
     allowed_user_ids.push(me.user_pk());
     allowed_user_ids.sort_unstable();
     allowed_user_ids.dedup();
