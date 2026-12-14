@@ -256,6 +256,13 @@
       "default": false,
       "type": "boolean"
     },
+    "posted_to": {
+      "description": "Addressed member labels when posted to a group chat (ICR GROUP-CHAT-001).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
     "preamble_own": {
       "type": [
         "string",
@@ -301,6 +308,13 @@
       "description": "Receiver-attested origin tier of `reply_text` (defaults fail-closed to `Peer`)."
     },
     "reply_text": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "room_title": {
+      "description": "Group chat title when posted to a group chat (ICR GROUP-CHAT-001).",
       "type": [
         "string",
         "null"

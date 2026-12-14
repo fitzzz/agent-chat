@@ -10,22 +10,19 @@ use agentchat_ipc_contract::{
     AccountSetActionPolicyParams, AccountSetReadScopeParams, AccountSettingsResult,
     ApprovalDecideParams, AskParams, AskResult, CloseParams, CloseSessionResult,
     DaemonStatusResult, DeviceConfirmOwnParams, DeviceForgetOwnParams, DeviceListResult,
-    FindPeerParams, HookEventParams, InboxParams, InboxResult, OwnDeviceSummary, PeerSummary,
-    ShareOpenParams, ShareSessionParams, ShareSessionResult, ShareSetActionPolicyParams,
-    ViewDispatchParams, ViewSubscribeParams,
+    FindPeerParams, GroupChatSummary, HookEventParams, InboxParams, InboxResult, OwnDeviceSummary,
+    PeerSummary, ShareOpenParams, ShareSessionParams, ShareSessionResult,
+    ShareSetActionPolicyParams, ViewDispatchParams, ViewSubscribeParams,
 };
 use agentchat_platform_api::{AppPaths as _, SecretStoreStatus};
 use agentchat_platform_portable::ENDPOINT_FILE;
 use agentchat_policy::confine::HarnessKind;
 use agentchat_policy::{OwnerDecision, format_participant_label};
 use agentchat_presenter::copy;
-use agentchat_protocol::{
-    ActionPolicy, AnsweringMode, HoldId, Intent, ParticipantId, SharedSessionId,
-};
+use agentchat_protocol::{ActionPolicy, AnsweringMode, HoldId, Intent, SharedSessionId};
 use agentchat_shell::bridge::screen_of;
 use agentchat_shell::client::{DaemonClient, decode_subscribe_snapshots};
 use agentchat_viewmodel::{Screen, ScreenState, SessionsView, SetupView, ViewIntent, ViewSnapshot};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::CliError;
@@ -214,39 +211,6 @@ pub async fn status(target: &Target, json_out: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-// INTEGRATION(WP-GROUP-1+2): replace with `agentchat_ipc_contract::{GroupChatSummary, GroupMemberSummary}`
-#[derive(Clone, Debug, Deserialize)]
-struct CliGroupMemberSummary {
-    #[allow(dead_code, reason = "part of locked IPC contract mirror")]
-    participant: ParticipantId,
-    #[serde(default)]
-    handle: String,
-    display_name: String,
-    #[serde(default)]
-    device: Option<String>,
-    #[serde(default)]
-    session_title: Option<String>,
-    #[serde(default)]
-    host: bool,
-    #[serde(default)]
-    is_self: bool,
-    #[serde(default)]
-    online: bool,
-    #[serde(default)]
-    legacy: bool,
-}
-
-// INTEGRATION(WP-GROUP-1+2): replace with `agentchat_ipc_contract::GroupChatSummary`
-#[derive(Clone, Debug, Deserialize)]
-struct CliGroupChatSummary {
-    session: SharedSessionId,
-    title: String,
-    #[serde(default)]
-    host_display: String,
-    #[serde(default)]
-    members: Vec<CliGroupMemberSummary>,
-}
-
 fn short_peer_name(entry: &str) -> &str {
     entry
         .split(" · ")
@@ -317,12 +281,12 @@ fn render_who_value(
         writeln!(out, "{pretty}").map_err(io_err)?;
         return Ok(());
     }
-    let group_chats: Vec<CliGroupChatSummary> = value
+    let group_chats: Vec<GroupChatSummary> = value
         .get("group_chats")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| serde_json::from_value::<CliGroupChatSummary>(v.clone()).ok())
+                .filter_map(|v| serde_json::from_value::<GroupChatSummary>(v.clone()).ok())
                 .collect()
         })
         .unwrap_or_default();
@@ -3987,6 +3951,7 @@ mod tests {
 
     #[test]
     fn render_who_ask_and_inbox_group_formats() {
+        use agentchat_protocol::ParticipantId;
         let ss_grp = SharedSessionId::from_timestamp_and_random(10, [1; 10]);
         let ss_dm = SharedSessionId::from_timestamp_and_random(11, [2; 10]);
         let pt_fitz = ParticipantId::from_timestamp_and_random(1, [1; 10]);

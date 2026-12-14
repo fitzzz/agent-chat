@@ -30,8 +30,29 @@
           ],
           "description": "Distinguishes inbound requests, async replies, peer informs, and daemon-authored notices."
         },
+        "participants": {
+          "description": "Connected owner labels in the group chat (ICR GROUP-CHAT-001).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "received_at": {
           "$ref": "#/$defs/Timestamp"
+        },
+        "reply_expected": {
+          "description": "`Some(true)` = directed group ticket requiring `reply`; `Some(false)` = reply-optional.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "room": {
+          "description": "Group chat title when this item belongs to a group chat (ICR GROUP-CHAT-001).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "source": {
           "$ref": "#/$defs/PeerOrigin",
@@ -43,6 +64,13 @@
         },
         "ticket": {
           "$ref": "#/$defs/TaskId"
+        },
+        "to": {
+          "description": "Addressed recipient label(s) in a group chat (e.g. `\"everyone\"`, `\"@lum (Lum)\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "turns_remaining": {
           "description": "Automatic turns left on this thread's budget (when a budget applies).",

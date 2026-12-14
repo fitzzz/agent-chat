@@ -1,5 +1,57 @@
 {
   "$defs": {
+    "GroupMemberSummary": {
+      "description": "One connected member inside a group-chat roster surfaced over local IPC (ICR GROUP-CHAT-001).",
+      "properties": {
+        "device": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "handle": {
+          "default": "",
+          "type": "string"
+        },
+        "host": {
+          "default": false,
+          "type": "boolean"
+        },
+        "is_self": {
+          "default": false,
+          "type": "boolean"
+        },
+        "legacy": {
+          "default": false,
+          "type": "boolean"
+        },
+        "online": {
+          "default": false,
+          "type": "boolean"
+        },
+        "participant": {
+          "$ref": "#/$defs/ParticipantId"
+        },
+        "session_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "participant",
+        "display_name"
+      ],
+      "type": "object"
+    },
+    "ParticipantId": {
+      "description": "Participant identifier (`pt_<ULID>`).",
+      "type": "string"
+    },
     "PeerOrigin": {
       "description": "Receiver-attested origin tier of a peer message (Ring-0 local classification; never\ntransmitted on the wire). Fail-closed default and unknown-value fallback is [`PeerOrigin::Peer`].",
       "oneOf": [
@@ -31,11 +83,23 @@
       "description": "`true` once this side registered its paired session and sent `SessionConnect`.",
       "type": "boolean"
     },
+    "group_title": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "guidance": {
       "type": [
         "string",
         "null"
       ]
+    },
+    "members": {
+      "items": {
+        "$ref": "#/$defs/GroupMemberSummary"
+      },
+      "type": "array"
     },
     "peer_device": {
       "type": [

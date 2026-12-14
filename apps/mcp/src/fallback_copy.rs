@@ -15,6 +15,8 @@ pub const PREAMBLE_OWN_OPEN: &str = guidance::PREAMBLE_OWN_OPEN;
 pub const PREAMBLE_OWN_CLOSED: &str = guidance::PREAMBLE_OWN_CLOSED;
 pub const PREAMBLE_PEER_OPEN: &str = guidance::PREAMBLE_PEER_OPEN;
 pub const PREAMBLE_PEER_CLOSED: &str = guidance::PREAMBLE_PEER_CLOSED;
+pub const PREAMBLE_GROUP_DIRECTED: &str = guidance::PREAMBLE_GROUP_DIRECTED;
+pub const PREAMBLE_GROUP_OPTIONAL: &str = guidance::PREAMBLE_GROUP_OPTIONAL;
 pub const TOOL_DESCRIPTIONS: &[(&str, &str)] = guidance::TOOL_DESCRIPTIONS;
 
 #[must_use]
@@ -57,6 +59,8 @@ mod tests {
         assert_eq!(bundle.preamble_own_closed, guidance::PREAMBLE_OWN_CLOSED);
         assert_eq!(bundle.preamble_peer_open, guidance::PREAMBLE_PEER_OPEN);
         assert_eq!(bundle.preamble_peer_closed, guidance::PREAMBLE_PEER_CLOSED);
+        assert_eq!(PREAMBLE_GROUP_DIRECTED, guidance::PREAMBLE_GROUP_DIRECTED);
+        assert_eq!(PREAMBLE_GROUP_OPTIONAL, guidance::PREAMBLE_GROUP_OPTIONAL);
         assert_eq!(bundle.guidance_rev, guidance::guidance_rev());
         assert_eq!(bundle.tool_descriptions, guidance::tool_descriptions());
         for (name, desc) in guidance::TOOL_DESCRIPTIONS {

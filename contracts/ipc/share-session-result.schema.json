@@ -18,6 +18,58 @@
         }
       ]
     },
+    "GroupMemberSummary": {
+      "description": "One connected member inside a group-chat roster surfaced over local IPC (ICR GROUP-CHAT-001).",
+      "properties": {
+        "device": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "handle": {
+          "default": "",
+          "type": "string"
+        },
+        "host": {
+          "default": false,
+          "type": "boolean"
+        },
+        "is_self": {
+          "default": false,
+          "type": "boolean"
+        },
+        "legacy": {
+          "default": false,
+          "type": "boolean"
+        },
+        "online": {
+          "default": false,
+          "type": "boolean"
+        },
+        "participant": {
+          "$ref": "#/$defs/ParticipantId"
+        },
+        "session_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "participant",
+        "display_name"
+      ],
+      "type": "object"
+    },
+    "ParticipantId": {
+      "description": "Participant identifier (`pt_<ULID>`).",
+      "type": "string"
+    },
     "SharedSessionId": {
       "description": "Explicitly shared session identifier (`ss_<ULID>`).",
       "type": "string"
@@ -44,6 +96,16 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "group_capable": {
+      "default": false,
+      "type": "boolean"
+    },
+    "group_title": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "guidance": {
       "type": [
         "string",
@@ -53,6 +115,12 @@
     "has_active_interest": {
       "default": false,
       "type": "boolean"
+    },
+    "members": {
+      "items": {
+        "$ref": "#/$defs/GroupMemberSummary"
+      },
+      "type": "array"
     },
     "mode": {
       "$ref": "#/$defs/AnsweringMode"

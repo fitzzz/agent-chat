@@ -324,7 +324,6 @@ impl Engine {
             .create_share_with_id(
                 Some(&share_id),
                 &CreateShareRequest {
-                    // INTEGRATION(WP-GROUP-1+3): set group: !single_use
                     shared_session: session.id.clone(),
                     title: session.title.clone(),
                     runs_in: session.runs_in.clone(),
@@ -338,6 +337,7 @@ impl Engine {
                         harness: Some(session.runs_in.clone()),
                         wakes_by_itself: endpoint.wakes_by_itself,
                     },
+                    group: !single_use,
                 },
             )
             .await?;

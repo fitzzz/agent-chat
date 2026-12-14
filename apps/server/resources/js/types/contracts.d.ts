@@ -20,14 +20,60 @@ export type ActionPolicy = "ask_before_actions" | "allow_own_computers" | "allow
 
 export type Provenance = { answered_by: AnsweredBy, mode: AnsweringMode | null, as_of: Timestamp, needs_owner: boolean, redactions: number, binding_generation: number, sources?: Array<ContentRef>, };
 
+export type RoomAuthor = { participant: ParticipantId, device: DeviceId, handle: string, display_name: string, session_title: string, };
+
+export type RoomTag = { 
+/**
+ * Host's shared session identifier (canonical room anchor).
+ */
+session: SharedSessionId, 
+/**
+ * Hub-assigned monotonic sequence number (`0` on guest -> hub posts).
+ */
+seq: bigint, 
+/**
+ * Present ONLY on hub-relayed messages; absent means `header.from` is the author.
+ */
+author?: RoomAuthor | null, 
+/**
+ * Addressed member participants (empty = everyone in the group chat).
+ */
+to?: Array<ParticipantId>, 
+/**
+ * `true` iff this recipient owes a `reply` on this ticket; `false` = optional (`Cooling`).
+ */
+reply_expected: boolean, 
+/**
+ * `true` = quiet ride-along (store in inbox in order without ringing until next wake).
+ */
+quiet: boolean, 
+/**
+ * Daemon-set flag: `true` iff posted during a peer-triggered confined turn (hub breaker).
+ */
+auto: boolean, 
+/**
+ * Optional parent ticket when a member answers a reply-optional group post via `reply`.
+ */
+in_reply_to?: TaskId | null, };
+
+export type RoomMember = { participant: ParticipantId, device: DeviceId, handle: string, display_name: string, device_name: string, session_title: string, host: boolean, legacy: boolean, };
+
 export type Request = { intent: Intent, text: string, refs?: Array<ContentRef>, 
 /**
  * Optional human-stated turn budget for this thread ("you have up to 15 turns"), clamped
  * by the receiver to `Limits::max_auto_round_trips_per_thread` (AUTO-LIVE-001).
  */
-turn_budget?: number | null, };
+turn_budget?: number | null, 
+/**
+ * Additive group-chat tag (ICR GROUP-CHAT-001). Absent on 1:1 messages.
+ */
+room?: RoomTag | null, };
 
-export type Reply = { text: string, refs?: Array<ContentRef>, provenance: Provenance, };
+export type Reply = { text: string, refs?: Array<ContentRef>, provenance: Provenance, 
+/**
+ * Present ONLY on hub-bridged group replies (ICR GROUP-CHAT-001).
+ */
+author?: RoomAuthor | null, };
 
 export type TaskState = "submitted" | "working" | "input_required" | "auth_required" | "completed" | "rejected" | "canceled" | "failed" | "delivery_uncertain";
 
@@ -37,13 +83,25 @@ export type StatusUpdate = { state: TaskState, reason?: ReasonCode | null, };
 
 export type DevicePublicKeys = { sign: B64, kem_key_id: KemKeyId, agree: B64, suite: CipherSuite, kem_cert_sig: B64, kem_not_after: Timestamp, };
 
-export type Control = { "control": "receipt", of: EnvelopeId, } | { "control": "share_redeem", share: ShareId, device_keys: DevicePublicKeys, proof: B64, } | { "control": "share_accept", share: ShareId, grant: GrantId, session: SharedSessionId, proof: B64, } | { "control": "grant_revoked", grant: GrantId, } | { "control": "session_connect", share: ShareId, grant: GrantId, grantee_session: SharedSessionId, grantee_device_name: string, grantee_session_title: string, grantee_runs_in: string, proof: B64, } | { "control": "session_disconnect", grant: GrantId, session: SharedSessionId, };
+export type Control = { "control": "receipt", of: EnvelopeId, } | { "control": "share_redeem", share: ShareId, device_keys: DevicePublicKeys, proof: B64, } | { "control": "share_accept", share: ShareId, grant: GrantId, session: SharedSessionId, proof: B64, } | { "control": "grant_revoked", grant: GrantId, } | { "control": "session_connect", share: ShareId, grant: GrantId, grantee_session: SharedSessionId, grantee_device_name: string, grantee_session_title: string, grantee_runs_in: string, proof: B64, 
+/**
+ * Negotiated peer-daemon capabilities (e.g. `["room_v1"]`, ICR GROUP-CHAT-001).
+ */
+caps?: Array<string>, } | { "control": "session_disconnect", grant: GrantId, session: SharedSessionId, } | { "control": "room_state", grant: GrantId, session: SharedSessionId, rev: bigint, title: string, members: Array<RoomMember>, };
 
 export type BodyKind = { "kind": "request" } & Request | { "kind": "reply" } & Reply | { "kind": "status" } & StatusUpdate | { "kind": "control" } & Control;
 
 export type EnvelopeBody = { thread: ThreadId, task: TaskId, seq: number, hops: number, target: SharedSessionId | null, binding_generation: number, } & ({ "kind": "request" } & Request | { "kind": "reply" } & Reply | { "kind": "status" } & StatusUpdate | { "kind": "control" } & Control);
 
-export type ShareDescriptor = { session_label: string, owner_display: string, harness: string, answering_hint: AnsweringMode, created_at: Timestamp, };
+export type ShareDescriptor = { session_label: string, owner_display: string, harness: string, answering_hint: AnsweringMode, created_at: Timestamp, 
+/**
+ * `true` iff this link activates group mode when 2+ guests connect (ICR GROUP-CHAT-001).
+ */
+group?: boolean, 
+/**
+ * Optional owner `@handle` for landing card / initial display (ICR GROUP-CHAT-001).
+ */
+owner_handle?: string | null, };
 
 export type HoldReason = "intent_requires_owner" | "sensitive_content" | "needs_private_context" | "loop_breaker" | "draft_needs_review" | "ask_me_first_mode" | "paused" | "budget_exceeded" | "live_confinement_unavailable" | "action_escalation" | "no_answer";
 

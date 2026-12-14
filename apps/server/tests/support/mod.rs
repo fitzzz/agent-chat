@@ -187,6 +187,8 @@ pub fn share_request(
         harness: "claude-code".into(),
         answering_hint: options.mode,
         created_at: Timestamp(now),
+        group: false,
+        owner_handle: None,
     };
     let sealed = seal_share_descriptor(
         &derived.descriptor_aes_key,

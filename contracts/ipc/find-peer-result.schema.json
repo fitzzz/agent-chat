@@ -1,5 +1,79 @@
 {
   "$defs": {
+    "GroupChatSummary": {
+      "description": "Active group chat visible to the calling session (ICR GROUP-CHAT-001).",
+      "properties": {
+        "host_display": {
+          "type": "string"
+        },
+        "members": {
+          "items": {
+            "$ref": "#/$defs/GroupMemberSummary"
+          },
+          "type": "array"
+        },
+        "session": {
+          "$ref": "#/$defs/SharedSessionId"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session",
+        "title",
+        "host_display"
+      ],
+      "type": "object"
+    },
+    "GroupMemberSummary": {
+      "description": "One connected member inside a group-chat roster surfaced over local IPC (ICR GROUP-CHAT-001).",
+      "properties": {
+        "device": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "handle": {
+          "default": "",
+          "type": "string"
+        },
+        "host": {
+          "default": false,
+          "type": "boolean"
+        },
+        "is_self": {
+          "default": false,
+          "type": "boolean"
+        },
+        "legacy": {
+          "default": false,
+          "type": "boolean"
+        },
+        "online": {
+          "default": false,
+          "type": "boolean"
+        },
+        "participant": {
+          "$ref": "#/$defs/ParticipantId"
+        },
+        "session_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "participant",
+        "display_name"
+      ],
+      "type": "object"
+    },
     "ParticipantId": {
       "description": "Participant identifier (`pt_<ULID>`).",
       "type": "string"
@@ -88,6 +162,12 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "group_chats": {
+      "items": {
+        "$ref": "#/$defs/GroupChatSummary"
+      },
+      "type": "array"
+    },
     "peers": {
       "items": {
         "$ref": "#/$defs/PeerSummary"

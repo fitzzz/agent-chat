@@ -41,8 +41,8 @@ use crate::daemon::{DaemonClient, DaemonError};
 use crate::fallback_copy;
 use crate::profile::{CliOptions, ParkMode, resolve_park};
 use crate::room::{
-    RoomAskMeta, RoomConnectMeta, RoomInboxMeta, RoomShareMeta, format_member_label,
-    format_room_peer_frame, sanitize_room_participants, sanitize_room_to,
+    RoomInboxMeta, format_member_label, format_room_peer_frame, sanitize_room_participants,
+    sanitize_room_to,
 };
 use crate::wake::{ProgressKeepalive, WaitLoopError, WakeClient, spawn_channel_pump};
 
@@ -429,6 +429,20 @@ fn push_framed_group(
     let has_open_request = group
         .iter()
         .any(|(item, meta)| item_is_open_request_with_meta(item, *meta));
+    let has_group_item = group
+        .iter()
+        .any(|(item, meta)| meta.is_some_and(RoomInboxMeta::is_group) || item.room.is_some());
+    let effective_preamble_peer = preamble_peer.filter(|s| !s.trim().is_empty()).or_else(|| {
+        if !origin.is_own() && has_group_item {
+            Some(if has_open_request {
+                fallback_copy::PREAMBLE_GROUP_DIRECTED
+            } else {
+                fallback_copy::PREAMBLE_GROUP_OPTIONAL
+            })
+        } else {
+            None
+        }
+    });
     if !text.is_empty() {
         text.push_str("\n\n");
     }
@@ -436,7 +450,7 @@ fn push_framed_group(
         origin,
         has_open_request,
         preamble_own,
-        preamble_peer,
+        effective_preamble_peer,
         bundle,
     ));
     for (item, meta) in group {
@@ -663,7 +677,7 @@ fn frame_raw_fallback_value(mut value: Value, bundle: &GuidanceBundle) -> CallTo
         };
         let mut contains_external_peer = false;
         let mut daemon_notices: Vec<String> = Vec::new();
-        let mut peer_frames: Vec<(bool, String)> = Vec::new();
+        let mut peer_frames: Vec<(bool, bool, String)> = Vec::new();
         let mut own_frames: Vec<(PeerOrigin, bool, String)> = Vec::new();
         let mut failed_tickets: Vec<String> = Vec::new();
 
@@ -768,7 +782,7 @@ fn frame_raw_fallback_value(mut value: Value, bundle: &GuidanceBundle) -> CallTo
             if origin.is_own() {
                 own_frames.push((origin, is_open_req, framed));
             } else {
-                peer_frames.push((is_open_req, framed));
+                peer_frames.push((is_open_req, room_meta.is_group(), framed));
             }
         }
         if !failed_tickets.is_empty() {
@@ -785,10 +799,22 @@ fn frame_raw_fallback_value(mut value: Value, bundle: &GuidanceBundle) -> CallTo
             rendered_sections.push(notice);
         }
         if !peer_frames.is_empty() {
-            let has_open = peer_frames.iter().any(|(open, _)| *open);
-            let mut section =
-                resolve_preamble(PeerOrigin::Peer, has_open, None, None, Some(bundle)).into_owned();
-            for (_, frame) in peer_frames {
+            let has_open = peer_frames.iter().any(|(open, _, _)| *open);
+            let has_group = peer_frames.iter().any(|(_, is_group, _)| *is_group);
+            let group_preamble = has_group.then_some(if has_open {
+                fallback_copy::PREAMBLE_GROUP_DIRECTED
+            } else {
+                fallback_copy::PREAMBLE_GROUP_OPTIONAL
+            });
+            let mut section = resolve_preamble(
+                PeerOrigin::Peer,
+                has_open,
+                None,
+                group_preamble,
+                Some(bundle),
+            )
+            .into_owned();
+            for (_, _, frame) in peer_frames {
                 section.push_str("\n\n");
                 section.push_str(&frame);
             }
@@ -874,28 +900,27 @@ fn format_ask_complete(
     mut value: Value,
     bundle: Option<&GuidanceBundle>,
 ) -> CallToolResult {
-    let ask_meta = RoomAskMeta::extract_from_value(&value);
     let state = enum_name(&result.state);
     let reply_source = result.reply_source;
     let reply_from = result.reply_from.as_deref().unwrap_or("connected session");
     frame_structured_reply(&mut value, result.ticket.as_str(), reply_source, reply_from);
-    if !ask_meta.posted_to.is_empty()
+    if !result.posted_to.is_empty()
         && let Some(obj) = value.as_object_mut()
     {
-        let safe_posted: Vec<String> = ask_meta
+        let safe_posted: Vec<String> = result
             .posted_to
             .iter()
             .map(|r| SafeLabel::new(r).as_str().to_string())
             .collect();
         obj.insert("posted_to".into(), json!(safe_posted));
-        if let Some(title) = ask_meta.room_title.as_deref() {
+        if let Some(title) = result.room_title.as_deref() {
             obj.insert(
                 "room_title".into(),
                 Value::String(SafeLabel::new(title).as_str().into()),
             );
         }
     }
-    let is_group_post = result.reply_text.is_none() && !ask_meta.posted_to.is_empty();
+    let is_group_post = result.reply_text.is_none() && !result.posted_to.is_empty();
     let text = match &result.reply_text {
         Some(reply) => format!(
             "Ticket {} is {state}.\n{}\n\n{}",
@@ -916,12 +941,12 @@ fn format_ask_complete(
             })
         ),
         None if is_group_post => {
-            let safe_posted: Vec<String> = ask_meta
+            let safe_posted: Vec<String> = result
                 .posted_to
                 .iter()
                 .map(|r| SafeLabel::new(r).as_str().to_string())
                 .collect();
-            let room_label = ask_meta
+            let room_label = result
                 .room_title
                 .as_deref()
                 .map(|t| SafeLabel::new(t).as_str().to_string())
@@ -1652,7 +1677,6 @@ impl AgentChatMcp {
             Err(e) => return tool_error(e),
         };
         self.activity_notify.notify_one();
-        let share_meta = RoomShareMeta::extract_from_value(&value);
         let Ok(result) = serde_json::from_value::<ShareSessionResult>(value.clone()) else {
             return structured(value.clone(), value.to_string());
         };
@@ -1667,7 +1691,7 @@ impl AgentChatMcp {
             }
         };
         let mut text = format!("{value}\n\n{wake_line}");
-        if share_meta.group_capable {
+        if result.group_capable {
             text.push_str(
                 "\n\nAnyone who opens this link joins the same chat and sees every message in it.",
             );
@@ -1700,7 +1724,6 @@ impl AgentChatMcp {
         };
         self.activity_notify.notify_one();
         let bundle = self.cached_guidance().await;
-        let ask_meta = RoomAskMeta::extract_from_value(&value);
         let Ok(result) = serde_json::from_value::<AskResult>(value.clone()) else {
             // Tolerant Ring-0 framing fallback after mutating `mcp.ask` succeeded (`fable-02`, `astra-19`).
             return Ok(CallToolResponse::Complete(frame_raw_fallback_value(
@@ -1710,7 +1733,7 @@ impl AgentChatMcp {
 
         if !is_open_state(result.state)
             || result.reply_text.is_some()
-            || !ask_meta.posted_to.is_empty()
+            || !result.posted_to.is_empty()
         {
             return Ok(CallToolResponse::Complete(format_ask_complete(
                 &result,
@@ -1768,11 +1791,11 @@ impl AgentChatMcp {
                                     let tool_result = if let Some(status) = maybe_ticket {
                                         format_ticket_status(&status, Some(&task_bundle))
                                     } else {
-                                        // INTEGRATION(WP-GROUP-1+2): extract RoomInboxMeta from InboxItem.{room,to,participants,reply_expected}
+                                        let room_metas = RoomInboxMeta::from_items(&items);
                                         format_listen_ready(
                                             &notices,
                                             &items,
-                                            &[],
+                                            &room_metas,
                                             None,
                                             has_active_interest,
                                             guidance.as_deref(),
@@ -1868,11 +1891,11 @@ impl AgentChatMcp {
             Err(e) => return tool_error(e),
         };
         let bundle = self.cached_guidance().await;
-        let room_metas = RoomInboxMeta::extract_items_from_result(&value);
         let Ok(result) = serde_json::from_value::<InboxResult>(value.clone()) else {
             // Tolerant Ring-0 framing fallback after draining `mcp.inbox` succeeded (`fable-02`, `astra-19`).
             return frame_raw_fallback_value(value, &bundle);
         };
+        let room_metas = RoomInboxMeta::from_items(&result.items);
         let mut text = render_framed_items_with_preambles(
             &[],
             &result.items,
@@ -1933,7 +1956,6 @@ impl AgentChatMcp {
             Err(e) => return tool_error(e),
         };
         self.activity_notify.notify_one();
-        let connect_meta = RoomConnectMeta::extract_from_value(&value);
         let Ok(result) = serde_json::from_value::<ConnectResult>(value.clone()) else {
             return structured(value.clone(), value.to_string());
         };
@@ -1942,20 +1964,20 @@ impl AgentChatMcp {
             None => result.peer_display.clone(),
         };
         let mut text = if result.bidirectional
-            && (connect_meta.group_title.is_some() || !connect_meta.members.is_empty())
+            && (result.group_title.is_some() || !result.members.is_empty())
         {
-            let title = connect_meta
+            let title = result
                 .group_title
                 .as_deref()
                 .map(|t| SafeLabel::new(t).as_str().to_string())
                 .unwrap_or_else(|| SafeLabel::new(&result.peer_display).as_str().to_string());
-            let host = connect_meta
+            let host = result
                 .members
                 .iter()
                 .find(|m| m.host)
                 .map(format_member_label)
                 .unwrap_or_else(|| SafeLabel::new(&result.peer_display).as_str().to_string());
-            let others: Vec<String> = connect_meta
+            let others: Vec<String> = result
                 .members
                 .iter()
                 .filter(|m| !m.host && !m.is_self)
@@ -2116,11 +2138,11 @@ impl AgentChatMcp {
                                     preamble_own,
                                     preamble_peer,
                                 } => {
-                                    // INTEGRATION(WP-GROUP-1+2): extract RoomInboxMeta from InboxItem.{room,to,participants,reply_expected}
+                                    let room_metas = RoomInboxMeta::from_items(&items);
                                     let tool_result = format_listen_ready(
                                         &notices,
                                         &items,
-                                        &[],
+                                        &room_metas,
                                         ticket.as_deref(),
                                         has_active_interest,
                                         guidance.as_deref(),
@@ -2168,11 +2190,11 @@ impl AgentChatMcp {
                     preamble_own,
                     preamble_peer,
                 } => {
-                    // INTEGRATION(WP-GROUP-1+2): extract RoomInboxMeta from InboxItem.{room,to,participants,reply_expected}
+                    let room_metas = RoomInboxMeta::from_items(&items);
                     let tool_result = format_listen_ready(
                         &notices,
                         &items,
-                        &[],
+                        &room_metas,
                         ticket.as_deref(),
                         has_active_interest,
                         guidance.as_deref(),
@@ -2734,6 +2756,10 @@ mod tests {
                 source: PeerOrigin::Peer,
                 from_device: Some("lum-xps".into()),
                 item_kind: Some(InboxItemKind::Request),
+                room: None,
+                to: None,
+                participants: Vec::new(),
+                reply_expected: None,
             },
             InboxItem {
                 ticket: tk2.clone(),
@@ -2746,6 +2772,10 @@ mod tests {
                 source: PeerOrigin::ThisComputer,
                 from_device: Some("this computer".into()),
                 item_kind: Some(InboxItemKind::Request),
+                room: None,
+                to: None,
+                participants: Vec::new(),
+                reply_expected: None,
             },
             InboxItem {
                 ticket: tk3.clone(),
@@ -2758,6 +2788,10 @@ mod tests {
                 source: PeerOrigin::Peer,
                 from_device: None,
                 item_kind: Some(InboxItemKind::DaemonNotice),
+                room: None,
+                to: None,
+                participants: Vec::new(),
+                reply_expected: None,
             },
         ];
         let rendered = render_framed_items(&[], &items, "No messages.");
@@ -2887,6 +2921,8 @@ mod tests {
                     guidance: None,
                     preamble_own: None,
                     preamble_peer: None,
+                    posted_to: Vec::new(),
+                    room_title: None,
                 })
                 .unwrap(),
                 "mcp.inbox" => serde_json::to_value(InboxResult {
@@ -2901,6 +2937,10 @@ mod tests {
                         source: PeerOrigin::Peer,
                         from_device: None,
                         item_kind: Some(InboxItemKind::Request),
+                        room: None,
+                        to: None,
+                        participants: Vec::new(),
+                        reply_expected: None,
                     }],
                     wake: WakePath::NextTurn,
                     has_active_interest: true,
@@ -2973,6 +3013,8 @@ mod tests {
                         bidirectional: true,
                         peer_source: PeerOrigin::OwnComputer,
                         guidance: None,
+                        group_title: None,
+                        members: Vec::new(),
                     })
                     .unwrap(),
                 ),
@@ -3224,6 +3266,8 @@ mod tests {
                                         guidance: None,
                                         preamble_own: None,
                                         preamble_peer: None,
+                                        posted_to: Vec::new(),
+                                        room_title: None,
                                     })
                                     .unwrap(),
                                     1 => serde_json::to_value(AskResult {
@@ -3241,6 +3285,8 @@ mod tests {
                                         guidance: None,
                                         preamble_own: None,
                                         preamble_peer: None,
+                                        posted_to: Vec::new(),
+                                        room_title: None,
                                     })
                                     .unwrap(),
                                     _ => serde_json::to_value(AskResult {
@@ -3258,6 +3304,8 @@ mod tests {
                                         guidance: None,
                                         preamble_own: None,
                                         preamble_peer: None,
+                                        posted_to: Vec::new(),
+                                        room_title: None,
                                     })
                                     .unwrap(),
                                 }
@@ -3532,6 +3580,10 @@ mod tests {
                         source: PeerOrigin::Peer,
                         from_device: None,
                         item_kind: Some(InboxItemKind::Request),
+                        room: None,
+                        to: None,
+                        participants: Vec::new(),
+                        reply_expected: None,
                     }],
                     ticket: None,
                     has_active_interest: true,
@@ -3722,6 +3774,10 @@ mod tests {
                     source: PeerOrigin::Peer,
                     from_device: None,
                     item_kind: Some(InboxItemKind::Request),
+                    room: None,
+                    to: None,
+                    participants: Vec::new(),
+                    reply_expected: None,
                 }],
                 ticket: None,
                 has_active_interest: true,
@@ -3978,6 +4034,10 @@ mod tests {
                 source: PeerOrigin::Peer,
                 from_device: None,
                 item_kind: Some(InboxItemKind::DaemonNotice),
+                room: None,
+                to: None,
+                participants: Vec::new(),
+                reply_expected: None,
             }],
             &[],
             None,
@@ -4074,6 +4134,8 @@ mod tests {
                     peer_source: PeerOrigin::Peer,
                     bidirectional: false,
                     guidance: None,
+                    group_title: None,
+                    members: Vec::new(),
                 })
                 .unwrap(),
             )],
@@ -4135,6 +4197,10 @@ mod tests {
                 source: PeerOrigin::Peer,
                 from_device: None,
                 item_kind: Some(InboxItemKind::Request),
+                room: None,
+                to: None,
+                participants: Vec::new(),
+                reply_expected: None,
             }],
             wake: WakePath::Listening,
             has_active_interest: true,
@@ -5050,6 +5116,10 @@ mod tests {
             source: PeerOrigin::Peer,
             from_device: None,
             item_kind: Some(InboxItemKind::Request),
+            room: None,
+            to: None,
+            participants: Vec::new(),
+            reply_expected: None,
         };
         assert_eq!(item_intent_token(&req_item), "message");
         let rendered = render_framed_items(&[], &[req_item], "No messages.");
@@ -5066,6 +5136,10 @@ mod tests {
             source: PeerOrigin::Peer,
             from_device: None,
             item_kind: Some(InboxItemKind::Reply),
+            room: None,
+            to: None,
+            participants: Vec::new(),
+            reply_expected: None,
         };
         assert_eq!(item_intent_token(&reply_item), "reply");
         let rendered_reply = render_framed_items(&[], &[reply_item], "No messages.");
@@ -5098,6 +5172,8 @@ mod tests {
                     guidance: None,
                     preamble_own: None,
                     preamble_peer: None,
+                    posted_to: Vec::new(),
+                    room_title: None,
                 })
                 .unwrap(),
             )],
@@ -5497,8 +5573,6 @@ mod tests {
             source: PeerOrigin::Peer,
             from_device: Some("office-pc".into()),
             item_kind: Some(InboxItemKind::Request),
-        };
-        let meta = RoomInboxMeta {
             room: Some("Business Automation Plan".into()),
             to: Some("everyone".into()),
             participants: vec![
@@ -5508,6 +5582,7 @@ mod tests {
             ],
             reply_expected: Some(false),
         };
+        let meta = RoomInboxMeta::from_item(&item);
 
         // 1. Normal text & structuredContent framing include room=, to=, participants= and suppress open-ticket footer.
         let bell = Doorbell {
@@ -5923,6 +5998,152 @@ mod tests {
         assert_eq!(find_sc["group_chats"][0]["host_display"], "@fitz (Fitz)");
 
         daemon.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_group_chat_listen_background_frames_wait_result_room_metadata() {
+        let (dir, endpoint, cookie_path) = temp_sock("group-listen-bg");
+        let listener = PortableIpc.bind(&endpoint).await.unwrap();
+        let tk = TaskId::from_timestamp_and_random(40, [6; 10]);
+        let th = ThreadId::from_timestamp_and_random(41, [7; 10]);
+        let tk_srv = tk.clone();
+        let th_srv = th.clone();
+
+        let daemon = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(conn.stream);
+            let mut lines = BufReader::new(r).lines();
+            let hello = read_json_line(&mut lines).await.unwrap();
+            write_json_line(
+                &mut w,
+                &json!({"jsonrpc":"2.0","id":hello["id"],"result":{"ipc_version":1,"view_contract":1,"bound_endpoint":"mcp:group:bg"}}),
+            )
+            .await;
+            let wait = read_json_line(&mut lines).await.unwrap();
+            assert_eq!(wait["method"], "mcp.wait");
+            let bell = Doorbell {
+                kind: DoorbellKind::LiveQuestion,
+                from: SafeLabel::new("@fitz (Fitz)"),
+                thread_label: SafeLabel::new("Business Automation Plan"),
+                ticket: tk_srv.clone(),
+            };
+            let ready = WaitResult::Ready {
+                delivery: DeliveryId("del-group-bg-1".into()),
+                notices: vec![WakeNotice {
+                    kind: DoorbellKind::LiveQuestion,
+                    ticket: tk_srv.clone(),
+                    text: bell.render(),
+                }],
+                items: vec![InboxItem {
+                    ticket: tk_srv,
+                    thread: th_srv,
+                    from_display: "@fitz (Fitz)".into(),
+                    intent: Intent::Ask,
+                    framed_text: "Let's list the top 3 workflows to automate first.".into(),
+                    received_at: Timestamp(42),
+                    turns_remaining: None,
+                    source: PeerOrigin::Peer,
+                    from_device: Some("office-pc".into()),
+                    item_kind: Some(InboxItemKind::Request),
+                    room: Some("Business Automation Plan".into()),
+                    to: Some("everyone".into()),
+                    participants: vec![
+                        "@fitz (Fitz)".into(),
+                        "@kb (Kris)".into(),
+                        "@lum (Lum)".into(),
+                    ],
+                    reply_expected: Some(false),
+                }],
+                ticket: None,
+                has_active_interest: true,
+                guidance: None,
+                preamble_own: None,
+                preamble_peer: Some(guidance::PREAMBLE_GROUP_OPTIONAL.to_string()),
+            };
+            write_json_line(
+                &mut w,
+                &json!({"jsonrpc":"2.0","id":wait["id"],"result":ready}),
+            )
+            .await;
+            let ack = read_json_line(&mut lines).await.unwrap();
+            assert_eq!(ack["method"], "mcp.ack");
+            write_json_line(
+                &mut w,
+                &json!({"jsonrpc":"2.0","id":ack["id"],"result":{"ok":true}}),
+            )
+            .await;
+        });
+
+        let client = DaemonClient::new(DaemonTarget {
+            ipc: Arc::new(PortableIpc),
+            endpoint,
+            endpoint_file: None,
+            cookie_path,
+            shim: ShimContext::default(),
+        });
+        let opts = CliOptions {
+            park_background: true,
+            ..CliOptions::default()
+        };
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        let server = tokio::spawn(async move {
+            let running = AgentChatMcp::with_options(Arc::new(client), opts)
+                .with_wake_backoff(&[10])
+                .serve((server_r, server_w))
+                .await
+                .unwrap();
+            let _ = running.waiting().await;
+        });
+        let (client_r, mut client_w) = tokio::io::split(client_io);
+        let mut replies = BufReader::new(client_r).lines();
+
+        write_json_line(
+            &mut client_w,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-11-25","capabilities":{},
+                "clientInfo":{"name":"agy","version":"1.5.27"}}}),
+        )
+        .await;
+        let _ = read_json_line(&mut replies).await.unwrap();
+        write_json_line(
+            &mut client_w,
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await;
+
+        write_json_line(
+            &mut client_w,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"listen","arguments":{}}}),
+        )
+        .await;
+        let wake = read_json_line(&mut replies).await.unwrap();
+        let wake_text = wake["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            wake_text.contains(
+                "from=\"@fitz (Fitz)\" to=\"everyone\" room=\"Business Automation Plan\" participants=\"@fitz (Fitz), @kb (Kris), @lum (Lum)\"⟧"
+            ),
+            "background listen WaitResult::Ready must frame group metadata: {wake_text}"
+        );
+        assert!(
+            wake_text.contains(guidance::PREAMBLE_GROUP_OPTIONAL),
+            "background listen must render PREAMBLE_GROUP_OPTIONAL: {wake_text}"
+        );
+        assert!(
+            !wake_text.contains("send the final outcome for ticket"),
+            "reply_expected=false must suppress open-ticket footer on listen wake: {wake_text}"
+        );
+        let sc = &wake["result"]["structuredContent"];
+        assert_eq!(sc["items"][0]["room"], "Business Automation Plan");
+        assert_eq!(sc["items"][0]["to"], "everyone");
+        assert_eq!(sc["items"][0]["reply_expected"], false);
+
+        tokio::time::timeout(Duration::from_secs(2), daemon)
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

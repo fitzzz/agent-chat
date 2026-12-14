@@ -85,6 +85,8 @@ fn expected_vectors() -> Value {
         harness: "claude-code".into(),
         answering_hint: AnsweringMode::SharedContextOnly,
         created_at: Timestamp(1_800_000_000_000),
+        group: false,
+        owner_handle: None,
     };
     let json_share = ShareId::from_timestamp_and_random(1_800_000_000_000, [5; 10]);
     json!([

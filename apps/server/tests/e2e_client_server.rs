@@ -260,6 +260,8 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
         harness: "Claude Code".into(),
         answering_hint: AnsweringMode::SharedContextOnly,
         created_at: now,
+        group: false,
+        owner_handle: None,
     };
     let sealed_desc = seal_share_descriptor(
         &derived.descriptor_aes_key,
@@ -345,6 +347,7 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
             text: ask_text.to_owned(),
             refs: Vec::new(),
             turn_budget: None,
+            room: None,
         }),
     };
     let cleared_ask = match evaluate_outbound(
@@ -493,6 +496,7 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
                 binding_generation: 0,
                 sources: Vec::new(),
             },
+            author: None,
         }),
     };
     let cleared_reply = match evaluate_outbound(
@@ -571,6 +575,7 @@ async fn local_clients_exchange_e2ee_messages_through_laravel_rust_server(app: A
             text: offline_text.to_owned(),
             refs: Vec::new(),
             turn_budget: None,
+            room: None,
         }),
     };
     let offline_hdr = EnvelopeHeader {
@@ -818,6 +823,8 @@ async fn client_minted_share_link_roundtrips_through_landing_descriptor_and_firs
         harness: "Claude Code".into(),
         answering_hint: AnsweringMode::SharedContextOnly,
         created_at: now,
+        group: false,
+        owner_handle: None,
     };
     let sealed_desc = seal_share_descriptor(
         &derived.descriptor_aes_key,

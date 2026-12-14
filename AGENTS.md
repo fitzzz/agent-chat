@@ -35,6 +35,7 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | Implementing connectors, SessionGraph, compat feeds, or hooks | [connectors.md](docs/architecture/connectors.md) |
 | ICRs or Ring 0/1 contracts and schemas | [contracts.md](docs/architecture/contracts.md) |
 | Daemon engine, IPC, live turns, or answering | [engine.md](docs/architecture/engine.md) |
+| Reviewing the GROUP-CHAT-001 group chat and multi-agent threads ICR | [GROUP-CHAT-001.md](docs/architecture/icr/GROUP-CHAT-001.md) |
 | Reviewing the MSG-UNIFY-001 unified peer messaging and inform retirement ICR | [MSG-UNIFY-001.md](docs/architecture/icr/MSG-UNIFY-001.md) |
 | Platform crates, tray/notifications, installer, or local binaries | [platform.md](docs/architecture/platform.md) |
 | E2EE crypto, PolicyGuard, confinement, or DLP scanner | [security.md](docs/architecture/security.md) |
@@ -78,6 +79,7 @@ Protect your context window. Do not read every document in `docs/` upfront; open
 | --- | --- |
 | `cargo xtask arch-check` | [PLAN.md](docs/architecture/PLAN.md) |
 | `cargo xtask contracts --check` | [contracts.md](docs/architecture/contracts.md) |
+| `cargo xtask contracts --check`, `tools/check-compat.mjs` | [GROUP-CHAT-001.md](docs/architecture/icr/GROUP-CHAT-001.md) |
 | `cargo xtask contracts --check`, `tools/check-compat.mjs` | [MSG-UNIFY-001.md](docs/architecture/icr/MSG-UNIFY-001.md) |
 | `tools/check-boundaries.mjs` | [architecture.md](docs/rules/architecture.md) |
 | `tools/check-compat.mjs` | [self-update.md](docs/rules/self-update.md) |

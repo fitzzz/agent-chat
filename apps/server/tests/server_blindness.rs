@@ -307,6 +307,7 @@ async fn canaries_never_reach_traffic_frames_tables_or_logs(app: Application) {
             lines: Some((1, 9)),
         }],
         turn_budget: None,
+        room: None,
     }));
     let (_, sealed_ask) = seal(&bob, &alice, &grant, &request, 3_600, 50);
     let post = json!({ "envelope": sealed_ask });
@@ -358,6 +359,7 @@ async fn canaries_never_reach_traffic_frames_tables_or_logs(app: Application) {
             binding_generation: 1,
             sources: Vec::new(),
         },
+        author: None,
     }));
     let (_, sealed_reply) = seal(&alice, &bob, &grant, &reply, 3_600, 51);
     let send = serde_json::to_string(&ClientFrame::Send {
