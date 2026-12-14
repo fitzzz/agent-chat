@@ -166,6 +166,11 @@ pub async fn notify_stopped(hub: &Hub, stopped: &shares::StopOutcome) -> laravel
         notify_user(hub, *grantee, "grants").await?;
         notify_user(hub, *grantee, "sessions").await?;
     }
+    for co_member in &stopped.group_co_members {
+        if !stopped.grantees.contains(co_member) {
+            notify_user(hub, *co_member, "sessions").await?;
+        }
+    }
     for owner_device in &stopped.paired_owner_devices {
         notify_device(hub, *owner_device, "grants").await;
         notify_device(hub, *owner_device, "sessions").await;

@@ -197,8 +197,41 @@ async fn the_landing_page_is_zero_knowledge_and_locked_down(app: Application) {
         .assert_ok()
         .assert_header("content-type", "text/javascript; charset=utf-8")
         .assert_see("crypto.subtle")
+        .assert_see("invited you to a group chat:")
+        .assert_see("Others who open this link join the same chat.")
         .assert_header_missing("set-cookie");
     app.get("/s-assets/landing.css").await.assert_ok();
+}
+
+#[laravel::test]
+async fn group_share_landing_page_remains_zero_knowledge(app: Application) {
+    let fitz_user = user("fitz").await;
+    let fitz = enroll(&app, &fitz_user, "fitz-box", 77).await;
+    let (mut body, share) = support::share_request(
+        &fitz,
+        &ShareOptions {
+            label: "Business Automation Plan",
+            max_redemptions: 100,
+            ..ShareOptions::default()
+        },
+        78,
+    );
+    body["group"] = json!(true);
+    app.post("/api/v1/shares")
+        .token(&fitz.token)
+        .json(body)
+        .await
+        .assert_created();
+
+    let resp = app.get(format!("/s/{}", share.id)).await;
+    resp.assert_ok()
+        .assert_header("referrer-policy", "no-referrer")
+        .assert_header("cache-control", "no-store")
+        .assert_header_missing("set-cookie");
+    let html = resp.text();
+    // Server stays blind to descriptor plaintext and group copy (decoded client-side in landing.js).
+    assert!(!html.contains("Business Automation Plan"));
+    assert!(!html.contains("invited you to a group chat"));
 }
 
 #[laravel::test]

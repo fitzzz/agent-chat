@@ -29,6 +29,10 @@ pub fn routes(route: &mut Router) {
         route.post("/sessions/{id}/mode", dashboard::update_mode);
         route.post("/sessions/{id}/stop", dashboard::stop_session);
         route.post(
+            "/sessions/{id}/members/{participant}/remove",
+            dashboard::remove_group_member,
+        );
+        route.post(
             "/sessions/{id}/action-policy",
             dashboard::update_session_action_policy,
         );

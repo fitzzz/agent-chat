@@ -160,14 +160,28 @@ export type SessionPeerDto = { participant: ParticipantId, display_name: string,
  * Where the peer's paired session runs (`"<Harness>"` or `"<Harness> in <Host>"`), when
  * paired (ICR MAP-V2-001, additive).
  */
-session_runs_in?: string | null, };
+session_runs_in?: string | null, 
+/**
+ * `"host"` or `"member"` on group chats; `None` on 1:1 sessions (ICR GROUP-CHAT-001,
+ * additive).
+ */
+role?: string | null, };
 
 export type SessionWebMetaDto = { peers: Array<SessionPeerDto>, answered_count: number, needs_you_count: number, sent_count: number, received_count: number, 
 /**
  * Whether the viewer's own device hosting this session is online (ICR MAP-V3-001,
  * additive), so the map's left column can group rows per own computer with its status.
  */
-device_online: boolean, };
+device_online: boolean, 
+/**
+ * Whether this session belongs to a group chat (ICR GROUP-CHAT-001, additive).
+ */
+group: boolean, 
+/**
+ * Total connected members in this group chat including the viewer, or `0` for 1:1
+ * sessions (ICR GROUP-CHAT-001, additive).
+ */
+member_count: number, };
 
 export type InactiveSessionDto = { id: SharedSessionId, device_id: DeviceId, device_name: string, title: string, runs_in: string, 
 /**

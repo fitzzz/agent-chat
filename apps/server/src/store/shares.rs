@@ -35,6 +35,8 @@ pub struct SessionRow {
     pub action_policy: Option<String>,
     /// `owner` (shared through a link) or `grantee` (paired through a grant).
     pub role: String,
+    /// `true` when multiple guests joining this session share one group chat (ICR GROUP-CHAT-001).
+    pub group_chat: bool,
 }
 
 impl SessionRow {
@@ -147,7 +149,7 @@ impl GrantRow {
 pub async fn find_session(id: i64) -> laravel::Result<Option<SessionRow>> {
     db::query!(
         "SELECT id, public_id, device_id, title, runs_in, answering_mode, wakes_by_itself, \
-         created_at, stopped_at, action_policy, role FROM shared_sessions WHERE id = {id}"
+         created_at, stopped_at, action_policy, role, group_chat FROM shared_sessions WHERE id = {id}"
     )
     .select_one_as()
     .await
@@ -156,7 +158,8 @@ pub async fn find_session(id: i64) -> laravel::Result<Option<SessionRow>> {
 pub async fn find_session_by_public_id(public_id: &str) -> laravel::Result<Option<SessionRow>> {
     db::query!(
         "SELECT id, public_id, device_id, title, runs_in, answering_mode, wakes_by_itself, \
-         created_at, stopped_at, action_policy, role FROM shared_sessions WHERE public_id = {public_id}"
+         created_at, stopped_at, action_policy, role, group_chat FROM shared_sessions \
+         WHERE public_id = {public_id}"
     )
     .select_one_as()
     .await
@@ -166,7 +169,7 @@ pub async fn find_session_by_public_id(public_id: &str) -> laravel::Result<Optio
 pub async fn sessions_for_user(user_id: i64) -> laravel::Result<Vec<SessionRow>> {
     db::query!(
         "SELECT s.id, s.public_id, s.device_id, s.title, s.runs_in, s.answering_mode, \
-         s.wakes_by_itself, s.created_at, s.stopped_at, s.action_policy, s.role \
+         s.wakes_by_itself, s.created_at, s.stopped_at, s.action_policy, s.role, s.group_chat \
          FROM shared_sessions s \
          JOIN devices d ON d.id = s.device_id WHERE d.user_id = {user_id} ORDER BY s.created_at"
     )
@@ -178,8 +181,8 @@ pub async fn sessions_for_user(user_id: i64) -> laravel::Result<Vec<SessionRow>>
 pub async fn sessions_for_device(device_id: i64) -> laravel::Result<Vec<SessionRow>> {
     db::query!(
         "SELECT id, public_id, device_id, title, runs_in, answering_mode, wakes_by_itself, \
-         created_at, stopped_at, action_policy, role FROM shared_sessions WHERE device_id = {device_id} \
-         ORDER BY created_at"
+         created_at, stopped_at, action_policy, role, group_chat FROM shared_sessions \
+         WHERE device_id = {device_id} ORDER BY created_at"
     )
     .select_as()
     .await
@@ -198,6 +201,7 @@ pub async fn upsert_session(
     runs_in: &str,
     mode: AnsweringMode,
     wakes_by_itself: bool,
+    group_chat: bool,
 ) -> laravel::Result<SessionRow> {
     let public = public_id.to_string();
     let mode = mode_str(mode);
@@ -210,10 +214,15 @@ pub async fn upsert_session(
             ));
         }
         let id = existing.id;
+        let effective_group = if existing.stopped_at.is_none() {
+            existing.group_chat || group_chat
+        } else {
+            group_chat
+        };
         db::query!(
             "UPDATE shared_sessions SET title = {title}, runs_in = {runs_in}, \
              answering_mode = {mode}, wakes_by_itself = {wakes_by_itself}, stopped_at = NULL, \
-             role = {owner} WHERE id = {id}"
+             role = {owner}, group_chat = {effective_group} WHERE id = {id}"
         )
         .update()
         .await?;
@@ -224,8 +233,8 @@ pub async fn upsert_session(
     let now = now_ms();
     let id = db::query!(
         "INSERT INTO shared_sessions (public_id, device_id, title, runs_in, answering_mode, \
-         wakes_by_itself, created_at, role) VALUES ({public}, {device_id}, {title}, {runs_in}, \
-         {mode}, {wakes_by_itself}, {now}, {owner}) RETURNING id"
+         wakes_by_itself, created_at, role, group_chat) VALUES ({public}, {device_id}, {title}, \
+         {runs_in}, {mode}, {wakes_by_itself}, {now}, {owner}, {group_chat}) RETURNING id"
     )
     .insert_returning_id()
     .await?
@@ -277,6 +286,8 @@ pub struct StopOutcome {
     pub paired_owner_devices: Vec<i64>,
     /// Grantee devices whose orphaned grantee-only sessions were retired.
     pub retired_grantee_devices: Vec<i64>,
+    /// Other active co-member users on `group_chat = TRUE` sessions affected by this stop/leave.
+    pub group_co_members: Vec<i64>,
 }
 
 #[derive(Clone, Debug, db::FromRow)]
@@ -385,6 +396,21 @@ pub async fn stop_session(id: i64) -> laravel::Result<StopOutcome> {
         )
         .select_as::<i64>()
         .await?;
+        let group_co_members = db::query!(
+            "SELECT DISTINCT d.user_id FROM grants g_self \
+             JOIN shared_sessions gs ON gs.public_id = g_self.grantee_shared_session_id \
+             JOIN shared_sessions s ON s.id = g_self.shared_session_id \
+             JOIN devices d ON d.id = s.device_id \
+             WHERE gs.id = {id} AND g_self.revoked_at IS NULL AND s.group_chat = TRUE \
+             UNION SELECT DISTINCT g_peer.grantee_user_id FROM grants g_self \
+             JOIN shared_sessions gs ON gs.public_id = g_self.grantee_shared_session_id \
+             JOIN shared_sessions s ON s.id = g_self.shared_session_id \
+             JOIN grants g_peer ON g_peer.shared_session_id = s.id \
+             WHERE gs.id = {id} AND g_self.revoked_at IS NULL AND s.group_chat = TRUE \
+               AND g_peer.id <> g_self.id AND g_peer.revoked_at IS NULL AND g_peer.expires_at > {now}"
+        )
+        .select_as::<i64>()
+        .await?;
         db::query!(
             "UPDATE shared_sessions SET stopped_at = {now} WHERE id = {id} AND stopped_at IS NULL"
         )
@@ -416,6 +442,7 @@ pub async fn stop_session(id: i64) -> laravel::Result<StopOutcome> {
             grantees,
             paired_owner_devices,
             retired_grantee_devices,
+            group_co_members,
         })
     })
     .await
@@ -446,6 +473,21 @@ pub(crate) async fn stop_all_for_device_in_tx(
          JOIN shared_sessions s ON s.id = g.shared_session_id \
          JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
          WHERE gs.device_id = {device_id} AND g.revoked_at IS NULL"
+    )
+    .select_as::<i64>()
+    .await?;
+    let group_co_members = db::query!(
+        "SELECT DISTINCT d.user_id FROM grants g_self \
+         JOIN shared_sessions gs ON gs.public_id = g_self.grantee_shared_session_id \
+         JOIN shared_sessions s ON s.id = g_self.shared_session_id \
+         JOIN devices d ON d.id = s.device_id \
+         WHERE gs.device_id = {device_id} AND g_self.revoked_at IS NULL AND s.group_chat = TRUE \
+         UNION SELECT DISTINCT g_peer.grantee_user_id FROM grants g_self \
+         JOIN shared_sessions gs ON gs.public_id = g_self.grantee_shared_session_id \
+         JOIN shared_sessions s ON s.id = g_self.shared_session_id \
+         JOIN grants g_peer ON g_peer.shared_session_id = s.id \
+         WHERE gs.device_id = {device_id} AND g_self.revoked_at IS NULL AND s.group_chat = TRUE \
+           AND g_peer.id <> g_self.id AND g_peer.revoked_at IS NULL AND g_peer.expires_at > {now}"
     )
     .select_as::<i64>()
     .await?;
@@ -481,6 +523,7 @@ pub(crate) async fn stop_all_for_device_in_tx(
         grantees,
         paired_owner_devices,
         retired_grantee_devices,
+        group_co_members,
     })
 }
 
@@ -720,6 +763,8 @@ pub async fn consume_redemption(id: i64) -> laravel::Result<bool> {
 pub struct RevokeShareOutcome {
     pub grantees: Vec<i64>,
     pub retired_grantee_devices: Vec<i64>,
+    /// Remaining active co-member users on a `group_chat = TRUE` session whose live map should refresh.
+    pub group_co_members: Vec<i64>,
 }
 
 /// Atomically revokes a share, every grant redeemed through it, and any orphaned grantee-only
@@ -746,11 +791,21 @@ pub async fn revoke_share(id: i64) -> laravel::Result<RevokeShareOutcome> {
         )
         .update()
         .await?;
+        let group_co_members = db::query!(
+            "SELECT DISTINCT g.grantee_user_id FROM shares sh \
+             JOIN shared_sessions s ON s.id = sh.shared_session_id \
+             JOIN grants g ON g.shared_session_id = s.id \
+             WHERE sh.id = {id} AND s.group_chat = TRUE \
+               AND g.revoked_at IS NULL AND g.expires_at > {now}"
+        )
+        .select_as::<i64>()
+        .await?;
         let retired_grantee_devices =
             retire_orphaned_grantee_sessions(&paired_grantee_sessions, now).await?;
         Ok(RevokeShareOutcome {
             grantees,
             retired_grantee_devices,
+            group_co_members,
         })
     })
     .await
@@ -838,7 +893,7 @@ pub async fn find_grant(id: i64) -> laravel::Result<Option<GrantRow>> {
 }
 
 /// The active grant a participant already holds through a usable share on an active session and
-/// non-revoked owner device (idempotent redemption).
+/// non-revoked owner device (idempotent redemption for single-use shares and `GET /shares/{id}`).
 pub async fn active_grant_for_share(
     share_id: i64,
     user_id: i64,
@@ -856,7 +911,37 @@ pub async fn active_grant_for_share(
          WHERE g.share_id = {share_id} \
            AND g.grantee_user_id = {user_id} AND g.revoked_at IS NULL AND g.expires_at > {now} \
            AND s.stopped_at IS NULL AND d.revoked_at IS NULL \
-           AND (sh.id IS NULL OR sh.revoked_at IS NULL)"
+           AND (sh.id IS NULL OR sh.revoked_at IS NULL) \
+         ORDER BY g.id LIMIT 1"
+    )
+    .select_one_as()
+    .await
+}
+
+/// The active grant a specific redeeming device already holds through a multi-redemption share
+/// (`max_redemptions > 1`), so a user connecting 2 different computers to a reusable/group share
+/// gets distinct grants while remaining idempotent on the same computer (ICR GROUP-CHAT-001).
+pub async fn active_grant_for_share_device(
+    share_id: i64,
+    user_id: i64,
+    device_public_id: &str,
+) -> laravel::Result<Option<GrantRow>> {
+    let now = now_ms();
+    db::query!(
+        "SELECT g.id, g.public_id, g.shared_session_id, g.share_id, g.grantee_user_id, \
+         g.intents_json, g.expires_at, g.created_at, g.revoked_at, g.muted, \
+         g.grantee_shared_session_id, g.grantee_device_id, s.device_id AS owner_device_id, \
+         d.user_id AS owner_user_id, d.revoked_at AS owner_device_revoked_at, \
+         s.stopped_at AS session_stopped_at FROM grants g \
+         JOIN shared_sessions s ON s.id = g.shared_session_id \
+         JOIN devices d ON d.id = s.device_id \
+         LEFT JOIN shares sh ON sh.id = g.share_id \
+         WHERE g.share_id = {share_id} \
+           AND g.grantee_user_id = {user_id} AND g.grantee_device_id = {device_public_id} \
+           AND g.revoked_at IS NULL AND g.expires_at > {now} \
+           AND s.stopped_at IS NULL AND d.revoked_at IS NULL \
+           AND (sh.id IS NULL OR sh.revoked_at IS NULL) \
+         ORDER BY g.id LIMIT 1"
     )
     .select_one_as()
     .await
@@ -949,6 +1034,8 @@ pub struct SessionPeerRow {
     pub session_title: Option<String>,
     /// Where the peer's paired session runs (`runs_in`), when paired.
     pub session_runs_in: Option<String>,
+    /// `"host"` or `"member"` on group chats; `None` on 1:1 sessions (ICR GROUP-CHAT-001).
+    pub role: Option<String>,
 }
 
 impl SessionPeerRow {
@@ -965,12 +1052,18 @@ impl SessionPeerRow {
     }
 }
 
-/// Peers on both ends of every active tunnel touching `sessions`, in two queries (zero N+1):
+/// Peers on all ends of every active tunnel touching `sessions`, in three batched queries (zero
+/// N+1):
 ///
 /// - **Owner side:** grantees of active grants on the session, with the grantee's connected
-///   device and paired session title and `runs_in` when the grantee registered `S_B`.
+///   device and paired session title and `runs_in` when the grantee registered `S_B` (`role =
+///   "member"` when `s.group_chat = TRUE`, else `None`).
 /// - **Grantee side:** the owner (and owner device) of every active grant paired to the session
-///   through `grants.grantee_shared_session_id`, with the owner session title and `runs_in`.
+///   through `grants.grantee_shared_session_id`, with the owner session title and `runs_in`
+///   (`role = "host"` when `s.group_chat = TRUE`, else `None`).
+/// - **Group co-member side:** other active grantees on the same owner session, returned ONLY
+///   when `s.group_chat = TRUE` (`role = "member"`). Pre-update `group_chat = FALSE` sessions
+///   never expose co-grantees.
 pub async fn session_peers(
     sessions: &[SessionRow],
 ) -> laravel::Result<HashMap<i64, Vec<SessionPeerRow>>> {
@@ -987,8 +1080,10 @@ pub async fn session_peers(
          EXISTS(SELECT 1 FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL \
                 AND d.last_seen_at >= {cutoff}) AS any_online, \
          gs.public_id AS peer_session_public_id, gs.title AS session_title, \
-         gs.runs_in AS session_runs_in \
-         FROM grants g JOIN users u ON u.id = g.grantee_user_id \
+         gs.runs_in AS session_runs_in, \
+         CASE WHEN s.group_chat = TRUE THEN 'member' ELSE NULL END AS role \
+         FROM grants g JOIN shared_sessions s ON s.id = g.shared_session_id \
+         JOIN users u ON u.id = g.grantee_user_id \
          LEFT JOIN devices gd ON gd.public_id = g.grantee_device_id \
          LEFT JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
            AND gs.stopped_at IS NULL \
@@ -1006,7 +1101,8 @@ pub async fn session_peers(
          EXISTS(SELECT 1 FROM devices d WHERE d.user_id = ou.id AND d.revoked_at IS NULL \
                 AND d.last_seen_at >= {cutoff}) AS any_online, \
          s.public_id AS peer_session_public_id, s.title AS session_title, \
-         s.runs_in AS session_runs_in \
+         s.runs_in AS session_runs_in, \
+         CASE WHEN s.group_chat = TRUE THEN 'host' ELSE NULL END AS role \
          FROM grants g JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
          JOIN shared_sessions s ON s.id = g.shared_session_id \
          JOIN devices od ON od.id = s.device_id JOIN users ou ON ou.id = od.user_id \
@@ -1016,8 +1112,37 @@ pub async fn session_peers(
     )
     .select_as::<SessionPeerRow>()
     .await?;
+    let co_member_side = db::query!(
+        "SELECT gs.id AS shared_session_id, u.id AS user_id, u.public_id AS user_public_id, \
+         u.handle, u.name AS display_name, pd.public_id AS device_public_id, \
+         pd.name AS device_name, pd.last_seen_at AS device_last_seen_at, \
+         pd.revoked_at AS device_revoked_at, \
+         EXISTS(SELECT 1 FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL \
+                AND d.last_seen_at >= {cutoff}) AS any_online, \
+         ps.public_id AS peer_session_public_id, ps.title AS session_title, \
+         ps.runs_in AS session_runs_in, 'member' AS role \
+         FROM grants g_self \
+         JOIN shared_sessions gs ON gs.public_id = g_self.grantee_shared_session_id \
+         JOIN shared_sessions s ON s.id = g_self.shared_session_id \
+         JOIN grants g_peer ON g_peer.shared_session_id = s.id \
+         JOIN users u ON u.id = g_peer.grantee_user_id \
+         LEFT JOIN devices pd ON pd.public_id = g_peer.grantee_device_id \
+         LEFT JOIN shared_sessions ps ON ps.public_id = g_peer.grantee_shared_session_id \
+           AND ps.stopped_at IS NULL \
+         WHERE gs.id IN ({...session_ids}) AND s.group_chat = TRUE AND s.stopped_at IS NULL \
+           AND g_self.revoked_at IS NULL AND g_self.expires_at > {now} \
+           AND g_peer.id <> g_self.id AND g_peer.revoked_at IS NULL AND g_peer.expires_at > {now} \
+           AND COALESCE(g_peer.grantee_shared_session_id, '') <> gs.public_id \
+         ORDER BY u.name, u.handle, g_peer.id"
+    )
+    .select_as::<SessionPeerRow>()
+    .await?;
     let mut out: HashMap<i64, Vec<SessionPeerRow>> = HashMap::new();
-    for row in owner_side.into_iter().chain(grantee_side) {
+    for row in owner_side
+        .into_iter()
+        .chain(grantee_side)
+        .chain(co_member_side)
+    {
         let list = out.entry(row.shared_session_id).or_default();
         let duplicate = list.iter().any(|seen| {
             seen.user_id == row.user_id
@@ -1031,9 +1156,10 @@ pub async fn session_peers(
     Ok(out)
 }
 
-/// Historical peers on both ends of stopped/closed `sessions`, in two batched queries (zero N+1).
+/// Historical peers on all ends of stopped/closed `sessions`, in three batched queries (zero N+1).
 /// Unlike [`session_peers`], includes revoked/expired grants and stopped remote sessions so the
-/// collapsed **Inactive** section still shows who each closed session was connected to.
+/// collapsed **Inactive** section still shows who each closed session was connected to (including
+/// co-members of closed `group_chat = TRUE` sessions only).
 pub async fn inactive_session_peers(
     sessions: &[SessionRow],
 ) -> laravel::Result<HashMap<i64, Vec<SessionPeerRow>>> {
@@ -1050,8 +1176,10 @@ pub async fn inactive_session_peers(
          EXISTS(SELECT 1 FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL \
                 AND d.last_seen_at >= {cutoff}) AS any_online, \
          gs.public_id AS peer_session_public_id, gs.title AS session_title, \
-         gs.runs_in AS session_runs_in \
-         FROM grants g JOIN users u ON u.id = g.grantee_user_id \
+         gs.runs_in AS session_runs_in, \
+         CASE WHEN s.group_chat = TRUE THEN 'member' ELSE NULL END AS role \
+         FROM grants g JOIN shared_sessions s ON s.id = g.shared_session_id \
+         JOIN users u ON u.id = g.grantee_user_id \
          LEFT JOIN devices gd ON gd.public_id = g.grantee_device_id \
          LEFT JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
          WHERE g.shared_session_id IN ({...session_ids}) \
@@ -1067,7 +1195,8 @@ pub async fn inactive_session_peers(
          EXISTS(SELECT 1 FROM devices d WHERE d.user_id = ou.id AND d.revoked_at IS NULL \
                 AND d.last_seen_at >= {cutoff}) AS any_online, \
          s.public_id AS peer_session_public_id, s.title AS session_title, \
-         s.runs_in AS session_runs_in \
+         s.runs_in AS session_runs_in, \
+         CASE WHEN s.group_chat = TRUE THEN 'host' ELSE NULL END AS role \
          FROM grants g JOIN shared_sessions gs ON gs.public_id = g.grantee_shared_session_id \
          JOIN shared_sessions s ON s.id = g.shared_session_id \
          JOIN devices od ON od.id = s.device_id JOIN users ou ON ou.id = od.user_id \
@@ -1076,8 +1205,35 @@ pub async fn inactive_session_peers(
     )
     .select_as::<SessionPeerRow>()
     .await?;
+    let co_member_side = db::query!(
+        "SELECT gs.id AS shared_session_id, u.id AS user_id, u.public_id AS user_public_id, \
+         u.handle, u.name AS display_name, pd.public_id AS device_public_id, \
+         pd.name AS device_name, pd.last_seen_at AS device_last_seen_at, \
+         pd.revoked_at AS device_revoked_at, \
+         EXISTS(SELECT 1 FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL \
+                AND d.last_seen_at >= {cutoff}) AS any_online, \
+         ps.public_id AS peer_session_public_id, ps.title AS session_title, \
+         ps.runs_in AS session_runs_in, 'member' AS role \
+         FROM grants g_self \
+         JOIN shared_sessions gs ON gs.public_id = g_self.grantee_shared_session_id \
+         JOIN shared_sessions s ON s.id = g_self.shared_session_id \
+         JOIN grants g_peer ON g_peer.shared_session_id = s.id \
+         JOIN users u ON u.id = g_peer.grantee_user_id \
+         LEFT JOIN devices pd ON pd.public_id = g_peer.grantee_device_id \
+         LEFT JOIN shared_sessions ps ON ps.public_id = g_peer.grantee_shared_session_id \
+         WHERE gs.id IN ({...session_ids}) AND s.group_chat = TRUE \
+           AND g_peer.id <> g_self.id \
+           AND COALESCE(g_peer.grantee_shared_session_id, '') <> gs.public_id \
+         ORDER BY u.name, u.handle, g_peer.id"
+    )
+    .select_as::<SessionPeerRow>()
+    .await?;
     let mut out: HashMap<i64, Vec<SessionPeerRow>> = HashMap::new();
-    for row in owner_side.into_iter().chain(grantee_side) {
+    for row in owner_side
+        .into_iter()
+        .chain(grantee_side)
+        .chain(co_member_side)
+    {
         let list = out.entry(row.shared_session_id).or_default();
         let duplicate = list.iter().any(|seen| {
             seen.user_id == row.user_id
@@ -1089,6 +1245,79 @@ pub async fn inactive_session_peers(
         }
     }
     Ok(out)
+}
+
+/// Active co-member user IDs (owner plus all active grantees) on `owner_session_id` when
+/// `group_chat = TRUE`; returns empty for non-group sessions.
+pub async fn group_co_member_user_ids(owner_session_id: i64) -> laravel::Result<Vec<i64>> {
+    let now = now_ms();
+    db::query!(
+        "SELECT DISTINCT d.user_id FROM shared_sessions s \
+         JOIN devices d ON d.id = s.device_id \
+         WHERE s.id = {owner_session_id} AND s.group_chat = TRUE AND s.stopped_at IS NULL \
+           AND d.revoked_at IS NULL \
+         UNION SELECT DISTINCT g.grantee_user_id FROM grants g \
+         JOIN shared_sessions s ON s.id = g.shared_session_id \
+         JOIN devices d ON d.id = s.device_id \
+         WHERE s.id = {owner_session_id} AND s.group_chat = TRUE AND s.stopped_at IS NULL \
+           AND d.revoked_at IS NULL AND g.revoked_at IS NULL AND g.expires_at > {now}"
+    )
+    .select_as::<i64>()
+    .await
+}
+
+/// Outcome of a host removing one member from a `group_chat = TRUE` session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoveMemberOutcome {
+    pub revoked: bool,
+    pub retired_grantee_devices: Vec<i64>,
+    pub remaining_co_members: Vec<i64>,
+}
+
+/// Host-only tightening (Law L8): revokes all active grants held by `participant_user_id` on
+/// `owner_session_id`, retires orphaned grantee-only sessions, and returns remaining co-members
+/// for live refresh.
+pub async fn revoke_group_member(
+    owner_session_id: i64,
+    participant_user_id: i64,
+) -> laravel::Result<RemoveMemberOutcome> {
+    let now = now_ms();
+    db::transaction(async |_tx| {
+        super::settings::lock_session(owner_session_id).await?;
+        let paired_grantee_sessions = db::query!(
+            "SELECT DISTINCT grantee_shared_session_id FROM grants \
+             WHERE shared_session_id = {owner_session_id} \
+               AND grantee_user_id = {participant_user_id} \
+               AND revoked_at IS NULL AND grantee_shared_session_id IS NOT NULL"
+        )
+        .select_as::<String>()
+        .await?;
+        let changed = db::query!(
+            "UPDATE grants SET revoked_at = {now} \
+             WHERE shared_session_id = {owner_session_id} \
+               AND grantee_user_id = {participant_user_id} AND revoked_at IS NULL"
+        )
+        .update()
+        .await?;
+        if changed == 0 {
+            return Ok(RemoveMemberOutcome::default());
+        }
+        let retired_grantee_devices =
+            retire_orphaned_grantee_sessions(&paired_grantee_sessions, now).await?;
+        let remaining_co_members = db::query!(
+            "SELECT DISTINCT grantee_user_id FROM grants \
+             WHERE shared_session_id = {owner_session_id} \
+               AND revoked_at IS NULL AND expires_at > {now}"
+        )
+        .select_as::<i64>()
+        .await?;
+        Ok(RemoveMemberOutcome {
+            revoked: true,
+            retired_grantee_devices,
+            remaining_co_members,
+        })
+    })
+    .await
 }
 
 /// Whether `user_id` holds (or held) a grant for `session_id`.
@@ -1104,7 +1333,8 @@ pub async fn user_has_grant_for_session(session_id: i64, user_id: i64) -> larave
 }
 
 /// Participants related to `user_id` through any active grant on an active (non-stopped) session
-/// hosted by an active (non-revoked) device, in either direction.
+/// hosted by an active (non-revoked) device, in either direction, plus co-members of active
+/// `group_chat = TRUE` sessions (never strangers, never pre-update `group_chat = FALSE` pairs).
 pub async fn related_user_ids(user_id: i64) -> laravel::Result<Vec<i64>> {
     let now = now_ms();
     db::query!(
@@ -1115,22 +1345,34 @@ pub async fn related_user_ids(user_id: i64) -> laravel::Result<Vec<i64>> {
          UNION SELECT DISTINCT g.grantee_user_id FROM grants g \
          JOIN shared_sessions s ON s.id = g.shared_session_id JOIN devices d ON d.id = s.device_id \
          WHERE d.user_id = {user_id} AND g.revoked_at IS NULL AND g.expires_at > {now} \
-         AND s.stopped_at IS NULL AND d.revoked_at IS NULL"
+         AND s.stopped_at IS NULL AND d.revoked_at IS NULL \
+         UNION SELECT DISTINCT g2.grantee_user_id FROM grants g1 \
+         JOIN shared_sessions s ON s.id = g1.shared_session_id \
+         JOIN devices d ON d.id = s.device_id \
+         JOIN grants g2 ON g2.shared_session_id = s.id \
+         WHERE g1.grantee_user_id = {user_id} AND g1.revoked_at IS NULL AND g1.expires_at > {now} \
+         AND g2.revoked_at IS NULL AND g2.expires_at > {now} AND g2.grantee_user_id <> {user_id} \
+         AND s.group_chat = TRUE AND s.stopped_at IS NULL AND d.revoked_at IS NULL"
     )
     .select_as::<i64>()
     .await
 }
 
-/// Participants with whom `user_id` has ever shared a grant (active or historical), used solely to
-/// resolve peer display names on the viewer's own historical activity log without allowing
-/// fabricated references to unrelated accounts.
+/// Participants with whom `user_id` has ever shared a grant (active or historical), or co-members
+/// on a `group_chat = TRUE` session, used solely to resolve peer display names on the viewer's own
+/// historical activity log without allowing fabricated references to unrelated accounts.
 pub async fn historical_grant_peer_ids(user_id: i64) -> laravel::Result<Vec<i64>> {
     db::query!(
         "SELECT DISTINCT d.user_id FROM grants g JOIN shared_sessions s ON s.id = g.shared_session_id \
          JOIN devices d ON d.id = s.device_id WHERE g.grantee_user_id = {user_id} \
          UNION SELECT DISTINCT g.grantee_user_id FROM grants g \
          JOIN shared_sessions s ON s.id = g.shared_session_id JOIN devices d ON d.id = s.device_id \
-         WHERE d.user_id = {user_id}"
+         WHERE d.user_id = {user_id} \
+         UNION SELECT DISTINCT g2.grantee_user_id FROM grants g1 \
+         JOIN shared_sessions s ON s.id = g1.shared_session_id \
+         JOIN grants g2 ON g2.shared_session_id = s.id \
+         WHERE g1.grantee_user_id = {user_id} AND g2.grantee_user_id <> {user_id} \
+         AND s.group_chat = TRUE"
     )
     .select_as::<i64>()
     .await

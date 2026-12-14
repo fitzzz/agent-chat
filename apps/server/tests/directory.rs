@@ -408,3 +408,155 @@ async fn unicode_search_and_presence_expiry_and_batched_queries(app: Application
         "devices query count grew with participants: {devices_small} -> {devices_large}"
     );
 }
+
+#[laravel::test]
+async fn group_chat_co_members_see_each_other_only_when_group_chat_is_true(app: Application) {
+    let fitz_user = user("fitz").await;
+    let kris_user = user("kris").await;
+    let lum_user = user("lum").await;
+    let dave_user = user("dave").await;
+    let fitz = enroll(&app, &fitz_user, "fitz-box", 50).await;
+    let kris = enroll(&app, &kris_user, "kris-box", 51).await;
+    let lum = enroll(&app, &lum_user, "lum-box", 52).await;
+    let dave = enroll(&app, &dave_user, "dave-box", 53).await;
+
+    for (dev, ip) in [
+        (&fitz, "192.168.10.1:7777"),
+        (&kris, "192.168.10.2:7777"),
+        (&lum, "192.168.10.3:7777"),
+        (&dave, "192.168.10.4:7777"),
+    ] {
+        app.put("/api/v1/presence")
+            .token(&dev.token)
+            .json(json!({
+                "transport_key": agentchat_protocol::B64(vec![0x22; 32]),
+                "direct_candidates": [ip],
+            }))
+            .await
+            .assert_no_content();
+    }
+
+    // 1. Pre-update multi-guest share (`group: false`): Kris and Lum MUST NOT see each other.
+    let non_group = support::create_share(
+        &app,
+        &fitz,
+        support::ShareOptions {
+            max_redemptions: 10,
+            ..support::ShareOptions::default()
+        },
+        54,
+    )
+    .await;
+    let _g_kris_ng = support::redeem(&app, &kris, &non_group).await;
+    let _g_lum_ng = support::redeem(&app, &lum, &non_group).await;
+
+    app.get("/api/v1/directory?q=lum")
+        .token(&kris.token)
+        .await
+        .assert_ok()
+        .assert_json_count(0);
+    app.get(format!("/api/v1/users/{}/devices", lum_user.public_id))
+        .token(&kris.token)
+        .await
+        .assert_not_found();
+    app.get(format!(
+        "/api/v1/presence?participant={}",
+        lum_user.public_id
+    ))
+    .token(&kris.token)
+    .await
+    .assert_ok()
+    .assert_json_count(0);
+
+    // 2. Group share (`group: true`): Kris and Lum see each other while stranger Dave stays hidden.
+    let (mut body, mut group_share) = support::share_request(
+        &fitz,
+        &support::ShareOptions {
+            max_redemptions: 10,
+            ..support::ShareOptions::default()
+        },
+        55,
+    );
+    body["group"] = json!(true);
+    let created = app
+        .post("/api/v1/shares")
+        .token(&fitz.token)
+        .json(body)
+        .await;
+    created.assert_created();
+    group_share.record = created.json();
+    let _g_kris_grp = support::redeem(&app, &kris, &group_share).await;
+    let _g_lum_grp = support::redeem(&app, &lum, &group_share).await;
+
+    // Kris sees Fitz + Lum in directory, devices, and presence; Dave stays invisible.
+    app.get("/api/v1/directory?q=lum")
+        .token(&kris.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1)
+        .assert_json_path("0.handle", "lum");
+    app.get("/api/v1/directory?q=dave")
+        .token(&kris.token)
+        .await
+        .assert_ok()
+        .assert_json_count(0);
+    app.get(format!("/api/v1/users/{}/devices", lum_user.public_id))
+        .token(&kris.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1);
+    app.get(format!("/api/v1/users/{}/devices", dave_user.public_id))
+        .token(&kris.token)
+        .await
+        .assert_not_found();
+    app.get(format!(
+        "/api/v1/presence?participant={}",
+        lum_user.public_id
+    ))
+    .token(&kris.token)
+    .await
+    .assert_ok()
+    .assert_json_count(1)
+    .assert_json_path("0.device", lum.id.as_str());
+    app.get(format!(
+        "/api/v1/presence?participant={}",
+        dave_user.public_id
+    ))
+    .token(&kris.token)
+    .await
+    .assert_ok()
+    .assert_json_count(0);
+
+    // Symmetry: Lum sees Kris; Dave sees nobody else.
+    app.get("/api/v1/directory?q=kris")
+        .token(&lum.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1)
+        .assert_json_path("0.handle", "kris");
+    app.get("/api/v1/directory")
+        .token(&dave.token)
+        .await
+        .assert_ok()
+        .assert_json_count(1)
+        .assert_json_path("0.handle", "dave");
+
+    // 3. Stopping the group session immediately revokes co-member visibility.
+    app.delete(format!("/api/v1/sessions/{}", group_share.session))
+        .token(&fitz.token)
+        .await
+        .assert_no_content();
+    app.get("/api/v1/directory?q=lum")
+        .token(&kris.token)
+        .await
+        .assert_ok()
+        .assert_json_count(0);
+    app.get(format!(
+        "/api/v1/presence?participant={}",
+        lum_user.public_id
+    ))
+    .token(&kris.token)
+    .await
+    .assert_ok()
+    .assert_json_count(0);
+}

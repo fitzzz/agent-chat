@@ -122,6 +122,7 @@ pub async fn create(
     let shared_session = body.shared_session;
     let answering_mode = body.answering_mode;
     let wakes_by_itself = body.public_meta.wakes_by_itself;
+    let group_chat = body.group;
     let sealed_descriptor = body.sealed_descriptor;
 
     let tx_result = laravel::db::transaction(async |_tx| {
@@ -138,6 +139,7 @@ pub async fn create(
             &runs_in,
             answering_mode,
             wakes_by_itself,
+            group_chat,
         )
         .await?;
         shares::insert_share(NewShare {
@@ -215,7 +217,7 @@ pub async fn redeem(
     let share_id = share.id;
     let grantee_pk = me.user_pk();
     let device_public = me.device_id()?.to_string();
-    let (grant_id, created) = laravel::db::transaction(async |_tx| {
+    let (grant_id, created, is_group_chat) = laravel::db::transaction(async |_tx| {
         // Acquire the share row lock FIRST so concurrent redemptions by the same participant
         // serialize cleanly before inspecting active grants or consuming a slot.
         shares::lock_share(share_id).await?;
@@ -237,11 +239,17 @@ pub async fn redeem(
                 "this share was revoked or has expired",
             ));
         }
-        if let Some(existing) = shares::active_grant_for_share(share_id, grantee_pk).await? {
+        if locked_share.max_redemptions > 1 {
+            if let Some(existing) =
+                shares::active_grant_for_share_device(share_id, grantee_pk, &device_public).await?
+            {
+                return Ok((existing.grant_id()?, false, session.group_chat));
+            }
+        } else if let Some(existing) = shares::active_grant_for_share(share_id, grantee_pk).await? {
             let same_device = existing.grantee_device_id.is_none()
                 || existing.grantee_device_id.as_deref() == Some(device_public.as_str());
-            if same_device || locked_share.max_redemptions > 1 {
-                return Ok((existing.grant_id()?, false));
+            if same_device {
+                return Ok((existing.grant_id()?, false, session.group_chat));
             }
             return Err(laravel::abort_with(
                 410,
@@ -269,11 +277,16 @@ pub async fn redeem(
             Some(&device_public),
         )
         .await?;
-        Ok((grant_id, true))
+        Ok((grant_id, true, session.group_chat))
     })
     .await?;
     if created {
         notify_device(&hub, share.owner_device_id, "grants").await;
+        if is_group_chat {
+            for uid in shares::group_co_member_user_ids(share.shared_session_id).await? {
+                notify_user(&hub, uid, "sessions").await?;
+            }
+        }
     }
     let share = shares::find_share_by_public_id(&id)
         .await?
@@ -301,11 +314,17 @@ pub async fn revoke(
         notify_user(&hub, *grantee, "grants").await?;
         notify_user(&hub, *grantee, "sessions").await?;
     }
+    for co_member in &outcome.group_co_members {
+        if !outcome.grantees.contains(co_member) {
+            notify_user(&hub, *co_member, "sessions").await?;
+        }
+    }
     for retired in &outcome.retired_grantee_devices {
         notify_device(&hub, *retired, "sessions").await;
         notify_device(&hub, *retired, "setting_requests").await;
     }
     notify_device(&hub, share.owner_device_id, "grants").await;
+    notify_device(&hub, share.owner_device_id, "sessions").await;
     Ok(NoContent)
 }
 
@@ -346,6 +365,11 @@ pub async fn connect(
     .await?;
     notify_device(&hub, grant.owner_device_id, "sessions").await;
     notify_user(&hub, me.user_pk(), "sessions").await?;
+    for co_member in shares::group_co_member_user_ids(grant.shared_session_id).await? {
+        if co_member != me.user_pk() && co_member != grant.owner_user_id {
+            notify_user(&hub, co_member, "sessions").await?;
+        }
+    }
     for retired in outcome.retired_devices {
         notify_device(&hub, retired, "sessions").await;
         notify_device(&hub, retired, "setting_requests").await;

@@ -182,6 +182,27 @@ export function agentPrompt(product, scheme, server, shareId, secret) {
 }
 
 /**
+ * Builds the unlocked landing headline and calm sub-note from the decrypted descriptor.
+ * When `descriptor.group === true`, renders the group-chat invite copy locally in the browser
+ * while the server remains 100% blind to descriptor contents (ICR GROUP-CHAT-001).
+ * @param {string} ownerDisplay
+ * @param {ShareDescriptor & { group?: boolean }} descriptor
+ * @returns {{ headline: string, subtitle: string }}
+ */
+export function formatInviteHeader(ownerDisplay, descriptor) {
+  if (descriptor.group === true) {
+    return {
+      headline: `${ownerDisplay} invited you to a group chat: ${descriptor.session_label}`,
+      subtitle: 'Others who open this link join the same chat.',
+    };
+  }
+  return {
+    headline: descriptor.session_label,
+    subtitle: `${ownerDisplay} shared this session with you.`,
+  };
+}
+
+/**
  * A plain-language label for an answering mode.
  * @param {AnsweringMode} mode
  * @returns {string}
@@ -308,8 +329,9 @@ async function main() {
   }
 
   byId('status').hidden = true;
-  byId('session-label').textContent = descriptor.session_label;
-  byId('title').textContent = `${props.owner_display} shared this session with you.`;
+  const { headline, subtitle } = formatInviteHeader(props.owner_display, descriptor);
+  byId('session-label').textContent = headline;
+  byId('title').textContent = subtitle;
   byId('harness').textContent = descriptor.harness;
   byId('answering').textContent = describeMode(descriptor.answering_hint);
   byId('details').hidden = false;

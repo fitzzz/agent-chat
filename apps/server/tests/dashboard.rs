@@ -970,3 +970,215 @@ async fn flash_status_password_bounds_composite_connectors_and_linking_correlati
         .assert_inertia()
         .equals("linking_device_id", minted_id.as_str());
 }
+
+#[laravel::test]
+async fn group_chat_dashboard_props_are_symmetric_isolated_from_non_group_and_zero_n_plus_1(
+    app: Application,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fitz_user = user("fitz").await;
+    let kris_user = user("kris").await;
+    let lum_user = user("lum").await;
+    let fitz = enroll(&app, &fitz_user, "fitz-threadripper", 80).await;
+    let kris = enroll(&app, &kris_user, "kris-laptop", 81).await;
+    let lum = enroll(&app, &lum_user, "lum-laptop", 82).await;
+
+    // Helper to create a group-capable share (`group: true`).
+    let create_group_share = |seed: u8, title: &str| {
+        let (mut body, share) = support::share_request(
+            &fitz,
+            &ShareOptions {
+                max_redemptions: 100,
+                ..ShareOptions::default()
+            },
+            seed,
+        );
+        body["group"] = json!(true);
+        body["title"] = json!(title);
+        (body, share)
+    };
+
+    // 1. Group chat: Fitz, Kris, and Lum all join and connect their sessions.
+    let (body, mut grp_share) = create_group_share(83, "Business Automation Plan");
+    let res = app
+        .post("/api/v1/shares")
+        .token(&fitz.token)
+        .json(body)
+        .await;
+    res.assert_created();
+    grp_share.record = res.json();
+    let g_kris = support::redeem(&app, &kris, &grp_share).await;
+    let g_lum = support::redeem(&app, &lum, &grp_share).await;
+    let s_kris = connect_paired(
+        &app,
+        &kris,
+        &g_kris,
+        84,
+        "Kris Automation",
+        "Codex in Herdr",
+    )
+    .await;
+    let s_lum = connect_paired(
+        &app,
+        &lum,
+        &g_lum,
+        85,
+        "Lum Automation",
+        "Antigravity in Paseo",
+    )
+    .await;
+
+    // 2. Legacy multi-guest share (`group: false`): Kris and Lum MUST stay isolated on the map!
+    let ng_share = create_share(
+        &app,
+        &fitz,
+        ShareOptions {
+            max_redemptions: 10,
+            ..ShareOptions::default()
+        },
+        86,
+    )
+    .await;
+    let ng_kris = support::redeem(&app, &kris, &ng_share).await;
+    let ng_lum = support::redeem(&app, &lum, &ng_share).await;
+    let s_kris_ng = connect_paired(&app, &kris, &ng_kris, 87, "Kris 1:1", "Claude Code").await;
+    let _s_lum_ng = connect_paired(&app, &lum, &ng_lum, 88, "Lum 1:1", "Codex").await;
+
+    // Fitz (host) sees group=true, member_count=3, Kris+Lum with role="member";
+    // non-group session has group=false, member_count=0, and NO role.
+    let fitz_grp_meta = format!("session_meta.{}", grp_share.session);
+    let fitz_ng_meta = format!("session_meta.{}", ng_share.session);
+    app.get("/")
+        .acting_as(&fitz_user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Dashboard")
+        .equals(format!("{fitz_grp_meta}.group").as_str(), true)
+        .equals(format!("{fitz_grp_meta}.member_count").as_str(), 3)
+        .has_count(format!("{fitz_grp_meta}.peers").as_str(), 2)
+        .equals(
+            format!("{fitz_grp_meta}.peers.0.display_name").as_str(),
+            "Kris",
+        )
+        .equals(format!("{fitz_grp_meta}.peers.0.role").as_str(), "member")
+        .equals(
+            format!("{fitz_grp_meta}.peers.1.display_name").as_str(),
+            "Lum",
+        )
+        .equals(format!("{fitz_grp_meta}.peers.1.role").as_str(), "member")
+        .equals(format!("{fitz_ng_meta}.group").as_str(), false)
+        .equals(format!("{fitz_ng_meta}.member_count").as_str(), 0)
+        .missing(format!("{fitz_ng_meta}.peers.0.role").as_str());
+
+    // Kris (guest) sees Fitz (role="host") FIRST and Lum (role="member") SECOND on the group;
+    // on the non-group session Kris sees ONLY Fitz with NO role and ZERO Lum visibility!
+    let kris_grp_meta = format!("session_meta.{s_kris}");
+    let kris_ng_meta = format!("session_meta.{s_kris_ng}");
+    app.get("/")
+        .acting_as(&kris_user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Dashboard")
+        .equals(format!("{kris_grp_meta}.group").as_str(), true)
+        .equals(format!("{kris_grp_meta}.member_count").as_str(), 3)
+        .has_count(format!("{kris_grp_meta}.peers").as_str(), 2)
+        .equals(
+            format!("{kris_grp_meta}.peers.0.display_name").as_str(),
+            "Fitz",
+        )
+        .equals(format!("{kris_grp_meta}.peers.0.role").as_str(), "host")
+        .equals(
+            format!("{kris_grp_meta}.peers.1.display_name").as_str(),
+            "Lum",
+        )
+        .equals(format!("{kris_grp_meta}.peers.1.role").as_str(), "member")
+        .equals(
+            format!("{kris_grp_meta}.peers.1.session_runs_in").as_str(),
+            "Antigravity in Paseo",
+        )
+        .equals(format!("{kris_ng_meta}.group").as_str(), false)
+        .equals(format!("{kris_ng_meta}.member_count").as_str(), 0)
+        .has_count(format!("{kris_ng_meta}.peers").as_str(), 1)
+        .equals(
+            format!("{kris_ng_meta}.peers.0.display_name").as_str(),
+            "Fitz",
+        )
+        .missing(format!("{kris_ng_meta}.peers.0.role").as_str());
+
+    // Lum (guest) sees Fitz (role="host") and Kris (role="member") symmetrically.
+    let lum_grp_meta = format!("session_meta.{s_lum}");
+    app.get("/")
+        .acting_as(&lum_user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Dashboard")
+        .equals(format!("{lum_grp_meta}.group").as_str(), true)
+        .equals(format!("{lum_grp_meta}.member_count").as_str(), 3)
+        .has_count(format!("{lum_grp_meta}.peers").as_str(), 2)
+        .equals(
+            format!("{lum_grp_meta}.peers.0.display_name").as_str(),
+            "Fitz",
+        )
+        .equals(format!("{lum_grp_meta}.peers.0.role").as_str(), "host")
+        .equals(
+            format!("{lum_grp_meta}.peers.1.display_name").as_str(),
+            "Kris",
+        )
+        .equals(format!("{lum_grp_meta}.peers.1.role").as_str(), "member");
+
+    // 3. Query count stays constant (zero N+1) as more group chats are added.
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&count);
+    laravel::db::default_connection().unwrap().listen(move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+    count.store(0, Ordering::Relaxed);
+    app.get("/").acting_as(&kris_user).await.assert_ok();
+    let queries_before = count.load(Ordering::Relaxed);
+
+    for i in 0u8..4 {
+        let (body, mut s) = create_group_share(100 + i * 3, &format!("Group {i}"));
+        let r = app
+            .post("/api/v1/shares")
+            .token(&fitz.token)
+            .json(body)
+            .await;
+        r.assert_created();
+        s.record = r.json();
+        let gk = support::redeem(&app, &kris, &s).await;
+        let gl = support::redeem(&app, &lum, &s).await;
+        connect_paired(&app, &kris, &gk, 101 + i * 3, "Kris G", "Codex").await;
+        connect_paired(&app, &lum, &gl, 102 + i * 3, "Lum G", "Claude Code").await;
+    }
+
+    count.store(0, Ordering::Relaxed);
+    app.get("/").acting_as(&kris_user).await.assert_ok();
+    let queries_after = count.load(Ordering::Relaxed);
+    assert_eq!(
+        queries_after, queries_before,
+        "group chat dashboard loading must stay constant query count (zero N+1)"
+    );
+
+    // 4. After closing the group chat, inactive_sessions still lists historical co-members.
+    app.delete(format!("/api/v1/sessions/{}", grp_share.session))
+        .token(&fitz.token)
+        .await
+        .assert_no_content();
+    app.get("/sessions")
+        .acting_as(&kris_user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .has_count("inactive_sessions", 1)
+        .equals("inactive_sessions.0.id", s_kris.as_str())
+        .has_count("inactive_sessions.0.peers", 2)
+        .equals("inactive_sessions.0.peers.0.display_name", "Fitz")
+        .equals("inactive_sessions.0.peers.0.role", "host")
+        .equals("inactive_sessions.0.peers.1.display_name", "Lum")
+        .equals("inactive_sessions.0.peers.1.role", "member");
+}
