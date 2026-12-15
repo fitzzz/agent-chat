@@ -877,6 +877,8 @@ impl Engine {
                 title,
                 members,
                 epoch,
+                latest_history_seq,
+                caps,
             } if sender_pinned => {
                 match self
                     .handle_room_state(crate::room::roster::InboundRoomState {
@@ -885,6 +887,8 @@ impl Engine {
                         session: &session,
                         rev,
                         epoch,
+                        latest_history_seq,
+                        caps: &caps,
                         title: &title,
                         members,
                     })
@@ -898,6 +902,52 @@ impl Engine {
                     Err(e) => {
                         tracing::warn!(target: "agentchat::room", %e, "room state rejected");
                         InboundOutcome::Dropped("room state rejected")
+                    }
+                }
+            }
+            Control::RoomHistoryRequest {
+                grant,
+                session,
+                after_seq,
+                limit,
+            } if sender_pinned => {
+                match self
+                    .handle_room_history_request(header, &grant, &session, after_seq, limit)
+                    .await
+                {
+                    Ok(()) => InboundOutcome::Processed,
+                    Err(
+                        crate::engine::EngineError::Internal(_)
+                        | crate::engine::EngineError::Unavailable(_),
+                    ) => InboundOutcome::Retry,
+                    Err(e) => {
+                        tracing::warn!(target: "agentchat::room", %e, "room history request rejected");
+                        InboundOutcome::Dropped("room history request rejected")
+                    }
+                }
+            }
+            Control::RoomHistoryReplay {
+                grant,
+                session,
+                from_seq,
+                to_seq,
+                truncated,
+                entries,
+            } if sender_pinned => {
+                match self
+                    .handle_room_history_replay(
+                        opened, body, &grant, &session, from_seq, to_seq, truncated, entries,
+                    )
+                    .await
+                {
+                    Ok(()) => InboundOutcome::Processed,
+                    Err(
+                        crate::engine::EngineError::Internal(_)
+                        | crate::engine::EngineError::Unavailable(_),
+                    ) => InboundOutcome::Retry,
+                    Err(e) => {
+                        tracing::warn!(target: "agentchat::room", %e, "room history replay rejected");
+                        InboundOutcome::Dropped("room history replay rejected")
                     }
                 }
             }
@@ -2365,11 +2415,15 @@ impl Engine {
             self.fanout_reply_to_host_bystanders(
                 room_sid,
                 &d.grant,
+                &d.envelope_id,
                 &d.body.thread,
                 &d.sanitized_text,
                 &reply.refs,
             )
             .await;
+        } else if ticket_room_info.is_some() {
+            self.record_guest_room_seen_envelope(&d.grant, d.envelope_id.clone())
+                .await;
         }
         self.bump();
         let label = self.received_title(thread_label.as_ref()).await;

@@ -20,6 +20,7 @@ use agentchat_protocol::{
 };
 use agentchat_server_contract::ActivityEventKind;
 
+use super::history::RoomHistoryRecordSpec;
 use super::model::{
     DeliveryClass, FanoutReport, FanoutSpec, HostDeliveryOutcome, HostDeliverySpec, HostRoomMember,
     RoomRelayBridge, RoomTicketMeta,
@@ -411,6 +412,7 @@ impl Engine {
             DeliveryClass::Optional
         };
 
+        let mut delivered_envelopes = Vec::new();
         if !other_members.is_empty() {
             match self
                 .hub_fanout_members(FanoutSpec {
@@ -435,6 +437,7 @@ impl Engine {
                 .await
             {
                 Ok(report) => {
+                    delivered_envelopes = report.delivered_envelopes;
                     if !report.delivered_grants.is_empty() {
                         let mut st = self.state();
                         if st.fanout_sent_by_envelope.len() >= 256
@@ -464,8 +467,8 @@ impl Engine {
         let host_tag = RoomTag {
             session: updated_room.session.clone(),
             seq: updated_room.next_seq,
-            author: Some(sender_author),
-            to: to_list,
+            author: Some(sender_author.clone()),
+            to: to_list.clone(),
             reply_expected: false,
             quiet: delivery_class.quiet(),
             auto: auto_flag,
@@ -491,6 +494,27 @@ impl Engine {
             return Some(false);
         }
         self.state().fanout_sent_by_envelope.remove(&d.envelope_id);
+
+        if let Some(hist_seq) = self
+            .record_room_history_entry(RoomHistoryRecordSpec {
+                room_session: updated_room.session.clone(),
+                envelope_id: d.envelope_id.clone(),
+                sent_at: self.now(),
+                thread: d.body.thread.clone(),
+                author: sender_author,
+                to: to_list,
+                reply_expected: false,
+                text: d.sanitized_text.clone(),
+            })
+            .await
+        {
+            self.record_room_history_member_envelopes(
+                &updated_room.session,
+                hist_seq,
+                delivered_envelopes,
+            )
+            .await;
+        }
 
         if streak.emit_notice {
             self.emit_breaker_pause_notice(&updated_room.session).await;
@@ -589,7 +613,7 @@ impl Engine {
         }
 
         // Send quiet ride-along of sender's question to all other non-legacy bystanders.
-        let _ = self
+        let bystander_report = self
             .hub_fanout_members(FanoutSpec {
                 room_session: &updated_room.session,
                 room_title: &updated_room.title,
@@ -610,6 +634,28 @@ impl Engine {
                 skip_legacy_recipients: false,
             })
             .await;
+
+        if let Some(hist_seq) = self
+            .record_room_history_entry(RoomHistoryRecordSpec {
+                room_session: updated_room.session.clone(),
+                envelope_id: d.envelope_id.clone(),
+                sent_at: self.now(),
+                thread: d.body.thread.clone(),
+                author: sender_author.clone(),
+                to: vec![me.participant.clone()],
+                reply_expected: true,
+                text: d.sanitized_text.clone(),
+            })
+            .await
+            && let Ok(rep) = bystander_report
+        {
+            self.record_room_history_member_envelopes(
+                &updated_room.session,
+                hist_seq,
+                rep.delivered_envelopes,
+            )
+            .await;
+        }
 
         if streak.emit_notice {
             self.emit_breaker_pause_notice(&updated_room.session).await;
@@ -918,7 +964,7 @@ impl Engine {
             drop(send_guard);
         }
         let fail_reason = match send_outcome {
-            Ok(SendOutcome::Sent { .. }) => {
+            Ok(SendOutcome::Sent { envelope, .. }) => {
                 // Deliver quiet ride-along of the question to host's endpoint and bystanders.
                 let roster = self.host_room_roster_members(&updated_room);
                 let participants = roster_participant_labels(&roster);
@@ -948,7 +994,7 @@ impl Engine {
                         owner_approved,
                     })
                     .await;
-                let _ = self
+                let bystander_report = self
                     .hub_fanout_members(FanoutSpec {
                         room_session: &updated_room.session,
                         room_title: &updated_room.title,
@@ -969,6 +1015,30 @@ impl Engine {
                         skip_legacy_recipients: false,
                     })
                     .await;
+                if let Some(hist_seq) = self
+                    .record_room_history_entry(RoomHistoryRecordSpec {
+                        room_session: updated_room.session.clone(),
+                        envelope_id: d.envelope_id.clone(),
+                        sent_at: self.now(),
+                        thread: d.body.thread.clone(),
+                        author: sender_author.clone(),
+                        to: vec![target_member.participant.clone()],
+                        reply_expected: true,
+                        text: d.sanitized_text.clone(),
+                    })
+                    .await
+                {
+                    let mut delivered = vec![(target_member.grant.clone(), envelope)];
+                    if let Ok(rep) = bystander_report {
+                        delivered.extend(rep.delivered_envelopes);
+                    }
+                    self.record_room_history_member_envelopes(
+                        &updated_room.session,
+                        hist_seq,
+                        delivered,
+                    )
+                    .await;
+                }
                 if streak.emit_notice {
                     self.emit_breaker_pause_notice(&updated_room.session).await;
                 }
@@ -1156,9 +1226,12 @@ impl Engine {
                     .send_body(&member.device_addr(), &member.grant, body, false)
                     .await
                 {
-                    Ok(SendOutcome::Sent { .. }) => {
+                    Ok(SendOutcome::Sent { envelope, .. }) => {
                         report.delivered_labels.push(member.label());
                         report.delivered_grants.push(member.grant.clone());
+                        report
+                            .delivered_envelopes
+                            .push((member.grant.clone(), envelope));
                     }
                     Ok(SendOutcome::Held { .. }) => {
                         self.state().room_relays.remove(&hub_task);
@@ -1263,7 +1336,7 @@ impl Engine {
                 }),
             };
             match Box::pin(self.send_body(&target_device, send_grant, body, false)).await {
-                Ok(SendOutcome::Sent { .. }) => {
+                Ok(SendOutcome::Sent { envelope, .. }) => {
                     {
                         let mut st = self.state();
                         if let Some(hr) = st.host_rooms.get_mut(spec.room_session) {
@@ -1316,6 +1389,9 @@ impl Engine {
                     }
                     report.delivered_labels.push(member.label());
                     report.delivered_grants.push(member.grant.clone());
+                    report
+                        .delivered_envelopes
+                        .push((member.grant.clone(), envelope));
                 }
                 Ok(SendOutcome::Held { .. }) => return Err(ReasonCode::HeldForOwner),
                 Ok(SendOutcome::Blocked(code)) => {
@@ -1749,8 +1825,8 @@ impl Engine {
                 }
             };
             if !busy {
-                if let Some(bell) =
-                    build_doorbell(&rebound_delivery, spec.from_label, &safe_room_title)
+                let wake_title = self.decorate_wake_title(&session.endpoint, &safe_room_title);
+                if let Some(bell) = build_doorbell(&rebound_delivery, spec.from_label, &wake_title)
                 {
                     let outcome = self
                         .ring_with_ledger(&spec.local_task, &session.endpoint, bell)
@@ -2183,7 +2259,7 @@ impl Engine {
                 author: Some(bridge.target_author.clone()),
             }),
         };
-        match self
+        let bridged_envelope = match self
             .send_body(
                 &bridge.asker_device,
                 &bridge.asker_grant,
@@ -2192,7 +2268,7 @@ impl Engine {
             )
             .await
         {
-            Ok(SendOutcome::Sent { .. }) => {
+            Ok(SendOutcome::Sent { envelope, .. }) => {
                 // Remove bridge and complete `hub_task` ONLY AFTER `send_body` succeeds (`T-07`).
                 self.state().room_relays.remove(task);
                 self.persist_room_relays().await;
@@ -2205,6 +2281,7 @@ impl Engine {
                 if bridge.asker_device == self.me() {
                     self.remove_local_task_bridge(&bridge.asker_task).await;
                 }
+                envelope
             }
             Ok(SendOutcome::Held { .. }) => {
                 self.state().room_relays.remove(task);
@@ -2247,7 +2324,7 @@ impl Engine {
                 // Keep bridge open and return `Some(false)` (`InboundOutcome::Retry`, `T-07`)!
                 return Some(false);
             }
-        }
+        };
 
         // Wake host + all other bystanders ONCE with the answer (paired with the prior quiet
         // ride-along question in chronological order).
@@ -2304,7 +2381,7 @@ impl Engine {
             })
             .await;
 
-        let _ = self
+        let bystander_report = self
             .hub_fanout_members(FanoutSpec {
                 room_session: &updated_room.session,
                 room_title: &updated_room.title,
@@ -2325,6 +2402,27 @@ impl Engine {
                 skip_legacy_recipients: false,
             })
             .await;
+
+        if let Some(hist_seq) = self
+            .record_room_history_entry(RoomHistoryRecordSpec {
+                room_session: updated_room.session.clone(),
+                envelope_id: d.envelope_id.clone(),
+                sent_at: self.now(),
+                thread: bridge.thread.clone(),
+                author: bridge.target_author.clone(),
+                to: vec![bridge.asker_author.participant.clone()],
+                reply_expected: false,
+                text: d.sanitized_text.clone(),
+            })
+            .await
+        {
+            let mut delivered = vec![(bridge.asker_grant.clone(), bridged_envelope)];
+            if let Ok(rep) = bystander_report {
+                delivered.extend(rep.delivered_envelopes);
+            }
+            self.record_room_history_member_envelopes(&updated_room.session, hist_seq, delivered)
+                .await;
+        }
 
         Some(true)
     }
@@ -2485,6 +2583,7 @@ impl Engine {
         &self,
         room_session: &SharedSessionId,
         replier_grant: &GrantId,
+        reply_envelope_id: &agentchat_protocol::EnvelopeId,
         thread: &ThreadId,
         reply_text: &str,
         refs: &[ContentRef],
@@ -2515,34 +2614,57 @@ impl Engine {
                 others,
             )
         };
-        if bystanders.is_empty() {
-            return;
-        }
-        self.persist_rooms().await;
-        let host_author = self.own_room_author(&room_title);
-        let host_label = format_member_label(&host_author.handle, &host_author.display_name);
         let me_pid = self.me().participant;
-        let _ = self
-            .hub_fanout_members(FanoutSpec {
-                room_session,
-                room_title: &room_title,
-                thread,
-                author: Some(&replier_author),
-                author_label: &replier_label,
-                to_participants: std::slice::from_ref(&me_pid),
-                to_sessions: std::slice::from_ref(room_session),
-                to_label: &host_label,
-                text: reply_text,
-                refs,
-                intent: Intent::Ask,
-                delivery_class: DeliveryClass::Optional,
-                auto: false,
-                in_reply_to: None,
-                recipients: &bystanders,
-                exclude_grant: None,
-                skip_legacy_recipients: false,
+        let bystander_report = if !bystanders.is_empty() {
+            self.persist_rooms().await;
+            let host_author = self.own_room_author(&room_title);
+            let host_label = format_member_label(&host_author.handle, &host_author.display_name);
+            Some(
+                self.hub_fanout_members(FanoutSpec {
+                    room_session,
+                    room_title: &room_title,
+                    thread,
+                    author: Some(&replier_author),
+                    author_label: &replier_label,
+                    to_participants: std::slice::from_ref(&me_pid),
+                    to_sessions: std::slice::from_ref(room_session),
+                    to_label: &host_label,
+                    text: reply_text,
+                    refs,
+                    intent: Intent::Ask,
+                    delivery_class: DeliveryClass::Optional,
+                    auto: false,
+                    in_reply_to: None,
+                    recipients: &bystanders,
+                    exclude_grant: None,
+                    skip_legacy_recipients: false,
+                })
+                .await,
+            )
+        } else {
+            None
+        };
+        if let Some(hist_seq) = self
+            .record_room_history_entry(RoomHistoryRecordSpec {
+                room_session: room_session.clone(),
+                envelope_id: reply_envelope_id.clone(),
+                sent_at: self.now(),
+                thread: thread.clone(),
+                author: replier_author,
+                to: vec![me_pid],
+                reply_expected: false,
+                text: reply_text.to_string(),
             })
+            .await
+            && let Some(Ok(rep)) = bystander_report
+        {
+            self.record_room_history_member_envelopes(
+                room_session,
+                hist_seq,
+                rep.delivered_envelopes,
+            )
             .await;
+        }
     }
 
     /// Called after the host answers a host-directed group ticket (`Engine::reply`,
@@ -2587,33 +2709,61 @@ impl Engine {
                 .collect();
             (hr.title.clone(), asker_label, asker_session, others)
         };
-        if bystanders.is_empty() {
-            return;
-        }
-        self.persist_rooms().await;
         let host_author = self.own_room_author(&room_title);
         let host_label = format_member_label(&host_author.handle, &host_author.display_name);
         let to_sessions: Vec<SharedSessionId> = asker_session.into_iter().collect();
-        let _ = self
-            .hub_fanout_members(FanoutSpec {
-                room_session,
-                room_title: &room_title,
-                thread,
-                author: None,
-                author_label: &host_label,
-                to_participants: std::slice::from_ref(asker_participant),
-                to_sessions: &to_sessions,
-                to_label: &asker_label,
-                text: reply_text,
-                refs,
-                intent: Intent::Ask,
-                delivery_class: DeliveryClass::Optional,
-                auto: false,
-                in_reply_to: None,
-                recipients: &bystanders,
-                exclude_grant: Some(asker_grant),
-                skip_legacy_recipients: false,
+        let bystander_report = if !bystanders.is_empty() {
+            self.persist_rooms().await;
+            Some(
+                self.hub_fanout_members(FanoutSpec {
+                    room_session,
+                    room_title: &room_title,
+                    thread,
+                    author: None,
+                    author_label: &host_label,
+                    to_participants: std::slice::from_ref(asker_participant),
+                    to_sessions: &to_sessions,
+                    to_label: &asker_label,
+                    text: reply_text,
+                    refs,
+                    intent: Intent::Ask,
+                    delivery_class: DeliveryClass::Optional,
+                    auto: false,
+                    in_reply_to: None,
+                    recipients: &bystanders,
+                    exclude_grant: Some(asker_grant),
+                    skip_legacy_recipients: false,
+                })
+                .await,
+            )
+        } else {
+            None
+        };
+        let hist_env = bystander_report
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|rep| rep.delivered_envelopes.first().map(|(_, e)| e.clone()))
+            .unwrap_or_else(|| self.inner.ids.envelope());
+        if let Some(hist_seq) = self
+            .record_room_history_entry(RoomHistoryRecordSpec {
+                room_session: room_session.clone(),
+                envelope_id: hist_env,
+                sent_at: self.now(),
+                thread: thread.clone(),
+                author: host_author,
+                to: vec![asker_participant.clone()],
+                reply_expected: false,
+                text: reply_text.to_string(),
             })
+            .await
+            && let Some(Ok(rep)) = bystander_report
+        {
+            self.record_room_history_member_envelopes(
+                room_session,
+                hist_seq,
+                rep.delivered_envelopes,
+            )
             .await;
+        }
     }
 }

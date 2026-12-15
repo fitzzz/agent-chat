@@ -21,7 +21,7 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 | `max_envelope_bytes` | `262,144` | `max_body_bytes` + base64url overhead + signed header + headroom. G0 rejects decrypted plaintext above it before parsing. |
 | `max_refs` | `32` | Matches `side_helper_max_tool_calls` (1 citation per read). |
 | `max_clock_skew_s` | `300` | 5-minute tolerance for laptops waking from sleep before NTP sync (G1 `sent_at <= now + skew`). |
-| `max_ttl_s` | `259,200` | 72 hours (Friday-to-Monday offline mailbox window, `D-4`). G1 rejects `ttl_s == 0` or `ttl_s > max_ttl_s`. |
+| `max_ttl_s` | `604,800` | 7 days (holiday/multi-day offline mailbox window, `ICR ROOM-HISTORY-001`; rolling compatibility with `v0.121..v0.132` peers/servers clamps outbound envelopes to `LEGACY_MAX_TTL_S = 259,200` unless the peer advertises `ttl_7d_v1` and the server advertises `mailbox_ttl_s >= 604,800`). G1 rejects `ttl_s == 0` or `ttl_s > max_ttl_s`. |
 | `grant_requests_per_window` | `60` | Per-grant sliding window cap (`D-5`, raised by ICR AUTO-LIVE-001 so a 20-turn bidirectional tunnel plus status/receipt traffic never trips the rate gate). G8 rejects when the count of earlier requests in the window is `>= 60`. On verified guest room traffic (`GuestRoom` binding), the engine normalizes `window_requests` by `(members.len() - 1).max(1)` (`T-09`) so multi-member hub fan-out over a single grant does not starve a guest at `60 / (N - 1)`. |
 | `rate_window_s` | `600` | 10-minute sliding rate window (`D-5`). |
 | `max_auto_round_trips_per_thread` | `20` | Autonomous conversation cap before human check-in (`D-5`, raised by ICR AUTO-LIVE-001 for zero-click multi-turn coordination: "you have up to 15 turns" fits with headroom). G9 holds an `Ask` (or an `ActGrant`-carrying `RequestAction`) once 20 automatic turns happened on the same `(grant, thread)`. Counted per thread only (never conflated with the per-grant window). `Request.turn_budget` is clamped to this value. |
@@ -39,13 +39,15 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 | `ipc_max_connections` | `256` | Concurrent local IPC connection ceiling supporting 2+ connections (command + wake) per session across multi-tab workstations and Fleet runs. |
 | `room_max_members` | `8` | Maximum total participants (including the host) in a single group chat (`ICR GROUP-CHAT-001`, bounded `2..=32` so hub fan-out and wake turns stay comfortably inside G8/server quotas). |
 | `room_auto_streak_max` | `12` | Maximum consecutive daemon-stamped `auto` posts in a group chat (`ICR GROUP-CHAT-001`) before the hub switches automatic chatter to `quiet = true` until a human-initiated post arrives. Legacy guest relay bridges are additionally capped at 16 per member / 512 total with a 72 h TTL (`T-07`), and recent reply-optional relay tasks are tracked in a bounded 64-entry per-member LRU for rollback self-healing (`T-19`). |
+| `room_history_max_entries` | `50` | Maximum recent room posts/replies retained per `HostRoom` ring buffer and accepted in a single `Control::RoomHistoryReplay` (`ICR ROOM-HISTORY-001`, bounded `1..=200`). Replies are additionally sliced dynamically to fit strictly under `max_body_bytes`. |
+| `catchup_coalesce_ms` | `1,500` | Reconnect/catch-up burst wake coalescing window per endpoint (`ICR ROOM-HISTORY-001`, bounded `0..=10,000` ms) so multi-message mailbox drains and history replays collapse into one combined doorbell ping instead of N back-to-back wakes. |
 
 ## Cryptographic key lifetimes (`agentchat_crypto`)
 
 | Constant | Default | Derivation |
 | --- | --- | --- |
 | `kem_rotation_s` | `604,800` | 7 days: `KEM_ROTATION_S`, the validity of a `KemKeyCert`. Rotation becomes due `KEM_ROTATION_LEAD_S` (1 day) before expiry. |
-| `kem_retention_s` | `1,209,600` | 14 days after issue: `KEM_RETENTION_S` (= rotation + 7 days). A sender may seal up to `not_after`; the envelope lives at most `max_ttl_s + max_clock_skew_s` (72 h 5 min) after that, well inside the 7-day `KEM_RETENTION_AFTER_EXPIRY_S`. Then the private key is zeroized. A compile-time assertion in `crates/crypto` pins this inequality. |
+| `kem_retention_s` | `1,296,000` | 15 days after issue: `KEM_RETENTION_S` (= rotation + 8 days). A sender may seal up to `not_after`; the envelope lives at most `max_ttl_s + max_clock_skew_s` (7 days + 5 min = `605,100` s) after that, well inside the 8-day `KEM_RETENTION_AFTER_EXPIRY_S` (`691,200` s). Then the private key is zeroized. A compile-time assertion in `crates/crypto` pins this inequality. |
 
 ## Scanner constants (`agentchat_scanner`)
 
@@ -69,4 +71,4 @@ Calibration evidence: `crates/scanner/tests/corpus.rs` (74 positives, 100 % dete
 4. `max_ttl_s + max_clock_skew_s <= KEM_RETENTION_AFTER_EXPIRY_S`.
 5. `min_secret_fingerprint_len >= MIN_SECRET_LEN`.
 6. All rate, loop-breaker, inbox-wait, concurrency, and live MCP listener timing values are positive; `ipc_max_frame_bytes >= 4 * max_envelope_bytes`; `ipc_max_connections >= 16`.
-7. `2 <= room_max_members <= 32` and `room_auto_streak_max >= 1`.
+7. `2 <= room_max_members <= 32`, `room_auto_streak_max >= 1`, `1 <= room_history_max_entries <= 200`, and `catchup_coalesce_ms <= 10_000`.

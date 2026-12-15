@@ -13,6 +13,7 @@
 //! - Pre-update isolation: only shares created with `group = true` (untargeted shares post-update)
 //!   activate sticky group mode when 2+ guests connect.
 
+pub mod history;
 pub mod hub;
 pub mod model;
 pub mod persist;
@@ -22,7 +23,9 @@ pub mod send;
 
 use std::collections::BTreeMap;
 
-use agentchat_ipc_contract::{CAP_ROOM_V1, ClientKind, InboxItem};
+use agentchat_ipc_contract::{
+    CAP_ROOM_HISTORY_V1, CAP_ROOM_V1, CAP_TTL_7D_V1, ClientKind, InboxItem,
+};
 use agentchat_policy::{InboxItemKind, PeerOrigin, SafeLabel};
 use agentchat_protocol::{DeviceAddr, GrantId, ParticipantId, RoomMember, SharedSessionId};
 
@@ -42,6 +45,25 @@ pub(crate) const ROOMS_AAD: &[u8] = b"agentchat/v1/rooms";
 /// Encrypted `SecretStore` key persisting active hub two-`TaskId` group relay bridges.
 pub const ROOM_RELAYS_SECRET_KEY: &str = "agentchat/room-relays";
 pub(crate) const ROOM_RELAYS_AAD: &[u8] = b"agentchat/v1/room-relays";
+
+/// Encrypted `SecretStore` key persisting host room history ring buffers (`ICR ROOM-HISTORY-001`).
+pub const ROOM_HISTORY_SECRET_KEY: &str = "agentchat/room-history";
+pub(crate) const ROOM_HISTORY_AAD: &[u8] = b"agentchat/v1/room-history";
+
+/// Encrypted `SecretStore` key persisting peer-advertised wire capabilities per `GrantId`.
+pub const PEER_GRANT_CAPS_SECRET_KEY: &str = "agentchat/peer-grant-caps";
+pub(crate) const PEER_GRANT_CAPS_AAD: &[u8] = b"agentchat/v1/peer-grant-caps";
+
+/// Wire-level peer capabilities advertised by this daemon in `Control::SessionConnect.caps`
+/// and `Control::RoomState.caps`.
+#[must_use]
+pub(crate) fn local_wire_caps() -> Vec<String> {
+    vec![
+        CAP_ROOM_V1.to_string(),
+        CAP_TTL_7D_V1.to_string(),
+        CAP_ROOM_HISTORY_V1.to_string(),
+    ]
+}
 
 pub(crate) const BROADCAST_ALIASES: &[&str] = &[
     "everyone",

@@ -71,6 +71,8 @@ export type RoomMember = { participant: ParticipantId, device: DeviceId, handle:
  */
 session?: SharedSessionId | null, };
 
+export type RoomHistoryEntry = { seq: bigint, envelope_id: EnvelopeId, sent_at: Timestamp, thread: ThreadId, author: RoomAuthor, to?: Array<ParticipantId>, reply_expected: boolean, text: string, };
+
 export type Request = { intent: Intent, text: string, refs?: Array<ContentRef>, 
 /**
  * Optional human-stated turn budget for this thread ("you have up to 15 turns"), clamped
@@ -104,7 +106,15 @@ caps?: Array<string>, } | { "control": "session_disconnect", grant: GrantId, ses
 /**
  * Random per-`HostRoom` incarnation epoch; guests accept any `rev` when `epoch` changes.
  */
-epoch?: bigint, };
+epoch?: bigint, 
+/**
+ * Latest monotonic room history sequence recorded by the host hub (ICR ROOM-HISTORY-001).
+ */
+latest_history_seq?: bigint, 
+/**
+ * Host-advertised peer capabilities (e.g. `["room_v1", "ttl_7d_v1", "room_history_v1"]`).
+ */
+caps?: Array<string>, } | { "control": "room_history_request", grant: GrantId, session: SharedSessionId, after_seq: bigint, limit: number, } | { "control": "room_history_replay", grant: GrantId, session: SharedSessionId, from_seq: bigint, to_seq: bigint, truncated: boolean, entries: Array<RoomHistoryEntry>, };
 
 export type BodyKind = { "kind": "request" } & Request | { "kind": "reply" } & Reply | { "kind": "status" } & StatusUpdate | { "kind": "control" } & Control;
 

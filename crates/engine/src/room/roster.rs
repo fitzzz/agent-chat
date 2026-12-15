@@ -34,6 +34,8 @@ pub(crate) struct InboundRoomState<'a> {
     pub session: &'a SharedSessionId,
     pub rev: u64,
     pub epoch: u64,
+    pub latest_history_seq: u64,
+    pub caps: &'a [String],
     pub title: &'a str,
     pub members: Vec<RoomMember>,
 }
@@ -750,6 +752,8 @@ impl Engine {
                 title: SafeLabel::new(&room.title).as_str().to_string(),
                 members: roster.to_vec(),
                 epoch: room.epoch,
+                latest_history_seq: room.latest_history_seq,
+                caps: crate::room::local_wire_caps(),
             }),
         };
         let _ = self
@@ -803,6 +807,15 @@ impl Engine {
                         .as_ref()
                         .filter(|p| p.epoch == room.epoch)
                         .and_then(|p| p.last_pause_notice_epoch),
+                    last_seen_history_seq: prev
+                        .as_ref()
+                        .filter(|p| p.epoch == room.epoch)
+                        .map_or(room.latest_history_seq, |p| p.last_seen_history_seq),
+                    seen_envelope_ids: prev
+                        .as_ref()
+                        .map_or_else(std::collections::VecDeque::new, |p| {
+                            p.seen_envelope_ids.clone()
+                        }),
                 };
                 if just_joined_grant != Some(&member.grant)
                     && let Some(notice) = diff_roster_notice(
@@ -933,8 +946,13 @@ impl Engine {
     pub(crate) async fn host_room_close(&self, session_id: &SharedSessionId) {
         let removed_room = self.state().host_rooms.remove(session_id);
         if let Some(room) = removed_room {
-            {
+            let had_history = {
                 let mut st = self.state();
+                let h1 = st.room_history.remove(session_id).is_some();
+                let h2 = st
+                    .room_history_member_envelopes
+                    .remove(session_id)
+                    .is_some();
                 for m in room.members.values() {
                     if m.local_pair {
                         st.guest_rooms.remove(&m.grant);
@@ -946,10 +964,14 @@ impl Engine {
                         st.tickets.remove(tk);
                     }
                 }
-            }
+                h1 || h2
+            };
             self.fail_room_relays_for_session(session_id, ReasonCode::Unavailable)
                 .await;
             self.persist_rooms().await;
+            if had_history {
+                self.persist_room_history().await;
+            }
         }
     }
 
@@ -971,6 +993,8 @@ impl Engine {
             session,
             rev,
             epoch,
+            latest_history_seq,
+            caps,
             title,
             members,
         } = inbound;
@@ -1171,11 +1195,33 @@ impl Engine {
                     } else {
                         prev.as_ref().and_then(|p| p.last_pause_notice_epoch)
                     },
+                    last_seen_history_seq: if epoch_changed {
+                        0
+                    } else {
+                        prev.as_ref().map_or(0, |p| p.last_seen_history_seq)
+                    },
+                    seen_envelope_ids: prev
+                        .as_ref()
+                        .map_or_else(std::collections::VecDeque::new, |p| {
+                            p.seen_envelope_ids.clone()
+                        }),
                 },
             );
             notice
         };
+        if !caps.is_empty() {
+            self.record_peer_grant_caps(grant, caps).await;
+        }
         self.persist_rooms().await;
+
+        if latest_history_seq > 0
+            && caps
+                .iter()
+                .any(|c| c == agentchat_protocol::CAP_ROOM_HISTORY_V1)
+        {
+            self.maybe_request_room_history(grant, latest_history_seq, false)
+                .await;
+        }
 
         if let Some(text) = notice {
             self.emit_room_daemon_notice(
@@ -1221,6 +1267,9 @@ impl Engine {
             }
             if gr.default_thread.is_none() {
                 gr.default_thread = Some(thread.clone());
+                needs_persist = true;
+            }
+            if gr.record_seen_envelope(header.id.clone()) {
                 needs_persist = true;
             }
             // `T-35` (`OPUS-05`): reset pause-notice debounce on a real (non-auto) post.

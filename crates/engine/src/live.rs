@@ -2523,6 +2523,7 @@ impl Engine {
             self.persist_inbound_tickets().await;
         }
         self.inner.views.emit(&DomainEvent::ActiveTurnChanged(None));
+        self.state().last_wake_ring_at.remove(endpoint);
         self.bump();
         self.ring_next_live(endpoint).await;
     }
@@ -2627,6 +2628,7 @@ impl Engine {
                 None => "a shared session".to_string(),
             },
         };
+        let title = self.decorate_wake_title(endpoint, &title);
         let Some(bell) = build_doorbell(delivery, &from_display, &title) else {
             return;
         };

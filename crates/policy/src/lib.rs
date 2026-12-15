@@ -393,6 +393,18 @@ impl fmt::Debug for ClearanceKey {
     }
 }
 
+/// Legacy 72 h mailbox TTL ceiling used for rolling compatibility with `v0.121..v0.132`
+/// peers and servers that have not advertised `CAP_TTL_7D_V1` / `mailbox_ttl_s >= 604_800`.
+pub const LEGACY_MAX_TTL_S: u32 = 259_200;
+
+const fn default_room_history_max_entries() -> u16 {
+    50
+}
+
+const fn default_catchup_coalesce_ms() -> u32 {
+    1_500
+}
+
 /// Derived Limits Ledger matching `docs/rules/limits.md` (Law L10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct Limits {
@@ -419,6 +431,10 @@ pub struct Limits {
     pub ipc_max_connections: usize,
     pub room_max_members: u16,
     pub room_auto_streak_max: u16,
+    #[serde(default = "default_room_history_max_entries")]
+    pub room_history_max_entries: u16,
+    #[serde(default = "default_catchup_coalesce_ms")]
+    pub catchup_coalesce_ms: u32,
 }
 
 impl Default for Limits {
@@ -429,7 +445,7 @@ impl Default for Limits {
             max_envelope_bytes: 262_144,
             max_refs: 32,
             max_clock_skew_s: 300,
-            max_ttl_s: 259_200,
+            max_ttl_s: 604_800,
             grant_requests_per_window: 60,
             rate_window_s: 600,
             max_auto_round_trips_per_thread: 20,
@@ -447,6 +463,8 @@ impl Default for Limits {
             ipc_max_connections: 256,
             room_max_members: 8,
             room_auto_streak_max: 12,
+            room_history_max_entries: default_room_history_max_entries(),
+            catchup_coalesce_ms: default_catchup_coalesce_ms(),
         }
     }
 }
@@ -903,6 +921,14 @@ impl Limits {
         if self.room_auto_streak_max == 0 {
             return Err(LimitsError("room_auto_streak_max must be positive"));
         }
+        if self.room_history_max_entries == 0 || self.room_history_max_entries > 200 {
+            return Err(LimitsError(
+                "room_history_max_entries must be between 1 and 200",
+            ));
+        }
+        if self.catchup_coalesce_ms > 10_000 {
+            return Err(LimitsError("catchup_coalesce_ms must be <= 10_000"));
+        }
         Ok(())
     }
 }
@@ -1275,7 +1301,9 @@ pub fn validate_control_envelope(
             Control::GrantRevoked { grant }
             | Control::SessionDisconnect { grant, .. }
             | Control::SessionConnect { grant, .. }
-            | Control::RoomState { grant, .. },
+            | Control::RoomState { grant, .. }
+            | Control::RoomHistoryRequest { grant, .. }
+            | Control::RoomHistoryReplay { grant, .. },
         ) if grant != &header.grant => Err((
             Stage::Authorization,
             "g4:control_grant_mismatch",
@@ -1290,6 +1318,16 @@ pub fn validate_control_envelope(
                 ReasonCode::NotAuthorized,
             ))
         }
+        BodyKind::Control(Control::RoomHistoryReplay {
+            from_seq,
+            to_seq,
+            entries,
+            ..
+        }) if !valid_room_history_replay(*from_seq, *to_seq, entries, limits) => Err((
+            Stage::Structure,
+            "g0:invalid_room_history_replay",
+            ReasonCode::PolicyDenied,
+        )),
         BodyKind::Control(_) => Ok(()),
         _ => Err((
             Stage::Structure,
@@ -1297,6 +1335,34 @@ pub fn validate_control_envelope(
             ReasonCode::PolicyDenied,
         )),
     }
+}
+
+fn valid_room_history_replay(
+    from_seq: u64,
+    to_seq: u64,
+    entries: &[agentchat_protocol::RoomHistoryEntry],
+    limits: &Limits,
+) -> bool {
+    if entries.len() > usize::from(limits.room_history_max_entries) {
+        return false;
+    }
+    if entries.is_empty() {
+        return from_seq <= to_seq;
+    }
+    if from_seq == 0 || from_seq > to_seq {
+        return false;
+    }
+    let mut prev: Option<u64> = None;
+    for entry in entries {
+        if entry.seq < from_seq || entry.seq > to_seq {
+            return false;
+        }
+        if prev.is_some_and(|p| entry.seq <= p) {
+            return false;
+        }
+        prev = Some(entry.seq);
+    }
+    true
 }
 
 /// Deterministic inbound PolicyGuard (G0-G13). First failure wins.
@@ -1449,6 +1515,19 @@ pub fn evaluate_inbound(
                 }
                 BodyKind::Control(Control::RoomState { grant, members, .. }) => {
                     grant == &header.grant && members.len() <= usize::from(limits.room_max_members)
+                }
+                BodyKind::Control(Control::RoomHistoryRequest { grant, .. }) => {
+                    grant == &header.grant
+                }
+                BodyKind::Control(Control::RoomHistoryReplay {
+                    grant,
+                    from_seq,
+                    to_seq,
+                    entries,
+                    ..
+                }) => {
+                    grant == &header.grant
+                        && valid_room_history_replay(*from_seq, *to_seq, entries, limits)
                 }
                 BodyKind::Control(Control::ShareRedeem { .. } | Control::ShareAccept { .. }) => {
                     true
@@ -2022,6 +2101,43 @@ pub fn build_daemon_notice_doorbell(
     Cleared::mint(doorbell, receipt)
 }
 
+/// Mints a zero-free-text `DoorbellKind::LiveQuestion` wake solely from an authenticated,
+/// decrypted `Control::RoomHistoryReplay` envelope (`Opened`, ICR ROOM-HISTORY-001). Every
+/// string is reduced to a [`SafeLabel`] so zero peer free text can enter (Law L6).
+#[must_use]
+pub fn build_room_catchup_doorbell(
+    opened: &Opened,
+    body: &EnvelopeBody,
+    verified_from: &str,
+    topic_label: &str,
+    ticket: TaskId,
+    now: Timestamp,
+) -> Option<Cleared<Doorbell>> {
+    if !matches!(
+        body.kind,
+        BodyKind::Control(Control::RoomHistoryReplay { .. })
+    ) {
+        return None;
+    }
+    let doorbell = Doorbell {
+        kind: DoorbellKind::LiveQuestion,
+        from: SafeLabel::new(verified_from),
+        thread_label: SafeLabel::new(topic_label),
+        ticket,
+    };
+    let receipt = Receipt {
+        envelope_id: opened.header().id.clone(),
+        evaluated_at: now,
+        stages: vec![StageOutcome {
+            stage: Stage::Route,
+            passed: true,
+            note: Some("control:room_history_catchup".to_string()),
+        }],
+        redactions: 0,
+    };
+    Some(Cleared::mint(doorbell, receipt))
+}
+
 /// Mints a zero-free-text `Cleared<QuietNote>` from a `Cleared<InboundDelivery>`.
 #[must_use]
 pub fn build_quiet_note(
@@ -2257,8 +2373,23 @@ pub fn evaluate_outbound(
         };
     }
 
-    // Scan room metadata fields (`Control::RoomState` titles/device names and `RoomAuthor.session_title`)
-    // and redact any offending metadata to safe static placeholders (`T-24`).
+    if let BodyKind::Control(Control::RoomHistoryReplay {
+        from_seq,
+        to_seq,
+        entries,
+        ..
+    }) = &body.kind
+        && !valid_room_history_replay(*from_seq, *to_seq, entries, limits)
+    {
+        return OutboundVerdict::Block {
+            code: ReasonCode::PolicyDenied,
+            receipt: outbound_receipt(ctx, false, 0, "out:invalid_room_history_replay"),
+        };
+    }
+
+    // Scan room metadata fields (`Control::RoomState` titles/device names,
+    // `Control::RoomHistoryReplay` entries, and `RoomAuthor.session_title`) and redact any
+    // offending metadata to safe static placeholders (`T-24`, `ROOM-HISTORY-001`).
     let mut metadata_redactions: u32 = 0;
     match &mut body.kind {
         BodyKind::Control(Control::RoomState { title, members, .. }) => {
@@ -2278,6 +2409,51 @@ pub fn evaluate_outbound(
                 if scanner.scan(&member.device_name).worst_severity().is_some() {
                     member.device_name = "device".to_string();
                     metadata_redactions = metadata_redactions.saturating_add(1);
+                }
+            }
+        }
+        BodyKind::Control(Control::RoomHistoryReplay { entries, .. }) => {
+            for entry in entries {
+                if scanner
+                    .scan(&entry.author.display_name)
+                    .worst_severity()
+                    .is_some()
+                {
+                    entry.author.display_name = "Member".to_string();
+                    metadata_redactions = metadata_redactions.saturating_add(1);
+                }
+                if scanner
+                    .scan(&entry.author.handle)
+                    .worst_severity()
+                    .is_some()
+                {
+                    entry.author.handle.clear();
+                    metadata_redactions = metadata_redactions.saturating_add(1);
+                }
+                if scanner
+                    .scan(&entry.author.session_title)
+                    .worst_severity()
+                    .is_some()
+                {
+                    entry.author.session_title = "Shared session".to_string();
+                    metadata_redactions = metadata_redactions.saturating_add(1);
+                }
+                let report = scanner.scan(&entry.text);
+                if let Some(worst) = report.worst_severity() {
+                    let unredactable = report.has_unredactable()
+                        || report
+                            .findings
+                            .iter()
+                            .any(|f| f.kind == FindingKind::ForbiddenPath);
+                    if unredactable || worst >= Severity::High || !ctx.allow_redacted_low {
+                        return OutboundVerdict::HoldForOwner {
+                            worst,
+                            receipt: outbound_receipt(ctx, false, 0, "out:secret_detected"),
+                        };
+                    }
+                    let (redacted, removed) = scanner.redact(&entry.text, &report);
+                    entry.text = redacted;
+                    metadata_redactions = metadata_redactions.saturating_add(removed);
                 }
             }
         }

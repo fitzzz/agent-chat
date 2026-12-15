@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use agentchat_ipc_contract::CAP_ROOM_V1;
 use agentchat_policy::PeerOrigin;
 use agentchat_protocol::{
     BodyKind, Control, EnvelopeBody, GrantId, Intent, ParticipantId, ReasonCode, ShareId,
@@ -15,7 +14,10 @@ use super::model::{
     MAX_LEGACY_BRIDGES_PER_MEMBER, MAX_LEGACY_BRIDGES_TOTAL, MAX_ROOM_THREADS, RoomRelayBridge,
     RoomTicketMeta, StoredRooms,
 };
-use super::{ROOM_RELAYS_AAD, ROOM_RELAYS_SECRET_KEY, ROOMS_AAD, ROOMS_SECRET_KEY};
+use super::{
+    PEER_GRANT_CAPS_AAD, PEER_GRANT_CAPS_SECRET_KEY, ROOM_HISTORY_AAD, ROOM_HISTORY_SECRET_KEY,
+    ROOM_RELAYS_AAD, ROOM_RELAYS_SECRET_KEY, ROOMS_AAD, ROOMS_SECRET_KEY,
+};
 use crate::engine::{Direction, Engine, EngineError, Ticket};
 use crate::pipeline::outbound::SendOutcome;
 
@@ -573,7 +575,7 @@ impl Engine {
                     grantee_session_title: local_session.title.clone(),
                     grantee_runs_in: local_session.runs_in.clone(),
                     proof: agentchat_protocol::B64(proof),
-                    caps: vec![CAP_ROOM_V1.to_string()],
+                    caps: crate::room::local_wire_caps(),
                 }),
             };
             if matches!(
@@ -763,6 +765,93 @@ impl Engine {
         }
     }
 
+    pub(crate) async fn load_peer_grant_caps(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        if let Some(map) = self
+            .get_encrypted_secret::<BTreeMap<GrantId, BTreeSet<String>>>(
+                PEER_GRANT_CAPS_SECRET_KEY,
+                PEER_GRANT_CAPS_AAD,
+            )
+            .await
+        {
+            let mut st = self.state();
+            for (g, caps) in map {
+                st.peer_grant_caps.entry(g).or_default().extend(caps);
+            }
+        }
+    }
+
+    pub(crate) async fn persist_peer_grant_caps(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snap = self.state().peer_grant_caps.clone();
+        if let Err(err) = self
+            .put_encrypted_secret(PEER_GRANT_CAPS_SECRET_KEY, PEER_GRANT_CAPS_AAD, &snap)
+            .await
+        {
+            tracing::warn!(target: "agentchat::room", %err, "failed to persist peer grant caps");
+        }
+    }
+
+    pub(crate) async fn record_peer_grant_caps(&self, grant: &GrantId, caps: &[String]) {
+        let changed = {
+            let mut st = self.state();
+            let set: BTreeSet<String> = caps.iter().cloned().collect();
+            let entry = st.peer_grant_caps.entry(grant.clone()).or_default();
+            if *entry == set {
+                false
+            } else {
+                *entry = set;
+                true
+            }
+        };
+        if changed {
+            self.persist_peer_grant_caps().await;
+        }
+    }
+
+    pub(crate) async fn load_room_history(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        if let Some(stored) = self
+            .get_encrypted_secret::<super::history::StoredRoomHistory>(
+                ROOM_HISTORY_SECRET_KEY,
+                ROOM_HISTORY_AAD,
+            )
+            .await
+        {
+            let max_entries = usize::from(self.limits().room_history_max_entries).max(1);
+            let mut st = self.state();
+            for (sid, mut entries) in stored.entries {
+                while entries.len() > max_entries {
+                    entries.pop_front();
+                }
+                if let Some(last_seq) = entries.back().map(|e| e.seq)
+                    && let Some(hr) = st.host_rooms.get_mut(&sid)
+                {
+                    hr.latest_history_seq = hr.latest_history_seq.max(last_seq);
+                }
+                st.room_history.insert(sid, entries);
+            }
+            st.room_history_member_envelopes = stored.member_envelopes;
+        }
+    }
+
+    pub(crate) async fn persist_room_history(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snap = {
+            let st = self.state();
+            super::history::StoredRoomHistory {
+                entries: st.room_history.clone(),
+                member_envelopes: st.room_history_member_envelopes.clone(),
+            }
+        };
+        if let Err(err) = self
+            .put_encrypted_secret(ROOM_HISTORY_SECRET_KEY, ROOM_HISTORY_AAD, &snap)
+            .await
+        {
+            tracing::warn!(target: "agentchat::room", %err, "failed to persist room history");
+        }
+    }
+
     /// Clears all in-memory and encrypted persisted group-chat state on `sign_out` (`T-12`).
     pub(crate) async fn clear_room_state_on_sign_out(&self) {
         {
@@ -771,6 +860,12 @@ impl Engine {
             st.guest_rooms.clear();
             st.announced_room_caps.clear();
             st.room_relays.clear();
+            st.room_history.clear();
+            st.room_history_member_envelopes.clear();
+            st.in_flight_history_requests.clear();
+            st.peer_grant_caps.clear();
+            st.last_wake_ring_at.clear();
+            st.server_mailbox_ttl_s = None;
             st.room_threads.clear();
             st.room_threads_order.clear();
             st.grant_shares.clear();
@@ -786,6 +881,8 @@ impl Engine {
         for key in [
             ROOMS_SECRET_KEY,
             ROOM_RELAYS_SECRET_KEY,
+            ROOM_HISTORY_SECRET_KEY,
+            PEER_GRANT_CAPS_SECRET_KEY,
             GRANT_EXPIRIES_SECRET_KEY,
             GRANT_SHARES_SECRET_KEY,
             GRANT_GROUP_ELIGIBLE_SECRET_KEY,

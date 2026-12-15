@@ -22,6 +22,13 @@ pub const PROTOCOL_VERSION: u16 = 1;
 pub const WIRE_DOMAIN: &[u8] = b"agentchat/v1";
 pub const LAN_ALPN_V1: &[u8] = b"agentchat/lan/1";
 
+/// Negotiated peer-daemon capability: accepts 7-day (`604_800` s) envelope TTLs
+/// (ICR ROOM-HISTORY-001). Peers without this token receive at most 72 h (`259_200` s).
+pub const CAP_TTL_7D_V1: &str = "ttl_7d_v1";
+/// Negotiated peer-daemon capability: supports `Control::RoomHistoryRequest` and
+/// `Control::RoomHistoryReplay` (ICR ROOM-HISTORY-001). Never emitted without negotiation.
+pub const CAP_ROOM_HISTORY_V1: &str = "room_history_v1";
+
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum IdError {
     #[error("expected prefix `{expected}_`, got `{actual}`")]
@@ -455,6 +462,22 @@ pub struct RoomMember {
     pub session: Option<SharedSessionId>,
 }
 
+/// One chronological room message recorded by the host hub for encrypted catch-up replay
+/// (ICR ROOM-HISTORY-001).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct RoomHistoryEntry {
+    pub seq: u64,
+    pub envelope_id: EnvelopeId,
+    pub sent_at: Timestamp,
+    pub thread: ThreadId,
+    pub author: RoomAuthor,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<ParticipantId>,
+    #[serde(default)]
+    pub reply_expected: bool,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct Request {
     pub intent: Intent,
@@ -655,6 +678,33 @@ pub enum Control {
         /// Random per-`HostRoom` incarnation epoch; guests accept any `rev` when `epoch` changes.
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         epoch: u64,
+        /// Latest monotonic room history sequence recorded by the host hub (ICR ROOM-HISTORY-001).
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        latest_history_seq: u64,
+        /// Host-advertised peer capabilities (e.g. `["room_v1", "ttl_7d_v1", "room_history_v1"]`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        caps: Vec<String>,
+    },
+    /// Guest -> host hub: request missed encrypted room history after `after_seq`
+    /// (ICR ROOM-HISTORY-001). Sent ONLY when both peers advertised `"room_history_v1"`.
+    RoomHistoryRequest {
+        grant: GrantId,
+        session: SharedSessionId,
+        after_seq: u64,
+        #[serde(default)]
+        limit: u16,
+    },
+    /// Host hub -> guest: bounded chronological replay of missed room history
+    /// (ICR ROOM-HISTORY-001). Sent ONLY when the member advertised `"room_history_v1"`.
+    RoomHistoryReplay {
+        grant: GrantId,
+        session: SharedSessionId,
+        from_seq: u64,
+        to_seq: u64,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default)]
+        entries: Vec<RoomHistoryEntry>,
     },
 }
 
@@ -1049,11 +1099,13 @@ mod tests {
                 session: Some(session.clone()),
             }],
             epoch: 42,
+            latest_history_seq: 7,
+            caps: vec![CAP_TTL_7D_V1.to_string(), CAP_ROOM_HISTORY_V1.to_string()],
         };
         let v = serde_json::to_value(&room_state).unwrap();
         assert_eq!(v["control"], "room_state");
         assert_eq!(serde_json::from_value::<Control>(v).unwrap(), room_state);
-        // v0.128.0 RoomState without `epoch` or member `session` deserializes cleanly.
+        // v0.128.0 RoomState without `epoch`, `latest_history_seq`, `caps`, or member `session` deserializes cleanly.
         let v128_room_state: Control = serde_json::from_value(serde_json::json!({
             "control": "room_state",
             "grant": GrantId::from_timestamp_and_random(1, [1; 10]),
@@ -1069,7 +1121,13 @@ mod tests {
         .unwrap();
         assert!(matches!(
             v128_room_state,
-            Control::RoomState { epoch: 0, ref members, .. } if members[0].session.is_none()
+            Control::RoomState {
+                epoch: 0,
+                latest_history_seq: 0,
+                ref caps,
+                ref members,
+                ..
+            } if caps.is_empty() && members[0].session.is_none()
         ));
     }
 

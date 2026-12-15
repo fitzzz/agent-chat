@@ -8,8 +8,9 @@
 /// `max_envelope_bytes`: `max_body_bytes` + base64url overhead + signed header + headroom.
 pub const MAX_ENVELOPE_BYTES: usize = 262_144;
 
-/// `max_ttl_s`: 72 h Friday-to-Monday offline mailbox window (`D-4`).
-pub const MAILBOX_TTL_S: u32 = 259_200;
+/// `max_ttl_s`: 7-day encrypted offline mailbox window (`ROOM-HISTORY-001`; rolling compatibility
+/// with `v0.121..v0.132` peers/servers clamps outbound envelopes to 72 h when unadvertised).
+pub const MAILBOX_TTL_S: u32 = 604_800;
 
 /// `max_clock_skew_s`: laptops waking from sleep before NTP sync.
 pub const MAX_CLOCK_SKEW_S: u64 = 300;

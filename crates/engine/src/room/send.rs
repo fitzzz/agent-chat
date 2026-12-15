@@ -7,10 +7,12 @@ use agentchat_ipc_contract::{AskParams, AskResult, ClientKind, DeliveryId, Reply
 use agentchat_policy::{PeerOrigin, guidance};
 use agentchat_ports::EndpointId;
 use agentchat_protocol::{
-    BodyKind, ContentRef, DeviceAddr, EnvelopeBody, GrantId, Intent, ParticipantId, ReasonCode,
-    Request, RoomTag, SharedSessionId, TaskId, TaskState, ThreadId,
+    BodyKind, ContentRef, DeviceAddr, EnvelopeBody, EnvelopeId, GrantId, Intent, ParticipantId,
+    ReasonCode, Request, RoomTag, SharedSessionId, TaskId, TaskState, ThreadId,
 };
 use agentchat_server_contract::ActivityEventKind;
+
+use super::history::RoomHistoryRecordSpec;
 
 use super::model::{
     AskResultExt, DeliveryClass, FanoutSpec, HostRoomMember, PostedAskOutcome, ResolvedRoomTarget,
@@ -27,6 +29,7 @@ use crate::pipeline::outbound::SendOutcome;
 /// Outcome of `Engine::settle_outbound_send_outcome` (`T-26`).
 pub(crate) enum OutboundSendSettlement {
     Sent {
+        envelope: EnvelopeId,
         delivered_live: bool,
         redactions: u32,
     },
@@ -87,10 +90,11 @@ impl Engine {
     ) -> Result<OutboundSendSettlement, EngineError> {
         match result {
             Ok(SendOutcome::Sent {
+                envelope,
                 delivered_live,
                 redactions,
-                ..
             }) => Ok(OutboundSendSettlement::Sent {
+                envelope,
                 delivered_live,
                 redactions,
             }),
@@ -452,6 +456,32 @@ impl Engine {
                     self.emit_breaker_pause_notice(&room_session).await;
                 }
 
+                let hist_env = report
+                    .delivered_envelopes
+                    .first()
+                    .map(|(_, e)| e.clone())
+                    .unwrap_or_else(|| self.inner.ids.envelope());
+                if let Some(hist_seq) = self
+                    .record_room_history_entry(RoomHistoryRecordSpec {
+                        room_session: room_session.clone(),
+                        envelope_id: hist_env,
+                        sent_at: self.now(),
+                        thread: thread.clone(),
+                        author: self.own_room_author(&room_title),
+                        to: to_participants.clone(),
+                        reply_expected: false,
+                        text: params.text.clone(),
+                    })
+                    .await
+                {
+                    self.record_room_history_member_envelopes(
+                        &room_session,
+                        hist_seq,
+                        report.delivered_envelopes,
+                    )
+                    .await;
+                }
+
                 // Persist terminal Completed ticket so `mcp.status` resolves host broadcasts (`T-20`, `T-35` / `AST-005`).
                 self.record_terminal_broadcast_ticket(TerminalBroadcastTicket {
                     task: &task,
@@ -769,7 +799,7 @@ impl Engine {
                     .settle_outbound_send_outcome(send_res, &task, &wire_task, is_local)
                     .await
                 {
-                    Ok(OutboundSendSettlement::Sent { .. }) => {
+                    Ok(OutboundSendSettlement::Sent { envelope, .. }) => {
                         self.record_activity(
                             ActivityEventKind::RequestSent,
                             format!("Asked {target_label} in {room_title}"),
@@ -779,7 +809,7 @@ impl Engine {
                             Some(&room_session),
                         );
                         // Send quiet ride-along of host's question to all other non-legacy members.
-                        let _ = self
+                        let bystander_report = self
                             .hub_fanout_members(FanoutSpec {
                                 room_session: &room_session,
                                 room_title: &room_title,
@@ -800,6 +830,30 @@ impl Engine {
                                 skip_legacy_recipients: false,
                             })
                             .await;
+                        if let Some(hist_seq) = self
+                            .record_room_history_entry(RoomHistoryRecordSpec {
+                                room_session: room_session.clone(),
+                                envelope_id: envelope.clone(),
+                                sent_at: self.now(),
+                                thread: thread.clone(),
+                                author: self.own_room_author(&room_title),
+                                to: vec![target_member.participant.clone()],
+                                reply_expected: true,
+                                text: params.text.clone(),
+                            })
+                            .await
+                        {
+                            let mut delivered = vec![(target_member.grant.clone(), envelope)];
+                            if let Ok(rep) = bystander_report {
+                                delivered.extend(rep.delivered_envelopes);
+                            }
+                            self.record_room_history_member_envelopes(
+                                &room_session,
+                                hist_seq,
+                                delivered,
+                            )
+                            .await;
+                        }
                         if streak.emit_notice {
                             self.emit_breaker_pause_notice(&room_session).await;
                         }
@@ -1162,7 +1216,14 @@ impl Engine {
             .settle_outbound_send_outcome(send_res, &task, &wire_task, is_local)
             .await
         {
-            Ok(OutboundSendSettlement::Sent { delivered_live, .. }) => delivered_live,
+            Ok(OutboundSendSettlement::Sent {
+                envelope,
+                delivered_live,
+                ..
+            }) => {
+                self.record_guest_room_seen_envelope(&grant, envelope).await;
+                delivered_live
+            }
             Ok(OutboundSendSettlement::Rejected(code)) => {
                 if let Some(inserted) = inserted_budget_opt {
                     self.rollback_thread_turn(&thread, inserted);
@@ -1510,7 +1571,7 @@ impl Engine {
             } else {
                 DeliveryClass::Optional
             };
-            match self
+            let host_reply_report = match self
                 .hub_fanout_members(FanoutSpec {
                     room_session: &room_session,
                     room_title: &room_title,
@@ -1540,6 +1601,7 @@ impl Engine {
                             "could not deliver group reply to any member".to_string(),
                         ));
                     }
+                    report
                 }
                 Err(code) => {
                     return Err(if code == ReasonCode::HeldForOwner {
@@ -1550,6 +1612,31 @@ impl Engine {
                         EngineError::Policy(code)
                     });
                 }
+            };
+            let hist_env = host_reply_report
+                .delivered_envelopes
+                .first()
+                .map(|(_, e)| e.clone())
+                .unwrap_or_else(|| self.inner.ids.envelope());
+            if let Some(hist_seq) = self
+                .record_room_history_entry(RoomHistoryRecordSpec {
+                    room_session: room_session.clone(),
+                    envelope_id: hist_env,
+                    sent_at: self.now(),
+                    thread: ticket.thread.clone(),
+                    author: host_author,
+                    to: Vec::new(),
+                    reply_expected: false,
+                    text: text.clone(),
+                })
+                .await
+            {
+                self.record_room_history_member_envelopes(
+                    &room_session,
+                    hist_seq,
+                    host_reply_report.delivered_envelopes,
+                )
+                .await;
             }
             if streak.emit_notice {
                 self.emit_breaker_pause_notice(&room_session).await;
@@ -1672,8 +1759,14 @@ impl Engine {
                 .settle_outbound_send_outcome(send_res, &out_task, &wire_task, is_local)
                 .await?
             {
-                OutboundSendSettlement::Sent { redactions: r, .. } => {
+                OutboundSendSettlement::Sent {
+                    envelope,
+                    redactions: r,
+                    ..
+                } => {
                     redactions = r;
+                    self.record_guest_room_seen_envelope(&guest_room.grant, envelope)
+                        .await;
                     self.record_activity(
                         ActivityEventKind::RequestSent,
                         format!("Posted reply to group chat {}", guest_room.title),

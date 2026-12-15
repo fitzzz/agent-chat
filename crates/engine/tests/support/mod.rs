@@ -79,6 +79,7 @@ pub struct DirState {
     pub reconfigured_urls: Vec<String>,
     pub credentials_cleared: usize,
     pub seq: u64,
+    pub mailbox_ttl_s: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,7 +107,8 @@ impl Directory for NodeDirectory {
         'a: 'b,
         Self: 'b,
     {
-        Box::pin(async {
+        Box::pin(async move {
+            let mailbox_ttl_s = self.team.lock().mailbox_ttl_s.unwrap_or(604_800);
             Ok(ServerInfo {
                 api_version: 1,
                 product_name: "agent-chat".into(),
@@ -114,7 +116,7 @@ impl Directory for NodeDirectory {
                 supports_ws_relay: true,
                 supports_sse_fallback: true,
                 max_envelope_bytes: 262_144,
-                mailbox_ttl_s: 259_200,
+                mailbox_ttl_s,
             })
         })
     }

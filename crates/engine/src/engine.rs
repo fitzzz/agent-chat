@@ -705,6 +705,23 @@ pub struct State {
     pub fanout_sent_by_envelope: BTreeMap<EnvelopeId, BTreeSet<GrantId>>,
     /// Per-grant alternating-epoch `RoomState` notice rate limiter (`(window_start, count)`, `T-35`).
     pub room_state_epoch_rate: BTreeMap<GrantId, (Timestamp, u32)>,
+    /// Server's advertised `mailbox_ttl_s` from `/.well-known/agent-chat` (`ROOM-HISTORY-001`).
+    /// Defaults to `LEGACY_MAX_TTL_S` (72 h) until discovered for zero-breaking rolling compat.
+    pub server_mailbox_ttl_s: Option<u32>,
+    /// Peer-advertised wire capabilities per `GrantId` (from `SessionConnect.caps` /
+    /// `RoomState.caps`), persisted encrypted in `agentchat/peer-grant-caps`.
+    pub peer_grant_caps: BTreeMap<GrantId, BTreeSet<String>>,
+    /// Host-side bounded encrypted room history ring buffers keyed by host `SharedSessionId`,
+    /// persisted encrypted in `agentchat/room-history` (`ICR ROOM-HISTORY-001`).
+    pub room_history: BTreeMap<SharedSessionId, VecDeque<agentchat_protocol::RoomHistoryEntry>>,
+    /// Per-member delivered `EnvelopeId`s keyed by `(host_session -> member_grant -> history_seq)`
+    /// so `Control::RoomHistoryReplay` matches each member's 7-day mailbox `EnvelopeId`.
+    pub room_history_member_envelopes:
+        BTreeMap<SharedSessionId, BTreeMap<GrantId, BTreeMap<u64, EnvelopeId>>>,
+    /// Guest-side in-flight `Control::RoomHistoryRequest` dedup guard (`(target_seq, sent_at)`).
+    pub in_flight_history_requests: BTreeMap<GrantId, (u64, Timestamp)>,
+    /// Per-endpoint timestamp of the last fired wake ring for burst coalescing (`catchup_coalesce_ms`).
+    pub last_wake_ring_at: BTreeMap<EndpointId, Timestamp>,
 }
 
 /// Shared engine internals (all ports are injected; zero concrete adapters, Law L4).
@@ -1749,6 +1766,64 @@ impl Engine {
         self.inner.views.emit(&DomainEvent::SessionsUpdated(rows));
     }
 
+    /// Returns `true` when `endpoint` is idle and already received a wake ring within
+    /// `limits.catchup_coalesce_ms` while at least one other unleased wakeable item is still
+    /// sitting in `st.inbox` (`ICR ROOM-HISTORY-001` burst coalescing).
+    pub(crate) fn should_coalesce_wake_ring(
+        &self,
+        endpoint: &EndpointId,
+        exclude_task: &TaskId,
+    ) -> bool {
+        let coalesce_ms = u64::from(self.limits().catchup_coalesce_ms);
+        if coalesce_ms == 0 {
+            return false;
+        }
+        let now = self.now();
+        let st = self.state();
+        if st.turns.contains_key(endpoint) {
+            return false;
+        }
+        let Some(last_ring) = st.last_wake_ring_at.get(endpoint) else {
+            return false;
+        };
+        if now.as_millis().saturating_sub(last_ring.as_millis()) >= coalesce_ms {
+            return false;
+        }
+        st.inbox.iter().any(|e| {
+            e.endpoint.as_ref() == Some(endpoint)
+                && e.lease.is_none()
+                && !e.human_only
+                && !e.quiet_ride_along
+                && e.item.ticket != *exclude_task
+        })
+    }
+
+    /// Decorates a Ring-0 wake `SafeLabel` title with `(N unread)` when multiple unleased
+    /// wakeable items are queued for `endpoint` so the agent drains everything in one `inbox()`.
+    pub(crate) fn decorate_wake_title(&self, endpoint: &EndpointId, base_title: &str) -> String {
+        let count = {
+            let st = self.state();
+            st.inbox
+                .iter()
+                .filter(|e| {
+                    e.endpoint.as_ref() == Some(endpoint)
+                        && e.lease.is_none()
+                        && !e.human_only
+                        && !e.quiet_ride_along
+                })
+                .count()
+        };
+        if count > 1 {
+            sanitize_label(
+                &format!("{base_title} ({count} unread)"),
+                MAX_LABEL_CHARS,
+                base_title,
+            )
+        } else {
+            base_title.to_string()
+        }
+    }
+
     /// Non-transactional host wake with a durable ring ledger (crash boundary 4): writes
     /// `dispatching` BEFORE calling the connector and NEVER retries an uncertain wake.
     pub(crate) async fn ring_with_ledger(
@@ -1760,6 +1835,9 @@ impl Engine {
         if self.state().uncertain_ring_tasks.contains(task) {
             return Ok(DeliveryOutcome::Uncertain);
         }
+        if self.should_coalesce_wake_ring(endpoint, task) {
+            return Ok(DeliveryOutcome::Queued);
+        }
         let attempt = self
             .inner
             .store
@@ -1770,6 +1848,9 @@ impl Engine {
             .endpoints
             .ring(endpoint, doorbell, RingMode::IdleOrQueue)
             .await;
+        self.state()
+            .last_wake_ring_at
+            .insert(endpoint.clone(), self.now());
         let (status, outcome) = match outcome {
             Ok(DeliveryOutcome::Delivered { native_turn }) => (
                 RingAttemptStatus::Delivered,

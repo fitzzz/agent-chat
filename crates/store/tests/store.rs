@@ -997,24 +997,38 @@ async fn housekeeping_prunes_inbox_seen_envelopes_and_old_terminal_outbox_and_me
         Accepted::Duplicate
     );
 
-    // Pass 2: 4 days later (> 72h + 2*skew) -> unprocessed inbox and seen_envelopes pruned.
-    let rep2 = store
+    // Pass 1b: 4 days later (< 7d + 2*skew) -> unprocessed inbox & seen_envelopes are still kept.
+    let rep_mid = store
         .prune(NOW.saturating_add_secs(4 * 86_400), &policy)
+        .await
+        .unwrap();
+    assert_eq!(rep_mid.inbox_pruned, 0);
+    assert_eq!(rep_mid.seen_envelopes_pruned, 0);
+    assert_eq!(rep_mid.outbox_pruned, 0);
+    assert_eq!(rep_mid.messages_pruned, 0);
+    assert!(store.inbox_get(&in_unprocessed).unwrap().is_some());
+
+    // Pass 2: 8 days later (> 7d + 2*skew and > 7d terminal outbox retention) -> unprocessed inbox,
+    // seen_envelopes, and terminal outbox rows pruned; 30d messages retained.
+    let rep2 = store
+        .prune(NOW.saturating_add_secs(8 * 86_400), &policy)
         .await
         .unwrap();
     assert_eq!(rep2.inbox_pruned, 1);
     assert_eq!(rep2.seen_envelopes_pruned, 2);
-    assert_eq!(rep2.outbox_pruned, 0);
+    assert_eq!(rep2.outbox_pruned, 2);
     assert_eq!(rep2.messages_pruned, 0);
     assert!(store.inbox_get(&in_unprocessed).unwrap().is_none());
+    assert!(store.outbox_state(&out_acked).unwrap().is_none());
+    assert!(store.outbox_state(&out_expiring).unwrap().is_none());
 
-    // Pass 3: 31 days later -> terminal outbox rows (acked + failed) and their messages pruned,
-    // while `out_active` (still Reserved, expires in 40d) and its outbound message remain intact.
+    // Pass 3: 31 days later -> unreferenced messages pruned, while `out_active` (still Reserved,
+    // expires in 40d) and its outbound message remain intact.
     let rep3 = store
         .prune(NOW.saturating_add_secs(31 * 86_400), &policy)
         .await
         .unwrap();
-    assert_eq!(rep3.outbox_pruned, 2);
+    assert_eq!(rep3.outbox_pruned, 0);
     assert_eq!(rep3.messages_pruned, 2);
     assert!(store.outbox_state(&out_acked).unwrap().is_none());
     assert!(store.outbox_state(&out_expiring).unwrap().is_none());

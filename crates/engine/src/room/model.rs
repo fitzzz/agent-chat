@@ -6,8 +6,9 @@ use agentchat_ipc_contract::{AskResult, WakePath};
 use agentchat_policy::{Cleared, InboundDelivery, PeerOrigin};
 use agentchat_ports::{EndpointId, SharedSessionRecord};
 use agentchat_protocol::{
-    ContentRef, DeviceAddr, DeviceId, GrantId, Intent, ParticipantId, ReasonCode, RoomAuthor,
-    RoomMember, RoomTag, ShareId, SharedSessionId, TaskId, TaskState, ThreadId, Timestamp,
+    ContentRef, DeviceAddr, DeviceId, EnvelopeId, GrantId, Intent, ParticipantId, ReasonCode,
+    RoomAuthor, RoomMember, RoomTag, ShareId, SharedSessionId, TaskId, TaskState, ThreadId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -168,6 +169,9 @@ pub struct HostRoom {
     /// Bounded LRU (64/member) of recent reply-optional relay tasks for guest rollback detection (`T-19`).
     #[serde(skip)]
     pub recent_optional_tasks: BTreeMap<GrantId, VecDeque<TaskId>>,
+    /// Latest monotonic room history sequence recorded in `agentchat/room-history` (`ROOM-HISTORY-001`).
+    #[serde(default)]
+    pub latest_history_seq: u64,
 }
 
 impl HostRoom {
@@ -191,6 +195,7 @@ impl HostRoom {
             epoch,
             next_seq_by_member: BTreeMap::new(),
             recent_optional_tasks: BTreeMap::new(),
+            latest_history_seq: 0,
         }
     }
 
@@ -306,6 +311,29 @@ pub struct GuestRoom {
     /// non-auto post or epoch change, `T-35` / `OPUS-05`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_pause_notice_epoch: Option<u64>,
+    /// Highest host room history sequence observed by this guest (`ROOM-HISTORY-001`).
+    #[serde(default)]
+    pub last_seen_history_seq: u64,
+    /// Bounded LRU (256) of recently observed room `EnvelopeId`s for 7-day mailbox vs replay dedup.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub seen_envelope_ids: VecDeque<EnvelopeId>,
+}
+
+/// Maximum recent room `EnvelopeId`s retained per `GuestRoom` for replay deduplication.
+pub(crate) const MAX_GUEST_SEEN_ENVELOPES: usize = 256;
+
+impl GuestRoom {
+    /// Records `id` in the bounded per-room seen set (returns `true` if newly inserted).
+    pub fn record_seen_envelope(&mut self, id: EnvelopeId) -> bool {
+        if self.seen_envelope_ids.contains(&id) {
+            return false;
+        }
+        if self.seen_envelope_ids.len() >= MAX_GUEST_SEEN_ENVELOPES {
+            self.seen_envelope_ids.pop_front();
+        }
+        self.seen_envelope_ids.push_back(id);
+        true
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -498,6 +526,7 @@ pub(crate) struct FanoutSpec<'a> {
 pub(crate) struct FanoutReport {
     pub delivered_labels: Vec<String>,
     pub delivered_grants: Vec<GrantId>,
+    pub delivered_envelopes: Vec<(GrantId, EnvelopeId)>,
     pub pruned_grants: Vec<GrantId>,
 }
 

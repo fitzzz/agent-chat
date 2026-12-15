@@ -218,7 +218,7 @@ impl Engine {
                 grantee_session_title: session.title.clone(),
                 grantee_runs_in: session.runs_in.clone(),
                 proof: B64(proof),
-                caps: vec![CAP_ROOM_V1.to_string()],
+                caps: crate::room::local_wire_caps(),
             }),
         };
         // Persist mirror grant only after verifying SessionConnect is accepted by outbound policy
@@ -618,6 +618,7 @@ impl Engine {
         let _ = runs_in;
         self.inner.store.put_received_share(&record).await?;
         self.state().revoked_received.remove(grant);
+        self.record_peer_grant_caps(grant, caps).await;
         let legacy = !caps.iter().any(|c| c == CAP_ROOM_V1);
         self.host_room_register_member(crate::room::MemberRegistration {
             owner_session: &owner_session,
@@ -723,6 +724,8 @@ impl Engine {
                 st.thread_auto_turns.retain(|(g, _), _| g != grant);
                 st.thread_auto_turns_order.retain(|(g, _)| g != grant);
                 st.grant_expiries.remove(grant);
+                st.peer_grant_caps.remove(grant);
+                st.in_flight_history_requests.remove(grant);
             }
             (
                 closed_tickets,

@@ -135,9 +135,10 @@ fn g1_freshness() {
         check(NOW.saturating_sub_secs(3_600), 3_600),
         InboundVerdict::Deliver(_)
     ));
-    // ttl above max / zero.
+    // ttl at 7-day max is accepted; above max or zero is rejected.
+    assert!(matches!(check(NOW, 604_800), InboundVerdict::Deliver(_)));
     assert_eq!(
-        last_stage(&check(NOW, 259_201)).2.as_deref(),
+        last_stage(&check(NOW, 604_801)).2.as_deref(),
         Some("g1:ttl_out_of_range")
     );
     assert_eq!(

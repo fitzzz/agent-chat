@@ -124,6 +124,27 @@ mod tests {
     }
 
     #[test]
+    fn seven_day_mailbox_ttl_and_relay_storage_caps() {
+        use crate::domain::limits::{
+            MAILBOX_MAX_BYTES_PER_GRANT, MAILBOX_MAX_BYTES_PER_RECIPIENT,
+            MAILBOX_MAX_ROWS_PER_RECIPIENT,
+        };
+
+        assert_eq!(MAILBOX_TTL_S, 604_800);
+        assert_eq!(
+            check_timing(&header(NOW, 604_800), NOW),
+            Ok(NOW + 604_800_000)
+        );
+        assert_eq!(
+            check_timing(&header(NOW, 604_801), NOW),
+            Err(ReasonCode::PolicyDenied)
+        );
+        assert_eq!(MAILBOX_MAX_BYTES_PER_RECIPIENT, 64 * 1024 * 1024);
+        assert_eq!(MAILBOX_MAX_ROWS_PER_RECIPIENT, 1_000);
+        assert_eq!(MAILBOX_MAX_BYTES_PER_GRANT, 16 * 1024 * 1024);
+    }
+
+    #[test]
     fn size_limit_counts_exact_serialized_json_bytes() {
         let small = SealedEnvelope {
             hdr: B64(vec![0; 300]),

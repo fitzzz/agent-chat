@@ -280,6 +280,13 @@
         {
           "description": "Host hub -> room_v1-capable guest: authoritative group-chat roster snapshot\n(ICR GROUP-CHAT-001). Sent ONLY to peers advertising `\"room_v1\"` in `SessionConnect.caps`.",
           "properties": {
+            "caps": {
+              "description": "Host-advertised peer capabilities (e.g. `[\"room_v1\", \"ttl_7d_v1\", \"room_history_v1\"]`).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "control": {
               "const": "room_state",
               "type": "string"
@@ -292,6 +299,12 @@
             },
             "grant": {
               "$ref": "#/$defs/GrantId"
+            },
+            "latest_history_seq": {
+              "description": "Latest monotonic room history sequence recorded by the host hub (ICR ROOM-HISTORY-001).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
             },
             "members": {
               "items": {
@@ -318,6 +331,84 @@
             "rev",
             "title",
             "members"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Guest -> host hub: request missed encrypted room history after `after_seq`\n(ICR ROOM-HISTORY-001). Sent ONLY when both peers advertised `\"room_history_v1\"`.",
+          "properties": {
+            "after_seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "control": {
+              "const": "room_history_request",
+              "type": "string"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "limit": {
+              "default": 0,
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "session": {
+              "$ref": "#/$defs/SharedSessionId"
+            }
+          },
+          "required": [
+            "control",
+            "grant",
+            "session",
+            "after_seq"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Host hub -> guest: bounded chronological replay of missed room history\n(ICR ROOM-HISTORY-001). Sent ONLY when the member advertised `\"room_history_v1\"`.",
+          "properties": {
+            "control": {
+              "const": "room_history_replay",
+              "type": "string"
+            },
+            "entries": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/RoomHistoryEntry"
+              },
+              "type": "array"
+            },
+            "from_seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            },
+            "session": {
+              "$ref": "#/$defs/SharedSessionId"
+            },
+            "to_seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "truncated": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "control",
+            "grant",
+            "session",
+            "from_seq",
+            "to_seq"
           ],
           "type": "object"
         }
@@ -547,6 +638,50 @@
         "participant",
         "device",
         "display_name"
+      ],
+      "type": "object"
+    },
+    "RoomHistoryEntry": {
+      "description": "One chronological room message recorded by the host hub for encrypted catch-up replay\n(ICR ROOM-HISTORY-001).",
+      "properties": {
+        "author": {
+          "$ref": "#/$defs/RoomAuthor"
+        },
+        "envelope_id": {
+          "$ref": "#/$defs/EnvelopeId"
+        },
+        "reply_expected": {
+          "default": false,
+          "type": "boolean"
+        },
+        "sent_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        },
+        "thread": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "to": {
+          "items": {
+            "$ref": "#/$defs/ParticipantId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "seq",
+        "envelope_id",
+        "sent_at",
+        "thread",
+        "author",
+        "text"
       ],
       "type": "object"
     },

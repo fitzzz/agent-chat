@@ -168,11 +168,24 @@ fn default_limits_validate_and_invariants_bite() {
     bad.max_envelope_bytes = bad.max_body_bytes;
     assert!(bad.validate().is_err());
     let mut bad = l.clone();
-    bad.max_ttl_s = 8 * 86_400;
+    bad.max_ttl_s = 9 * 86_400;
     assert!(
         bad.validate().is_err(),
         "mailbox TTL must fit the KEM retention window"
     );
+    let mut bad = l.clone();
+    bad.room_history_max_entries = 0;
+    assert!(bad.validate().is_err());
+    let mut bad = l.clone();
+    bad.room_history_max_entries = 201;
+    assert!(bad.validate().is_err());
+    let mut bad = l.clone();
+    bad.catchup_coalesce_ms = 10_001;
+    assert!(bad.validate().is_err());
+    let mut ok_edges = l.clone();
+    ok_edges.room_history_max_entries = 200;
+    ok_edges.catchup_coalesce_ms = 0;
+    ok_edges.validate().unwrap();
     let mut bad = l.clone();
     bad.max_refs = 64;
     assert!(bad.validate().is_err());

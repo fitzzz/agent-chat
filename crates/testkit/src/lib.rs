@@ -560,6 +560,7 @@ struct SimNetInner {
     queued: BTreeMap<DeviceAddr, Vec<Incoming>>,
     acked: Vec<AckToken>,
     nacked: Vec<AckToken>,
+    sent_headers: Vec<agentchat_protocol::EnvelopeHeader>,
     cursor: u64,
 }
 
@@ -621,6 +622,17 @@ impl SimNet {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.nacked.clone()
     }
+
+    #[must_use]
+    pub fn sent_headers(&self) -> Vec<agentchat_protocol::EnvelopeHeader> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.sent_headers.clone()
+    }
+
+    pub fn clear_sent_headers(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.sent_headers.clear();
+    }
 }
 
 #[derive(Clone)]
@@ -666,6 +678,7 @@ impl Link for SimLink {
         let header: agentchat_protocol::EnvelopeHeader =
             serde_json::from_slice(envelope.hdr.as_bytes())
                 .map_err(|e| LinkError::Io(e.to_string()))?;
+        guard.sent_headers.push(header.clone());
         let item = Incoming {
             envelope: envelope.clone(),
             ack: AckToken {
@@ -748,6 +761,7 @@ struct DirectoryState {
     managed_sessions: Option<Vec<ManagedSessionDto>>,
     find_participants_calls: usize,
     devices_calls: usize,
+    mailbox_ttl_s: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -770,11 +784,22 @@ impl FakeDirectory {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.setting_requests.push(req);
     }
+
+    pub fn set_mailbox_ttl_s(&self, ttl_s: u32) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.mailbox_ttl_s = Some(ttl_s);
+    }
 }
 
 #[async_trait]
 impl Directory for FakeDirectory {
     async fn server_info(&self) -> Result<ServerInfo, DirectoryError> {
+        let mailbox_ttl_s = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mailbox_ttl_s
+            .unwrap_or(604_800);
         Ok(ServerInfo {
             api_version: 1,
             product_name: "agent-chat".to_string(),
@@ -782,7 +807,7 @@ impl Directory for FakeDirectory {
             supports_ws_relay: true,
             supports_sse_fallback: true,
             max_envelope_bytes: 262_144,
-            mailbox_ttl_s: 259_200,
+            mailbox_ttl_s,
         })
     }
 

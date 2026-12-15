@@ -7,12 +7,12 @@
 
 use agentchat_crypto::{CryptoError, DeviceKeys};
 use agentchat_policy::{
-    Cleared, OutboundContext, OutboundMessage, OutboundVerdict, evaluate_outbound,
+    Cleared, LEGACY_MAX_TTL_S, OutboundContext, OutboundMessage, OutboundVerdict, evaluate_outbound,
 };
 use agentchat_ports::{LinkError, OutboxState, PinnedPeerDevice};
 use agentchat_protocol::{
-    BodyKind, Control, DeviceAddr, DevicePublicKeys, EnvelopeBody, EnvelopeHeader, EnvelopeId,
-    GrantId, PROTOCOL_VERSION, ReasonCode, SealedEnvelope, Timestamp,
+    BodyKind, CAP_TTL_7D_V1, Control, DeviceAddr, DevicePublicKeys, EnvelopeBody, EnvelopeHeader,
+    EnvelopeId, GrantId, PROTOCOL_VERSION, ReasonCode, SealedEnvelope, Timestamp,
 };
 use agentchat_scanner::Severity;
 use rand_core::CryptoRng;
@@ -67,6 +67,32 @@ pub fn backoff_secs(attempts: u32, jitter: u64) -> u64 {
 }
 
 impl Engine {
+    /// Computes the rolling-compatible outbound envelope TTL for `grant` (`ICR ROOM-HISTORY-001`):
+    /// uses up to 7 days (`limits.max_ttl_s.min(server_mailbox_ttl_s)`) ONLY when the peer
+    /// advertised `CAP_TTL_7D_V1` AND the connected server advertised `mailbox_ttl_s >= 604_800`;
+    /// otherwise clamps to `LEGACY_MAX_TTL_S` (72 h) so legacy `v0.121..v0.132` peers and servers
+    /// never reject envelopes at G1.
+    pub(crate) fn effective_outbound_ttl_s(&self, grant: &GrantId, is_loopback: bool) -> u32 {
+        let max_ttl = self.limits().max_ttl_s;
+        if is_loopback {
+            return max_ttl;
+        }
+        let (server_ttl, peer_supports_7d) = {
+            let st = self.state();
+            let server_ttl = st.server_mailbox_ttl_s.unwrap_or(LEGACY_MAX_TTL_S);
+            let peer_supports_7d = st
+                .peer_grant_caps
+                .get(grant)
+                .is_some_and(|caps| caps.contains(CAP_TTL_7D_V1));
+            (server_ttl, peer_supports_7d)
+        };
+        if peer_supports_7d && server_ttl >= 604_800 {
+            max_ttl.min(server_ttl)
+        } else {
+            LEGACY_MAX_TTL_S.min(max_ttl).min(server_ttl)
+        }
+    }
+
     /// Runs `body` through the full outbound pipeline toward a pinned peer device (or tentative
     /// `PendingRedeem` owner keys solely for `Control::ShareRedeem`).
     pub(crate) async fn send_body(
@@ -180,7 +206,7 @@ impl Engine {
             }
         };
 
-        let ttl_s = self.limits().max_ttl_s;
+        let ttl_s = self.effective_outbound_ttl_s(grant, loopback_from_endpoint.is_some());
         let header = EnvelopeHeader {
             v: PROTOCOL_VERSION,
             id: envelope_id.clone(),

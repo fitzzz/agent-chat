@@ -73,6 +73,8 @@ fn room_state_control_requires_matching_grant_and_member_cap() {
         title: "Business Automation Plan".to_string(),
         members: (0..8u8).map(|i| sample_member(i + 1, i == 0)).collect(),
         epoch: 1,
+        latest_history_seq: 0,
+        caps: Vec::new(),
     }));
     let opened_ok = w.open(&ok_body);
     validate_control_envelope(&opened_ok, &ok_body, NOW, &limits).unwrap();
@@ -89,6 +91,8 @@ fn room_state_control_requires_matching_grant_and_member_cap() {
         title: "Business Automation Plan".to_string(),
         members: vec![sample_member(1, true)],
         epoch: 1,
+        latest_history_seq: 0,
+        caps: Vec::new(),
     }));
     let opened_bad_grant = w.open(&bad_grant);
     assert!(validate_control_envelope(&opened_bad_grant, &bad_grant, NOW, &limits).is_err());
@@ -108,6 +112,8 @@ fn room_state_control_requires_matching_grant_and_member_cap() {
         title: "Crowded".to_string(),
         members: (0..9u8).map(|i| sample_member(i + 1, i == 0)).collect(),
         epoch: 1,
+        latest_history_seq: 0,
+        caps: Vec::new(),
     }));
     let opened_many = w.open(&too_many);
     assert!(validate_control_envelope(&opened_many, &too_many, NOW, &limits).is_err());
@@ -274,6 +280,8 @@ fn evaluate_outbound_redacts_secrets_in_room_state_and_author_titles() {
         title: format!("room {secret}"),
         members: vec![member],
         epoch: 1,
+        latest_history_seq: 0,
+        caps: Vec::new(),
     }));
     let ctx = OutboundContext {
         envelope_id: EnvelopeId::from_timestamp_and_random(NOW.0, [0x44; 10]),
@@ -385,4 +393,168 @@ fn rebind_room_local_delivery_rebinds_task_and_projects_reply_into_request() {
     assert_eq!(req.intent, Intent::Ask);
     assert_eq!(req.text, "The billing table uses UTC.");
     assert_eq!(req.room, Some(room_tag));
+}
+
+#[test]
+fn room_history_controls_validate_inbound_and_outbound_dlp() {
+    use agentchat_policy::build_room_catchup_doorbell;
+    use agentchat_protocol::{RoomHistoryEntry, ThreadId, Timestamp};
+
+    let w = World::new();
+    let limits = Limits::default();
+    let scanner = Scanner::with_default_rules(&[], PathPolicy::default(), [0; 16]).unwrap();
+
+    // 1. RoomHistoryRequest requires matching grant.
+    let ok_req = body(BodyKind::Control(Control::RoomHistoryRequest {
+        grant: grant_id(),
+        session: session(),
+        after_seq: 0,
+        limit: 50,
+    }));
+    let opened_req = w.open(&ok_req);
+    validate_control_envelope(&opened_req, &ok_req, NOW, &limits).unwrap();
+    assert!(matches!(
+        evaluate_inbound(&opened_req, &ok_req, &Ctx::new(&w).ctx()),
+        InboundVerdict::Deliver(_)
+    ));
+
+    let bad_req = body(BodyKind::Control(Control::RoomHistoryRequest {
+        grant: GrantId::from_timestamp_and_random(NOW.0, [0x98; 10]),
+        session: session(),
+        after_seq: 0,
+        limit: 50,
+    }));
+    let opened_bad_req = w.open(&bad_req);
+    assert!(validate_control_envelope(&opened_bad_req, &bad_req, NOW, &limits).is_err());
+
+    let mk_entry = |seq: u64, text: &str| RoomHistoryEntry {
+        seq,
+        envelope_id: EnvelopeId::from_timestamp_and_random(NOW.0 + seq, [seq as u8; 10]),
+        sent_at: Timestamp(NOW.0 + seq * 1_000),
+        thread: ThreadId::from_timestamp_and_random(NOW.0, [0x33; 10]),
+        author: RoomAuthor {
+            participant: ParticipantId::from_timestamp_and_random(NOW.0, [1; 10]),
+            device: DeviceId::from_timestamp_and_random(NOW.0, [2; 10]),
+            handle: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            session_title: "Plan".to_string(),
+        },
+        to: Vec::new(),
+        reply_expected: false,
+        text: text.to_string(),
+    };
+
+    // 2. RoomHistoryReplay accepts valid monotonic entries and mints a Law-L6 catch-up doorbell.
+    let ok_replay = body(BodyKind::Control(Control::RoomHistoryReplay {
+        grant: grant_id(),
+        session: session(),
+        from_seq: 1,
+        to_seq: 2,
+        truncated: false,
+        entries: vec![mk_entry(1, "hello"), mk_entry(2, "world")],
+    }));
+    let opened_replay = w.open(&ok_replay);
+    validate_control_envelope(&opened_replay, &ok_replay, NOW, &limits).unwrap();
+    assert!(matches!(
+        evaluate_inbound(&opened_replay, &ok_replay, &Ctx::new(&w).ctx()),
+        InboundVerdict::Deliver(_)
+    ));
+    let bell = build_room_catchup_doorbell(
+        &opened_replay,
+        &ok_replay,
+        "Alice",
+        "Plan (2 missed)",
+        TaskId::from_timestamp_and_random(NOW.0, [0x55; 10]),
+        NOW,
+    )
+    .expect("catch-up doorbell minted");
+    assert_eq!(
+        bell.get().kind,
+        agentchat_policy::DoorbellKind::LiveQuestion
+    );
+    assert!(
+        build_room_catchup_doorbell(
+            &opened_req,
+            &ok_req,
+            "Alice",
+            "Plan",
+            TaskId::from_timestamp_and_random(NOW.0, [0x55; 10]),
+            NOW,
+        )
+        .is_none()
+    );
+
+    // 3. Reject non-monotonic seq, out-of-range seq, and > room_history_max_entries.
+    let non_monotonic = body(BodyKind::Control(Control::RoomHistoryReplay {
+        grant: grant_id(),
+        session: session(),
+        from_seq: 1,
+        to_seq: 2,
+        truncated: false,
+        entries: vec![mk_entry(2, "b"), mk_entry(2, "dup")],
+    }));
+    assert!(
+        validate_control_envelope(&w.open(&non_monotonic), &non_monotonic, NOW, &limits).is_err()
+    );
+    let too_many_entries = body(BodyKind::Control(Control::RoomHistoryReplay {
+        grant: grant_id(),
+        session: session(),
+        from_seq: 1,
+        to_seq: 51,
+        truncated: false,
+        entries: (1..=51).map(|i| mk_entry(i, "x")).collect(),
+    }));
+    assert!(
+        validate_control_envelope(&w.open(&too_many_entries), &too_many_entries, NOW, &limits)
+            .is_err()
+    );
+
+    // 4. Outbound DLP holds secrets in entry text and redacts secrets in author metadata.
+    let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+    let ctx = OutboundContext {
+        envelope_id: EnvelopeId::from_timestamp_and_random(NOW.0, [0x45; 10]),
+        now: NOW,
+        tainted_turn_active: false,
+        allow_redacted_low: true,
+        limits: &limits,
+    };
+    let secret_text_replay = body(BodyKind::Control(Control::RoomHistoryReplay {
+        grant: grant_id(),
+        session: session(),
+        from_seq: 1,
+        to_seq: 1,
+        truncated: false,
+        entries: vec![mk_entry(1, &format!("leaked {secret}"))],
+    }));
+    assert!(matches!(
+        evaluate_outbound(secret_text_replay, &ctx, &scanner),
+        OutboundVerdict::HoldForOwner { .. }
+    ));
+
+    let mut bad_meta_entry = mk_entry(1, "clean message");
+    bad_meta_entry.author.display_name = format!("name {secret}");
+    bad_meta_entry.author.handle = format!("h-{secret}");
+    bad_meta_entry.author.session_title = format!("title {secret}");
+    let secret_meta_replay = body(BodyKind::Control(Control::RoomHistoryReplay {
+        grant: grant_id(),
+        session: session(),
+        from_seq: 1,
+        to_seq: 1,
+        truncated: false,
+        entries: vec![bad_meta_entry],
+    }));
+    match evaluate_outbound(secret_meta_replay, &ctx, &scanner) {
+        OutboundVerdict::SendRedacted { message, removed } => {
+            assert_eq!(removed, 3);
+            let BodyKind::Control(Control::RoomHistoryReplay { entries, .. }) =
+                &message.get().body.kind
+            else {
+                panic!("expected RoomHistoryReplay");
+            };
+            assert_eq!(entries[0].author.display_name, "Member");
+            assert!(entries[0].author.handle.is_empty());
+            assert_eq!(entries[0].author.session_title, "Shared session");
+        }
+        other => panic!("expected SendRedacted for author metadata secret, got {other:?}"),
+    }
 }

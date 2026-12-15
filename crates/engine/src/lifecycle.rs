@@ -80,10 +80,12 @@ impl Engine {
         self.load_grant_expiries().await;
         self.load_grant_shares().await;
         self.load_grant_group_eligible().await;
+        self.load_peer_grant_caps().await;
         self.load_server_paired_grants().await;
         self.load_pending_server_grant_revokes().await;
         self.load_pending_server_connects().await;
         self.load_rooms().await;
+        self.load_room_history().await;
         self.load_room_relays().await;
         let before = self.state().holds.len();
         report.tampered_holds = self.restore_holds().await;
@@ -175,6 +177,7 @@ impl Engine {
                     error: None,
                 }));
         }
+        self.refresh_server_info().await;
         report.resumed_envelopes = self.resume_pending_inbox().await;
         report.resumed_envelopes += self.resume_pending_loopback().await;
         report.resumed_envelopes += self.resume_pending_answer_jobs().await;
@@ -189,6 +192,16 @@ impl Engine {
         self.sync_active_peer_presences().await;
         self.refresh_sessions_view().await;
         report
+    }
+
+    /// Refreshes the connected server's advertised `mailbox_ttl_s` from `/.well-known/agent-chat`
+    /// (`ICR ROOM-HISTORY-001`). Keeps the conservative 72 h fallback until discovered.
+    pub async fn refresh_server_info(&self) {
+        if let Ok(info) = self.inner.directory.server_info().await
+            && info.mailbox_ttl_s > 0
+        {
+            self.state().server_mailbox_ttl_s = Some(info.mailbox_ttl_s);
+        }
     }
 
     /// Publishes device keys to the directory; clears the persisted `keys_unpublished` retry flag
@@ -362,6 +375,7 @@ impl Engine {
                         let next = reachability_to_connection(reach);
                         let changed = self.apply_connection_state(next);
                         if changed && next == ConnectionState::Connected {
+                            self.refresh_server_info().await;
                             let _ = self.sync_server_sessions().await;
                             let _ = self.sync_setting_requests().await;
                             self.publish_local_presence().await;
@@ -378,6 +392,7 @@ impl Engine {
                             if !self.state().pending_loopback_ids.is_empty() {
                                 let _ = self.resume_pending_loopback().await;
                             }
+                            self.request_room_history_catchup_all().await;
                         }
                     }
                     None => liveness = None,
@@ -400,6 +415,7 @@ impl Engine {
                         self.refresh_sessions_view().await;
                     }
                     if n % SETTINGS_EVERY_TICKS == 1 {
+                        self.refresh_server_info().await;
                         self.refresh_own_identity_cache().await;
                         let _ = self.sync_server_sessions().await;
                         let _ = self.sync_setting_requests().await;

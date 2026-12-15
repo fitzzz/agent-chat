@@ -67,15 +67,15 @@ const SAFETY_NUMBER_DOMAIN: &[u8] = b"agentchat/v1/safety-number";
 
 /// KEM certificate validity: a fresh KEM key is published every 7 days.
 pub const KEM_ROTATION_S: u64 = 7 * 86_400;
-/// KEM private keys are kept for 14 days after issue (= `KEM_ROTATION_S` + 7 days), which
-/// covers the 72 h mailbox TTL plus clock skew for every envelope sealed to a still-valid
+/// KEM private keys are kept for 15 days after issue (= `KEM_ROTATION_S` + 8 days), which
+/// covers the 7-day mailbox TTL plus clock skew for every envelope sealed to a still-valid
 /// certificate, then dropped (zeroized).
-pub const KEM_RETENTION_S: u64 = 14 * 86_400;
-/// Retention after certificate expiry (`KEM_RETENTION_S - KEM_ROTATION_S`).
+pub const KEM_RETENTION_S: u64 = 15 * 86_400;
+/// Retention after certificate expiry (`KEM_RETENTION_S - KEM_ROTATION_S` = 8 days = 691,200 s).
 pub const KEM_RETENTION_AFTER_EXPIRY_S: u64 = KEM_RETENTION_S - KEM_ROTATION_S;
-// Every envelope sealed to a still-valid certificate (72 h mailbox TTL + 5 min skew, see
-// docs/rules/limits.md) must remain decryptable until its retained key is dropped.
-const _: () = assert!(KEM_ROTATION_S + 259_200 + 300 <= KEM_RETENTION_S);
+// Every envelope sealed to a still-valid certificate (7-day mailbox TTL + 5 min skew = 605,100 s
+// <= 691,200 s, see docs/rules/limits.md) must remain decryptable until its retained key is dropped.
+const _: () = assert!(KEM_ROTATION_S + 604_800 + 300 <= KEM_RETENTION_S);
 
 /// Rotation becomes due this long before the active certificate expires.
 pub const KEM_ROTATION_LEAD_S: u64 = 86_400;
@@ -1183,7 +1183,7 @@ mod tests {
 
     #[test]
     fn rotation_constants_cover_mailbox_window() {
-        assert_eq!(KEM_RETENTION_AFTER_EXPIRY_S, 7 * 86_400);
+        assert_eq!(KEM_RETENTION_AFTER_EXPIRY_S, 8 * 86_400);
     }
 
     #[test]

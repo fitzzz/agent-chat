@@ -92,11 +92,11 @@ pub struct PrunePolicy {
     /// Retain processed `inbox` rows for this long after `processed_at` (default: `0` ms).
     pub processed_inbox_retention_ms: u64,
     /// Retain unprocessed `inbox` rows for this long after `received_at`
-    /// (default: `max_ttl_s + 2 * max_clock_skew_s` = 259,800 s).
+    /// (default: `max_ttl_s + 2 * max_clock_skew_s` = 605,400 s).
     pub unprocessed_inbox_retention_ms: u64,
     /// Retain `seen_envelopes` deduplication markers for at least the envelope freshness window
     /// so pruned IDs are guaranteed expired at policy stage G1
-    /// (default: `max_ttl_s + 2 * max_clock_skew_s` = 259,800 s).
+    /// (default: `max_ttl_s + 2 * max_clock_skew_s` = 605,400 s).
     pub seen_envelopes_retention_ms: u64,
     /// Retain terminal (`acknowledged`/`failed`) `outbox` rows for this long (default: 7 days).
     pub terminal_outbox_retention_ms: u64,

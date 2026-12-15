@@ -20,7 +20,7 @@ async fn well_known_publishes_server_info(app: Application) {
         .assert_json_path("api_version", 1)
         .assert_json_path("supports_ws_relay", true)
         .assert_json_path("max_envelope_bytes", 262_144)
-        .assert_json_path("mailbox_ttl_s", 259_200);
+        .assert_json_path("mailbox_ttl_s", 604_800);
 }
 
 #[laravel::test]

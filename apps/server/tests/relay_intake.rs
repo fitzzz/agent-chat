@@ -137,8 +137,8 @@ async fn forged_tampered_and_spoofed_envelopes_are_rejected(app: Application) {
         "policy_denied",
     );
 
-    // TTL beyond 72 h, already expired, and from the future.
-    let (_, too_long) = seal(&p.bob, &p.alice, &p.grant, b"x", 259_201, 42);
+    // TTL beyond 7 days, already expired, and from the future.
+    let (_, too_long) = seal(&p.bob, &p.alice, &p.grant, b"x", 604_801, 42);
     assert_rejected(
         &post_envelope(&app, &p.bob, &too_long).await,
         "policy_denied",

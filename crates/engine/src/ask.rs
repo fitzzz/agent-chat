@@ -2231,6 +2231,10 @@ impl Engine {
             }
         }
 
+        if !kept_items.is_empty() {
+            self.state().last_wake_ring_at.remove(ep);
+        }
+
         (kept_entries, kept_items, confine_rollback)
     }
 
