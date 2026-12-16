@@ -107,6 +107,7 @@ fn delivery(text: &str, intent: Intent, mode: AnsweringMode) -> InboundDelivery 
         removal_stats: RemovalStats::default(),
         risk_chips: Vec::new(),
         resolved_target: None,
+        sent_at: None,
     }
 }
 

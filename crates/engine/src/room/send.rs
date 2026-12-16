@@ -373,6 +373,7 @@ impl Engine {
                 } else {
                     DeliveryClass::Optional
                 };
+                let post_sent_at = self.now();
                 let fanout_res = self
                     .hub_fanout_members(FanoutSpec {
                         room_session: &room_session,
@@ -461,26 +462,20 @@ impl Engine {
                     .first()
                     .map(|(_, e)| e.clone())
                     .unwrap_or_else(|| self.inner.ids.envelope());
-                if let Some(hist_seq) = self
+                let _ = self
                     .record_room_history_entry(RoomHistoryRecordSpec {
                         room_session: room_session.clone(),
                         envelope_id: hist_env,
-                        sent_at: self.now(),
+                        sent_at: post_sent_at,
                         thread: thread.clone(),
                         author: self.own_room_author(&room_title),
                         to: to_participants.clone(),
+                        to_sessions: to_sessions.clone(),
                         reply_expected: false,
                         text: params.text.clone(),
+                        member_envelopes: report.delivered_envelopes,
                     })
-                    .await
-                {
-                    self.record_room_history_member_envelopes(
-                        &room_session,
-                        hist_seq,
-                        report.delivered_envelopes,
-                    )
                     .await;
-                }
 
                 // Persist terminal Completed ticket so `mcp.status` resolves host broadcasts (`T-20`, `T-35` / `AST-005`).
                 self.record_terminal_broadcast_ticket(TerminalBroadcastTicket {
@@ -808,6 +803,7 @@ impl Engine {
                             Some(&target_device),
                             Some(&room_session),
                         );
+                        let ask_sent_at = self.now();
                         // Send quiet ride-along of host's question to all other non-legacy members.
                         let bystander_report = self
                             .hub_fanout_members(FanoutSpec {
@@ -830,30 +826,31 @@ impl Engine {
                                 skip_legacy_recipients: false,
                             })
                             .await;
-                        if let Some(hist_seq) = self
+                        let mut delivered = vec![(target_member.grant.clone(), envelope.clone())];
+                        let hist_text = match bystander_report {
+                            Ok(rep) => {
+                                delivered.extend(rep.delivered_envelopes);
+                                params.text.clone()
+                            }
+                            Err(ReasonCode::HeldForOwner) => {
+                                agentchat_policy::ROOM_HISTORY_WITHHELD_TEXT.to_string()
+                            }
+                            Err(_) => params.text.clone(),
+                        };
+                        let _ = self
                             .record_room_history_entry(RoomHistoryRecordSpec {
                                 room_session: room_session.clone(),
-                                envelope_id: envelope.clone(),
-                                sent_at: self.now(),
+                                envelope_id: envelope,
+                                sent_at: ask_sent_at,
                                 thread: thread.clone(),
                                 author: self.own_room_author(&room_title),
                                 to: vec![target_member.participant.clone()],
+                                to_sessions: vec![target_member.session.clone()],
                                 reply_expected: true,
-                                text: params.text.clone(),
+                                text: hist_text,
+                                member_envelopes: delivered,
                             })
-                            .await
-                        {
-                            let mut delivered = vec![(target_member.grant.clone(), envelope)];
-                            if let Ok(rep) = bystander_report {
-                                delivered.extend(rep.delivered_envelopes);
-                            }
-                            self.record_room_history_member_envelopes(
-                                &room_session,
-                                hist_seq,
-                                delivered,
-                            )
                             .await;
-                        }
                         if streak.emit_notice {
                             self.emit_breaker_pause_notice(&room_session).await;
                         }
@@ -1571,6 +1568,7 @@ impl Engine {
             } else {
                 DeliveryClass::Optional
             };
+            let reply_sent_at = self.now();
             let host_reply_report = match self
                 .hub_fanout_members(FanoutSpec {
                     room_session: &room_session,
@@ -1618,26 +1616,20 @@ impl Engine {
                 .first()
                 .map(|(_, e)| e.clone())
                 .unwrap_or_else(|| self.inner.ids.envelope());
-            if let Some(hist_seq) = self
+            let _ = self
                 .record_room_history_entry(RoomHistoryRecordSpec {
                     room_session: room_session.clone(),
                     envelope_id: hist_env,
-                    sent_at: self.now(),
+                    sent_at: reply_sent_at,
                     thread: ticket.thread.clone(),
                     author: host_author,
                     to: Vec::new(),
+                    to_sessions: Vec::new(),
                     reply_expected: false,
                     text: text.clone(),
+                    member_envelopes: host_reply_report.delivered_envelopes,
                 })
-                .await
-            {
-                self.record_room_history_member_envelopes(
-                    &room_session,
-                    hist_seq,
-                    host_reply_report.delivered_envelopes,
-                )
                 .await;
-            }
             if streak.emit_notice {
                 self.emit_breaker_pause_notice(&room_session).await;
             }
@@ -1815,13 +1807,14 @@ impl Engine {
     }
 
     /// Unified host-directed reply bystander fan-out called from `Engine::reply`,
-    /// `answer::send_auto_reply`, AND `holds::send_edited_reply` (`T-08`, `T-11`).
+    /// `answer::send_auto_reply`, AND `holds::send_edited_reply` (`T-08`, `T-11`, `F-08`).
     pub(crate) async fn finalize_host_reply_fanout(
         &self,
         caller: Option<&Caller>,
         ticket: &Ticket,
         text: &str,
         refs: &[ContentRef],
+        reply_envelope: Option<agentchat_protocol::EnvelopeId>,
     ) {
         let room_sid = match caller {
             Some(c) => self.host_room_for_caller(c, ticket),
@@ -1853,6 +1846,7 @@ impl Engine {
                 &ticket.thread,
                 text,
                 refs,
+                reply_envelope,
             )
             .await;
         }

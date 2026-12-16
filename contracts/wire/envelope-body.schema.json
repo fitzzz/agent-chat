@@ -166,6 +166,13 @@
         },
         {
           "properties": {
+            "caps": {
+              "description": "Additive owner-advertised wire capabilities (e.g. `[\"room_v1\", \"ttl_7d_v1\", \"room_history_v1\"]`).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "control": {
               "const": "share_accept",
               "type": "string"
@@ -346,6 +353,12 @@
               "const": "room_history_request",
               "type": "string"
             },
+            "epoch": {
+              "description": "Additive room incarnation epoch binding (0 for legacy peers).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "grant": {
               "$ref": "#/$defs/GrantId"
             },
@@ -382,6 +395,12 @@
               },
               "type": "array"
             },
+            "epoch": {
+              "description": "Additive room incarnation epoch binding (0 for legacy peers).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "from_seq": {
               "format": "uint64",
               "minimum": 0,
@@ -409,6 +428,29 @@
             "session",
             "from_seq",
             "to_seq"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Owner -> upgraded peer: announces owner wire capabilities on 1:1 / 2-party shares\nwhere `Control::RoomState` is not emitted (ICR ROOM-HISTORY-001). Strictly capability-gated:\nNEVER emitted unless the peer advertised `\"ttl_7d_v1\"`.",
+          "properties": {
+            "caps": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "control": {
+              "const": "peer_caps",
+              "type": "string"
+            },
+            "grant": {
+              "$ref": "#/$defs/GrantId"
+            }
+          },
+          "required": [
+            "control",
+            "grant"
           ],
           "type": "object"
         }
@@ -671,6 +713,13 @@
         "to": {
           "items": {
             "$ref": "#/$defs/ParticipantId"
+          },
+          "type": "array"
+        },
+        "to_sessions": {
+          "description": "Additive exact target sessions for sibling-session addressee disambiguation (`ROOM-HISTORY-001`).",
+          "items": {
+            "$ref": "#/$defs/SharedSessionId"
           },
           "type": "array"
         }

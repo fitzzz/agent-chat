@@ -28,18 +28,27 @@ macro_rules! kat {
 #[test]
 fn identity_and_subkey_derivation() {
     let mut rng = DeterministicRng(100);
-    let alice = party(1, CipherSuite::X25519ChaCha20, &mut rng);
+    // Frozen KAT uses a fixed 7-day `not_after` input timestamp so `kem_cert_sig` pins the
+    // exact Ed25519 domain/framing independent of `KEM_ROTATION_S` policy lifetime tuning.
+    let s = DeviceSecret::from_bytes([1; 32]);
+    let alice_keys = agentchat_crypto::DeviceKeys::from_secret_with_suite(
+        &s,
+        CipherSuite::X25519ChaCha20,
+        agentchat_protocol::KemKeyId::from_timestamp_and_random(NOW.0, [1; 10]),
+        NOW.saturating_add_secs(7 * 86_400),
+        &mut rng,
+    )
+    .unwrap();
     kat!(
         "identity.sign[0x01]",
-        hex(&alice.keys.signing_verifying_bytes()),
+        hex(&alice_keys.signing_verifying_bytes()),
         "ee0f2a290a86b4ef6e09f200cd4c879d765828941acca3b2ec5f56697946a0eb"
     );
     kat!(
         "safety_number[0x01]",
-        safety_number(&alice.keys.public_keys()),
+        safety_number(&alice_keys.public_keys()),
         "497 889 561 831 108 514"
     );
-    let s = DeviceSecret::from_bytes([1; 32]);
     kat!(
         "store_key[0x01]",
         hex(s.derive_store_key().as_slice()),
@@ -57,7 +66,7 @@ fn identity_and_subkey_derivation() {
     );
     kat!(
         "kem_cert_sig[0x01]",
-        hex(&alice.keys.active_kem().cert_sig),
+        hex(&alice_keys.active_kem().cert_sig),
         "c59cda9e2099d50bde12ab693506fab46300ef2b958da920ee3d0c319c6b8cd743b57b71a700acfae3e46cc87c0d2a7bc7d6fb47aff491191e65d676a6561a08"
     );
 }

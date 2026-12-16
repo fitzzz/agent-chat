@@ -1380,6 +1380,8 @@ impl Engine {
                 tok.cancel();
             }
             st.login_generation = st.login_generation.wrapping_add(1);
+            st.server_mailbox_ttl_s = None;
+            st.server_info_generation = st.server_info_generation.wrapping_add(1);
         }
         let _auth = self.inner.auth_lock.lock().await;
 
@@ -1448,9 +1450,17 @@ impl Engine {
             .secrets
             .delete("agentchat/signed-out")
             .await;
-        self.state().server_url = Some(normalized.clone());
+        {
+            let mut st = self.state();
+            st.server_url = Some(normalized.clone());
+            // `F-13`: Clear cached server TTL and bump generation so any stale in-flight discovery
+            // cannot overwrite the new server's TTL, then immediately refresh discovery.
+            st.server_mailbox_ttl_s = None;
+            st.server_info_generation = st.server_info_generation.wrapping_add(1);
+        }
         self.write_server_url_mirror(&normalized);
         self.prune_own_devices_for_current_server().await;
+        self.refresh_server_info().await;
         self.inner
             .views
             .emit(&DomainEvent::SetupUpdated(SetupView::EnterServer {
@@ -1480,6 +1490,8 @@ impl Engine {
                 prev.cancel();
             }
             st.login_generation = st.login_generation.wrapping_add(1);
+            st.server_mailbox_ttl_s = None;
+            st.server_info_generation = st.server_info_generation.wrapping_add(1);
             st.login_poll_cancel = Some(poll_cancel.clone());
             (st.login_generation, st.server_url.clone())
         };
@@ -1646,6 +1658,7 @@ impl Engine {
                                 )]);
                             }
                             self.publish_device_keys().await;
+                            self.refresh_server_info().await;
                             self.inner
                                 .views
                                 .emit(&DomainEvent::SetupUpdated(SetupView::Ready {
@@ -1742,6 +1755,8 @@ impl Engine {
                 tok.cancel();
             }
             st.login_generation = st.login_generation.wrapping_add(1);
+            st.server_mailbox_ttl_s = None;
+            st.server_info_generation = st.server_info_generation.wrapping_add(1);
         }
         let _auth = self.inner.auth_lock.lock().await;
         // 2. Clear ServerClient in-memory bearer credentials and disconnect/reset live relay session.

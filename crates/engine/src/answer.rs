@@ -589,7 +589,11 @@ impl Engine {
             }),
         };
         match self.send_body(&d.from, &d.grant, body, false).await {
-            Ok(SendOutcome::Sent { redactions, .. }) => {
+            Ok(SendOutcome::Sent {
+                envelope,
+                redactions,
+                ..
+            }) => {
                 let ticket_snap = self.ticket(&d.body.task);
                 self.remove_local_task_bridge(&d.body.task).await;
                 let _ = self
@@ -598,10 +602,15 @@ impl Engine {
                     .task_set(&d.body.task, TaskState::Completed, None, None)
                     .await;
                 self.set_ticket_state(&d.body.task, TaskState::Completed, None);
-                // `T-08`: Fan out host's automatic answer (`SharedContextOnly` /
-                // `ReadOnlySideHelper`) to group bystanders!
+                // `F-08`: Record guest-side auto-reply `EnvelopeId` so replay never echoes it.
+                if self.state().guest_rooms.contains_key(&d.grant) {
+                    self.record_guest_room_seen_envelope(&d.grant, envelope.clone())
+                        .await;
+                }
+                // `T-08` / `F-08`: Fan out host's automatic answer (`SharedContextOnly` /
+                // `ReadOnlySideHelper`) to group bystanders with exact `reply_envelope`!
                 if let Some(ref tk) = ticket_snap {
-                    self.finalize_host_reply_fanout(None, tk, &text, &sources)
+                    self.finalize_host_reply_fanout(None, tk, &text, &sources, Some(envelope))
                         .await;
                 }
                 let (from_display, _) = self.peer_display(&d.from).await;
@@ -699,6 +708,8 @@ impl Engine {
                             reply_expected: None,
                         },
                         is_note: true,
+                        human_only: false,
+                        awaiting_hook_proof: false,
                         lease: None,
                         nudged: false,
                         last_ring_floor: false,
@@ -714,7 +725,6 @@ impl Engine {
                         quiet_ride_along: false,
                         room_session: None,
                         room_host: None,
-                        human_only: false,
                         source_envelope_id: None,
                     });
                     true

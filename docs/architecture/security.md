@@ -48,10 +48,10 @@ What each function checks:
   - `derive_audit_key()` (`…/device/audit`).
 - **`KemKeyCert`:** an Ed25519 signature by the identity key over `"agentchat/v1/kem-cert" || lp(key_id) || lp(agree_pub) || lp(suite_tag) || u64be(not_after_ms)`, where `lp` means u32be length-prefixed.
 - **Rotation:**
-  - Each certificate is valid for `KEM_ROTATION_S` (7 days).
-  - `rotation_due(now)` fires 1 day before expiry.
+  - Each certificate is valid for `KEM_ROTATION_S` (14 days).
+  - `rotation_due(now)` fires `KEM_ROTATION_LEAD_S` (7 days) before expiry, rotating every 7 days while online and guaranteeing >= 7 days of valid certificate headroom when going offline.
   - `rotate_kem` keeps the previous key for decryption.
-  - `prune_retained_default(now)` zeroizes keys whose certificate expired more than `KEM_RETENTION_AFTER_EXPIRY_S` (7 days) ago, so each key is held for at most 14 days after issue.
+  - `prune_retained_default(now)` zeroizes keys whose certificate expired more than `KEM_RETENTION_AFTER_EXPIRY_S` (8 days) ago, so each key is held for at most 22 days after issue (`KEM_RETENTION_S`).
 - **Restoring keys:** `KemKeyPair::restore` re-derives the public key from the persisted secret, and `DeviceKeys::restore` rebuilds the bundle from the `DeviceSecret`.
 
 ### Three-key `#fragment` share links

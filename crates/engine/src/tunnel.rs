@@ -286,9 +286,12 @@ impl Engine {
         // delivered live; on `WillRetry` leave it unset so startup `reannounce_room_caps` can
         // resync if the host missed the initial capability announcement.
         if session_connect_delivered_live {
-            self.state()
-                .announced_room_caps
-                .insert(record.grant.clone());
+            let mut st = self.state();
+            st.announced_room_caps.insert(record.grant.clone());
+            st.announced_wire_caps
+                .entry(record.grant.clone())
+                .or_default()
+                .extend(crate::room::local_wire_caps());
         }
         self.persist_session_grants_fallback().await;
         self.persist_rooms().await;
@@ -635,6 +638,36 @@ impl Engine {
             local_endpoint: None,
         })
         .await;
+        // `F-04`: On 1:1 targeted shares and 2-party shares where `HostRoom.active == false`,
+        // `RoomState` is not emitted. When the peer advertised `CAP_TTL_7D_V1`, unicast
+        // capability-gated `Control::PeerCaps` so both directions negotiate 7-day TTL.
+        let active_room_sent_room_state = !legacy
+            && self
+                .state()
+                .host_rooms
+                .get(&owner_session.id)
+                .is_some_and(|hr| hr.active && hr.members.contains_key(grant));
+        if !active_room_sent_room_state
+            && caps
+                .iter()
+                .any(|c| c == agentchat_protocol::CAP_TTL_7D_V1)
+        {
+            let peer_caps_body = EnvelopeBody {
+                thread: self.inner.ids.thread(),
+                task: self.inner.ids.task(),
+                seq: 0,
+                hops: 0,
+                target: Some(grantee_session.clone()),
+                binding_generation: 0,
+                kind: BodyKind::Control(Control::PeerCaps {
+                    grant: grant.clone(),
+                    caps: crate::room::local_wire_caps(),
+                }),
+            };
+            let _ = self
+                .send_body(&header.from, grant, peer_caps_body, false)
+                .await;
+        }
         self.refresh_sessions_view().await;
         self.bump();
         Ok(())
@@ -652,6 +685,7 @@ impl Engine {
             stale_holds,
             lease_removed,
             confined_eps,
+            caps_removed,
         ) = {
             let mut st = self.state();
             let mut closed_tickets = Vec::new();
@@ -724,9 +758,11 @@ impl Engine {
                 st.thread_auto_turns.retain(|(g, _), _| g != grant);
                 st.thread_auto_turns_order.retain(|(g, _)| g != grant);
                 st.grant_expiries.remove(grant);
-                st.peer_grant_caps.remove(grant);
-                st.in_flight_history_requests.remove(grant);
             }
+            // `F-12`: Clear `peer_grant_caps` and `in_flight_history_requests` unconditionally
+            // on both local revoke and remote `GrantRevoked` / `SessionDisconnect`!
+            let caps_removed = st.peer_grant_caps.remove(grant).is_some();
+            st.in_flight_history_requests.remove(grant);
             (
                 closed_tickets,
                 removed_outbound,
@@ -735,8 +771,12 @@ impl Engine {
                 stale_holds,
                 lease_removed,
                 confined_eps,
+                caps_removed,
             )
         };
+        if caps_removed {
+            self.persist_peer_grant_caps().await;
+        }
         if removed_outbound {
             self.persist_outbound_tickets().await;
         }
@@ -846,6 +886,7 @@ impl Engine {
                     room_session: None,
                     room_host: None,
                     human_only: false,
+                    awaiting_hook_proof: false,
                     source_envelope_id: None,
                 });
             }

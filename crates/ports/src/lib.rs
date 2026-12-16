@@ -644,6 +644,12 @@ pub trait Store: Send + Sync {
         Ok(None)
     }
 
+    /// Reports whether `id` has been recorded in `seen_envelopes` (retained for the full
+    /// replay-dedup freshness window even after processed `inbox` rows are pruned).
+    async fn is_envelope_seen(&self, id: &EnvelopeId) -> Result<bool, StoreError> {
+        Ok(self.inbox_is_processed(id).await?.is_some())
+    }
+
     /// Runs periodic SQLite housekeeping (pruning expired processed inbox rows, replay-dedup keys,
     /// terminal outbox rows, and old messages).
     async fn prune(&self, now: Timestamp) -> Result<(), StoreError> {

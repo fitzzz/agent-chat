@@ -317,6 +317,10 @@ pub struct GuestRoom {
     /// Bounded LRU (256) of recently observed room `EnvelopeId`s for 7-day mailbox vs replay dedup.
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub seen_envelope_ids: VecDeque<EnvelopeId>,
+    /// Bounded LRU (256) of non-directed room `EnvelopeId`s already surfaced in a `RoomHistoryReplay`
+    /// digest so late-arriving 7-day mailbox copies do not present duplicate items (`F-08`).
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub replayed_envelope_ids: VecDeque<EnvelopeId>,
 }
 
 /// Maximum recent room `EnvelopeId`s retained per `GuestRoom` for replay deduplication.
@@ -334,6 +338,18 @@ impl GuestRoom {
         self.seen_envelope_ids.push_back(id);
         true
     }
+
+    /// Records `id` in the bounded per-room replayed set (returns `true` if newly inserted).
+    pub fn record_replayed_envelope(&mut self, id: EnvelopeId) -> bool {
+        if self.replayed_envelope_ids.contains(&id) {
+            return false;
+        }
+        if self.replayed_envelope_ids.len() >= MAX_GUEST_SEEN_ENVELOPES {
+            self.replayed_envelope_ids.pop_front();
+        }
+        self.replayed_envelope_ids.push_back(id);
+        true
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +360,9 @@ pub struct StoredRooms {
     pub guest_rooms: BTreeMap<GrantId, GuestRoom>,
     #[serde(default)]
     pub announced_room_caps: BTreeSet<GrantId>,
+    /// Per-grant wire capability sets confirmed delivered via `SessionConnect` (`F-04`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub announced_wire_caps: BTreeMap<GrantId, BTreeSet<String>>,
     /// Bound account participant for cross-account sign-out isolation (`T-12`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_participant: Option<ParticipantId>,

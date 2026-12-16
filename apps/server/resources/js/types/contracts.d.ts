@@ -71,7 +71,11 @@ export type RoomMember = { participant: ParticipantId, device: DeviceId, handle:
  */
 session?: SharedSessionId | null, };
 
-export type RoomHistoryEntry = { seq: bigint, envelope_id: EnvelopeId, sent_at: Timestamp, thread: ThreadId, author: RoomAuthor, to?: Array<ParticipantId>, reply_expected: boolean, text: string, };
+export type RoomHistoryEntry = { seq: bigint, envelope_id: EnvelopeId, sent_at: Timestamp, thread: ThreadId, author: RoomAuthor, to?: Array<ParticipantId>, 
+/**
+ * Additive exact target sessions for sibling-session addressee disambiguation (`ROOM-HISTORY-001`).
+ */
+to_sessions?: Array<SharedSessionId>, reply_expected: boolean, text: string, };
 
 export type Request = { intent: Intent, text: string, refs?: Array<ContentRef>, 
 /**
@@ -98,7 +102,11 @@ export type StatusUpdate = { state: TaskState, reason?: ReasonCode | null, };
 
 export type DevicePublicKeys = { sign: B64, kem_key_id: KemKeyId, agree: B64, suite: CipherSuite, kem_cert_sig: B64, kem_not_after: Timestamp, };
 
-export type Control = { "control": "receipt", of: EnvelopeId, } | { "control": "share_redeem", share: ShareId, device_keys: DevicePublicKeys, proof: B64, } | { "control": "share_accept", share: ShareId, grant: GrantId, session: SharedSessionId, proof: B64, } | { "control": "grant_revoked", grant: GrantId, } | { "control": "session_connect", share: ShareId, grant: GrantId, grantee_session: SharedSessionId, grantee_device_name: string, grantee_session_title: string, grantee_runs_in: string, proof: B64, 
+export type Control = { "control": "receipt", of: EnvelopeId, } | { "control": "share_redeem", share: ShareId, device_keys: DevicePublicKeys, proof: B64, } | { "control": "share_accept", share: ShareId, grant: GrantId, session: SharedSessionId, proof: B64, 
+/**
+ * Additive owner-advertised wire capabilities (e.g. `["room_v1", "ttl_7d_v1", "room_history_v1"]`).
+ */
+caps?: Array<string>, } | { "control": "grant_revoked", grant: GrantId, } | { "control": "session_connect", share: ShareId, grant: GrantId, grantee_session: SharedSessionId, grantee_device_name: string, grantee_session_title: string, grantee_runs_in: string, proof: B64, 
 /**
  * Negotiated peer-daemon capabilities (e.g. `["room_v1"]`, ICR GROUP-CHAT-001).
  */
@@ -114,7 +122,15 @@ latest_history_seq?: bigint,
 /**
  * Host-advertised peer capabilities (e.g. `["room_v1", "ttl_7d_v1", "room_history_v1"]`).
  */
-caps?: Array<string>, } | { "control": "room_history_request", grant: GrantId, session: SharedSessionId, after_seq: bigint, limit: number, } | { "control": "room_history_replay", grant: GrantId, session: SharedSessionId, from_seq: bigint, to_seq: bigint, truncated: boolean, entries: Array<RoomHistoryEntry>, };
+caps?: Array<string>, } | { "control": "room_history_request", grant: GrantId, session: SharedSessionId, after_seq: bigint, limit: number, 
+/**
+ * Additive room incarnation epoch binding (0 for legacy peers).
+ */
+epoch?: bigint, } | { "control": "room_history_replay", grant: GrantId, session: SharedSessionId, from_seq: bigint, to_seq: bigint, truncated: boolean, entries: Array<RoomHistoryEntry>, 
+/**
+ * Additive room incarnation epoch binding (0 for legacy peers).
+ */
+epoch?: bigint, } | { "control": "peer_caps", grant: GrantId, caps?: Array<string>, };
 
 export type BodyKind = { "kind": "request" } & Request | { "kind": "reply" } & Reply | { "kind": "status" } & StatusUpdate | { "kind": "control" } & Control;
 

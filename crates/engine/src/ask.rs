@@ -1465,7 +1465,11 @@ impl Engine {
             .send_body(&ticket.peer, &ticket.grant, body, tainted)
             .await?
         {
-            SendOutcome::Sent { redactions, .. } => {
+            SendOutcome::Sent {
+                envelope,
+                redactions,
+                ..
+            } => {
                 let mut lease_removed = false;
                 if let Some(ep) = &ticket.endpoint {
                     let mut st = self.state();
@@ -1491,13 +1495,19 @@ impl Engine {
                     self.cool_confined_turn(ep, &ticket.task).await;
                 }
                 self.persist_live_deliveries().await;
-                // `T-08` / `T-11`: Unified host-directed reply bystander fan-out gated by
-                // `host_room_for_caller`.
+                // `F-08`: Record guest-side directed reply `EnvelopeId` so replay never echoes it.
+                if self.state().guest_rooms.contains_key(&ticket.grant) {
+                    self.record_guest_room_seen_envelope(&ticket.grant, envelope.clone())
+                        .await;
+                }
+                // `T-08` / `T-11` / `F-08`: Unified host-directed reply bystander fan-out gated by
+                // `host_room_for_caller`, carrying exact `reply_envelope` for history dedup.
                 self.finalize_host_reply_fanout(
                     Some(caller),
                     &ticket,
                     &reply_text_for_fanout,
                     &reply_refs_for_fanout,
+                    Some(envelope),
                 )
                 .await;
                 let (peer_display, _) = self.peer_display(&ticket.peer).await;
@@ -1585,6 +1595,10 @@ impl Engine {
             .endpoint
             .as_ref()
             .map_or(crate::live::LiveFilter::Open, |ep| self.live_filter(ep));
+        let guard_enforced = caller
+            .endpoint
+            .as_ref()
+            .is_some_and(|ep| self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced);
         let me = self.me();
         let matched_entries: Vec<InboxEntry> = {
             let mut st = self.state();
@@ -1615,9 +1629,12 @@ impl Engine {
                 {
                     waking_rooms.insert(rk.clone());
                 }
+                let paused = st.paused;
                 for e in &st.inbox {
+                    let proof_ok = !e.awaiting_hook_proof || (guard_enforced && !paused);
                     if !e.quiet_ride_along
                         && !e.human_only
+                        && proof_ok
                         && e.lease.is_none()
                         && caller.endpoint.is_some()
                         && e.endpoint == caller.endpoint
@@ -1633,8 +1650,10 @@ impl Engine {
                 }
                 let mut keep = Vec::with_capacity(st.inbox.len());
                 let inbox_items = std::mem::take(&mut st.inbox);
-                for entry in inbox_items {
-                    let note_ok = !entry.human_only && (params.include_notes || !entry.is_note);
+                for mut entry in inbox_items {
+                    let proof_ok = !entry.awaiting_hook_proof || (guard_enforced && !paused);
+                    let note_ok =
+                        !entry.human_only && proof_ok && (params.include_notes || !entry.is_note);
                     let ticket_ok = params
                         .ticket
                         .as_ref()
@@ -1663,6 +1682,7 @@ impl Engine {
                         && matched.len() < limit
                         && crate::live::live_entry_visible(&filter, &me, &st, &entry, &mut batch);
                     if visible {
+                        entry.awaiting_hook_proof = false;
                         if let Some(cap) = entry.live_capability {
                             released.push((entry.item.ticket.clone(), cap));
                         }
@@ -1672,6 +1692,23 @@ impl Engine {
                     }
                 }
                 let changed = !matched.is_empty();
+                if changed && let Some(ref ep) = caller.endpoint {
+                    // `F-10`: Clear wake coalesce timer when items drain from `Engine::inbox`.
+                    st.last_wake_ring_at.remove(ep);
+                }
+                let has_remaining_unleased_live = changed
+                    && params.ticket.is_some()
+                    && caller.endpoint.as_ref().is_some_and(|ep| {
+                        !st.turns.contains_key(ep)
+                            && keep.iter().any(|e| {
+                                e.endpoint.as_ref() == Some(ep)
+                                    && e.live_capability.is_some()
+                                    && e.lease.is_none()
+                                    && !e.human_only
+                                    && !e.quiet_ride_along
+                                    && (!e.awaiting_hook_proof || guard_enforced)
+                            })
+                    });
                 st.inbox = keep;
                 drop(st);
                 if !released.is_empty()
@@ -1681,6 +1718,14 @@ impl Engine {
                     let engine = self.clone();
                     self.inner.tasks.spawn(async move {
                         let _ = engine.begin_confined_turns(&ep, released).await;
+                    });
+                } else if has_remaining_unleased_live
+                    && let Some(ep) = caller.endpoint.clone()
+                    && tokio::runtime::Handle::try_current().is_ok()
+                {
+                    let engine = self.clone();
+                    self.inner.tasks.spawn(async move {
+                        engine.ring_next_live(&ep).await;
                     });
                 }
                 if changed && tokio::runtime::Handle::try_current().is_ok() {
@@ -1737,7 +1782,8 @@ impl Engine {
             .ticket(&entry.item.ticket)
             .filter(|t| t.can_resume_inbound());
         let is_owner_approved = entry.owner_approved
-            || (open_ticket.as_ref().is_some_and(|t| t.live_approved)
+            || (!entry.reply_optional
+                && open_ticket.as_ref().is_some_and(|t| t.live_approved)
                 && !self
                     .state()
                     .live_deliveries
@@ -1782,21 +1828,21 @@ impl Engine {
             return RevalidateOutcome::Keep(None);
         };
 
-        // Auto-live request: revalidate ticket, grant, session mode, hook guard, origin & repo cap.
+        // Auto-live request: revalidate ticket, grant, paused, session mode, hook guard, origin & repo cap (`F-01`).
         let Some(ticket) = open_ticket else {
             return RevalidateOutcome::DropStale;
         };
-        let grant_ok = self
+        let Some(grant) = self
             .inner
             .store
             .grant(&ticket.grant)
             .await
             .ok()
             .flatten()
-            .is_some_and(|g| !g.revoked && g.expires_at.is_none_or(|e| e > self.now()));
-        if !grant_ok {
+            .filter(|g| !g.revoked && !g.muted && g.expires_at.is_none_or(|e| e > self.now()))
+        else {
             return RevalidateOutcome::DropStale;
-        }
+        };
         let Some(sid) = ticket.session.as_ref() else {
             return RevalidateOutcome::DropStale;
         };
@@ -1806,11 +1852,21 @@ impl Engine {
         if session.stopped || session.endpoint != *ep {
             return RevalidateOutcome::DropStale;
         }
+        if self.state().paused {
+            if entry.reply_optional || ticket.room.reply_optional {
+                return RevalidateOutcome::ConvertToHumanOnly;
+            }
+            return RevalidateOutcome::Hold(agentchat_policy::HoldReason::Paused);
+        }
         let repo = self.repo_policy_fail_closed(&session);
-        let effective_mode = repo
-            .as_ref()
-            .and_then(|p| p.max_mode)
-            .map_or(session.mode, |cap| session.mode.min(cap));
+        let mut effective_mode = grant.mode.min(session.mode);
+        if let Some(ref p) = repo {
+            if p.disable_auto_answer {
+                effective_mode = agentchat_protocol::AnsweringMode::AskMeFirst;
+            } else if let Some(cap) = p.max_mode {
+                effective_mode = effective_mode.min(cap);
+            }
+        }
         if effective_mode != agentchat_protocol::AnsweringMode::LiveReadOnly {
             if entry.reply_optional || ticket.room.reply_optional {
                 return RevalidateOutcome::ConvertToHumanOnly;
@@ -1887,6 +1943,7 @@ impl Engine {
     ) {
         let me = self.me();
         let now = self.now();
+        let guard_enforced = self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced;
         let mut matched_entries = Vec::new();
         // `T-18`: Track the full set of reserved live tickets so dropping/overflowing one tail
         // item never drops `live_guard` while earlier live tickets remain reserved!
@@ -1935,6 +1992,7 @@ impl Engine {
             for e in &st.inbox {
                 if !e.quiet_ride_along
                     && !e.human_only
+                    && (!e.awaiting_hook_proof || guard_enforced)
                     && e.lease.is_none()
                     && e.endpoint.as_ref() == Some(ep)
                     && (include_notes || !e.is_note)
@@ -1952,9 +2010,11 @@ impl Engine {
                 if matched_entries.len() >= limit {
                     break;
                 }
-                // `T-04`: `human_only` entries are NEVER visible to leased agent/non-TTY consumers
-                // even when `include_notes: true`.
-                let note_ok = !entry.human_only && (include_notes || !entry.is_note);
+                // `T-04` & `F-16`: `human_only` entries are NEVER visible to leased agent/non-TTY
+                // consumers, and `awaiting_hook_proof` entries stay invisible until `Enforced`.
+                let note_ok = !entry.human_only
+                    && (!entry.awaiting_hook_proof || guard_enforced)
+                    && (include_notes || !entry.is_note);
                 let ticket_ok = ticket_filter.is_none_or(|tk| entry.item.ticket == *tk);
                 let lease_ok = active_lease_ticket
                     .as_ref()
@@ -2031,11 +2091,25 @@ impl Engine {
                             }) {
                                 e.lease = None;
                                 e.human_only = true;
+                                e.awaiting_hook_proof = false;
                                 e.item.item_kind = Some(InboxItemKind::Inform);
                             }
                         }
                         inbox_mutated = true;
                         continue;
+                    }
+                    if entry.awaiting_hook_proof {
+                        let mut st = self.state();
+                        if let Some(e) = st.inbox.iter_mut().find(|e| {
+                            e.endpoint.as_ref() == Some(ep)
+                                && e.item.ticket == entry.item.ticket
+                                && e.lease
+                                    .as_ref()
+                                    .is_some_and(|(d, c)| d == delivery && *c == conn)
+                        }) {
+                            e.awaiting_hook_proof = false;
+                            inbox_mutated = true;
+                        }
                     }
                     cap
                 }
@@ -2051,6 +2125,7 @@ impl Engine {
                         }) {
                             e.lease = None;
                             e.human_only = true;
+                            e.awaiting_hook_proof = false;
                             e.live_capability = None;
                             e.item.item_kind = Some(InboxItemKind::Inform);
                             e.item.intent = agentchat_protocol::Intent::Inform;

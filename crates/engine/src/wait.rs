@@ -504,6 +504,7 @@ impl Engine {
     ) -> bool {
         let lease_ticket = self.active_lease(ep).map(|l| l.ticket);
         let filter = self.live_filter(ep);
+        let guard_enforced = self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced;
         let me = self.me();
         let st = self.state();
         let mut batch = LiveBatchState::default();
@@ -511,6 +512,7 @@ impl Engine {
             entry.endpoint.as_ref() == Some(ep)
                 && entry.lease.is_none()
                 && !entry.human_only
+                && (!entry.awaiting_hook_proof || guard_enforced)
                 && !entry.quiet_ride_along
                 && (include_notes || !entry.is_note)
                 && (kind == ListenerKind::ToolResult || !entry.nudged)
@@ -571,6 +573,7 @@ impl Engine {
         // Law L6: Prompt-authority doors (`Channel` / `HookRewake`) receive ZERO peer items.
         let lease_ticket = self.active_lease(ep).map(|l| l.ticket);
         let filter = self.live_filter(ep);
+        let guard_enforced = self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced;
         let me = self.me();
         let mut notices = Vec::new();
         let mut batch = LiveBatchState::default();
@@ -586,6 +589,7 @@ impl Engine {
                 if entry.endpoint.as_ref() != Some(ep)
                     || entry.lease.is_some()
                     || entry.human_only
+                    || (entry.awaiting_hook_proof && !guard_enforced)
                     || entry.quiet_ride_along
                 {
                     continue;
@@ -670,17 +674,34 @@ impl Engine {
             st.inbox = keep;
             taken
         };
-        if !removed.is_empty()
-            && let Err(err) = self.persist_inbox_strict().await
-        {
-            // Restore unpersisted removals so a storage failure never silently drops or
-            // diverges from durable state (ES-47).
-            let mut st = self.state();
-            for mut entry in removed {
-                entry.lease = None;
-                st.inbox.push(entry);
+        if !removed.is_empty() {
+            if let Err(err) = self.persist_inbox_strict().await {
+                // Restore unpersisted removals so a storage failure never silently drops or
+                // diverges from durable state (ES-47).
+                let mut st = self.state();
+                for mut entry in removed {
+                    entry.lease = None;
+                    st.inbox.push(entry);
+                }
+                return Err(err);
             }
-            return Err(err);
+            // `F-10`: After draining a ticket-scoped item (e.g. `ReplyReady`), ring any remaining
+            // unleased live item on an idle endpoint so it is never stranded.
+            let should_ring_next = {
+                let mut st = self.state();
+                st.last_wake_ring_at.remove(ep);
+                !st.turns.contains_key(ep)
+                    && st.inbox.iter().any(|e| {
+                        e.endpoint.as_ref() == Some(ep)
+                            && e.live_capability.is_some()
+                            && e.lease.is_none()
+                            && !e.human_only
+                            && !e.quiet_ride_along
+                    })
+            };
+            if should_ring_next {
+                self.ring_next_live(ep).await;
+            }
         }
         Ok(())
     }
@@ -838,6 +859,7 @@ mod tests {
                     room_session: None,
                     room_host: None,
                     human_only: false,
+                    awaiting_hook_proof: false,
                     source_envelope_id: None,
                 });
                 eng_p.bump();
@@ -953,6 +975,7 @@ mod tests {
                 room_session: None,
                 room_host: None,
                 human_only: false,
+                awaiting_hook_proof: false,
                 source_envelope_id: None,
             };
 

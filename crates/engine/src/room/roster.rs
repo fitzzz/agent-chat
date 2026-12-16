@@ -393,6 +393,7 @@ impl Engine {
             },
             is_note: false,
             human_only: false,
+            awaiting_hook_proof: false,
             lease: None,
             nudged: false,
             last_ring_floor: false,
@@ -445,18 +446,53 @@ impl Engine {
         }
         self.persist_inbox().await;
         if self.confined_turn(ep).is_none() {
-            let bell = build_daemon_notice_doorbell(
-                self.inner.ids.envelope(),
-                self.inner.cfg.brand.product_name,
-                &safe_title,
-                ticket,
-                now,
-            );
-            let _ = self
-                .inner
-                .endpoints
-                .ring(ep, bell, RingMode::IdleOrQueue)
-                .await;
+            let guard_enforced = self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced;
+            let ring_now = self.now();
+            let in_flight_guard = {
+                let mut st = self.state();
+                if st.ring_in_flight_endpoints.contains(ep)
+                    || self.should_coalesce_wake_ring_inner(
+                        &st,
+                        ep,
+                        &ticket,
+                        agentchat_policy::DoorbellKind::NoteAvailable,
+                        guard_enforced,
+                        ring_now,
+                    )
+                {
+                    None
+                } else {
+                    st.ring_in_flight_endpoints.insert(ep.clone());
+                    Some(crate::engine::RingInFlightGuard {
+                        engine: self.clone(),
+                        endpoint: ep.clone(),
+                    })
+                }
+            };
+            if let Some(_guard) = in_flight_guard {
+                let topic = self.decorate_wake_title(ep, &safe_title);
+                let bell = build_daemon_notice_doorbell(
+                    self.inner.ids.envelope(),
+                    self.inner.cfg.brand.product_name,
+                    &topic,
+                    ticket,
+                    now,
+                );
+                let outcome = self
+                    .inner
+                    .endpoints
+                    .ring(ep, bell, RingMode::IdleOrQueue)
+                    .await;
+                if matches!(
+                    outcome,
+                    Ok(agentchat_connector_api::DeliveryOutcome::Delivered { .. }
+                        | agentchat_connector_api::DeliveryOutcome::Queued)
+                ) {
+                    self.state()
+                        .last_wake_ring_at
+                        .insert(ep.clone(), self.now());
+                }
+            }
         }
         self.bump();
     }
@@ -816,6 +852,11 @@ impl Engine {
                         .map_or_else(std::collections::VecDeque::new, |p| {
                             p.seen_envelope_ids.clone()
                         }),
+                    replayed_envelope_ids: prev
+                        .as_ref()
+                        .map_or_else(std::collections::VecDeque::new, |p| {
+                            p.replayed_envelope_ids.clone()
+                        }),
                 };
                 if just_joined_grant != Some(&member.grant)
                     && let Some(notice) = diff_roster_notice(
@@ -861,7 +902,7 @@ impl Engine {
     ///
     /// Returns `Some(leaver_label)` iff `grant` belonged to an active `HostRoom`.
     pub(crate) async fn host_room_remove_member(&self, grant: &GrantId) -> Option<String> {
-        let (removed_member, room_snapshot, was_active) = {
+        let (removed_member, room_snapshot, was_active, history_env_removed) = {
             let mut st = self.state();
             let room_sid = st
                 .host_rooms
@@ -899,12 +940,25 @@ impl Engine {
                     st.tickets.remove(&tk);
                 }
             }
-            (member, room_cloned, was_active)
+            // `F-12`: purge departing member's per-member history envelope map.
+            let mut history_env_removed = false;
+            if let Some(by_member) = st.room_history_member_envelopes.get_mut(&room_sid) {
+                if by_member.remove(&member_key).is_some() {
+                    history_env_removed = true;
+                }
+                if by_member.is_empty() {
+                    st.room_history_member_envelopes.remove(&room_sid);
+                }
+            }
+            (member, room_cloned, was_active, history_env_removed)
         };
 
         self.fail_room_relays_for_grant(&removed_member.grant, ReasonCode::Unavailable)
             .await;
         self.persist_rooms().await;
+        if history_env_removed {
+            self.persist_room_history().await;
+        }
 
         if !was_active {
             return None;
@@ -1108,8 +1162,20 @@ impl Engine {
             }
         }
 
+        let effective_caps: Vec<String> = if caps.is_empty() {
+            // `F-05`: A rolled-back `v0.132` host omits `RoomState.caps` (deserializes as `[]`).
+            // Recording `[CAP_ROOM_V1]` clears stale `ttl_7d_v1` / `room_history_v1` immediately!
+            vec![agentchat_ipc_contract::CAP_ROOM_V1.to_string()]
+        } else {
+            caps.to_vec()
+        };
+
         let late_arrival = !self.state().pending_room_state_connects.contains(grant);
-        let notice = {
+        enum RoomStateApply {
+            SameRevResync { last_seen_history_seq: u64 },
+            Updated { notice: Option<String> },
+        }
+        let apply = {
             const MAX_RETIRED_EPOCHS: usize = 16;
             const EPOCH_NOTICE_WINDOW_MS: u64 = 60_000;
             const EPOCH_NOTICE_MAX_PER_WINDOW: u32 = 3;
@@ -1119,122 +1185,189 @@ impl Engine {
                 if epoch != 0 && existing.retired_epochs.contains(&epoch) {
                     return Ok(());
                 }
-                // Accept any new `epoch` (`T-19`), otherwise require strictly increasing `rev`.
                 let same_epoch = existing.epoch == epoch;
-                if same_epoch && existing.rev >= rev {
+                if same_epoch && existing.rev > rev {
                     return Ok(());
                 }
-            }
-            let prev = st.guest_rooms.get(grant).cloned();
-            let epoch_changed = prev.as_ref().is_some_and(|p| p.epoch != epoch);
-            let mut retired_epochs = prev
-                .as_ref()
-                .map_or_else(Vec::new, |p| p.retired_epochs.clone());
-            if epoch_changed
-                && let Some(old_epoch) = prev.as_ref().map(|p| p.epoch).filter(|&e| e != 0)
-                && !retired_epochs.contains(&old_epoch)
-            {
-                retired_epochs.push(old_epoch);
-                if retired_epochs.len() > MAX_RETIRED_EPOCHS {
-                    let excess = retired_epochs.len() - MAX_RETIRED_EPOCHS;
-                    retired_epochs.drain(..excess);
-                }
-            }
-            let raw_notice = diff_roster_notice(
-                &clean_title,
-                prev.as_ref().map(|p| p.members.as_slice()),
-                &clean_members,
-                &me,
-                Some(&local_session.id),
-                None,
-                late_arrival,
-            );
-            // `T-35` (`OPUS-05`): rate-limit alternating-epoch `RoomState` notices per grant.
-            let notice = if epoch_changed && raw_notice.is_some() {
-                let entry = st
-                    .room_state_epoch_rate
-                    .entry(grant.clone())
-                    .or_insert((now, 0));
-                if now.0.saturating_sub(entry.0.0) >= EPOCH_NOTICE_WINDOW_MS {
-                    *entry = (now, 1);
-                    raw_notice
-                } else if entry.1 >= EPOCH_NOTICE_MAX_PER_WINDOW {
-                    None
+                if same_epoch && existing.rev == rev {
+                    // `F-04` / `F-05`: Unicast same-rev resync still refreshes host caps and
+                    // triggers catch-up if `latest_history_seq` advanced, without re-emitting notices.
+                    RoomStateApply::SameRevResync {
+                        last_seen_history_seq: existing.last_seen_history_seq,
+                    }
                 } else {
-                    entry.1 = entry.1.saturating_add(1);
-                    raw_notice
+                    let prev = Some(existing.clone());
+                    let epoch_changed = prev.as_ref().is_some_and(|p| p.epoch != epoch);
+                    if epoch_changed {
+                        // `F-11`: Clear stale in-flight history request from the previous epoch.
+                        st.in_flight_history_requests.remove(grant);
+                    }
+                    let mut retired_epochs = prev
+                        .as_ref()
+                        .map_or_else(Vec::new, |p| p.retired_epochs.clone());
+                    if epoch_changed
+                        && let Some(old_epoch) = prev.as_ref().map(|p| p.epoch).filter(|&e| e != 0)
+                        && !retired_epochs.contains(&old_epoch)
+                    {
+                        retired_epochs.push(old_epoch);
+                        if retired_epochs.len() > MAX_RETIRED_EPOCHS {
+                            let excess = retired_epochs.len() - MAX_RETIRED_EPOCHS;
+                            retired_epochs.drain(..excess);
+                        }
+                    }
+                    let raw_notice = diff_roster_notice(
+                        &clean_title,
+                        prev.as_ref().map(|p| p.members.as_slice()),
+                        &clean_members,
+                        &me,
+                        Some(&local_session.id),
+                        None,
+                        late_arrival,
+                    );
+                    // `T-35` (`OPUS-05`): rate-limit alternating-epoch `RoomState` notices per grant.
+                    let notice = if epoch_changed && raw_notice.is_some() {
+                        let entry = st
+                            .room_state_epoch_rate
+                            .entry(grant.clone())
+                            .or_insert((now, 0));
+                        if now.0.saturating_sub(entry.0.0) >= EPOCH_NOTICE_WINDOW_MS {
+                            *entry = (now, 1);
+                            raw_notice
+                        } else if entry.1 >= EPOCH_NOTICE_MAX_PER_WINDOW {
+                            None
+                        } else {
+                            entry.1 = entry.1.saturating_add(1);
+                            raw_notice
+                        }
+                    } else {
+                        raw_notice
+                    };
+                    st.guest_rooms.insert(
+                        grant.clone(),
+                        GuestRoom {
+                            grant: grant.clone(),
+                            host: header.from.clone(),
+                            host_session: session.clone(),
+                            local_endpoint: local_endpoint.clone(),
+                            rev,
+                            title: clean_title.clone(),
+                            default_thread: prev.as_ref().and_then(|p| p.default_thread.clone()),
+                            last_seq: if epoch_changed {
+                                0
+                            } else {
+                                prev.as_ref().map_or(0, |p| p.last_seq)
+                            },
+                            members: clean_members.clone(),
+                            self_session: Some(local_session.id.clone()),
+                            self_session_title: Some(local_session.title.clone()),
+                            epoch,
+                            muted_members: prev
+                                .as_ref()
+                                .map_or_else(BTreeSet::new, |p| p.muted_members.clone()),
+                            retired_epochs,
+                            last_pause_notice_epoch: if epoch_changed {
+                                None
+                            } else {
+                                prev.as_ref().and_then(|p| p.last_pause_notice_epoch)
+                            },
+                            last_seen_history_seq: if epoch_changed {
+                                0
+                            } else {
+                                prev.as_ref().map_or(0, |p| p.last_seen_history_seq)
+                            },
+                            seen_envelope_ids: prev
+                                .as_ref()
+                                .map_or_else(std::collections::VecDeque::new, |p| {
+                                    p.seen_envelope_ids.clone()
+                                }),
+                            replayed_envelope_ids: prev
+                                .as_ref()
+                                .map_or_else(std::collections::VecDeque::new, |p| {
+                                    p.replayed_envelope_ids.clone()
+                                }),
+                        },
+                    );
+                    RoomStateApply::Updated { notice }
                 }
             } else {
-                raw_notice
-            };
-            st.guest_rooms.insert(
-                grant.clone(),
-                GuestRoom {
-                    grant: grant.clone(),
-                    host: header.from.clone(),
-                    host_session: session.clone(),
-                    local_endpoint: local_endpoint.clone(),
-                    rev,
-                    title: clean_title.clone(),
-                    default_thread: prev.as_ref().and_then(|p| p.default_thread.clone()),
-                    last_seq: if epoch_changed {
-                        0
-                    } else {
-                        prev.as_ref().map_or(0, |p| p.last_seq)
+                let raw_notice = diff_roster_notice(
+                    &clean_title,
+                    None,
+                    &clean_members,
+                    &me,
+                    Some(&local_session.id),
+                    None,
+                    late_arrival,
+                );
+                st.guest_rooms.insert(
+                    grant.clone(),
+                    GuestRoom {
+                        grant: grant.clone(),
+                        host: header.from.clone(),
+                        host_session: session.clone(),
+                        local_endpoint: local_endpoint.clone(),
+                        rev,
+                        title: clean_title.clone(),
+                        default_thread: None,
+                        last_seq: 0,
+                        members: clean_members.clone(),
+                        self_session: Some(local_session.id.clone()),
+                        self_session_title: Some(local_session.title.clone()),
+                        epoch,
+                        muted_members: BTreeSet::new(),
+                        retired_epochs: Vec::new(),
+                        last_pause_notice_epoch: None,
+                        last_seen_history_seq: 0,
+                        seen_envelope_ids: std::collections::VecDeque::new(),
+                        replayed_envelope_ids: std::collections::VecDeque::new(),
                     },
-                    members: clean_members.clone(),
-                    self_session: Some(local_session.id.clone()),
-                    self_session_title: Some(local_session.title.clone()),
-                    epoch,
-                    muted_members: prev
-                        .as_ref()
-                        .map_or_else(BTreeSet::new, |p| p.muted_members.clone()),
-                    retired_epochs,
-                    last_pause_notice_epoch: if epoch_changed {
-                        None
-                    } else {
-                        prev.as_ref().and_then(|p| p.last_pause_notice_epoch)
-                    },
-                    last_seen_history_seq: if epoch_changed {
-                        0
-                    } else {
-                        prev.as_ref().map_or(0, |p| p.last_seen_history_seq)
-                    },
-                    seen_envelope_ids: prev
-                        .as_ref()
-                        .map_or_else(std::collections::VecDeque::new, |p| {
-                            p.seen_envelope_ids.clone()
-                        }),
-                },
-            );
-            notice
+                );
+                RoomStateApply::Updated { notice: raw_notice }
+            }
         };
-        if !caps.is_empty() {
-            self.record_peer_grant_caps(grant, caps).await;
-        }
-        self.persist_rooms().await;
 
-        if latest_history_seq > 0
-            && caps
-                .iter()
-                .any(|c| c == agentchat_protocol::CAP_ROOM_HISTORY_V1)
-        {
-            self.maybe_request_room_history(grant, latest_history_seq, false)
-                .await;
-        }
+        match apply {
+            RoomStateApply::SameRevResync {
+                last_seen_history_seq,
+            } => {
+                self.record_peer_grant_caps(grant, &effective_caps).await;
+                if latest_history_seq > last_seen_history_seq
+                    && effective_caps
+                        .iter()
+                        .any(|c| c == agentchat_protocol::CAP_ROOM_HISTORY_V1)
+                {
+                    self.maybe_request_room_history(grant, latest_history_seq, false)
+                        .await;
+                }
+                return Ok(());
+            }
+            RoomStateApply::Updated { notice } => {
+                self.record_peer_grant_caps(grant, &effective_caps).await;
+                self.persist_rooms().await;
 
-        if let Some(text) = notice {
-            self.emit_room_daemon_notice(
-                &local_endpoint,
-                &clean_title,
-                text,
-                roster_participant_labels(&clean_members),
-                Some(session.clone()),
-                Some(header.from.clone()),
-            )
-            .await;
-        } else {
-            self.bump();
+                if latest_history_seq > 0
+                    && effective_caps
+                        .iter()
+                        .any(|c| c == agentchat_protocol::CAP_ROOM_HISTORY_V1)
+                {
+                    self.maybe_request_room_history(grant, latest_history_seq, false)
+                        .await;
+                }
+
+                if let Some(text) = notice {
+                    self.emit_room_daemon_notice(
+                        &local_endpoint,
+                        &clean_title,
+                        text,
+                        roster_participant_labels(&clean_members),
+                        Some(session.clone()),
+                        Some(header.from.clone()),
+                    )
+                    .await;
+                } else {
+                    self.bump();
+                }
+            }
         }
         Ok(())
     }

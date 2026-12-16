@@ -559,22 +559,42 @@ impl Engine {
         let Some(kind) = HarnessKind::parse(harness) else {
             return;
         };
+        let was_enforced = self.guard_status(endpoint) == GuardStatus::Enforced;
         let now = self.now();
-        let mut st = self.state();
-        let existing_live = st.hooks.get(endpoint).and_then(|prev| {
-            (prev.harness == kind)
-                .then_some(prev.process)
-                .flatten()
-                .filter(|p| self.process_is_live(*p))
-        });
-        st.hooks.insert(
-            endpoint.clone(),
-            HookProof {
-                harness: kind,
-                last_heartbeat_at: now,
-                process: existing_live,
-            },
-        );
+        {
+            let mut st = self.state();
+            let existing_live = st.hooks.get(endpoint).and_then(|prev| {
+                (prev.harness == kind)
+                    .then_some(prev.process)
+                    .flatten()
+                    .filter(|p| self.process_is_live(*p))
+            });
+            st.hooks.insert(
+                endpoint.clone(),
+                HookProof {
+                    harness: kind,
+                    last_heartbeat_at: now,
+                    process: existing_live,
+                },
+            );
+        }
+        // `F-16`: When an endpoint transitions to `Enforced` with pending `awaiting_hook_proof`
+        // catch-up digests, wake listeners and ring the next live item!
+        if !was_enforced && self.guard_status(endpoint) == GuardStatus::Enforced {
+            let has_awaiting = self.state().inbox.iter().any(|e| {
+                e.endpoint.as_ref() == Some(endpoint) && e.awaiting_hook_proof && e.lease.is_none()
+            });
+            if has_awaiting {
+                self.bump();
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let engine = self.clone();
+                    let ep = endpoint.clone();
+                    self.inner.tasks.spawn(async move {
+                        engine.ring_next_live(&ep).await;
+                    });
+                }
+            }
+        }
     }
 
     /// Records a proof-of-hook heartbeat for `endpoint` from a kernel-attested IPC `peer_pid`,
@@ -619,6 +639,7 @@ impl Engine {
         process: Option<ProcessRef>,
         require_process_anchor: bool,
     ) {
+        let was_enforced = self.guard_status(endpoint) == GuardStatus::Enforced;
         let now = self.now();
         let (should_persist, resolved_proc) = {
             let mut st = self.state();
@@ -654,6 +675,17 @@ impl Engine {
         }
         if let Some(proc_ref) = resolved_proc {
             self.record_session_anchor(endpoint, proc_ref).await;
+        }
+        // `F-16`: When an endpoint transitions to `Enforced` with pending `awaiting_hook_proof`
+        // catch-up digests, wake listeners and ring the next live item!
+        if !was_enforced && self.guard_status(endpoint) == GuardStatus::Enforced {
+            let has_awaiting = self.state().inbox.iter().any(|e| {
+                e.endpoint.as_ref() == Some(endpoint) && e.awaiting_hook_proof && e.lease.is_none()
+            });
+            if has_awaiting {
+                self.bump();
+                self.ring_next_live(endpoint).await;
+            }
         }
     }
 
@@ -2535,8 +2567,60 @@ impl Engine {
     }
 
     /// Converts an auto-live request into an owner hold with an explicit `HoldReason` (ES-06,
-    /// ES-30, ES-66).
+    /// ES-30, ES-66). For `reply_optional` group/catch-up items, preserves the unread content in
+    /// place as `human_only = true` (`Inform`) instead of deleting it (`F-01`).
     pub(crate) async fn escalate_live_with_reason(&self, ticket: &TaskId, reason: HoldReason) {
+        let is_reply_optional = {
+            let st = self.state();
+            st.inbox
+                .iter()
+                .any(|e| e.item.ticket == *ticket && e.reply_optional)
+                || st
+                    .tickets
+                    .get(ticket)
+                    .is_some_and(|t| t.room.reply_optional)
+        };
+        if is_reply_optional {
+            let mut converted = false;
+            {
+                let mut st = self.state();
+                for e in &mut st.inbox {
+                    if e.item.ticket == *ticket {
+                        e.human_only = true;
+                        e.awaiting_hook_proof = false;
+                        e.live_capability = None;
+                        e.item.item_kind = Some(agentchat_policy::InboxItemKind::Inform);
+                        e.item.intent = agentchat_protocol::Intent::Inform;
+                        e.lease = None;
+                        converted = true;
+                    }
+                }
+            }
+            if converted {
+                self.persist_inbox().await;
+            }
+            let removed_delivery = {
+                let mut st = self.state();
+                let had_delivery = st.live_deliveries.remove(ticket).is_some();
+                st.inbound_tickets.remove(ticket);
+                if let Some(t) = st.tickets.get_mut(ticket) {
+                    t.state = TaskState::Completed;
+                    t.reason = None;
+                }
+                had_delivery
+            };
+            if removed_delivery {
+                self.persist_live_deliveries().await;
+            }
+            self.persist_inbound_tickets().await;
+            let _ = self
+                .inner
+                .store
+                .task_set(ticket, TaskState::Completed, None, None)
+                .await;
+            self.bump();
+            return;
+        }
         let delivery = self.state().live_deliveries.remove(ticket);
         if delivery.is_some() {
             self.persist_live_deliveries().await;
@@ -2557,37 +2641,37 @@ impl Engine {
     }
 
     /// Rings the oldest queued live request for `endpoint` once it is free (FIFO queue),
-    /// preserving queued group speaker label and room title metadata (`T-18`).
+    /// preserving queued group speaker label and room title metadata (`T-18`). Iterates past
+    /// any `awaiting_hook_proof` entry (when not `Enforced`) or entry lacking a `live_deliveries`
+    /// record so no single entry can head-of-line block subsequent live asks (`F-06`, `F-16`).
     pub(crate) async fn ring_next_live(&self, endpoint: &EndpointId) {
         if self.state().turns.contains_key(endpoint) {
             return;
         }
+        let guard_enforced = self.guard_status(endpoint) == GuardStatus::Enforced;
         let next = {
             let st = self.state();
-            st.inbox
-                .iter()
-                .find(|e| {
-                    e.endpoint.as_ref() == Some(endpoint)
-                        && e.live_capability.is_some()
-                        && e.lease.is_none()
-                        && !e.quiet_ride_along
-                        && !e.human_only
-                })
-                .map(|e| {
-                    (
-                        e.item.ticket.clone(),
-                        e.room_session
-                            .is_some()
-                            .then(|| e.item.from_display.clone()),
-                        e.item.room.clone(),
-                    )
-                })
+            st.inbox.iter().find_map(|e| {
+                if e.endpoint.as_ref() != Some(endpoint)
+                    || e.live_capability.is_none()
+                    || e.lease.is_some()
+                    || e.quiet_ride_along
+                    || e.human_only
+                    || (e.awaiting_hook_proof && !guard_enforced)
+                {
+                    return None;
+                }
+                let delivery = st.live_deliveries.get(&e.item.ticket)?.clone();
+                Some((
+                    delivery,
+                    e.room_session
+                        .is_some()
+                        .then(|| e.item.from_display.clone()),
+                    e.item.room.clone(),
+                ))
+            })
         };
-        let Some((ticket, from_override, title_override)) = next else {
-            return;
-        };
-        let delivery = self.state().live_deliveries.get(&ticket).cloned();
-        let Some(delivery) = delivery else {
+        let Some((delivery, from_override, title_override)) = next else {
             return;
         };
         self.ring_live_with_title(
@@ -2633,19 +2717,26 @@ impl Engine {
             return;
         };
         let ticket = d.body.task.clone();
-        match self.ring_with_ledger(&ticket, endpoint, bell).await {
-            Ok(agentchat_connector_api::DeliveryOutcome::Queued) => {
+        match self.ring_with_ledger_detailed(&ticket, endpoint, bell).await {
+            Ok(crate::engine::RingLedgerOutcome::Outcome(
+                agentchat_connector_api::DeliveryOutcome::Queued,
+            )) => {
                 let wake = self.endpoint_wake_path(Some(endpoint)).await;
                 if wake == agentchat_ipc_contract::WakePath::NextTurn {
+                    let mut stamped = false;
                     {
                         let mut st = self.state();
                         if let Some(entry) = st.inbox.iter_mut().rev().find(|e| {
                             e.endpoint.as_ref() == Some(endpoint) && e.item.ticket == ticket
-                        }) {
+                        }) && !entry.reply_optional
+                        {
                             entry.last_ring_floor = true;
+                            stamped = true;
                         }
                     }
-                    self.persist_inbox().await;
+                    if stamped {
+                        self.persist_inbox().await;
+                    }
                 }
             }
             Ok(_) => {}
@@ -3492,6 +3583,8 @@ mod tests {
                 reply_expected: None,
             },
             is_note: false,
+            human_only: false,
+            awaiting_hook_proof: false,
             lease: None,
             nudged: false,
             last_ring_floor: false,
@@ -3512,7 +3605,6 @@ mod tests {
             quiet_ride_along: false,
             room_session: None,
             room_host: None,
-            human_only: false,
             source_envelope_id: None,
         }
     }

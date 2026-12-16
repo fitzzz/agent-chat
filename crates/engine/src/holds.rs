@@ -1092,6 +1092,7 @@ impl Engine {
                 },
                 is_note: false,
                 human_only: false,
+                awaiting_hook_proof: false,
                 lease: None,
                 nudged: false,
                 last_ring_floor: false,
@@ -1265,7 +1266,11 @@ impl Engine {
             }),
         };
         match self.send_body(&from, &grant, reply, false).await {
-            Ok(SendOutcome::Sent { redactions, .. }) => {
+            Ok(SendOutcome::Sent {
+                envelope,
+                redactions,
+                ..
+            }) => {
                 let ticket_snap = self.ticket(&body.task);
                 let _ = self
                     .inner
@@ -1281,10 +1286,21 @@ impl Engine {
                 self.persist_hold_origin(hold, None).await;
                 self.clear_hold_popup_token(hold);
                 self.remove_local_task_bridge(&body.task).await;
-                // `T-08`: Fan out host's edited reply to group bystanders!
-                if let Some(ref tk) = ticket_snap {
-                    self.finalize_host_reply_fanout(None, tk, &reply_text_for_fanout, &[])
+                // `F-08`: Record guest-side edited reply `EnvelopeId` so replay never echoes it.
+                if self.state().guest_rooms.contains_key(&grant) {
+                    self.record_guest_room_seen_envelope(&grant, envelope.clone())
                         .await;
+                }
+                // `T-08` / `F-08`: Fan out host's edited reply to group bystanders with exact `reply_envelope`!
+                if let Some(ref tk) = ticket_snap {
+                    self.finalize_host_reply_fanout(
+                        None,
+                        tk,
+                        &reply_text_for_fanout,
+                        &[],
+                        Some(envelope),
+                    )
+                    .await;
                 }
                 let reset_turns = {
                     let key = (grant.clone(), body.thread.clone());

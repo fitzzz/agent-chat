@@ -1444,6 +1444,19 @@ impl SqliteInner {
             .map_err(sql_err)
     }
 
+    fn is_envelope_seen(&self, id: &EnvelopeId) -> Result<bool, StoreError> {
+        let found: Option<i64> = self
+            .lock()
+            .query_row(
+                "SELECT 1 FROM seen_envelopes WHERE envelope_id = ?1 LIMIT 1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        Ok(found.is_some())
+    }
+
     fn prune(&self, now: Timestamp, policy: &PrunePolicy) -> Result<PruneReport, StoreError> {
         let now_sql = ts_to_sql(now)?;
         let processed_inbox_cutoff = cutoff_sql(now, policy.processed_inbox_retention_ms)?;
@@ -2421,6 +2434,12 @@ impl Store for SqliteStore {
     async fn inbox_is_processed(&self, id: &EnvelopeId) -> Result<Option<bool>, StoreError> {
         let id = id.clone();
         self.run_blocking(move |inner| inner.inbox_is_processed(&id))
+            .await
+    }
+
+    async fn is_envelope_seen(&self, id: &EnvelopeId) -> Result<bool, StoreError> {
+        let id = id.clone();
+        self.run_blocking(move |inner| inner.is_envelope_seen(&id))
             .await
     }
 

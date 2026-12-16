@@ -682,11 +682,19 @@ impl Engine {
                 grant,
                 session,
                 proof,
+                caps,
             } => {
                 // Owner may not be pinned yet (pre-proof keys stay solely in PendingRedeem);
                 // `grantee_complete_share` verifies the HMAC proof bound to `pending.owner_keys`.
                 match self
-                    .grantee_complete_share(header, &share, &grant, &session, proof.as_bytes())
+                    .grantee_complete_share(
+                        header,
+                        &share,
+                        &grant,
+                        &session,
+                        proof.as_bytes(),
+                        &caps,
+                    )
                     .await
                 {
                     Ok(()) => InboundOutcome::Processed,
@@ -910,9 +918,10 @@ impl Engine {
                 session,
                 after_seq,
                 limit,
+                epoch,
             } if sender_pinned => {
                 match self
-                    .handle_room_history_request(header, &grant, &session, after_seq, limit)
+                    .handle_room_history_request(header, &grant, &session, after_seq, limit, epoch)
                     .await
                 {
                     Ok(()) => InboundOutcome::Processed,
@@ -933,10 +942,12 @@ impl Engine {
                 to_seq,
                 truncated,
                 entries,
+                epoch,
             } if sender_pinned => {
                 match self
                     .handle_room_history_replay(
                         opened, body, &grant, &session, from_seq, to_seq, truncated, entries,
+                        epoch,
                     )
                     .await
                 {
@@ -949,6 +960,33 @@ impl Engine {
                         tracing::warn!(target: "agentchat::room", %e, "room history replay rejected");
                         InboundOutcome::Dropped("room history replay rejected")
                     }
+                }
+            }
+            Control::PeerCaps { grant, caps } if sender_pinned => {
+                if grant != header.grant || self.state().revoked_received.contains(&grant) {
+                    return InboundOutcome::Dropped("peer caps grant mismatch or revoked");
+                }
+                let authorized = self
+                    .inner
+                    .store
+                    .list_received_shares()
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|r| r.grant == grant && r.owner == header.from)
+                    || self
+                        .inner
+                        .store
+                        .grant(&grant)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|g| !g.revoked && g.grantee_devices.contains(&header.from));
+                if !authorized {
+                    InboundOutcome::Dropped("peer caps unauthorized")
+                } else {
+                    self.record_peer_grant_caps(&grant, &caps).await;
+                    InboundOutcome::Processed
                 }
             }
             _ => InboundOutcome::Dropped("control from unpinned sender"),
@@ -1732,6 +1770,19 @@ impl Engine {
                         .is_some()
                     && !room_tag.reply_expected
                 {
+                    // `F-08`: Suppress duplicate presentation if a `RoomHistoryReplay` digest
+                    // already surfaced this non-directed room post before the 7-day mailbox copy arrived.
+                    if self.guest_room_already_replayed(&header.grant, &header.id) {
+                        let (_, _, _, _, _, needs_persist) = self.guest_room_inbound_meta(
+                            &header,
+                            &delivery.get().body.thread,
+                            room_tag,
+                        );
+                        if needs_persist {
+                            self.persist_rooms().await;
+                        }
+                        return true;
+                    }
                     // Non-live answering modes (`SharedContextOnly` / `ReadOnlySideHelper`)
                     // never auto-answer or release a `reply_optional` group post to an unconfined
                     // live agent (Invariant I3, `T-04`): store as `human_only = true` (`Inform`),
@@ -1775,6 +1826,7 @@ impl Engine {
                             },
                             is_note: false,
                             human_only: true,
+                            awaiting_hook_proof: false,
                             lease: None,
                             nudged: false,
                             last_ring_floor: false,
@@ -1953,6 +2005,20 @@ impl Engine {
             self.turn_base_capability(Some(&session), false)
         };
         let mut room_needs_persist = false;
+        // `F-08`: Suppress duplicate presentation if a `RoomHistoryReplay` digest already surfaced
+        // this non-directed room post before the 7-day mailbox copy arrived, while ALWAYS keeping
+        // directed asks (`rt.reply_expected == true`) answerable as real tickets!
+        if let Some(rt) = verified_room_tag
+            && !rt.reply_expected
+            && self.guest_room_already_replayed(&header.grant, &header.id)
+        {
+            let (_, _, _, _, _, needs_persist) =
+                self.guest_room_inbound_meta(&header, &d.body.thread, rt);
+            if needs_persist {
+                self.persist_rooms().await;
+            }
+            return true;
+        }
         let room_meta = verified_room_tag.map(|rt| {
             let (room_title, from_label, to_label, participants, host_addr, needs_persist) =
                 self.guest_room_inbound_meta(&header, &d.body.thread, rt);
@@ -2121,6 +2187,7 @@ impl Engine {
                     },
                     is_note: false,
                     human_only: false,
+                    awaiting_hook_proof: false,
                     lease: None,
                     nudged: false,
                     last_ring_floor: false,
@@ -2353,6 +2420,7 @@ impl Engine {
                 },
                 is_note: false,
                 human_only: false,
+                awaiting_hook_proof: false,
                 lease: None,
                 nudged: false,
                 last_ring_floor: false,
@@ -2416,6 +2484,7 @@ impl Engine {
                 room_sid,
                 &d.grant,
                 &d.envelope_id,
+                d.sent_at.unwrap_or_else(|| self.now()),
                 &d.body.thread,
                 &d.sanitized_text,
                 &reply.refs,
@@ -2440,14 +2509,19 @@ impl Engine {
         if let Some(ref ep) = endpoint
             && !self.state().uncertain_ring_tasks.contains(&task)
             && let Some(bell) = build_doorbell(delivery, &from_display, &label)
-            && let Ok(outcome) = self.ring_with_ledger(&task, ep, bell).await
+            && let Ok(ring_res) = self.ring_with_ledger_detailed(&task, ep, bell).await
         {
             delivered_live = matches!(
-                outcome,
-                agentchat_connector_api::DeliveryOutcome::Delivered { .. }
+                ring_res,
+                crate::engine::RingLedgerOutcome::Outcome(
+                    agentchat_connector_api::DeliveryOutcome::Delivered { .. }
+                )
             );
             let wake = self.endpoint_wake_path(Some(ep)).await;
-            if outcome == agentchat_connector_api::DeliveryOutcome::Queued
+            if ring_res
+                == crate::engine::RingLedgerOutcome::Outcome(
+                    agentchat_connector_api::DeliveryOutcome::Queued,
+                )
                 && wake == agentchat_ipc_contract::WakePath::NextTurn
             {
                 {
@@ -2587,6 +2661,7 @@ impl Engine {
                 },
                 is_note: false,
                 human_only: false,
+                awaiting_hook_proof: false,
                 lease: None,
                 nudged: false,
                 last_ring_floor: false,

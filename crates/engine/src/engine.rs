@@ -336,6 +336,10 @@ pub struct InboxEntry {
     /// `McpShim` or non-TTY CLI even with `include_notes: true` (`T-04`, Invariant I3).
     #[serde(default)]
     pub human_only: bool,
+    /// `true` iff this live-eligible catch-up digest arrived before hook proof returned and must
+    /// stay invisible to agents until `guard_status(ep) == GuardStatus::Enforced` (`F-16`, I3).
+    #[serde(default)]
+    pub awaiting_hook_proof: bool,
     #[serde(skip)]
     pub lease: Option<(DeliveryId, ConnId)>,
     #[serde(default)]
@@ -472,6 +476,28 @@ impl fmt::Debug for PendingRedeem {
     }
 }
 
+/// Detailed wake-ring outcome distinguishing coalesced suppression from a real connector outcome (`F-10`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RingLedgerOutcome {
+    Outcome(DeliveryOutcome),
+    Coalesced,
+}
+
+/// RAII guard clearing `State::ring_in_flight_endpoints` on drop (`F-10`).
+pub(crate) struct RingInFlightGuard {
+    pub(crate) engine: Engine,
+    pub(crate) endpoint: EndpointId,
+}
+
+impl Drop for RingInFlightGuard {
+    fn drop(&mut self) {
+        self.engine
+            .state()
+            .ring_in_flight_endpoints
+            .remove(&self.endpoint);
+    }
+}
+
 /// Durable metadata for an outbox entry (recipient for receipt ownership checks + receipt flag + optional request task).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxMeta {
@@ -480,10 +506,23 @@ pub struct OutboxMeta {
     pub expires_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskId>,
-    /// `true` iff this outbox envelope carries a `BodyKind::Control(_)` payload (`T-02`).
+    /// `true` iff this outbox envelope carries a teardown/ack control payload (`GrantRevoked`,
+    /// `SessionDisconnect`, `Receipt`) that must still transmit after grant revocation (`T-02`, `F-02`).
+    /// Content-bearing controls (`RoomHistoryReplay`, `RoomState`) set `is_control = false`.
     /// Pre-patch persisted records default to `false` (fail-closed on grant revocation).
     #[serde(default)]
     pub is_control: bool,
+    /// Canonical host `SharedSessionId` for room-scoped outbox envelopes (`RoomHistoryReplay`,
+    /// `RoomState`) so member removal drops queued retries even without grant revocation (`F-02`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_session: Option<SharedSessionId>,
+    /// Effective TTL (seconds) sealed into the envelope header (`F-05` live-silence downgrade).
+    #[serde(default)]
+    pub sealed_ttl_s: u32,
+    /// Count of `Disposition::DeliveredLive` transmissions for a `>72h` envelope that have not
+    /// been receipted (detects rolled-back `v0.132` peers without affecting offline `Queued` peers).
+    #[serde(default)]
+    pub live_unreceipted_attempts: u8,
 }
 
 /// Durable inbound ticket metadata for unread queued auto-live and owner-approved live requests
@@ -669,6 +708,8 @@ pub struct State {
     pub guest_rooms: BTreeMap<GrantId, crate::room::GuestRoom>,
     /// Grants for which this daemon has already announced `CAP_ROOM_V1` via `SessionConnect`.
     pub announced_room_caps: BTreeSet<GrantId>,
+    /// Per-grant set of wire capabilities already confirmed delivered via `SessionConnect` (`F-04`).
+    pub announced_wire_caps: BTreeMap<GrantId, BTreeSet<String>>,
     /// Active hub two-`TaskId` group relay bridges keyed by `hub_task` (`T_Y`).
     pub room_relays: BTreeMap<TaskId, crate::room::RoomRelayBridge>,
     /// Cumulative sequence gaps observed across guest group chats during this boot.
@@ -701,15 +742,20 @@ pub struct State {
     pub room_directed_auto_turns_order: VecDeque<(GrantId, ThreadId, ParticipantId)>,
     /// Grants currently mid-pairing/redemption so `sync_server_sessions` never revokes them (`T-21`).
     pub in_flight_pairings: BTreeSet<GrantId>,
-    /// Already-fanned-out member grants keyed by source `EnvelopeId` for crash/persist-failure retry dedup (`T-23`).
-    pub fanout_sent_by_envelope: BTreeMap<EnvelopeId, BTreeSet<GrantId>>,
+    /// Already-fanned-out member `(GrantId -> EnvelopeId)` map keyed by source `EnvelopeId` for
+    /// crash/persist-failure retry dedup while preserving exact per-member history IDs (`T-23`, `F-12`).
+    pub fanout_sent_by_envelope: BTreeMap<EnvelopeId, BTreeMap<GrantId, EnvelopeId>>,
     /// Per-grant alternating-epoch `RoomState` notice rate limiter (`(window_start, count)`, `T-35`).
     pub room_state_epoch_rate: BTreeMap<GrantId, (Timestamp, u32)>,
     /// Server's advertised `mailbox_ttl_s` from `/.well-known/agent-chat` (`ROOM-HISTORY-001`).
     /// Defaults to `LEGACY_MAX_TTL_S` (72 h) until discovered for zero-breaking rolling compat.
     pub server_mailbox_ttl_s: Option<u32>,
+    /// Monotonic generation incremented on server origin changes, sign-out, teardown, and
+    /// reconnect resets so stale in-flight `server_info()` responses never overwrite newer state (`F-13`).
+    pub server_info_generation: u64,
     /// Peer-advertised wire capabilities per `GrantId` (from `SessionConnect.caps` /
-    /// `RoomState.caps`), persisted encrypted in `agentchat/peer-grant-caps`.
+    /// `RoomState.caps` / `ShareAccept.caps` / `PeerCaps.caps`), persisted encrypted in
+    /// `agentchat/peer-grant-caps`.
     pub peer_grant_caps: BTreeMap<GrantId, BTreeSet<String>>,
     /// Host-side bounded encrypted room history ring buffers keyed by host `SharedSessionId`,
     /// persisted encrypted in `agentchat/room-history` (`ICR ROOM-HISTORY-001`).
@@ -720,8 +766,14 @@ pub struct State {
         BTreeMap<SharedSessionId, BTreeMap<GrantId, BTreeMap<u64, EnvelopeId>>>,
     /// Guest-side in-flight `Control::RoomHistoryRequest` dedup guard (`(target_seq, sent_at)`).
     pub in_flight_history_requests: BTreeMap<GrantId, (u64, Timestamp)>,
+    /// Host-side per-grant sliding window rate limiter for inbound `Control::RoomHistoryRequest` (`F-03`).
+    pub history_request_rate: BTreeMap<GrantId, VecDeque<Timestamp>>,
+    /// Guest-side per-grant sliding window rate limiter for inbound `Control::RoomHistoryReplay` (`F-03`).
+    pub history_replay_rate: BTreeMap<GrantId, VecDeque<Timestamp>>,
     /// Per-endpoint timestamp of the last fired wake ring for burst coalescing (`catchup_coalesce_ms`).
     pub last_wake_ring_at: BTreeMap<EndpointId, Timestamp>,
+    /// Endpoints currently executing an in-flight `endpoints.ring(...)` call (`F-10`).
+    pub ring_in_flight_endpoints: BTreeSet<EndpointId>,
 }
 
 /// Shared engine internals (all ports are injected; zero concrete adapters, Law L4).
@@ -1275,6 +1327,7 @@ impl Engine {
             },
             is_note: false,
             human_only: false,
+            awaiting_hook_proof: false,
             lease: None,
             nudged: false,
             last_ring_floor: false,
@@ -1767,20 +1820,30 @@ impl Engine {
     }
 
     /// Returns `true` when `endpoint` is idle and already received a wake ring within
-    /// `limits.catchup_coalesce_ms` while at least one other unleased wakeable item is still
-    /// sitting in `st.inbox` (`ICR ROOM-HISTORY-001` burst coalescing).
-    pub(crate) fn should_coalesce_wake_ring(
+    /// `limits.catchup_coalesce_ms` while at least one compatible unleased wakeable item is still
+    /// sitting in `st.inbox` (`ICR ROOM-HISTORY-001` burst coalescing, `F-10`).
+    pub(crate) fn should_coalesce_wake_ring_inner(
         &self,
+        st: &State,
         endpoint: &EndpointId,
         exclude_task: &TaskId,
+        kind: agentchat_policy::DoorbellKind,
+        guard_enforced: bool,
+        now: Timestamp,
     ) -> bool {
         let coalesce_ms = u64::from(self.limits().catchup_coalesce_ms);
         if coalesce_ms == 0 {
             return false;
         }
-        let now = self.now();
-        let st = self.state();
-        if st.turns.contains_key(endpoint) {
+        // Explicit owner approvals and active tainted-turn leases NEVER coalesce (`F-10`).
+        if matches!(
+            kind,
+            agentchat_policy::DoorbellKind::ApprovedRequest
+                | agentchat_policy::DoorbellKind::ActionApproved
+        ) {
+            return false;
+        }
+        if st.turns.contains_key(endpoint) || st.leases.contains_key(endpoint) {
             return false;
         }
         let Some(last_ring) = st.last_wake_ring_at.get(endpoint) else {
@@ -1790,17 +1853,28 @@ impl Engine {
             return false;
         }
         st.inbox.iter().any(|e| {
+            let compatible = if kind == agentchat_policy::DoorbellKind::LiveQuestion {
+                // Never starve a `LiveQuestion` behind a ticket-scoped `ReplyReady` (`F-10`).
+                e.live_capability.is_some()
+                    || e.item.item_kind == Some(InboxItemKind::DaemonNotice)
+            } else {
+                true
+            };
             e.endpoint.as_ref() == Some(endpoint)
                 && e.lease.is_none()
                 && !e.human_only
                 && !e.quiet_ride_along
+                && !e.is_note
+                && (!e.awaiting_hook_proof || guard_enforced)
                 && e.item.ticket != *exclude_task
+                && compatible
         })
     }
 
     /// Decorates a Ring-0 wake `SafeLabel` title with `(N unread)` when multiple unleased
     /// wakeable items are queued for `endpoint` so the agent drains everything in one `inbox()`.
     pub(crate) fn decorate_wake_title(&self, endpoint: &EndpointId, base_title: &str) -> String {
+        let guard_enforced = self.guard_status(endpoint) == agentchat_policy::GuardStatus::Enforced;
         let count = {
             let st = self.state();
             st.inbox
@@ -1810,6 +1884,8 @@ impl Engine {
                         && e.lease.is_none()
                         && !e.human_only
                         && !e.quiet_ride_along
+                        && !e.is_note
+                        && (!e.awaiting_hook_proof || guard_enforced)
                 })
                 .count()
         };
@@ -1826,18 +1902,49 @@ impl Engine {
 
     /// Non-transactional host wake with a durable ring ledger (crash boundary 4): writes
     /// `dispatching` BEFORE calling the connector and NEVER retries an uncertain wake.
-    pub(crate) async fn ring_with_ledger(
+    /// Returns [`RingLedgerOutcome::Coalesced`] when suppressed by the per-endpoint burst window
+    /// so callers never stamp `last_ring_floor = true` on coalesced items (`F-10`).
+    pub(crate) async fn ring_with_ledger_detailed(
         &self,
         task: &TaskId,
         endpoint: &EndpointId,
         doorbell: Cleared<Doorbell>,
-    ) -> Result<DeliveryOutcome, EngineError> {
-        if self.state().uncertain_ring_tasks.contains(task) {
-            return Ok(DeliveryOutcome::Uncertain);
-        }
-        if self.should_coalesce_wake_ring(endpoint, task) {
-            return Ok(DeliveryOutcome::Queued);
-        }
+    ) -> Result<RingLedgerOutcome, EngineError> {
+        let kind = doorbell.get().kind;
+        let bypass_coalesce = matches!(
+            kind,
+            agentchat_policy::DoorbellKind::ApprovedRequest
+                | agentchat_policy::DoorbellKind::ActionApproved
+        );
+        let guard_enforced = self.guard_status(endpoint) == agentchat_policy::GuardStatus::Enforced;
+        let now = self.now();
+        let _in_flight_guard = {
+            let mut st = self.state();
+            if st.uncertain_ring_tasks.contains(task) {
+                return Ok(RingLedgerOutcome::Outcome(DeliveryOutcome::Uncertain));
+            }
+            if !bypass_coalesce && !st.leases.contains_key(endpoint) {
+                if st.ring_in_flight_endpoints.contains(endpoint)
+                    || self.should_coalesce_wake_ring_inner(
+                        &st,
+                        endpoint,
+                        task,
+                        kind,
+                        guard_enforced,
+                        now,
+                    )
+                {
+                    return Ok(RingLedgerOutcome::Coalesced);
+                }
+                st.ring_in_flight_endpoints.insert(endpoint.clone());
+                Some(RingInFlightGuard {
+                    engine: self.clone(),
+                    endpoint: endpoint.clone(),
+                })
+            } else {
+                None
+            }
+        };
         let attempt = self
             .inner
             .store
@@ -1848,9 +1955,16 @@ impl Engine {
             .endpoints
             .ring(endpoint, doorbell, RingMode::IdleOrQueue)
             .await;
-        self.state()
-            .last_wake_ring_at
-            .insert(endpoint.clone(), self.now());
+        // Stamp `last_wake_ring_at` ONLY on real `Delivered` / `Queued` wakes — NEVER on
+        // `Refused`, `Uncertain`, or `Err` (`F-10`).
+        if matches!(
+            outcome,
+            Ok(DeliveryOutcome::Delivered { .. } | DeliveryOutcome::Queued)
+        ) {
+            self.state()
+                .last_wake_ring_at
+                .insert(endpoint.clone(), self.now());
+        }
         let (status, outcome) = match outcome {
             Ok(DeliveryOutcome::Delivered { native_turn }) => (
                 RingAttemptStatus::Delivered,
@@ -1879,7 +1993,21 @@ impl Engine {
         if status == RingAttemptStatus::Uncertain {
             self.mark_delivery_uncertain(task).await;
         }
-        Ok(outcome)
+        Ok(RingLedgerOutcome::Outcome(outcome))
+    }
+
+    /// Convenience wrapper over [`Engine::ring_with_ledger_detailed`] for callers that do not
+    /// distinguish coalesced wakes from queued wakes.
+    pub(crate) async fn ring_with_ledger(
+        &self,
+        task: &TaskId,
+        endpoint: &EndpointId,
+        doorbell: Cleared<Doorbell>,
+    ) -> Result<DeliveryOutcome, EngineError> {
+        match self.ring_with_ledger_detailed(task, endpoint, doorbell).await? {
+            RingLedgerOutcome::Outcome(outcome) => Ok(outcome),
+            RingLedgerOutcome::Coalesced => Ok(DeliveryOutcome::Queued),
+        }
     }
 
     pub(crate) async fn mark_delivery_uncertain(&self, task: &TaskId) {

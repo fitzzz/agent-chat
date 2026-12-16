@@ -195,12 +195,17 @@ impl Engine {
     }
 
     /// Refreshes the connected server's advertised `mailbox_ttl_s` from `/.well-known/agent-chat`
-    /// (`ICR ROOM-HISTORY-001`). Keeps the conservative 72 h fallback until discovered.
+    /// (`ICR ROOM-HISTORY-001`). Keeps the conservative 72 h fallback until discovered and guards
+    /// against stale in-flight completions across server/origin changes via `server_info_generation` (`F-13`).
     pub async fn refresh_server_info(&self) {
+        let generation = self.state().server_info_generation;
         if let Ok(info) = self.inner.directory.server_info().await
             && info.mailbox_ttl_s > 0
         {
-            self.state().server_mailbox_ttl_s = Some(info.mailbox_ttl_s);
+            let mut st = self.state();
+            if st.server_info_generation == generation {
+                st.server_mailbox_ttl_s = Some(info.mailbox_ttl_s);
+            }
         }
     }
 
@@ -375,6 +380,14 @@ impl Engine {
                         let next = reachability_to_connection(reach);
                         let changed = self.apply_connection_state(next);
                         if changed && next == ConnectionState::Connected {
+                            // `F-13`: Reset cached server TTL and bump generation before discovery
+                            // so an in-place relay downgrade safely falls back to 72 h on failure.
+                            {
+                                let mut st = self.state();
+                                st.server_mailbox_ttl_s = None;
+                                st.server_info_generation =
+                                    st.server_info_generation.wrapping_add(1);
+                            }
                             self.refresh_server_info().await;
                             let _ = self.sync_server_sessions().await;
                             let _ = self.sync_setting_requests().await;
@@ -392,6 +405,7 @@ impl Engine {
                             if !self.state().pending_loopback_ids.is_empty() {
                                 let _ = self.resume_pending_loopback().await;
                             }
+                            self.reannounce_room_caps().await;
                             self.request_room_history_catchup_all().await;
                         }
                     }

@@ -38,7 +38,7 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 | `park_progress_interval_s` | `20` | 20-second MCP progress keepalive interval while a backgrounded `listen` call is parked (under typical client idle timeouts). |
 | `ipc_max_connections` | `256` | Concurrent local IPC connection ceiling supporting 2+ connections (command + wake) per session across multi-tab workstations and Fleet runs. |
 | `room_max_members` | `8` | Maximum total participants (including the host) in a single group chat (`ICR GROUP-CHAT-001`, bounded `2..=32` so hub fan-out and wake turns stay comfortably inside G8/server quotas). |
-| `room_auto_streak_max` | `12` | Maximum consecutive daemon-stamped `auto` posts in a group chat (`ICR GROUP-CHAT-001`) before the hub switches automatic chatter to `quiet = true` until a human-initiated post arrives. Legacy guest relay bridges are additionally capped at 16 per member / 512 total with a 72 h TTL (`T-07`), and recent reply-optional relay tasks are tracked in a bounded 64-entry per-member LRU for rollback self-healing (`T-19`). |
+| `room_auto_streak_max` | `12` | Maximum consecutive daemon-stamped `auto` posts in a group chat (`ICR GROUP-CHAT-001`) before the hub switches automatic chatter to `quiet = true` until a human-initiated post arrives. Legacy guest relay bridges (and bridges whose target lacks `ttl_7d_v1`) are capped at 16 per member / 512 total with a 72 h TTL (`LEGACY_MAX_TTL_S`, `T-07`, `F-17`), while `ttl_7d_v1` directed bridges use `max_ttl_s` (7 d); recent reply-optional relay tasks are tracked in a bounded 64-entry per-member LRU for rollback self-healing (`T-19`). |
 | `room_history_max_entries` | `50` | Maximum recent room posts/replies retained per `HostRoom` ring buffer and accepted in a single `Control::RoomHistoryReplay` (`ICR ROOM-HISTORY-001`, bounded `1..=200`). Replies are additionally sliced dynamically to fit strictly under `max_body_bytes`. |
 | `catchup_coalesce_ms` | `1,500` | Reconnect/catch-up burst wake coalescing window per endpoint (`ICR ROOM-HISTORY-001`, bounded `0..=10,000` ms) so multi-message mailbox drains and history replays collapse into one combined doorbell ping instead of N back-to-back wakes. |
 
@@ -46,8 +46,8 @@ Every numeric constant in `agentchat_policy::Limits` MUST have a recorded deriva
 
 | Constant | Default | Derivation |
 | --- | --- | --- |
-| `kem_rotation_s` | `604,800` | 7 days: `KEM_ROTATION_S`, the validity of a `KemKeyCert`. Rotation becomes due `KEM_ROTATION_LEAD_S` (1 day) before expiry. |
-| `kem_retention_s` | `1,296,000` | 15 days after issue: `KEM_RETENTION_S` (= rotation + 8 days). A sender may seal up to `not_after`; the envelope lives at most `max_ttl_s + max_clock_skew_s` (7 days + 5 min = `605,100` s) after that, well inside the 8-day `KEM_RETENTION_AFTER_EXPIRY_S` (`691,200` s). Then the private key is zeroized. A compile-time assertion in `crates/crypto` pins this inequality. |
+| `kem_rotation_s` | `1,209,600` | 14 days: `KEM_ROTATION_S`, the validity of a `KemKeyCert`. Rotation becomes due `KEM_ROTATION_LEAD_S` (7 days = `604,800` s) before expiry, preserving a 7-day online rotation cadence while guaranteeing >= 7 full days of valid certificate headroom whenever a device goes offline (`F-15`). |
+| `kem_retention_s` | `1,900,800` | 22 days after issue: `KEM_RETENTION_S` (= 14-day validity + 8 days post-expiry). A sender may seal up to `not_after`; the envelope lives at most `max_ttl_s + max_clock_skew_s` (7 days + 5 min = `605,100` s) after that, well inside the 8-day `KEM_RETENTION_AFTER_EXPIRY_S` (`691,200` s). Then the private key is zeroized. A compile-time assertion in `crates/crypto` pins this inequality. |
 
 ## Scanner constants (`agentchat_scanner`)
 

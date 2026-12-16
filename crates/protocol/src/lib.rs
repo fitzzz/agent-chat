@@ -473,6 +473,9 @@ pub struct RoomHistoryEntry {
     pub author: RoomAuthor,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub to: Vec<ParticipantId>,
+    /// Additive exact target sessions for sibling-session addressee disambiguation (`ROOM-HISTORY-001`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to_sessions: Vec<SharedSessionId>,
     #[serde(default)]
     pub reply_expected: bool,
     pub text: String,
@@ -644,6 +647,9 @@ pub enum Control {
         grant: GrantId,
         session: SharedSessionId,
         proof: B64,
+        /// Additive owner-advertised wire capabilities (e.g. `["room_v1", "ttl_7d_v1", "room_history_v1"]`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        caps: Vec<String>,
     },
     GrantRevoked {
         grant: GrantId,
@@ -693,6 +699,9 @@ pub enum Control {
         after_seq: u64,
         #[serde(default)]
         limit: u16,
+        /// Additive room incarnation epoch binding (0 for legacy peers).
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        epoch: u64,
     },
     /// Host hub -> guest: bounded chronological replay of missed room history
     /// (ICR ROOM-HISTORY-001). Sent ONLY when the member advertised `"room_history_v1"`.
@@ -705,6 +714,17 @@ pub enum Control {
         truncated: bool,
         #[serde(default)]
         entries: Vec<RoomHistoryEntry>,
+        /// Additive room incarnation epoch binding (0 for legacy peers).
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        epoch: u64,
+    },
+    /// Owner -> upgraded peer: announces owner wire capabilities on 1:1 / 2-party shares
+    /// where `Control::RoomState` is not emitted (ICR ROOM-HISTORY-001). Strictly capability-gated:
+    /// NEVER emitted unless the peer advertised `"ttl_7d_v1"`.
+    PeerCaps {
+        grant: GrantId,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        caps: Vec<String>,
     },
 }
 

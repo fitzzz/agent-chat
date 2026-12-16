@@ -65,20 +65,23 @@ const AUDIT_CHAIN_KEYED_DOMAIN: &[u8] = b"agentchat/v1/audit-chain-mac";
 const AUDIT_HEAD_MAC_DOMAIN: &[u8] = b"agentchat/v1/audit-head-mac";
 const SAFETY_NUMBER_DOMAIN: &[u8] = b"agentchat/v1/safety-number";
 
-/// KEM certificate validity: a fresh KEM key is published every 7 days.
-pub const KEM_ROTATION_S: u64 = 7 * 86_400;
-/// KEM private keys are kept for 15 days after issue (= `KEM_ROTATION_S` + 8 days), which
+/// KEM certificate validity: 14 days (`1_209_600` s). With `KEM_ROTATION_LEAD_S = 7` days,
+/// an online device rotates every 7 days while guaranteeing >= 7 full days of valid certificate
+/// headroom whenever a user goes offline for a holiday.
+pub const KEM_ROTATION_S: u64 = 14 * 86_400;
+/// KEM private keys are kept for 22 days after issue (= `KEM_ROTATION_S` + 8 days), which
 /// covers the 7-day mailbox TTL plus clock skew for every envelope sealed to a still-valid
 /// certificate, then dropped (zeroized).
-pub const KEM_RETENTION_S: u64 = 15 * 86_400;
+pub const KEM_RETENTION_S: u64 = 22 * 86_400;
 /// Retention after certificate expiry (`KEM_RETENTION_S - KEM_ROTATION_S` = 8 days = 691,200 s).
 pub const KEM_RETENTION_AFTER_EXPIRY_S: u64 = KEM_RETENTION_S - KEM_ROTATION_S;
 // Every envelope sealed to a still-valid certificate (7-day mailbox TTL + 5 min skew = 605,100 s
 // <= 691,200 s, see docs/rules/limits.md) must remain decryptable until its retained key is dropped.
 const _: () = assert!(KEM_ROTATION_S + 604_800 + 300 <= KEM_RETENTION_S);
 
-/// Rotation becomes due this long before the active certificate expires.
-pub const KEM_ROTATION_LEAD_S: u64 = 86_400;
+/// Rotation becomes due this long before the active certificate expires (7 days, preserving a
+/// 7-day rotation cadence while guaranteeing >= 7 days of remaining certificate validity).
+pub const KEM_ROTATION_LEAD_S: u64 = 7 * 86_400;
 /// Number of SHA-256 iterations stretching the safety-number fingerprint.
 pub const SAFETY_NUMBER_ITERATIONS: u32 = 5_200;
 /// Genesis link of every audit hash chain.

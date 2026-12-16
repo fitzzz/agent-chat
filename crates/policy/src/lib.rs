@@ -719,6 +719,9 @@ pub struct InboundDelivery {
     /// Target session resolved from the authenticated grant when `body.target` is omitted.
     #[serde(default)]
     pub resolved_target: Option<SharedSessionId>,
+    /// Original authenticated wire `EnvelopeHeader.sent_at` (propagated into room history).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<Timestamp>,
 }
 
 impl InboundDelivery {
@@ -744,6 +747,9 @@ pub struct HeldRequest {
     /// Target session resolved from the authenticated grant when `body.target` is omitted.
     #[serde(default)]
     pub resolved_target: Option<SharedSessionId>,
+    /// Original authenticated wire `EnvelopeHeader.sent_at` (propagated into room history).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<Timestamp>,
 }
 
 impl HeldRequest {
@@ -1173,6 +1179,7 @@ fn hold(
         removal_stats: content.stats,
         received_at: now,
         resolved_target,
+        sent_at: Some(header.sent_at),
     };
     let receipt = ev.receipt();
     InboundVerdict::Hold(Cleared::mint(held, receipt))
@@ -1199,6 +1206,7 @@ fn deliver(
         removal_stats: content.stats,
         risk_chips: content.chips,
         resolved_target,
+        sent_at: Some(header.sent_at),
     };
     let receipt = ev.receipt();
     InboundVerdict::Deliver(Cleared::mint(delivery, receipt))
@@ -1303,7 +1311,8 @@ pub fn validate_control_envelope(
             | Control::SessionConnect { grant, .. }
             | Control::RoomState { grant, .. }
             | Control::RoomHistoryRequest { grant, .. }
-            | Control::RoomHistoryReplay { grant, .. },
+            | Control::RoomHistoryReplay { grant, .. }
+            | Control::PeerCaps { grant, .. },
         ) if grant != &header.grant => Err((
             Stage::Authorization,
             "g4:control_grant_mismatch",
@@ -1343,13 +1352,19 @@ fn valid_room_history_replay(
     entries: &[agentchat_protocol::RoomHistoryEntry],
     limits: &Limits,
 ) -> bool {
+    let max_members = usize::from(limits.room_max_members);
     if entries.len() > usize::from(limits.room_history_max_entries) {
         return false;
     }
     if entries.is_empty() {
-        return from_seq <= to_seq;
+        return from_seq == to_seq;
     }
     if from_seq == 0 || from_seq > to_seq {
+        return false;
+    }
+    if entries.first().is_none_or(|e| e.seq != from_seq)
+        || entries.last().is_none_or(|e| e.seq != to_seq)
+    {
         return false;
     }
     let mut prev: Option<u64> = None;
@@ -1358,6 +1373,9 @@ fn valid_room_history_replay(
             return false;
         }
         if prev.is_some_and(|p| entry.seq <= p) {
+            return false;
+        }
+        if entry.to.len() > max_members || entry.to_sessions.len() > max_members {
             return false;
         }
         prev = Some(entry.seq);
@@ -1516,9 +1534,8 @@ pub fn evaluate_inbound(
                 BodyKind::Control(Control::RoomState { grant, members, .. }) => {
                     grant == &header.grant && members.len() <= usize::from(limits.room_max_members)
                 }
-                BodyKind::Control(Control::RoomHistoryRequest { grant, .. }) => {
-                    grant == &header.grant
-                }
+                BodyKind::Control(Control::RoomHistoryRequest { grant, .. })
+                | BodyKind::Control(Control::PeerCaps { grant, .. }) => grant == &header.grant,
                 BodyKind::Control(Control::RoomHistoryReplay {
                     grant,
                     from_seq,
@@ -1870,6 +1887,7 @@ pub fn release(
         removal_stats: req.removal_stats,
         risk_chips: req.risk_chips,
         resolved_target: req.resolved_target,
+        sent_at: req.sent_at,
     };
     Some(Cleared::mint(delivery, receipt))
 }
@@ -1940,6 +1958,7 @@ pub fn escalate_cleared(
         removal_stats: d.removal_stats.clone(),
         received_at: now,
         resolved_target: d.resolved_target.clone(),
+        sent_at: d.sent_at,
     };
     Some(Cleared::mint(held, receipt))
 }
@@ -1984,6 +2003,74 @@ pub fn rebind_room_local_delivery(
         note: Some("room:rebind_local_delivery".to_string()),
     });
     Cleared::mint(inner, receipt)
+}
+
+/// Mints a hop-0 `Route::AutoLiveReadOnly` `Cleared<InboundDelivery>` for a guest room history
+/// catch-up digest solely from an authenticated, decrypted `Control::RoomHistoryReplay` envelope
+/// (`Opened`, ICR ROOM-HISTORY-001, Law L6). Storing this delivery in `live_deliveries` ensures
+/// `ring_next_live`, restart recovery, and `revalidate_queued_request_entry` treat catch-up
+/// digests identically to other auto-live room deliveries.
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Ring-0 catch-up delivery constructor binding Opened replay metadata"
+)]
+pub fn build_room_catchup_delivery(
+    opened: &Opened,
+    body: &EnvelopeBody,
+    local_task: TaskId,
+    thread: agentchat_protocol::ThreadId,
+    target_session: SharedSessionId,
+    room_tag: RoomTag,
+    sanitized_digest: String,
+    now: Timestamp,
+) -> Option<Cleared<InboundDelivery>> {
+    if body.hops != 0
+        || !matches!(
+            body.kind,
+            BodyKind::Control(Control::RoomHistoryReplay { .. })
+        )
+    {
+        return None;
+    }
+    let header = opened.header();
+    let delivery = InboundDelivery {
+        envelope_id: header.id.clone(),
+        from: header.from.clone(),
+        grant: header.grant.clone(),
+        body: EnvelopeBody {
+            thread,
+            task: local_task,
+            seq: 0,
+            hops: 0,
+            target: Some(target_session.clone()),
+            binding_generation: 0,
+            kind: BodyKind::Request(Request {
+                intent: Intent::Ask,
+                text: sanitized_digest.clone(),
+                refs: Vec::new(),
+                turn_budget: None,
+                room: Some(room_tag),
+            }),
+        },
+        route: Route::AutoLiveReadOnly,
+        sanitized_text: sanitized_digest,
+        removal_stats: RemovalStats::default(),
+        risk_chips: Vec::new(),
+        resolved_target: Some(target_session),
+        sent_at: Some(header.sent_at),
+    };
+    let receipt = Receipt {
+        envelope_id: header.id.clone(),
+        evaluated_at: now,
+        stages: vec![StageOutcome {
+            stage: Stage::Route,
+            passed: true,
+            note: Some("control:room_history_catchup".to_string()),
+        }],
+        redactions: 0,
+    };
+    Some(Cleared::mint(delivery, receipt))
 }
 
 /// Mints a zero-free-text `Cleared<Doorbell>` solely from a `Cleared<InboundDelivery>`.
@@ -2295,6 +2382,10 @@ fn outbound_receipt(
     }
 }
 
+/// Static Ring-0 placeholder replacing individual room history entries withheld by outbound DLP
+/// so one secret-bearing message never blocks clean room history replay (`ICR ROOM-HISTORY-001`).
+pub const ROOM_HISTORY_WITHHELD_TEXT: &str = "[message withheld by outbound secret scanner]";
+
 /// Deterministic outbound DLP & tainted-turn gate.
 ///
 /// * `hops != 0` is blocked (`max_hops = 1` enforced in both directions).
@@ -2446,14 +2537,13 @@ pub fn evaluate_outbound(
                             .iter()
                             .any(|f| f.kind == FindingKind::ForbiddenPath);
                     if unredactable || worst >= Severity::High || !ctx.allow_redacted_low {
-                        return OutboundVerdict::HoldForOwner {
-                            worst,
-                            receipt: outbound_receipt(ctx, false, 0, "out:secret_detected"),
-                        };
+                        entry.text = ROOM_HISTORY_WITHHELD_TEXT.to_string();
+                        metadata_redactions = metadata_redactions.saturating_add(1);
+                    } else {
+                        let (redacted, removed) = scanner.redact(&entry.text, &report);
+                        entry.text = redacted;
+                        metadata_redactions = metadata_redactions.saturating_add(removed);
                     }
-                    let (redacted, removed) = scanner.redact(&entry.text, &report);
-                    entry.text = redacted;
-                    metadata_redactions = metadata_redactions.saturating_add(removed);
                 }
             }
         }

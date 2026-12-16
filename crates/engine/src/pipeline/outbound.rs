@@ -113,7 +113,22 @@ impl Engine {
             return Ok(SendOutcome::Blocked(ReasonCode::TooLarge));
         }
         let needs_receipt = !matches!(body.kind, BodyKind::Control(Control::Receipt { .. }));
-        let is_control = matches!(body.kind, BodyKind::Control(_));
+        // `F-02`: Narrow `is_control` strictly to teardown/ack controls so content-bearing
+        // `RoomHistoryReplay` and `RoomState` envelopes are NEVER transmitted after revocation.
+        let is_control = matches!(
+            body.kind,
+            BodyKind::Control(
+                Control::GrantRevoked { .. }
+                    | Control::SessionDisconnect { .. }
+                    | Control::Receipt { .. }
+            )
+        );
+        let room_session = match &body.kind {
+            BodyKind::Control(
+                Control::RoomHistoryReplay { session, .. } | Control::RoomState { session, .. },
+            ) => Some(session.clone()),
+            _ => None,
+        };
         let request_task = matches!(body.kind, BodyKind::Request(_)).then(|| body.task.clone());
         let pending_redeem_share = match &body.kind {
             BodyKind::Control(Control::ShareRedeem { share, .. }) => Some(share.clone()),
@@ -250,6 +265,9 @@ impl Engine {
                 expires_at,
                 task: request_task,
                 is_control,
+                room_session,
+                sealed_ttl_s: ttl_s,
+                live_unreceipted_attempts: 0,
             },
         );
         self.persist_outbox_meta().await;
@@ -304,7 +322,57 @@ impl Engine {
         match self.inner.link.send(to, sealed).await {
             Ok(disposition) => {
                 // Receipts are fire-and-forget; everything else stays `Sent` until acknowledged.
+                let is_live = disposition == agentchat_ports::Disposition::DeliveredLive;
                 let state = if needs_receipt {
+                    if is_live {
+                        // `F-05` live-silence downgrade: ONLY count `DeliveredLive` (peer is
+                        // demonstrably online; NEVER triggers on `Queued` for offline holiday
+                        // peers). After 2 unreceipted live deliveries of a `>72h` envelope,
+                        // downgrade `peer_grant_caps` so subsequent sends fall back to 72 h.
+                        let (meta_dirty, downgrade_grant) = {
+                            let mut st = self.state();
+                            if let Some(meta) = st.outbox_meta.get_mut(id)
+                                && meta.sealed_ttl_s > agentchat_policy::LEGACY_MAX_TTL_S
+                            {
+                                meta.live_unreceipted_attempts =
+                                    meta.live_unreceipted_attempts.saturating_add(1);
+                                let should_downgrade = meta.live_unreceipted_attempts >= 2;
+                                let grant_to_downgrade = if should_downgrade {
+                                    serde_json::from_slice::<EnvelopeHeader>(
+                                        sealed.hdr.as_bytes(),
+                                    )
+                                    .ok()
+                                    .map(|h| h.grant)
+                                } else {
+                                    None
+                                };
+                                (true, grant_to_downgrade)
+                            } else {
+                                (false, None)
+                            }
+                        };
+                        if meta_dirty {
+                            self.persist_outbox_meta().await;
+                        }
+                        if let Some(grant) = downgrade_grant {
+                            let caps_changed = {
+                                let mut st = self.state();
+                                if let Some(caps) = st.peer_grant_caps.get_mut(&grant) {
+                                    let r1 = caps.remove(agentchat_protocol::CAP_TTL_7D_V1);
+                                    let r2 = caps.remove(agentchat_protocol::CAP_ROOM_HISTORY_V1);
+                                    if caps.is_empty() {
+                                        st.peer_grant_caps.remove(&grant);
+                                    }
+                                    r1 || r2
+                                } else {
+                                    false
+                                }
+                            };
+                            if caps_changed {
+                                self.persist_peer_grant_caps().await;
+                            }
+                        }
+                    }
                     OutboxState::Sent
                 } else {
                     self.state().outbox_meta.remove(id);
@@ -312,9 +380,7 @@ impl Engine {
                     OutboxState::Acknowledged
                 };
                 let _ = self.inner.store.outbox_set(id, state, attempts, next).await;
-                TransmitOutcome::Delivered {
-                    live: disposition == agentchat_ports::Disposition::DeliveredLive,
-                }
+                TransmitOutcome::Delivered { live: is_live }
             }
             Err(LinkError::Rejected(code)) => {
                 tracing::info!(
@@ -417,10 +483,10 @@ impl Engine {
                     .await;
                 continue;
             }
-            // `T-02` (`CARBON-05`): Drop ALL queued non-control envelopes (`Request`, `Reply`,
-            // `Status`) whose grant is now revoked so revoked peers never receive stale plaintext
-            // replies or requests! Only already-queued `Control` frames (e.g. `GrantRevoked`)
-            // remain eligible when `meta.is_control == true`.
+            // `T-02` (`CARBON-05`) & `F-02`: Drop ALL queued non-teardown envelopes (`Request`,
+            // `Reply`, `Status`, `RoomHistoryReplay`, `RoomState`) whose grant is now revoked OR
+            // whose recipient was removed from the host room! Only teardown/ack controls
+            // (`GrantRevoked`, `SessionDisconnect`, `Receipt`) set `meta.is_control == true`.
             if let Ok(hdr) = serde_json::from_slice::<agentchat_protocol::EnvelopeHeader>(
                 rec.sealed.hdr.as_bytes(),
             ) {
@@ -429,12 +495,25 @@ impl Engine {
                         self.inner.store.grant(&hdr.grant).await,
                         Ok(Some(g)) if g.revoked
                     );
-                let is_non_control_data = self
-                    .state()
-                    .outbox_meta
-                    .get(&rec.envelope_id)
-                    .is_none_or(|m| !m.is_control);
-                if grant_revoked && is_non_control_data {
+                let (is_non_control_data, removed_from_room) = {
+                    let st = self.state();
+                    let meta = st.outbox_meta.get(&rec.envelope_id);
+                    let non_control = meta.is_none_or(|m| !m.is_control);
+                    let not_room_member = meta
+                        .and_then(|m| m.room_session.as_ref())
+                        .is_some_and(|sid| {
+                            st.host_rooms.get(sid).is_none_or(|hr| {
+                                !hr.active
+                                    || (!hr.members.contains_key(&hdr.grant)
+                                        && !hr
+                                            .members
+                                            .values()
+                                            .any(|m| m.outbound_grant.as_ref() == Some(&hdr.grant)))
+                            })
+                        });
+                    (non_control, not_room_member)
+                };
+                if (grant_revoked || removed_from_room) && is_non_control_data {
                     if let Some(meta) = self.state().outbox_meta.remove(&rec.envelope_id) {
                         pruned_meta = true;
                         if let Some(task) = meta.task {

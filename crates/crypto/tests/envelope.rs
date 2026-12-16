@@ -378,6 +378,29 @@ fn rotation_keeps_old_key_until_retention_then_drops_it() {
 }
 
 #[test]
+fn kem_14d_validity_with_7d_lead_guarantees_full_7d_offline_headroom() {
+    let mut rng = DeterministicRng(70);
+    let bob = party(2, SUITE, &mut rng);
+    assert_eq!(KEM_ROTATION_S, 14 * 86_400);
+    assert_eq!(agentchat_crypto::KEM_ROTATION_LEAD_S, 7 * 86_400);
+    assert_eq!(agentchat_crypto::KEM_RETENTION_S, 22 * 86_400);
+    assert_eq!(KEM_RETENTION_AFTER_EXPIRY_S, 8 * 86_400);
+
+    // Just before online rotation fires (6 days 23 hours after issue), Bob goes offline for a
+    // full 7-day holiday. His certificate MUST remain valid across all 7 offline days!
+    let offline_start = NOW.saturating_add_secs(7 * 86_400 - 3_600);
+    assert!(
+        !bob.keys.rotation_due(offline_start),
+        "rotation must not fire before 7d elapsed"
+    );
+    let holiday_day_7 = offline_start.saturating_add_secs(7 * 86_400);
+    verify_kem_cert(&bob.keys.public_keys(), holiday_day_7)
+        .expect("cert must remain valid for a full 7-day holiday after going offline");
+    // At 7d elapsed, online rotation becomes due.
+    assert!(bob.keys.rotation_due(NOW.saturating_add_secs(7 * 86_400)));
+}
+
+#[test]
 fn restored_kem_keypair_matches_original() {
     let mut rng = DeterministicRng(8);
     let bob = party(2, SUITE, &mut rng);

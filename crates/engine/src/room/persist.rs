@@ -45,7 +45,54 @@ const PENDING_GRANT_REVOKES_AAD: &[u8] = b"agentchat/v1/pending-grant-revokes";
 pub const PENDING_SERVER_CONNECTS_SECRET_KEY: &str = "agentchat/pending-server-connects";
 const PENDING_SERVER_CONNECTS_AAD: &[u8] = b"agentchat/v1/pending-server-connects";
 
+/// Maximum capability tokens retained per grant in `peer_grant_caps` (`F-12`).
+const MAX_PEER_CAPS_PER_GRANT: usize = 32;
+/// Maximum byte length of a single capability token (`F-12`).
+const MAX_PEER_CAP_TOKEN_BYTES: usize = 64;
+
+/// Filters and bounds wire capability tokens (`[a-z0-9_.:-]`, `1..=64` bytes, max 32/grant) (`F-12`).
+pub(crate) fn sanitize_wire_caps<'a>(
+    caps: impl IntoIterator<Item = &'a str>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for raw in caps {
+        if out.len() >= MAX_PEER_CAPS_PER_GRANT {
+            break;
+        }
+        if raw.is_empty() || raw.len() > MAX_PEER_CAP_TOKEN_BYTES {
+            continue;
+        }
+        if !raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b':' | b'-'))
+        {
+            continue;
+        }
+        out.insert(raw.to_string());
+    }
+    out
+}
+
 impl Engine {
+    fn room_relay_bridge_ttl_s(
+        &self,
+        bridge: &RoomRelayBridge,
+        peer_grant_caps: &BTreeMap<GrantId, BTreeSet<String>>,
+    ) -> u64 {
+        let legacy_ttl = u64::from(agentchat_policy::LEGACY_MAX_TTL_S);
+        if bridge.legacy_broadcast {
+            return legacy_ttl;
+        }
+        let target_supports_7d = peer_grant_caps
+            .get(&bridge.target_grant)
+            .is_some_and(|caps| caps.contains(agentchat_protocol::CAP_TTL_7D_V1));
+        if target_supports_7d {
+            u64::from(self.limits().max_ttl_s)
+        } else {
+            legacy_ttl
+        }
+    }
+
     fn room_scope_matches(
         &self,
         owner_participant: Option<&ParticipantId>,
@@ -105,6 +152,7 @@ impl Engine {
         st.host_rooms = stored.host_rooms;
         st.guest_rooms = stored.guest_rooms;
         st.announced_room_caps = stored.announced_room_caps;
+        st.announced_wire_caps = stored.announced_wire_caps;
         st.room_threads.clear();
         st.room_threads_order.clear();
         for (th, target) in stored.room_threads.into_iter().take(MAX_ROOM_THREADS) {
@@ -122,6 +170,7 @@ impl Engine {
                 host_rooms: st.host_rooms.clone(),
                 guest_rooms: st.guest_rooms.clone(),
                 announced_room_caps: st.announced_room_caps.clone(),
+                announced_wire_caps: st.announced_wire_caps.clone(),
                 owner_participant: Some(me_participant),
                 server_url: st.server_url.clone(),
                 room_threads: st.room_threads.clone(),
@@ -148,7 +197,7 @@ impl Engine {
             return;
         };
         let now = self.now();
-        let max_ttl_s = u64::from(self.limits().max_ttl_s);
+        let peer_caps_snap = self.state().peer_grant_caps.clone();
         let me = self.me();
         let mut pruned = false;
 
@@ -160,14 +209,13 @@ impl Engine {
                 pruned = true;
                 continue;
             }
-            // `T-08` (`AST-064`) & `T-24` (`AST-037`): Keep bridges with `pending_terminal`
-            // intact so `resume_pending_room_relays` durably forwards their terminal status to
-            // the asker before deleting them. Convert same-scope offline-expired non-legacy
-            // bridges into `pending_terminal = Some((Rejected, Some(Expired)))` so askers are
-            // notified instead of hanging forever!
+            // `T-08` (`AST-064`), `T-24` (`AST-037`), `F-17`: Expire `legacy_broadcast` and
+            // non-`ttl_7d_v1` bridges at `LEGACY_MAX_TTL_S` (72 h); only non-legacy `ttl_7d_v1`
+            // bridges use `max_ttl_s` (7 d).
+            let bridge_ttl_s = self.room_relay_bridge_ttl_s(&bridge, &peer_caps_snap);
             if bridge.pending_terminal.is_none() {
                 if bridge.created_at.as_millis() > 0
-                    && now > bridge.created_at.saturating_add_secs(max_ttl_s)
+                    && now > bridge.created_at.saturating_add_secs(bridge_ttl_s)
                 {
                     if bridge.legacy_broadcast {
                         pruned = true;
@@ -348,11 +396,11 @@ impl Engine {
         }
     }
 
-    /// Sweeps expired `RoomRelayBridge`s (`> max_ttl_s`), failing their `hub_task` and notifying
-    /// remote askers (`T-07`, `T-08` / `AST-064`). Called from `prune_terminal_tickets` / tick.
+    /// Sweeps expired `RoomRelayBridge`s (`LEGACY_MAX_TTL_S` for legacy-broadcast / non-`ttl_7d_v1`
+    /// targets, `max_ttl_s` for `ttl_7d_v1` directed targets, `F-17`), failing their `hub_task`
+    /// and notifying remote askers (`T-07`, `T-08` / `AST-064`). Called from `prune_terminal_tickets` / tick.
     pub(crate) async fn sweep_expired_room_relays(&self) {
         let now = self.now();
-        let max_ttl_s = u64::from(self.limits().max_ttl_s);
         let mut legacy_expired: Vec<TaskId> = Vec::new();
         let mut marked_pending = false;
         {
@@ -361,9 +409,10 @@ impl Engine {
                 .room_relays
                 .iter()
                 .filter(|(_, b)| {
+                    let bridge_ttl_s = self.room_relay_bridge_ttl_s(b, &st.peer_grant_caps);
                     b.pending_terminal.is_none()
                         && b.created_at.as_millis() > 0
-                        && now > b.created_at.saturating_add_secs(max_ttl_s)
+                        && now > b.created_at.saturating_add_secs(bridge_ttl_s)
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
@@ -482,44 +531,109 @@ impl Engine {
             }
             self.persist_rooms().await;
         }
+
+        // `F-12`: Prune stale/closed grants from `peer_grant_caps`, `in_flight_history_requests`,
+        // `announced_wire_caps`, and `announced_room_caps`.
+        let cap_grants: Vec<GrantId> = {
+            let st = self.state();
+            st.peer_grant_caps
+                .keys()
+                .chain(st.in_flight_history_requests.keys())
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        if !cap_grants.is_empty() {
+            let received_active: BTreeSet<GrantId> = match self.inner.store.list_received_shares().await {
+                Ok(list) => {
+                    let mut set = BTreeSet::new();
+                    for rec in list {
+                        if !self.is_received_share_expired(&rec, now).await {
+                            set.insert(rec.grant);
+                        }
+                    }
+                    set
+                }
+                Err(_) => {
+                    // Defer pruning on transient store error.
+                    return;
+                }
+            };
+            let mut stale_cap_grants = Vec::new();
+            for g in cap_grants {
+                let in_local_pair = {
+                    let st = self.state();
+                    st.local_pairs.contains_key(&g)
+                        || st.local_pairs.values().any(|p| p.grant_a_to_b == g)
+                };
+                if in_local_pair {
+                    continue;
+                }
+                if self.state().revoked_received.contains(&g) {
+                    stale_cap_grants.push(g);
+                    continue;
+                }
+                let grant_live = match self.inner.store.grant(&g).await {
+                    Ok(Some(rec)) => !rec.revoked && rec.expires_at.is_none_or(|exp| exp > now),
+                    Ok(None) => false,
+                    Err(_) => true, // defer on transient store error
+                };
+                if !grant_live && !received_active.contains(&g) {
+                    stale_cap_grants.push(g);
+                }
+            }
+            if !stale_cap_grants.is_empty() {
+                let (caps_changed, rooms_changed) = {
+                    let mut st = self.state();
+                    let mut cc = false;
+                    let mut rc = false;
+                    for g in &stale_cap_grants {
+                        if st.peer_grant_caps.remove(g).is_some() {
+                            cc = true;
+                        }
+                        st.in_flight_history_requests.remove(g);
+                        if st.announced_wire_caps.remove(g).is_some() {
+                            rc = true;
+                        }
+                        if st.announced_room_caps.remove(g) {
+                            rc = true;
+                        }
+                    }
+                    (cc, rc)
+                };
+                if caps_changed {
+                    self.persist_peer_grant_caps().await;
+                }
+                if rooms_changed {
+                    self.persist_rooms().await;
+                }
+            }
+        }
     }
 
-    /// Startup `Control::SessionConnect` re-announcement with `caps: ["room_v1"]` for active
-    /// paired received shares that do not yet have a `GuestRoom`, retrying until `SendOutcome::Sent`
-    /// (`T-19`).
+    /// Startup/reconnect `Control::SessionConnect` re-announcement with `local_wire_caps()` for
+    /// EVERY active non-local paired `ReceivedShareRecord` (including pre-existing `v0.128..v0.132`
+    /// `guest_rooms` and 1:1 shares) whose `announced_wire_caps` does not yet contain all current
+    /// wire capabilities (`T-19`, `F-04`).
     pub(crate) async fn reannounce_room_caps(&self) {
         let me = self.me();
         let now = self.now();
-        let (revoked, announced, guest_room_grants) = {
+        let target_caps: BTreeSet<String> = crate::room::local_wire_caps().into_iter().collect();
+        let (revoked, announced_wire) = {
             let st = self.state();
-            (
-                st.revoked_received.clone(),
-                st.announced_room_caps.clone(),
-                st.guest_rooms.keys().cloned().collect::<BTreeSet<_>>(),
-            )
+            (st.revoked_received.clone(), st.announced_wire_caps.clone())
         };
         let Ok(received) = self.inner.store.list_received_shares().await else {
             return;
         };
         let mut newly_announced = Vec::new();
         for record in received {
-            let group_eligible = self
-                .state()
-                .grant_group_eligible
-                .get(&record.grant)
-                .copied();
-            // Skip shares explicitly known to be non-group links (`T-01`).
-            if group_eligible == Some(false) {
-                continue;
-            }
-            // `T-35` (`AST-063`): Re-announce `CAP_ROOM_V1` for active received shares lacking a
-            // `GuestRoom` whenever `SessionConnect` has not yet been confirmed `delivered_live`
-            // (including prior `WillRetry` sends), while never spamming non-group 1:1 shares or
-            // already-confirmed announcements.
             if record.owner == me
                 || revoked.contains(&record.grant)
-                || announced.contains(&record.grant)
-                || guest_room_grants.contains(&record.grant)
+                || announced_wire
+                    .get(&record.grant)
+                    .is_some_and(|c| target_caps.is_subset(c))
                 || self.is_received_share_expired(&record, now).await
             {
                 continue;
@@ -593,7 +707,11 @@ impl Engine {
             {
                 let mut st = self.state();
                 for g in newly_announced {
-                    st.announced_room_caps.insert(g);
+                    st.announced_room_caps.insert(g.clone());
+                    st.announced_wire_caps
+                        .entry(g)
+                        .or_default()
+                        .extend(target_caps.iter().cloned());
                 }
             }
             self.persist_rooms().await;
@@ -776,7 +894,10 @@ impl Engine {
         {
             let mut st = self.state();
             for (g, caps) in map {
-                st.peer_grant_caps.entry(g).or_default().extend(caps);
+                let sanitized = sanitize_wire_caps(caps.iter().map(String::as_str));
+                if !sanitized.is_empty() {
+                    st.peer_grant_caps.entry(g).or_default().extend(sanitized);
+                }
             }
         }
     }
@@ -793,15 +914,19 @@ impl Engine {
     }
 
     pub(crate) async fn record_peer_grant_caps(&self, grant: &GrantId, caps: &[String]) {
+        let set = sanitize_wire_caps(caps.iter().map(String::as_str));
         let changed = {
             let mut st = self.state();
-            let set: BTreeSet<String> = caps.iter().cloned().collect();
-            let entry = st.peer_grant_caps.entry(grant.clone()).or_default();
-            if *entry == set {
-                false
+            if set.is_empty() {
+                st.peer_grant_caps.remove(grant).is_some()
             } else {
-                *entry = set;
-                true
+                let entry = st.peer_grant_caps.entry(grant.clone()).or_default();
+                if *entry == set {
+                    false
+                } else {
+                    *entry = set;
+                    true
+                }
             }
         };
         if changed {
@@ -809,39 +934,169 @@ impl Engine {
         }
     }
 
+    fn merge_loaded_room_history(
+        &self,
+        stored: super::history::StoredRoomHistory,
+        merge_into_existing: bool,
+    ) -> bool {
+        if !self.room_scope_matches(
+            stored.owner_participant.as_ref(),
+            stored.server_url.as_deref(),
+        ) {
+            tracing::warn!(
+                target: "agentchat::room",
+                "discarding persisted room history belonging to a different account or server"
+            );
+            return false;
+        }
+        let max_entries = usize::from(self.limits().room_history_max_entries).max(1);
+        let mut st = self.state();
+        let rooms_degraded = st.degraded_recovery_keys.contains(ROOMS_SECRET_KEY);
+        let mut pruned = false;
+
+        for (sid, mut disk_entries) in stored.entries {
+            if !rooms_degraded && !st.host_rooms.contains_key(&sid) {
+                pruned = true;
+                continue;
+            }
+            if merge_into_existing {
+                let existing = st.room_history.entry(sid.clone()).or_default();
+                let existing_seqs: BTreeSet<u64> = existing.iter().map(|e| e.seq).collect();
+                let mut combined: Vec<agentchat_protocol::RoomHistoryEntry> = disk_entries
+                    .into_iter()
+                    .filter(|e| !existing_seqs.contains(&e.seq))
+                    .chain(existing.drain(..))
+                    .collect();
+                combined.sort_by_key(|e| e.seq);
+                while combined.len() > max_entries {
+                    combined.remove(0);
+                }
+                *existing = combined.into_iter().collect();
+            } else {
+                while disk_entries.len() > max_entries {
+                    disk_entries.pop_front();
+                }
+                st.room_history.insert(sid.clone(), disk_entries);
+            }
+            if let Some(last_seq) = st.room_history.get(&sid).and_then(|q| q.back()).map(|e| e.seq)
+                && let Some(hr) = st.host_rooms.get_mut(&sid)
+            {
+                hr.latest_history_seq = hr.latest_history_seq.max(last_seq);
+            }
+        }
+        for (sid, by_member) in stored.member_envelopes {
+            if !rooms_degraded && !st.host_rooms.contains_key(&sid) {
+                pruned = true;
+                continue;
+            }
+            let oldest_seq = st
+                .room_history
+                .get(&sid)
+                .and_then(|q| q.front().map(|e| e.seq));
+            let Some(oldest_seq) = oldest_seq else {
+                pruned = true;
+                continue;
+            };
+            let dest = st.room_history_member_envelopes.entry(sid).or_default();
+            for (member_grant, seq_map) in by_member {
+                let target_map = dest.entry(member_grant).or_default();
+                for (seq, env_id) in seq_map {
+                    if seq >= oldest_seq {
+                        target_map.entry(seq).or_insert(env_id);
+                    }
+                }
+                target_map.retain(|s, _| *s >= oldest_seq);
+            }
+            dest.retain(|_, m| !m.is_empty());
+        }
+        pruned
+    }
+
     pub(crate) async fn load_room_history(&self) {
-        let _guard = self.inner.secrets_lock.lock().await;
-        if let Some(stored) = self
-            .get_encrypted_secret::<super::history::StoredRoomHistory>(
+        let pruned = {
+            let _guard = self.inner.secrets_lock.lock().await;
+            match self
+                .try_get_encrypted_secret::<super::history::StoredRoomHistory>(
+                    ROOM_HISTORY_SECRET_KEY,
+                    ROOM_HISTORY_AAD,
+                )
+                .await
+            {
+                Ok(Some(stored)) => self.merge_loaded_room_history(stored, false),
+                Ok(None) => false,
+                Err(err) => {
+                    tracing::error!(
+                        target: "agentchat::recovery",
+                        key = ROOM_HISTORY_SECRET_KEY,
+                        %err,
+                        "secret store read failed during room history recovery"
+                    );
+                    self.state()
+                        .degraded_recovery_keys
+                        .insert(ROOM_HISTORY_SECRET_KEY.to_string());
+                    false
+                }
+            }
+        };
+        if pruned {
+            self.persist_room_history().await;
+        }
+    }
+
+    /// Re-attempts reading `agentchat/room-history` while holding `secrets_lock` and merges any
+    /// recovered entries into memory, clearing the degraded flag on success (`F-12`).
+    async fn try_recover_degraded_room_history_locked(&self) -> Result<(), EngineError> {
+        let stored = self
+            .try_get_encrypted_secret::<super::history::StoredRoomHistory>(
                 ROOM_HISTORY_SECRET_KEY,
                 ROOM_HISTORY_AAD,
             )
-            .await
-        {
-            let max_entries = usize::from(self.limits().room_history_max_entries).max(1);
-            let mut st = self.state();
-            for (sid, mut entries) in stored.entries {
-                while entries.len() > max_entries {
-                    entries.pop_front();
-                }
-                if let Some(last_seq) = entries.back().map(|e| e.seq)
-                    && let Some(hr) = st.host_rooms.get_mut(&sid)
-                {
-                    hr.latest_history_seq = hr.latest_history_seq.max(last_seq);
-                }
-                st.room_history.insert(sid, entries);
-            }
-            st.room_history_member_envelopes = stored.member_envelopes;
+            .await?;
+        if let Some(stored) = stored {
+            let _ = self.merge_loaded_room_history(stored, true);
         }
+        self.state()
+            .degraded_recovery_keys
+            .remove(ROOM_HISTORY_SECRET_KEY);
+        Ok(())
+    }
+
+    /// Acquires `secrets_lock` and attempts to recover a degraded `agentchat/room-history` read (`F-12`).
+    pub(crate) async fn try_recover_degraded_room_history(&self) -> Result<(), EngineError> {
+        let _guard = self.inner.secrets_lock.lock().await;
+        if !self
+            .state()
+            .degraded_recovery_keys
+            .contains(ROOM_HISTORY_SECRET_KEY)
+        {
+            return Ok(());
+        }
+        self.try_recover_degraded_room_history_locked().await
     }
 
     pub(crate) async fn persist_room_history(&self) {
         let _guard = self.inner.secrets_lock.lock().await;
+        if self
+            .state()
+            .degraded_recovery_keys
+            .contains(ROOM_HISTORY_SECRET_KEY)
+            && let Err(err) = self.try_recover_degraded_room_history_locked().await
+        {
+            tracing::warn!(
+                target: "agentchat::room",
+                %err,
+                "skipping room history overwrite while SecretStore recovery is degraded"
+            );
+            return;
+        }
+        let me_participant = self.me().participant;
         let snap = {
             let st = self.state();
             super::history::StoredRoomHistory {
                 entries: st.room_history.clone(),
                 member_envelopes: st.room_history_member_envelopes.clone(),
+                owner_participant: Some(me_participant),
+                server_url: st.server_url.clone(),
             }
         };
         if let Err(err) = self
@@ -859,13 +1114,18 @@ impl Engine {
             st.host_rooms.clear();
             st.guest_rooms.clear();
             st.announced_room_caps.clear();
+            st.announced_wire_caps.clear();
             st.room_relays.clear();
             st.room_history.clear();
             st.room_history_member_envelopes.clear();
             st.in_flight_history_requests.clear();
+            st.history_request_rate.clear();
+            st.history_replay_rate.clear();
             st.peer_grant_caps.clear();
             st.last_wake_ring_at.clear();
             st.server_mailbox_ttl_s = None;
+            st.server_info_generation = st.server_info_generation.wrapping_add(1);
+            st.degraded_recovery_keys.remove(ROOM_HISTORY_SECRET_KEY);
             st.room_threads.clear();
             st.room_threads_order.clear();
             st.grant_shares.clear();
@@ -892,5 +1152,1123 @@ impl Engine {
         ] {
             let _ = self.inner.platform.secrets.delete(key).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use agentchat_platform_api::{
+        DaemonPlatform, PlatformError, SecretStore, SecretStoreStatus,
+    };
+    use agentchat_policy::GrantSnapshot;
+    use zeroize::Zeroizing;
+    use agentchat_ports::{
+        EndpointId, EndpointSummary, LinkKind, SharedSessionRecord, Store as _,
+    };
+    use agentchat_protocol::{
+        AnsweringMode, BodyKind, CAP_ROOM_HISTORY_V1, CAP_TTL_7D_V1, CipherSuite, Control,
+        DeviceAddr, DeviceId, EnvelopeBody, EnvelopeHeader, EnvelopeId, GrantId, Intent,
+        PROTOCOL_VERSION, ParticipantId, RoomAuthor, RoomHistoryEntry, RoomMember,
+        SharedSessionId, TaskId, ThreadId, Timestamp,
+    };
+    use agentchat_testkit::{
+        FakeClock, FakeDirectory, FakeEndpoints, FakeSecretStore, InMemoryStore, SeededEntropy,
+        SimNet, fake_daemon_platform,
+    };
+    use futures_util::future::BoxFuture;
+
+    use super::*;
+    use crate::identity::LocalIdentity;
+    use crate::rng::IdGen;
+    use crate::room::history::RoomHistoryRecordSpec;
+    use crate::room::model::{GuestRoom, HostRoom, HostRoomMember};
+    use crate::{DaemonConfig, DaemonParts};
+
+    /// Controllable SecretStore wrapper for one-shot get/put fault injection (`F-07`, `F-12`).
+    #[derive(Debug, Default)]
+    struct FaultySecretStore {
+        inner: FakeSecretStore,
+        fail_get_keys: Mutex<BTreeSet<String>>,
+        fail_put_once_keys: Mutex<BTreeSet<String>>,
+    }
+
+    impl SecretStore for FaultySecretStore {
+        fn status<'a, 'b>(&'a self) -> BoxFuture<'b, SecretStoreStatus>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            Box::pin(async { SecretStoreStatus::Ready })
+        }
+
+        fn get<'a, 'k, 'b>(
+            &'a self,
+            key: &'k str,
+        ) -> BoxFuture<'b, Result<Option<Zeroizing<Vec<u8>>>, PlatformError>>
+        where
+            'a: 'b,
+            'k: 'b,
+            Self: 'b,
+        {
+            let key_s = key.to_string();
+            Box::pin(async move {
+                if self.fail_get_keys.lock().unwrap().contains(&key_s) {
+                    return Err(PlatformError::Io("injected secret get failure".into()));
+                }
+                self.inner.get(&key_s).await
+            })
+        }
+
+        fn put<'a, 'k, 'v, 'b>(
+            &'a self,
+            key: &'k str,
+            value: &'v [u8],
+        ) -> BoxFuture<'b, Result<(), PlatformError>>
+        where
+            'a: 'b,
+            'k: 'b,
+            'v: 'b,
+            Self: 'b,
+        {
+            let key_s = key.to_string();
+            let bytes = value.to_vec();
+            Box::pin(async move {
+                if self.fail_put_once_keys.lock().unwrap().remove(&key_s) {
+                    return Err(PlatformError::Io("injected secret put failure".into()));
+                }
+                self.inner.put(&key_s, &bytes).await
+            })
+        }
+
+        fn delete<'a, 'k, 'b>(&'a self, key: &'k str) -> BoxFuture<'b, Result<(), PlatformError>>
+        where
+            'a: 'b,
+            'k: 'b,
+            Self: 'b,
+        {
+            let key_s = key.to_string();
+            Box::pin(async move { self.inner.delete(&key_s).await })
+        }
+    }
+
+    fn make_engine_with_secrets(
+        secrets: Arc<FaultySecretStore>,
+        clock: Arc<FakeClock>,
+        store: Arc<InMemoryStore>,
+        seed: u64,
+    ) -> (Engine, EndpointId) {
+        let ep = EndpointId("ep-room-unit".into());
+        let endpoints = Arc::new(FakeEndpoints::new(vec![EndpointSummary {
+            id: ep.clone(),
+            title: "Plan".into(),
+            runs_in: "Claude Code".into(),
+            connector_id: "claude-code".into(),
+            wakes_by_itself: true,
+            cwd: None,
+            repo_root: None,
+        }]));
+        let net = SimNet::new();
+        let clock_dyn: Arc<dyn agentchat_ports::Clock> = clock;
+        let entropy: Arc<dyn agentchat_ports::Entropy> = Arc::new(SeededEntropy::new(seed));
+        let ids = IdGen::new(Arc::clone(&clock_dyn), Arc::clone(&entropy));
+        let base_platform = fake_daemon_platform(std::env::temp_dir().join(format!(
+            "agentchat-room-persist-unit-{seed}-{}",
+            std::process::id()
+        )));
+        let platform = DaemonPlatform {
+            secrets: secrets.clone(),
+            ..base_platform
+        };
+        let identity = futures_executor_block(LocalIdentity::load_or_create(
+            platform.secrets.as_ref(),
+            &ids,
+            "Host",
+        ))
+        .unwrap();
+        let link = Arc::new(net.attach(identity.me(), LinkKind::Relay));
+        let cfg = DaemonConfig {
+            server_url: Some("https://chat.test".into()),
+            ..DaemonConfig::default()
+        };
+        let engine = Engine::new(
+            DaemonParts {
+                store,
+                link,
+                directory: Arc::new(FakeDirectory::default()),
+                endpoints,
+                answerers: vec![],
+                platform,
+                clock: clock_dyn,
+                entropy,
+            },
+            cfg,
+            identity,
+        );
+        (engine, ep)
+    }
+
+    fn futures_executor_block<F: std::future::Future>(f: F) -> F::Output {
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f12_degraded_room_history_read_does_not_overwrite_and_recovers() {
+        let secrets = Arc::new(FaultySecretStore::default());
+        let clock = Arc::new(FakeClock::new(100_000));
+        let store = Arc::new(InMemoryStore::new());
+        let (eng, ep) = make_engine_with_secrets(secrets.clone(), clock.clone(), store.clone(), 11);
+
+        let room_sid = SharedSessionId::from_timestamp_and_random(100_000, [1; 10]);
+        let guest_grant = GrantId::from_timestamp_and_random(100_000, [2; 10]);
+        let guest_addr = DeviceAddr {
+            participant: ParticipantId::from_timestamp_and_random(100_000, [3; 10]),
+            device: DeviceId::from_timestamp_and_random(100_000, [4; 10]),
+        };
+        let session_rec = SharedSessionRecord {
+            id: room_sid.clone(),
+            endpoint: ep.clone(),
+            title: "Plan".into(),
+            runs_in: "Claude Code".into(),
+            mode: AnsweringMode::LiveReadOnly,
+            binding_generation: 0,
+            shared_paths: Vec::new(),
+            repo_root: None,
+            stopped: false,
+            action_policy: None,
+            is_grantee: false,
+        };
+        store.put_shared_session(&session_rec).await.unwrap();
+        store
+            .put_grant(&GrantSnapshot {
+                id: guest_grant.clone(),
+                session: room_sid.clone(),
+                grantee_devices: vec![guest_addr.clone()],
+                intents: BTreeSet::from([Intent::Ask]),
+                mode: AnsweringMode::LiveReadOnly,
+                muted: false,
+                expires_at: None,
+                revoked: false,
+                action_policy: None,
+            })
+            .await
+            .unwrap();
+
+        let mut hr = HostRoom::new(&session_rec, 77);
+        hr.active = true;
+        hr.members.insert(
+            guest_grant.clone(),
+            HostRoomMember {
+                grant: guest_grant.clone(),
+                participant: guest_addr.participant.clone(),
+                device: guest_addr.device.clone(),
+                handle: "lum".into(),
+                display_name: "Lum".into(),
+                device_name: "box".into(),
+                session: SharedSessionId::from_timestamp_and_random(100_000, [5; 10]),
+                session_title: "Lum".into(),
+                legacy: false,
+                local_pair: false,
+                outbound_grant: None,
+                local_endpoint: None,
+                join_order: 1,
+                share: None,
+            },
+        );
+        eng.state().host_rooms.insert(room_sid.clone(), hr);
+        eng.record_peer_grant_caps(&guest_grant, &[CAP_ROOM_HISTORY_V1.to_string()])
+            .await;
+
+        let env1 = EnvelopeId::from_timestamp_and_random(100_001, [11; 10]);
+        let mem_env1 = EnvelopeId::from_timestamp_and_random(100_001, [12; 10]);
+        let seq1 = eng
+            .record_room_history_entry(RoomHistoryRecordSpec {
+                room_session: room_sid.clone(),
+                envelope_id: env1.clone(),
+                sent_at: Timestamp(100_001),
+                thread: ThreadId::from_timestamp_and_random(100_001, [13; 10]),
+                author: RoomAuthor {
+                    participant: eng.me().participant,
+                    device: eng.me().device,
+                    handle: "host".into(),
+                    display_name: "Host".into(),
+                    session_title: "Plan".into(),
+                },
+                to: Vec::new(),
+                to_sessions: Vec::new(),
+                reply_expected: false,
+                text: "Day 1 persisted message".into(),
+                member_envelopes: vec![(guest_grant.clone(), mem_env1.clone())],
+            })
+            .await
+            .unwrap();
+        assert_eq!(seq1, 1);
+
+        // Simulate restart where `agentchat/room-history` read FAILS transiently.
+        let (eng2, _) = make_engine_with_secrets(secrets.clone(), clock.clone(), store.clone(), 11);
+        eng2.load_rooms().await;
+        eng2.load_peer_grant_caps().await;
+        secrets
+            .fail_get_keys
+            .lock()
+            .unwrap()
+            .insert(ROOM_HISTORY_SECRET_KEY.to_string());
+        eng2.load_room_history().await;
+        assert!(
+            eng2.state()
+                .degraded_recovery_keys
+                .contains(ROOM_HISTORY_SECRET_KEY),
+            "failed room-history read must mark ROOM_HISTORY_SECRET_KEY degraded"
+        );
+
+        // Serving a RoomHistoryRequest while degraded MUST fail closed with Unavailable (Retry).
+        let req_hdr = EnvelopeHeader {
+            v: PROTOCOL_VERSION,
+            id: EnvelopeId::from_timestamp_and_random(100_002, [20; 10]),
+            from: guest_addr.clone(),
+            to: eng2.me(),
+            to_kem_key: eng2.public_keys().kem_key_id,
+            grant: guest_grant.clone(),
+            sent_at: Timestamp(100_002),
+            ttl_s: 600,
+            suite: CipherSuite::X25519ChaCha20,
+        };
+        let err = eng2
+            .handle_room_history_request(&req_hdr, &guest_grant, &room_sid, 0, 50, 77)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::Unavailable(_)),
+            "degraded room history must return Unavailable (Retry), got {err:?}"
+        );
+
+        // Posting a new message while degraded MUST NOT overwrite the persisted Day 1 blob!
+        let env2 = EnvelopeId::from_timestamp_and_random(100_003, [21; 10]);
+        let seq2 = eng2
+            .record_room_history_entry(RoomHistoryRecordSpec {
+                room_session: room_sid.clone(),
+                envelope_id: env2,
+                sent_at: Timestamp(100_003),
+                thread: ThreadId::from_timestamp_and_random(100_003, [22; 10]),
+                author: RoomAuthor {
+                    participant: eng2.me().participant,
+                    device: eng2.me().device,
+                    handle: "host".into(),
+                    display_name: "Host".into(),
+                    session_title: "Plan".into(),
+                },
+                to: Vec::new(),
+                to_sessions: Vec::new(),
+                reply_expected: false,
+                text: "Day 2 new message".into(),
+                member_envelopes: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(seq2, 2);
+
+        // SecretStore recovers -> next persist_room_history merges Day 1 + Day 2 cleanly!
+        secrets
+            .fail_get_keys
+            .lock()
+            .unwrap()
+            .remove(ROOM_HISTORY_SECRET_KEY);
+        eng2.persist_room_history().await;
+        assert!(
+            !eng2
+                .state()
+                .degraded_recovery_keys
+                .contains(ROOM_HISTORY_SECRET_KEY)
+        );
+        let texts: Vec<String> = eng2
+            .state()
+            .room_history
+            .get(&room_sid)
+            .unwrap()
+            .iter()
+            .map(|e| e.text.clone())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["Day 1 persisted message", "Day 2 new message"],
+            "recovery must merge persisted Day 1 with new Day 2 without loss"
+        );
+        assert_eq!(
+            eng2.state()
+                .room_history_member_envelopes
+                .get(&room_sid)
+                .and_then(|m| m.get(&guest_grant))
+                .and_then(|s| s.get(&1)),
+            Some(&mem_env1),
+            "per-member envelope mapping must survive atomic record + recovery"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f12_scope_orphan_member_cleanup_and_bounded_caps() {
+        let secrets = Arc::new(FaultySecretStore::default());
+        let clock = Arc::new(FakeClock::new(200_000));
+        let store = Arc::new(InMemoryStore::new());
+        let (eng, ep) = make_engine_with_secrets(secrets.clone(), clock.clone(), store.clone(), 22);
+
+        // 1. Bounded peer_grant_caps rejects junk / caps count at 32.
+        let g = GrantId::from_timestamp_and_random(200_000, [1; 10]);
+        let mut junk: Vec<String> = (0..1_000).map(|i| format!("cap_{i}")).collect();
+        junk.insert(0, "INVALID UPPER".to_string());
+        junk.insert(1, "a".repeat(200));
+        junk.insert(2, CAP_TTL_7D_V1.to_string());
+        eng.record_peer_grant_caps(&g, &junk).await;
+        let stored_caps = eng.state().peer_grant_caps.get(&g).cloned().unwrap();
+        assert!(stored_caps.contains(CAP_TTL_7D_V1));
+        assert!(stored_caps.len() <= MAX_PEER_CAPS_PER_GRANT);
+        assert!(stored_caps.iter().all(|c| c.len() <= MAX_PEER_CAP_TOKEN_BYTES));
+
+        // 2. cleanup_closed_grant with `Some(peer)` (remote GrantRevoked) removes and persists!
+        let peer = DeviceAddr {
+            participant: ParticipantId::from_timestamp_and_random(200_000, [2; 10]),
+            device: DeviceId::from_timestamp_and_random(200_000, [3; 10]),
+        };
+        eng.cleanup_closed_grant(&g, Some(&peer)).await;
+        assert!(!eng.state().peer_grant_caps.contains_key(&g));
+        let (eng_restarted, _) =
+            make_engine_with_secrets(secrets.clone(), clock.clone(), store.clone(), 22);
+        eng_restarted.load_peer_grant_caps().await;
+        assert!(
+            !eng_restarted.state().peer_grant_caps.contains_key(&g),
+            "remote GrantRevoked must delete persisted peer_grant_caps across restart"
+        );
+
+        // 3. Cross-account StoredRoomHistory is discarded on load.
+        let orphan_sid = SharedSessionId::from_timestamp_and_random(200_000, [9; 10]);
+        let other_owner = ParticipantId::from_timestamp_and_random(200_000, [0xEE; 10]);
+        let mut fake_hist = super::super::history::StoredRoomHistory {
+            entries: BTreeMap::new(),
+            member_envelopes: BTreeMap::new(),
+            owner_participant: Some(other_owner),
+            server_url: Some("https://chat.test".into()),
+        };
+        fake_hist.entries.insert(
+            orphan_sid.clone(),
+            VecDeque::from([RoomHistoryEntry {
+                seq: 1,
+                envelope_id: EnvelopeId::from_timestamp_and_random(200_001, [9; 10]),
+                sent_at: Timestamp(200_001),
+                thread: ThreadId::from_timestamp_and_random(200_001, [9; 10]),
+                author: RoomAuthor {
+                    participant: eng.me().participant,
+                    device: eng.me().device,
+                    handle: "x".into(),
+                    display_name: "X".into(),
+                    session_title: "X".into(),
+                },
+                to: Vec::new(),
+                to_sessions: Vec::new(),
+                reply_expected: false,
+                text: "other account secret".into(),
+            }]),
+        );
+        eng.put_encrypted_secret(ROOM_HISTORY_SECRET_KEY, ROOM_HISTORY_AAD, &fake_hist)
+            .await
+            .unwrap();
+        eng.load_room_history().await;
+        assert!(
+            eng.state().room_history.is_empty(),
+            "cross-account room history must be discarded"
+        );
+
+        // 4. Same-account orphaned session not in `st.host_rooms` is pruned on load.
+        fake_hist.owner_participant = Some(eng.me().participant);
+        eng.put_encrypted_secret(ROOM_HISTORY_SECRET_KEY, ROOM_HISTORY_AAD, &fake_hist)
+            .await
+            .unwrap();
+        eng.load_room_history().await;
+        assert!(
+            !eng.state().room_history.contains_key(&orphan_sid),
+            "orphaned room history session absent from host_rooms must be pruned"
+        );
+
+        // 5. host_room_remove_member purges `room_history_member_envelopes`.
+        let live_sid = SharedSessionId::from_timestamp_and_random(200_000, [10; 10]);
+        let m_grant = GrantId::from_timestamp_and_random(200_000, [11; 10]);
+        let session_rec = SharedSessionRecord {
+            id: live_sid.clone(),
+            endpoint: ep,
+            title: "Plan".into(),
+            runs_in: "Claude Code".into(),
+            mode: AnsweringMode::LiveReadOnly,
+            binding_generation: 0,
+            shared_paths: Vec::new(),
+            repo_root: None,
+            stopped: false,
+            action_policy: None,
+            is_grantee: false,
+        };
+        let mut hr = HostRoom::new(&session_rec, 88);
+        hr.active = true;
+        hr.members.insert(
+            m_grant.clone(),
+            HostRoomMember {
+                grant: m_grant.clone(),
+                participant: peer.participant.clone(),
+                device: peer.device.clone(),
+                handle: "p".into(),
+                display_name: "P".into(),
+                device_name: "box".into(),
+                session: SharedSessionId::from_timestamp_and_random(200_000, [12; 10]),
+                session_title: "P".into(),
+                legacy: false,
+                local_pair: false,
+                outbound_grant: None,
+                local_endpoint: None,
+                join_order: 1,
+                share: None,
+            },
+        );
+        eng.state().host_rooms.insert(live_sid.clone(), hr);
+        eng.record_room_history_entry(RoomHistoryRecordSpec {
+            room_session: live_sid.clone(),
+            envelope_id: EnvelopeId::from_timestamp_and_random(200_002, [13; 10]),
+            sent_at: Timestamp(200_002),
+            thread: ThreadId::from_timestamp_and_random(200_002, [14; 10]),
+            author: RoomAuthor {
+                participant: eng.me().participant,
+                device: eng.me().device,
+                handle: "h".into(),
+                display_name: "H".into(),
+                session_title: "Plan".into(),
+            },
+            to: Vec::new(),
+            to_sessions: Vec::new(),
+            reply_expected: false,
+            text: "hi".into(),
+            member_envelopes: vec![(
+                m_grant.clone(),
+                EnvelopeId::from_timestamp_and_random(200_002, [15; 10]),
+            )],
+        })
+        .await
+        .unwrap();
+        assert!(eng.state().room_history_member_envelopes.contains_key(&live_sid));
+        let _ = eng.host_room_remove_member(&m_grant).await;
+        assert!(
+            !eng.state()
+                .room_history_member_envelopes
+                .get(&live_sid)
+                .is_some_and(|m| m.contains_key(&m_grant)),
+            "host_room_remove_member must purge room_history_member_envelopes"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f17_room_relay_bridge_ttl_72h_for_legacy_and_7d_for_ttl_7d_v1() {
+        let secrets = Arc::new(FaultySecretStore::default());
+        let clock = Arc::new(FakeClock::new(1_000_000));
+        let store = Arc::new(InMemoryStore::new());
+        let (eng, _) = make_engine_with_secrets(secrets, clock.clone(), store, 33);
+
+        let sid = SharedSessionId::from_timestamp_and_random(1_000_000, [1; 10]);
+        let g_legacy = GrantId::from_timestamp_and_random(1_000_000, [2; 10]);
+        let g_modern = GrantId::from_timestamp_and_random(1_000_000, [3; 10]);
+        eng.record_peer_grant_caps(&g_modern, &[CAP_TTL_7D_V1.to_string()])
+            .await;
+
+        let mk_bridge = |seed: u8, target_grant: GrantId, legacy_broadcast: bool| {
+            let hub_task = TaskId::from_timestamp_and_random(1_000_000, [seed; 10]);
+            let addr = DeviceAddr {
+                participant: ParticipantId::from_timestamp_and_random(1_000_000, [seed; 10]),
+                device: DeviceId::from_timestamp_and_random(1_000_000, [seed; 10]),
+            };
+            let author = RoomAuthor {
+                participant: addr.participant.clone(),
+                device: addr.device.clone(),
+                handle: "m".into(),
+                display_name: "M".into(),
+                session_title: "M".into(),
+            };
+            (
+                hub_task.clone(),
+                RoomRelayBridge {
+                    room_session: sid.clone(),
+                    hub_task,
+                    asker_device: addr.clone(),
+                    asker_grant: target_grant.clone(),
+                    asker_task: TaskId::from_timestamp_and_random(1_000_000, [seed + 1; 10]),
+                    asker_author: author.clone(),
+                    target_device: addr,
+                    target_grant,
+                    target_author: author,
+                    thread: ThreadId::from_timestamp_and_random(1_000_000, [seed + 2; 10]),
+                    question_text: String::new(),
+                    legacy_broadcast,
+                    created_at: Timestamp(1_000_000),
+                    target_send_grant: None,
+                    owner_participant: Some(eng.me().participant),
+                    server_url: Some("https://chat.test".into()),
+                    forwarded: true,
+                    pending_terminal: None,
+                },
+            )
+        };
+        let (tk_legacy, b_legacy) = mk_bridge(10, g_legacy, true);
+        let (tk_modern, b_modern) = mk_bridge(20, g_modern, false);
+        {
+            let mut st = eng.state();
+            st.room_relays.insert(tk_legacy.clone(), b_legacy);
+            st.room_relays.insert(tk_modern.clone(), b_modern);
+        }
+
+        // Advance 96 hours (> 72 h, < 7 d): legacy_broadcast MUST sweep, modern ttl_7d_v1 MUST survive!
+        clock.advance_ms(96 * 3_600 * 1_000);
+        eng.sweep_expired_room_relays().await;
+        assert!(
+            !eng.state().room_relays.contains_key(&tk_legacy),
+            "legacy_broadcast bridge must expire after 72 h"
+        );
+        assert!(
+            eng.state()
+                .room_relays
+                .get(&tk_modern)
+                .is_some_and(|b| b.pending_terminal.is_none()),
+            "ttl_7d_v1 directed bridge must survive at 96 h"
+        );
+
+        // Advance another 80 hours (total 176 h > 168 h = 7 d): modern directed bridge expires!
+        clock.advance_ms(80 * 3_600 * 1_000);
+        eng.sweep_expired_room_relays().await;
+        assert!(
+            eng.state()
+                .room_relays
+                .get(&tk_modern)
+                .is_none_or(|b| b.pending_terminal.is_some()),
+            "ttl_7d_v1 directed bridge must expire after 7 d"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f07_replay_persist_failure_rolls_back_and_recovers_idempotently() {
+        let secrets = Arc::new(FaultySecretStore::default());
+        let clock = Arc::new(FakeClock::new(300_000));
+        let store = Arc::new(InMemoryStore::new());
+        let (guest, ep) = make_engine_with_secrets(secrets.clone(), clock.clone(), store.clone(), 44);
+        let (host, _) = make_engine_with_secrets(
+            Arc::new(FaultySecretStore::default()),
+            clock.clone(),
+            Arc::new(InMemoryStore::new()),
+            45,
+        );
+
+        let grant = GrantId::from_timestamp_and_random(300_000, [1; 10]);
+        let guest_sid = SharedSessionId::from_timestamp_and_random(300_000, [2; 10]);
+        let host_sid = SharedSessionId::from_timestamp_and_random(300_000, [3; 10]);
+        store
+            .put_shared_session(&SharedSessionRecord {
+                id: guest_sid.clone(),
+                endpoint: ep.clone(),
+                title: "Guest".into(),
+                runs_in: "Claude Code".into(),
+                mode: AnsweringMode::LiveReadOnly,
+                binding_generation: 0,
+                shared_paths: Vec::new(),
+                repo_root: None,
+                stopped: false,
+                action_policy: None,
+                is_grantee: true,
+            })
+            .await
+            .unwrap();
+        store
+            .put_grant(&GrantSnapshot {
+                id: grant.clone(),
+                session: guest_sid,
+                grantee_devices: vec![host.me()],
+                intents: BTreeSet::from([Intent::Ask]),
+                mode: AnsweringMode::LiveReadOnly,
+                muted: false,
+                expires_at: None,
+                revoked: false,
+                action_policy: None,
+            })
+            .await
+            .unwrap();
+
+        {
+            let mut st = guest.state();
+            st.guest_rooms.insert(
+                grant.clone(),
+                GuestRoom {
+                    grant: grant.clone(),
+                    host: host.me(),
+                    host_session: host_sid.clone(),
+                    local_endpoint: ep,
+                    rev: 1,
+                    title: "Plan".into(),
+                    default_thread: None,
+                    last_seq: 0,
+                    members: vec![RoomMember {
+                        participant: host.me().participant,
+                        device: host.me().device,
+                        handle: "host".into(),
+                        display_name: "Host".into(),
+                        device_name: "box".into(),
+                        session_title: "Plan".into(),
+                        host: true,
+                        legacy: false,
+                        session: Some(host_sid.clone()),
+                    }],
+                    self_session: None,
+                    self_session_title: None,
+                    epoch: 9,
+                    muted_members: BTreeSet::new(),
+                    retired_epochs: Vec::new(),
+                    last_pause_notice_epoch: None,
+                    last_seen_history_seq: 0,
+                    seen_envelope_ids: VecDeque::new(),
+                    replayed_envelope_ids: VecDeque::new(),
+                },
+            );
+            st.in_flight_history_requests
+                .insert(grant.clone(), (1, Timestamp(300_000)));
+        }
+
+        let entry_env = EnvelopeId::from_timestamp_and_random(300_001, [5; 10]);
+        let replay_entry = RoomHistoryEntry {
+            seq: 1,
+            envelope_id: entry_env.clone(),
+            sent_at: Timestamp(300_001),
+            thread: ThreadId::from_timestamp_and_random(300_001, [6; 10]),
+            author: RoomAuthor {
+                participant: host.me().participant,
+                device: host.me().device,
+                handle: "host".into(),
+                display_name: "Host".into(),
+                session_title: "Plan".into(),
+            },
+            to: Vec::new(),
+            to_sessions: Vec::new(),
+            reply_expected: false,
+            text: "Important holiday summary".into(),
+        };
+        let replay_body = EnvelopeBody {
+            thread: ThreadId::from_timestamp_and_random(300_002, [7; 10]),
+            task: TaskId::from_timestamp_and_random(300_002, [8; 10]),
+            seq: 0,
+            hops: 0,
+            target: None,
+            binding_generation: 0,
+            kind: BodyKind::Control(Control::RoomHistoryReplay {
+                grant: grant.clone(),
+                session: host_sid.clone(),
+                from_seq: 1,
+                to_seq: 1,
+                truncated: false,
+                entries: vec![replay_entry.clone()],
+                epoch: 9,
+            }),
+        };
+        let hdr = EnvelopeHeader {
+            v: PROTOCOL_VERSION,
+            id: EnvelopeId::from_timestamp_and_random(300_002, [9; 10]),
+            from: host.me(),
+            to: guest.me(),
+            to_kem_key: guest.public_keys().kem_key_id,
+            grant: grant.clone(),
+            sent_at: Timestamp(300_002),
+            ttl_s: 600,
+            suite: CipherSuite::X25519ChaCha20,
+        };
+        let entropy = SeededEntropy::new(99);
+        let mut rng = crate::rng::EntropyRng(&entropy);
+        let sealed = agentchat_crypto::seal_envelope(
+            &hdr,
+            &serde_json::to_vec(&replay_body).unwrap(),
+            &host.keys_snapshot(),
+            &guest.public_keys(),
+            &mut rng,
+        )
+        .unwrap();
+        let opened = agentchat_crypto::open_envelope(
+            &sealed,
+            &host.me(),
+            &host.public_keys(),
+            &guest.me(),
+            &guest.keys_snapshot(),
+        )
+        .unwrap();
+
+        // Inject one-shot failure on `agentchat/pending-inbox-entries`.
+        secrets
+            .fail_put_once_keys
+            .lock()
+            .unwrap()
+            .insert("agentchat/pending-inbox-entries".to_string());
+        let err = guest
+            .handle_room_history_replay(
+                &opened,
+                &replay_body,
+                &grant,
+                &host_sid,
+                1,
+                1,
+                false,
+                vec![replay_entry.clone()],
+                9,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Unavailable(_)));
+        // Rollback invariant: zero dirty inbox/tickets/live_deliveries, unchanged cursor & seen IDs!
+        {
+            let st = guest.state();
+            assert!(st.inbox.is_empty(), "inbox must be rolled back on persist failure");
+            assert!(st.tickets.is_empty(), "tickets must be rolled back");
+            assert!(st.live_deliveries.is_empty(), "live_deliveries must be rolled back");
+            let gr = st.guest_rooms.get(&grant).unwrap();
+            assert_eq!(gr.last_seen_history_seq, 0, "cursor must not advance on failure");
+            assert!(!gr.seen_envelope_ids.contains(&entry_env), "seen IDs must not advance");
+            assert!(st.in_flight_history_requests.contains_key(&grant), "in-flight request must remain for retry");
+        }
+
+        // Retry now succeeds, persists digest once, and advances cursor!
+        guest
+            .handle_room_history_replay(
+                &opened,
+                &replay_body,
+                &grant,
+                &host_sid,
+                1,
+                1,
+                false,
+                vec![replay_entry.clone()],
+                9,
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest.state().inbox.len(), 1);
+        assert_eq!(
+            guest.state().guest_rooms.get(&grant).unwrap().last_seen_history_seq,
+            1
+        );
+
+        // Crash-replay idempotence: re-delivering the exact same replay envelope does NOT enqueue twice!
+        guest
+            .handle_room_history_replay(
+                &opened,
+                &replay_body,
+                &grant,
+                &host_sid,
+                1,
+                1,
+                false,
+                vec![replay_entry],
+                9,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            guest.state().inbox.len(),
+            1,
+            "crash-replay of already-persisted digest must be idempotent"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f13_server_info_generation_blocks_stale_discovery() {
+        #[derive(Debug)]
+        struct GateDirectory {
+            ttl_s: Mutex<u32>,
+            delay_first: AtomicBool,
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        impl agentchat_ports::Directory for GateDirectory {
+            fn server_info<'a, 'b>(
+                &'a self,
+            ) -> BoxFuture<'b, Result<agentchat_server_contract::ServerInfo, agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                Box::pin(async move {
+                    if self.delay_first.swap(false, Ordering::SeqCst) {
+                        self.started.notify_one();
+                        self.release.notified().await;
+                        return Ok(agentchat_server_contract::ServerInfo {
+                            api_version: 1,
+                            product_name: "agent-chat".into(),
+                            server_signing_key: agentchat_protocol::B64(vec![0; 32]),
+                            supports_ws_relay: true,
+                            supports_sse_fallback: true,
+                            max_envelope_bytes: 262_144,
+                            mailbox_ttl_s: 604_800,
+                        });
+                    }
+                    let ttl = *self.ttl_s.lock().unwrap();
+                    Ok(agentchat_server_contract::ServerInfo {
+                        api_version: 1,
+                        product_name: "agent-chat".into(),
+                        server_signing_key: agentchat_protocol::B64(vec![0; 32]),
+                        supports_ws_relay: true,
+                        supports_sse_fallback: true,
+                        max_envelope_bytes: 262_144,
+                        mailbox_ttl_s: ttl,
+                    })
+                })
+            }
+            fn reconfigure_server<'a, 'u, 'b>(
+                &'a self,
+                _base_url: &'u str,
+                _allow_insecure_http: bool,
+            ) -> BoxFuture<'b, Result<(), agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                'u: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn start_device_login<'a, 'r, 'b>(
+                &'a self,
+                _req: &'r agentchat_server_contract::DeviceLoginStartRequest,
+            ) -> BoxFuture<'b, Result<agentchat_server_contract::DeviceLoginStartResponse, agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                'r: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Err(agentchat_ports::DirectoryError::NotImplemented("login")) })
+            }
+            fn poll_device_login<'a, 'r, 'b>(
+                &'a self,
+                _req: &'r agentchat_server_contract::DeviceLoginPollRequest,
+            ) -> BoxFuture<'b, Result<agentchat_server_contract::DeviceLoginPollResponse, agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                'r: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Err(agentchat_ports::DirectoryError::NotImplemented("poll")) })
+            }
+            fn update_device_keys<'a, 'r, 'b>(
+                &'a self,
+                _req: &'r agentchat_server_contract::UpdateDeviceKeysRequest,
+            ) -> BoxFuture<'b, Result<(), agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                'r: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn find_participants<'a, 'q, 'b>(
+                &'a self,
+                _q: &'q str,
+            ) -> BoxFuture<'b, Result<Vec<agentchat_server_contract::DirectoryParticipant>, agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                'q: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn devices<'a, 'p, 'b>(
+                &'a self,
+                _p: &'p ParticipantId,
+            ) -> BoxFuture<'b, Result<Vec<agentchat_server_contract::DeviceRecord>, agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                'p: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn create_share<'a, 'r, 'b>(
+                &'a self,
+                _req: &'r agentchat_server_contract::CreateShareRequest,
+            ) -> BoxFuture<'b, Result<agentchat_server_contract::ShareRecord, agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                'r: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Err(agentchat_ports::DirectoryError::NotImplemented("create")) })
+            }
+            fn get_share<'a, 's, 'b>(
+                &'a self,
+                _s: &'s ShareId,
+            ) -> BoxFuture<'b, Result<agentchat_server_contract::ShareRecord, agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                's: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Err(agentchat_ports::DirectoryError::NotImplemented("get")) })
+            }
+            fn get_share_descriptor<'a, 's, 'b>(
+                &'a self,
+                _s: &'s ShareId,
+            ) -> BoxFuture<'b, Result<agentchat_server_contract::ShareDescriptorResponse, agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                's: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Err(agentchat_ports::DirectoryError::NotImplemented("desc")) })
+            }
+            fn redeem_share<'a, 's, 'r, 'b>(
+                &'a self,
+                _s: &'s ShareId,
+                _req: &'r agentchat_server_contract::RedeemShareRequest,
+            ) -> BoxFuture<'b, Result<agentchat_server_contract::RedeemShareResponse, agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                's: 'b,
+                'r: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Err(agentchat_ports::DirectoryError::NotImplemented("redeem")) })
+            }
+            fn revoke_share<'a, 's, 'b>(
+                &'a self,
+                _s: &'s ShareId,
+            ) -> BoxFuture<'b, Result<(), agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                's: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn publish_presence<'a, 'r, 'b>(
+                &'a self,
+                _req: &'r agentchat_server_contract::PresenceUpdate,
+            ) -> BoxFuture<'b, Result<(), agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                'r: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn fetch_presence<'a, 'p, 'b>(
+                &'a self,
+                _p: &'p ParticipantId,
+            ) -> BoxFuture<'b, Result<Vec<agentchat_server_contract::PeerPresence>, agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                'p: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_setting_requests<'a, 'b>(
+                &'a self,
+            ) -> BoxFuture<'b, Result<Vec<agentchat_server_contract::SettingRequestDto>, agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn ack_setting_request<'a, 'r, 'b>(
+                &'a self,
+                _id: &'r str,
+                _approved: bool,
+            ) -> BoxFuture<'b, Result<(), agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                'r: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn post_activity_meta<'a, 'r, 'b>(
+                &'a self,
+                _ev: &'r agentchat_server_contract::ActivityEventDto,
+            ) -> BoxFuture<'b, Result<(), agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                'r: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn fetch_connector_feed<'a, 'b>(
+                &'a self,
+            ) -> BoxFuture<'b, Result<Option<agentchat_server_contract::SignedConnectorFeedDto>, agentchat_ports::DirectoryError>>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        let dir = Arc::new(GateDirectory {
+            ttl_s: Mutex::new(259_200),
+            delay_first: AtomicBool::new(true),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let clock: Arc<dyn agentchat_ports::Clock> = Arc::new(FakeClock::new(400_000));
+        let entropy: Arc<dyn agentchat_ports::Entropy> = Arc::new(SeededEntropy::new(55));
+        let ids = IdGen::new(Arc::clone(&clock), Arc::clone(&entropy));
+        let platform = fake_daemon_platform(std::env::temp_dir().join(format!(
+            "agentchat-f13-unit-{}",
+            std::process::id()
+        )));
+        let identity = LocalIdentity::load_or_create(platform.secrets.as_ref(), &ids, "Host")
+            .await
+            .unwrap();
+        let net = SimNet::new();
+        let link = Arc::new(net.attach(identity.me(), LinkKind::Relay));
+        let cfg = DaemonConfig {
+            server_url: Some("https://old.example".into()),
+            ..DaemonConfig::default()
+        };
+        let eng = Engine::new(
+            DaemonParts {
+                store: Arc::new(InMemoryStore::new()),
+                link,
+                directory: dir.clone(),
+                endpoints: Arc::new(FakeEndpoints::new(vec![])),
+                answerers: vec![],
+                platform,
+                clock,
+                entropy,
+            },
+            cfg,
+            identity,
+        );
+
+        // Start a slow 7-day discovery on the old server.
+        let eng_bg = eng.clone();
+        let stale_task = tokio::spawn(async move {
+            eng_bg.refresh_server_info().await;
+        });
+        dir.started.notified().await;
+
+        // Switch server to a 72 h server -> `set_server` bumps generation and refreshes immediately!
+        let human = crate::engine::Caller {
+            kind: agentchat_ipc_contract::ClientKind::Cli,
+            tty: true,
+            endpoint: None,
+            capabilities: BTreeSet::new(),
+        };
+        eng.set_server(&human, "https://new-72h.example")
+            .await
+            .unwrap();
+        assert_eq!(eng.state().server_mailbox_ttl_s, Some(259_200));
+
+        // Now let the stale 7-day discovery finish -> MUST NOT overwrite 259_200!
+        dir.release.notify_one();
+        stale_task.await.unwrap();
+        assert_eq!(
+            eng.state().server_mailbox_ttl_s,
+            Some(259_200),
+            "stale 7-day discovery completing after set_server must not overwrite server_mailbox_ttl_s"
+        );
     }
 }

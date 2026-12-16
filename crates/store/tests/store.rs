@@ -1464,3 +1464,35 @@ async fn inbox_pending_enumeration_and_processed_state() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].0, id2);
 }
+
+#[tokio::test]
+async fn is_envelope_seen_persists_after_processed_inbox_row_is_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = open(&path);
+    let me = addr(5);
+    let id1 = env_id(152);
+    let id2 = env_id(153);
+    let s1 = sealed_for(&id1, &me);
+
+    assert!(!Store::is_envelope_seen(&store, &id1).await.unwrap());
+    assert!(!Store::is_envelope_seen(&store, &id2).await.unwrap());
+    assert_eq!(
+        store.inbox_accept(&s1, &id1, NOW).await.unwrap(),
+        Accepted::New
+    );
+    assert!(store.inbox_mark_processed(&id1, NOW).await.unwrap());
+    assert!(Store::is_envelope_seen(&store, &id1).await.unwrap());
+
+    // Prune 11 minutes later: default policy deletes processed `inbox` rows immediately while
+    // retaining `seen_envelopes` for the full 7-day freshness window (`F-08`).
+    let later = NOW.saturating_add_secs(11 * 60);
+    let report = store.prune(later, &PrunePolicy::default()).await.unwrap();
+    assert_eq!(report.inbox_pruned, 1);
+    assert_eq!(store.inbox_is_processed(&id1).await.unwrap(), None);
+    assert!(
+        Store::is_envelope_seen(&store, &id1).await.unwrap(),
+        "is_envelope_seen must still return true after processed inbox row is pruned"
+    );
+    assert!(!Store::is_envelope_seen(&store, &id2).await.unwrap());
+}

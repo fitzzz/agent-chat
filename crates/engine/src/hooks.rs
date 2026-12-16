@@ -76,12 +76,17 @@ impl Engine {
         }
 
         // No active tainted-turn lease.
+        let guard_enforced =
+            self.guard_status(endpoint) == agentchat_policy::GuardStatus::Enforced;
         if event == "stop" || event == "turn_stop" || event == "turnstop" {
             let nudge = {
                 let mut st = self.state();
                 let found = st.inbox.iter_mut().find(|entry| {
                     entry.endpoint.as_ref() == Some(endpoint)
                         && !entry.is_note
+                        && !entry.human_only
+                        && !entry.reply_optional
+                        && (!entry.awaiting_hook_proof || guard_enforced)
                         && !entry.quiet_ride_along
                         && entry.lease.is_none()
                         && entry.last_ring_floor
@@ -124,6 +129,8 @@ impl Engine {
                     .filter(|entry| {
                         entry.endpoint.as_ref() == Some(endpoint)
                             && !entry.is_note
+                            && !entry.human_only
+                            && (!entry.awaiting_hook_proof || guard_enforced)
                             && !entry.quiet_ride_along
                             && entry.lease.is_none()
                     })

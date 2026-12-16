@@ -1469,6 +1469,7 @@ impl Engine {
                 grant: grant.id.clone(),
                 session: owner_share.session.clone(),
                 proof: B64(accept_proof.to_vec()),
+                caps: crate::room::local_wire_caps(),
             }),
         };
         match self.send_body(&header.from, &grant.id, accept, false).await {
@@ -1494,6 +1495,7 @@ impl Engine {
         grant: &GrantId,
         session: &SharedSessionId,
         proof: &[u8],
+        caps: &[String],
     ) -> Result<(), EngineError> {
         let pending = self
             .state()
@@ -1630,6 +1632,9 @@ impl Engine {
         }
         self.persist_grant_expiries().await;
         self.persist_grant_group_eligible().await;
+        if !caps.is_empty() {
+            self.record_peer_grant_caps(grant, caps).await;
+        }
         self.forget_pending_redeem(share).await;
         self.sync_pinned_peer_presence(&pending.owner).await;
         if pending.owner.participant == self.me().participant
