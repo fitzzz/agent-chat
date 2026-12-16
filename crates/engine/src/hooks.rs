@@ -76,8 +76,7 @@ impl Engine {
         }
 
         // No active tainted-turn lease.
-        let guard_enforced =
-            self.guard_status(endpoint) == agentchat_policy::GuardStatus::Enforced;
+        let guard_enforced = self.guard_status(endpoint) == agentchat_policy::GuardStatus::Enforced;
         if event == "stop" || event == "turn_stop" || event == "turnstop" {
             let nudge = {
                 let mut st = self.state();

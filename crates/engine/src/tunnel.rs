@@ -288,6 +288,7 @@ impl Engine {
         if session_connect_delivered_live {
             let mut st = self.state();
             st.announced_room_caps.insert(record.grant.clone());
+            st.boot_announced_wire_caps.insert(record.grant.clone());
             st.announced_wire_caps
                 .entry(record.grant.clone())
                 .or_default()
@@ -648,9 +649,7 @@ impl Engine {
                 .get(&owner_session.id)
                 .is_some_and(|hr| hr.active && hr.members.contains_key(grant));
         if !active_room_sent_room_state
-            && caps
-                .iter()
-                .any(|c| c == agentchat_protocol::CAP_TTL_7D_V1)
+            && caps.iter().any(|c| c == agentchat_protocol::CAP_TTL_7D_V1)
         {
             let peer_caps_body = EnvelopeBody {
                 thread: self.inner.ids.thread(),
@@ -763,6 +762,8 @@ impl Engine {
             // on both local revoke and remote `GrantRevoked` / `SessionDisconnect`!
             let caps_removed = st.peer_grant_caps.remove(grant).is_some();
             st.in_flight_history_requests.remove(grant);
+            st.boot_announced_wire_caps.remove(grant);
+            st.boot_probed_host_room_members.remove(grant);
             (
                 closed_tickets,
                 removed_outbound,

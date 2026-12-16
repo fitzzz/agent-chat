@@ -300,6 +300,11 @@ impl Store for InMemoryStore {
         }
     }
 
+    async fn is_envelope_seen(&self, id: &EnvelopeId) -> Result<bool, StoreError> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.seen.contains(id))
+    }
+
     async fn begin_ring_attempt(
         &self,
         task: &TaskId,

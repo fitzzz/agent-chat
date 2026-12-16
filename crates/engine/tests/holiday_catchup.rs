@@ -32,9 +32,9 @@ use agentchat_ipc_contract::{
     AckParams, AskParams, CAP_DAEMON_GUIDANCE_V1, CAP_ROOM_V1, ClientKind, CloseParams,
     HookEventParams, InboxParams, ShareSessionParams, WakePath,
 };
+use agentchat_platform_api::SecretStore as _;
 use agentchat_policy::confine::ConfinePhase;
 use agentchat_policy::{HoldReason, LEGACY_MAX_TTL_S};
-use agentchat_platform_api::SecretStore as _;
 use agentchat_ports::{AnswerError, Clock as _, GrepMatch, RepoFile, RepoReader, Store as _};
 use agentchat_protocol::{
     AnsweringMode, B64, BodyKind, CipherSuite, Control, EnvelopeBody, EnvelopeHeader, EnvelopeId,
@@ -1167,11 +1167,16 @@ async fn f01_replay_enforces_paused_repo_policy_tripwire_downgrade_and_confine_f
 
     // Post one normal message into host history.
     fitz.engine
-        .ask(&room_mcp(&fitz), ask("everyone", "Normal Q4 launch plan", 0))
+        .ask(
+            &room_mcp(&fitz),
+            ask("everyone", "Normal Q4 launch plan", 0),
+        )
         .await
         .unwrap();
     let _ = eventually_inbox_items(&lum, 200, |items| {
-        items.iter().any(|i| i.framed_text.contains("Q4 launch plan"))
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Q4 launch plan"))
     })
     .await;
 
@@ -1227,8 +1232,7 @@ async fn f01_replay_enforces_paused_repo_policy_tripwire_downgrade_and_confine_f
             }),
         })
     }));
-    let (repo_guest, _) =
-        live_node_with_cfg(&world, "repog", "RepoG", no_auto_cfg, true).await;
+    let (repo_guest, _) = live_node_with_cfg(&world, "repog", "RepoG", no_auto_cfg, true).await;
     let rings_before = repo_guest.endpoints.ring_count();
     repo_guest
         .engine
@@ -1510,7 +1514,9 @@ async fn f02_retry_outbox_drops_queued_room_history_replay_after_revocation() {
         .filter(|h| h.from == fitz.addr && h.to == kris.addr)
         .collect();
     assert!(
-        !sent_to_kris.iter().any(|h| Some(&h.id) == replay_env_id.as_ref()),
+        !sent_to_kris
+            .iter()
+            .any(|h| Some(&h.id) == replay_env_id.as_ref()),
         "queued RoomHistoryReplay MUST NEVER transmit after grant revocation"
     );
     assert!(
@@ -1658,11 +1664,16 @@ async fn f04_1to1_2party_and_upgraded_v0132_rooms_negotiate_7d_ttl_bidirectional
     world.net.clear_sent_headers();
     // Guest -> Owner 1:1 ask
     lum.engine
-        .ask(&room_mcp(&lum), ask("Fitz", "1:1 guest to owner 7d check", 0))
+        .ask(
+            &room_mcp(&lum),
+            ask("Fitz", "1:1 guest to owner 7d check", 0),
+        )
         .await
         .unwrap();
     let g2o_batch = eventually_inbox_items(&fitz, 240, |items| {
-        items.iter().any(|i| i.framed_text.contains("guest to owner 7d"))
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("guest to owner 7d"))
     })
     .await;
     fitz.engine
@@ -1696,11 +1707,16 @@ async fn f04_1to1_2party_and_upgraded_v0132_rooms_negotiate_7d_ttl_bidirectional
     world.net.clear_sent_headers();
     // Owner -> Guest 1:1 ask
     fitz.engine
-        .ask(&room_mcp(&fitz), ask("Lum", "1:1 owner to guest 7d check", 0))
+        .ask(
+            &room_mcp(&fitz),
+            ask("Lum", "1:1 owner to guest 7d check", 0),
+        )
         .await
         .unwrap();
     let _ = eventually_inbox_items(&lum, 241, |items| {
-        items.iter().any(|i| i.framed_text.contains("owner to guest 7d"))
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("owner to guest 7d"))
     })
     .await;
     hook(&lum, "Stop", json!({})).await;
@@ -1721,10 +1737,7 @@ async fn f04_1to1_2party_and_upgraded_v0132_rooms_negotiate_7d_ttl_bidirectional
     let (world2, (host, _), (mut guest1, _), (_guest2, _), _link) = setup_3_node_room().await;
     // Simulate pre-upgrade v0.132 state on guest1: delete `agentchat/peer-grant-caps` (and host's
     // peer caps for guest1) while leaving `agentchat/rooms` intact with `guest_rooms` populated!
-    let _ = guest1
-        .secrets
-        .delete("agentchat/peer-grant-caps")
-        .await;
+    let _ = guest1.secrets.delete("agentchat/peer-grant-caps").await;
     // Also strip `announced_wire_caps` from guest1's persisted rooms by rewriting or just restarting
     // after wiping peer caps — let's simulate v0.132 by re-sending a v0.132 RoomState (`caps: []`)
     // AND restarting guest1 after deleting `agentchat/peer-grant-caps` + `announced_wire_caps`!
@@ -1739,12 +1752,7 @@ async fn f04_1to1_2party_and_upgraded_v0132_rooms_negotiate_7d_ttl_bidirectional
         .find(|r| r.owner == host.addr)
         .unwrap();
     // Downgrade guest1 on host side to `["room_v1"]` as in v0.132 before guest1 restarts.
-    let g1_grant_rec = guest1
-        .store
-        .grant(&g1_rec.grant)
-        .await
-        .unwrap()
-        .unwrap();
+    let g1_grant_rec = guest1.store.grant(&g1_rec.grant).await.unwrap().unwrap();
     send_session_connect_with_caps(
         &world2,
         &host,
@@ -1778,13 +1786,9 @@ async fn f04_1to1_2party_and_upgraded_v0132_rooms_negotiate_7d_ttl_bidirectional
         .unwrap()
         .unwrap();
     let nonce: [u8; 24] = raw_rooms[..24].try_into().unwrap();
-    let pt_bytes = agentchat_crypto::open_at_rest(
-        &view_key,
-        b"agentchat/v1/rooms",
-        &raw_rooms[24..],
-        &nonce,
-    )
-    .unwrap();
+    let pt_bytes =
+        agentchat_crypto::open_at_rest(&view_key, b"agentchat/v1/rooms", &raw_rooms[24..], &nonce)
+            .unwrap();
     let mut val: Value = serde_json::from_slice(&pt_bytes).unwrap();
     val.as_object_mut().unwrap().remove("announced_wire_caps");
     let new_pt = serde_json::to_vec(&val).unwrap();
@@ -1795,11 +1799,7 @@ async fn f04_1to1_2party_and_upgraded_v0132_rooms_negotiate_7d_ttl_bidirectional
             .unwrap();
     let mut blob = new_nonce.to_vec();
     blob.extend_from_slice(&new_ct);
-    guest1
-        .secrets
-        .put("agentchat/rooms", &blob)
-        .await
-        .unwrap();
+    guest1.secrets.put("agentchat/rooms", &blob).await.unwrap();
     world2.restart(&mut guest1).await;
     prove_hook(&guest1).await;
     guest1.engine.refresh_server_info().await;
@@ -1808,7 +1808,10 @@ async fn f04_1to1_2party_and_upgraded_v0132_rooms_negotiate_7d_ttl_bidirectional
     world2.net.clear_sent_headers();
     guest1
         .engine
-        .ask(&room_mcp(&guest1), ask("everyone", "Post-upgrade guest->host 7d", 0))
+        .ask(
+            &room_mcp(&guest1),
+            ask("everyone", "Post-upgrade guest->host 7d", 0),
+        )
         .await
         .unwrap();
     let _ = eventually_inbox_items(&host, 242, |items| {
@@ -1894,7 +1897,10 @@ async fn f05_host_and_guest_rollback_downgrade_without_breaking_offline_7d_peers
 
     world.net.clear_sent_headers();
     lum.engine
-        .ask(&room_mcp(&lum), ask("everyone", "Post-host-rollback msg", 0))
+        .ask(
+            &room_mcp(&lum),
+            ask("everyone", "Post-host-rollback msg", 0),
+        )
         .await
         .unwrap();
     let _ = eventually_inbox_items(&fitz, 250, |items| {
@@ -2024,7 +2030,10 @@ async fn f06_busy_endpoint_catchup_queues_and_rings_via_ring_next_live() {
     // RoomHistoryReplay to Eve while she is still busy in Answering!
     world.net.set_offline(&eve.addr, true);
     fitz.engine
-        .ask(&room_mcp(&fitz), ask("everyone", "Missed while Eve busy", 0))
+        .ask(
+            &room_mcp(&fitz),
+            ask("everyone", "Missed while Eve busy", 0),
+        )
         .await
         .unwrap();
     let _ = eventually_inbox_items(&lum, 263, |items| {
@@ -2243,7 +2252,9 @@ async fn f09_secret_bearing_entry_withheld_per_entry_while_clean_posts_replay() 
         .await
         .unwrap();
     let _ = eventually_inbox_items(&lum, 280, |items| {
-        items.iter().any(|i| i.framed_text.contains("Clean update alpha"))
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Clean update alpha"))
     })
     .await;
 
@@ -2331,7 +2342,9 @@ async fn f09_secret_bearing_entry_withheld_per_entry_while_clean_posts_replay() 
         .await
         .unwrap();
     let _ = eventually_inbox_items(&lum, 282, |items| {
-        items.iter().any(|i| i.framed_text.contains("Clean update beta"))
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Clean update beta"))
     })
     .await;
 
@@ -2353,7 +2366,11 @@ async fn f09_secret_bearing_entry_withheld_per_entry_while_clean_posts_replay() 
         .find(|i| i.framed_text.contains("Clean update beta"))
         .expect("catch-up digest");
     assert!(digest.framed_text.contains("Clean update alpha"));
-    assert!(digest.framed_text.contains(agentchat_policy::ROOM_HISTORY_WITHHELD_TEXT));
+    assert!(
+        digest
+            .framed_text
+            .contains(agentchat_policy::ROOM_HISTORY_WITHHELD_TEXT)
+    );
     assert!(
         !digest.framed_text.contains("ghp_"),
         "secret bytes must NEVER appear in replayed history"
@@ -2376,14 +2393,15 @@ async fn f10_wake_coalescing_refused_approval_reply_ready_stop_nag_and_roster_no
         .ask(&room_mcp(&fitz), ask("everyone", "Refused first msg", 0))
         .await
         .unwrap();
-    assert!(
-        eventually(3_000, || lum.endpoints.ring_count() == rings_before + 1).await
-    );
+    assert!(eventually(3_000, || lum.endpoints.ring_count() == rings_before + 1).await);
     // Restore Delivered outcome and send second ask 100 ms later -> MUST ring (not coalesced!).
     *lum.endpoints.ring_outcome.lock().unwrap() = DeliveryOutcome::Delivered { native_turn: None };
     world.clock.advance_ms(100);
     fitz.engine
-        .ask(&room_mcp(&fitz), ask("everyone", "Second msg after Refused", 0))
+        .ask(
+            &room_mcp(&fitz),
+            ask("everyone", "Second msg after Refused", 0),
+        )
         .await
         .unwrap();
     assert!(
@@ -2426,7 +2444,10 @@ async fn f10_wake_coalescing_refused_approval_reply_ready_stop_nag_and_roster_no
         .unwrap();
     assert!(
         eventually(3_000, || {
-            !eve_nt.engine.queued_live_tickets(&eve_nt.endpoint).is_empty()
+            !eve_nt
+                .engine
+                .queued_live_tickets(&eve_nt.endpoint)
+                .is_empty()
         })
         .await
     );
@@ -2463,7 +2484,9 @@ async fn f11_epoch_binding_ignores_stale_old_epoch_replay() {
         .await
         .unwrap();
     let _ = eventually_inbox_items(&lum, 300, |items| {
-        items.iter().any(|i| i.framed_text.contains("Epoch message 2"))
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Epoch message 2"))
     })
     .await;
     hook(&lum, "Stop", json!({})).await;
@@ -2762,7 +2785,10 @@ async fn f16_catchup_awaiting_hook_proof_drains_once_enforced() {
     let (world, (fitz, _), (lum, _), (_kris, _), link) = setup_3_node_room().await;
 
     fitz.engine
-        .ask(&room_mcp(&fitz), ask("everyone", "Pre-proof holiday catch-up", 0))
+        .ask(
+            &room_mcp(&fitz),
+            ask("everyone", "Pre-proof holiday catch-up", 0),
+        )
         .await
         .unwrap();
     let _ = eventually_inbox_items(&lum, 330, |items| {
@@ -2820,7 +2846,11 @@ async fn f16_catchup_awaiting_hook_proof_drains_once_enforced() {
             .any(|i| i.framed_text.contains("Pre-proof holiday catch-up"))
     );
     assert_eq!(
-        unproved.engine.confined_turn(&unproved.endpoint).unwrap().phase,
+        unproved
+            .engine
+            .confined_turn(&unproved.endpoint)
+            .unwrap()
+            .phase,
         ConfinePhase::Cooling,
         "drained catch-up digest must open in Cooling phase after hook proof arrives"
     );
@@ -2862,5 +2892,1290 @@ async fn f16_catchup_awaiting_hook_proof_drains_once_enforced() {
             .iter()
             .all(|i| !i.framed_text.contains("Pre-proof holiday catch-up")),
         "AskMeFirst guest catch-up digest must stay permanently human_only"
+    );
+}
+
+/// Verifier F-01: `local_grant.muted = true` drops replays, malformed `.agentchat/policy.toml`
+/// fails closed to `human_only` (Law L8), and sync `Engine::inbox` fails closed when paused.
+#[tokio::test]
+async fn verifier_f01_muted_grant_malformed_repo_policy_and_sync_inbox_paused() {
+    let (world, (fitz, _), (lum, _), (_kris, _), link) = setup_3_node_room().await;
+
+    fitz.engine
+        .ask(
+            &room_mcp(&fitz),
+            ask("everyone", "Muted and Law L8 seed", 0),
+        )
+        .await
+        .unwrap();
+    let _ = eventually_inbox_items(&lum, 400, |items| {
+        items.iter().any(|i| i.framed_text.contains("Law L8 seed"))
+    })
+    .await;
+    hook(&lum, "Stop", json!({})).await;
+
+    // 1. Malformed `.agentchat/policy.toml` (repo_opener returns Err) fails closed to `human_only`!
+    let mut bad_repo_cfg = live_cfg();
+    bad_repo_cfg.repo_opener = Some(Arc::new(|_session| {
+        Err(AnswerError::Unavailable(
+            "simulated malformed .agentchat/policy.toml".to_string(),
+        ))
+    }));
+    let (bad_repo_guest, bad_repo_root) =
+        live_node_with_cfg(&world, "badrepo", "BadRepo", bad_repo_cfg, true).await;
+    // Populate endpoint `repo_root` so `connect_share` creates a repo-backed local session and
+    // `repo_policy_fail_closed` enforces Law L8 on malformed `.agentchat/policy.toml`.
+    bad_repo_guest.endpoints.endpoints.lock().unwrap()[0].repo_root = Some(bad_repo_root);
+    let rings_before = bad_repo_guest.endpoints.ring_count();
+    bad_repo_guest
+        .engine
+        .connect_share(&room_mcp(&bad_repo_guest), &link)
+        .await
+        .unwrap();
+    assert!(
+        eventually(3_000, || {
+            bad_repo_guest
+                .engine
+                .inbox(&human_tty_caller(), &InboxParams::default())
+                .items
+                .iter()
+                .any(|i| i.framed_text.contains("Law L8 seed"))
+        })
+        .await,
+        "malformed repo policy must still preserve digest as human_only"
+    );
+    assert!(
+        release_inbox(&bad_repo_guest, 401)
+            .await
+            .items
+            .iter()
+            .all(|i| !i.framed_text.contains("Law L8 seed")),
+        "malformed repo policy must NEVER release catch-up digest to live agent (Law L8)"
+    );
+    assert!(
+        !bad_repo_guest
+            .endpoints
+            .rings
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(rings_before)
+            .any(|(_, b)| b.kind == agentchat_policy::DoorbellKind::LiveQuestion),
+        "malformed repo policy must produce zero LiveQuestion wake rings"
+    );
+
+    // 2. Muted local grant drops `RoomHistoryReplay` silently (zero inbox items, zero rings).
+    let lum_rec = lum
+        .store
+        .list_received_shares()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.owner == fitz.addr)
+        .unwrap();
+    let mut g = lum.store.grant(&lum_rec.grant).await.unwrap().unwrap();
+    g.muted = true;
+    lum.store.put_grant(&g).await.unwrap();
+    let lum_rings_before = lum.endpoints.ring_count();
+
+    fitz.engine
+        .ask(&room_mcp(&fitz), ask("everyone", "Post while Lum muted", 0))
+        .await
+        .unwrap();
+    // Trigger RoomState + replay request via a fresh joiner.
+    let (eve, _) = live_node(&world, "eve_m", "EveM").await;
+    eve.engine
+        .connect_share(&room_mcp(&eve), &link)
+        .await
+        .unwrap();
+    let _ = eventually_inbox_items(&eve, 402, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Post while Lum muted"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        lum.engine
+            .inbox(&human_tty_caller(), &InboxParams::default())
+            .items
+            .iter()
+            .all(|i| !i.framed_text.contains("Post while Lum muted")),
+        "muted local grant must drop RoomHistoryReplay silently"
+    );
+    assert!(
+        !lum.endpoints
+            .rings
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(lum_rings_before)
+            .any(|(_, b)| b.kind == agentchat_policy::DoorbellKind::LiveQuestion)
+    );
+
+    // 3. Sync `Engine::inbox` fails closed when `paused = true` on a queued live digest.
+    let (sync_guest, _) = live_node(&world, "syncg", "SyncG").await;
+    sync_guest
+        .engine
+        .connect_share(&room_mcp(&sync_guest), &link)
+        .await
+        .unwrap();
+    assert!(
+        eventually(3_000, || {
+            !sync_guest
+                .engine
+                .queued_live_tickets(&sync_guest.endpoint)
+                .is_empty()
+        })
+        .await
+    );
+    sync_guest.engine.set_paused(true);
+    let sync_res = sync_guest
+        .engine
+        .inbox(&room_mcp(&sync_guest), &InboxParams::default());
+    assert!(
+        sync_res
+            .items
+            .iter()
+            .all(|i| !i.framed_text.contains("Law L8 seed")),
+        "sync Engine::inbox must NEVER release queued live catch-up digest while paused"
+    );
+}
+
+/// Verifier F-04 / F-05:
+/// 1. 2-party untargeted share (`HostRoom.active == false`) negotiates bidirectional 7-day TTL.
+/// 2. Guest-upgrades-first, THEN Host-upgrades-second negotiates 7-day TTL & replay WITHOUT
+///    restarting the guest and WITHOUT any roster change (`ASTRA-01`).
+/// 3. Host `reannounce_room_caps` NEVER emits bogus `SessionConnect` from Owner -> Guest.
+/// 4. Offline (`Queued`) v0.133 peer is NOT downgraded across retries, and a rolled-back guest
+///    downgraded via live-silence restores 7-day TTL immediately on re-upgrade!
+#[tokio::test]
+async fn verifier_f04_f05_guest_first_upgrade_2party_and_rollback_reupgrade() {
+    // 1. 2-party untargeted share (only 1 guest -> HostRoom.active == false): BOTH directions 7 d!
+    let world = World::new();
+    let (fitz, _) = live_node(&world, "fitz2p", "Fitz2P").await;
+    let (lum, _) = live_node(&world, "lum2p", "Lum2P").await;
+    let untargeted = fitz
+        .engine
+        .share_session(
+            &room_mcp(&fitz),
+            ShareSessionParams {
+                for_participant: None,
+                title: Some("Two Party Share".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                ttl_s: Some(3_600),
+                shared_paths: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    lum.engine
+        .connect_share(&room_mcp(&lum), &untargeted.share_url)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    world.net.clear_sent_headers();
+    lum.engine
+        .ask(&room_mcp(&lum), ask("Fitz2P", "2-party guest->owner 7d", 0))
+        .await
+        .unwrap();
+    let _ = eventually_inbox_items(&fitz, 410, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("2-party guest->owner"))
+    })
+    .await;
+    hook(&fitz, "Stop", json!({})).await;
+    let g2o_ttls: Vec<u32> = world
+        .net
+        .sent_headers()
+        .into_iter()
+        .filter(|h| h.from == lum.addr && h.to == fitz.addr)
+        .map(|h| h.ttl_s)
+        .collect();
+    assert!(
+        g2o_ttls.contains(&604_800),
+        "2-party untargeted guest->owner must negotiate 7-day TTL via ShareAccept/PeerCaps, got {g2o_ttls:?}"
+    );
+
+    // 2. Guest-upgrades-first, THEN Host-upgrades-second (zero roster change, guest NOT restarted!).
+    let (world2, (mut host, _), (guest1, _), (mut guest2, _), _link) = setup_3_node_room().await;
+    let g1_rec = guest1
+        .store
+        .list_received_shares()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.owner == host.addr)
+        .unwrap();
+    // Simulate guest1 having ALREADY upgraded while host was still on v0.132:
+    // - guest1 has `announced_wire_caps` populated (already announced to v0.132 host),
+    //   and guest1's `peer_grant_caps` was cleared to `["room_v1"]` by a v0.132 RoomState (`caps: []`);
+    // - host has EMPTY `peer-grant-caps` (v0.132 host never stored peer-grant-caps).
+    // Read the host's real `(epoch, rev, members)` from the `RoomState` envelope already sent to
+    // `guest1`, so simulating a v0.132 host (`caps: []`) keeps the real room epoch/rev instead
+    // of retiring the host's actual epoch!
+    let (real_epoch, real_rev, roster_members) = host
+        .link
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|(_, env)| {
+            let opened = agentchat_crypto::open_envelope(
+                env,
+                &host.addr,
+                &host.engine.public_keys(),
+                &guest1.addr,
+                &guest1.engine.keys_snapshot(),
+            )
+            .ok()?;
+            let body: EnvelopeBody = serde_json::from_slice(opened.body()).ok()?;
+            match body.kind {
+                BodyKind::Control(Control::RoomState {
+                    grant,
+                    epoch,
+                    rev,
+                    members,
+                    ..
+                }) if grant == g1_rec.grant => Some((epoch, rev, members)),
+                _ => None,
+            }
+        })
+        .expect("host must have sent RoomState to guest1 during setup");
+    send_signed_control(
+        &world2,
+        &host,
+        &guest1,
+        g1_rec.grant.clone(),
+        Some(g1_rec.session.clone()),
+        Control::RoomState {
+            grant: g1_rec.grant.clone(),
+            session: g1_rec.session.clone(),
+            rev: real_rev,
+            title: "Plan".into(),
+            members: roster_members,
+            epoch: real_epoch,
+            latest_history_seq: 0,
+            caps: Vec::new(),
+        },
+        201,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Wipe host's persisted peer-grant-caps as if host just upgraded from v0.132 -> v0.133!
+    let _ = host.secrets.delete("agentchat/peer-grant-caps").await;
+    // Restart ONLY the host (guest1 is NOT restarted and membership is UNCHANGED)!
+    world2.net.clear_sent_headers();
+    host.link.sent.lock().unwrap().clear();
+    world2.restart(&mut host).await;
+    prove_hook(&host).await;
+    host.engine.refresh_server_info().await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    // Verify host `reannounce_room_caps` NEVER emits bogus `SessionConnect` from Owner -> Guest!
+    let bogus_host_session_connect = host.link.sent.lock().unwrap().iter().any(|(_, env)| {
+        let Ok(opened) = agentchat_crypto::open_envelope(
+            env,
+            &host.addr,
+            &host.engine.public_keys(),
+            &guest1.addr,
+            &guest1.engine.keys_snapshot(),
+        ) else {
+            return false;
+        };
+        serde_json::from_slice::<EnvelopeBody>(opened.body())
+            .is_ok_and(|b| matches!(b.kind, BodyKind::Control(Control::SessionConnect { .. })))
+    });
+    assert!(
+        !bogus_host_session_connect,
+        "host reannounce_room_caps must NEVER send SessionConnect on owner reverse routes"
+    );
+
+    // Host startup probes active room members with `RoomState` -> guest1 detects host upgrade and
+    // re-announces `SessionConnect` -> BOTH directions MUST now use 7-day TTL (`604_800` s)!
+    world2.net.clear_sent_headers();
+    host.engine
+        .ask(
+            &room_mcp(&host),
+            ask("everyone", "Host-second upgrade post", 0),
+        )
+        .await
+        .unwrap();
+    let _ = eventually_inbox_items(&guest1, 411, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Host-second upgrade post"))
+    })
+    .await;
+    hook(&guest1, "Stop", json!({})).await;
+    guest1
+        .engine
+        .ask(
+            &room_mcp(&guest1),
+            ask("everyone", "Guest reply post host upgrade", 0),
+        )
+        .await
+        .unwrap();
+    let _ = eventually_inbox_items(&host, 412, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Guest reply post host upgrade"))
+    })
+    .await;
+    hook(&host, "Stop", json!({})).await;
+
+    let h2g_ttls: Vec<u32> = world2
+        .net
+        .sent_headers()
+        .into_iter()
+        .filter(|h| h.from == host.addr && h.to == guest1.addr)
+        .map(|h| h.ttl_s)
+        .collect();
+    let g2h_ttls: Vec<u32> = world2
+        .net
+        .sent_headers()
+        .into_iter()
+        .filter(|h| h.from == guest1.addr && h.to == host.addr)
+        .map(|h| h.ttl_s)
+        .collect();
+    assert!(
+        h2g_ttls.contains(&604_800),
+        "host->guest MUST negotiate 7-day TTL when guest upgraded first and host upgraded second, got {h2g_ttls:?}"
+    );
+    assert!(
+        g2h_ttls.contains(&604_800),
+        "guest->host MUST negotiate 7-day TTL when guest upgraded first and host upgraded second, got {g2h_ttls:?}"
+    );
+
+    // 3. Offline `Queued` v0.133 peer is NOT downgraded across retries!
+    world2.net.set_offline(&guest1.addr, true);
+    world2.net.clear_sent_headers();
+    host.engine
+        .ask(&room_mcp(&host), ask("Lum", "Offline holiday 7d msg 1", 0))
+        .await
+        .unwrap();
+    world2.clock.advance_ms(60_000);
+    let _ = host.engine.retry_outbox().await;
+    world2.clock.advance_ms(60_000);
+    let _ = host.engine.retry_outbox().await;
+    world2.net.clear_sent_headers();
+    host.engine
+        .ask(&room_mcp(&host), ask("Lum", "Offline holiday 7d msg 2", 0))
+        .await
+        .unwrap();
+    let offline_ttls: Vec<u32> = world2
+        .net
+        .sent_headers()
+        .into_iter()
+        .filter(|h| h.from == host.addr && h.to == guest1.addr)
+        .map(|h| h.ttl_s)
+        .collect();
+    assert!(
+        offline_ttls.contains(&604_800),
+        "genuinely offline (Queued) v0.133 peer MUST retain 7-day TTL across retries, got {offline_ttls:?}"
+    );
+    world2.net.set_offline(&guest1.addr, false);
+
+    // 4. Rolled-back guest downgraded via live-silence -> later re-upgrades (restarts on v0.133)
+    //    -> host restores 7-day TTL automatically!
+    guest2.bg.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    host.engine
+        .ask(
+            &room_mcp(&host),
+            ask("everyone", "Silence downgrade probe", 0),
+        )
+        .await
+        .unwrap();
+    world2.clock.advance_ms(60_000);
+    let _ = host.engine.retry_outbox().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Confirm host downgraded guest2 to 72h.
+    world2.net.clear_sent_headers();
+    host.engine
+        .ask(
+            &room_mcp(&host),
+            ask("everyone", "72h while rolled back", 0),
+        )
+        .await
+        .unwrap();
+    let downgraded_ttls: Vec<u32> = world2
+        .net
+        .sent_headers()
+        .into_iter()
+        .filter(|h| h.from == host.addr && h.to == guest2.addr)
+        .map(|h| h.ttl_s)
+        .collect();
+    assert!(
+        downgraded_ttls.contains(&LEGACY_MAX_TTL_S),
+        "live silence must downgrade rolled-back guest2 to 72h, got {downgraded_ttls:?}"
+    );
+
+    // Guest2 re-upgrades to v0.133 (restart) -> receives the 72h envelope from host -> self-heals
+    // by re-announcing `SessionConnect` -> host restores 7-day TTL (`604_800` s)!
+    world2.restart(&mut guest2).await;
+    prove_hook(&guest2).await;
+    guest2.engine.refresh_server_info().await;
+    let _ = eventually_inbox_items(&guest2, 413, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("72h while rolled back"))
+    })
+    .await;
+    hook(&guest2, "Stop", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    world2.net.clear_sent_headers();
+    host.engine
+        .ask(
+            &room_mcp(&host),
+            ask("everyone", "Restored 7d after re-upgrade", 0),
+        )
+        .await
+        .unwrap();
+    let restored_ttls: Vec<u32> = world2
+        .net
+        .sent_headers()
+        .into_iter()
+        .filter(|h| h.from == host.addr && h.to == guest2.addr)
+        .map(|h| h.ttl_s)
+        .collect();
+    assert!(
+        restored_ttls.contains(&604_800),
+        "host must restore 7-day TTL after rolled-back guest re-upgrades to v0.133, got {restored_ttls:?}"
+    );
+}
+
+/// Verifier F-06: On a busy endpoint, BOTH a queued `RoomHistoryReplay` catch-up digest AND a
+/// trailing directed ask on a separate 1:1 route ring sequentially via `ring_next_live` with
+/// zero head-of-line deadlock.
+#[tokio::test]
+async fn verifier_f06_busy_endpoint_digest_and_trailing_directed_ask_both_ring() {
+    let (world, (fitz, _), (lum, _), (_kris, _), link) = setup_3_node_room().await;
+
+    // Seed Fitz's room history BEFORE Eve joins so Eve receives a real `RoomHistoryReplay` digest!
+    fitz.engine
+        .ask(
+            &room_mcp(&fitz),
+            ask("everyone", "F06 holiday catch-up seed", 0),
+        )
+        .await
+        .unwrap();
+    let _ = eventually_inbox_items(&lum, 420, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("F06 holiday catch-up seed"))
+    })
+    .await;
+    hook(&lum, "Stop", json!({})).await;
+
+    // Eve has a separate 1:1 direct share with Grace (distinct PeerRouteKey from Fitz's room!).
+    let (eve, _) = live_node(&world, "eve_f06", "EveF06").await;
+    let (grace, _) = live_node(&world, "grace_f06", "GraceF06").await;
+    let direct_share = eve
+        .engine
+        .share_session(
+            &room_mcp(&eve),
+            ShareSessionParams {
+                for_participant: Some(grace.addr.participant.clone()),
+                title: Some("EveF06 direct".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                ttl_s: Some(3_600),
+                shared_paths: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    grace
+        .engine
+        .connect_share(&room_mcp(&grace), &direct_share.share_url)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Eve connects to Fitz's room while Fitz is briefly offline so `SessionConnect` queues until
+    // AFTER Grace's Turn 1 is active — guaranteeing a genuine `RoomHistoryReplay` catch-up digest
+    // arrives while Eve is busy in Grace's Answering turn!
+    world.net.set_offline(&fitz.addr, true);
+    eve.engine
+        .connect_share(&room_mcp(&eve), &link)
+        .await
+        .unwrap();
+
+    // 1. Start an Answering turn on Eve from Grace's 1:1 route.
+    grace
+        .engine
+        .ask(
+            &room_mcp(&grace),
+            ask(direct_share.session.as_ref(), "Turn 1 active question", 0),
+        )
+        .await
+        .unwrap();
+    let t1 = eventually_inbox_items(&eve, 422, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Turn 1 active question"))
+    })
+    .await;
+
+    // 2. While Eve is busy in Answering, bring Fitz online -> Fitz processes Eve's SessionConnect,
+    //    sends RoomState + `RoomHistoryReplay` catch-up digest while Eve is busy!
+    let rings_busy = eve.endpoints.ring_count();
+    world.net.set_offline(&fitz.addr, false);
+    assert!(
+        eventually(3_000, || {
+            !eve.engine.queued_live_tickets(&eve.endpoint).is_empty()
+        })
+        .await,
+        "RoomHistoryReplay catch-up digest must queue while Eve is busy"
+    );
+    grace
+        .engine
+        .ask(
+            &room_mcp(&grace),
+            ask(direct_share.session.as_ref(), "Trailing directed ask 2", 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(3_000, || {
+            eve.engine.queued_live_tickets(&eve.endpoint).len() >= 2
+        })
+        .await
+    );
+    assert_eq!(eve.endpoints.ring_count(), rings_busy);
+
+    // 3. Finish turn 1 -> catch-up digest rings first!
+    eve.engine
+        .reply(
+            &room_mcp(&eve),
+            agentchat_ipc_contract::ReplyParams {
+                ticket: t1.items[0].ticket.clone(),
+                text: "Turn 1 answer".into(),
+                refs: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    hook(&eve, "Stop", json!({})).await;
+    assert!(
+        eventually(3_000, || eve.endpoints.ring_count() > rings_busy).await,
+        "catch-up digest must ring after turn 1 completes"
+    );
+    let rings_after_digest = eve.endpoints.ring_count();
+    let batch2 = release_inbox(&eve, 423).await;
+    assert!(
+        batch2
+            .items
+            .iter()
+            .any(|i| i.framed_text.contains("F06 holiday catch-up seed")),
+        "batch2 must deliver the RoomHistoryReplay catch-up digest"
+    );
+    assert!(
+        batch2
+            .items
+            .iter()
+            .all(|i| !i.framed_text.contains("Trailing directed ask 2")),
+        "different-route trailing directed ask must wait for its own turn"
+    );
+
+    // 4. Advance clock past coalesce window and end the digest Cooling turn -> trailing directed ask rings!
+    world.clock.advance_ms(2_000);
+    hook(&eve, "Stop", json!({})).await;
+    assert!(
+        eventually(3_000, || eve.endpoints.ring_count() > rings_after_digest).await,
+        "trailing directed ask queued behind catch-up digest must also ring via ring_next_live"
+    );
+    let batch3 = release_inbox(&eve, 424).await;
+    assert!(
+        batch3
+            .items
+            .iter()
+            .any(|i| i.framed_text.contains("Trailing directed ask 2"))
+    );
+}
+
+/// Verifier F-08: Deterministic replay-before-mailbox ordering suppresses duplicate presentation of
+/// non-directed optional posts in BOTH `LiveReadOnly` AND `AskMeFirst` (zero duplicate hold!),
+/// while a late directed ask (`reply_expected = true`) remains answerable!
+#[tokio::test]
+async fn verifier_f08_deterministic_replay_before_mailbox_live_and_ask_me_first() {
+    let (world, (fitz, _), (lum, _), (kris, _), _link) = setup_3_node_room().await;
+
+    // Put Kris in AskMeFirst so we also verify zero duplicate Owner Hold on late mailbox arrival!
+    let kris_rec = kris
+        .store
+        .list_received_shares()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.owner == fitz.addr)
+        .unwrap();
+    let kris_grant_rec = kris.store.grant(&kris_rec.grant).await.unwrap().unwrap();
+    kris.engine
+        .set_mode(
+            &human_tty_caller(),
+            &kris_grant_rec.session,
+            AnsweringMode::AskMeFirst,
+            agentchat_engine::ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+
+    // Hold Lum & Kris offline so Fitz's broadcast AND directed ask stay queued in SimNet mailbox!
+    world.net.set_offline(&lum.addr, true);
+    world.net.set_offline(&kris.addr, true);
+    world.net.clear_sent_headers();
+    fitz.engine
+        .ask(
+            &room_mcp(&fitz),
+            ask("everyone", "Deterministic race broadcast", 0),
+        )
+        .await
+        .unwrap();
+    fitz.engine
+        .ask(
+            &room_mcp(&fitz),
+            ask("Lum", "Deterministic directed ask", 0),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Extract exact per-member mailbox EnvelopeIds that are STILL sitting offline in SimNet!
+    let sent = world.net.sent_headers();
+    let lum_envs: Vec<EnvelopeId> = sent
+        .iter()
+        .filter(|h| h.from == fitz.addr && h.to == lum.addr)
+        .map(|h| h.id.clone())
+        .collect();
+    let kris_envs: Vec<EnvelopeId> = sent
+        .iter()
+        .filter(|h| h.from == fitz.addr && h.to == kris.addr)
+        .map(|h| h.id.clone())
+        .collect();
+    assert!(
+        lum_envs.len() >= 2,
+        "expected broadcast + directed ask for Lum"
+    );
+    assert!(!kris_envs.is_empty(), "expected broadcast for Kris");
+
+    // Step 1: Bring Lum & Kris temporarily online? No — keep mailbox queued and inject a direct
+    // RoomState + RoomHistoryReplay via `deliver_incoming` BEFORE releasing SimNet offline queue!
+    // Use `send_signed_control`? That goes through SimNet (which is offline). Instead, use
+    // `lum.engine.receive(...)` / `kris.engine.receive(...)` directly to simulate direct LAN replay
+    // arriving BEFORE the 7-day relay mailbox drains!
+    let lum_rec = lum
+        .store
+        .list_received_shares()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.owner == fitz.addr)
+        .unwrap();
+    let seal_control = |to_node: &Node,
+                        grant: agentchat_protocol::GrantId,
+                        session: agentchat_protocol::SharedSessionId,
+                        ctrl: Control,
+                        seed: u8| {
+        let hdr = EnvelopeHeader {
+            v: PROTOCOL_VERSION,
+            id: EnvelopeId::from_timestamp_and_random(
+                world.clock.now().as_millis() + u64::from(seed),
+                [seed; 10],
+            ),
+            from: fitz.addr.clone(),
+            to: to_node.addr.clone(),
+            to_kem_key: to_node.engine.public_keys().kem_key_id,
+            grant,
+            sent_at: world.clock.now(),
+            ttl_s: LEGACY_MAX_TTL_S,
+            suite: CipherSuite::X25519ChaCha20,
+        };
+        let body = EnvelopeBody {
+            thread: ThreadId::from_timestamp_and_random(T0 + 60_000, [seed; 10]),
+            task: TaskId::from_timestamp_and_random(T0 + 60_000, [seed + 1; 10]),
+            seq: 0,
+            hops: 0,
+            target: Some(session),
+            binding_generation: 0,
+            kind: BodyKind::Control(ctrl),
+        };
+        let ent = agentchat_testkit::SeededEntropy::new(u64::from(seed) + 333);
+        let mut rng = EntropyRng(&ent);
+        seal_envelope(
+            &hdr,
+            &serde_json::to_vec(&body).unwrap(),
+            &fitz.engine.keys_snapshot(),
+            &to_node.engine.public_keys(),
+            &mut rng,
+        )
+        .unwrap()
+    };
+
+    // First deliver a same-rev RoomState with `latest_history_seq = 2` directly to Lum & Kris so
+    // they legitimately arm `in_flight_history_requests`!
+    let roster = vec![
+        agentchat_protocol::RoomMember {
+            participant: fitz.addr.participant.clone(),
+            device: fitz.addr.device.clone(),
+            handle: "fitz".into(),
+            display_name: "Fitz".into(),
+            device_name: "fitz-box".into(),
+            session_title: "Plan".into(),
+            host: true,
+            legacy: false,
+            session: Some(lum_rec.session.clone()),
+        },
+        agentchat_protocol::RoomMember {
+            participant: lum.addr.participant.clone(),
+            device: lum.addr.device.clone(),
+            handle: "lum".into(),
+            display_name: "Lum".into(),
+            device_name: "lum-box".into(),
+            session_title: "Lum".into(),
+            host: false,
+            legacy: false,
+            session: None,
+        },
+        agentchat_protocol::RoomMember {
+            participant: kris.addr.participant.clone(),
+            device: kris.addr.device.clone(),
+            handle: "kris".into(),
+            display_name: "Kris".into(),
+            device_name: "kris-box".into(),
+            session_title: "Kris".into(),
+            host: false,
+            legacy: false,
+            session: None,
+        },
+    ];
+    let caps = vec![
+        CAP_ROOM_V1.to_string(),
+        agentchat_protocol::CAP_TTL_7D_V1.to_string(),
+        agentchat_protocol::CAP_ROOM_HISTORY_V1.to_string(),
+    ];
+    let lum_rs = seal_control(
+        &lum,
+        lum_rec.grant.clone(),
+        lum_rec.session.clone(),
+        Control::RoomState {
+            grant: lum_rec.grant.clone(),
+            session: lum_rec.session.clone(),
+            rev: 1,
+            title: "Plan".into(),
+            members: roster.clone(),
+            epoch: 0,
+            latest_history_seq: 2,
+            caps: caps.clone(),
+        },
+        210,
+    );
+    let mk_incoming = |env: agentchat_protocol::SealedEnvelope, cursor: u64| {
+        let hdr: EnvelopeHeader = serde_json::from_slice(env.hdr.as_bytes()).unwrap();
+        agentchat_ports::Incoming {
+            envelope: env,
+            ack: agentchat_ports::AckToken {
+                link: agentchat_ports::LinkKind::Direct,
+                cursor,
+                envelope_id: hdr.id,
+            },
+            received_via: agentchat_ports::LinkKind::Direct,
+        }
+    };
+    let _ = lum.engine.handle_incoming(mk_incoming(lum_rs, 1)).await;
+    let kris_rs = seal_control(
+        &kris,
+        kris_rec.grant.clone(),
+        kris_rec.session.clone(),
+        Control::RoomState {
+            grant: kris_rec.grant.clone(),
+            session: kris_rec.session.clone(),
+            rev: 1,
+            title: "Plan".into(),
+            members: roster,
+            epoch: 0,
+            latest_history_seq: 2,
+            caps,
+        },
+        211,
+    );
+    let _ = kris.engine.handle_incoming(mk_incoming(kris_rs, 2)).await;
+
+    // Now deliver `RoomHistoryReplay` carrying the EXACT mailbox EnvelopeIds BEFORE releasing SimNet!
+    let mk_hist = |seq: u64, env_id: EnvelopeId, reply_expected: bool, text: &str| {
+        agentchat_protocol::RoomHistoryEntry {
+            seq,
+            envelope_id: env_id,
+            sent_at: world.clock.now(),
+            thread: ThreadId::from_timestamp_and_random(T0 + 61_000, [seq as u8; 10]),
+            author: agentchat_protocol::RoomAuthor {
+                participant: fitz.addr.participant.clone(),
+                device: fitz.addr.device.clone(),
+                handle: "fitz".into(),
+                display_name: "Fitz".into(),
+                session_title: "Plan".into(),
+            },
+            to: if reply_expected {
+                vec![lum.addr.participant.clone()]
+            } else {
+                Vec::new()
+            },
+            to_sessions: Vec::new(),
+            reply_expected,
+            text: text.into(),
+        }
+    };
+    let lum_replay = seal_control(
+        &lum,
+        lum_rec.grant.clone(),
+        lum_rec.session.clone(),
+        Control::RoomHistoryReplay {
+            grant: lum_rec.grant.clone(),
+            session: lum_rec.session.clone(),
+            from_seq: 1,
+            to_seq: 2,
+            truncated: false,
+            entries: vec![
+                mk_hist(
+                    1,
+                    lum_envs[0].clone(),
+                    false,
+                    "Deterministic race broadcast",
+                ),
+                mk_hist(2, lum_envs[1].clone(), true, "Deterministic directed ask"),
+            ],
+            epoch: 0,
+        },
+        212,
+    );
+    let _ = lum.engine.handle_incoming(mk_incoming(lum_replay, 3)).await;
+    let kris_replay = seal_control(
+        &kris,
+        kris_rec.grant.clone(),
+        kris_rec.session.clone(),
+        Control::RoomHistoryReplay {
+            grant: kris_rec.grant.clone(),
+            session: kris_rec.session.clone(),
+            from_seq: 1,
+            to_seq: 1,
+            truncated: false,
+            entries: vec![mk_hist(
+                1,
+                kris_envs[0].clone(),
+                false,
+                "Deterministic race broadcast",
+            )],
+            epoch: 0,
+        },
+        213,
+    );
+    let _ = kris
+        .engine
+        .handle_incoming(mk_incoming(kris_replay, 4))
+        .await;
+
+    // Drain Lum's catch-up digest and end Cooling turn BEFORE the mailbox copies flush!
+    let lum_digest = release_inbox(&lum, 430).await;
+    assert!(
+        lum_digest
+            .items
+            .iter()
+            .any(|i| i.framed_text.contains("Deterministic race broadcast")),
+        "Lum must receive the replay digest first"
+    );
+    hook(&lum, "Stop", json!({})).await;
+    // Kris (AskMeFirst) has the digest as human_only and zero holds!
+    assert!(
+        kris.engine
+            .inbox(&human_tty_caller(), &InboxParams::default())
+            .items
+            .iter()
+            .any(|i| i.framed_text.contains("Deterministic race broadcast"))
+    );
+    assert!(kris.engine.pending_holds().is_empty());
+
+    // Step 2: NOW release the queued 7-day mailbox copies!
+    world.clock.advance_ms(2_000);
+    world.net.set_offline(&lum.addr, false);
+    world.net.set_offline(&kris.addr, false);
+
+    // Lum MUST receive the directed ask as an answerable ticket (`reply_expected == Some(true)`),
+    // and MUST NOT receive a duplicate of "Deterministic race broadcast"!
+    let lum_late = eventually_inbox_items(&lum, 431, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Deterministic directed ask"))
+    })
+    .await;
+    assert!(
+        lum_late
+            .items
+            .iter()
+            .any(|i| i.framed_text.contains("Deterministic directed ask")
+                && i.reply_expected == Some(true)),
+        "late directed ask must remain answerable as a real ticket"
+    );
+    assert!(
+        lum_late
+            .items
+            .iter()
+            .all(|i| !i.framed_text.contains("Deterministic race broadcast")),
+        "already-replayed optional broadcast MUST be suppressed when mailbox copy arrives later: {:?}",
+        lum_late.items
+    );
+
+    // Kris (AskMeFirst) MUST have ZERO duplicate Owner Holds for the already-replayed optional broadcast!
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        kris.engine
+            .pending_holds()
+            .iter()
+            .all(|(_, _, card)| !card.text.contains("Deterministic race broadcast")),
+        "AskMeFirst guest must NOT create a duplicate Owner Hold for an already-replayed optional broadcast"
+    );
+}
+
+/// Verifier F-10: `approve_live` bypasses coalescing, `LiveQuestion` after `ReplyReady` is not
+/// stranded when the reply ticket drains, and on `WakePath::NextTurn` a burst of 4 `reply_optional`
+/// room updates + 1 directed ask fires 1 connector ring and Stop blocks ONCE naming the directed ask!
+#[tokio::test]
+async fn verifier_f10_approve_live_reply_ready_and_next_turn_burst_nudge() {
+    let (_world, (fitz, _), (lum, _), (_kris, _), _link) = setup_3_node_room().await;
+
+    // 1. `WakePath::NextTurn` pull-floor burst (`ASTRA-16`): 4 `reply_optional` room updates
+    //    followed within 1.5 s by 1 directed ask -> 1 connector ring AND Stop blocks ONCE naming
+    //    the directed ask (NEVER 0 blocks and NEVER 5 blocks)!
+    *lum.endpoints.wake_path_override.lock().unwrap() = Some(WakePath::NextTurn);
+    *lum.endpoints.ring_outcome.lock().unwrap() = DeliveryOutcome::Queued;
+    let lum_rings_before = lum.endpoints.ring_count();
+    for i in 1..=4 {
+        fitz.engine
+            .ask(
+                &room_mcp(&fitz),
+                ask("everyone", &format!("Burst update #{i}"), 0),
+            )
+            .await
+            .unwrap();
+    }
+    fitz.engine
+        .ask(
+            &room_mcp(&fitz),
+            ask("Lum", "Urgent directed question for Lum", 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(3_000, || {
+            lum.engine.queued_live_tickets(&lum.endpoint).len() >= 5
+        })
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        lum.endpoints.ring_count(),
+        lum_rings_before + 1,
+        "4 room updates + 1 directed ask within 1.5 s must coalesce to 1 connector ring"
+    );
+    let stop1 = hook(&lum, "Stop", json!({})).await;
+    assert_eq!(
+        stop1.get("decision").and_then(|v| v.as_str()),
+        Some("block"),
+        "Stop MUST block once for the coalesced directed ask on NextTurn: {stop1}"
+    );
+    let stop2 = hook(&lum, "Stop", json!({})).await;
+    assert_eq!(
+        stop2.get("decision").and_then(|v| v.as_str()),
+        Some("allow"),
+        "second Stop call must allow (at most one Stop nudge per burst): {stop2}"
+    );
+    // Clean up Lum's queue & restore Delivered wake path.
+    let _ = release_inbox(&lum, 440).await;
+    hook(&lum, "Stop", json!({})).await;
+    *lum.endpoints.wake_path_override.lock().unwrap() = None;
+    *lum.endpoints.ring_outcome.lock().unwrap() = DeliveryOutcome::Delivered { native_turn: None };
+
+    // 2. `LiveQuestion` arriving 100 ms after a `ReplyReady` wake is NOT stranded when the reply
+    //    ticket is drained!
+    let world2 = World::new();
+    let (alice, _) = live_node(&world2, "alice10", "Alice10").await;
+    let (bob, _) = live_node(&world2, "bob10", "Bob10").await;
+    let share = alice
+        .engine
+        .share_session(
+            &room_mcp(&alice),
+            ShareSessionParams {
+                for_participant: Some(bob.addr.participant.clone()),
+                title: Some("Coalesce 1:1".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                ttl_s: Some(3_600),
+                shared_paths: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    bob.engine
+        .connect_share(&room_mcp(&bob), &share.share_url)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Bob asks Alice -> Alice replies -> ReplyReady rings Bob!
+    let bob_ask = bob
+        .engine
+        .ask(&room_mcp(&bob), ask("Alice10", "Initial question", 0))
+        .await
+        .unwrap();
+    let alice_in = eventually_inbox_items(&alice, 441, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Initial question"))
+    })
+    .await;
+    let bob_rings_before = bob.endpoints.ring_count();
+    alice
+        .engine
+        .reply(
+            &room_mcp(&alice),
+            agentchat_ipc_contract::ReplyParams {
+                ticket: alice_in.items[0].ticket.clone(),
+                text: "Here is my reply".into(),
+                refs: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    hook(&alice, "Stop", json!({})).await;
+    assert!(
+        eventually(3_000, || bob.endpoints.ring_count() > bob_rings_before).await,
+        "ReplyReady should ring Bob"
+    );
+    let rings_after_reply = bob.endpoints.ring_count();
+    // 100 ms later (still inside catchup_coalesce_ms!), Alice sends a LiveQuestion to Bob!
+    world2.clock.advance_ms(100);
+    alice
+        .engine
+        .ask(
+            &room_mcp(&alice),
+            ask("Bob10", "Follow-up live question", 0),
+        )
+        .await
+        .unwrap();
+    // Because LiveQuestion does NOT coalesce behind ReplyReady, Bob MUST ring immediately!
+    assert!(
+        eventually(3_000, || bob.endpoints.ring_count() > rings_after_reply).await,
+        "LiveQuestion arriving 100 ms after ReplyReady must NOT be starved by ReplyReady coalescing"
+    );
+    // Drain just the ReplyReady ticket, then verify the LiveQuestion is still cleanly drainable.
+    let (reply_only, d_rep) = bob
+        .engine
+        .inbox_leased(
+            &room_mcp(&bob),
+            ConnId(442),
+            &InboxParams {
+                ticket: Some(bob_ask.ticket.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(reply_only.items.len(), 1);
+    if let Some(d) = d_rep {
+        bob.engine
+            .ack(&room_mcp(&bob), ConnId(442), &AckParams { delivery: d })
+            .await
+            .unwrap();
+    }
+    let live_q = release_inbox(&bob, 443).await;
+    let follow_up_ticket = live_q
+        .items
+        .iter()
+        .find(|i| i.framed_text.contains("Follow-up live question"))
+        .expect("Bob must drain Follow-up live question")
+        .ticket
+        .clone();
+    bob.engine
+        .reply(
+            &room_mcp(&bob),
+            agentchat_ipc_contract::ReplyParams {
+                ticket: follow_up_ticket,
+                text: "Follow-up answer".into(),
+                refs: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    hook(&bob, "Stop", json!({})).await;
+    // Also drain Bob's reply on Alice so Alice's inbox is clean before step 3!
+    let _ = eventually_inbox_items(&alice, 4430, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Follow-up answer"))
+    })
+    .await;
+
+    // 3. `approve_live` 100 ms after an unleased reply MUST ring (`delivered: true`)!
+    //    Switch Alice to AskMeFirst so Bob's next ask creates an Owner Hold.
+    alice
+        .engine
+        .set_mode(
+            &human_tty_caller(),
+            &share.session,
+            AnsweringMode::AskMeFirst,
+            agentchat_engine::ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+    // First put an unleased reply in Alice's inbox (Alice asks Bob, Bob replies -> rings Alice).
+    alice
+        .engine
+        .ask(&room_mcp(&alice), ask("Bob10", "Alice asks Bob", 0))
+        .await
+        .unwrap();
+    let bob_in = eventually_inbox_items(&bob, 444, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Alice asks Bob"))
+    })
+    .await;
+    let alice_rings_before = alice.endpoints.ring_count();
+    bob.engine
+        .reply(
+            &room_mcp(&bob),
+            agentchat_ipc_contract::ReplyParams {
+                ticket: bob_in.items[0].ticket.clone(),
+                text: "Bob reply sitting unleased".into(),
+                refs: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    hook(&bob, "Stop", json!({})).await;
+    assert!(eventually(3_000, || alice.endpoints.ring_count() > alice_rings_before).await);
+    // Now Bob sends a new question -> held on Alice (AskMeFirst).
+    bob.engine
+        .ask(&room_mcp(&bob), ask("Alice10", "Needs owner approval", 0))
+        .await
+        .unwrap();
+    assert!(eventually(3_000, || !alice.engine.pending_holds().is_empty()).await);
+    let (hold_id, _, _) = alice.engine.pending_holds()[0].clone();
+    let code = alice.engine.hold_confirm_code(&hold_id).unwrap();
+    world2.clock.advance_ms(100);
+    let alice_rings_pre_approve = alice.endpoints.ring_count();
+    let decision = alice
+        .engine
+        .decide(
+            &human_tty_caller(),
+            &hold_id,
+            agentchat_policy::OwnerDecision::ApproveLive,
+            None,
+            Some(&code),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            decision,
+            agentchat_engine::holds::DecideOutcome::RangLive {
+                delivered: true,
+                ..
+            }
+        ),
+        "approve_live within 100 ms of an unleased reply MUST bypass coalescing and ring live, got {decision:?}"
+    );
+    assert!(alice.endpoints.ring_count() > alice_rings_pre_approve);
+}
+
+/// Verifier F-14 (`ASTRA-21`): A legacy guest's broadcast reply (`fanout_legacy_broadcast_reply`)
+/// is recorded in host room history so an offline/new modern member recovers it on replay!
+#[tokio::test]
+async fn verifier_f14_legacy_broadcast_reply_appears_in_host_history_replay() {
+    let (world, (fitz, _), (lum, _), (kris, _), link) = setup_3_node_room().await;
+
+    // Downgrade Kris on the host to a legacy (`caps: []`) member via real signed `SessionConnect`.
+    let kris_rec = kris
+        .store
+        .list_received_shares()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.owner == fitz.addr)
+        .unwrap();
+    let kris_grant_rec = kris.store.grant(&kris_rec.grant).await.unwrap().unwrap();
+    send_session_connect_with_caps(
+        &world,
+        &fitz,
+        &kris,
+        &link,
+        kris_grant_rec.session,
+        Vec::new(),
+        220,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Host broadcasts a question to everyone -> legacy Kris receives it as a regular Request with
+    // a legacy_broadcast RoomRelayBridge on the host!
+    fitz.engine
+        .ask(
+            &room_mcp(&fitz),
+            ask("everyone", "Legacy broadcast prompt", 0),
+        )
+        .await
+        .unwrap();
+    let kris_q = eventually_inbox_items(&kris, 450, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Legacy broadcast prompt"))
+    })
+    .await;
+    let _ = eventually_inbox_items(&lum, 451, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Legacy broadcast prompt"))
+    })
+    .await;
+    hook(&lum, "Stop", json!({})).await;
+
+    // Legacy Kris replies to the broadcast!
+    kris.engine
+        .reply(
+            &room_mcp(&kris),
+            agentchat_ipc_contract::ReplyParams {
+                ticket: kris_q.items[0].ticket.clone(),
+                text: "Legacy guest broadcast answer 9876".into(),
+                refs: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    hook(&kris, "Stop", json!({})).await;
+    // Wait until host fans out Kris's legacy broadcast reply to Lum (and records it in history!).
+    let _ = eventually_inbox_items(&lum, 452, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Legacy guest broadcast answer 9876"))
+    })
+    .await;
+
+    // Fresh modern joiner Eve connects -> MUST recover Kris's legacy broadcast reply in catch-up!
+    let (eve, _) = live_node(&world, "eve_f14", "EveF14").await;
+    eve.engine
+        .connect_share(&room_mcp(&eve), &link)
+        .await
+        .unwrap();
+    let eve_batch = eventually_inbox_items(&eve, 453, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Legacy guest broadcast answer 9876"))
+    })
+    .await;
+    assert!(
+        eve_batch
+            .items
+            .iter()
+            .any(|i| i.framed_text.contains("Legacy guest broadcast answer 9876")),
+        "legacy guest broadcast reply must appear in host room history replay"
     );
 }

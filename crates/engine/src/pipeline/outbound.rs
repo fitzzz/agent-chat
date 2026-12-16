@@ -338,11 +338,9 @@ impl Engine {
                                     meta.live_unreceipted_attempts.saturating_add(1);
                                 let should_downgrade = meta.live_unreceipted_attempts >= 2;
                                 let grant_to_downgrade = if should_downgrade {
-                                    serde_json::from_slice::<EnvelopeHeader>(
-                                        sealed.hdr.as_bytes(),
-                                    )
-                                    .ok()
-                                    .map(|h| h.grant)
+                                    serde_json::from_slice::<EnvelopeHeader>(sealed.hdr.as_bytes())
+                                        .ok()
+                                        .map(|h| h.grant)
                                 } else {
                                     None
                                 };
@@ -499,18 +497,17 @@ impl Engine {
                     let st = self.state();
                     let meta = st.outbox_meta.get(&rec.envelope_id);
                     let non_control = meta.is_none_or(|m| !m.is_control);
-                    let not_room_member = meta
-                        .and_then(|m| m.room_session.as_ref())
-                        .is_some_and(|sid| {
-                            st.host_rooms.get(sid).is_none_or(|hr| {
-                                !hr.active
-                                    || (!hr.members.contains_key(&hdr.grant)
-                                        && !hr
-                                            .members
-                                            .values()
-                                            .any(|m| m.outbound_grant.as_ref() == Some(&hdr.grant)))
-                            })
-                        });
+                    let not_room_member =
+                        meta.and_then(|m| m.room_session.as_ref())
+                            .is_some_and(|sid| {
+                                st.host_rooms.get(sid).is_none_or(|hr| {
+                                    !hr.active
+                                        || (!hr.members.contains_key(&hdr.grant)
+                                            && !hr.members.values().any(|m| {
+                                                m.outbound_grant.as_ref() == Some(&hdr.grant)
+                                            }))
+                                })
+                            });
                     (non_control, not_room_member)
                 };
                 if (grant_revoked || removed_from_room) && is_non_control_data {

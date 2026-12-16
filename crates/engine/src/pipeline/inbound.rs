@@ -331,7 +331,35 @@ impl Engine {
         }
         self.send_receipt(&header.from, &header.grant, &body, &header.id)
             .await;
-        self.handle_policy(opened, body, evidence).await
+        let is_loopback = matches!(evidence, OriginEvidence::LocalLoopback { .. });
+        let outcome = self.handle_policy(opened, body, evidence).await;
+        // `F-05` rollback re-upgrade self-heal: if a `CAP_TTL_7D_V1`-capable host/owner sent us a
+        // 72 h envelope while the server supports 7 d, the host likely downgraded our caps while we
+        // were rolled back to `v0.132`. Re-announce our `local_wire_caps()` once per boot so the
+        // host immediately restores 7 d TTL and room history replay!
+        if outcome == InboundOutcome::Processed
+            && !is_loopback
+            && header.ttl_s <= agentchat_policy::LEGACY_MAX_TTL_S
+        {
+            let should_refresh = {
+                let mut st = self.state();
+                let server_7d = st.server_mailbox_ttl_s.is_some_and(|t| t >= 604_800);
+                let peer_7d = st
+                    .peer_grant_caps
+                    .get(&header.grant)
+                    .is_some_and(|c| c.contains(agentchat_protocol::CAP_TTL_7D_V1));
+                if server_7d && peer_7d && !st.boot_announced_wire_caps.contains(&header.grant) {
+                    st.boot_announced_wire_caps.insert(header.grant.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_refresh {
+                self.reannounce_room_caps_for_grant(&header.grant).await;
+            }
+        }
+        outcome
     }
 
     async fn record_pending_inbox(
@@ -946,8 +974,7 @@ impl Engine {
             } if sender_pinned => {
                 match self
                     .handle_room_history_replay(
-                        opened, body, &grant, &session, from_seq, to_seq, truncated, entries,
-                        epoch,
+                        opened, body, &grant, &session, from_seq, to_seq, truncated, entries, epoch,
                     )
                     .await
                 {
@@ -966,22 +993,33 @@ impl Engine {
                 if grant != header.grant || self.state().revoked_received.contains(&grant) {
                     return InboundOutcome::Dropped("peer caps grant mismatch or revoked");
                 }
-                let authorized = self
-                    .inner
-                    .store
-                    .list_received_shares()
-                    .await
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|r| r.grant == grant && r.owner == header.from)
-                    || self
+                let now = self.now();
+                let mut authorized = false;
+                if let Ok(received) = self.inner.store.list_received_shares().await {
+                    for r in &received {
+                        if r.grant == grant
+                            && r.owner == header.from
+                            && !self.is_received_share_expired(r, now).await
+                        {
+                            authorized = true;
+                            break;
+                        }
+                    }
+                }
+                if !authorized {
+                    authorized = self
                         .inner
                         .store
                         .grant(&grant)
                         .await
                         .ok()
                         .flatten()
-                        .is_some_and(|g| !g.revoked && g.grantee_devices.contains(&header.from));
+                        .is_some_and(|g| {
+                            !g.revoked
+                                && g.expires_at.is_none_or(|exp| exp > now)
+                                && g.grantee_devices.contains(&header.from)
+                        });
+                }
                 if !authorized {
                     InboundOutcome::Dropped("peer caps unauthorized")
                 } else {
@@ -1580,6 +1618,24 @@ impl Engine {
                     } else {
                         InboundOutcome::Retry
                     };
+                }
+                // `F-08`: Suppress duplicate hold if a `RoomHistoryReplay` digest already surfaced
+                // this non-directed guest room post before the 7-day mailbox copy arrived (e.g., in
+                // `AskMeFirst` or `paused` mode), while keeping directed asks (`reply_expected`) held.
+                if let BodyKind::Request(req) = &held.get().body.kind
+                    && let Some(room_tag) = &req.room
+                    && !room_tag.reply_expected
+                    && self
+                        .room_binding_for_inbound(&header, &room_tag.session)
+                        .is_some()
+                    && self.guest_room_already_replayed(&header.grant, &header.id)
+                {
+                    let (_, _, _, _, _, needs_persist) =
+                        self.guest_room_inbound_meta(&header, &held.get().body.thread, room_tag);
+                    if needs_persist {
+                        self.persist_rooms().await;
+                    }
+                    return InboundOutcome::Processed;
                 }
                 let is_verified_room_req = match &held.get().body.kind {
                     BodyKind::Request(r) => r.room.as_ref().is_some_and(|rt| {
@@ -2517,26 +2573,8 @@ impl Engine {
                     agentchat_connector_api::DeliveryOutcome::Delivered { .. }
                 )
             );
-            let wake = self.endpoint_wake_path(Some(ep)).await;
-            if ring_res
-                == crate::engine::RingLedgerOutcome::Outcome(
-                    agentchat_connector_api::DeliveryOutcome::Queued,
-                )
-                && wake == agentchat_ipc_contract::WakePath::NextTurn
-            {
-                {
-                    let mut st = self.state();
-                    if let Some(entry) = st
-                        .inbox
-                        .iter_mut()
-                        .rev()
-                        .find(|e| e.endpoint.as_ref() == Some(ep) && e.item.ticket == task)
-                    {
-                        entry.last_ring_floor = true;
-                    }
-                }
-                self.persist_inbox().await;
-            }
+            self.stamp_next_turn_floor_if_needed(ep, &task, &ring_res)
+                .await;
         }
         let summary = if delivered_live {
             format!("{from_display} replied on {label} (delivered)")

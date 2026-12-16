@@ -380,8 +380,7 @@ impl Engine {
                     .members
                     .values()
                     .filter(|m| {
-                        m.grant != sender_member.grant
-                            && !already_fanned_out.contains_key(&m.grant)
+                        m.grant != sender_member.grant && !already_fanned_out.contains_key(&m.grant)
                     })
                     .cloned()
                     .collect();
@@ -413,8 +412,10 @@ impl Engine {
             DeliveryClass::Optional
         };
 
-        let mut delivered_envelopes: std::collections::BTreeMap<GrantId, agentchat_protocol::EnvelopeId> =
-            already_fanned_out;
+        let mut delivered_envelopes: std::collections::BTreeMap<
+            GrantId,
+            agentchat_protocol::EnvelopeId,
+        > = already_fanned_out;
         if !other_members.is_empty() {
             match self
                 .hub_fanout_members(FanoutSpec {
@@ -1830,28 +1831,17 @@ impl Engine {
                 let wake_title = self.decorate_wake_title(&session.endpoint, &safe_room_title);
                 if let Some(bell) = build_doorbell(&rebound_delivery, spec.from_label, &wake_title)
                 {
-                    let outcome = self
+                    if let Ok(ring_res) = self
                         .ring_with_ledger_detailed(&spec.local_task, &session.endpoint, bell)
-                        .await;
-                    if !reply_optional
-                        && outcome
-                            == Ok(crate::engine::RingLedgerOutcome::Outcome(
-                                agentchat_connector_api::DeliveryOutcome::Queued,
-                            ))
+                        .await
+                        && !reply_optional
                     {
-                        let wake = self.endpoint_wake_path(Some(&session.endpoint)).await;
-                        if wake == agentchat_ipc_contract::WakePath::NextTurn {
-                            {
-                                let mut st = self.state();
-                                if let Some(entry) = st.inbox.iter_mut().rev().find(|e| {
-                                    e.endpoint.as_ref() == Some(&session.endpoint)
-                                        && e.item.ticket == spec.local_task
-                                }) {
-                                    entry.last_ring_floor = true;
-                                }
-                            }
-                            self.persist_inbox().await;
-                        }
+                        self.stamp_next_turn_floor_if_needed(
+                            &session.endpoint,
+                            &spec.local_task,
+                            &ring_res,
+                        )
+                        .await;
                     }
                 } else {
                     let bell = build_daemon_notice_doorbell(

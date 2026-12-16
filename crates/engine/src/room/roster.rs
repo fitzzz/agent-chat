@@ -446,12 +446,14 @@ impl Engine {
         }
         self.persist_inbox().await;
         if self.confined_turn(ep).is_none() {
+            let ep_lock = self.endpoint_ring_lock(ep);
+            let _ep_guard = ep_lock.lock().await;
             let guard_enforced = self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced;
             let ring_now = self.now();
-            let in_flight_guard = {
-                let mut st = self.state();
-                if st.ring_in_flight_endpoints.contains(ep)
-                    || self.should_coalesce_wake_ring_inner(
+            let should_ring = {
+                let st = self.state();
+                !st.turns.contains_key(ep)
+                    && !self.should_coalesce_wake_ring_inner(
                         &st,
                         ep,
                         &ticket,
@@ -459,17 +461,8 @@ impl Engine {
                         guard_enforced,
                         ring_now,
                     )
-                {
-                    None
-                } else {
-                    st.ring_in_flight_endpoints.insert(ep.clone());
-                    Some(crate::engine::RingInFlightGuard {
-                        engine: self.clone(),
-                        endpoint: ep.clone(),
-                    })
-                }
             };
-            if let Some(_guard) = in_flight_guard {
+            if should_ring {
                 let topic = self.decorate_wake_title(ep, &safe_title);
                 let bell = build_daemon_notice_doorbell(
                     self.inner.ids.envelope(),
@@ -1326,11 +1319,33 @@ impl Engine {
             }
         };
 
+        let host_caps_upgraded = {
+            let st = self.state();
+            let prev = st.peer_grant_caps.get(grant);
+            let had_ttl = prev.is_some_and(|c| c.contains(agentchat_protocol::CAP_TTL_7D_V1));
+            let had_hist =
+                prev.is_some_and(|c| c.contains(agentchat_protocol::CAP_ROOM_HISTORY_V1));
+            let now_ttl = effective_caps
+                .iter()
+                .any(|c| c == agentchat_protocol::CAP_TTL_7D_V1);
+            let now_hist = effective_caps
+                .iter()
+                .any(|c| c == agentchat_protocol::CAP_ROOM_HISTORY_V1);
+            (!had_ttl && now_ttl) || (!had_hist && now_hist)
+        };
+        let is_existing_room =
+            matches!(apply, RoomStateApply::SameRevResync { .. }) || late_arrival;
+
         match apply {
             RoomStateApply::SameRevResync {
                 last_seen_history_seq,
             } => {
                 self.record_peer_grant_caps(grant, &effective_caps).await;
+                if host_caps_upgraded {
+                    // `F-04` (`ASTRA-01`): Host upgraded after guest -> immediately re-announce
+                    // guest wire caps via `SessionConnect` BEFORE sending `RoomHistoryRequest`.
+                    self.reannounce_room_caps_for_grant(grant).await;
+                }
                 if latest_history_seq > last_seen_history_seq
                     && effective_caps
                         .iter()
@@ -1344,6 +1359,9 @@ impl Engine {
             RoomStateApply::Updated { notice } => {
                 self.record_peer_grant_caps(grant, &effective_caps).await;
                 self.persist_rooms().await;
+                if host_caps_upgraded && is_existing_room {
+                    self.reannounce_room_caps_for_grant(grant).await;
+                }
 
                 if latest_history_seq > 0
                     && effective_caps

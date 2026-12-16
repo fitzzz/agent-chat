@@ -2645,8 +2645,11 @@ impl Engine {
     /// any `awaiting_hook_proof` entry (when not `Enforced`) or entry lacking a `live_deliveries`
     /// record so no single entry can head-of-line block subsequent live asks (`F-06`, `F-16`).
     pub(crate) async fn ring_next_live(&self, endpoint: &EndpointId) {
-        if self.state().turns.contains_key(endpoint) {
-            return;
+        {
+            let st = self.state();
+            if st.turns.contains_key(endpoint) || st.leases.contains_key(endpoint) {
+                return;
+            }
         }
         let guard_enforced = self.guard_status(endpoint) == GuardStatus::Enforced;
         let next = {
@@ -2717,29 +2720,14 @@ impl Engine {
             return;
         };
         let ticket = d.body.task.clone();
-        match self.ring_with_ledger_detailed(&ticket, endpoint, bell).await {
-            Ok(crate::engine::RingLedgerOutcome::Outcome(
-                agentchat_connector_api::DeliveryOutcome::Queued,
-            )) => {
-                let wake = self.endpoint_wake_path(Some(endpoint)).await;
-                if wake == agentchat_ipc_contract::WakePath::NextTurn {
-                    let mut stamped = false;
-                    {
-                        let mut st = self.state();
-                        if let Some(entry) = st.inbox.iter_mut().rev().find(|e| {
-                            e.endpoint.as_ref() == Some(endpoint) && e.item.ticket == ticket
-                        }) && !entry.reply_optional
-                        {
-                            entry.last_ring_floor = true;
-                            stamped = true;
-                        }
-                    }
-                    if stamped {
-                        self.persist_inbox().await;
-                    }
-                }
+        match self
+            .ring_with_ledger_detailed(&ticket, endpoint, bell)
+            .await
+        {
+            Ok(ring_res) => {
+                self.stamp_next_turn_floor_if_needed(endpoint, &ticket, &ring_res)
+                    .await;
             }
-            Ok(_) => {}
             Err(err) => {
                 tracing::warn!(target: "agentchat::live", %err, "live doorbell failed");
             }

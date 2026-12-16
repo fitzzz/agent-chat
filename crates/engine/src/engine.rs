@@ -483,21 +483,6 @@ pub(crate) enum RingLedgerOutcome {
     Coalesced,
 }
 
-/// RAII guard clearing `State::ring_in_flight_endpoints` on drop (`F-10`).
-pub(crate) struct RingInFlightGuard {
-    pub(crate) engine: Engine,
-    pub(crate) endpoint: EndpointId,
-}
-
-impl Drop for RingInFlightGuard {
-    fn drop(&mut self) {
-        self.engine
-            .state()
-            .ring_in_flight_endpoints
-            .remove(&self.endpoint);
-    }
-}
-
 /// Durable metadata for an outbox entry (recipient for receipt ownership checks + receipt flag + optional request task).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxMeta {
@@ -710,6 +695,10 @@ pub struct State {
     pub announced_room_caps: BTreeSet<GrantId>,
     /// Per-grant set of wire capabilities already confirmed delivered via `SessionConnect` (`F-04`).
     pub announced_wire_caps: BTreeMap<GrantId, BTreeSet<String>>,
+    /// Per-boot in-memory set of grants already announced via `SessionConnect` during this daemon run (`F-04`, `F-05`).
+    pub boot_announced_wire_caps: BTreeSet<GrantId>,
+    /// Per-boot in-memory set of active `HostRoom` member grants already probed with `RoomState` (`F-04`).
+    pub boot_probed_host_room_members: BTreeSet<GrantId>,
     /// Active hub two-`TaskId` group relay bridges keyed by `hub_task` (`T_Y`).
     pub room_relays: BTreeMap<TaskId, crate::room::RoomRelayBridge>,
     /// Cumulative sequence gaps observed across guest group chats during this boot.
@@ -772,8 +761,9 @@ pub struct State {
     pub history_replay_rate: BTreeMap<GrantId, VecDeque<Timestamp>>,
     /// Per-endpoint timestamp of the last fired wake ring for burst coalescing (`catchup_coalesce_ms`).
     pub last_wake_ring_at: BTreeMap<EndpointId, Timestamp>,
-    /// Endpoints currently executing an in-flight `endpoints.ring(...)` call (`F-10`).
-    pub ring_in_flight_endpoints: BTreeSet<EndpointId>,
+    /// Per-endpoint async locks serializing `endpoints.ring(...)` + coalesce evaluation so concurrent
+    /// rings observe refusals and `DoorbellKind` compatibility accurately (`ASTRA-15`, `F-10`).
+    pub endpoint_ring_locks: BTreeMap<EndpointId, Arc<tokio::sync::Mutex<()>>>,
 }
 
 /// Shared engine internals (all ports are injected; zero concrete adapters, Law L4).
@@ -1855,8 +1845,7 @@ impl Engine {
         st.inbox.iter().any(|e| {
             let compatible = if kind == agentchat_policy::DoorbellKind::LiveQuestion {
                 // Never starve a `LiveQuestion` behind a ticket-scoped `ReplyReady` (`F-10`).
-                e.live_capability.is_some()
-                    || e.item.item_kind == Some(InboxItemKind::DaemonNotice)
+                e.live_capability.is_some() || e.item.item_kind == Some(InboxItemKind::DaemonNotice)
             } else {
                 true
             };
@@ -1900,6 +1889,75 @@ impl Engine {
         }
     }
 
+    /// Returns (creating if needed) the per-endpoint async mutex serializing wake-ring evaluation
+    /// and dispatch (`ASTRA-15`, `F-10`), pruning unreferenced entries if the map grows large.
+    pub(crate) fn endpoint_ring_lock(&self, endpoint: &EndpointId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut st = self.state();
+        if !st.endpoint_ring_locks.contains_key(endpoint) && st.endpoint_ring_locks.len() >= 256 {
+            st.endpoint_ring_locks
+                .retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            st.endpoint_ring_locks
+                .entry(endpoint.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// Stamps `last_ring_floor = true` on `ticket` for `WakePath::NextTurn` endpoints when a
+    /// non-`reply_optional` item was either queued directly OR coalesced behind a `reply_optional`
+    /// wake with no existing unleased non-`reply_optional` floor nudge (`ASTRA-16`, `F-10`).
+    pub(crate) async fn stamp_next_turn_floor_if_needed(
+        &self,
+        endpoint: &EndpointId,
+        ticket: &TaskId,
+        ring_res: &RingLedgerOutcome,
+    ) {
+        let is_queued = matches!(
+            ring_res,
+            RingLedgerOutcome::Outcome(DeliveryOutcome::Queued)
+        );
+        let is_coalesced = matches!(ring_res, RingLedgerOutcome::Coalesced);
+        if !is_queued && !is_coalesced {
+            return;
+        }
+        let wake = self.endpoint_wake_path(Some(endpoint)).await;
+        if wake != agentchat_ipc_contract::WakePath::NextTurn {
+            return;
+        }
+        let stamped = {
+            let mut st = self.state();
+            let already_has_floor_nudge = is_coalesced
+                && st.inbox.iter().any(|e| {
+                    e.endpoint.as_ref() == Some(endpoint)
+                        && e.lease.is_none()
+                        && !e.is_note
+                        && !e.human_only
+                        && !e.reply_optional
+                        && !e.quiet_ride_along
+                        && e.last_ring_floor
+                        && !e.nudged
+                });
+            if already_has_floor_nudge {
+                false
+            } else if let Some(entry) = st
+                .inbox
+                .iter_mut()
+                .rev()
+                .find(|e| e.endpoint.as_ref() == Some(endpoint) && e.item.ticket == *ticket)
+                && !entry.reply_optional
+            {
+                entry.last_ring_floor = true;
+                true
+            } else {
+                false
+            }
+        };
+        if stamped {
+            self.persist_inbox().await;
+        }
+    }
+
     /// Non-transactional host wake with a durable ring ledger (crash boundary 4): writes
     /// `dispatching` BEFORE calling the connector and NEVER retries an uncertain wake.
     /// Returns [`RingLedgerOutcome::Coalesced`] when suppressed by the per-endpoint burst window
@@ -1910,6 +1968,8 @@ impl Engine {
         endpoint: &EndpointId,
         doorbell: Cleared<Doorbell>,
     ) -> Result<RingLedgerOutcome, EngineError> {
+        let ep_lock = self.endpoint_ring_lock(endpoint);
+        let _ep_guard = ep_lock.lock().await;
         let kind = doorbell.get().kind;
         let bypass_coalesce = matches!(
             kind,
@@ -1918,33 +1978,25 @@ impl Engine {
         );
         let guard_enforced = self.guard_status(endpoint) == agentchat_policy::GuardStatus::Enforced;
         let now = self.now();
-        let _in_flight_guard = {
-            let mut st = self.state();
+        {
+            let st = self.state();
             if st.uncertain_ring_tasks.contains(task) {
                 return Ok(RingLedgerOutcome::Outcome(DeliveryOutcome::Uncertain));
             }
-            if !bypass_coalesce && !st.leases.contains_key(endpoint) {
-                if st.ring_in_flight_endpoints.contains(endpoint)
-                    || self.should_coalesce_wake_ring_inner(
-                        &st,
-                        endpoint,
-                        task,
-                        kind,
-                        guard_enforced,
-                        now,
-                    )
-                {
-                    return Ok(RingLedgerOutcome::Coalesced);
-                }
-                st.ring_in_flight_endpoints.insert(endpoint.clone());
-                Some(RingInFlightGuard {
-                    engine: self.clone(),
-                    endpoint: endpoint.clone(),
-                })
-            } else {
-                None
+            if !bypass_coalesce
+                && !st.leases.contains_key(endpoint)
+                && self.should_coalesce_wake_ring_inner(
+                    &st,
+                    endpoint,
+                    task,
+                    kind,
+                    guard_enforced,
+                    now,
+                )
+            {
+                return Ok(RingLedgerOutcome::Coalesced);
             }
-        };
+        }
         let attempt = self
             .inner
             .store
@@ -2004,7 +2056,10 @@ impl Engine {
         endpoint: &EndpointId,
         doorbell: Cleared<Doorbell>,
     ) -> Result<DeliveryOutcome, EngineError> {
-        match self.ring_with_ledger_detailed(task, endpoint, doorbell).await? {
+        match self
+            .ring_with_ledger_detailed(task, endpoint, doorbell)
+            .await?
+        {
             RingLedgerOutcome::Outcome(outcome) => Ok(outcome),
             RingLedgerOutcome::Coalesced => Ok(DeliveryOutcome::Queued),
         }

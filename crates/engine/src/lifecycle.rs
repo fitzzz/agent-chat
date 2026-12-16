@@ -184,7 +184,8 @@ impl Engine {
         self.resume_pending_room_relays().await;
         report.resent_envelopes = self.retry_outbox().await;
         self.refresh_own_identity_cache().await;
-        self.reannounce_room_caps().await;
+        self.reannounce_room_caps(false).await;
+        self.reannounce_host_room_caps(false).await;
         if self.inner.identity.rotated || self.inner.identity.keys_unpublished() {
             self.publish_device_keys().await;
         }
@@ -405,7 +406,8 @@ impl Engine {
                             if !self.state().pending_loopback_ids.is_empty() {
                                 let _ = self.resume_pending_loopback().await;
                             }
-                            self.reannounce_room_caps().await;
+                            self.reannounce_room_caps(true).await;
+                            self.reannounce_host_room_caps(true).await;
                             self.request_room_history_catchup_all().await;
                         }
                     }

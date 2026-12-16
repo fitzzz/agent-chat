@@ -441,6 +441,47 @@ impl Engine {
             )
         };
 
+        // Defense-in-depth DLP pre-scan BEFORE `max_body_bytes` sizing (`F-09` / `CARBON-06`):
+        // ensures entries newly matching `local_secrets` after recording are withheld/redacted
+        // before slicing so `evaluate_outbound` can never expand the payload past `max_body_bytes`.
+        let scanner = self.current_scanner();
+        for entry in &mut entries {
+            if scanner
+                .scan(&entry.author.display_name)
+                .worst_severity()
+                .is_some()
+            {
+                entry.author.display_name = "Member".to_string();
+            }
+            if scanner
+                .scan(&entry.author.handle)
+                .worst_severity()
+                .is_some()
+            {
+                entry.author.handle.clear();
+            }
+            if scanner
+                .scan(&entry.author.session_title)
+                .worst_severity()
+                .is_some()
+            {
+                entry.author.session_title = "Shared session".to_string();
+            }
+            let report = scanner.scan(&entry.text);
+            if let Some(worst) = report.worst_severity() {
+                let unredactable = report.has_unredactable()
+                    || report
+                        .findings
+                        .iter()
+                        .any(|f| f.kind == agentchat_scanner::FindingKind::ForbiddenPath);
+                if unredactable || worst >= agentchat_scanner::Severity::High {
+                    entry.text = ROOM_HISTORY_WITHHELD_TEXT.to_string();
+                } else {
+                    entry.text = scanner.redact(&entry.text, &report).0;
+                }
+            }
+        }
+
         let max_body_bytes = self.limits().max_body_bytes as usize;
         let thread = self.inner.ids.thread();
         let task = self.inner.ids.task();
@@ -734,13 +775,13 @@ impl Engine {
             if !already_enqueued {
                 // Unsolicited replay gating (`F-03`): require an active in-flight request within
                 // the bounded acceptance window.
-                let has_active_request = st
-                    .in_flight_history_requests
-                    .get(grant)
-                    .is_some_and(|&(_, sent_at)| {
-                        now.as_millis().saturating_sub(sent_at.as_millis())
-                            <= HISTORY_REPLAY_ACCEPT_WINDOW_MS
-                    });
+                let has_active_request =
+                    st.in_flight_history_requests
+                        .get(grant)
+                        .is_some_and(|&(_, sent_at)| {
+                            now.as_millis().saturating_sub(sent_at.as_millis())
+                                <= HISTORY_REPLAY_ACCEPT_WINDOW_MS
+                        });
                 if !has_active_request {
                     return Err(EngineError::Forbidden(
                         "unsolicited room history replay".to_string(),
@@ -757,12 +798,7 @@ impl Engine {
 
         if already_enqueued_replay {
             self.advance_guest_room_history_cursor(
-                grant,
-                &entries,
-                &[],
-                from_seq,
-                to_seq,
-                epoch,
+                grant, &entries, &entries, from_seq, to_seq, epoch,
             )
             .await;
             return Ok(());
@@ -785,15 +821,8 @@ impl Engine {
         }
 
         if unseen.is_empty() {
-            self.advance_guest_room_history_cursor(
-                grant,
-                &entries,
-                &[],
-                from_seq,
-                to_seq,
-                epoch,
-            )
-            .await;
+            self.advance_guest_room_history_cursor(grant, &entries, &[], from_seq, to_seq, epoch)
+                .await;
             return Ok(());
         }
         unseen.sort_by_key(|e| e.seq);
@@ -836,8 +865,7 @@ impl Engine {
             if entry.to.is_empty() {
                 digest.push_str(&format!("[{ts_str}] {author_label}: {single_line}\n"));
             } else {
-                let to_label =
-                    resolve_to_label(&entry.to, &entry.to_sessions, &guest_room.members);
+                let to_label = resolve_to_label(&entry.to, &entry.to_sessions, &guest_room.members);
                 digest.push_str(&format!(
                     "[{ts_str}] {author_label} -> {to_label}: {single_line}\n"
                 ));
@@ -1006,8 +1034,7 @@ impl Engine {
                 .map(|(i, _)| i)
                 .collect();
             if unread_digest_indices.len() >= MAX_UNREAD_CATCHUP_DIGESTS_PER_ROOM {
-                let drop_n =
-                    unread_digest_indices.len() + 1 - MAX_UNREAD_CATCHUP_DIGESTS_PER_ROOM;
+                let drop_n = unread_digest_indices.len() + 1 - MAX_UNREAD_CATCHUP_DIGESTS_PER_ROOM;
                 for idx in unread_digest_indices.into_iter().take(drop_n).rev() {
                     let removed = st.inbox.remove(idx);
                     evicted_entries.push((idx, removed));
@@ -1062,15 +1089,8 @@ impl Engine {
         }
 
         // ONLY AFTER `persist_inbox_strict()` succeeds: advance cursor & seen/replayed IDs (`F-07`, `F-08`).
-        self.advance_guest_room_history_cursor(
-            grant,
-            &entries,
-            &unseen,
-            from_seq,
-            to_seq,
-            epoch,
-        )
-        .await;
+        self.advance_guest_room_history_cursor(grant, &entries, &unseen, from_seq, to_seq, epoch)
+            .await;
 
         if live_enforced {
             let incoming_route = PeerRouteKey::Room {

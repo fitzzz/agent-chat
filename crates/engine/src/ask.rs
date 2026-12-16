@@ -1631,9 +1631,12 @@ impl Engine {
                 }
                 let paused = st.paused;
                 for e in &st.inbox {
+                    let live_ok = (e.live_capability.is_none() || e.owner_approved)
+                        || (!paused && guard_enforced);
                     let proof_ok = !e.awaiting_hook_proof || (guard_enforced && !paused);
                     if !e.quiet_ride_along
                         && !e.human_only
+                        && live_ok
                         && proof_ok
                         && e.lease.is_none()
                         && caller.endpoint.is_some()
@@ -1651,9 +1654,13 @@ impl Engine {
                 let mut keep = Vec::with_capacity(st.inbox.len());
                 let inbox_items = std::mem::take(&mut st.inbox);
                 for mut entry in inbox_items {
+                    let live_ok = (entry.live_capability.is_none() || entry.owner_approved)
+                        || (!paused && guard_enforced);
                     let proof_ok = !entry.awaiting_hook_proof || (guard_enforced && !paused);
-                    let note_ok =
-                        !entry.human_only && proof_ok && (params.include_notes || !entry.is_note);
+                    let note_ok = !entry.human_only
+                        && live_ok
+                        && proof_ok
+                        && (params.include_notes || !entry.is_note);
                     let ticket_ok = params
                         .ticket
                         .as_ref()

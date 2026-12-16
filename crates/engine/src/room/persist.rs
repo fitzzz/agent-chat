@@ -51,9 +51,7 @@ const MAX_PEER_CAPS_PER_GRANT: usize = 32;
 const MAX_PEER_CAP_TOKEN_BYTES: usize = 64;
 
 /// Filters and bounds wire capability tokens (`[a-z0-9_.:-]`, `1..=64` bytes, max 32/grant) (`F-12`).
-pub(crate) fn sanitize_wire_caps<'a>(
-    caps: impl IntoIterator<Item = &'a str>,
-) -> BTreeSet<String> {
+pub(crate) fn sanitize_wire_caps<'a>(caps: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for raw in caps {
         if out.len() >= MAX_PEER_CAPS_PER_GRANT {
@@ -62,15 +60,33 @@ pub(crate) fn sanitize_wire_caps<'a>(
         if raw.is_empty() || raw.len() > MAX_PEER_CAP_TOKEN_BYTES {
             continue;
         }
-        if !raw
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b':' | b'-'))
-        {
+        if !raw.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b':' | b'-')
+        }) {
             continue;
         }
         out.insert(raw.to_string());
     }
     out
+}
+
+/// Encrypted `SecretStore` payload for `agentchat/peer-grant-caps` with account/server scope (`NEON-10`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct StoredPeerGrantCaps {
+    /// Required key so `StoredPeerGrantCapsWire::Scoped` never falsely matches a legacy raw `GrantId` map.
+    caps: BTreeMap<GrantId, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_participant: Option<ParticipantId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_url: Option<String>,
+}
+
+/// Backward-compatible reader accepting both scoped [`StoredPeerGrantCaps`] and legacy raw maps.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum StoredPeerGrantCapsWire {
+    Scoped(StoredPeerGrantCaps),
+    Legacy(BTreeMap<GrantId, BTreeSet<String>>),
 }
 
 impl Engine {
@@ -545,21 +561,22 @@ impl Engine {
                 .collect()
         };
         if !cap_grants.is_empty() {
-            let received_active: BTreeSet<GrantId> = match self.inner.store.list_received_shares().await {
-                Ok(list) => {
-                    let mut set = BTreeSet::new();
-                    for rec in list {
-                        if !self.is_received_share_expired(&rec, now).await {
-                            set.insert(rec.grant);
+            let received_active: BTreeSet<GrantId> =
+                match self.inner.store.list_received_shares().await {
+                    Ok(list) => {
+                        let mut set = BTreeSet::new();
+                        for rec in list {
+                            if !self.is_received_share_expired(&rec, now).await {
+                                set.insert(rec.grant);
+                            }
                         }
+                        set
                     }
-                    set
-                }
-                Err(_) => {
-                    // Defer pruning on transient store error.
-                    return;
-                }
-            };
+                    Err(_) => {
+                        // Defer pruning on transient store error.
+                        return;
+                    }
+                };
             let mut stale_cap_grants = Vec::new();
             for g in cap_grants {
                 let in_local_pair = {
@@ -612,94 +629,153 @@ impl Engine {
         }
     }
 
-    /// Startup/reconnect `Control::SessionConnect` re-announcement with `local_wire_caps()` for
-    /// EVERY active non-local paired `ReceivedShareRecord` (including pre-existing `v0.128..v0.132`
-    /// `guest_rooms` and 1:1 shares) whose `announced_wire_caps` does not yet contain all current
-    /// wire capabilities (`T-19`, `F-04`).
-    pub(crate) async fn reannounce_room_caps(&self) {
+    /// Sends one `Control::SessionConnect` advertising `local_wire_caps()` for a single active
+    /// remote guest `ReceivedShareRecord` (never for an owner's reverse route). Returns `true`
+    /// iff `SendOutcome::Sent { delivered_live: true, .. }`.
+    async fn send_session_connect_reannounce(
+        &self,
+        record: &agentchat_ports::ReceivedShareRecord,
+        now: Timestamp,
+    ) -> bool {
         let me = self.me();
+        if record.owner == me {
+            return false;
+        }
+        let is_revoked_or_owner_reverse = {
+            let st = self.state();
+            st.revoked_received.contains(&record.grant)
+                || st.grant_shares.contains_key(&record.grant)
+                || st.owner_shares.contains_key(&record.share)
+                || st
+                    .host_rooms
+                    .values()
+                    .any(|hr| hr.members.contains_key(&record.grant))
+        };
+        if is_revoked_or_owner_reverse || self.is_received_share_expired(record, now).await {
+            return false;
+        }
+        let Ok(Some(local_grant)) = self.inner.store.grant(&record.grant).await else {
+            return false;
+        };
+        if local_grant.revoked {
+            return false;
+        }
+        let Ok(Some(local_session)) = self
+            .inner
+            .store
+            .get_shared_session(&local_grant.session)
+            .await
+        else {
+            return false;
+        };
+        // `T-24` (`AST-046`): Allow dual-role endpoints (hosting a share with
+        // `is_grantee == false` while also holding a matching active `ReceivedShare`).
+        if local_session.stopped {
+            return false;
+        }
+        let Ok(Some(owner_pin)) = self.inner.store.get_pinned_device(&record.owner).await else {
+            return false;
+        };
+        if owner_pin.revoked {
+            return false;
+        }
+        let proof = match self.load_grant_key(&record.grant).await {
+            Some(key) => agentchat_crypto::share_link_proof(
+                &key,
+                agentchat_protocol::ShareRole::Grantee,
+                &self.public_keys(),
+                &owner_pin.keys,
+            )
+            .to_vec(),
+            None => Vec::new(),
+        };
+        let body = EnvelopeBody {
+            thread: self.inner.ids.thread(),
+            task: self.inner.ids.task(),
+            seq: 0,
+            hops: 0,
+            target: Some(record.session.clone()),
+            binding_generation: 0,
+            kind: BodyKind::Control(Control::SessionConnect {
+                share: record.share.clone(),
+                grant: record.grant.clone(),
+                grantee_session: local_session.id.clone(),
+                grantee_device_name: self.display_device_name().await,
+                grantee_session_title: local_session.title.clone(),
+                grantee_runs_in: local_session.runs_in.clone(),
+                proof: agentchat_protocol::B64(proof),
+                caps: crate::room::local_wire_caps(),
+            }),
+        };
+        matches!(
+            self.send_body(&record.owner, &record.grant, body, false)
+                .await,
+            Ok(SendOutcome::Sent {
+                delivered_live: true,
+                ..
+            })
+        )
+    }
+
+    /// Immediately re-announces `local_wire_caps()` for a single active remote guest grant (used
+    /// when a host upgrades from `v0.132` -> `v0.133` after the guest already upgraded, `F-04`).
+    pub(crate) async fn reannounce_room_caps_for_grant(&self, grant: &GrantId) {
+        let now = self.now();
+        let Ok(received) = self.inner.store.list_received_shares().await else {
+            return;
+        };
+        let Some(record) = received.into_iter().find(|r| &r.grant == grant) else {
+            return;
+        };
+        if self.send_session_connect_reannounce(&record, now).await {
+            let target_caps: BTreeSet<String> =
+                crate::room::local_wire_caps().into_iter().collect();
+            {
+                let mut st = self.state();
+                st.announced_room_caps.insert(grant.clone());
+                st.boot_announced_wire_caps.insert(grant.clone());
+                st.announced_wire_caps
+                    .entry(grant.clone())
+                    .or_default()
+                    .extend(target_caps);
+            }
+            self.persist_rooms().await;
+        }
+    }
+
+    /// Startup/reconnect `Control::SessionConnect` re-announcement with `local_wire_caps()` for
+    /// active remote guest `ReceivedShareRecord`s (skipping owner reverse routes!), handling:
+    /// - pre-existing `v0.128..v0.132` upgraded rooms & 1:1 shares (`announced_wire_caps` incomplete);
+    /// - guest-upgraded-first / host-rolled-back-then-re-upgraded (`peer_grant_caps` lacks `ttl_7d_v1`);
+    /// - guest-rolled-back-then-re-upgraded (re-announces once per daemon start, `F-04` / `F-05`).
+    pub(crate) async fn reannounce_room_caps(&self, on_reconnect: bool) {
         let now = self.now();
         let target_caps: BTreeSet<String> = crate::room::local_wire_caps().into_iter().collect();
-        let (revoked, announced_wire) = {
+        let (announced_wire, boot_announced, peer_caps) = {
             let st = self.state();
-            (st.revoked_received.clone(), st.announced_wire_caps.clone())
+            (
+                st.announced_wire_caps.clone(),
+                st.boot_announced_wire_caps.clone(),
+                st.peer_grant_caps.clone(),
+            )
         };
         let Ok(received) = self.inner.store.list_received_shares().await else {
             return;
         };
         let mut newly_announced = Vec::new();
         for record in received {
-            if record.owner == me
-                || revoked.contains(&record.grant)
-                || announced_wire
-                    .get(&record.grant)
-                    .is_some_and(|c| target_caps.is_subset(c))
-                || self.is_received_share_expired(&record, now).await
-            {
+            let announced_ok = announced_wire
+                .get(&record.grant)
+                .is_some_and(|c| target_caps.is_subset(c));
+            let peer_has_ttl_7d = peer_caps
+                .get(&record.grant)
+                .is_some_and(|c| c.contains(agentchat_protocol::CAP_TTL_7D_V1));
+            let boot_sent = boot_announced.contains(&record.grant);
+            let should_send = !announced_ok || (!peer_has_ttl_7d && (on_reconnect || !boot_sent));
+            if !should_send {
                 continue;
             }
-            let Ok(Some(local_grant)) = self.inner.store.grant(&record.grant).await else {
-                continue;
-            };
-            if local_grant.revoked {
-                continue;
-            }
-            let Ok(Some(local_session)) = self
-                .inner
-                .store
-                .get_shared_session(&local_grant.session)
-                .await
-            else {
-                continue;
-            };
-            // `T-24` (`AST-046`): Allow dual-role endpoints (hosting a share with
-            // `is_grantee == false` while also holding a matching active `ReceivedShare`).
-            if local_session.stopped {
-                continue;
-            }
-            let Ok(Some(owner_pin)) = self.inner.store.get_pinned_device(&record.owner).await
-            else {
-                continue;
-            };
-            if owner_pin.revoked {
-                continue;
-            }
-            let proof = match self.load_grant_key(&record.grant).await {
-                Some(key) => agentchat_crypto::share_link_proof(
-                    &key,
-                    agentchat_protocol::ShareRole::Grantee,
-                    &self.public_keys(),
-                    &owner_pin.keys,
-                )
-                .to_vec(),
-                None => Vec::new(),
-            };
-            let body = EnvelopeBody {
-                thread: self.inner.ids.thread(),
-                task: self.inner.ids.task(),
-                seq: 0,
-                hops: 0,
-                target: Some(record.session.clone()),
-                binding_generation: 0,
-                kind: BodyKind::Control(Control::SessionConnect {
-                    share: record.share.clone(),
-                    grant: record.grant.clone(),
-                    grantee_session: local_session.id.clone(),
-                    grantee_device_name: self.display_device_name().await,
-                    grantee_session_title: local_session.title.clone(),
-                    grantee_runs_in: local_session.runs_in.clone(),
-                    proof: agentchat_protocol::B64(proof),
-                    caps: crate::room::local_wire_caps(),
-                }),
-            };
-            if matches!(
-                self.send_body(&record.owner, &record.grant, body, false)
-                    .await,
-                Ok(SendOutcome::Sent {
-                    delivered_live: true,
-                    ..
-                })
-            ) {
+            if self.send_session_connect_reannounce(&record, now).await {
                 newly_announced.push(record.grant);
             }
         }
@@ -708,6 +784,7 @@ impl Engine {
                 let mut st = self.state();
                 for g in newly_announced {
                     st.announced_room_caps.insert(g.clone());
+                    st.boot_announced_wire_caps.insert(g.clone());
                     st.announced_wire_caps
                         .entry(g)
                         .or_default()
@@ -715,6 +792,46 @@ impl Engine {
                 }
             }
             self.persist_rooms().await;
+        }
+    }
+
+    /// Host side: on startup or reconnect, unicasts a legacy-readable `Control::RoomState` (same
+    /// `rev`, carrying `local_wire_caps()`) to active non-legacy room members whose `peer_grant_caps`
+    /// lacks `CAP_ROOM_HISTORY_V1`, so guests that upgraded BEFORE the host immediately negotiate
+    /// 7-day TTL and room history replay with zero roster change (`F-04` / `ASTRA-01`).
+    pub(crate) async fn reannounce_host_room_caps(&self, on_reconnect: bool) {
+        let targets: Vec<(super::HostRoom, super::HostRoomMember)> = {
+            let st = self.state();
+            let mut out = Vec::new();
+            for hr in st.host_rooms.values() {
+                if !hr.active {
+                    continue;
+                }
+                for m in hr.members.values() {
+                    if m.legacy || m.local_pair {
+                        continue;
+                    }
+                    let peer_has_hist = st
+                        .peer_grant_caps
+                        .get(&m.grant)
+                        .is_some_and(|c| c.contains(agentchat_protocol::CAP_ROOM_HISTORY_V1));
+                    if peer_has_hist {
+                        continue;
+                    }
+                    if !on_reconnect && st.boot_probed_host_room_members.contains(&m.grant) {
+                        continue;
+                    }
+                    out.push((hr.clone(), m.clone()));
+                }
+            }
+            out
+        };
+        for (room, member) in targets {
+            let roster = self.host_room_roster_members(&room);
+            self.unicast_room_state(&room, &member, &roster).await;
+            self.state()
+                .boot_probed_host_room_members
+                .insert(member.grant.clone());
         }
     }
 
@@ -885,26 +1002,51 @@ impl Engine {
 
     pub(crate) async fn load_peer_grant_caps(&self) {
         let _guard = self.inner.secrets_lock.lock().await;
-        if let Some(map) = self
-            .get_encrypted_secret::<BTreeMap<GrantId, BTreeSet<String>>>(
+        let Some(wire) = self
+            .get_encrypted_secret::<StoredPeerGrantCapsWire>(
                 PEER_GRANT_CAPS_SECRET_KEY,
                 PEER_GRANT_CAPS_AAD,
             )
             .await
-        {
-            let mut st = self.state();
-            for (g, caps) in map {
-                let sanitized = sanitize_wire_caps(caps.iter().map(String::as_str));
-                if !sanitized.is_empty() {
-                    st.peer_grant_caps.entry(g).or_default().extend(sanitized);
+        else {
+            return;
+        };
+        let map = match wire {
+            StoredPeerGrantCapsWire::Scoped(scoped) => {
+                if !self.room_scope_matches(
+                    scoped.owner_participant.as_ref(),
+                    scoped.server_url.as_deref(),
+                ) {
+                    tracing::warn!(
+                        target: "agentchat::room",
+                        "discarding persisted peer grant caps belonging to a different account or server"
+                    );
+                    return;
                 }
+                scoped.caps
+            }
+            StoredPeerGrantCapsWire::Legacy(legacy) => legacy,
+        };
+        let mut st = self.state();
+        for (g, caps) in map {
+            let sanitized = sanitize_wire_caps(caps.iter().map(String::as_str));
+            if !sanitized.is_empty() {
+                st.peer_grant_caps.entry(g).or_default().extend(sanitized);
             }
         }
     }
 
     pub(crate) async fn persist_peer_grant_caps(&self) {
         let _guard = self.inner.secrets_lock.lock().await;
-        let snap = self.state().peer_grant_caps.clone();
+        let me_participant = self.me().participant;
+        let snap = {
+            let st = self.state();
+            StoredPeerGrantCaps {
+                caps: st.peer_grant_caps.clone(),
+                owner_participant: Some(me_participant),
+                server_url: st.server_url.clone(),
+            }
+        };
         if let Err(err) = self
             .put_encrypted_secret(PEER_GRANT_CAPS_SECRET_KEY, PEER_GRANT_CAPS_AAD, &snap)
             .await
@@ -978,7 +1120,11 @@ impl Engine {
                 }
                 st.room_history.insert(sid.clone(), disk_entries);
             }
-            if let Some(last_seq) = st.room_history.get(&sid).and_then(|q| q.back()).map(|e| e.seq)
+            if let Some(last_seq) = st
+                .room_history
+                .get(&sid)
+                .and_then(|q| q.back())
+                .map(|e| e.seq)
                 && let Some(hr) = st.host_rooms.get_mut(&sid)
             {
                 hr.latest_history_seq = hr.latest_history_seq.max(last_seq);
@@ -1115,6 +1261,8 @@ impl Engine {
             st.guest_rooms.clear();
             st.announced_room_caps.clear();
             st.announced_wire_caps.clear();
+            st.boot_announced_wire_caps.clear();
+            st.boot_probed_host_room_members.clear();
             st.room_relays.clear();
             st.room_history.clear();
             st.room_history_member_envelopes.clear();
@@ -1123,6 +1271,7 @@ impl Engine {
             st.history_replay_rate.clear();
             st.peer_grant_caps.clear();
             st.last_wake_ring_at.clear();
+            st.endpoint_ring_locks.clear();
             st.server_mailbox_ttl_s = None;
             st.server_info_generation = st.server_info_generation.wrapping_add(1);
             st.degraded_recovery_keys.remove(ROOM_HISTORY_SECRET_KEY);
@@ -1161,25 +1310,21 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use agentchat_platform_api::{
-        DaemonPlatform, PlatformError, SecretStore, SecretStoreStatus,
-    };
+    use agentchat_platform_api::{DaemonPlatform, PlatformError, SecretStore, SecretStoreStatus};
     use agentchat_policy::GrantSnapshot;
-    use zeroize::Zeroizing;
-    use agentchat_ports::{
-        EndpointId, EndpointSummary, LinkKind, SharedSessionRecord, Store as _,
-    };
+    use agentchat_ports::{EndpointId, EndpointSummary, LinkKind, SharedSessionRecord, Store as _};
     use agentchat_protocol::{
         AnsweringMode, BodyKind, CAP_ROOM_HISTORY_V1, CAP_TTL_7D_V1, CipherSuite, Control,
         DeviceAddr, DeviceId, EnvelopeBody, EnvelopeHeader, EnvelopeId, GrantId, Intent,
-        PROTOCOL_VERSION, ParticipantId, RoomAuthor, RoomHistoryEntry, RoomMember,
-        SharedSessionId, TaskId, ThreadId, Timestamp,
+        PROTOCOL_VERSION, ParticipantId, RoomAuthor, RoomHistoryEntry, RoomMember, SharedSessionId,
+        TaskId, ThreadId, Timestamp,
     };
     use agentchat_testkit::{
         FakeClock, FakeDirectory, FakeEndpoints, FakeSecretStore, InMemoryStore, SeededEntropy,
         SimNet, fake_daemon_platform,
     };
     use futures_util::future::BoxFuture;
+    use zeroize::Zeroizing;
 
     use super::*;
     use crate::identity::LocalIdentity;
@@ -1524,7 +1669,11 @@ mod tests {
         let stored_caps = eng.state().peer_grant_caps.get(&g).cloned().unwrap();
         assert!(stored_caps.contains(CAP_TTL_7D_V1));
         assert!(stored_caps.len() <= MAX_PEER_CAPS_PER_GRANT);
-        assert!(stored_caps.iter().all(|c| c.len() <= MAX_PEER_CAP_TOKEN_BYTES));
+        assert!(
+            stored_caps
+                .iter()
+                .all(|c| c.len() <= MAX_PEER_CAP_TOKEN_BYTES)
+        );
 
         // 2. cleanup_closed_grant with `Some(peer)` (remote GrantRevoked) removes and persists!
         let peer = DeviceAddr {
@@ -1651,7 +1800,11 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(eng.state().room_history_member_envelopes.contains_key(&live_sid));
+        assert!(
+            eng.state()
+                .room_history_member_envelopes
+                .contains_key(&live_sid)
+        );
         let _ = eng.host_room_remove_member(&m_grant).await;
         assert!(
             !eng.state()
@@ -1752,7 +1905,8 @@ mod tests {
         let secrets = Arc::new(FaultySecretStore::default());
         let clock = Arc::new(FakeClock::new(300_000));
         let store = Arc::new(InMemoryStore::new());
-        let (guest, ep) = make_engine_with_secrets(secrets.clone(), clock.clone(), store.clone(), 44);
+        let (guest, ep) =
+            make_engine_with_secrets(secrets.clone(), clock.clone(), store.clone(), 44);
         let (host, _) = make_engine_with_secrets(
             Arc::new(FaultySecretStore::default()),
             clock.clone(),
@@ -1922,13 +2076,28 @@ mod tests {
         // Rollback invariant: zero dirty inbox/tickets/live_deliveries, unchanged cursor & seen IDs!
         {
             let st = guest.state();
-            assert!(st.inbox.is_empty(), "inbox must be rolled back on persist failure");
+            assert!(
+                st.inbox.is_empty(),
+                "inbox must be rolled back on persist failure"
+            );
             assert!(st.tickets.is_empty(), "tickets must be rolled back");
-            assert!(st.live_deliveries.is_empty(), "live_deliveries must be rolled back");
+            assert!(
+                st.live_deliveries.is_empty(),
+                "live_deliveries must be rolled back"
+            );
             let gr = st.guest_rooms.get(&grant).unwrap();
-            assert_eq!(gr.last_seen_history_seq, 0, "cursor must not advance on failure");
-            assert!(!gr.seen_envelope_ids.contains(&entry_env), "seen IDs must not advance");
-            assert!(st.in_flight_history_requests.contains_key(&grant), "in-flight request must remain for retry");
+            assert_eq!(
+                gr.last_seen_history_seq, 0,
+                "cursor must not advance on failure"
+            );
+            assert!(
+                !gr.seen_envelope_ids.contains(&entry_env),
+                "seen IDs must not advance"
+            );
+            assert!(
+                st.in_flight_history_requests.contains_key(&grant),
+                "in-flight request must remain for retry"
+            );
         }
 
         // Retry now succeeds, persists digest once, and advances cursor!
@@ -1948,7 +2117,12 @@ mod tests {
             .unwrap();
         assert_eq!(guest.state().inbox.len(), 1);
         assert_eq!(
-            guest.state().guest_rooms.get(&grant).unwrap().last_seen_history_seq,
+            guest
+                .state()
+                .guest_rooms
+                .get(&grant)
+                .unwrap()
+                .last_seen_history_seq,
             1
         );
 
@@ -1986,7 +2160,10 @@ mod tests {
         impl agentchat_ports::Directory for GateDirectory {
             fn server_info<'a, 'b>(
                 &'a self,
-            ) -> BoxFuture<'b, Result<agentchat_server_contract::ServerInfo, agentchat_ports::DirectoryError>>
+            ) -> BoxFuture<
+                'b,
+                Result<agentchat_server_contract::ServerInfo, agentchat_ports::DirectoryError>,
+            >
             where
                 'a: 'b,
                 Self: 'b,
@@ -2032,7 +2209,13 @@ mod tests {
             fn start_device_login<'a, 'r, 'b>(
                 &'a self,
                 _req: &'r agentchat_server_contract::DeviceLoginStartRequest,
-            ) -> BoxFuture<'b, Result<agentchat_server_contract::DeviceLoginStartResponse, agentchat_ports::DirectoryError>>
+            ) -> BoxFuture<
+                'b,
+                Result<
+                    agentchat_server_contract::DeviceLoginStartResponse,
+                    agentchat_ports::DirectoryError,
+                >,
+            >
             where
                 'a: 'b,
                 'r: 'b,
@@ -2043,7 +2226,13 @@ mod tests {
             fn poll_device_login<'a, 'r, 'b>(
                 &'a self,
                 _req: &'r agentchat_server_contract::DeviceLoginPollRequest,
-            ) -> BoxFuture<'b, Result<agentchat_server_contract::DeviceLoginPollResponse, agentchat_ports::DirectoryError>>
+            ) -> BoxFuture<
+                'b,
+                Result<
+                    agentchat_server_contract::DeviceLoginPollResponse,
+                    agentchat_ports::DirectoryError,
+                >,
+            >
             where
                 'a: 'b,
                 'r: 'b,
@@ -2065,7 +2254,13 @@ mod tests {
             fn find_participants<'a, 'q, 'b>(
                 &'a self,
                 _q: &'q str,
-            ) -> BoxFuture<'b, Result<Vec<agentchat_server_contract::DirectoryParticipant>, agentchat_ports::DirectoryError>>
+            ) -> BoxFuture<
+                'b,
+                Result<
+                    Vec<agentchat_server_contract::DirectoryParticipant>,
+                    agentchat_ports::DirectoryError,
+                >,
+            >
             where
                 'a: 'b,
                 'q: 'b,
@@ -2076,7 +2271,13 @@ mod tests {
             fn devices<'a, 'p, 'b>(
                 &'a self,
                 _p: &'p ParticipantId,
-            ) -> BoxFuture<'b, Result<Vec<agentchat_server_contract::DeviceRecord>, agentchat_ports::DirectoryError>>
+            ) -> BoxFuture<
+                'b,
+                Result<
+                    Vec<agentchat_server_contract::DeviceRecord>,
+                    agentchat_ports::DirectoryError,
+                >,
+            >
             where
                 'a: 'b,
                 'p: 'b,
@@ -2087,7 +2288,10 @@ mod tests {
             fn create_share<'a, 'r, 'b>(
                 &'a self,
                 _req: &'r agentchat_server_contract::CreateShareRequest,
-            ) -> BoxFuture<'b, Result<agentchat_server_contract::ShareRecord, agentchat_ports::DirectoryError>>
+            ) -> BoxFuture<
+                'b,
+                Result<agentchat_server_contract::ShareRecord, agentchat_ports::DirectoryError>,
+            >
             where
                 'a: 'b,
                 'r: 'b,
@@ -2098,7 +2302,10 @@ mod tests {
             fn get_share<'a, 's, 'b>(
                 &'a self,
                 _s: &'s ShareId,
-            ) -> BoxFuture<'b, Result<agentchat_server_contract::ShareRecord, agentchat_ports::DirectoryError>>
+            ) -> BoxFuture<
+                'b,
+                Result<agentchat_server_contract::ShareRecord, agentchat_ports::DirectoryError>,
+            >
             where
                 'a: 'b,
                 's: 'b,
@@ -2109,7 +2316,13 @@ mod tests {
             fn get_share_descriptor<'a, 's, 'b>(
                 &'a self,
                 _s: &'s ShareId,
-            ) -> BoxFuture<'b, Result<agentchat_server_contract::ShareDescriptorResponse, agentchat_ports::DirectoryError>>
+            ) -> BoxFuture<
+                'b,
+                Result<
+                    agentchat_server_contract::ShareDescriptorResponse,
+                    agentchat_ports::DirectoryError,
+                >,
+            >
             where
                 'a: 'b,
                 's: 'b,
@@ -2121,7 +2334,13 @@ mod tests {
                 &'a self,
                 _s: &'s ShareId,
                 _req: &'r agentchat_server_contract::RedeemShareRequest,
-            ) -> BoxFuture<'b, Result<agentchat_server_contract::RedeemShareResponse, agentchat_ports::DirectoryError>>
+            ) -> BoxFuture<
+                'b,
+                Result<
+                    agentchat_server_contract::RedeemShareResponse,
+                    agentchat_ports::DirectoryError,
+                >,
+            >
             where
                 'a: 'b,
                 's: 'b,
@@ -2155,7 +2374,13 @@ mod tests {
             fn fetch_presence<'a, 'p, 'b>(
                 &'a self,
                 _p: &'p ParticipantId,
-            ) -> BoxFuture<'b, Result<Vec<agentchat_server_contract::PeerPresence>, agentchat_ports::DirectoryError>>
+            ) -> BoxFuture<
+                'b,
+                Result<
+                    Vec<agentchat_server_contract::PeerPresence>,
+                    agentchat_ports::DirectoryError,
+                >,
+            >
             where
                 'a: 'b,
                 'p: 'b,
@@ -2165,7 +2390,13 @@ mod tests {
             }
             fn fetch_setting_requests<'a, 'b>(
                 &'a self,
-            ) -> BoxFuture<'b, Result<Vec<agentchat_server_contract::SettingRequestDto>, agentchat_ports::DirectoryError>>
+            ) -> BoxFuture<
+                'b,
+                Result<
+                    Vec<agentchat_server_contract::SettingRequestDto>,
+                    agentchat_ports::DirectoryError,
+                >,
+            >
             where
                 'a: 'b,
                 Self: 'b,
@@ -2197,7 +2428,13 @@ mod tests {
             }
             fn fetch_connector_feed<'a, 'b>(
                 &'a self,
-            ) -> BoxFuture<'b, Result<Option<agentchat_server_contract::SignedConnectorFeedDto>, agentchat_ports::DirectoryError>>
+            ) -> BoxFuture<
+                'b,
+                Result<
+                    Option<agentchat_server_contract::SignedConnectorFeedDto>,
+                    agentchat_ports::DirectoryError,
+                >,
+            >
             where
                 'a: 'b,
                 Self: 'b,
@@ -2215,10 +2452,9 @@ mod tests {
         let clock: Arc<dyn agentchat_ports::Clock> = Arc::new(FakeClock::new(400_000));
         let entropy: Arc<dyn agentchat_ports::Entropy> = Arc::new(SeededEntropy::new(55));
         let ids = IdGen::new(Arc::clone(&clock), Arc::clone(&entropy));
-        let platform = fake_daemon_platform(std::env::temp_dir().join(format!(
-            "agentchat-f13-unit-{}",
-            std::process::id()
-        )));
+        let platform = fake_daemon_platform(
+            std::env::temp_dir().join(format!("agentchat-f13-unit-{}", std::process::id())),
+        );
         let identity = LocalIdentity::load_or_create(platform.secrets.as_ref(), &ids, "Host")
             .await
             .unwrap();
@@ -2270,5 +2506,271 @@ mod tests {
             Some(259_200),
             "stale 7-day discovery completing after set_server must not overwrite server_mailbox_ttl_s"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verifier_peer_grant_caps_scope_isolation_and_legacy_map_compat() {
+        let secrets = Arc::new(FaultySecretStore::default());
+        let clock = Arc::new(FakeClock::new(500_000));
+        let store = Arc::new(InMemoryStore::new());
+        let (eng, _) = make_engine_with_secrets(secrets.clone(), clock.clone(), store.clone(), 66);
+
+        let g_legacy = GrantId::from_timestamp_and_random(500_000, [1; 10]);
+        let g_other = GrantId::from_timestamp_and_random(500_000, [2; 10]);
+
+        // 1. Legacy raw BTreeMap<GrantId, BTreeSet<String>> blob loads cleanly via untagged reader.
+        let mut raw_legacy: BTreeMap<GrantId, BTreeSet<String>> = BTreeMap::new();
+        raw_legacy.insert(
+            g_legacy.clone(),
+            BTreeSet::from([CAP_TTL_7D_V1.to_string()]),
+        );
+        eng.put_encrypted_secret(PEER_GRANT_CAPS_SECRET_KEY, PEER_GRANT_CAPS_AAD, &raw_legacy)
+            .await
+            .unwrap();
+        eng.load_peer_grant_caps().await;
+        assert!(
+            eng.state()
+                .peer_grant_caps
+                .get(&g_legacy)
+                .is_some_and(|c| c.contains(CAP_TTL_7D_V1)),
+            "legacy raw peer-grant-caps map must deserialize cleanly"
+        );
+
+        // 2. Scoped blob from a DIFFERENT account is discarded on load (`NEON-10`).
+        eng.state().peer_grant_caps.clear();
+        let other_owner = ParticipantId::from_timestamp_and_random(500_000, [0xEE; 10]);
+        let foreign_scoped = StoredPeerGrantCaps {
+            caps: BTreeMap::from([(g_other.clone(), BTreeSet::from([CAP_TTL_7D_V1.to_string()]))]),
+            owner_participant: Some(other_owner),
+            server_url: Some("https://chat.test".into()),
+        };
+        eng.put_encrypted_secret(
+            PEER_GRANT_CAPS_SECRET_KEY,
+            PEER_GRANT_CAPS_AAD,
+            &foreign_scoped,
+        )
+        .await
+        .unwrap();
+        eng.load_peer_grant_caps().await;
+        assert!(
+            !eng.state().peer_grant_caps.contains_key(&g_other),
+            "cross-account peer_grant_caps must be discarded on load"
+        );
+
+        // 3. Same-account persisted blob round-trips cleanly.
+        eng.record_peer_grant_caps(&g_legacy, &[CAP_TTL_7D_V1.to_string()])
+            .await;
+        let (eng2, _) = make_engine_with_secrets(secrets, clock, store, 66);
+        eng2.load_peer_grant_caps().await;
+        assert!(
+            eng2.state()
+                .peer_grant_caps
+                .get(&g_legacy)
+                .is_some_and(|c| c.contains(CAP_TTL_7D_V1)),
+            "same-account scoped peer_grant_caps must reload cleanly"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verifier_concurrent_in_flight_ring_refusal_does_not_suppress_second_wake() {
+        use agentchat_connector_api::{
+            ConnectorError, DeliveryOutcome, RingMode, SessionContext, SessionState,
+            VerifiedCompatFeed,
+        };
+        use agentchat_ipc_contract::ShimContext;
+        use agentchat_ports::Endpoints;
+        use futures_util::stream;
+        use std::sync::atomic::AtomicUsize;
+
+        struct BarrierEndpoints {
+            ep: EndpointId,
+            calls: AtomicUsize,
+            first_started: tokio::sync::Notify,
+            release_first: tokio::sync::Notify,
+        }
+
+        impl Endpoints for BarrierEndpoints {
+            fn list<'a, 'b>(&'a self) -> BoxFuture<'b, Vec<EndpointSummary>>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                let ep = self.ep.clone();
+                Box::pin(async move {
+                    vec![EndpointSummary {
+                        id: ep,
+                        title: "Plan".into(),
+                        runs_in: "Claude Code".into(),
+                        connector_id: "claude-code".into(),
+                        wakes_by_itself: true,
+                        cwd: None,
+                        repo_root: None,
+                    }]
+                })
+            }
+
+            fn bind_client<'a, 's, 'b>(
+                &'a self,
+                _peer: Option<agentchat_platform_api::Pid>,
+                _shim: &'s ShimContext,
+            ) -> BoxFuture<'b, Option<EndpointId>>
+            where
+                'a: 'b,
+                's: 'b,
+                Self: 'b,
+            {
+                let ep = self.ep.clone();
+                Box::pin(async move { Some(ep) })
+            }
+
+            fn ring<'a, 'e, 'b>(
+                &'a self,
+                _endpoint: &'e EndpointId,
+                _doorbell: agentchat_policy::Cleared<agentchat_policy::Doorbell>,
+                _mode: RingMode,
+            ) -> BoxFuture<'b, Result<DeliveryOutcome, ConnectorError>>
+            where
+                'a: 'b,
+                'e: 'b,
+                Self: 'b,
+            {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 0 {
+                        self.first_started.notify_one();
+                        self.release_first.notified().await;
+                        Ok(DeliveryOutcome::Refused {
+                            state: SessionState::Busy,
+                        })
+                    } else {
+                        Ok(DeliveryOutcome::Delivered { native_turn: None })
+                    }
+                })
+            }
+
+            fn note<'a, 'e, 'b>(
+                &'a self,
+                _endpoint: &'e EndpointId,
+                _note: agentchat_policy::Cleared<agentchat_policy::QuietNote>,
+            ) -> BoxFuture<'b, Result<DeliveryOutcome, ConnectorError>>
+            where
+                'a: 'b,
+                'e: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(DeliveryOutcome::Delivered { native_turn: None }) })
+            }
+
+            fn context<'a, 'e, 'b>(
+                &'a self,
+                _endpoint: &'e EndpointId,
+                _max_bytes: usize,
+            ) -> BoxFuture<'b, Result<SessionContext, ConnectorError>>
+            where
+                'a: 'b,
+                'e: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Err(ConnectorError::NotImplemented("context")) })
+            }
+
+            fn apply_compat_feed<'a, 'f, 'b>(
+                &'a self,
+                _feed: &'f VerifiedCompatFeed,
+            ) -> BoxFuture<'b, Result<(), ConnectorError>>
+            where
+                'a: 'b,
+                'f: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn changes(&self) -> futures_util::stream::BoxStream<'static, EndpointId> {
+                Box::pin(stream::pending())
+            }
+        }
+
+        let ep = EndpointId("ep-barrier".into());
+        let eps = Arc::new(BarrierEndpoints {
+            ep: ep.clone(),
+            calls: AtomicUsize::new(0),
+            first_started: tokio::sync::Notify::new(),
+            release_first: tokio::sync::Notify::new(),
+        });
+        let clock: Arc<dyn agentchat_ports::Clock> = Arc::new(FakeClock::new(600_000));
+        let entropy: Arc<dyn agentchat_ports::Entropy> = Arc::new(SeededEntropy::new(77));
+        let ids = IdGen::new(Arc::clone(&clock), Arc::clone(&entropy));
+        let platform = fake_daemon_platform(
+            std::env::temp_dir().join(format!("agentchat-barrier-unit-{}", std::process::id())),
+        );
+        let identity = LocalIdentity::load_or_create(platform.secrets.as_ref(), &ids, "Host")
+            .await
+            .unwrap();
+        let net = SimNet::new();
+        let link = Arc::new(net.attach(identity.me(), LinkKind::Relay));
+        let eng = Engine::new(
+            DaemonParts {
+                store: Arc::new(InMemoryStore::new()),
+                link,
+                directory: Arc::new(FakeDirectory::default()),
+                endpoints: eps.clone(),
+                answerers: vec![],
+                platform,
+                clock,
+                entropy,
+            },
+            DaemonConfig::default(),
+            identity,
+        );
+
+        let tk1 = TaskId::from_timestamp_and_random(600_000, [1; 10]);
+        let tk2 = TaskId::from_timestamp_and_random(600_001, [2; 10]);
+        let bell1 = agentchat_policy::build_daemon_notice_doorbell(
+            EnvelopeId::from_timestamp_and_random(600_000, [3; 10]),
+            "Agent Chat",
+            "Plan",
+            tk1.clone(),
+            Timestamp(600_000),
+        );
+        let bell2 = agentchat_policy::build_daemon_notice_doorbell(
+            EnvelopeId::from_timestamp_and_random(600_001, [4; 10]),
+            "Agent Chat",
+            "Plan",
+            tk2.clone(),
+            Timestamp(600_001),
+        );
+
+        let eng1 = eng.clone();
+        let ep1 = ep.clone();
+        let h1 =
+            tokio::spawn(async move { eng1.ring_with_ledger_detailed(&tk1, &ep1, bell1).await });
+        eps.first_started.notified().await;
+
+        // Ring #2 starts WHILE Ring #1 is mid-flight -> waits on per-endpoint lock.
+        let eng2 = eng.clone();
+        let ep2 = ep.clone();
+        let h2 =
+            tokio::spawn(async move { eng2.ring_with_ledger_detailed(&tk2, &ep2, bell2).await });
+        tokio::task::yield_now().await;
+
+        // Release Ring #1 as Refused -> Ring #2 MUST NOT be coalesced and MUST deliver!
+        eps.release_first.notify_one();
+        let r1 = h1.await.unwrap().unwrap();
+        let r2 = h2.await.unwrap().unwrap();
+        assert_eq!(
+            r1,
+            crate::engine::RingLedgerOutcome::Outcome(DeliveryOutcome::Refused {
+                state: SessionState::Busy
+            })
+        );
+        assert_eq!(
+            r2,
+            crate::engine::RingLedgerOutcome::Outcome(DeliveryOutcome::Delivered {
+                native_turn: None
+            }),
+            "concurrent second ring must execute and succeed after first ring returns Refused"
+        );
+        assert_eq!(eps.calls.load(Ordering::SeqCst), 2);
     }
 }
