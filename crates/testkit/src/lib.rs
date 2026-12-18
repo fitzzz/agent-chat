@@ -199,6 +199,17 @@ impl InMemoryStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Returns all recorded audit receipts in append order (test inspection helper).
+    #[must_use]
+    pub fn audit_receipts(&self) -> Vec<Receipt> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .audit
+            .iter()
+            .filter_map(|(_, bytes)| serde_json::from_slice::<Receipt>(bytes).ok())
+            .collect()
+    }
 }
 
 #[async_trait]

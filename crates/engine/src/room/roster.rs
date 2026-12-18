@@ -410,6 +410,8 @@ impl Engine {
             room_session: room_session.clone(),
             room_host,
             source_envelope_id: None,
+            explicit_read_only_clamp: false,
+            requeue_count: 0,
         };
         {
             let mut st = self.state();

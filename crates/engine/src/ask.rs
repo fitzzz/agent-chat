@@ -1341,7 +1341,29 @@ impl Engine {
         caller: &Caller,
         params: ReplyParams,
     ) -> Result<ReplyResult, EngineError> {
-        let _reply_claim = self.try_claim_reply(&params.ticket)?;
+        let ticket_id = params.ticket.clone();
+        let reply_claim = self.try_claim_reply(&ticket_id)?;
+        let res = self.reply_inner(caller, params).await;
+        drop(reply_claim);
+        // `AC134-05`: If an unanswered-turn closure arrived while this reply owned
+        // `replying_tickets`, execute it ONLY if the reply failed and the ticket is still open.
+        let deferred = self.state().deferred_unanswered_close.remove(&ticket_id);
+        if let Some(reason) = deferred
+            && (res.is_err()
+                || self
+                    .ticket(&ticket_id)
+                    .is_some_and(|t| t.can_resume_inbound()))
+        {
+            Box::pin(self.close_unanswered_live_turn(&ticket_id, reason)).await;
+        }
+        res
+    }
+
+    async fn reply_inner(
+        &self,
+        caller: &Caller,
+        params: ReplyParams,
+    ) -> Result<ReplyResult, EngineError> {
         let ticket = self
             .ticket(&params.ticket)
             .filter(|t| t.direction == Direction::Inbound)
@@ -1773,6 +1795,10 @@ pub(crate) enum RevalidateOutcome {
     /// `T-04`: Mode downgraded before read on a `reply_optional` group post -> convert to a
     /// `human_only` note and complete the local ticket without auto-answering or holding.
     ConvertToHumanOnly,
+    /// `AC134-16` / `F4`: Guard temporarily unverified (e.g. post-restart before first hook
+    /// heartbeat) on a confinement-capable daemon -> keep entry hidden with `awaiting_hook_proof`
+    /// without opening a modal popup.
+    DeferAwaitingHookProof,
 }
 
 impl Engine {
@@ -1814,18 +1840,35 @@ impl Engine {
             if !grant_ok {
                 return RevalidateOutcome::DropStale;
             }
-            let session_ok = match &ticket.session {
-                Some(sid) => self
-                    .session_record(sid)
-                    .await
-                    .is_ok_and(|s| !s.stopped && s.endpoint == *ep),
-                None => true,
+            let session_rec = match &ticket.session {
+                Some(sid) => match self.session_record(sid).await {
+                    Ok(s) if !s.stopped && s.endpoint == *ep => Some(s),
+                    _ => return RevalidateOutcome::DropStale,
+                },
+                None => None,
             };
-            if !session_ok {
-                return RevalidateOutcome::DropStale;
-            }
+            // `AC134-03` & `AC134-13`: Intersect owner-approved room capability with the latest
+            // session/repo action policy at release time so stricter clamps set before pull apply.
             let cap = if self.guard_status(ep) == agentchat_policy::GuardStatus::Enforced {
-                entry.live_capability
+                match (entry.live_capability, session_rec.as_ref()) {
+                    (Some(orig_cap), Some(session)) => {
+                        let current_cap = self.live_ask_capability(session);
+                        let effective = if entry.room_session.is_some()
+                            && orig_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
+                            && !entry.explicit_read_only_clamp
+                        {
+                            current_cap
+                        } else if orig_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
+                            || current_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
+                        {
+                            agentchat_policy::confine::ConfineCapability::ReadOnly
+                        } else {
+                            agentchat_policy::confine::ConfineCapability::WorkspaceActions
+                        };
+                        Some(effective)
+                    }
+                    (cap, _) => cap,
+                }
             } else {
                 None
             };
@@ -1865,6 +1908,11 @@ impl Engine {
             }
             return RevalidateOutcome::Hold(agentchat_policy::HoldReason::Paused);
         }
+        let has_risk_chips = self
+            .state()
+            .live_deliveries
+            .get(&entry.item.ticket)
+            .is_some_and(|d| !d.get().risk_chips.is_empty());
         let repo = self.repo_policy_fail_closed(&session);
         let mut effective_mode = grant.mode.min(session.mode);
         if let Some(ref p) = repo {
@@ -1882,7 +1930,17 @@ impl Engine {
                 agentchat_protocol::AnsweringMode::AskMeFirst => {
                     RevalidateOutcome::Hold(agentchat_policy::HoldReason::AskMeFirstMode)
                 }
-                other => RevalidateOutcome::RerouteAutoAnswer(other),
+                other => {
+                    // `AC134-02` & `AC134-04`: Never dispatch flagged or RequestAction entries
+                    // directly to an automatic helper when mode lowered before pull.
+                    if ticket.intent == agentchat_protocol::Intent::RequestAction {
+                        RevalidateOutcome::Hold(agentchat_policy::HoldReason::IntentRequiresOwner)
+                    } else if has_risk_chips {
+                        RevalidateOutcome::Hold(agentchat_policy::HoldReason::SensitiveContent)
+                    } else {
+                        RevalidateOutcome::RerouteAutoAnswer(other)
+                    }
+                }
             };
         }
         let guard = self.guard_status(ep);
@@ -1890,18 +1948,35 @@ impl Engine {
             if entry.reply_optional || ticket.room.reply_optional {
                 return RevalidateOutcome::ConvertToHumanOnly;
             }
+            if self.inner.cfg.write_private_file.is_some() {
+                return RevalidateOutcome::DeferAwaitingHookProof;
+            }
             return RevalidateOutcome::Hold(
                 agentchat_policy::HoldReason::LiveConfinementUnavailable,
             );
         }
         let current_cap = self.live_ask_capability(&session);
-        let effective_cap = if orig_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
+        // `AC134-13`: Legacy v0.133 room entries defaulted to `ReadOnly` without an explicit clamp;
+        // recompute their capability from the current session/repo policy on v0.134.
+        let effective_cap = if entry.room_session.is_some()
+            && orig_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
+            && !entry.explicit_read_only_clamp
+        {
+            current_cap
+        } else if orig_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
             || current_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
         {
             agentchat_policy::confine::ConfineCapability::ReadOnly
         } else {
             agentchat_policy::confine::ConfineCapability::WorkspaceActions
         };
+        // `AC134-02`: Reapply G12 tripwire gate when an unclamped session was clamped before pull.
+        if current_cap == agentchat_policy::confine::ConfineCapability::ReadOnly && has_risk_chips {
+            if entry.reply_optional || ticket.room.reply_optional {
+                return RevalidateOutcome::ConvertToHumanOnly;
+            }
+            return RevalidateOutcome::Hold(agentchat_policy::HoldReason::SensitiveContent);
+        }
         if ticket.intent == agentchat_protocol::Intent::RequestAction
             && current_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
         {
@@ -1919,7 +1994,7 @@ impl Engine {
             {
                 return RevalidateOutcome::Hold(agentchat_policy::HoldReason::IntentRequiresOwner);
             }
-            return RevalidateOutcome::Keep(Some(orig_cap));
+            return RevalidateOutcome::Keep(Some(effective_cap));
         }
         RevalidateOutcome::Keep(Some(effective_cap))
     }
@@ -2173,6 +2248,27 @@ impl Engine {
                     inbox_mutated = true;
                     continue;
                 }
+                RevalidateOutcome::DeferAwaitingHookProof => {
+                    {
+                        let mut st = self.state();
+                        if let Some(e) = st.inbox.iter_mut().find(|e| {
+                            e.endpoint.as_ref() == Some(ep)
+                                && e.item.ticket == entry.item.ticket
+                                && e.lease
+                                    .as_ref()
+                                    .is_some_and(|(d, c)| d == delivery && *c == conn)
+                        }) {
+                            e.lease = None;
+                            e.awaiting_hook_proof = true;
+                        }
+                    }
+                    reserved_live_tickets.remove(&entry.item.ticket);
+                    if reserved_live_tickets.is_empty() {
+                        live_guard = None;
+                    }
+                    inbox_mutated = true;
+                    continue;
+                }
                 RevalidateOutcome::Hold(reason) => {
                     let live_delivery = {
                         let mut st = self.state();
@@ -2192,8 +2288,8 @@ impl Engine {
                     inbox_mutated = true;
                     self.persist_live_deliveries().await;
                     if let Some(d) = live_delivery {
-                        self.escalate_or_hold(None, &d, reason, Vec::new(), None)
-                            .await;
+                        let chips = d.get().risk_chips.clone();
+                        self.escalate_or_hold(None, &d, reason, chips, None).await;
                     }
                     continue;
                 }

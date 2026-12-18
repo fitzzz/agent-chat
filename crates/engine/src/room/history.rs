@@ -927,6 +927,7 @@ impl Engine {
                 local_session.id.clone(),
                 catchup_room_tag,
                 sanitized_digest.clone(),
+                risk_chips.clone(),
                 now,
             )
         } else {
@@ -979,6 +980,8 @@ impl Engine {
             room_session: Some(guest_room.host_session.clone()),
             room_host: Some(guest_room.host.clone()),
             source_envelope_id: Some(header.id.clone()),
+            explicit_read_only_clamp: store_as_live && live_cap == ConfineCapability::ReadOnly,
+            requeue_count: 0,
         };
 
         let stored_ticket = if store_as_live {

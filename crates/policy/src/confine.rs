@@ -1775,10 +1775,259 @@ fn is_path_like_pattern(raw: &str) -> bool {
     unified.split('/').any(|comp| comp.trim() == "..")
 }
 
-/// Every path a tool input targets (direct path keys matched case-insensitively, path lists,
-/// absolute/traversal pattern/glob arguments, and `apply_patch` headers).
+fn is_benign_redirect_target(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "-" || trimmed.starts_with('&') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "/dev/null" | "/dev/stdout" | "/dev/stderr" | "nul"
+    ) || lower.starts_with("/dev/fd/")
+}
+
+fn is_absolute_or_expanded_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with('~')
+        || trimmed.starts_with('$')
+        || trimmed.starts_with('%')
+    {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'/' | b'\\'))
+}
+
+fn resolve_shell_path(raw: &str, cwd: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    if is_absolute_or_expanded_path(trimmed) {
+        return trimmed.to_string();
+    }
+    match cwd {
+        Some(base) if !base.is_empty() => {
+            if base == "/" {
+                format!("/{trimmed}")
+            } else {
+                format!("{}/{trimmed}", base.trim_end_matches('/'))
+            }
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+fn shell_write_target_paths_inner(
+    cmd: &str,
+    depth: usize,
+    initial_cwd: Option<&str>,
+    out: &mut Vec<String>,
+) {
+    if depth > 3 {
+        out.push("/".to_string());
+        return;
+    }
+    let (segments, subs) = split_shell_segments_with_subs(cmd);
+    let mut cwd: Option<String> = initial_cwd.map(str::to_string);
+    for sub in &subs {
+        shell_write_target_paths_inner(sub, depth + 1, cwd.as_deref(), out);
+    }
+    for raw_seg in &segments {
+        let seg = &raw_seg.words;
+        let mut idx = 0usize;
+        while idx < seg.len() && is_env_assignment(&seg[idx].unquoted).is_some() {
+            idx += 1;
+        }
+        let (idx, _, split_strings) = strip_wrapper_prefix(seg, idx);
+        for split_inner in &split_strings {
+            shell_write_target_paths_inner(split_inner, depth + 1, cwd.as_deref(), out);
+        }
+        for word in seg {
+            if word.redirect && !is_benign_redirect_target(&word.unquoted) {
+                out.push(resolve_shell_path(&word.unquoted, cwd.as_deref()));
+            }
+        }
+        if idx >= seg.len() {
+            continue;
+        }
+        let cmd_base = word_basename(&seg[idx].unquoted);
+        let args = &seg[idx + 1..];
+
+        if cmd_base == "cd" {
+            let dir = args
+                .iter()
+                .filter(|w| !w.redirect)
+                .map(|w| w.unquoted.as_str())
+                .find(|u| !u.starts_with('-'));
+            cwd = match dir {
+                Some(d) => Some(resolve_shell_path(d, cwd.as_deref())),
+                None => Some("~".to_string()),
+            };
+            continue;
+        }
+
+        for inner in nested_shell_scripts(&cmd_base, args) {
+            shell_write_target_paths_inner(&inner, depth + 1, cwd.as_deref(), out);
+        }
+
+        if !(is_write_verb(&cmd_base, args) || cmd_base == "mkdir") {
+            continue;
+        }
+
+        let non_redirect: Vec<&str> = args
+            .iter()
+            .filter(|w| !w.redirect)
+            .map(|w| w.unquoted.as_str())
+            .collect();
+
+        if cmd_base == "dd" {
+            for arg in &non_redirect {
+                if let Some(target) = arg.strip_prefix("of=")
+                    && !target.is_empty()
+                    && !is_benign_redirect_target(target)
+                {
+                    out.push(resolve_shell_path(target, cwd.as_deref()));
+                }
+            }
+            continue;
+        }
+
+        if matches!(cmd_base.as_str(), "patch" | "apply_patch") {
+            let mut i = 0usize;
+            while i < non_redirect.len() {
+                let a = non_redirect[i];
+                if let Some(d) = a.strip_prefix("--directory=") {
+                    if !d.is_empty() {
+                        out.push(resolve_shell_path(d, cwd.as_deref()));
+                    }
+                } else if matches!(a, "-d" | "--directory" | "-o" | "--output")
+                    && i + 1 < non_redirect.len()
+                {
+                    out.push(resolve_shell_path(non_redirect[i + 1], cwd.as_deref()));
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            if let Some(ref cur) = cwd {
+                out.push(cur.clone());
+            }
+            continue;
+        }
+
+        let mut target_dir: Option<&str> = None;
+        let mut positionals: Vec<&str> = Vec::new();
+        let mut after_double_dash = false;
+        let mut saw_script_flag = false;
+        let mut i = 0usize;
+        while i < non_redirect.len() {
+            let a = non_redirect[i];
+            if !after_double_dash && a == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if !after_double_dash && a.starts_with('-') && a.len() > 1 {
+                if matches!(
+                    cmd_base.as_str(),
+                    "cp" | "mv" | "install" | "ln" | "copy" | "move"
+                ) {
+                    if let Some(dir) = a.strip_prefix("--target-directory=") {
+                        if !dir.is_empty() {
+                            target_dir = Some(dir);
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(a, "-t" | "--target-directory") && i + 1 < non_redirect.len() {
+                        target_dir = Some(non_redirect[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    if matches!(a, "-S" | "--suffix" | "-m" | "-o" | "-g")
+                        && i + 1 < non_redirect.len()
+                    {
+                        i += 2;
+                        continue;
+                    }
+                } else if matches!(cmd_base.as_str(), "sed" | "perl" | "ruby") {
+                    if matches!(a, "-e" | "-f" | "--expression" | "--file") {
+                        saw_script_flag = true;
+                        if i + 1 < non_redirect.len() {
+                            i += 2;
+                            continue;
+                        }
+                    }
+                } else if matches!(
+                    (cmd_base.as_str(), a),
+                    ("truncate", "-s" | "--size" | "-r" | "--reference")
+                        | ("mkdir", "-m" | "--mode")
+                        | ("shred", "-n" | "--iterations" | "-s" | "--size")
+                        | ("touch", "-d" | "--date" | "-t" | "-r" | "--reference")
+                ) && i + 1 < non_redirect.len()
+                {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            positionals.push(a);
+            i += 1;
+        }
+
+        match cmd_base.as_str() {
+            "cp" | "copy" | "copy-item" | "install" | "ln" => {
+                if let Some(dir) = target_dir {
+                    out.push(resolve_shell_path(dir, cwd.as_deref()));
+                } else if let Some(dest) = positionals.last() {
+                    out.push(resolve_shell_path(dest, cwd.as_deref()));
+                }
+            }
+            "mv" | "move" | "move-item" | "rename-item" => {
+                if let Some(dir) = target_dir {
+                    out.push(resolve_shell_path(dir, cwd.as_deref()));
+                }
+                for p in positionals {
+                    out.push(resolve_shell_path(p, cwd.as_deref()));
+                }
+            }
+            "chmod" | "chown" => {
+                for p in positionals.into_iter().skip(1) {
+                    out.push(resolve_shell_path(p, cwd.as_deref()));
+                }
+            }
+            "sed" | "perl" | "ruby" => {
+                let skip = usize::from(!saw_script_flag);
+                for p in positionals.into_iter().skip(skip) {
+                    out.push(resolve_shell_path(p, cwd.as_deref()));
+                }
+            }
+            _ => {
+                for p in positionals {
+                    if p != "-" && !is_benign_redirect_target(p) {
+                        out.push(resolve_shell_path(p, cwd.as_deref()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extracts write/delete/redirect target paths from a shell command string (recursing through
+/// pipes, logical operators, `cd`, command substitutions, and nested shells).
 #[must_use]
-pub fn tool_paths(tool_input: &Value) -> Vec<String> {
+pub fn shell_write_target_paths(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    shell_write_target_paths_inner(cmd, 0, None, &mut out);
+    out
+}
+
+fn structured_tool_paths(tool_input: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let Some(obj) = tool_input.as_object() else {
         return out;
@@ -1816,6 +2065,17 @@ pub fn tool_paths(tool_input: &Value) -> Vec<String> {
                 patch_paths(part, &mut out);
             }
         }
+    }
+    out
+}
+
+/// Every path a tool input targets (direct path keys matched case-insensitively, path lists,
+/// absolute/traversal pattern/glob arguments, `apply_patch` headers, and shell write targets).
+#[must_use]
+pub fn tool_paths(tool_input: &Value) -> Vec<String> {
+    let mut out = structured_tool_paths(tool_input);
+    if let Some(cmd) = tool_command(tool_input) {
+        out.extend(shell_write_target_paths(&cmd));
     }
     out
 }
@@ -2000,18 +2260,24 @@ pub fn evaluate_tool_with_scope(
         };
     }
 
+    let structured_paths = structured_tool_paths(tool_input);
     let paths = tool_paths(tool_input);
     let is_write = WRITE_TOOLS.contains(&tool_name);
     let is_read = is_read_tool(harness, tool_name);
 
     // Immutable self-protection fences (active under every capability).
-    if (is_write || !is_read) && paths.iter().any(|p| is_self_protected_path(p)) {
+    // Check structured file/patch paths first (`SELF_PROTECTED_PATH`), then shell command
+    // self-protection (`SELF_PROTECTED_COMMAND`), then extracted shell write paths.
+    if (is_write || !is_read) && structured_paths.iter().any(|p| is_self_protected_path(p)) {
         return ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH);
     }
     if let Some(cmd) = tool_command(tool_input)
         && is_self_protected_command(&cmd)
     {
         return ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_COMMAND);
+    }
+    if (is_write || !is_read) && paths.iter().any(|p| is_self_protected_path(p)) {
+        return ConfineVerdict::HardDeny(reasons::SELF_PROTECTED_PATH);
     }
 
     if is_read {
@@ -2053,8 +2319,8 @@ pub fn evaluate_tool_with_scope(
             }
         }
         ConfineCapability::ReadOnly => {
-            if is_write && !paths.is_empty() && !path_allowed {
-                // Never offer the owner a write outside the workspace.
+            if !paths.is_empty() && !path_allowed {
+                // Never offer the owner a write or shell mutation outside the workspace.
                 return ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE);
             }
             ConfineVerdict::NeedsOwnerApproval(preview(harness, tool_name, tool_input, &paths))
@@ -3291,5 +3557,65 @@ mod tests {
                 "expected protected: {blocked}"
             );
         }
+    }
+
+    #[test]
+    fn ac134_01_shell_write_targets_hard_deny_outside_workspace() {
+        assert_eq!(shell_write_target_paths("rm -rf /"), vec!["/"]);
+        assert_eq!(
+            shell_write_target_paths("echo hi > /tmp/outside.txt"),
+            vec!["/tmp/outside.txt"]
+        );
+        assert_eq!(
+            shell_write_target_paths("cd /tmp && rm -f target.txt"),
+            vec!["/tmp/target.txt"]
+        );
+        assert_eq!(
+            shell_write_target_paths("cp /usr/share/dict/words src/words.txt"),
+            vec!["src/words.txt"]
+        );
+        assert_eq!(
+            shell_write_target_paths("mv /tmp/a src/b"),
+            vec!["/tmp/a", "src/b"]
+        );
+        assert!(shell_write_target_paths("cargo test 2>/dev/null").is_empty());
+        assert!(shell_write_target_paths("git status").is_empty());
+
+        for cmd in [
+            "rm -rf /",
+            "echo x > /tmp/outside.txt",
+            "cp src/a.rs /tmp/exfil.rs",
+            "cd /tmp && rm -rf secret",
+        ] {
+            assert_eq!(
+                act(HarnessKind::Claude, "Bash", &json!({"command": cmd}), false),
+                ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE),
+                "outside-workspace shell mutation must hard-deny under WorkspaceActions: {cmd}"
+            );
+            assert_eq!(
+                ro(HarnessKind::Claude, "Bash", &json!({"command": cmd}), false),
+                ConfineVerdict::HardDeny(reasons::PATH_OUTSIDE_WORKSPACE),
+                "outside-workspace shell mutation must hard-deny under ReadOnly: {cmd}"
+            );
+        }
+        assert_eq!(
+            act(
+                HarnessKind::Claude,
+                "Bash",
+                &json!({"command": "rm -f src/tmp.txt"}),
+                true
+            ),
+            ConfineVerdict::Allow,
+            "in-workspace shell mutation delegates under WorkspaceActions"
+        );
+        assert_eq!(
+            act(
+                HarnessKind::Claude,
+                "Bash",
+                &json!({"command": "cargo test"}),
+                true
+            ),
+            ConfineVerdict::Allow
+        );
     }
 }

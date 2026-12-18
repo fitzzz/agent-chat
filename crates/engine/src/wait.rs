@@ -861,6 +861,8 @@ mod tests {
                     human_only: false,
                     awaiting_hook_proof: false,
                     source_envelope_id: None,
+                    explicit_read_only_clamp: false,
+                    requeue_count: 0,
                 });
                 eng_p.bump();
             });
@@ -977,6 +979,8 @@ mod tests {
                 human_only: false,
                 awaiting_hook_proof: false,
                 source_envelope_id: None,
+                explicit_read_only_clamp: false,
+                requeue_count: 0,
             };
 
         // Rescued pre-upgrade Inform note (`is_note: false`, `item_kind: Some(Inform)`) MUST map

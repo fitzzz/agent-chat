@@ -963,13 +963,31 @@ async fn reply_optional_cooling_turn_zero_nudge_zero_no_answer_and_legacy_shim_d
         "reply-optional turn must start directly in Cooling"
     );
 
-    // Immutable self-protection fences are STILL ON during Cooling even under WorkspaceActions!
-    // (Ordinary shell commands delegate to harness permissions; fenced config/self-update paths
-    // hard-deny with zero Wait-or-Park popup!)
+    // Immutable self-protection AND out-of-workspace shell mutation fences are STILL ON during
+    // Cooling even under WorkspaceActions (`AC134-01`)!
     let fenced_bash = pre_tool(&kris, "Bash", json!({ "command": "agentchat approve 123" })).await;
     assert_eq!(
         fenced_bash["decision"], "block",
         "immutable fences MUST stay ON during reply-optional Cooling: {fenced_bash:?}"
+    );
+    let outside_rm = pre_tool(&kris, "Bash", json!({ "command": "rm -rf /" })).await;
+    assert_eq!(
+        outside_rm["decision"], "block",
+        "outside-workspace shell mutation MUST hard-deny during Cooling (`AC134-01`): {outside_rm:?}"
+    );
+    let outside_redirect = pre_tool(
+        &kris,
+        "Bash",
+        json!({ "command": "echo test > /tmp/outside-ac134.txt" }),
+    )
+    .await;
+    assert_eq!(
+        outside_redirect["decision"], "block",
+        "outside-workspace shell redirect MUST hard-deny during Cooling: {outside_redirect:?}"
+    );
+    assert!(
+        kris.engine.pending_action_holds().is_empty(),
+        "hard-denied outside shell mutations must create ZERO action holds"
     );
     let normal_bash = pre_tool(&kris, "Bash", json!({ "command": "cargo test" })).await;
     assert_eq!(
@@ -1250,9 +1268,24 @@ async fn guest_leave_host_remove_and_host_close() {
             .is_err(),
         "MCP close_session must be blocked during an active peer turn"
     );
-    // Double-Stop releases an Answering turn cleanly (first Stop nudges, second releases).
+    // Double-Stop releases an Answering turn cleanly (first Stop nudges, second releases),
+    // closing Lum's unanswered turn with `Failed(Unavailable)` BEFORE Lum closes the session
+    // (`AC134-08`: verifies status flows across the hub bridge rather than teardown masking it!).
     hook(&lum, "Stop", json!({})).await;
     hook(&lum, "Stop", json!({})).await;
+    assert!(
+        lum.engine.pending_holds().is_empty(),
+        "double-Stop must not create a NoAnswer popup"
+    );
+    assert!(
+        eventually(3_000, || {
+            kris.engine.ticket(&open_bridge.ticket).is_some_and(|t| {
+                t.state == TaskState::Failed && t.reason == Some(ReasonCode::Unavailable)
+            })
+        })
+        .await,
+        "bridged ticket must reach Failed(Unavailable) from double-Stop before session teardown"
+    );
     lum.engine
         .close_session(
             &room_mcp(&lum),
@@ -1263,23 +1296,6 @@ async fn guest_leave_host_remove_and_host_close() {
         )
         .await
         .unwrap();
-
-    // Double-Stop closes Lum's unanswered turn cleanly (`Failed(Unavailable)`, zero `NoAnswer`
-    // hold), and Kris's open bridged ticket fails fast with `Unavailable`!
-    assert!(
-        lum.engine.pending_holds().is_empty(),
-        "double-Stop must not create a NoAnswer popup"
-    );
-    assert!(
-        eventually(3_000, || {
-            kris.engine.ticket(&open_bridge.ticket).is_some_and(|t| {
-                matches!(t.state, TaskState::Failed | TaskState::Rejected)
-                    && t.reason == Some(ReasonCode::Unavailable)
-            })
-        })
-        .await,
-        "bridged ticket aimed at leaver must fail cleanly with Unavailable"
-    );
 
     // Fitz and Kris BOTH stay connected and receive group-leave DaemonNotice naming @lum (Lum)!
     let fitz_leave = eventually_inbox_items(&fitz, 50, |items| {

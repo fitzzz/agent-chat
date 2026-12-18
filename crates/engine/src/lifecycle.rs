@@ -107,10 +107,14 @@ impl Engine {
         self.load_account_action_policy().await;
         self.load_session_anchors().await;
         self.load_hook_proofs().await;
+        self.load_pending_terminal_closes().await;
+        self.load_pending_hook_proof().await;
         self.load_confined_turns().await;
         // Phase 2: Side-effectful startup pruning & reconciliation after full hydration.
+        self.reconcile_legacy_no_answer_holds().await;
         self.prune_stale_rooms_and_members().await;
         self.reap_dead_sessions().await;
+        self.expire_pending_hook_proof().await;
         let _ = self.inner.store.prune(self.now()).await;
         let server_url = self.state().server_url.clone();
         // Verify stored enrollment/bearer origin matches the active server URL (ES-14).
@@ -182,7 +186,19 @@ impl Engine {
         report.resumed_envelopes += self.resume_pending_loopback().await;
         report.resumed_envelopes += self.resume_pending_answer_jobs().await;
         self.resume_pending_room_relays().await;
+        self.flush_pending_terminal_closes().await;
         report.resent_envelopes = self.retry_outbox().await;
+        // `AC134-10`: Schedule a FIFO wake for surviving enforced endpoints whose expired restored
+        // turns were cleaned up during startup recovery.
+        let ring_eps: Vec<agentchat_ports::EndpointId> =
+            std::mem::take(&mut self.state().startup_ring_endpoints)
+                .into_iter()
+                .collect();
+        for ep in ring_eps {
+            if self.guard_status(&ep) == agentchat_policy::GuardStatus::Enforced {
+                self.ring_next_live(&ep).await;
+            }
+        }
         self.refresh_own_identity_cache().await;
         self.reannounce_room_caps(false).await;
         self.reannounce_host_room_caps(false).await;

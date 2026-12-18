@@ -350,6 +350,13 @@ impl Engine {
                         self.persist_hold_origin(&id, None).await;
                         continue;
                     }
+                    // `AC134-14`: Never resurrect legacy v0.133 `HoldReason::NoAnswer` holds as
+                    // actionable tray popups on upgrade; defer them for durable silent settlement
+                    // after Phase 1 hydration completes.
+                    if held.get().reason == HoldReason::NoAnswer {
+                        self.state().legacy_no_answer_holds.push((id, held));
+                        continue;
+                    }
                     let restored_draft = self.load_hold_draft(&id).await;
                     let restored_origin = self.load_hold_origin(&id).await;
                     let entry = self
@@ -450,6 +457,75 @@ impl Engine {
         }
         self.state().tampered_holds += tampered;
         tampered
+    }
+
+    /// Reconciles persisted legacy v0.133 `HoldReason::NoAnswer` holds after full startup
+    /// hydration without showing any approval popup (`AC134-14`): durably enqueues
+    /// `Failed(Unavailable)` to the sender, marks the task terminal, and removes the hold record.
+    pub(crate) async fn reconcile_legacy_no_answer_holds(&self) {
+        let legacy = std::mem::take(&mut self.state().legacy_no_answer_holds);
+        if legacy.is_empty() {
+            return;
+        }
+        let mut added_close = false;
+        for (id, held) in legacy {
+            let h = held.get();
+            let task_id = h.body.task.clone();
+            let wire_task = self
+                .bridge_receiver_to_asker(&task_id)
+                .unwrap_or_else(|| task_id.clone());
+            let host_directed_room = match &h.body.kind {
+                BodyKind::Request(req) => req.room.as_ref().and_then(|rt| {
+                    let is_host_member = self
+                        .state()
+                        .host_rooms
+                        .get(&rt.session)
+                        .is_some_and(|hr| hr.active && hr.members.contains_key(&h.grant));
+                    (rt.reply_expected && is_host_member).then(|| rt.session.clone())
+                }),
+                _ => None,
+            };
+            let pending = crate::engine::PendingTerminalClose {
+                ticket: task_id.clone(),
+                wire_task,
+                peer: h.from.clone(),
+                grant: h.grant.clone(),
+                thread: h.body.thread.clone(),
+                seq: h.body.seq,
+                target: h.body.target.clone(),
+                state: TaskState::Failed,
+                reason: Some(ReasonCode::Unavailable),
+                host_directed_room,
+            };
+            self.state()
+                .pending_terminal_closes
+                .insert(task_id.clone(), pending);
+            added_close = true;
+            let _ = self
+                .inner
+                .store
+                .task_set(
+                    &task_id,
+                    TaskState::Failed,
+                    Some(ReasonCode::Unavailable),
+                    None,
+                )
+                .await;
+            self.set_ticket_state(&task_id, TaskState::Failed, Some(ReasonCode::Unavailable));
+            let _ = self.inner.store.hold_take(&id).await;
+            self.persist_hold_draft(&id, None).await;
+            self.persist_hold_origin(&id, None).await;
+            self.clear_hold_popup_token(&id);
+            let mut st = self.state();
+            st.live_deliveries.remove(&task_id);
+            st.inbox.retain(|e| e.item.ticket != task_id);
+        }
+        if added_close {
+            self.persist_pending_terminal_closes().await;
+            self.persist_live_deliveries().await;
+            self.persist_inbox().await;
+            self.flush_pending_terminal_closes().await;
+        }
     }
 
     /// `approval.decide` — local human authority only (Law L9).
@@ -1109,6 +1185,9 @@ impl Engine {
                 room_session: room_session_opt,
                 room_host: room_host_opt,
                 source_envelope_id: Some(d.envelope_id.clone()),
+                explicit_read_only_clamp: live_cap_for_room
+                    == Some(agentchat_policy::confine::ConfineCapability::ReadOnly),
+                requeue_count: 0,
             });
             ticket_snap
         };

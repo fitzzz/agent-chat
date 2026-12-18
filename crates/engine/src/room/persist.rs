@@ -240,7 +240,8 @@ impl Engine {
                     bridge.pending_terminal =
                         Some((TaskState::Rejected, Some(ReasonCode::Expired)));
                     pruned = true;
-                } else if let Ok(Some((state, _, _))) = self.inner.store.task_get(&hub_task).await
+                } else if let Ok(Some((state, reason, _))) =
+                    self.inner.store.task_get(&hub_task).await
                     && matches!(
                         state,
                         TaskState::Completed
@@ -249,8 +250,15 @@ impl Engine {
                             | TaskState::Failed
                     )
                 {
+                    if bridge.legacy_broadcast || state == TaskState::Completed {
+                        pruned = true;
+                        continue;
+                    }
+                    // `AC134-08`: Reconstruct pending terminal failure/cancel/rejection from the
+                    // committed hub task row so a crash right after `task_set` never loses the
+                    // status between the two group task IDs.
+                    bridge.pending_terminal = Some((state, reason));
                     pruned = true;
-                    continue;
                 }
             }
             // Never carry peer plaintext forward (`T-07`, `T-26`).

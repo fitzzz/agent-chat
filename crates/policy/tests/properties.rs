@@ -215,7 +215,7 @@ fn random_ctx(rng: &mut Rng, w: &World) -> Ctx {
         None,
     );
     c.identical_repeat_count = [0, 1, 2][rng.below(3)];
-    c.repo_policy = match rng.below(4) {
+    c.repo_policy = match rng.below(5) {
         0 => Some(RepoPolicy {
             disable_auto_answer: true,
             ..RepoPolicy::default()
@@ -226,6 +226,10 @@ fn random_ctx(rng: &mut Rng, w: &World) -> Ctx {
         }),
         2 => Some(RepoPolicy {
             max_mode: Some(AnsweringMode::ReadOnlySideHelper),
+            ..RepoPolicy::default()
+        }),
+        3 => Some(RepoPolicy {
+            max_action_policy: Some(ActionPolicy::AskBeforeActions),
             ..RepoPolicy::default()
         }),
         _ => None,
@@ -243,6 +247,11 @@ fn random_ctx(rng: &mut Rng, w: &World) -> Ctx {
         ][rng.below(5)];
         g.revoked = rng.below(8) == 0;
         g.muted = rng.below(8) == 0;
+        g.action_policy = if rng.below(4) == 0 {
+            Some(ActionPolicy::AskBeforeActions)
+        } else {
+            None
+        };
         let mut intents = BTreeSet::new();
         for i in [
             Intent::Ask,
@@ -256,6 +265,28 @@ fn random_ctx(rng: &mut Rng, w: &World) -> Ctx {
         }
         g.intents = intents;
     }
+    // Derive a consistent `ActGrant` honoring both per-session and repository clamps (`AC134-23`).
+    let effective_policy = c
+        .grant
+        .as_ref()
+        .and_then(|g| g.action_policy)
+        .unwrap_or_else(|| {
+            if rng.coin() {
+                ActionPolicy::AllowEveryoneHere
+            } else {
+                ActionPolicy::AskBeforeActions
+            }
+        });
+    c.act_grant = authorize_action(
+        if c.live_confinement_active {
+            GuardStatus::Enforced
+        } else {
+            GuardStatus::Unverified
+        },
+        effective_policy,
+        rng.coin(),
+        c.repo_policy.as_ref(),
+    );
     c
 }
 
@@ -372,20 +403,44 @@ fn live_ctx(rng: &mut Rng, w: &World) -> Ctx {
     if rng.coin() {
         let mut friendly = Ctx::new(w);
         friendly.live_confinement_active = c.live_confinement_active;
-        friendly.act_grant = c.act_grant;
-        friendly.repo_policy = if rng.below(4) == 0 {
-            c.repo_policy.clone()
-        } else {
-            None
+        friendly.repo_policy = match rng.below(4) {
+            0 => Some(RepoPolicy {
+                max_action_policy: Some(ActionPolicy::AskBeforeActions),
+                ..RepoPolicy::default()
+            }),
+            1 => c.repo_policy.clone(),
+            _ => None,
         };
         let g = friendly.grant_mut();
         g.mode = AnsweringMode::LiveReadOnly;
+        g.action_policy = if rng.below(3) == 0 {
+            Some(ActionPolicy::AskBeforeActions)
+        } else {
+            None
+        };
         g.intents = BTreeSet::from([
             Intent::Ask,
             Intent::Inform,
             Intent::RequestAction,
             Intent::Handoff,
         ]);
+        let eff_policy = g.action_policy.unwrap_or_else(|| {
+            if rng.coin() {
+                ActionPolicy::AllowEveryoneHere
+            } else {
+                ActionPolicy::AskBeforeActions
+            }
+        });
+        friendly.act_grant = authorize_action(
+            if friendly.live_confinement_active {
+                GuardStatus::Enforced
+            } else {
+                GuardStatus::Unverified
+            },
+            eff_policy,
+            rng.coin(),
+            friendly.repo_policy.as_ref(),
+        );
         c = friendly;
     }
     c
@@ -405,15 +460,42 @@ fn auto_live_read_only_requires_confinement_clean_ask_and_never_otherwise() {
     let pool = live_pool(&mut rng, &w);
     let mut produced = 0usize;
     let mut unavailable = 0usize;
+    let mut clamped_clean_delivered = 0usize;
+    let mut clamped_tripwire_held = 0usize;
+    let mut clamped_action_held = 0usize;
+    let mut unclamped_tripwire_delivered = 0usize;
     for case in 0..4_000 {
         let (b, opened) = &pool[rng.below(pool.len())];
         let ctx = live_ctx(&mut rng, &w);
         let v = evaluate_inbound(opened, b, &ctx.ctx());
-        if let InboundVerdict::Hold(h) = &v
-            && h.get().reason == HoldReason::LiveConfinementUnavailable
-        {
-            unavailable += 1;
-            assert!(!ctx.live_confinement_active, "case {case}");
+        let session_clamped = ctx
+            .grant
+            .as_ref()
+            .is_some_and(|g| g.action_policy == Some(ActionPolicy::AskBeforeActions));
+        let repo_clamped = ctx.repo_policy.as_ref().is_some_and(|r| {
+            r.disable_auto_answer || r.max_action_policy == Some(ActionPolicy::AskBeforeActions)
+        });
+        let clamped = session_clamped || repo_clamped;
+        if let InboundVerdict::Hold(h) = &v {
+            if h.get().reason == HoldReason::LiveConfinementUnavailable {
+                unavailable += 1;
+                assert!(!ctx.live_confinement_active, "case {case}");
+            }
+            if clamped
+                && ctx.live_confinement_active
+                && ctx
+                    .grant
+                    .as_ref()
+                    .is_some_and(|g| g.mode == AnsweringMode::LiveReadOnly)
+            {
+                if h.get().reason == HoldReason::SensitiveContent {
+                    clamped_tripwire_held += 1;
+                } else if h.get().reason == HoldReason::IntentRequiresOwner
+                    && matches!(&b.kind, BodyKind::Request(r) if r.intent == Intent::RequestAction)
+                {
+                    clamped_action_held += 1;
+                }
+            }
         }
         let InboundVerdict::Deliver(d) = &v else {
             continue;
@@ -446,14 +528,9 @@ fn auto_live_read_only_requires_confinement_clean_ask_and_never_otherwise() {
             ),
             "case {case}: delivered live request must canonicalize legacy Inform to Ask"
         );
-        let clamped = ctx.repo_policy.as_ref().is_some_and(|r| {
-            r.disable_auto_answer || r.max_action_policy == Some(ActionPolicy::AskBeforeActions)
-        }) || ctx
-            .grant
-            .as_ref()
-            .is_some_and(|g| g.action_policy == Some(ActionPolicy::AskBeforeActions));
         let expected_chips = chips_of(b);
         if clamped {
+            clamped_clean_delivered += 1;
             assert!(
                 expected_chips.is_empty(),
                 "case {case}: tripwire chip routed live while explicitly clamped"
@@ -463,6 +540,9 @@ fn auto_live_read_only_requires_confinement_clean_ask_and_never_otherwise() {
                 "case {case}: RequestAction routed live while explicitly clamped"
             );
         } else {
+            if !expected_chips.is_empty() {
+                unclamped_tripwire_delivered += 1;
+            }
             assert_eq!(
                 d.get().risk_chips,
                 expected_chips,
@@ -484,6 +564,22 @@ fn auto_live_read_only_requires_confinement_clean_ask_and_never_otherwise() {
         "fuzz never produced AutoLiveReadOnly ({produced})"
     );
     assert!(unavailable > 20, "fuzz never failed closed ({unavailable})");
+    assert!(
+        clamped_clean_delivered > 10,
+        "fuzz never exercised live clamped clean Ask ({clamped_clean_delivered})"
+    );
+    assert!(
+        clamped_tripwire_held > 10,
+        "fuzz never exercised live clamped tripwired hold ({clamped_tripwire_held})"
+    );
+    assert!(
+        clamped_action_held > 10,
+        "fuzz never exercised live clamped RequestAction hold ({clamped_action_held})"
+    );
+    assert!(
+        unclamped_tripwire_delivered > 10,
+        "fuzz never exercised live unclamped tripwire delivery ({unclamped_tripwire_delivered})"
+    );
 }
 
 #[test]

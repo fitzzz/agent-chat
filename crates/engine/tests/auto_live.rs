@@ -231,20 +231,47 @@ async fn live_default_fails_closed_without_proof_of_hook() {
         )
         .await
         .unwrap();
-    assert!(eventually(2_000, || !alice.engine.pending_holds().is_empty()).await);
-    let (_, reason, card) = alice.engine.pending_holds()[0].clone();
-    assert_eq!(reason, HoldReason::LiveConfinementUnavailable);
-    assert_eq!(card.intent, Intent::Ask);
+    // `AC134-16` / `F4`: Before hook proof arrives, content is NEVER released and ZERO doorbell
+    // rings, AND zero modal `LiveConfinementUnavailable` approval popup is shown; once proof
+    // arrives, full PolicyGuard reruns and delivers cleanly under confinement.
+    assert!(
+        eventually(2_000, || bob
+            .engine
+            .ticket(&res.ticket)
+            .is_some_and(|t| { t.state == TaskState::Working }))
+        .await
+    );
+    assert!(
+        alice.engine.pending_holds().is_empty(),
+        "awaiting initial hook proof must not pop up a modal hold card"
+    );
+    assert!(
+        alice
+            .engine
+            .inbox(&alice.me_mcp(), &InboxParams::default())
+            .items
+            .is_empty(),
+        "content must never be released before hook proof"
+    );
     assert_eq!(
         alice.endpoints.ring_count(),
         0,
         "never rings an unconfined live agent"
     );
+    // Once hook proof arrives, the queued request re-evaluates and delivers cleanly!
+    prove_hook(&alice).await;
     assert!(
-        eventually(2_000, || bob.engine.ticket(&res.ticket).unwrap().state
-            == TaskState::InputRequired)
-        .await
+        eventually(2_000, || !alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .is_empty())
+        .await,
+        "hook proof must release queued live request under confinement"
     );
+    let released = release_live(&alice, 1).await;
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].framed_text, "Which field is the key?");
+    assert!(alice.engine.confined_turn(&alice.endpoint).is_some());
 }
 
 #[tokio::test]
@@ -684,29 +711,85 @@ async fn own_computers_policy_mints_act_grant_for_verified_own_device_only() {
         Some("true")
     );
 
-    // Law L8: even with AllowOwnComputers ON, a merely VerifiedByLink same-account device
-    // does NOT classify as `OwnComputer` until locally confirmed with its safety number.
-    assert_eq!(
-        office
-            .engine
-            .classify_origin(&threadripper.addr, None)
-            .await,
-        agentchat_policy::PeerOrigin::Peer
-    );
-    // Confirm threadripper locally with its 18-digit safety number, and remove the explicit
-    // per-session clamp so the live session delegates under `WorkspaceActions`.
-    let tr_sn = agentchat_crypto::safety_number(&threadripper.engine.public_keys());
-    office
-        .engine
-        .confirm_own_device(&Node::shell(), &threadripper.addr.device, &tr_sn)
-        .await
-        .unwrap();
+    // Law L8 & `AC134-24`: Remove the explicit per-session clamp BEFORE confirmation so the
+    // session inherits `AllowOwnComputers`. Send identical signed `RequestAction` requests BEFORE
+    // and AFTER local safety-number confirmation and verify BOTH origin AND audited G13 route!
     office
         .engine
         .set_session_action_policy(&Node::shell(), &share.session, None, ChangeOrigin::Local)
         .await
         .unwrap();
 
+    let holds_before = office.engine.pending_holds().len();
+    let receipts_before_unconfirmed = office.store.audit_receipts().len();
+    let act_unconfirmed = AskParams {
+        intent: Intent::RequestAction,
+        ..ask(&share.title, "please run cargo fmt", 0)
+    };
+    threadripper
+        .engine
+        .ask(&threadripper.me_mcp(), act_unconfirmed)
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || !office
+            .engine
+            .queued_live_tickets(&office.endpoint)
+            .is_empty())
+        .await
+    );
+    let released_unconfirmed = release_live(&office, 3).await;
+    assert_eq!(
+        released_unconfirmed[0].source,
+        agentchat_policy::PeerOrigin::Peer,
+        "unconfirmed same-account device must still classify as Peer"
+    );
+    assert_eq!(
+        office.engine.pending_holds().len(),
+        holds_before,
+        "unconfirmed live action relay must add zero approval popups"
+    );
+    let unconfirmed_route_notes: Vec<Option<String>> = office.store.audit_receipts()
+        [receipts_before_unconfirmed..]
+        .iter()
+        .flat_map(|r| r.stages.iter())
+        .filter(|s| s.stage == agentchat_policy::Stage::Route)
+        .map(|s| s.note.clone())
+        .collect();
+    assert!(
+        unconfirmed_route_notes
+            .iter()
+            .any(|n| n.as_deref() == Some("g13:auto_live_read_only")),
+        "unconfirmed signed device must route g13:auto_live_read_only (no ActGrant): {unconfirmed_route_notes:?}"
+    );
+    assert!(
+        !unconfirmed_route_notes
+            .iter()
+            .any(|n| n.as_deref() == Some("g13:auto_live_act")),
+        "unconfirmed signed device must NEVER mint ActGrant (g13:auto_live_act): {unconfirmed_route_notes:?}"
+    );
+    office
+        .engine
+        .reply(
+            &office.me_mcp(),
+            ReplyParams {
+                ticket: released_unconfirmed[0].ticket.clone(),
+                text: "Formatted.".into(),
+                refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    hook(&office, "Stop", json!({})).await;
+
+    // Confirm threadripper locally with its 18-digit safety number, then send the identical request.
+    let tr_sn = agentchat_crypto::safety_number(&threadripper.engine.public_keys());
+    office
+        .engine
+        .confirm_own_device(&Node::shell(), &threadripper.addr.device, &tr_sn)
+        .await
+        .unwrap();
+    let receipts_before_confirmed = office.store.audit_receipts().len();
     let act_confirmed = AskParams {
         intent: Intent::RequestAction,
         ..ask(&share.title, "please run cargo fmt", 0)
@@ -727,6 +810,19 @@ async fn own_computers_policy_mints_act_grant_for_verified_own_device_only() {
     assert_eq!(
         released[0].source,
         agentchat_policy::PeerOrigin::OwnComputer
+    );
+    let confirmed_route_notes: Vec<Option<String>> = office.store.audit_receipts()
+        [receipts_before_confirmed..]
+        .iter()
+        .flat_map(|r| r.stages.iter())
+        .filter(|s| s.stage == agentchat_policy::Stage::Route)
+        .map(|s| s.note.clone())
+        .collect();
+    assert!(
+        confirmed_route_notes
+            .iter()
+            .any(|n| n.as_deref() == Some("g13:auto_live_act")),
+        "confirmed own computer must route g13:auto_live_act with ActGrant: {confirmed_route_notes:?}"
     );
     let turn = office.engine.confined_turn(&office.endpoint).unwrap();
     assert_eq!(turn.capability, ConfineCapability::WorkspaceActions);
@@ -1583,8 +1679,8 @@ async fn hook_proof_rejected_and_pruned_after_process_exit_or_pid_reuse() {
     let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
 
     // 1. Process exits before daemon restart -> hook proof rejected & pruned, AND the anchored
-    //    share auto-closes cleanly. A fresh unhooked share still fails closed to
-    //    `LiveConfinementUnavailable`.
+    //    share auto-closes cleanly. A fresh unhooked share still withholds content (zero release,
+    //    zero ring, zero modal popup until hook proof arrives, `AC134-16` / `F4`).
     let hook_pid = insert_paseo_claude_hook_tree(&alice, 4_100, 1_000);
     prove_hook_with_peer(&alice, hook_pid).await;
     alice.processes.remove(hook_pid);
@@ -1609,14 +1705,29 @@ async fn hook_proof_rejected_and_pruned_after_process_exit_or_pid_reuse() {
     );
 
     let fresh_share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
-    bob.engine
+    let fresh_res = bob
+        .engine
         .ask(&bob.me_mcp(), ask(&fresh_share.title, "Still there?", 0))
         .await
         .unwrap();
-    assert!(eventually(2_000, || !alice.engine.pending_holds().is_empty()).await);
-    assert_eq!(
-        alice.engine.pending_holds()[0].1,
-        HoldReason::LiveConfinementUnavailable
+    assert!(
+        eventually(2_000, || bob
+            .engine
+            .ticket(&fresh_res.ticket)
+            .is_some_and(|t| t.state == TaskState::Working))
+        .await
+    );
+    assert!(
+        alice.engine.pending_holds().is_empty(),
+        "fresh unhooked share must not emit a modal LiveConfinementUnavailable popup"
+    );
+    assert!(
+        alice
+            .engine
+            .inbox(&alice.me_mcp(), &InboxParams::default())
+            .items
+            .is_empty(),
+        "content must stay withheld until hook proof arrives"
     );
 
     // 2. PID reused with a different `started_at_ms` before restart -> rejected & pruned.

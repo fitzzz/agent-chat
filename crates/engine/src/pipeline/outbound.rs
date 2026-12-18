@@ -457,6 +457,8 @@ impl Engine {
     /// Bounded variant of [`Engine::retry_outbox`] transmitting at most `max_batch` due envelopes
     /// per call while honoring `self.inner.shutdown.is_cancelled()`.
     pub async fn retry_outbox_bounded(&self, max_batch: usize) -> usize {
+        self.flush_pending_terminal_closes().await;
+        self.expire_pending_hook_proof().await;
         let now = self.now();
         let mut expired_tasks: Vec<agentchat_protocol::TaskId> = Vec::new();
         let mut revoked_tasks: Vec<agentchat_protocol::TaskId> = Vec::new();

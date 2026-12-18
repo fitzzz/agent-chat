@@ -548,11 +548,25 @@ fn room_history_controls_validate_inbound_and_outbound_dlp() {
             auto_paused_notice: false,
         },
         "Missed room messages".to_string(),
+        vec!["destructive_git".to_string(), "destructive_git".to_string()],
         NOW,
     )
     .expect("catch-up delivery minted");
     assert_eq!(catchup_delivery.get().route, Route::AutoLiveReadOnly);
     assert_eq!(catchup_delivery.get().body.task, local_task);
+    assert_eq!(
+        catchup_delivery.get().risk_chips,
+        vec!["destructive_git".to_string()],
+        "catch-up delivery must preserve deduplicated informational risk chips"
+    );
+    assert!(
+        catchup_delivery.receipt().stages.iter().any(|s| {
+            s.stage == agentchat_policy::Stage::IntentAndRisk
+                && s.passed
+                && s.note.as_deref() == Some("g12:tripwire_informational")
+        }),
+        "catch-up receipt must record content-free informational tripwire outcome"
+    );
     assert!(catchup_delivery.get().sent_at.is_some());
     assert!(
         build_room_catchup_doorbell(

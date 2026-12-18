@@ -24,13 +24,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{
     Direction, Engine, InboxEntry, MAX_LABEL_CHARS, MAX_TRACKED_GRANTS, MAX_TRACKED_THREADS,
-    Ticket, sanitize_label,
+    PendingHookProofEntry, Ticket, sanitize_label,
 };
 use crate::local::LoopbackEnvelope;
 use crate::origin::OriginEvidence;
 use crate::tripwire;
 
 const PENDING_INBOX_INDEX_KEY: &str = "agentchat/pending-inbox-index";
+const PENDING_HOOK_PROOF_KEY: &str = "agentchat/pending-hook-proof";
+const PENDING_HOOK_PROOF_AAD: &[u8] = b"agentchat/v1/pending-hook-proof";
 
 /// What happened to one incoming envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,7 +196,7 @@ impl Engine {
         }
 
         let outcome = self
-            .process_accepted_envelope(opened, sender_pinned, evidence)
+            .process_accepted_envelope(opened, sender_pinned, evidence, Some(sealed))
             .await;
         if outcome != InboundOutcome::Retry
             && self
@@ -283,7 +285,9 @@ impl Engine {
             grant: header.grant.clone(),
             from_endpoint: envelope.from_endpoint,
         };
-        let outcome = self.handle_policy(opened, body, evidence).await;
+        let outcome = self
+            .handle_policy(opened, body, evidence, Some(sealed), false)
+            .await;
         if outcome != InboundOutcome::Retry {
             self.clear_pending_loopback(&envelope.envelope_id).await;
             let _ = self
@@ -300,6 +304,7 @@ impl Engine {
         opened: Opened,
         sender_pinned: bool,
         evidence: OriginEvidence,
+        sealed: Option<&SealedEnvelope>,
     ) -> InboundOutcome {
         let header = opened.header().clone();
         let Ok(body) = serde_json::from_slice::<EnvelopeBody>(opened.body()) else {
@@ -332,7 +337,9 @@ impl Engine {
         self.send_receipt(&header.from, &header.grant, &body, &header.id)
             .await;
         let is_loopback = matches!(evidence, OriginEvidence::LocalLoopback { .. });
-        let outcome = self.handle_policy(opened, body, evidence).await;
+        let outcome = self
+            .handle_policy(opened, body, evidence, sealed, false)
+            .await;
         // `F-05` rollback re-upgrade self-heal: if a `CAP_TTL_7D_V1`-capable host/owner sent us a
         // 72 h envelope while the server supports 7 d, the host likely downgraded our caps while we
         // were rolled back to `v0.132`. Re-announce our `local_wire_caps()` once per boot so the
@@ -538,7 +545,12 @@ impl Engine {
                 Err(_) => continue,
             }
             let outcome = self
-                .process_accepted_envelope(opened, sender_pinned || row.sender_pinned, evidence)
+                .process_accepted_envelope(
+                    opened,
+                    sender_pinned || row.sender_pinned,
+                    evidence,
+                    Some(&row.sealed),
+                )
                 .await;
             if outcome != InboundOutcome::Retry
                 && self
@@ -1078,12 +1090,13 @@ impl Engine {
 
     /// Builds the policy context. `force_hold` re-evaluates an already-cleared request with
     /// the owner-pause stage tripped so it lands as a MAC-persistable hold (engine escalation).
-    pub(crate) async fn evaluate(
+    async fn evaluate_inner(
         &self,
         opened: &Opened,
         body: &EnvelopeBody,
         force_hold: bool,
         evidence: &OriginEvidence,
+        is_hook_proof_replay: bool,
     ) -> InboundVerdict {
         let header = opened.header();
         let now = self.now();
@@ -1157,9 +1170,11 @@ impl Engine {
                 u32::try_from(q.len()).unwrap_or(u32::MAX)
             });
             let _ = grant_window_turns;
-            // `T-09`: G9 loop-breaker handling for verified guest & hub room traffic.
+            // `T-09` & `AC134-15`: G9 loop-breaker handling for verified guest & hub room traffic.
+            let mut is_optional_or_quiet_room = false;
             let per_thread_turns = if let Some((_, rt)) = verified_guest_room {
                 if !rt.reply_expected || rt.quiet {
+                    is_optional_or_quiet_room = true;
                     0
                 } else {
                     let speaker_pid = rt.author.as_ref().map_or_else(
@@ -1182,12 +1197,18 @@ impl Engine {
                     .get(&rt.session)
                     .is_some_and(|hr| hr.active && hr.members.contains_key(&header.grant))
             {
-                if !rt.reply_expected || rt.quiet || !rt.auto {
+                if !rt.reply_expected || rt.quiet {
+                    is_optional_or_quiet_room = true;
                     if !rt.auto {
                         let key = (header.grant.clone(), body.thread.clone());
                         st.thread_auto_turns.remove(&key);
                         st.thread_auto_turns_order.retain(|k| k != &key);
                     }
+                    0
+                } else if !rt.auto {
+                    let key = (header.grant.clone(), body.thread.clone());
+                    st.thread_auto_turns.remove(&key);
+                    st.thread_auto_turns_order.retain(|k| k != &key);
                     0
                 } else {
                     st.thread_auto_turns
@@ -1203,23 +1224,27 @@ impl Engine {
             };
             // Per-thread only (AUTO-LIVE-001): the per-grant window feeds G8, never G9. A human
             // turn budget that ran out trips the loop breaker exactly like the hard cap.
-            // For same-PC loopback, the sender already atomically pre-charged the current request
-            // into `thread_turns_used`, so the final permitted turn has `used == budget` (ES-09).
-            let budget_spent = st.thread_budgets.get(&body.thread).is_some_and(|b| {
-                let used = st.thread_turns_used.get(&body.thread).copied().unwrap_or(0);
-                if is_loopback { used > *b } else { used >= *b }
-            });
+            // `AC134-15`: Verified optional/quiet room copies stay outside directed turn budgets.
+            let budget_spent = !is_optional_or_quiet_room
+                && st.thread_budgets.get(&body.thread).is_some_and(|b| {
+                    let used = st.thread_turns_used.get(&body.thread).copied().unwrap_or(0);
+                    if is_loopback { used > *b } else { used >= *b }
+                });
             let turns = if budget_spent {
                 per_thread_turns.max(self.limits().max_auto_round_trips_per_thread)
             } else {
                 per_thread_turns
             };
-            let repeats = req_digest.map_or(0, |digest| {
-                st.repeats
-                    .get(&header.grant)
-                    .filter(|(last, _)| *last == digest)
-                    .map_or(0, |(_, n)| *n)
-            });
+            let repeats = if is_hook_proof_replay {
+                0
+            } else {
+                req_digest.map_or(0, |digest| {
+                    st.repeats
+                        .get(&header.grant)
+                        .filter(|(last, _)| *last == digest)
+                        .map_or(0, |(_, n)| *n)
+                })
+            };
             (st.paused, open_ticket, window, turns, repeats)
         };
         let (live_confinement_active, act_grant) = self
@@ -1395,6 +1420,8 @@ impl Engine {
         opened: Opened,
         body: EnvelopeBody,
         evidence: OriginEvidence,
+        sealed: Option<&SealedEnvelope>,
+        is_hook_proof_replay: bool,
     ) -> InboundOutcome {
         let header = opened.header().clone();
         self.recover_outbound_ticket(&header, &body).await;
@@ -1499,7 +1526,9 @@ impl Engine {
             }
         }
 
-        let verdict = self.evaluate(&opened, &body, false, &evidence).await;
+        let verdict = self
+            .evaluate_inner(&opened, &body, false, &evidence, is_hook_proof_replay)
+            .await;
         let receipt = match &verdict {
             InboundVerdict::Deliver(c) => c.receipt().clone(),
             InboundVerdict::Hold(c) => c.receipt().clone(),
@@ -1518,7 +1547,10 @@ impl Engine {
             return InboundOutcome::Retry;
         }
         // Allocate per-grant rate & repeat digest state ONLY for valid grants, with bounded eviction.
-        if has_valid_grant && let BodyKind::Request(req) = &body.kind {
+        if !is_hook_proof_replay
+            && has_valid_grant
+            && let BodyKind::Request(req) = &body.kind
+        {
             let now = self.now();
             let window_start = now.saturating_sub_secs(u64::from(self.limits().rate_window_s));
             let digest = self.request_repeat_digest(&header, req);
@@ -1651,7 +1683,80 @@ impl Engine {
                     }),
                     _ => false,
                 };
-                let effective_evidence = (!is_verified_room_req).then_some(evidence);
+                let effective_evidence = (!is_verified_room_req).then_some(evidence.clone());
+                // `AC134-16` / `F4`: On a confinement-capable daemon, a live request arriving
+                // before the endpoint's first verified hook heartbeat (including keyword-bearing
+                // asks on an unclamped live session) queues silently in encrypted `pending_hook_proof`
+                // with zero modal popup and zero content release, then reruns full PolicyGuard once
+                // the endpoint becomes `Enforced`!
+                if !is_hook_proof_replay
+                    && self.inner.cfg.write_private_file.is_some()
+                    && let Some(raw_sealed) = sealed
+                    && let Some(ref grant_snap) = effective_grant
+                    && !self.state().paused
+                    && let Ok(session_rec) = self.session_record(&grant_snap.session).await
+                    && !session_rec.stopped
+                    && self.guard_status(&session_rec.endpoint) != GuardStatus::Enforced
+                {
+                    let repo = self.repo_policy_fail_closed(&session_rec);
+                    let mut eff_mode = grant_snap.mode.min(session_rec.mode);
+                    if let Some(ref p) = repo {
+                        if p.disable_auto_answer {
+                            eff_mode = agentchat_protocol::AnsweringMode::AskMeFirst;
+                        } else if let Some(cap) = p.max_mode {
+                            eff_mode = eff_mode.min(cap);
+                        }
+                    }
+                    let explicitly_clamped =
+                        self.live_ask_capability(&session_rec) == ConfineCapability::ReadOnly;
+                    let defer_for_hook_proof = eff_mode
+                        == agentchat_protocol::AnsweringMode::LiveReadOnly
+                        && (held.get().reason
+                            == agentchat_policy::HoldReason::LiveConfinementUnavailable
+                            || (!explicitly_clamped
+                                && held.get().reason
+                                    == agentchat_policy::HoldReason::SensitiveContent));
+                    if defer_for_hook_proof {
+                        let now = self.now();
+                        let ttl_s = u64::from(header.ttl_s.max(60));
+                        let entry = PendingHookProofEntry {
+                            task: held.get().body.task.clone(),
+                            endpoint: session_rec.endpoint.clone(),
+                            session: session_rec.id.clone(),
+                            sealed: raw_sealed.clone(),
+                            origin_evidence: effective_evidence.clone(),
+                            received_at: now,
+                            expires_at: now.saturating_add_secs(ttl_s),
+                        };
+                        self.open_inbound_ticket(
+                            &header,
+                            &held.get().body,
+                            effective_evidence.clone(),
+                        )
+                        .await;
+                        {
+                            let mut st = self.state();
+                            st.pending_hook_proof.insert(entry.task.clone(), entry);
+                        }
+                        if self.persist_pending_hook_proof().await.is_err() {
+                            self.state()
+                                .pending_hook_proof
+                                .remove(&held.get().body.task);
+                            return InboundOutcome::Retry;
+                        }
+                        let _ = self
+                            .send_status(
+                                &header.from,
+                                &header.grant,
+                                &held.get().body,
+                                TaskState::Working,
+                                None,
+                            )
+                            .await;
+                        self.bump();
+                        return InboundOutcome::Processed;
+                    }
+                }
                 self.open_inbound_ticket(&header, &held.get().body, effective_evidence.clone())
                     .await;
                 if self
@@ -1903,6 +2008,8 @@ impl Engine {
                             room_session: Some(room_tag.session.clone()),
                             room_host: Some(host_addr),
                             source_envelope_id: Some(delivery.get().envelope_id.clone()),
+                            explicit_read_only_clamp: false,
+                            requeue_count: 0,
                         });
                         if self.persist_inbox_strict().await.is_err() {
                             self.state()
@@ -2164,7 +2271,12 @@ impl Engine {
             } else {
                 self.count_auto_turn(&d.grant, &d.body.thread);
             }
-            let turns_remaining = if is_loopback {
+            let is_optional_or_quiet_room = room_meta
+                .as_ref()
+                .is_some_and(|(rt, _, _, _, _, _)| !rt.reply_expected || rt.quiet);
+            let turns_remaining = if is_optional_or_quiet_room {
+                None
+            } else if is_loopback {
                 self.turns_remaining(&d.body.thread)
             } else {
                 self.note_thread_request(&d.body.thread, req.turn_budget)
@@ -2269,6 +2381,8 @@ impl Engine {
                     room_session: room_session.clone(),
                     room_host: room_host.clone(),
                     source_envelope_id: Some(d.envelope_id.clone()),
+                    explicit_read_only_clamp: capability == ConfineCapability::ReadOnly,
+                    requeue_count: 0,
                 });
             }
             if self.persist_inbox_strict().await.is_err() {
@@ -2502,6 +2616,8 @@ impl Engine {
                 room_session: ticket_room_info.as_ref().map(|(rs, _, _)| rs.clone()),
                 room_host: ticket_room_info.as_ref().and_then(|(_, rh, _)| rh.clone()),
                 source_envelope_id: Some(d.envelope_id.clone()),
+                explicit_read_only_clamp: false,
+                requeue_count: 0,
             });
             if self.persist_inbox_strict().await.is_err() {
                 self.state().inbox.retain(|e| {
@@ -2725,6 +2841,8 @@ impl Engine {
                 room_session,
                 room_host,
                 source_envelope_id: Some(d.envelope_id.clone()),
+                explicit_read_only_clamp: false,
+                requeue_count: 0,
             });
             if self.persist_inbox_strict().await.is_err() {
                 self.state().inbox.retain(|e| {
@@ -2736,6 +2854,170 @@ impl Engine {
             self.bump();
         }
         true
+    }
+
+    pub(crate) async fn load_pending_hook_proof(&self) {
+        let loaded = {
+            let _guard = self.inner.secrets_lock.lock().await;
+            self.get_encrypted_secret::<Vec<PendingHookProofEntry>>(
+                PENDING_HOOK_PROOF_KEY,
+                PENDING_HOOK_PROOF_AAD,
+            )
+            .await
+        };
+        let Some(entries) = loaded else {
+            return;
+        };
+        let mut st = self.state();
+        for entry in entries {
+            st.pending_hook_proof.insert(entry.task.clone(), entry);
+        }
+    }
+
+    pub(crate) async fn persist_pending_hook_proof(
+        &self,
+    ) -> Result<(), crate::engine::EngineError> {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot: Vec<PendingHookProofEntry> =
+            self.state().pending_hook_proof.values().cloned().collect();
+        self.put_encrypted_secret(PENDING_HOOK_PROOF_KEY, PENDING_HOOK_PROOF_AAD, &snapshot)
+            .await
+    }
+
+    /// Replays all `PendingHookProofEntry` items for `endpoint` through full PolicyGuard G0–G13
+    /// once hook proof becomes `Enforced` (`AC134-16`, `F4`).
+    pub(crate) async fn replay_pending_hook_proof_for_endpoint(
+        &self,
+        endpoint: &agentchat_ports::EndpointId,
+    ) {
+        let entries: Vec<PendingHookProofEntry> = {
+            let mut st = self.state();
+            let matching: Vec<agentchat_protocol::TaskId> = st
+                .pending_hook_proof
+                .iter()
+                .filter(|(_, e)| &e.endpoint == endpoint)
+                .map(|(tk, _)| tk.clone())
+                .collect();
+            let mut out = Vec::with_capacity(matching.len());
+            for tk in matching {
+                if let Some(entry) = st.pending_hook_proof.remove(&tk) {
+                    out.push(entry);
+                }
+            }
+            out
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let _ = self.persist_pending_hook_proof().await;
+        let me = self.me();
+        let my_keys = self.keys_snapshot();
+        let now = self.now();
+        for entry in entries {
+            if entry.expires_at <= now {
+                self.close_expired_pending_hook_proof(&entry).await;
+                continue;
+            }
+            let Ok(header) = serde_json::from_slice::<EnvelopeHeader>(entry.sealed.hdr.as_bytes())
+            else {
+                continue;
+            };
+            let (sender_keys, evidence) = if header.from == me {
+                let Some(ev) = entry.origin_evidence.clone() else {
+                    continue;
+                };
+                (self.public_keys(), ev)
+            } else {
+                let Ok(Some(pinned)) = self.inner.store.get_pinned_device(&header.from).await
+                else {
+                    continue;
+                };
+                if pinned.revoked {
+                    continue;
+                }
+                let ev = entry
+                    .origin_evidence
+                    .clone()
+                    .unwrap_or(OriginEvidence::Remote {
+                        signer_sign_pk: pinned.keys.sign.clone(),
+                    });
+                (pinned.keys, ev)
+            };
+            let Ok(opened) =
+                open_envelope(&entry.sealed, &header.from, &sender_keys, &me, &my_keys)
+            else {
+                continue;
+            };
+            let Ok(body) = serde_json::from_slice::<EnvelopeBody>(opened.body()) else {
+                continue;
+            };
+            let outcome =
+                Box::pin(self.handle_policy(opened, body, evidence, Some(&entry.sealed), true))
+                    .await;
+            if outcome == InboundOutcome::Retry {
+                self.state()
+                    .pending_hook_proof
+                    .insert(entry.task.clone(), entry);
+                let _ = self.persist_pending_hook_proof().await;
+            }
+        }
+    }
+
+    /// Expires `PendingHookProofEntry` records whose TTL elapsed without hook proof arriving
+    /// (reporting `Failed(Unavailable)` cleanly without releasing content or popping up modals).
+    pub(crate) async fn expire_pending_hook_proof(&self) {
+        let now = self.now();
+        let expired: Vec<PendingHookProofEntry> = {
+            let mut st = self.state();
+            let ids: Vec<agentchat_protocol::TaskId> = st
+                .pending_hook_proof
+                .iter()
+                .filter(|(_, e)| e.expires_at <= now)
+                .map(|(tk, _)| tk.clone())
+                .collect();
+            let mut out = Vec::with_capacity(ids.len());
+            for tk in ids {
+                if let Some(e) = st.pending_hook_proof.remove(&tk) {
+                    out.push(e);
+                }
+            }
+            out
+        };
+        if expired.is_empty() {
+            return;
+        }
+        let _ = self.persist_pending_hook_proof().await;
+        for entry in expired {
+            self.close_expired_pending_hook_proof(&entry).await;
+        }
+    }
+
+    async fn close_expired_pending_hook_proof(&self, entry: &PendingHookProofEntry) {
+        if let Ok(header) = serde_json::from_slice::<EnvelopeHeader>(entry.sealed.hdr.as_bytes()) {
+            let wire_task = self
+                .bridge_receiver_to_asker(&entry.task)
+                .unwrap_or_else(|| entry.task.clone());
+            let (thread, seq) = self
+                .ticket(&entry.task)
+                .map_or_else(|| (self.inner.ids.thread(), 0), |t| (t.thread, t.seq));
+            let pending = crate::engine::PendingTerminalClose {
+                ticket: entry.task.clone(),
+                wire_task,
+                peer: header.from,
+                grant: header.grant,
+                thread,
+                seq,
+                target: Some(entry.session.clone()),
+                state: TaskState::Failed,
+                reason: Some(ReasonCode::Unavailable),
+                host_directed_room: None,
+            };
+            self.state()
+                .pending_terminal_closes
+                .insert(entry.task.clone(), pending);
+            self.persist_pending_terminal_closes().await;
+            self.flush_pending_terminal_closes().await;
+        }
     }
 }
 

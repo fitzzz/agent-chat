@@ -387,6 +387,44 @@ pub struct InboxEntry {
     /// Source wire `EnvelopeId` for crash-replay host-inbox deduplication (`T-12`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_envelope_id: Option<EnvelopeId>,
+    /// `true` iff `live_capability == Some(ReadOnly)` came from an explicit session/repo clamp
+    /// rather than v0.133's automatic room `ReadOnly` default (`AC134-13`).
+    #[serde(default)]
+    pub explicit_read_only_clamp: bool,
+    /// Bounded redelivery counter for unacknowledged directed deliveries returned to inbox (`AC134-21`).
+    #[serde(default)]
+    pub requeue_count: u8,
+}
+
+/// Durable pending terminal status for unanswered live turns / legacy NoAnswer cleanup (`AC134-07`, `AC134-14`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTerminalClose {
+    pub ticket: TaskId,
+    pub wire_task: TaskId,
+    pub peer: DeviceAddr,
+    pub grant: GrantId,
+    pub thread: ThreadId,
+    pub seq: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SharedSessionId>,
+    pub state: TaskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ReasonCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_directed_room: Option<SharedSessionId>,
+}
+
+/// Durable encrypted sealed envelope waiting for initial hook proof on a live session (`AC134-16`, `F4`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingHookProofEntry {
+    pub task: TaskId,
+    pub endpoint: EndpointId,
+    pub session: SharedSessionId,
+    pub sealed: agentchat_protocol::SealedEnvelope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_evidence: Option<OriginEvidence>,
+    pub received_at: Timestamp,
+    pub expires_at: Timestamp,
 }
 
 /// Live connected `agentchat-mcp` process tracked for kernel-attested staleness reporting
@@ -620,6 +658,16 @@ pub struct State {
     pub inbound_tickets: BTreeMap<TaskId, StoredInboundTicket>,
     /// Tickets currently mid-reply to prevent concurrent double-sends (ES-45).
     pub replying_tickets: BTreeSet<TaskId>,
+    /// Deferred unanswered-turn closure requested while `reply` owns `replying_tickets` (`AC134-05`).
+    pub deferred_unanswered_close: BTreeMap<TaskId, crate::live::ReleaseReason>,
+    /// Durable pending terminal closures awaiting outbox enqueue (`AC134-07`, `AC134-14`).
+    pub pending_terminal_closes: BTreeMap<TaskId, PendingTerminalClose>,
+    /// Durable live envelopes awaiting first verified hook proof (`AC134-16`, `F4`).
+    pub pending_hook_proof: BTreeMap<TaskId, PendingHookProofEntry>,
+    /// Enforced endpoints whose expired restored turn was pruned during startup and need a FIFO wake (`AC134-10`).
+    pub startup_ring_endpoints: BTreeSet<EndpointId>,
+    /// Persisted legacy v0.133 `HoldReason::NoAnswer` holds reconciled silently at startup (`AC134-14`).
+    pub legacy_no_answer_holds: Vec<(HoldId, Cleared<HeldRequest>)>,
     /// Tasks whose wake attempt crashed (`dispatching` -> `DeliveryUncertain`); never rung twice (ES-02).
     pub uncertain_ring_tasks: BTreeSet<TaskId>,
     /// Envelopes currently persisted in `pending-inbox` awaiting completion/retry (ES-01, ES-03).
@@ -1334,10 +1382,29 @@ impl Engine {
             room_session: None,
             room_host: None,
             source_envelope_id: None,
+            explicit_read_only_clamp: false,
+            requeue_count: 0,
         };
         self.state().inbox.push(entry);
         self.persist_inbox().await;
         self.bump();
+    }
+
+    /// `true` iff a connected MCP shim is an older Antigravity build (`shim_epoch < SHIM_EPOCH`)
+    /// predating client-side `notifications/tools/list_changed` suppression (`AC134-18`).
+    #[must_use]
+    pub fn is_legacy_antigravity_shim(
+        harness: Option<&str>,
+        client_build: Option<&ClientBuildInfo>,
+    ) -> bool {
+        let is_agy = harness.is_some_and(|h| {
+            let lower = h.trim().to_ascii_lowercase();
+            lower == "agy"
+                || lower.starts_with("agy")
+                || lower.contains("antigravity")
+                || lower.contains("jetski")
+        });
+        is_agy && client_build.is_some_and(|b| b.shim_epoch < agentchat_brand::SHIM_EPOCH)
     }
 
     /// Builds `DaemonBuildInfo` returned in `HelloResult.daemon_build`.
@@ -1348,8 +1415,30 @@ impl Engine {
         started_at_ms: Option<u64>,
         exe_path: Option<&str>,
     ) -> DaemonBuildInfo {
-        let (_stale, restart_level, restart_reason) =
+        self.daemon_build_info_with_harness(client_build, started_at_ms, exe_path, None)
+    }
+
+    /// Builds `DaemonBuildInfo` returned in `HelloResult.daemon_build`, including targeted
+    /// non-breaking reload guidance for older Antigravity shims (`AC134-18`).
+    #[must_use]
+    pub fn daemon_build_info_with_harness(
+        &self,
+        client_build: Option<&ClientBuildInfo>,
+        started_at_ms: Option<u64>,
+        exe_path: Option<&str>,
+        harness: Option<&str>,
+    ) -> DaemonBuildInfo {
+        let (_stale, mut restart_level, mut restart_reason) =
             self.shim_restart_classification(client_build, started_at_ms, exe_path);
+        if restart_level == ShimRestartLevel::None
+            && Self::is_legacy_antigravity_shim(harness, client_build)
+        {
+            restart_level = ShimRestartLevel::Recommended;
+            restart_reason = Some(
+                "Start a fresh Antigravity chat to pick up the updated MCP shim and tool-list safety fix."
+                    .to_string(),
+            );
+        }
         DaemonBuildInfo {
             release: agentchat_brand::RELEASE_VERSION.to_string(),
             boot_id: self.inner.boot_id.clone(),
@@ -1367,7 +1456,22 @@ impl Engine {
     /// still expose `intent` in their compiled schema and receive `TOOL_DESC_ASK_LEGACY_INTENT`).
     #[must_use]
     pub fn guidance_bundle_for(&self, caller: &Caller) -> GuidanceBundle {
-        let tool_descriptions = if caller.has_capability(agentchat_ipc_contract::CAP_MESSAGE_V1) {
+        self.guidance_bundle_for_session(caller, false)
+    }
+
+    /// Builds `GuidanceBundle` for a connected IPC session; for older Antigravity shims lacking
+    /// client-side `list_changed` suppression (`AC134-18`), serves an empty `tool_descriptions`
+    /// override map so their compiled catalog hash stays unchanged (zero `list_changed` push)
+    /// while live runtime guidance strings (`reply_guidance`, `listen_hint`, `preamble_*`) still update.
+    #[must_use]
+    pub fn guidance_bundle_for_session(
+        &self,
+        caller: &Caller,
+        is_legacy_antigravity_shim: bool,
+    ) -> GuidanceBundle {
+        let tool_descriptions = if is_legacy_antigravity_shim {
+            BTreeMap::new()
+        } else if caller.has_capability(agentchat_ipc_contract::CAP_MESSAGE_V1) {
             agentchat_policy::guidance::tool_descriptions()
         } else {
             agentchat_policy::guidance::tool_descriptions_for_legacy_intent()

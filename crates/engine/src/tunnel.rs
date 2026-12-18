@@ -889,6 +889,8 @@ impl Engine {
                     human_only: false,
                     awaiting_hook_proof: false,
                     source_envelope_id: None,
+                    explicit_read_only_clamp: false,
+                    requeue_count: 0,
                 });
             }
         }

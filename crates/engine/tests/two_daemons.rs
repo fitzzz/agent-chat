@@ -4369,12 +4369,37 @@ async fn raw_legacy_wire_inform_wakes_live_session_enforces_modes_g4_g9_and_clos
             received_via: agentchat_ports::LinkKind::Relay,
         })
         .await;
+    // `AC134-15` / `F3`: On an unclamped live harness session, G9 loop-breaker rejects cleanly
+    // with `RateLimited` instead of opening a modal `LoopBreaker` approval popup!
     assert!(
-        fitz.engine
-            .pending_holds()
-            .iter()
-            .any(|(_, reason, _)| *reason == HoldReason::LoopBreaker),
-        "legacy Inform must trip G9 LoopBreaker on turn 3"
+        fitz.engine.pending_holds().is_empty(),
+        "unclamped live G9 loop breaker must NOT pop up a modal LoopBreaker card"
+    );
+    let fitz_sent_after_cap = fitz.link.sent.lock().unwrap().clone();
+    let has_rate_limited_reject = fitz_sent_after_cap.iter().any(|(_, env)| {
+        agentchat_crypto::open_envelope(
+            env,
+            &fitz.addr,
+            &fitz.engine.public_keys(),
+            &lum.addr,
+            &lum.engine.keys_snapshot(),
+        )
+        .ok()
+        .and_then(|o| serde_json::from_slice::<agentchat_protocol::EnvelopeBody>(o.body()).ok())
+        .is_some_and(|b| {
+            b.task == task3
+                && matches!(
+                    b.kind,
+                    agentchat_protocol::BodyKind::Status(agentchat_protocol::StatusUpdate {
+                        state: TaskState::Rejected,
+                        reason: Some(ReasonCode::RateLimited),
+                    })
+                )
+        })
+    });
+    assert!(
+        has_rate_limited_reject,
+        "legacy Inform on unclamped live session must enforce G9 with Rejected(RateLimited)"
     );
 
     // 3. `AskMeFirst` mode holds legacy wire `Inform` visibly (closing the I3 side-door) with

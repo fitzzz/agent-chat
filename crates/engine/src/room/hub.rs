@@ -431,7 +431,7 @@ impl Engine {
                     to_label: &to_label,
                     text: &d.sanitized_text,
                     refs: &req.refs,
-                    intent: Intent::Ask,
+                    intent: effective_intent,
                     delivery_class,
                     auto: auto_flag,
                     in_reply_to: in_reply_to.clone(),
@@ -926,6 +926,7 @@ impl Engine {
                 }),
             )
         };
+        let effective_intent = agentchat_policy::canonical_request_intent(req.intent);
         let forward_body = EnvelopeBody {
             thread: d.body.thread.clone(),
             task: wire_task.clone(),
@@ -934,7 +935,7 @@ impl Engine {
             target: Some(target_member.session.clone()),
             binding_generation: 0,
             kind: BodyKind::Request(Request {
-                intent: Intent::Ask,
+                intent: effective_intent,
                 text: req_text,
                 refs: req.refs.clone(),
                 turn_budget: req.turn_budget,
@@ -1544,6 +1545,10 @@ impl Engine {
                 _ => false,
             };
 
+        let req_intent = match &d.body.kind {
+            BodyKind::Request(req) => agentchat_policy::canonical_request_intent(req.intent),
+            _ => Intent::Ask,
+        };
         let reply_expected = spec.delivery_class.reply_expected();
         let quiet = spec.delivery_class.quiet();
         let reply_optional = !reply_expected;
@@ -1570,7 +1575,12 @@ impl Engine {
             };
         }
 
-        if !is_live_mode {
+        let awaiting_host_hook_proof = !paused
+            && effective_mode == AnsweringMode::LiveReadOnly
+            && !guard_enforced
+            && self.inner.cfg.write_private_file.is_some();
+
+        if !is_live_mode && !awaiting_host_hook_proof {
             if reply_expected {
                 // Directed ask in non-live mode (`T-04`): NEVER push a live `InboxEntry`!
                 let ticket = Ticket {
@@ -1581,7 +1591,7 @@ impl Engine {
                     grant: d.grant.clone(),
                     session: Some(spec.room.session.clone()),
                     endpoint: Some(session.endpoint.clone()),
-                    intent: Intent::Ask,
+                    intent: req_intent,
                     state: TaskState::Working,
                     reason: None,
                     reply_text: None,
@@ -1622,19 +1632,35 @@ impl Engine {
                 }
                 match effective_mode {
                     AnsweringMode::SharedContextOnly | AnsweringMode::ReadOnlySideHelper => {
-                        let chips = tripwire::scan(&d.sanitized_text);
-                        if chips.is_empty() {
-                            self.dispatch_answer(rebound_delivery, None, effective_mode)
-                                .await;
-                        } else {
+                        if req_intent == Intent::RequestAction {
                             self.escalate_or_hold(
                                 None,
                                 &rebound_delivery,
-                                HoldReason::SensitiveContent,
-                                chips,
+                                HoldReason::IntentRequiresOwner,
+                                d.risk_chips.clone(),
                                 None,
                             )
                             .await;
+                        } else {
+                            let mut chips = d.risk_chips.clone();
+                            for c in tripwire::scan(&d.sanitized_text) {
+                                if !chips.contains(&c) {
+                                    chips.push(c);
+                                }
+                            }
+                            if chips.is_empty() {
+                                self.dispatch_answer(rebound_delivery, None, effective_mode)
+                                    .await;
+                            } else {
+                                self.escalate_or_hold(
+                                    None,
+                                    &rebound_delivery,
+                                    HoldReason::SensitiveContent,
+                                    chips,
+                                    None,
+                                )
+                                .await;
+                            }
                         }
                     }
                     AnsweringMode::AskMeFirst => {
@@ -1701,6 +1727,8 @@ impl Engine {
                 room_session: Some(spec.room.session.clone()),
                 room_host: Some(self.me()),
                 source_envelope_id: Some(d.envelope_id.clone()),
+                explicit_read_only_clamp: false,
+                requeue_count: 0,
             });
             if self.persist_inbox_strict().await.is_err() {
                 self.state()
@@ -1722,7 +1750,87 @@ impl Engine {
 
         // Live mode: honors `turn_base_capability` (`WorkspaceActions` by default under harness
         // permissions + immutable fences; `ReadOnly` only when explicitly clamped).
-        let live_cap = Some(self.turn_base_capability(Some(&session), true));
+        let live_cap_val = self.turn_base_capability(Some(&session), true);
+        let host_clamped = live_cap_val == agentchat_policy::confine::ConfineCapability::ReadOnly;
+        // `AC134-04` / `AC134-02`: Enforce host-side explicit clamps on `RequestAction` and
+        // tripwired room traffic before queuing to the host's live inbox.
+        if host_clamped {
+            if !reply_optional && req_intent == Intent::RequestAction {
+                self.escalate_or_hold(
+                    None,
+                    &rebound_delivery,
+                    HoldReason::IntentRequiresOwner,
+                    d.risk_chips.clone(),
+                    None,
+                )
+                .await;
+                self.bump();
+                return HostDeliveryOutcome::Delivered;
+            }
+            if !d.risk_chips.is_empty() {
+                if reply_optional {
+                    self.state().inbox.push(InboxEntry {
+                        endpoint: Some(session.endpoint.clone()),
+                        item: InboxItem {
+                            ticket: spec.local_task.clone(),
+                            thread: d.body.thread.clone(),
+                            from_display: spec.from_label.to_string(),
+                            intent: Intent::Inform,
+                            framed_text: d.sanitized_text.clone(),
+                            received_at: self.now(),
+                            turns_remaining: None,
+                            source: PeerOrigin::Peer,
+                            from_device: None,
+                            item_kind: Some(InboxItemKind::Inform),
+                            room: Some(safe_room_title.clone()),
+                            to: Some(spec.to_label.to_string()),
+                            participants: spec.participants,
+                            reply_expected: Some(false),
+                        },
+                        is_note: false,
+                        human_only: true,
+                        awaiting_hook_proof: false,
+                        lease: None,
+                        nudged: false,
+                        last_ring_floor: false,
+                        peer: Some(d.from.clone()),
+                        live_capability: None,
+                        owner_approved: false,
+                        session_closed_title: None,
+                        origin_evidence: None,
+                        peer_route_grant: Some(d.grant.clone()),
+                        session: Some(spec.room.session.clone()),
+                        seq: d.body.seq,
+                        reply_optional: true,
+                        quiet_ride_along: quiet,
+                        room_session: Some(spec.room.session.clone()),
+                        room_host: Some(self.me()),
+                        source_envelope_id: Some(d.envelope_id.clone()),
+                        explicit_read_only_clamp: true,
+                        requeue_count: 0,
+                    });
+                    if self.persist_inbox_strict().await.is_err() {
+                        self.state()
+                            .inbox
+                            .retain(|e| e.item.ticket != spec.local_task);
+                        return HostDeliveryOutcome::PersistFailed;
+                    }
+                    self.bump();
+                    return HostDeliveryOutcome::Delivered;
+                }
+                self.escalate_or_hold(
+                    None,
+                    &rebound_delivery,
+                    HoldReason::SensitiveContent,
+                    d.risk_chips.clone(),
+                    None,
+                )
+                .await;
+                self.bump();
+                return HostDeliveryOutcome::Delivered;
+            }
+        }
+        let live_cap = Some(live_cap_val);
         let ticket = Ticket {
             task: spec.local_task.clone(),
             thread: d.body.thread.clone(),
@@ -1731,7 +1839,7 @@ impl Engine {
             grant: d.grant.clone(),
             session: Some(spec.room.session.clone()),
             endpoint: Some(session.endpoint.clone()),
-            intent: Intent::Ask,
+            intent: req_intent,
             state: TaskState::Working,
             reason: None,
             reply_text: None,
@@ -1768,7 +1876,7 @@ impl Engine {
                     ticket: spec.local_task.clone(),
                     thread: d.body.thread.clone(),
                     from_display: spec.from_label.to_string(),
-                    intent: Intent::Ask,
+                    intent: req_intent,
                     framed_text: d.sanitized_text.clone(),
                     received_at: self.now(),
                     turns_remaining: None,
@@ -1782,7 +1890,7 @@ impl Engine {
                 },
                 is_note: false,
                 human_only: false,
-                awaiting_hook_proof: false,
+                awaiting_hook_proof: awaiting_host_hook_proof,
                 lease: None,
                 nudged: false,
                 last_ring_floor: false,
@@ -1799,6 +1907,8 @@ impl Engine {
                 room_session: Some(spec.room.session.clone()),
                 room_host: Some(self.me()),
                 source_envelope_id: Some(d.envelope_id.clone()),
+                explicit_read_only_clamp: host_clamped,
+                requeue_count: 0,
             });
         }
         self.record_stored_inbound_ticket(&ticket).await;
@@ -1818,7 +1928,7 @@ impl Engine {
             Some(&spec.room.session),
         );
 
-        if !quiet {
+        if !quiet && !awaiting_host_hook_proof {
             let incoming_route = PeerRouteKey::Room {
                 host: self.me(),
                 session: spec.room.session.clone(),
@@ -1886,6 +1996,18 @@ impl Engine {
                 | TaskState::DeliveryUncertain
         );
 
+        // `AC134-08`: Persist `pending_terminal` strictly BEFORE committing `task_set` terminal
+        // so a crash between `task_set` and relay persistence never drops the bridge permanently!
+        if is_terminal && !bridge.legacy_broadcast {
+            {
+                let mut st = self.state();
+                if let Some(b) = st.room_relays.get_mut(hub_task) {
+                    b.pending_terminal = Some((status.state, status.reason));
+                }
+            }
+            self.persist_room_relays().await;
+        }
+
         self.set_ticket_state(hub_task, status.state, status.reason);
         let _ = self
             .inner
@@ -1901,16 +2023,6 @@ impl Engine {
                     self.remove_local_task_bridge(&bridge.asker_task).await;
                 }
             } else {
-                // `T-08` (`AST-035`, `AST-064`): Persist `pending_terminal` FIRST and keep both
-                // `room_relays` and `local_task_bridge` alive until `forward_bridge_terminal_status`
-                // durably enqueues the status back to the asker!
-                {
-                    let mut st = self.state();
-                    if let Some(b) = st.room_relays.get_mut(hub_task) {
-                        b.pending_terminal = Some((status.state, status.reason));
-                    }
-                }
-                self.persist_room_relays().await;
                 let settled = self
                     .forward_bridge_terminal_status(&bridge, status.state, status.reason)
                     .await;

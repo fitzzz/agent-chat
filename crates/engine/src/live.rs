@@ -54,7 +54,7 @@ use tokio::sync::oneshot;
 
 use crate::engine::{
     Caller, ChangeOrigin, ConnId, Direction, Engine, EngineError, InboxEntry, MAX_LABEL_CHARS,
-    MAX_TRACKED_THREADS, Ticket, sanitize_label,
+    MAX_TRACKED_THREADS, PendingTerminalClose, Ticket, sanitize_label,
 };
 use crate::holds::DecideOutcome;
 use crate::origin::{OriginEvidence, PeerRouteKey};
@@ -76,6 +76,14 @@ const CONFINED_TURNS_AAD: &[u8] = b"agentchat/v1/confined-turns";
 /// Encrypted `SecretStore` key persisting parked action-escalation holds across restarts (ES-33).
 pub const ACTION_HOLDS_SECRET_KEY: &str = "agentchat/action-holds";
 const ACTION_HOLDS_AAD: &[u8] = b"agentchat/v1/action-holds";
+/// Encrypted `SecretStore` key persisting pending terminal closures awaiting durable enqueue (`AC134-07`).
+pub const PENDING_TERMINAL_CLOSES_SECRET_KEY: &str = "agentchat/pending-terminal-closes";
+const PENDING_TERMINAL_CLOSES_AAD: &[u8] = b"agentchat/v1/pending-terminal-closes";
+/// Maximum bounded redelivery requeues for unacknowledged directed inbox copies (`AC134-21`).
+const MAX_UNACKED_REQUEUES: u8 = 3;
+/// Bounded busy-operation shadow window (15 minutes) extended when an allowed delegated workspace
+/// tool runs via `PreToolUse -> Allow` (`AC134-09`, `F1`).
+const BUSY_TOOL_GRACE_S: u64 = 900;
 /// Hook reason when a parked action escalation timed out (Wait-or-Park).
 pub const ACTION_WAIT_REASON: &str = "Waiting for owner approval in Agent Chat; do not retry until resumed. Do not call `reply` yet; the ticket stays open until resumed.";
 /// Hook reason when the owner declined an action.
@@ -676,13 +684,31 @@ impl Engine {
         if let Some(proc_ref) = resolved_proc {
             self.record_session_anchor(endpoint, proc_ref).await;
         }
-        // `F-16`: When an endpoint transitions to `Enforced` with pending `awaiting_hook_proof`
-        // catch-up digests, wake listeners and ring the next live item!
+        // `F-16` / `AC134-16` / `F4`: When an endpoint transitions to `Enforced`, replay any
+        // `PendingHookProofEntry` envelopes queued before first proof, unhide `awaiting_hook_proof`
+        // entries, wake listeners, and ring the next live item!
         if !was_enforced && self.guard_status(endpoint) == GuardStatus::Enforced {
-            let has_awaiting = self.state().inbox.iter().any(|e| {
-                e.endpoint.as_ref() == Some(endpoint) && e.awaiting_hook_proof && e.lease.is_none()
-            });
-            if has_awaiting {
+            let has_pending_proof = self
+                .state()
+                .pending_hook_proof
+                .values()
+                .any(|e| &e.endpoint == endpoint);
+            if has_pending_proof {
+                Box::pin(self.replay_pending_hook_proof_for_endpoint(endpoint)).await;
+            }
+            let cleared_awaiting = {
+                let mut st = self.state();
+                let mut count = 0usize;
+                for e in &mut st.inbox {
+                    if e.endpoint.as_ref() == Some(endpoint) && e.awaiting_hook_proof {
+                        e.awaiting_hook_proof = false;
+                        count += 1;
+                    }
+                }
+                count
+            };
+            if cleared_awaiting > 0 {
+                self.persist_inbox().await;
                 self.bump();
                 self.ring_next_live(endpoint).await;
             }
@@ -1944,7 +1970,7 @@ impl Engine {
         let saved_actions = self.load_persisted_action_holds().await;
         let now = self.now();
         let mut restored: Vec<ConfinedTurn> = Vec::new();
-        let mut expired_unanswered: Vec<TaskId> = Vec::new();
+        let mut expired_turns: Vec<(EndpointId, ConfinedTurn, bool)> = Vec::new();
         let mut pruned = false;
         let mut restored_action_cards: Vec<ApprovalCard> = Vec::new();
         let mut actions_pruned = false;
@@ -1960,9 +1986,7 @@ impl Engine {
                 let process_alive = self.guard_status(&ep) == GuardStatus::Enforced;
                 if shadow_expired || marker_expired || !process_alive {
                     self.remove_marker(&ep);
-                    if turn.phase == ConfinePhase::Answering {
-                        expired_unanswered.push(turn.ticket.clone());
-                    }
+                    expired_turns.push((ep, turn, process_alive));
                     pruned = true;
                     continue;
                 }
@@ -2087,9 +2111,24 @@ impl Engine {
                     })));
             }
         }
-        for tk in expired_unanswered {
-            self.close_unanswered_live_turn(&tk, ReleaseReason::ShadowExpired)
-                .await;
+        // `AC134-10`: Run full ticket-scoped cleanup (primary + released optional tickets +
+        // matching tainted lease) for every expired restored turn, and schedule a FIFO wake for
+        // surviving enforced endpoints once startup recovery finishes.
+        for (ep, turn, process_alive) in expired_turns {
+            if turn.phase == ConfinePhase::Answering {
+                let close_reason = if process_alive {
+                    ReleaseReason::ShadowExpired
+                } else {
+                    ReleaseReason::TurnEnded
+                };
+                self.close_unanswered_live_turn(&turn.ticket, close_reason)
+                    .await;
+            }
+            self.complete_released_optional_tickets(&ep, &turn).await;
+            self.clear_tainted_lease_for_ticket(&turn.ticket).await;
+            if process_alive {
+                self.state().startup_ring_endpoints.insert(ep);
+            }
         }
         if pruned {
             self.persist_confined_turns().await;
@@ -2163,6 +2202,9 @@ impl Engine {
                     for tk in &rollback.added_tickets {
                         turn.released_tickets.remove(tk);
                     }
+                    if let Some(prior) = &rollback.prior_turn {
+                        turn.capability = prior.capability;
+                    }
                     Some(turn.clone())
                 } else {
                     None
@@ -2235,10 +2277,17 @@ impl Engine {
             return Err(EngineError::NotFound(format!("inbound ticket {missing}")));
         }
 
+        // `AC134-20`: Use the most restrictive capability across the entire released batch.
+        let batch_read_only = resolved
+            .iter()
+            .any(|(_, cap)| *cap == ConfineCapability::ReadOnly);
+
         // If an active `Cooling` turn is already running for this endpoint and ALL newly released
-        // items are `reply_optional` in the same room, append them to `released_tickets` (`T-03`).
+        // items are `reply_optional` in the same room, append them to `released_tickets` (`T-03`)
+        // and intersect capability with the existing turn (`AC134-20`), persisting the downgraded
+        // marker BEFORE exposing content.
         let all_optional = resolved.iter().all(|(t, _)| t.room.reply_optional);
-        let appended_rollback = if all_optional {
+        let appended_plan = if all_optional {
             let mut st = self.state();
             if let Some(existing) = st.turns.get_mut(endpoint)
                 && existing.phase == ConfinePhase::Cooling
@@ -2254,21 +2303,54 @@ impl Engine {
                         added_tickets.push(t.task.clone());
                     }
                 }
+                let downgraded_cap =
+                    batch_read_only && existing.capability != ConfineCapability::ReadOnly;
+                if downgraded_cap {
+                    existing.capability = ConfineCapability::ReadOnly;
+                }
+                let updated_turn = existing.clone();
                 st.live_turn_reservations.remove(endpoint);
-                Some(ConfineRollback {
-                    endpoint: endpoint.clone(),
-                    prior_turn: Some(prior_turn),
-                    added_tickets,
-                    appended_only: true,
-                })
+                Some((
+                    ConfineRollback {
+                        endpoint: endpoint.clone(),
+                        prior_turn: Some(prior_turn),
+                        added_tickets,
+                        appended_only: true,
+                    },
+                    updated_turn,
+                    downgraded_cap,
+                ))
             } else {
                 None
             }
         } else {
             None
         };
-        if let Some(rollback) = appended_rollback {
-            self.persist_confined_turns_strict().await?;
+        if let Some((rollback, updated_turn, downgraded_cap)) = appended_plan {
+            if downgraded_cap && let Err(err) = self.write_marker(&updated_turn).await {
+                if let Some(prior) = rollback.prior_turn {
+                    self.state().turns.insert(endpoint.clone(), prior);
+                }
+                return Err(err);
+            }
+            if let Err(err) = self.persist_confined_turns_strict().await {
+                if let Some(prior) = rollback.prior_turn {
+                    let _ = self.write_marker(&prior).await;
+                    self.state().turns.insert(endpoint.clone(), prior);
+                }
+                return Err(err);
+            }
+            if downgraded_cap && let Some(session) = updated_turn.session.clone() {
+                let (peer_display, _) = self.peer_display(&updated_turn.peer).await;
+                self.inner
+                    .views
+                    .emit(&DomainEvent::ActiveTurnChanged(Some(ActiveTurnBanner {
+                        session,
+                        peer_display,
+                        read_only: true,
+                        started_at: updated_turn.started_at,
+                    })));
+            }
             for (t, _) in &resolved {
                 if t.state == TaskState::DeliveryUncertain {
                     let _ = self
@@ -2287,9 +2369,13 @@ impl Engine {
             .iter()
             .position(|(t, _)| !t.room.reply_optional)
             .unwrap_or(resolved.len() - 1);
-        let (primary_ticket, raw_cap) = resolved[primary_idx].clone();
+        let (primary_ticket, _raw_cap) = resolved[primary_idx].clone();
         let is_room = primary_ticket.room.room_session.is_some();
-        let primary_cap = raw_cap;
+        let primary_cap = if batch_read_only {
+            ConfineCapability::ReadOnly
+        } else {
+            ConfineCapability::WorkspaceActions
+        };
         let started_in_cooling = primary_ticket.room.reply_optional;
         let phase = if started_in_cooling {
             ConfinePhase::Cooling
@@ -2496,9 +2582,22 @@ impl Engine {
             );
             self.close_unanswered_live_turn(&turn.ticket, reason).await;
         }
-        // `T-03`: Complete ONLY open inbound `reply_optional` tickets that were actually released
-        // into THIS turn (in BOTH `Answering` for non-primary optional siblings AND `Cooling`),
-        // NEVER wildcarding `room_session.is_none()` and NEVER deleting unread `live_deliveries`!
+        self.complete_released_optional_tickets(endpoint, &turn)
+            .await;
+        self.clear_tainted_lease_for_ticket(&turn.ticket).await;
+        self.inner.views.emit(&DomainEvent::ActiveTurnChanged(None));
+        self.state().last_wake_ring_at.remove(endpoint);
+        self.bump();
+        self.ring_next_live(endpoint).await;
+    }
+
+    /// Completes open inbound `reply_optional` tickets actually released into `turn` while
+    /// preserving any unread unleased inbox entries (`T-03`, `AC134-10`).
+    pub(crate) async fn complete_released_optional_tickets(
+        &self,
+        endpoint: &EndpointId,
+        turn: &ConfinedTurn,
+    ) {
         let optional_tickets: Vec<TaskId> = {
             let mut st = self.state();
             let unread_unleased: BTreeSet<TaskId> = st
@@ -2524,8 +2623,6 @@ impl Engine {
                     if !turn.released_tickets.is_empty() {
                         turn.released_tickets.contains(&t.task)
                     } else {
-                        // Legacy persisted turn fallback: never wildcard `room_session.is_none()`,
-                        // and never complete entries still unread in `st.inbox`!
                         turn.room_session.is_some()
                             && t.room.room_session == turn.room_session
                             && !unread_unleased.contains(&t.task)
@@ -2556,17 +2653,159 @@ impl Engine {
             self.persist_live_deliveries().await;
             self.persist_inbound_tickets().await;
         }
-        self.inner.views.emit(&DomainEvent::ActiveTurnChanged(None));
-        self.state().last_wake_ring_at.remove(endpoint);
-        self.bump();
-        self.ring_next_live(endpoint).await;
+    }
+
+    /// Removes and persists any active `TaintedTurnLease` bound strictly to `ticket` (`AC134-06`, `F2`).
+    pub(crate) async fn clear_tainted_lease_for_ticket(&self, ticket: &TaskId) {
+        let removed = {
+            let mut st = self.state();
+            let matching: Vec<EndpointId> = st
+                .leases
+                .iter()
+                .filter(|(_, lease)| lease.ticket == *ticket)
+                .map(|(ep, _)| ep.clone())
+                .collect();
+            let any = !matching.is_empty();
+            for ep in matching {
+                st.leases.remove(&ep);
+            }
+            any
+        };
+        if removed {
+            self.persist_leases().await;
+        }
+    }
+
+    pub(crate) async fn load_pending_terminal_closes(&self) {
+        let loaded = {
+            let _guard = self.inner.secrets_lock.lock().await;
+            self.get_encrypted_secret::<Vec<PendingTerminalClose>>(
+                PENDING_TERMINAL_CLOSES_SECRET_KEY,
+                PENDING_TERMINAL_CLOSES_AAD,
+            )
+            .await
+        };
+        let Some(entries) = loaded else {
+            return;
+        };
+        let mut st = self.state();
+        for entry in entries {
+            st.pending_terminal_closes
+                .insert(entry.ticket.clone(), entry);
+        }
+    }
+
+    pub(crate) async fn persist_pending_terminal_closes(&self) {
+        let _guard = self.inner.secrets_lock.lock().await;
+        let snapshot: Vec<PendingTerminalClose> = self
+            .state()
+            .pending_terminal_closes
+            .values()
+            .cloned()
+            .collect();
+        if let Err(err) = self
+            .put_encrypted_secret(
+                PENDING_TERMINAL_CLOSES_SECRET_KEY,
+                PENDING_TERMINAL_CLOSES_AAD,
+                &snapshot,
+            )
+            .await
+        {
+            tracing::warn!(
+                target: "agentchat::live",
+                %err,
+                "failed to persist pending terminal closes"
+            );
+        }
+    }
+
+    /// Retries sending every durable `PendingTerminalClose` until durably enqueued in the outbox
+    /// (or definitively unsendable), only then retiring recovery state (`AC134-07`, `AC134-11`, `AC134-14`).
+    pub(crate) async fn flush_pending_terminal_closes(&self) {
+        let pending: Vec<PendingTerminalClose> = self
+            .state()
+            .pending_terminal_closes
+            .values()
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for entry in pending {
+            if let Err(err) = self
+                .inner
+                .store
+                .task_set(&entry.ticket, entry.state, entry.reason, None)
+                .await
+            {
+                tracing::warn!(
+                    target: "agentchat::live",
+                    ticket = %entry.ticket,
+                    %err,
+                    "transient task_set failure during pending terminal close; will retry"
+                );
+                continue;
+            }
+            self.set_ticket_state(&entry.ticket, entry.state, entry.reason);
+            let status_body = agentchat_protocol::EnvelopeBody {
+                thread: entry.thread.clone(),
+                task: entry.wire_task.clone(),
+                seq: entry.seq.saturating_add(1),
+                hops: 0,
+                target: entry.target.clone(),
+                binding_generation: 0,
+                kind: agentchat_protocol::BodyKind::Status(agentchat_protocol::StatusUpdate {
+                    state: entry.state,
+                    reason: entry.reason,
+                }),
+            };
+            let res = self
+                .send_body(&entry.peer, &entry.grant, status_body, false)
+                .await;
+            let settled = matches!(
+                res,
+                Ok(crate::pipeline::outbound::SendOutcome::Sent { .. })
+                    | Ok(crate::pipeline::outbound::SendOutcome::Blocked(
+                        agentchat_protocol::ReasonCode::NotAuthorized
+                            | agentchat_protocol::ReasonCode::Expired
+                    ))
+                    | Err(EngineError::NotFound(_) | EngineError::Forbidden(_))
+            );
+            if !settled {
+                continue;
+            }
+            self.forget_stored_inbound_ticket(&entry.ticket).await;
+            self.remove_local_task_bridge(&entry.ticket).await;
+            if let Some(ref room_session) = entry.host_directed_room {
+                self.settle_bystander_host_decline(
+                    room_session,
+                    &entry.grant,
+                    &entry.peer.participant,
+                    &entry.thread,
+                )
+                .await;
+            }
+            if self
+                .state()
+                .pending_terminal_closes
+                .remove(&entry.ticket)
+                .is_some()
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_pending_terminal_closes().await;
+            self.bump();
+        }
     }
 
     /// Cleanly closes an unanswered live turn without creating a `HoldReason::NoAnswer` tray
-    /// approval modal (Fitz decision 1a). Releases `live_deliveries` and inbox entries, moves the
-    /// open inbound ticket to a terminal non-blocking state (`Canceled` when explicitly stopped by
-    /// the owner, `Failed` with `ReasonCode::Unavailable` otherwise), and notifies the sender so
-    /// waiting peers unblock immediately.
+    /// approval modal (Fitz decision 1a). Serializes against in-flight `reply` (`AC134-05`),
+    /// preserves unacknowledged directed inbox copies on `ShadowExpired` (`AC134-21`), clears
+    /// matching tainted leases (`AC134-06` / `F2`), persists a durable `PendingTerminalClose`
+    /// before retiring recovery state (`AC134-07`), and settles host-directed bystanders (`AC134-11`).
     pub(crate) async fn close_unanswered_live_turn(&self, ticket: &TaskId, reason: ReleaseReason) {
         let is_reply_optional = {
             let st = self.state();
@@ -2583,8 +2822,123 @@ impl Engine {
                 .await;
             return;
         }
-        let delivery = self.state().live_deliveries.remove(ticket);
-        if delivery.is_some() {
+        // `AC134-05`: Never race an in-flight `reply`; defer closure until `reply` finishes.
+        let close_claim = match self.try_claim_reply(ticket) {
+            Ok(claim) => claim,
+            Err(_) => {
+                self.state()
+                    .deferred_unanswered_close
+                    .insert(ticket.clone(), reason);
+                return;
+            }
+        };
+
+        // `AC134-21`: If the MCP client disconnected or the daemon restarted before `mcp.ack`,
+        // an unleased copy remains in `st.inbox`. On `ShadowExpired` (not explicit `OwnerStopped`
+        // or `TurnEnded`), retain and requeue it with a bounded retry limit instead of failing it.
+        if reason == ReleaseReason::ShadowExpired {
+            let requeued = {
+                let mut st = self.state();
+                if let Some(entry) = st.inbox.iter_mut().find(|e| {
+                    e.item.ticket == *ticket
+                        && e.live_capability.is_some()
+                        && e.lease.is_none()
+                        && !e.human_only
+                }) && entry.requeue_count < MAX_UNACKED_REQUEUES
+                {
+                    entry.requeue_count = entry.requeue_count.saturating_add(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if requeued {
+                self.clear_tainted_lease_for_ticket(ticket).await;
+                self.persist_inbox().await;
+                self.bump();
+                drop(close_claim);
+                return;
+            }
+        }
+
+        self.clear_tainted_lease_for_ticket(ticket).await;
+
+        let ticket_snap = self.ticket(ticket).filter(|t| t.can_resume_inbound());
+        let delivery_snap = self.state().live_deliveries.get(ticket).cloned();
+        if let Some(ref tk) = ticket_snap {
+            let state = match reason {
+                ReleaseReason::OwnerStopped => TaskState::Canceled,
+                ReleaseReason::TurnEnded
+                | ReleaseReason::HumanTookOver
+                | ReleaseReason::ShadowExpired => TaskState::Failed,
+            };
+            let code = Some(agentchat_protocol::ReasonCode::Unavailable);
+            let wire_task = self
+                .bridge_receiver_to_asker(ticket)
+                .unwrap_or_else(|| ticket.clone());
+            let (peer, grant, thread, seq, target) = if let Some(ref delivery) = delivery_snap {
+                let d = delivery.get();
+                (
+                    d.from.clone(),
+                    d.grant.clone(),
+                    d.body.thread.clone(),
+                    d.body.seq,
+                    d.body.target.clone(),
+                )
+            } else {
+                // `AC134-06` / `F2`: Owner-approved group turns have no `live_deliveries` record;
+                // build the status route from the authenticated `Ticket` metadata.
+                (
+                    tk.peer.clone(),
+                    tk.grant.clone(),
+                    tk.thread.clone(),
+                    tk.seq,
+                    tk.session.clone(),
+                )
+            };
+            // `AC134-11`: Identify host-directed group asks so bystanders' quiet ride-alongs wake.
+            let host_directed_room = tk.room.room_session.as_ref().and_then(|rs| {
+                let is_host_member = self
+                    .state()
+                    .host_rooms
+                    .get(rs)
+                    .is_some_and(|hr| hr.active && hr.members.contains_key(&grant));
+                (!tk.room.reply_optional && tk.room.room_host == Some(self.me()) && is_host_member)
+                    .then(|| rs.clone())
+            });
+            let pending = PendingTerminalClose {
+                ticket: ticket.clone(),
+                wire_task,
+                peer,
+                grant,
+                thread,
+                seq,
+                target,
+                state,
+                reason: code,
+                host_directed_room,
+            };
+            // `AC134-07`: Persist `PendingTerminalClose` BEFORE removing recovery state.
+            self.state()
+                .pending_terminal_closes
+                .insert(ticket.clone(), pending);
+            self.persist_pending_terminal_closes().await;
+
+            match self.inner.store.task_set(ticket, state, code, None).await {
+                Ok(()) => self.set_ticket_state(ticket, state, code),
+                Err(err) => {
+                    tracing::warn!(
+                        target: "agentchat::live",
+                        ticket = %ticket,
+                        %err,
+                        "transient task_set failure during unanswered live turn close; pending_terminal_closes will retry"
+                    );
+                }
+            }
+        }
+
+        let removed_delivery = self.state().live_deliveries.remove(ticket).is_some();
+        if removed_delivery {
             self.persist_live_deliveries().await;
         }
         {
@@ -2593,28 +2947,12 @@ impl Engine {
                 .retain(|e| !(e.item.ticket == *ticket && e.live_capability.is_some()));
         }
         self.persist_inbox().await;
-        let still_open = self.ticket(ticket).is_some_and(|t| t.can_resume_inbound());
-        if still_open {
-            let state = match reason {
-                ReleaseReason::OwnerStopped => TaskState::Canceled,
-                ReleaseReason::TurnEnded
-                | ReleaseReason::HumanTookOver
-                | ReleaseReason::ShadowExpired => TaskState::Failed,
-            };
-            let code = Some(agentchat_protocol::ReasonCode::Unavailable);
-            let _ = self.inner.store.task_set(ticket, state, code, None).await;
-            self.set_ticket_state(ticket, state, code);
-            self.forget_stored_inbound_ticket(ticket).await;
-            if let Some(delivery) = delivery {
-                let d = delivery.get();
-                let _ = self
-                    .send_status(&d.from, &d.grant, &d.body, state, code)
-                    .await;
-            } else {
-                self.remove_local_task_bridge(ticket).await;
-            }
+
+        if ticket_snap.is_some() {
+            self.flush_pending_terminal_closes().await;
             self.bump();
         }
+        drop(close_claim);
     }
 
     /// Converts an auto-live request into an owner hold with an explicit `HoldReason` (ES-06,
@@ -2971,6 +3309,27 @@ impl Engine {
             return Some(allow());
         }
         if !is_pre_tool {
+            // `AC134-09` / `F1`: Non-Stop hook heartbeats (e.g., `PostToolUse`) keep the active
+            // turn's shadow deadline alive without shortening a longer busy-operation window.
+            let now = self.now();
+            let renewed = {
+                let mut st = self.state();
+                if let Some(t) = st.turns.get_mut(endpoint) {
+                    let next_shadow =
+                        now.saturating_add_secs(u64::from(self.limits().wake_grace_s));
+                    if next_shadow > t.shadow_deadline {
+                        t.shadow_deadline = next_shadow;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if renewed {
+                self.persist_confined_turns().await;
+            }
             return Some(allow());
         }
         Some(self.confined_pre_tool_use(endpoint, turn, payload).await)
@@ -3072,7 +3431,44 @@ impl Engine {
             path_allowed,
         );
         let preview = match verdict {
-            ConfineVerdict::Allow => return allow(),
+            ConfineVerdict::Allow => {
+                // `AC134-09` / `F1`: An allowed non-read workspace/harness tool (e.g., a long
+                // `cargo test` run or a write/command waiting on the host harness's native
+                // permission prompt) may stay busy beyond `wake_grace_s` (120 s) with no
+                // intermediate `PreToolUse`. Extend the bounded busy window to `marker_ttl_s`.
+                let is_agentchat_tool = tool_name.starts_with("mcp__agent-chat__")
+                    || tool_name.starts_with("mcp__agentchat__")
+                    || tool_name.starts_with("mcp__agent_chat__");
+                if !is_read && !is_agentchat_tool && turn.phase == ConfinePhase::Answering {
+                    let busy_deadline =
+                        now.saturating_add_secs(self.marker_ttl_s().max(BUSY_TOOL_GRACE_S));
+                    let extended_turn = {
+                        let mut st = self.state();
+                        if let Some(t) = st.turns.get_mut(endpoint)
+                            && t.ticket == turn.ticket
+                            && t.phase == ConfinePhase::Answering
+                        {
+                            let mut changed = false;
+                            if busy_deadline > t.shadow_deadline {
+                                t.shadow_deadline = busy_deadline;
+                                changed = true;
+                            }
+                            if busy_deadline > t.marker_expires_at {
+                                t.marker_expires_at = busy_deadline;
+                                changed = true;
+                            }
+                            changed.then(|| t.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(t) = extended_turn {
+                        let _ = self.write_marker(&t).await;
+                        self.persist_confined_turns().await;
+                    }
+                }
+                return allow();
+            }
             ConfineVerdict::HardDeny(reason) => return block(reason),
             ConfineVerdict::NeedsOwnerApproval(preview) => preview,
         };
@@ -3645,6 +4041,8 @@ mod tests {
             room_session: None,
             room_host: None,
             source_envelope_id: None,
+            explicit_read_only_clamp: live,
+            requeue_count: 0,
         }
     }
 
@@ -3920,6 +4318,582 @@ mod tests {
         assert_eq!(
             parse_mcp_endpoint_process_ref(&EndpointId("ep_mcp_0-1000_0123456789abcdef".into())),
             None
+        );
+    }
+
+    async fn unit_live_engine(tag: &str) -> (Engine, EndpointId, SharedSessionId, GrantId) {
+        use agentchat_ports::Store as _;
+        use std::sync::Arc;
+        let ep = EndpointId(format!("ep_mcp_{tag}"));
+        let endpoints = Arc::new(agentchat_testkit::FakeEndpoints::new(vec![
+            agentchat_ports::EndpointSummary {
+                id: ep.clone(),
+                title: "unit".into(),
+                runs_in: "Claude Code".into(),
+                connector_id: "claude-code".into(),
+                wakes_by_itself: true,
+                cwd: None,
+                repo_root: None,
+            },
+        ]));
+        let store = Arc::new(agentchat_testkit::InMemoryStore::new());
+        let net = agentchat_testkit::SimNet::new();
+        let clock: Arc<dyn agentchat_ports::Clock> =
+            Arc::new(agentchat_testkit::FakeClock::new(10_000));
+        let entropy: Arc<dyn agentchat_ports::Entropy> =
+            Arc::new(agentchat_testkit::SeededEntropy::new(77));
+        let ids = crate::rng::IdGen::new(Arc::clone(&clock), Arc::clone(&entropy));
+        let root =
+            std::env::temp_dir().join(format!("agentchat-live-unit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let platform = agentchat_testkit::fake_daemon_platform(root);
+        let identity = crate::identity::LocalIdentity::load_or_create(
+            platform.secrets.as_ref(),
+            &ids,
+            "Alice",
+        )
+        .await
+        .unwrap();
+        let link = Arc::new(net.attach(identity.me(), agentchat_ports::LinkKind::Relay));
+        let cfg = crate::DaemonConfig {
+            write_private_file: Some(Arc::new(|path: &std::path::Path, bytes: &[u8]| {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(path, bytes).map_err(|e| e.to_string())
+            })),
+            ..crate::DaemonConfig::default()
+        };
+        let engine = Engine::new(
+            crate::DaemonParts {
+                store: Arc::clone(&store) as Arc<dyn agentchat_ports::Store>,
+                link,
+                directory: Arc::new(agentchat_testkit::FakeDirectory::default()),
+                endpoints,
+                answerers: vec![],
+                platform,
+                clock,
+                entropy,
+            },
+            cfg,
+            identity,
+        );
+        let sid = SharedSessionId::from_timestamp_and_random(1, [0x41; 10]);
+        let gid = GrantId::from_timestamp_and_random(1, [0x42; 10]);
+        store
+            .put_shared_session(&SharedSessionRecord {
+                id: sid.clone(),
+                endpoint: ep.clone(),
+                title: "unit".into(),
+                runs_in: "Claude Code".into(),
+                mode: agentchat_protocol::AnsweringMode::LiveReadOnly,
+                binding_generation: 0,
+                shared_paths: vec![".".into()],
+                repo_root: None,
+                stopped: false,
+                action_policy: None,
+                is_grantee: false,
+            })
+            .await
+            .unwrap();
+        store
+            .put_grant(&agentchat_policy::GrantSnapshot {
+                id: gid.clone(),
+                session: sid.clone(),
+                mode: agentchat_protocol::AnsweringMode::LiveReadOnly,
+                grantee_devices: vec![test_me()],
+                intents: BTreeSet::from([Intent::Ask, Intent::RequestAction]),
+                expires_at: None,
+                revoked: false,
+                muted: false,
+                action_policy: None,
+            })
+            .await
+            .unwrap();
+        engine.record_hook_heartbeat(&ep, "claude");
+        (engine, ep, sid, gid)
+    }
+
+    #[tokio::test]
+    async fn ac134_05_deferred_close_respects_replying_tickets_claim() {
+        let (engine, ep, sid, gid) = unit_live_engine("ac05").await;
+        let tk = TaskId::from_timestamp_and_random(5, [5; 10]);
+        engine.state().tickets.insert(
+            tk.clone(),
+            Ticket {
+                task: tk.clone(),
+                thread: ThreadId::from_timestamp_and_random(5, [6; 10]),
+                direction: Direction::Inbound,
+                peer: test_me(),
+                grant: gid,
+                session: Some(sid),
+                endpoint: Some(ep),
+                intent: Intent::Ask,
+                state: TaskState::Working,
+                reason: None,
+                reply_text: None,
+                provenance: None,
+                reply_source: PeerOrigin::Peer,
+                reply_from: None,
+                origin_evidence: None,
+                seq: 1,
+                created_at: Timestamp(10),
+                waiting: 0,
+                content_waiters: 0,
+                live_approved: true,
+                room: crate::room::RoomTicketMeta::default(),
+            },
+        );
+        let claim = engine.try_claim_reply(&tk).unwrap();
+        engine
+            .close_unanswered_live_turn(&tk, ReleaseReason::OwnerStopped)
+            .await;
+        assert_eq!(
+            engine.state().deferred_unanswered_close.get(&tk),
+            Some(&ReleaseReason::OwnerStopped),
+            "closure while reply owns ticket must defer instead of racing"
+        );
+        assert_eq!(
+            engine.ticket(&tk).unwrap().state,
+            TaskState::Working,
+            "ticket must stay open while reply owns claim"
+        );
+        drop(claim);
+    }
+
+    #[tokio::test]
+    async fn ac134_07_pending_terminal_close_persists_and_reloads() {
+        let (engine, _ep, sid, gid) = unit_live_engine("ac07").await;
+        let tk = TaskId::from_timestamp_and_random(7, [7; 10]);
+        let rec = PendingTerminalClose {
+            ticket: tk.clone(),
+            wire_task: tk.clone(),
+            peer: test_me(),
+            grant: gid,
+            thread: ThreadId::from_timestamp_and_random(7, [8; 10]),
+            seq: 1,
+            target: Some(sid),
+            state: TaskState::Failed,
+            reason: Some(agentchat_protocol::ReasonCode::Unavailable),
+            host_directed_room: None,
+        };
+        engine
+            .state()
+            .pending_terminal_closes
+            .insert(tk.clone(), rec.clone());
+        engine.persist_pending_terminal_closes().await;
+        engine.state().pending_terminal_closes.clear();
+        engine.load_pending_terminal_closes().await;
+        assert_eq!(engine.state().pending_terminal_closes.get(&tk), Some(&rec));
+    }
+
+    #[tokio::test]
+    async fn ac134_08_load_room_relays_reconstructs_pending_terminal_on_crash() {
+        let (engine, _ep, sid, gid) = unit_live_engine("ac08").await;
+        let hub_task = TaskId::from_timestamp_and_random(8, [8; 10]);
+        let asker_task = TaskId::from_timestamp_and_random(8, [9; 10]);
+        let bridge = crate::room::RoomRelayBridge {
+            hub_task: hub_task.clone(),
+            room_session: sid.clone(),
+            asker_task,
+            asker_device: test_me(),
+            asker_grant: gid.clone(),
+            asker_author: agentchat_protocol::RoomAuthor {
+                participant: test_me().participant,
+                device: test_me().device,
+                handle: "kris".into(),
+                display_name: "Kris".into(),
+                session_title: String::new(),
+            },
+            target_device: test_me(),
+            target_grant: gid.clone(),
+            target_send_grant: Some(gid),
+            target_author: agentchat_protocol::RoomAuthor {
+                participant: test_me().participant,
+                device: test_me().device,
+                handle: "lum".into(),
+                display_name: "Lum".into(),
+                session_title: String::new(),
+            },
+            thread: ThreadId::from_timestamp_and_random(8, [10; 10]),
+            question_text: String::new(),
+            created_at: Timestamp(10_000),
+            forwarded: true,
+            legacy_broadcast: false,
+            pending_terminal: None,
+            owner_participant: None,
+            server_url: None,
+        };
+        engine.state().room_relays.insert(hub_task.clone(), bridge);
+        engine.persist_room_relays().await;
+        // Commit terminal Failed on hub_task WITHOUT persisting pending_terminal (crash simulation).
+        engine
+            .inner
+            .store
+            .task_set(
+                &hub_task,
+                TaskState::Failed,
+                Some(agentchat_protocol::ReasonCode::Unavailable),
+                None,
+            )
+            .await
+            .unwrap();
+        engine.state().room_relays.clear();
+        engine.load_room_relays().await;
+        let restored = engine
+            .state()
+            .room_relays
+            .get(&hub_task)
+            .cloned()
+            .expect("bridge must NOT be pruned when hub_task committed terminal Failed");
+        assert_eq!(
+            restored.pending_terminal,
+            Some((
+                TaskState::Failed,
+                Some(agentchat_protocol::ReasonCode::Unavailable)
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn ac134_13_ac134_19_legacy_v0133_room_entry_and_catchup_risk_chips() {
+        let (engine, ep, sid, gid) = unit_live_engine("ac13").await;
+        let tk = TaskId::from_timestamp_and_random(13, [13; 10]);
+        let th = ThreadId::from_timestamp_and_random(13, [14; 10]);
+        engine.state().tickets.insert(
+            tk.clone(),
+            Ticket {
+                task: tk.clone(),
+                thread: th.clone(),
+                direction: Direction::Inbound,
+                peer: test_me(),
+                grant: gid.clone(),
+                session: Some(sid.clone()),
+                endpoint: Some(ep.clone()),
+                intent: Intent::Ask,
+                state: TaskState::Working,
+                reason: None,
+                reply_text: None,
+                provenance: None,
+                reply_source: PeerOrigin::Peer,
+                reply_from: None,
+                origin_evidence: None,
+                seq: 1,
+                created_at: Timestamp(10),
+                waiting: 0,
+                content_waiters: 0,
+                live_approved: true,
+                room: crate::room::RoomTicketMeta {
+                    reply_optional: true,
+                    room_session: Some(sid.clone()),
+                    room_host: Some(test_me()),
+                    room_author_label: None,
+                    room_to_label: None,
+                },
+            },
+        );
+        // Simulate unread v0.133 room entry (`live_capability: Some(ReadOnly)`, `explicit_read_only_clamp: false`).
+        let mut legacy_entry = entry(13, 1, true);
+        legacy_entry.endpoint = Some(ep.clone());
+        legacy_entry.item.ticket = tk.clone();
+        legacy_entry.room_session = Some(sid.clone());
+        legacy_entry.reply_optional = true;
+        legacy_entry.explicit_read_only_clamp = false;
+        assert!(matches!(
+            engine
+                .revalidate_queued_request_entry(&ep, &legacy_entry)
+                .await,
+            crate::ask::RevalidateOutcome::Keep(Some(ConfineCapability::WorkspaceActions))
+        ));
+        legacy_entry.explicit_read_only_clamp = true;
+        assert!(matches!(
+            engine
+                .revalidate_queued_request_entry(&ep, &legacy_entry)
+                .await,
+            crate::ask::RevalidateOutcome::Keep(Some(ConfineCapability::ReadOnly))
+        ));
+
+        // `AC134-19`: Mint a real Ring-0 catch-up delivery carrying risk_chips and verify
+        // clamping the session before pull converts the optional digest to ConvertToHumanOnly!
+        let rng = agentchat_testkit::SeededEntropy::new(19);
+        let me = engine.me();
+        let keys = engine.keys_snapshot();
+        let pub_keys = engine.public_keys();
+        let limits = agentchat_policy::Limits::default();
+        let replay_body = agentchat_protocol::EnvelopeBody {
+            thread: th.clone(),
+            task: tk.clone(),
+            seq: 0,
+            hops: 0,
+            target: Some(sid.clone()),
+            binding_generation: 0,
+            kind: agentchat_protocol::BodyKind::Control(
+                agentchat_protocol::Control::RoomHistoryReplay {
+                    grant: gid.clone(),
+                    session: sid.clone(),
+                    epoch: 1,
+                    from_seq: 1,
+                    to_seq: 1,
+                    entries: vec![],
+                    truncated: false,
+                },
+            ),
+        };
+        let hdr = agentchat_protocol::EnvelopeHeader {
+            v: agentchat_protocol::PROTOCOL_VERSION,
+            id: agentchat_protocol::EnvelopeId::from_timestamp_and_random(13, [15; 10]),
+            from: me.clone(),
+            to: me.clone(),
+            to_kem_key: pub_keys.kem_key_id.clone(),
+            grant: gid.clone(),
+            sent_at: Timestamp(10_000),
+            ttl_s: 3600,
+            suite: pub_keys.suite,
+        };
+        let out_verdict = agentchat_policy::evaluate_outbound(
+            replay_body.clone(),
+            &agentchat_policy::OutboundContext {
+                now: Timestamp(10_000),
+                envelope_id: hdr.id.clone(),
+                limits: &limits,
+                tainted_turn_active: false,
+                allow_redacted_low: false,
+            },
+            &engine.inner.scanner.read().unwrap(),
+        );
+        let agentchat_policy::OutboundVerdict::Send(cleared_out) = out_verdict else {
+            panic!("expected Send");
+        };
+        let sealed = crate::pipeline::outbound::seal(
+            &hdr,
+            &cleared_out,
+            &keys,
+            &pub_keys,
+            &mut crate::rng::EntropyRng(&rng),
+        )
+        .unwrap();
+        let opened = agentchat_crypto::open_envelope(&sealed, &me, &pub_keys, &me, &keys).unwrap();
+        let catchup_delivery = agentchat_policy::build_room_catchup_delivery(
+            &opened,
+            &replay_body,
+            tk.clone(),
+            th,
+            sid.clone(),
+            agentchat_protocol::RoomTag {
+                session: sid.clone(),
+                seq: 1,
+                author: None,
+                to: vec![],
+                reply_expected: false,
+                quiet: false,
+                auto: false,
+                in_reply_to: None,
+                to_sessions: vec![],
+                auto_paused_notice: false,
+            },
+            "Missed messages".into(),
+            vec!["destructive_git".into()],
+            Timestamp(10_000),
+        )
+        .expect("catchup delivery minted");
+        assert_eq!(catchup_delivery.get().risk_chips, vec!["destructive_git"]);
+        engine
+            .state()
+            .live_deliveries
+            .insert(tk.clone(), catchup_delivery);
+        engine
+            .set_session_action_policy(
+                &Caller::human(ClientKind::Shell),
+                &sid,
+                Some(ActionPolicy::AskBeforeActions),
+                ChangeOrigin::Local,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            engine
+                .revalidate_queued_request_entry(&ep, &legacy_entry)
+                .await,
+            crate::ask::RevalidateOutcome::ConvertToHumanOnly
+        ));
+    }
+
+    #[tokio::test]
+    async fn ac134_14_restore_holds_defers_legacy_no_answer_without_popup() {
+        let (engine, _ep, sid, gid) = unit_live_engine("ac14").await;
+        let tk_no_ans = TaskId::from_timestamp_and_random(14, [14; 10]);
+        let tk_amf = TaskId::from_timestamp_and_random(14, [15; 10]);
+        let hold_no_ans = HoldId::from_timestamp_and_random(14, [16; 10]);
+        let hold_amf = HoldId::from_timestamp_and_random(14, [17; 10]);
+
+        let rng = agentchat_testkit::SeededEntropy::new(14);
+        let me = engine.me();
+        let keys = engine.keys_snapshot();
+        let pub_keys = engine.public_keys();
+        let limits = agentchat_policy::Limits::default();
+
+        let mint_held_record = |tk: TaskId,
+                                env_byte: u8,
+                                mode: agentchat_protocol::AnsweringMode,
+                                escalate_no_answer: bool| {
+            let body = agentchat_protocol::EnvelopeBody {
+                thread: ThreadId::from_timestamp_and_random(14, [env_byte; 10]),
+                task: tk,
+                seq: 1,
+                hops: 0,
+                target: Some(sid.clone()),
+                binding_generation: 0,
+                kind: agentchat_protocol::BodyKind::Request(agentchat_protocol::Request {
+                    intent: Intent::Ask,
+                    text: "hello".into(),
+                    refs: vec![],
+                    turn_budget: None,
+                    room: None,
+                }),
+            };
+            let hdr = agentchat_protocol::EnvelopeHeader {
+                v: agentchat_protocol::PROTOCOL_VERSION,
+                id: agentchat_protocol::EnvelopeId::from_timestamp_and_random(14, [env_byte; 10]),
+                from: me.clone(),
+                to: me.clone(),
+                to_kem_key: pub_keys.kem_key_id.clone(),
+                grant: gid.clone(),
+                sent_at: Timestamp(10_000),
+                ttl_s: 3600,
+                suite: pub_keys.suite,
+            };
+            let agentchat_policy::OutboundVerdict::Send(cleared_out) =
+                agentchat_policy::evaluate_outbound(
+                    body.clone(),
+                    &agentchat_policy::OutboundContext {
+                        now: Timestamp(10_000),
+                        envelope_id: hdr.id.clone(),
+                        limits: &limits,
+                        tainted_turn_active: false,
+                        allow_redacted_low: false,
+                    },
+                    &engine.inner.scanner.read().unwrap(),
+                )
+            else {
+                panic!("expected Send");
+            };
+            let sealed = crate::pipeline::outbound::seal(
+                &hdr,
+                &cleared_out,
+                &keys,
+                &pub_keys,
+                &mut crate::rng::EntropyRng(&rng),
+            )
+            .unwrap();
+            let opened =
+                agentchat_crypto::open_envelope(&sealed, &me, &pub_keys, &me, &keys).unwrap();
+            let grant = agentchat_policy::GrantSnapshot {
+                id: gid.clone(),
+                session: sid.clone(),
+                mode,
+                grantee_devices: vec![me.clone()],
+                intents: BTreeSet::from([Intent::Ask]),
+                expires_at: None,
+                revoked: false,
+                muted: false,
+                action_policy: None,
+            };
+            let verdict = agentchat_policy::evaluate_inbound(
+                &opened,
+                &body,
+                &agentchat_policy::InboundContext {
+                    now: Timestamp(10_000),
+                    limits: &limits,
+                    already_seen: false,
+                    sender_pinned: true,
+                    grant: Some(&grant),
+                    matching_open_ticket: false,
+                    owner_paused: false,
+                    window_requests: 0,
+                    budget_exceeded: false,
+                    thread_auto_turns: 0,
+                    identical_repeat_count: 0,
+                    repo_policy: None,
+                    live_confinement_active: true,
+                    act_grant: None,
+                },
+            );
+            let held = if escalate_no_answer {
+                let agentchat_policy::InboundVerdict::Deliver(delivery) = verdict else {
+                    panic!("expected Deliver");
+                };
+                agentchat_policy::escalate_cleared(
+                    &delivery,
+                    HoldReason::NoAnswer,
+                    &[],
+                    Timestamp(10_000),
+                )
+                .unwrap()
+            } else {
+                let agentchat_policy::InboundVerdict::Hold(h) = verdict else {
+                    panic!("expected Hold");
+                };
+                h
+            };
+            agentchat_policy::to_record(&held, &engine.inner.identity.clearance)
+        };
+
+        engine
+            .inner
+            .store
+            .hold_put(
+                &hold_no_ans,
+                &mint_held_record(
+                    tk_no_ans.clone(),
+                    20,
+                    agentchat_protocol::AnsweringMode::LiveReadOnly,
+                    true,
+                ),
+            )
+            .await
+            .unwrap();
+        engine
+            .inner
+            .store
+            .hold_put(
+                &hold_amf,
+                &mint_held_record(
+                    tk_amf.clone(),
+                    21,
+                    agentchat_protocol::AnsweringMode::AskMeFirst,
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+
+        let _ = engine.restore_holds().await;
+        assert_eq!(engine.state().holds.len(), 1);
+        assert!(engine.state().holds.contains_key(&hold_amf));
+        assert!(!engine.state().holds.contains_key(&hold_no_ans));
+        assert_eq!(engine.state().legacy_no_answer_holds.len(), 1);
+
+        engine.reconcile_legacy_no_answer_holds().await;
+        assert!(engine.state().legacy_no_answer_holds.is_empty());
+        assert_eq!(
+            engine
+                .inner
+                .store
+                .task_get(&tk_no_ans)
+                .await
+                .unwrap()
+                .map(|t| t.0),
+            Some(TaskState::Failed)
+        );
+        assert!(
+            engine
+                .inner
+                .store
+                .hold_take(&hold_no_ans)
+                .await
+                .unwrap()
+                .is_none(),
+            "legacy NoAnswer hold must be removed from store"
         );
     }
 }

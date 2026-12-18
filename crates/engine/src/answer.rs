@@ -726,6 +726,8 @@ impl Engine {
                         room_session: None,
                         room_host: None,
                         source_envelope_id: None,
+                        explicit_read_only_clamp: false,
+                        requeue_count: 0,
                     });
                     true
                 } else {

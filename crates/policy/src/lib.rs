@@ -1719,6 +1719,14 @@ fn evaluate_request(
     ev.pass(Stage::RateAndBudget);
 
     if consumes_budget && ctx.thread_auto_turns >= limits.max_auto_round_trips_per_thread {
+        if live_harness_unclamped {
+            return ev.reject(
+                Stage::LoopBreaker,
+                "g9:auto_round_trip_cap",
+                ReasonCode::RateLimited,
+                true,
+            );
+        }
         return hold(
             ev,
             Stage::LoopBreaker,
@@ -2059,6 +2067,7 @@ pub fn build_room_catchup_delivery(
     target_session: SharedSessionId,
     room_tag: RoomTag,
     sanitized_digest: String,
+    risk_chips: Vec<String>,
     now: Timestamp,
 ) -> Option<Cleared<InboundDelivery>> {
     if body.hops != 0
@@ -2070,6 +2079,13 @@ pub fn build_room_catchup_delivery(
         return None;
     }
     let header = opened.header();
+    let mut deduped_chips: Vec<String> = Vec::new();
+    for chip in risk_chips {
+        if !deduped_chips.contains(&chip) {
+            deduped_chips.push(chip);
+        }
+    }
+    let has_chips = !deduped_chips.is_empty();
     let delivery = InboundDelivery {
         envelope_id: header.id.clone(),
         from: header.from.clone(),
@@ -2092,18 +2108,27 @@ pub fn build_room_catchup_delivery(
         route: Route::AutoLiveReadOnly,
         sanitized_text: sanitized_digest,
         removal_stats: RemovalStats::default(),
-        risk_chips: Vec::new(),
+        risk_chips: deduped_chips,
         resolved_target: Some(target_session),
         sent_at: Some(header.sent_at),
     };
+    let mut stages = Vec::new();
+    if has_chips {
+        stages.push(StageOutcome {
+            stage: Stage::IntentAndRisk,
+            passed: true,
+            note: Some("g12:tripwire_informational".to_string()),
+        });
+    }
+    stages.push(StageOutcome {
+        stage: Stage::Route,
+        passed: true,
+        note: Some("control:room_history_catchup".to_string()),
+    });
     let receipt = Receipt {
         envelope_id: header.id.clone(),
         evaluated_at: now,
-        stages: vec![StageOutcome {
-            stage: Stage::Route,
-            passed: true,
-            note: Some("control:room_history_catchup".to_string()),
-        }],
+        stages,
         redactions: 0,
     };
     Some(Cleared::mint(delivery, receipt))

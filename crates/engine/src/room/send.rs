@@ -158,9 +158,14 @@ impl Engine {
         confined: Option<&ConfinedTurn>,
         legacy_inform_coerced: bool,
     ) -> Result<(AskResult, Option<DeliveryId>), EngineError> {
-        // Refuse non-`Ask` intents (`RequestAction`, `Handoff`) in group chats (`T-19`).
+        // Refuse `Handoff` (and `RequestAction` from modern `CAP_MESSAGE_V1` shims) in group chats
+        // (`T-19`), while allowing pre-unification legacy shims lacking `CAP_MESSAGE_V1` to send
+        // `RequestAction` onto the wire so each recipient's policy evaluates it (`AC134-12`).
         let effective_intent = agentchat_policy::canonical_request_intent(params.intent);
-        if effective_intent != Intent::Ask {
+        let legacy_action_allowed = effective_intent == Intent::RequestAction
+            && !caller.has_capability(agentchat_ipc_contract::CAP_MESSAGE_V1)
+            && !caller.has_capability(agentchat_ipc_contract::CAP_ROOM_V1);
+        if effective_intent != Intent::Ask && !legacy_action_allowed {
             return Err(EngineError::Invalid(
                 "group chats only support normal messages (`ask`), not action or handoff intents"
                     .to_string(),

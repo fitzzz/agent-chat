@@ -201,6 +201,7 @@ struct Session {
     peer_pid: Option<Pid>,
     caller: Caller,
     screens: Vec<Screen>,
+    is_legacy_antigravity_shim: bool,
 }
 
 /// RAII guard ensuring any unacked inbox leases owned by a connection are released on exit,
@@ -621,10 +622,14 @@ impl IpcServer {
         } else {
             None
         };
-        let daemon_build = self.engine.daemon_build_info(
+        let shim_harness = pending_shim.as_ref().and_then(|s| s.harness.as_deref());
+        let is_legacy_antigravity_shim =
+            Engine::is_legacy_antigravity_shim(shim_harness, client_build.as_ref());
+        let daemon_build = self.engine.daemon_build_info_with_harness(
             client_build.as_ref(),
             started_at_ms,
             exe_path.as_deref(),
+            shim_harness,
         );
         let result = HelloResult {
             ipc_version: IPC_VERSION,
@@ -639,6 +644,7 @@ impl IpcServer {
                 peer_pid: pid,
                 caller,
                 screens: Vec::new(),
+                is_legacy_antigravity_shim,
             },
             resp,
             pending_shim,
@@ -1115,7 +1121,9 @@ impl IpcServer {
                 engine.forget_own_device(&caller, &p.device).await?;
                 Ok(json!({ "forgotten": true }))
             }
-            IpcMethod::McpGuidance => to_value(&engine.guidance_bundle_for(&caller)),
+            IpcMethod::McpGuidance => to_value(
+                &engine.guidance_bundle_for_session(&caller, session.is_legacy_antigravity_shim),
+            ),
             IpcMethod::DaemonPrepareRestart => to_value(&engine.prepare_restart()),
             IpcMethod::DaemonShutdown => {
                 let p: DaemonShutdownParams = if raw.is_null() {

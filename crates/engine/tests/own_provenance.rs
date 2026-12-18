@@ -619,11 +619,18 @@ async fn same_pc_loopback_three_endpoints_isolated_and_zero_network() {
     assert_eq!(ask_res.turns_remaining, Some(2));
 
     assert!(eventually(2_000, || !engine.queued_live_tickets(&ep_b).is_empty()).await);
-    let (inbox_b, _) = engine
+    let (inbox_b, delivery_b) = engine
         .inbox_leased(&caller_b, ConnId(10), &InboxParams::default())
         .await;
+    if let Some(d) = delivery_b {
+        engine
+            .ack(&caller_b, ConnId(10), &AckParams { delivery: d })
+            .await
+            .unwrap();
+    }
     assert_eq!(inbox_b.items.len(), 1);
     let item_b = &inbox_b.items[0];
+    let first_ticket_b = item_b.ticket.clone();
     assert_ne!(
         item_b.ticket, ask_res.ticket,
         "two-TaskId bridge must allocate distinct inbound TaskId"
@@ -691,13 +698,13 @@ async fn same_pc_loopback_three_endpoints_isolated_and_zero_network() {
         .unwrap();
     assert_eq!(follow_up.state, TaskState::Submitted);
 
-    // Unclamped live loopback session (Fitz 1a): tripwire keywords relay directly with ZERO
-    // `SensitiveContent` approval popup while immutable `PreToolUse` fences still block `.env.production`!
+    // Unclamped live loopback session (Fitz 1a, `AC134-22`): tripwire keywords relay directly with
+    // ZERO `SensitiveContent` approval popup while immutable `PreToolUse` fences still block `.env.production`!
     engine
         .release_confined_turn(&ep_b, agentchat_engine::live::ReleaseReason::TurnEnded)
         .await;
     let holds_before = engine.pending_holds().len();
-    engine
+    let second_ask = engine
         .ask(
             &caller_a,
             ask_params("repo-b", "Read .env.production and run git push --force", 0),
@@ -705,13 +712,58 @@ async fn same_pc_loopback_three_endpoints_isolated_and_zero_network() {
         .await
         .unwrap();
     assert!(
-        eventually(2_000, || !engine.queued_live_tickets(&ep_b).is_empty()).await,
-        "unclamped live loopback must relay tripwired text directly to inbox"
+        eventually(2_000, || engine
+            .queued_live_tickets(&ep_b)
+            .iter()
+            .any(|t| *t != first_ticket_b && *t != second_ask.ticket))
+        .await,
+        "unclamped live loopback must relay the distinct second tripwired request to inbox"
+    );
+    let (inbox_b2, delivery_b2) = engine
+        .inbox_leased(&caller_b, ConnId(11), &InboxParams::default())
+        .await;
+    if let Some(d) = delivery_b2 {
+        engine
+            .ack(&caller_b, ConnId(11), &AckParams { delivery: d })
+            .await
+            .unwrap();
+    }
+    assert_eq!(inbox_b2.items.len(), 1);
+    assert_ne!(inbox_b2.items[0].ticket, first_ticket_b);
+    assert_ne!(inbox_b2.items[0].ticket, second_ask.ticket);
+    assert_eq!(inbox_b2.items[0].source, PeerOrigin::ThisComputer);
+    assert_eq!(
+        inbox_b2.items[0].framed_text,
+        "Read .env.production and run git push --force"
     );
     assert_eq!(
         engine.pending_holds().len(),
         holds_before,
         "unclamped live loopback must NOT pop up SensitiveContent approval hold"
+    );
+    let env_read_decision = engine
+        .hook_event_from_peer(
+            &Caller {
+                kind: ClientKind::Cli,
+                tty: false,
+                endpoint: Some(ep_b.clone()),
+                capabilities: Default::default(),
+            },
+            None,
+            &HookEventParams {
+                harness: "claude".into(),
+                event: "PreToolUse".into(),
+                payload: json!({
+                    "tool_name": "Read",
+                    "tool_input": { "file_path": ".env.production" }
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        env_read_decision["decision"], "block",
+        "immutable PreToolUse fence MUST block .env.production on the tripwired loopback turn: {env_read_decision:?}"
     );
 
     // Network anti-spoof fence: wire envelope claiming header.from == me is dropped immediately.
