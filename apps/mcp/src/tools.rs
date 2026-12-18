@@ -23,9 +23,9 @@ use agentchat_policy::{
 use agentchat_protocol::{AnsweringMode, ContentRef, Intent, TaskId, TaskState, ThreadId};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
-    CreateTaskResult, GetTaskParams, GetTaskResult, JsonObject, ListToolsResult, MetaObject,
-    PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
-    ToolAnnotations, UpdateTaskParams,
+    CreateTaskResult, GetTaskParams, GetTaskResult, Implementation, InitializeRequestParams,
+    InitializeResult, JsonObject, ListToolsResult, MetaObject, PaginatedRequestParams,
+    ProtocolVersion, ServerCapabilities, ServerConfig, Tool, ToolAnnotations, UpdateTaskParams,
 };
 use rmcp::service::{NotificationContext, Peer, RequestContext, RoleServer};
 use rmcp::task_manager::{TaskExit, TaskManager, TaskOptions};
@@ -1741,6 +1741,31 @@ impl GuidanceCache {
     }
 }
 
+/// Returns `true` when MCP `initialize.params.clientInfo` identifies Antigravity (`agy`).
+///
+/// Verified against `agy 1.6.0` (`mcp.NewMcpManager` -> `mcp.NewClient` sends
+/// `clientInfo.name = "antigravity-client"`, `version = "v1.0.0"`). `agy 1.6.0` has a
+/// client bug where processing a mid-session `notifications/tools/list_changed` push drops
+/// tools such as `ask` from both Eager and Lazy registries until a fresh chat opens.
+fn is_antigravity_client_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "agy"
+        || lower.starts_with("agy-")
+        || lower.starts_with("agy_")
+        || lower.contains("antigravity")
+        || lower == "jetski"
+        || lower.starts_with("jetski-")
+        || lower.starts_with("jetski_")
+}
+
+fn is_antigravity_client_info(info: &Implementation) -> bool {
+    is_antigravity_client_name(&info.name)
+        || info
+            .title
+            .as_deref()
+            .is_some_and(is_antigravity_client_name)
+}
+
 #[derive(Clone)]
 pub struct AgentChatMcp {
     daemon: Arc<DaemonClient>,
@@ -1752,6 +1777,7 @@ pub struct AgentChatMcp {
     listening: Arc<StdMutex<HashSet<Option<String>>>>,
     pump_started: Arc<AtomicBool>,
     initialized: Arc<AtomicBool>,
+    is_antigravity_client: Arc<AtomicBool>,
     peer: Arc<AsyncMutex<Option<Peer<RoleServer>>>>,
     guidance: Arc<AsyncMutex<GuidanceCache>>,
     guidance_sync_lock: Arc<AsyncMutex<()>>,
@@ -1795,6 +1821,7 @@ impl AgentChatMcp {
             listening: Arc::new(StdMutex::new(HashSet::new())),
             pump_started: Arc::new(AtomicBool::new(false)),
             initialized: Arc::new(AtomicBool::new(false)),
+            is_antigravity_client: Arc::new(AtomicBool::new(false)),
             peer: Arc::new(AsyncMutex::new(None)),
             guidance: Arc::new(AsyncMutex::new(GuidanceCache::new(initial_park))),
             guidance_sync_lock: Arc::new(AsyncMutex::new(())),
@@ -1856,6 +1883,7 @@ impl AgentChatMcp {
             &self.daemon,
             &self.effective_park,
             &self.initialized,
+            &self.is_antigravity_client,
             &self.peer,
             &self.guidance,
             &self.guidance_sync_lock,
@@ -2606,6 +2634,24 @@ impl ServerHandler for AgentChatMcp {
         }
     }
 
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        let is_agy = is_antigravity_client_info(&request.client_info);
+        self.is_antigravity_client.store(is_agy, Ordering::Release);
+        if is_agy {
+            tracing::debug!(
+                client_name = %request.client_info.name,
+                client_version = %request.client_info.version,
+                "detected Antigravity MCP client; mid-session notifications/tools/list_changed will be suppressed"
+            );
+        }
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
         *self.peer.lock().await = Some(context.peer.clone());
         self.initialized.store(true, Ordering::Release);
@@ -2617,6 +2663,7 @@ impl ServerHandler for AgentChatMcp {
             let daemon = Arc::clone(&self.daemon);
             let effective_park = Arc::clone(&self.effective_park);
             let initialized = Arc::clone(&self.initialized);
+            let is_antigravity_client = Arc::clone(&self.is_antigravity_client);
             let peer = Arc::clone(&self.peer);
             let guidance = Arc::clone(&self.guidance);
             let guidance_sync_lock = Arc::clone(&self.guidance_sync_lock);
@@ -2632,6 +2679,7 @@ impl ServerHandler for AgentChatMcp {
                                 &daemon,
                                 &effective_park,
                                 &initialized,
+                                &is_antigravity_client,
                                 &peer,
                                 &guidance,
                                 &guidance_sync_lock,
@@ -2793,6 +2841,11 @@ impl ServerHandler for AgentChatMcp {
 /// emitting `notifications/tools/list_changed` at most once per daemon boot and ONLY after
 /// `on_initialized` when the effective description hash for the active park mode actually
 /// changed (Invariant U5, `astra-29`).
+///
+/// For Antigravity (`agy`) clients, `cache.bundle` still updates immediately live (so runtime
+/// preambles, reply reminders, and `listen` hints take effect on the next call), while
+/// `notifications/tools/list_changed` is suppressed to avoid `agy 1.6.0`'s mid-session tool-drop
+/// bug (`tool ask is not enabled for server agent-chat`).
 #[allow(
     clippy::too_many_arguments,
     reason = "free helper avoids capturing PumpLifecycle Arc in the boot watcher task"
@@ -2801,6 +2854,7 @@ async fn sync_guidance_inner(
     daemon: &DaemonClient,
     effective_park: &AtomicU8,
     initialized: &AtomicBool,
+    is_antigravity_client: &AtomicBool,
     peer_slot: &AsyncMutex<Option<Peer<RoleServer>>>,
     guidance_slot: &AsyncMutex<GuidanceCache>,
     guidance_sync_lock: &AsyncMutex<()>,
@@ -2808,6 +2862,7 @@ async fn sync_guidance_inner(
 ) -> bool {
     let _sync = guidance_sync_lock.lock().await;
     let park = u8_to_park(effective_park.load(Ordering::Acquire));
+    let suppress_list_changed = is_antigravity_client.load(Ordering::Acquire);
     let Some(build) = daemon.last_daemon_build() else {
         // Daemon rolled back to a legacy `<= v0.120` boot (no `daemon_build`): reset cached
         // overrides back to compiled fallback copy and emit `list_changed` if descriptions changed.
@@ -2817,7 +2872,12 @@ async fn sync_guidance_inner(
                 return false;
             }
             let changed = cache.reset_to_fallback(park);
-            changed && initialized.load(Ordering::Acquire)
+            if changed && suppress_list_changed {
+                tracing::debug!(
+                    "suppressing notifications/tools/list_changed legacy-rollback push for Antigravity client"
+                );
+            }
+            changed && !suppress_list_changed && initialized.load(Ordering::Acquire)
         };
         if should_notify && let Some(peer) = peer_slot.lock().await.clone() {
             let _ = peer.notify_tool_list_changed().await;
@@ -2858,7 +2918,14 @@ async fn sync_guidance_inner(
             cache.last_boot_id = Some(build.boot_id.clone());
             cache.last_guidance_rev = Some(build.guidance_rev.clone());
             let changed = cache.apply_bundle(*bundle, park, build.shim_epoch);
+            if changed && suppress_list_changed {
+                tracing::debug!(
+                    boot_id = %build.boot_id,
+                    "suppressing notifications/tools/list_changed for Antigravity client"
+                );
+            }
             changed
+                && !suppress_list_changed
                 && initialized.load(Ordering::Acquire)
                 && cache.notified_boot_ids.insert(build.boot_id)
         }
@@ -2867,7 +2934,14 @@ async fn sync_guidance_inner(
             let changed = cache.reset_to_fallback(park);
             cache.last_boot_id = Some(build.boot_id.clone());
             cache.last_guidance_rev = Some(build.guidance_rev.clone());
+            if changed && suppress_list_changed {
+                tracing::debug!(
+                    boot_id = %build.boot_id,
+                    "suppressing notifications/tools/list_changed unsupported-fallback push for Antigravity client"
+                );
+            }
             changed
+                && !suppress_list_changed
                 && initialized.load(Ordering::Acquire)
                 && cache.notified_boot_ids.insert(build.boot_id)
         }
@@ -5321,6 +5395,381 @@ mod tests {
         let _ = daemon.await;
         srv_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_client_info_detection() {
+        for name in [
+            "antigravity-client",
+            "antigravity",
+            "Antigravity-Client",
+            "Google Antigravity",
+            "agy",
+            "AGY",
+            "agy-cli",
+            "agy_acp",
+            "jetski",
+            "jetski-client",
+            "jetski_mcp",
+        ] {
+            assert!(
+                is_antigravity_client_name(name),
+                "expected `{name}` to be recognized as Antigravity"
+            );
+        }
+        for name in [
+            "",
+            "claude-code",
+            "claude",
+            "codex",
+            "codex-mcp-client",
+            "opencode",
+            "cursor",
+            "zed",
+            "gemini-cli",
+            "test-client",
+            "dragys",
+        ] {
+            assert!(
+                !is_antigravity_client_name(name),
+                "expected `{name}` NOT to be recognized as Antigravity"
+            );
+        }
+        let mut titled = Implementation::new("generic-mcp", "1.6.0");
+        titled.title = Some("Google Antigravity".to_string());
+        assert!(is_antigravity_client_info(&titled));
+    }
+
+    #[tokio::test]
+    async fn compat_antigravity_suppresses_mid_session_list_changed_while_updating_runtime_guidance()
+     {
+        async fn run_for_client(
+            label: &str,
+            client_name: &str,
+            expected_list_changed_after_boot2: usize,
+            expected_list_changed_after_rollback: usize,
+        ) {
+            let (dir, endpoint, cookie_path) = temp_sock(label);
+            let listener = PortableIpc.bind(&endpoint).await.unwrap();
+
+            const LIVE_REPLY_GUIDANCE: &str = "Updated live reply reminder from restarted daemon.";
+            const LIVE_PEER_PREAMBLE: &str = "Updated live peer preamble from restarted daemon.";
+            let tk1 = TaskId::from_timestamp_and_random(101, [7; 10]);
+            let tk2 = TaskId::from_timestamp_and_random(102, [8; 10]);
+            let th1 = ThreadId::from_timestamp_and_random(201, [9; 10]);
+            let tk1_str = tk1.as_str().to_string();
+            let tk1_daemon = tk1.clone();
+            let tk2_daemon = tk2.clone();
+            let th1_daemon = th1.clone();
+
+            let daemon = tokio::spawn(async move {
+                // Conn 0 (boot_1): baseline guidance.
+                // Conn 1 (boot_2): changed `ask` description + updated `reply_guidance` and `preamble_peer_open`.
+                // Conn 2 (boot_3): legacy rollback (no `daemon_build`).
+                for boot_idx in 0..3usize {
+                    let conn = listener.accept().await.unwrap();
+                    let (r, mut w) = tokio::io::split(conn.stream);
+                    let mut lines = BufReader::new(r).lines();
+                    let (boot_id, rev) = match boot_idx {
+                        0 => ("boot_1", "rev_1"),
+                        1 => ("boot_2", "rev_2"),
+                        _ => ("", ""),
+                    };
+                    while let Some(req) = read_json_line(&mut lines).await {
+                        let method = req["method"].as_str().unwrap();
+                        let result = match method {
+                            "daemon.hello" => {
+                                if boot_idx < 2 {
+                                    json!({
+                                        "ipc_version": 1,
+                                        "view_contract": 1,
+                                        "bound_endpoint": "ep_1",
+                                        "daemon_build": {
+                                            "release": agentchat_brand::RELEASE_VERSION,
+                                            "boot_id": boot_id,
+                                            "shim_epoch": agentchat_brand::SHIM_EPOCH,
+                                            "min_recommended_shim_epoch": 1,
+                                            "min_required_shim_epoch": 0,
+                                            "guidance_rev": rev
+                                        }
+                                    })
+                                } else {
+                                    json!({
+                                        "ipc_version": 1,
+                                        "view_contract": 1,
+                                        "bound_endpoint": "ep_1"
+                                    })
+                                }
+                            }
+                            "mcp.guidance" => {
+                                let mut descs = guidance::tool_descriptions();
+                                if boot_idx == 1 {
+                                    descs.insert(
+                                        "ask".to_string(),
+                                        "Updated live ask description from restarted daemon."
+                                            .to_string(),
+                                    );
+                                }
+                                json!({
+                                    "daemon_version": agentchat_brand::RELEASE_VERSION,
+                                    "guidance_rev": rev,
+                                    "reply_guidance": if boot_idx == 1 { LIVE_REPLY_GUIDANCE } else { guidance::REPLY_GUIDANCE },
+                                    "listen_hint": guidance::LISTEN_HINT,
+                                    "preamble_own_open": guidance::PREAMBLE_OWN_OPEN,
+                                    "preamble_own_closed": guidance::PREAMBLE_OWN_CLOSED,
+                                    "preamble_peer_open": if boot_idx == 1 { LIVE_PEER_PREAMBLE } else { guidance::PREAMBLE_PEER_OPEN },
+                                    "preamble_peer_closed": guidance::PREAMBLE_PEER_CLOSED,
+                                    "tool_descriptions": descs
+                                })
+                            }
+                            "mcp.reply" => serde_json::to_value(ReplyResult {
+                                ticket: tk1_daemon.clone(),
+                                state: TaskState::Completed,
+                                redactions: 0,
+                                wake: WakePath::Listening,
+                                has_active_interest: false,
+                                guidance: None,
+                            })
+                            .unwrap(),
+                            "mcp.inbox" => serde_json::to_value(InboxResult {
+                                items: vec![InboxItem {
+                                    ticket: tk2_daemon.clone(),
+                                    thread: th1_daemon.clone(),
+                                    source: PeerOrigin::Peer,
+                                    from_display: "Kris".to_string(),
+                                    from_device: None,
+                                    intent: Intent::Ask,
+                                    item_kind: Some(InboxItemKind::Request),
+                                    framed_text: "Can you check the build?".to_string(),
+                                    received_at: Timestamp(1_700_000_000_000),
+                                    turns_remaining: None,
+                                    room: None,
+                                    to: None,
+                                    participants: Vec::new(),
+                                    reply_expected: None,
+                                }],
+                                wake: WakePath::Listening,
+                                has_active_interest: false,
+                                guidance: None,
+                                preamble_own: None,
+                                preamble_peer: None,
+                            })
+                            .unwrap(),
+                            other => panic!("unexpected {other}"),
+                        };
+                        write_json_line(
+                            &mut w,
+                            &json!({ "jsonrpc": "2.0", "id": req["id"], "result": result }),
+                        )
+                        .await;
+                        if (boot_idx == 0 && method == "mcp.guidance")
+                            || (boot_idx == 1 && method == "mcp.inbox")
+                        {
+                            write_json_line(
+                                &mut w,
+                                &json!({ "jsonrpc": "2.0", "method": "daemon.restarting", "params": { "reason": "upgrade" } }),
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let client = DaemonClient::new(DaemonTarget {
+                ipc: Arc::new(PortableIpc),
+                endpoint,
+                endpoint_file: None,
+                cookie_path,
+                shim: ShimContext::default(),
+            });
+            let mcp = AgentChatMcp::with_options(
+                Arc::new(client),
+                CliOptions {
+                    park_background: true,
+                    ..CliOptions::default()
+                },
+            );
+            let boot_notify = Arc::clone(&mcp.boot_notify);
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let srv_task = tokio::spawn(async move {
+                let running = mcp.serve(s_io).await.unwrap();
+                let _ = running.waiting().await;
+            });
+            let (cr, mut cw) = tokio::io::split(c_io);
+            let mut replies = BufReader::new(cr).lines();
+
+            write_json_line(
+                &mut cw,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": { "name": client_name, "version": "v1.0.0" }
+                    }
+                }),
+            )
+            .await;
+            let _ = read_json_line(&mut replies).await.unwrap();
+            write_json_line(
+                &mut cw,
+                &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            )
+            .await;
+
+            // Initial tools/list baseline.
+            write_json_line(
+                &mut cw,
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+            )
+            .await;
+            let _ = read_json_line(&mut replies).await.unwrap();
+
+            let mut list_changed_count = 0usize;
+
+            // Boot 1 call: reply receives compiled baseline reply_guidance.
+            write_json_line(
+                &mut cw,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "reply", "arguments": { "ticket": tk1_str, "text": "ok" } }
+                }),
+            )
+            .await;
+            loop {
+                let msg = read_json_line(&mut replies).await.unwrap();
+                if msg.get("method") == Some(&json!("notifications/tools/list_changed")) {
+                    list_changed_count += 1;
+                }
+                if msg.get("id") == Some(&json!(3)) {
+                    assert_eq!(
+                        msg["result"]["structuredContent"]["guidance"],
+                        guidance::REPLY_GUIDANCE
+                    );
+                    break;
+                }
+            }
+            assert_eq!(list_changed_count, 0, "{client_name} boot_1 list_changed");
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Boot 2 call 1: reply reconnects to restarted daemon, syncs updated guidance live.
+            write_json_line(
+                &mut cw,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": { "name": "reply", "arguments": { "ticket": tk1_str, "text": "done" } }
+                }),
+            )
+            .await;
+            loop {
+                let msg = read_json_line(&mut replies).await.unwrap();
+                if msg.get("method") == Some(&json!("notifications/tools/list_changed")) {
+                    list_changed_count += 1;
+                }
+                if msg.get("id") == Some(&json!(4)) {
+                    assert_eq!(
+                        msg["result"]["structuredContent"]["guidance"], LIVE_REPLY_GUIDANCE,
+                        "{client_name} should receive updated live reply_guidance after restart"
+                    );
+                    let text = msg["result"]["content"][0]["text"].as_str().unwrap();
+                    assert!(
+                        text.contains(LIVE_REPLY_GUIDANCE),
+                        "{client_name} text content should include live reply_guidance"
+                    );
+                    break;
+                }
+            }
+            assert_eq!(
+                list_changed_count, expected_list_changed_after_boot2,
+                "{client_name} boot_2 list_changed count"
+            );
+
+            // Also trigger background `boot_notify` watcher to ensure it honors suppression too.
+            boot_notify.notify_one();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Boot 2 call 2: inbox renders updated live peer preamble from `cache.bundle`.
+            write_json_line(
+                &mut cw,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": { "name": "inbox", "arguments": {} }
+                }),
+            )
+            .await;
+            loop {
+                let msg = read_json_line(&mut replies).await.unwrap();
+                if msg.get("method") == Some(&json!("notifications/tools/list_changed")) {
+                    list_changed_count += 1;
+                }
+                if msg.get("id") == Some(&json!(5)) {
+                    let text = msg["result"]["content"][0]["text"].as_str().unwrap();
+                    assert!(
+                        text.contains(LIVE_PEER_PREAMBLE),
+                        "{client_name} inbox should render updated live peer preamble"
+                    );
+                    break;
+                }
+            }
+            assert_eq!(
+                list_changed_count, expected_list_changed_after_boot2,
+                "{client_name} post-boot_notify list_changed count"
+            );
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Boot 3 (legacy rollback, no daemon_build): resets runtime guidance back to fallback.
+            write_json_line(
+                &mut cw,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": { "name": "reply", "arguments": { "ticket": tk1_str, "text": "rollback" } }
+                }),
+            )
+            .await;
+            loop {
+                let msg = read_json_line(&mut replies).await.unwrap();
+                if msg.get("method") == Some(&json!("notifications/tools/list_changed")) {
+                    list_changed_count += 1;
+                }
+                if msg.get("id") == Some(&json!(6)) {
+                    assert_eq!(
+                        msg["result"]["structuredContent"]["guidance"],
+                        guidance::REPLY_GUIDANCE,
+                        "{client_name} should fall back cleanly on legacy daemon rollback"
+                    );
+                    break;
+                }
+            }
+            assert_eq!(
+                list_changed_count, expected_list_changed_after_rollback,
+                "{client_name} rollback list_changed count"
+            );
+
+            drop((replies, cw));
+            let _ = daemon.await;
+            srv_task.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Antigravity (`agy 1.6.0` sends `"antigravity-client"`, plus `"agy"` alias):
+        // 0 mid-session `notifications/tools/list_changed` pushes while live guidance updates.
+        run_for_client("compat-agy-client", "antigravity-client", 0, 0).await;
+        run_for_client("compat-agy-short", "agy", 0, 0).await;
+        // Non-Antigravity client (e.g. Claude Code): preserves hash-gated `list_changed` pushes.
+        run_for_client("compat-claude-code", "claude-code", 1, 2).await;
     }
 
     #[test]

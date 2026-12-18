@@ -84,6 +84,8 @@ Keep provenance strict: every item in **Stated Human Preferences (Locked)** trac
     - Load `inbox`, `reply`, `ask`, and `close_session` on demand in Antigravity (matching `share_session` and `connect`) instead of marking them `_meta["antigravity/alwaysLoad"] = true`, keeping only `listen` always-loaded (`background: "always"`) so background wakeups continue working while saving prompt tokens on non-Agent-Chat chats and avoiding older Antigravity eager-tool drops.
 38. **Holiday Offline Catch-Up — Option A (Stated by Fitz via Ops Hub `holiday-offline-catchup` -> Option A, 2026-12-15):**
     - Approved Option A for holiday/multi-day offline catch-up: raise encrypted mailbox retention to 7 days (`604,800` s) with existing relay storage caps, add `>72h` encrypted room history replay from the host hub for missed messages, coalesce reconnect/catch-up bursts into one combined wake ping instead of N back-to-back pings, and hold unread messages/digests for closed local threads in local inbox until reopened, with zero breaking changes for un-upgraded peers/servers.
+39. **Suppress Mid-Session `notifications/tools/list_changed` for Antigravity Clients (Approved by Fitz, 2026-12-18):**
+    - Approved the non-breaking `agentchat-mcp` fix suppressing mid-session `notifications/tools/list_changed` pushes for Antigravity (`agy`) MCP clients (working around `agy 1.6.0`'s bug that drops `ask` from Eager and Lazy registries after daemon restarts), while keeping live `cache.bundle` runtime guidance updates (preambles, reply reminders, `listen` hints) active across restarts.
 
 ## Agent / Reviewer / Console Operational Decisions
 
