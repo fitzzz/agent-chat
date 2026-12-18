@@ -712,8 +712,9 @@ pub struct InboundDelivery {
     pub route: Route,
     pub sanitized_text: String,
     pub removal_stats: RemovalStats,
-    /// Tripwire chips observed on delivered content (informational on replies; any chip
-    /// on an `Ask`/`Inform` request turns it into a hold instead).
+    /// Tripwire chips observed on delivered content (informational on replies and live harness
+    /// deliveries; non-live automated modes and explicitly action-clamped sessions hold on
+    /// tripwires instead).
     #[serde(default)]
     pub risk_chips: Vec<String>,
     /// Target session resolved from the authenticated grant when `body.target` is omitted.
@@ -1675,12 +1676,33 @@ fn evaluate_request(
         );
     }
 
-    // An action request only rides an automatic route when it carries an `ActGrant`; only then
-    // does it consume the per-thread automatic turn budget. Group-chat requests (`req.room.is_some()`)
-    // NEVER route `RequestAction` or `Handoff` automatically (ICR GROUP-CHAT-001). Legacy `Inform`
-    // canonicalized to `Ask` now consumes the exact same G8/G9 budget and loop-breaker limits.
-    let act_candidate =
+    // Effective answering mode and explicit action clamp (computed up front so G11, G12, and
+    // G13 agree on harness-permissions delegation vs. explicit strict clamps, Fitz decision 1a).
+    let mut mode = ctx.grant.map_or(AnsweringMode::AskMeFirst, |g| g.mode);
+    if let Some(repo) = ctx.repo_policy {
+        if repo.disable_auto_answer {
+            mode = AnsweringMode::AskMeFirst;
+        } else if let Some(cap) = repo.max_mode {
+            mode = mode.min(cap);
+        }
+    }
+    let explicitly_action_clamped = ctx.repo_policy.is_some_and(|r| {
+        r.disable_auto_answer || r.max_action_policy == Some(ActionPolicy::AskBeforeActions)
+    }) || ctx
+        .grant
+        .is_some_and(|g| g.action_policy == Some(ActionPolicy::AskBeforeActions));
+    let live_harness_unclamped = mode == AnsweringMode::LiveReadOnly
+        && ctx.live_confinement_active
+        && !explicitly_action_clamped;
+
+    // An action request rides an automatic route when it carries an `ActGrant` (1:1) OR when
+    // targeting a normal live harness session under harness-permissions delegation (Fitz 1a,
+    // covering legacy pre-v0.125 shims and both 1:1 and group rooms). Legacy `Inform`
+    // canonicalized to `Ask` consumes the exact same G8/G9 budget and loop-breaker limits.
+    let act_grant_candidate =
         req.room.is_none() && effective_intent == Intent::RequestAction && ctx.act_grant.is_some();
+    let live_action_relay = effective_intent == Intent::RequestAction && live_harness_unclamped;
+    let act_candidate = act_grant_candidate || live_action_relay;
     let consumes_budget = effective_intent == Intent::Ask || act_candidate;
     if consumes_budget && ctx.budget_exceeded {
         return hold(
@@ -1712,8 +1734,9 @@ fn evaluate_request(
     ev.pass(Stage::Sanitize);
 
     // G11: intent gate. Unified messages (`Ask`, including canonicalized legacy `Inform`) pass;
-    // `RequestAction` passes only with an unforgeable `ActGrant` (re-checked at G13); `Handoff`
-    // and any unknown future intent ALWAYS hold.
+    // `RequestAction` passes with an unforgeable `ActGrant` (re-checked at G13) OR on a normal
+    // unclamped live harness session (harness-permissions delegation + immutable fences);
+    // `Handoff` and any unknown future intent ALWAYS hold.
     match effective_intent {
         Intent::Ask => {}
         Intent::RequestAction if act_candidate => {}
@@ -1735,8 +1758,11 @@ fn evaluate_request(
         }
     }
 
-    // G12: tripwires (friction only).
-    if !content.chips.is_empty() {
+    // G12: tripwires (friction only). On a normal unclamped live harness session (Fitz 1a),
+    // tripwire chips are preserved as informational metadata on the delivered message instead of
+    // popping up a `SensitiveContent` approval modal; non-live automated modes and explicitly
+    // action-clamped sessions still hold as defense-in-depth.
+    if !content.chips.is_empty() && !live_harness_unclamped {
         return hold(
             ev,
             Stage::IntentAndRisk,
@@ -1748,52 +1774,62 @@ fn evaluate_request(
             content,
         );
     }
-    ev.pass(Stage::IntentAndRisk);
+    if !content.chips.is_empty() {
+        ev.pass_note(Stage::IntentAndRisk, "g12:tripwire_informational");
+    } else {
+        ev.pass(Stage::IntentAndRisk);
+    }
 
     // G13: routing. Every peer-authored message (including legacy `Inform`) obeys the clamped
     // session mode and proof-of-hook confinement; peer requests never bypass to `NoteNoWake`.
-    let mut mode = ctx.grant.map_or(AnsweringMode::AskMeFirst, |g| g.mode);
-    if let Some(repo) = ctx.repo_policy {
-        if repo.disable_auto_answer {
-            mode = AnsweringMode::AskMeFirst;
-        } else if let Some(cap) = repo.max_mode {
-            mode = mode.min(cap);
-        }
-    }
     if effective_intent == Intent::RequestAction {
-        // Reachable only with an `ActGrant` (G11). Still requires the live mode and verified
-        // confinement; otherwise the owner decides.
-        if mode != AnsweringMode::LiveReadOnly {
-            return hold(
+        if act_grant_candidate {
+            // Reachable with an explicit `ActGrant` (G11). Still requires the live mode and
+            // verified confinement; otherwise the owner decides.
+            if mode != AnsweringMode::LiveReadOnly {
+                return hold(
+                    ev,
+                    Stage::Route,
+                    "g13:action_needs_live_mode",
+                    header,
+                    clean_body,
+                    resolved_target,
+                    HoldReason::IntentRequiresOwner,
+                    content,
+                );
+            }
+            if !ctx.live_confinement_active {
+                return hold(
+                    ev,
+                    Stage::Route,
+                    "g13:live_confinement_unavailable",
+                    header,
+                    clean_body,
+                    resolved_target,
+                    HoldReason::LiveConfinementUnavailable,
+                    content,
+                );
+            }
+            return deliver(
                 ev,
-                Stage::Route,
-                "g13:action_needs_live_mode",
+                "g13:auto_live_act",
                 header,
                 clean_body,
                 resolved_target,
-                HoldReason::IntentRequiresOwner,
+                AutoRoute::AutoLiveAct,
                 content,
             );
         }
-        if !ctx.live_confinement_active {
-            return hold(
-                ev,
-                Stage::Route,
-                "g13:live_confinement_unavailable",
-                header,
-                clean_body,
-                resolved_target,
-                HoldReason::LiveConfinementUnavailable,
-                content,
-            );
-        }
+        // Unclamped live harness session (`live_action_relay`): relay directly under
+        // `AutoLiveReadOnly` (which executes under `WorkspaceActions` + immutable fences + host
+        // harness permissions).
         return deliver(
             ev,
-            "g13:auto_live_act",
+            "g13:auto_live_read_only",
             header,
             clean_body,
             resolved_target,
-            AutoRoute::AutoLiveAct,
+            AutoRoute::AutoLiveReadOnly,
             content,
         );
     }

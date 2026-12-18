@@ -265,12 +265,13 @@ fn verified_hook_with_unreachable_daemon_fails_closed_under_a_live_marker() {
         stdout["hookSpecificOutput"]["permissionDecisionReason"],
         "Agent Chat daemon unreachable while a peer turn is active"
     );
-    let read = spawn_hook(
-        &endpoint,
-        "claude",
-        "PreToolUse",
-        br#"{"tool_name":"Read","tool_input":{"file_path":"src/lib.rs"}}"#,
-    );
+    let read_payload = json!({
+        "cwd": dir,
+        "tool_name": "Read",
+        "tool_input": {"file_path": "src/lib.rs"}
+    })
+    .to_string();
+    let read = spawn_hook(&endpoint, "claude", "PreToolUse", read_payload.as_bytes());
     let stdout: serde_json::Value = serde_json::from_slice(&read.stdout).unwrap();
     assert_eq!(stdout, json!({}), "reads stay allowed");
     let _ = std::fs::remove_dir_all(&dir);

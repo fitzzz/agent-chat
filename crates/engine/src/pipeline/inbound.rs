@@ -1055,6 +1055,10 @@ impl Engine {
             return None;
         }
         g.mode = g.mode.min(session.mode);
+        g.action_policy = match (g.action_policy, session.action_policy) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         Some(g)
     }
 
@@ -2023,21 +2027,6 @@ impl Engine {
                 .is_some()
         });
         let is_room_msg = verified_room_tag.is_some();
-        // Defense in depth behind policy G12: never auto-route secret/action asks.
-        let chips = tripwire::scan(&d.sanitized_text);
-        if !chips.is_empty() {
-            let eff_ev = (!is_room_msg).then_some(evidence);
-            self.open_inbound_ticket(&header, &d.body, eff_ev).await;
-            self.escalate(
-                opened,
-                &delivery,
-                agentchat_policy::HoldReason::SensitiveContent,
-                chips,
-                None,
-            )
-            .await;
-            return true;
-        }
         let Some(session_id) = d.effective_target().cloned() else {
             self.reject_request(&delivery, ReasonCode::PolicyDenied)
                 .await;
@@ -2060,6 +2049,26 @@ impl Engine {
         } else {
             self.turn_base_capability(Some(&session), false)
         };
+        // Defense in depth behind policy G12: only explicitly read-only clamped sessions hold
+        // live requests on keyword tripwires; normal unclamped live harness sessions relay
+        // directly with informational `risk_chips` under harness permissions + immutable fences
+        // (Fitz decision 1a).
+        if capability == ConfineCapability::ReadOnly {
+            let chips = tripwire::scan(&d.sanitized_text);
+            if !chips.is_empty() {
+                let eff_ev = (!is_room_msg).then_some(evidence);
+                self.open_inbound_ticket(&header, &d.body, eff_ev).await;
+                self.escalate(
+                    opened,
+                    &delivery,
+                    agentchat_policy::HoldReason::SensitiveContent,
+                    chips,
+                    None,
+                )
+                .await;
+                return true;
+            }
+        }
         let mut room_needs_persist = false;
         // `F-08`: Suppress duplicate presentation if a `RoomHistoryReplay` digest already surfaced
         // this non-directed room post before the 7-day mailbox copy arrived, while ALWAYS keeping

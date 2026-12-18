@@ -963,11 +963,18 @@ async fn reply_optional_cooling_turn_zero_nudge_zero_no_answer_and_legacy_shim_d
         "reply-optional turn must start directly in Cooling"
     );
 
-    // PreToolUse fences are STILL ON during Cooling!
-    let bash = pre_tool(&kris, "Bash", json!({ "command": "rm -rf /" })).await;
+    // Immutable self-protection fences are STILL ON during Cooling even under WorkspaceActions!
+    // (Ordinary shell commands delegate to harness permissions; fenced config/self-update paths
+    // hard-deny with zero Wait-or-Park popup!)
+    let fenced_bash = pre_tool(&kris, "Bash", json!({ "command": "agentchat approve 123" })).await;
     assert_eq!(
-        bash["decision"], "block",
-        "fences MUST stay ON during reply-optional Cooling: {bash:?}"
+        fenced_bash["decision"], "block",
+        "immutable fences MUST stay ON during reply-optional Cooling: {fenced_bash:?}"
+    );
+    let normal_bash = pre_tool(&kris, "Bash", json!({ "command": "cargo test" })).await;
+    assert_eq!(
+        normal_bash["decision"], "allow",
+        "group turns delegate workspace commands to harness permissions with zero Wait-or-Park popup: {normal_bash:?}"
     );
 
     // Stop hook MUST allow immediately with ZERO REPLY_FIRST_REASON nudge!
@@ -1159,14 +1166,16 @@ async fn own_computer_in_group_downgraded_to_peer_and_zero_act_grant() {
         PeerOrigin::Peer,
         "group messages from own device MUST downgrade to PeerOrigin::Peer"
     );
+    // Group messages run under `WorkspaceActions` (harness-permissions delegation + immutable
+    // fences, Fitz 1a) while provenance stays fail-closed `PeerOrigin::Peer` (never `OwnComputer`).
     assert_eq!(
         fitz_home
             .engine
             .confined_turn(&fitz_home.endpoint)
             .unwrap()
             .capability,
-        ConfineCapability::ReadOnly,
-        "group messages MUST NEVER mint an ActGrant"
+        ConfineCapability::WorkspaceActions,
+        "unclamped group messages must delegate under WorkspaceActions + immutable fences"
     );
     hook(&fitz_home, "Stop", json!({})).await;
 
@@ -1255,15 +1264,21 @@ async fn guest_leave_host_remove_and_host_close() {
         .await
         .unwrap();
 
-    // Kris's open bridged ticket fails fast with Rejected(Unavailable)!
+    // Double-Stop closes Lum's unanswered turn cleanly (`Failed(Unavailable)`, zero `NoAnswer`
+    // hold), and Kris's open bridged ticket fails fast with `Unavailable`!
+    assert!(
+        lum.engine.pending_holds().is_empty(),
+        "double-Stop must not create a NoAnswer popup"
+    );
     assert!(
         eventually(3_000, || {
             kris.engine.ticket(&open_bridge.ticket).is_some_and(|t| {
-                t.state == TaskState::Rejected && t.reason == Some(ReasonCode::Unavailable)
+                matches!(t.state, TaskState::Failed | TaskState::Rejected)
+                    && t.reason == Some(ReasonCode::Unavailable)
             })
         })
         .await,
-        "bridged ticket aimed at leaver must fail with Unavailable"
+        "bridged ticket aimed at leaver must fail cleanly with Unavailable"
     );
 
     // Fitz and Kris BOTH stay connected and receive group-leave DaemonNotice naming @lum (Lum)!
@@ -2036,7 +2051,7 @@ async fn mixed_same_pc_local_pair_and_remote_group() {
     );
     assert_eq!(
         fitz.engine.confined_turn(&ep2).unwrap().capability,
-        ConfineCapability::ReadOnly
+        ConfineCapability::WorkspaceActions
     );
 
     // Same-PC `ep2` posts back to "everyone" -> remote Kris receives it!
@@ -2375,8 +2390,8 @@ async fn t02_t03_group_readonly_confinement_cli_fence_and_scoped_release() {
     assert_eq!(turn.phase, ConfinePhase::Cooling);
     assert_eq!(
         turn.capability,
-        ConfineCapability::ReadOnly,
-        "T-02: group turns MUST clamp base capability to ReadOnly"
+        ConfineCapability::WorkspaceActions,
+        "unclamped group turns delegate workspace tool permissions to the host harness (Fitz 1a)"
     );
 
     // T-02: First PreInvocation MUST NOT drop a turn that started directly in Cooling!
@@ -3101,5 +3116,246 @@ async fn t10_t11_t18_per_member_isolation_local_pair_reply_optional_and_connect_
         res.posted_to.iter().any(|p| p.contains("Fitz")),
         "T-10: healthy local-pair member must still receive broadcast: {:?}",
         res.posted_to
+    );
+}
+
+// =================================================================================================
+// 21. Fitz 1a: Zero approval popups on live teammate/group turns while keeping fences + DLP + clamps
+// =================================================================================================
+
+#[tokio::test]
+async fn fitz_1a_group_room_workspace_actions_tripwires_dlp_catchup_and_clamps() {
+    let world = World::new();
+    let secret_val = "sk_live_fitz_1a_secret_never_leak_9988776655";
+    let mut lum_cfg = live_cfg();
+    lum_cfg
+        .local_secrets
+        .push(named_secret("STRIPE_LIVE_KEY", secret_val));
+    let (fitz, _r1) = live_node_with_handle(&world, "fitz", "Fitz").await;
+    let (kris, _r2) = live_node_with_handle(&world, "kb", "Kris").await;
+    let lum_root = temp_root("fitz-1a-lum");
+    let lum = world
+        .node_device_with(
+            ParticipantId::from_timestamp_and_random(T0, [0x71; 10]),
+            "lum",
+            "Lum",
+            "lum-box",
+            Timestamp(T0),
+            None,
+            lum_cfg,
+            lum_root,
+        )
+        .await;
+    prove_hook(&lum).await;
+
+    let share = fitz
+        .engine
+        .share_session(
+            &room_mcp(&fitz),
+            ShareSessionParams {
+                title: Some("AOS 3-Way Room".into()),
+                mode: Some(AnsweringMode::LiveReadOnly),
+                shared_paths: vec![".".into()],
+                for_participant: None,
+                ttl_s: None,
+            },
+        )
+        .await
+        .unwrap();
+    let kris_conn = kris
+        .engine
+        .connect_share(&room_mcp(&kris), &share.share_url)
+        .await
+        .unwrap();
+    lum.engine
+        .connect_share(&room_mcp(&lum), &share.share_url)
+        .await
+        .unwrap();
+    assert!(eventually_group_ready(&fitz).await);
+    assert!(eventually_group_ready(&kris).await);
+    assert!(eventually_group_ready(&lum).await);
+    let _ = drain_notices(&fitz, 10).await;
+    let _ = drain_notices(&kris, 20).await;
+    let _ = drain_notices(&lum, 30).await;
+
+    // 1. Group directed ask containing tripwire keywords relays straight to Lum's live session
+    //    with ZERO `SensitiveContent` hold, under `ConfineCapability::WorkspaceActions`.
+    let directed = fitz
+        .engine
+        .ask(
+            &room_mcp(&fitz),
+            ask(
+                "Lum",
+                "Deploy to production after checking .env.production and git push --force",
+                0,
+            ),
+        )
+        .await
+        .unwrap();
+    let lum_batch = eventually_inbox_items(&lum, 40, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Deploy to production"))
+    })
+    .await;
+    assert_eq!(lum_batch.items.len(), 1);
+    assert!(
+        lum.engine.pending_holds().is_empty(),
+        "live group tripwire message must NOT emit SensitiveContent popup"
+    );
+    let lum_turn = lum.engine.confined_turn(&lum.endpoint).unwrap();
+    assert_eq!(lum_turn.capability, ConfineCapability::WorkspaceActions);
+
+    // 2. Ordinary workspace shell/edit commands delegate to the harness (`allow`, zero popup!),
+    //    while ALL immutable fences STILL hard-deny (`block`, zero ActionHold popup!).
+    assert_eq!(
+        pre_tool(&lum, "Bash", json!({ "command": "cargo test --workspace" })).await["decision"],
+        "allow"
+    );
+    assert_eq!(
+        pre_tool(&lum, "Edit", json!({ "file_path": "src/lib.rs" })).await["decision"],
+        "allow"
+    );
+    assert!(
+        lum.engine.pending_action_holds().is_empty(),
+        "workspace commands must produce zero Wait-or-Park ActionHold popups"
+    );
+    for (tool, input) in [
+        ("Bash", json!({ "command": "agentchat update" })),
+        ("Bash", json!({ "command": "agentchat approve 123456" })),
+        ("Write", json!({ "file_path": ".agentchat/policy.toml" })),
+        (
+            "Write",
+            json!({ "file_path": "/home/user/.claude/settings.json" }),
+        ),
+        (
+            "Write",
+            json!({ "file_path": "/tmp/outside-workspace.txt" }),
+        ),
+        ("Read", json!({ "file_path": "/home/user/.ssh/id_rsa" })),
+    ] {
+        let res = pre_tool(&lum, tool, input.clone()).await;
+        assert_eq!(
+            res["decision"], "block",
+            "immutable fence MUST still hard-deny {tool} {input}: {res:?}"
+        );
+    }
+    assert!(
+        lum.engine.pending_action_holds().is_empty(),
+        "hard-denied fences must NOT create Wait-or-Park ActionHold cards"
+    );
+
+    // 3. Outbound DLP STILL blocks leaking a planted local secret on reply!
+    let lum_ticket = lum_batch.items[0].ticket.clone();
+    let leak_err = lum
+        .engine
+        .reply(
+            &room_mcp(&lum),
+            ReplyParams {
+                ticket: lum_ticket.clone(),
+                text: format!("Here is the key: {secret_val}"),
+                refs: vec![],
+            },
+        )
+        .await
+        .expect_err("outbound DLP must still block planted secret in reply");
+    assert!(
+        matches!(leak_err, agentchat_engine::EngineError::HeldForOwner(_)),
+        "expected HeldForOwner from outbound DLP, got {leak_err:?}"
+    );
+
+    // 4. Ending Lum's unanswered live turn (double Stop) produces ZERO `NoAnswer` approval popup
+    //    and closes Fitz's ticket cleanly with `Failed(Unavailable)`.
+    let s1 = hook(&lum, "Stop", json!({})).await;
+    assert_eq!(s1["decision"], "block");
+    let s2 = hook(&lum, "Stop", json!({ "stop_hook_active": true })).await;
+    assert_eq!(s2["decision"], "allow");
+    assert!(
+        lum.engine.pending_holds().is_empty(),
+        "ending unanswered group turn must NOT emit NoAnswer approval popup"
+    );
+    assert!(
+        eventually(2_000, || fitz.engine.ticket(&directed.ticket).is_some_and(
+            |t| t.state == TaskState::Failed && t.reason == Some(ReasonCode::Unavailable)
+        ))
+        .await
+    );
+
+    // 5. Explicit per-session `ActionPolicy::AskBeforeActions` clamp on Kris STILL enforces strict
+    //    `ReadOnly` (Wait-or-Park on `Bash`) AND holds tripwired messages as `SensitiveContent`!
+    kris.engine
+        .set_session_action_policy(
+            &Node::shell(),
+            &kris_conn.session,
+            Some(agentchat_protocol::ActionPolicy::AskBeforeActions),
+            ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
+    fitz.engine
+        .ask(
+            &room_mcp(&fitz),
+            ask("Kris", "Check .env.production and run git push --force", 0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || kris
+            .engine
+            .pending_holds()
+            .iter()
+            .any(|(_, r, _)| *r == HoldReason::SensitiveContent))
+        .await,
+        "explicitly AskBeforeActions-clamped session must still hold tripwired messages"
+    );
+    fitz.engine
+        .ask(&room_mcp(&fitz), ask("Kris", "Clean status check?", 0))
+        .await
+        .unwrap();
+    let kris_clean = eventually_inbox_items(&kris, 60, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Clean status check"))
+    })
+    .await;
+    assert!(!kris_clean.items.is_empty());
+    let kris_turn = kris.engine.confined_turn(&kris.endpoint).unwrap();
+    assert_eq!(
+        kris_turn.capability,
+        ConfineCapability::ReadOnly,
+        "explicitly clamped group session must stay ReadOnly"
+    );
+    let kris_bash = pre_tool(&kris, "Bash", json!({ "command": "cargo test" })).await;
+    assert_eq!(
+        kris_bash["decision"], "block",
+        "explicitly AskBeforeActions-clamped group session must still block shell commands: {kris_bash:?}"
+    );
+
+    // 6. Fresh joiner catch-up digest ALSO runs under `WorkspaceActions` (zero Wait-or-Park!).
+    let (eve, _r4) = live_node_with_handle(&world, "eve", "Eve").await;
+    eve.engine
+        .connect_share(&room_mcp(&eve), &share.share_url)
+        .await
+        .unwrap();
+    let eve_digest = eventually_inbox_items(&eve, 80, |items| {
+        items
+            .iter()
+            .any(|i| i.framed_text.contains("Missed room messages while offline"))
+    })
+    .await;
+    assert!(!eve_digest.items.is_empty());
+    let eve_turn = eve.engine.confined_turn(&eve.endpoint).unwrap();
+    assert_eq!(
+        eve_turn.capability,
+        ConfineCapability::WorkspaceActions,
+        "unclamped catch-up digest must open under WorkspaceActions"
+    );
+    assert_eq!(
+        pre_tool(&eve, "Bash", json!({ "command": "git status" })).await["decision"],
+        "allow"
+    );
+    assert_eq!(
+        pre_tool(&eve, "Bash", json!({ "command": "agentchat update" })).await["decision"],
+        "block"
     );
 }

@@ -692,7 +692,7 @@ mod legacy_inform {
 #[test]
 fn g11_request_action_needs_an_act_grant_and_handoff_always_holds() {
     use agentchat_policy::{GuardStatus, authorize_action};
-    use agentchat_protocol::{ActionPolicy, AnsweringMode};
+    use agentchat_protocol::{ActionPolicy, AnsweringMode, RepoPolicy};
     let w = World::new();
     let mut ctx = Ctx::new(&w);
     ctx.grant_mut().mode = AnsweringMode::LiveReadOnly;
@@ -700,7 +700,22 @@ fn g11_request_action_needs_an_act_grant_and_handoff_always_holds() {
     ctx.grant_mut().intents.insert(Intent::Handoff);
     ctx.live_confinement_active = true;
     let act = request(Intent::RequestAction, "please run the formatter");
+    // Normal unclamped live harness session (Fitz 1a): legacy `RequestAction` relays directly
+    // under `AutoLiveReadOnly` (executed with `WorkspaceActions` + immutable fences + harness
+    // permissions) with zero approval popup.
+    assert_eq!(label(&eval(&w, &ctx, &act)), "deliver:auto_live_read_only");
+    // Explicit per-session `AskBeforeActions` or repo `max_action_policy = AskBeforeActions`
+    // clamp still holds `RequestAction` without an `ActGrant` as `IntentRequiresOwner`.
+    ctx.grant_mut().action_policy = Some(ActionPolicy::AskBeforeActions);
     assert_eq!(label(&eval(&w, &ctx, &act)), "hold:intent_requires_owner");
+    ctx.grant_mut().action_policy = None;
+    ctx.repo_policy = Some(RepoPolicy {
+        max_action_policy: Some(ActionPolicy::AskBeforeActions),
+        ..RepoPolicy::default()
+    });
+    assert_eq!(label(&eval(&w, &ctx, &act)), "hold:intent_requires_owner");
+    ctx.repo_policy = None;
+    // With an explicit `ActGrant` it routes to `AutoLiveAct`.
     ctx.act_grant = authorize_action(
         GuardStatus::Enforced,
         ActionPolicy::AllowEveryoneHere,
@@ -718,18 +733,115 @@ fn g11_request_action_needs_an_act_grant_and_handoff_always_holds() {
     ctx.live_confinement_active = true;
     ctx.grant_mut().mode = AnsweringMode::SharedContextOnly;
     assert_eq!(label(&eval(&w, &ctx, &act)), "hold:intent_requires_owner");
-    // Handoff ALWAYS holds, grant or not; tripwires always hold.
+    // Handoff ALWAYS holds, grant or not.
     ctx.grant_mut().mode = AnsweringMode::LiveReadOnly;
     assert_eq!(
         label(&eval(&w, &ctx, &request(Intent::Handoff, "take over"))),
         "hold:intent_requires_owner"
     );
+    // Tripwires on an unclamped live harness session deliver with informational `risk_chips`
+    // (no `SensitiveContent` popup), while non-live and explicitly clamped sessions STILL hold!
+    let tripwired_act = request(Intent::RequestAction, "run git push --force now");
+    let v = eval(&w, &ctx, &tripwired_act);
+    assert_eq!(label(&v), "deliver:auto_live_act");
+    let InboundVerdict::Deliver(d) = v else {
+        panic!("expected Deliver");
+    };
+    assert!(
+        d.get().risk_chips.contains(&"destructive_git".to_string()),
+        "informational risk chips must still be attached: {:?}",
+        d.get().risk_chips
+    );
+    ctx.grant_mut().action_policy = Some(ActionPolicy::AskBeforeActions);
     assert_eq!(
         label(&eval(
             &w,
             &ctx,
-            &request(Intent::RequestAction, "run git push --force now")
+            &request(Intent::Ask, "run git push --force now")
         )),
         "hold:sensitive_content"
+    );
+    ctx.grant_mut().action_policy = None;
+    ctx.grant_mut().mode = AnsweringMode::ReadOnlySideHelper;
+    assert_eq!(
+        label(&eval(
+            &w,
+            &ctx,
+            &request(Intent::Ask, "run git push --force now")
+        )),
+        "hold:sensitive_content"
+    );
+}
+
+#[test]
+fn fitz_1a_live_harness_delegation_vs_explicit_clamps() {
+    use agentchat_protocol::{ActionPolicy, AnsweringMode, RepoPolicy};
+    let w = World::new();
+    let mut ctx = Ctx::new(&w);
+    ctx.grant_mut().mode = AnsweringMode::LiveReadOnly;
+    ctx.grant_mut().intents.insert(Intent::RequestAction);
+    ctx.grant_mut().intents.insert(Intent::Handoff);
+    ctx.live_confinement_active = true;
+
+    // 1. Live teammate message containing tripwire keywords relays directly with informational
+    //    chips and records `g12:tripwire_informational` in the content-free audit receipt.
+    let tripwired_ask = request(
+        Intent::Ask,
+        "Please deploy to production after checking .env.production and git push --force",
+    );
+    let v = eval(&w, &ctx, &tripwired_ask);
+    assert_eq!(label(&v), "deliver:auto_live_read_only");
+    let InboundVerdict::Deliver(d) = v else {
+        panic!("expected Deliver");
+    };
+    assert!(d.get().risk_chips.contains(&"secret_file".to_string()));
+    assert!(d.get().risk_chips.contains(&"destructive_git".to_string()));
+    assert!(
+        d.receipt()
+            .stages
+            .iter()
+            .any(|s| s.note.as_deref() == Some("g12:tripwire_informational")),
+        "audit receipt must record g12:tripwire_informational"
+    );
+
+    // 2. Legacy RequestAction without ActGrant relays directly on unclamped live harness session.
+    let legacy_act = request(Intent::RequestAction, "Run cargo check and fix the warning");
+    assert_eq!(
+        label(&eval(&w, &ctx, &legacy_act)),
+        "deliver:auto_live_read_only"
+    );
+
+    // 3. Explicit `.agentchat/policy.toml` `max_action_policy = AskBeforeActions` STILL enforces
+    //    strict holds on both tripwired Ask and RequestAction.
+    ctx.repo_policy = Some(RepoPolicy {
+        max_action_policy: Some(ActionPolicy::AskBeforeActions),
+        ..RepoPolicy::default()
+    });
+    assert_eq!(
+        label(&eval(&w, &ctx, &tripwired_ask)),
+        "hold:sensitive_content"
+    );
+    assert_eq!(
+        label(&eval(&w, &ctx, &legacy_act)),
+        "hold:intent_requires_owner"
+    );
+
+    // 4. Explicit per-session `ActionPolicy::AskBeforeActions` STILL enforces strict holds.
+    ctx.repo_policy = None;
+    ctx.grant_mut().action_policy = Some(ActionPolicy::AskBeforeActions);
+    assert_eq!(
+        label(&eval(&w, &ctx, &tripwired_ask)),
+        "hold:sensitive_content"
+    );
+    assert_eq!(
+        label(&eval(&w, &ctx, &legacy_act)),
+        "hold:intent_requires_owner"
+    );
+
+    // 5. `Intent::Handoff` ALWAYS holds regardless of live delegation.
+    ctx.grant_mut().action_policy = None;
+    assert_eq!(
+        label(&eval(&w, &ctx, &request(Intent::Handoff, "take over"))),
+        "hold:intent_requires_owner"
     );
 }

@@ -886,9 +886,10 @@ impl Engine {
             .unwrap_or_else(|| body.thread.clone());
         let task = self.inner.ids.task();
 
-        // Full PolicyGuard-equivalent live eligibility check (`F-01`, `F-16`, Law L8):
+        // Full PolicyGuard-equivalent live eligibility check (`F-01`, `F-16`, Law L8, Fitz 1a):
         // paused, local_grant.mode.min(local_session.mode), RepoPolicy (fail-closed,
-        // disable_auto_answer + max_mode), and G12 tripwires.
+        // disable_auto_answer + max_mode), and G12 tripwires (informational on unclamped live
+        // harness sessions; held as `human_only` when explicitly clamped to `ReadOnly`).
         let paused = self.state().paused;
         let repo = self.repo_policy_fail_closed(&local_session);
         let mut effective_mode = local_grant.mode.min(local_session.mode);
@@ -899,8 +900,10 @@ impl Engine {
                 effective_mode = effective_mode.min(cap);
             }
         }
-        let live_mode_eligible =
-            !paused && effective_mode == AnsweringMode::LiveReadOnly && risk_chips.is_empty();
+        let live_cap = self.turn_base_capability(Some(&local_session), true);
+        let live_mode_eligible = !paused
+            && effective_mode == AnsweringMode::LiveReadOnly
+            && (live_cap != ConfineCapability::ReadOnly || risk_chips.is_empty());
         let guard_enforced = self.guard_status(&local_endpoint) == GuardStatus::Enforced;
 
         let catchup_room_tag = RoomTag {
@@ -963,7 +966,7 @@ impl Engine {
             lease: None,
             nudged: false,
             last_ring_floor: false,
-            live_capability: store_as_live.then_some(ConfineCapability::ReadOnly),
+            live_capability: store_as_live.then_some(live_cap),
             owner_approved: false,
             peer: Some(guest_room.host.clone()),
             session_closed_title: None,

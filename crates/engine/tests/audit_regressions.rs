@@ -265,14 +265,15 @@ async fn es05_es06_unread_live_and_mid_turn_delivery_survive_restart() {
         .await
         .unwrap();
 
-    // ES-06: Second auto-live request restarted mid-turn still escalates `NoAnswer` on Stop.
-    let _asked2 = bob
+    // ES-06: Second auto-live request restarted mid-turn still nudges on first Stop, then closes
+    // cleanly on second Stop with zero `NoAnswer` approval popup (Fitz 1a).
+    let asked2 = bob
         .engine
         .ask(
             &bob.me_mcp(),
             AskParams {
                 peer: share.title.clone(),
-                text: "Will NoAnswer escalate after restart?".into(),
+                text: "Will unanswered turn close cleanly after restart?".into(),
                 intent: Intent::Ask,
                 thread: None,
                 refs: vec![],
@@ -305,25 +306,46 @@ async fn es05_es06_unread_live_and_mid_turn_delivery_survive_restart() {
             .unwrap();
     }
     w.restart(&mut alice).await;
-    // First Stop nudges; second Stop escalates NoAnswer.
-    for _ in 0..2 {
-        let _ = alice
-            .engine
-            .hook_event_from_peer(
-                &hook_caller(&alice),
-                Some(Pid(4101)),
-                &HookEventParams {
-                    harness: "claude".into(),
-                    event: "Stop".into(),
-                    payload: json!({}),
-                },
-            )
-            .await
-            .unwrap();
-    }
-    let holds = alice.engine.pending_holds();
-    assert_eq!(holds.len(), 1, "restored delivery must escalate NoAnswer");
-    assert_eq!(holds[0].1, HoldReason::NoAnswer);
+    // First Stop nudges; second Stop closes cleanly without a `NoAnswer` approval popup.
+    let first_stop = alice
+        .engine
+        .hook_event_from_peer(
+            &hook_caller(&alice),
+            Some(Pid(4101)),
+            &HookEventParams {
+                harness: "claude".into(),
+                event: "Stop".into(),
+                payload: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_stop["decision"], "block");
+    let second_stop = alice
+        .engine
+        .hook_event_from_peer(
+            &hook_caller(&alice),
+            Some(Pid(4101)),
+            &HookEventParams {
+                harness: "claude".into(),
+                event: "Stop".into(),
+                payload: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_stop["decision"], "allow");
+    assert!(
+        alice.engine.pending_holds().is_empty(),
+        "unanswered live turn must NOT pop up a NoAnswer approval hold"
+    );
+    assert!(alice.engine.confined_turn(&alice.endpoint).is_none());
+    let alice_ticket = alice.engine.ticket(&asked2.ticket).unwrap();
+    assert_eq!(alice_ticket.state, TaskState::Failed);
+    assert_eq!(
+        alice_ticket.reason,
+        Some(agentchat_protocol::ReasonCode::Unavailable)
+    );
 }
 
 /// ES-08: Large inbox backlogs (20 × 60 KiB = 1.2 MiB > 1 MiB IPC frame limit) are split into

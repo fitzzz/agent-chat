@@ -2088,7 +2088,8 @@ impl Engine {
             }
         }
         for tk in expired_unanswered {
-            self.escalate_no_answer(&tk).await;
+            self.close_unanswered_live_turn(&tk, ReleaseReason::ShadowExpired)
+                .await;
         }
         if pruned {
             self.persist_confined_turns().await;
@@ -2122,17 +2123,17 @@ impl Engine {
         }
     }
 
-    /// Canonical base confinement capability for a live turn: ALWAYS `ReadOnly` for group-chat
-    /// turns regardless of standing session `ActionPolicy` (`T-02`).
+    /// Canonical base confinement capability for a live turn (both 1:1 and group rooms):
+    /// delegates workspace tool permissions to the host harness (`WorkspaceActions`) while
+    /// immutable fences stay enforced in `PreToolUse`, clamping to `ReadOnly` only when
+    /// `.agentchat/policy.toml` (`max_action_policy = "ask_before_actions"`) or an explicit
+    /// per-session `ActionPolicy::AskBeforeActions` override requests strict read-only (Fitz 1a).
     #[must_use]
     pub(crate) fn turn_base_capability(
         &self,
         session: Option<&agentchat_ports::SharedSessionRecord>,
-        is_room: bool,
+        _is_room: bool,
     ) -> ConfineCapability {
-        if is_room {
-            return ConfineCapability::ReadOnly;
-        }
         match session {
             Some(s) => self.live_ask_capability(s),
             None => ConfineCapability::ReadOnly,
@@ -2288,11 +2289,7 @@ impl Engine {
             .unwrap_or(resolved.len() - 1);
         let (primary_ticket, raw_cap) = resolved[primary_idx].clone();
         let is_room = primary_ticket.room.room_session.is_some();
-        let primary_cap = if is_room {
-            ConfineCapability::ReadOnly
-        } else {
-            raw_cap
-        };
+        let primary_cap = raw_cap;
         let started_in_cooling = primary_ticket.room.reply_optional;
         let phase = if started_in_cooling {
             ConfinePhase::Cooling
@@ -2491,8 +2488,13 @@ impl Engine {
             self.inner.views.emit(&DomainEvent::HoldResolved { hold });
         }
         if turn.phase == ConfinePhase::Answering {
-            tracing::info!(target: "agentchat::live", ?reason, ticket = %turn.ticket, "live turn ended without a reply; escalating");
-            self.escalate_no_answer(&turn.ticket).await;
+            tracing::info!(
+                target: "agentchat::live",
+                ?reason,
+                ticket = %turn.ticket,
+                "live turn ended without a reply; closing ticket cleanly without approval popup"
+            );
+            self.close_unanswered_live_turn(&turn.ticket, reason).await;
         }
         // `T-03`: Complete ONLY open inbound `reply_optional` tickets that were actually released
         // into THIS turn (in BOTH `Answering` for non-primary optional siblings AND `Cooling`),
@@ -2560,10 +2562,59 @@ impl Engine {
         self.ring_next_live(endpoint).await;
     }
 
-    /// Converts an unanswered auto-live request into an owner hold (`HoldReason::NoAnswer`).
-    pub(crate) async fn escalate_no_answer(&self, ticket: &TaskId) {
-        self.escalate_live_with_reason(ticket, HoldReason::NoAnswer)
-            .await;
+    /// Cleanly closes an unanswered live turn without creating a `HoldReason::NoAnswer` tray
+    /// approval modal (Fitz decision 1a). Releases `live_deliveries` and inbox entries, moves the
+    /// open inbound ticket to a terminal non-blocking state (`Canceled` when explicitly stopped by
+    /// the owner, `Failed` with `ReasonCode::Unavailable` otherwise), and notifies the sender so
+    /// waiting peers unblock immediately.
+    pub(crate) async fn close_unanswered_live_turn(&self, ticket: &TaskId, reason: ReleaseReason) {
+        let is_reply_optional = {
+            let st = self.state();
+            st.inbox
+                .iter()
+                .any(|e| e.item.ticket == *ticket && e.reply_optional)
+                || st
+                    .tickets
+                    .get(ticket)
+                    .is_some_and(|t| t.room.reply_optional)
+        };
+        if is_reply_optional {
+            self.escalate_live_with_reason(ticket, HoldReason::NoAnswer)
+                .await;
+            return;
+        }
+        let delivery = self.state().live_deliveries.remove(ticket);
+        if delivery.is_some() {
+            self.persist_live_deliveries().await;
+        }
+        {
+            let mut st = self.state();
+            st.inbox
+                .retain(|e| !(e.item.ticket == *ticket && e.live_capability.is_some()));
+        }
+        self.persist_inbox().await;
+        let still_open = self.ticket(ticket).is_some_and(|t| t.can_resume_inbound());
+        if still_open {
+            let state = match reason {
+                ReleaseReason::OwnerStopped => TaskState::Canceled,
+                ReleaseReason::TurnEnded
+                | ReleaseReason::HumanTookOver
+                | ReleaseReason::ShadowExpired => TaskState::Failed,
+            };
+            let code = Some(agentchat_protocol::ReasonCode::Unavailable);
+            let _ = self.inner.store.task_set(ticket, state, code, None).await;
+            self.set_ticket_state(ticket, state, code);
+            self.forget_stored_inbound_ticket(ticket).await;
+            if let Some(delivery) = delivery {
+                let d = delivery.get();
+                let _ = self
+                    .send_status(&d.from, &d.grant, &d.body, state, code)
+                    .await;
+            } else {
+                self.remove_local_task_bridge(ticket).await;
+            }
+            self.bump();
+        }
     }
 
     /// Converts an auto-live request into an owner hold with an explicit `HoldReason` (ES-06,

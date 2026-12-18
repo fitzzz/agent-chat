@@ -160,9 +160,11 @@ impl Engine {
             return None;
         }
 
-        // `T-19`: Reject non-`Ask` intents (`RequestAction`, `Handoff`) on hub with `PolicyDenied`.
+        // Reject `Handoff` (and any unknown non-message/action intent) on hub with `PolicyDenied`;
+        // legacy pre-v0.125 `RequestAction` envelopes relay onto the live room under harness
+        // permissions + immutable fences (Fitz decision 1a).
         let effective_intent = agentchat_policy::canonical_request_intent(req.intent);
-        if effective_intent != Intent::Ask {
+        if !matches!(effective_intent, Intent::Ask | Intent::RequestAction) {
             return Some(
                 self.reject_room_request(&d.from, &d.grant, &d.body, ReasonCode::PolicyDenied)
                     .await,
@@ -1718,7 +1720,8 @@ impl Engine {
             return HostDeliveryOutcome::Delivered;
         }
 
-        // Live mode (`T-02`: always `ReadOnly` for room turns!).
+        // Live mode: honors `turn_base_capability` (`WorkspaceActions` by default under harness
+        // permissions + immutable fences; `ReadOnly` only when explicitly clamped).
         let live_cap = Some(self.turn_base_capability(Some(&session), true));
         let ticket = Ticket {
             task: spec.local_task.clone(),

@@ -633,7 +633,17 @@ async fn own_computers_policy_mints_act_grant_for_verified_own_device_only() {
     let share = share_between(&office, &threadripper, Some(AnsweringMode::LiveReadOnly)).await;
     prove_hook(&office).await;
 
-    // OFF by default: an action request from my other computer is held.
+    // Explicit per-session `AskBeforeActions` clamp holds `RequestAction` as `IntentRequiresOwner`.
+    office
+        .engine
+        .set_session_action_policy(
+            &Node::shell(),
+            &share.session,
+            Some(ActionPolicy::AskBeforeActions),
+            ChangeOrigin::Local,
+        )
+        .await
+        .unwrap();
     let act = AskParams {
         intent: Intent::RequestAction,
         ..ask(&share.title, "please run the formatter", 0)
@@ -649,7 +659,8 @@ async fn own_computers_policy_mints_act_grant_for_verified_own_device_only() {
         HoldReason::IntentRequiresOwner
     );
 
-    // Turning ON needs one local confirmation (user presence) and is OFF -> ON only locally.
+    // Turning ON account own-computer actions needs one local confirmation (user presence) and
+    // is OFF -> ON only locally (MCP shims are forbidden).
     assert!(matches!(
         office
             .engine
@@ -674,24 +685,25 @@ async fn own_computers_policy_mints_act_grant_for_verified_own_device_only() {
     );
 
     // Law L8: even with AllowOwnComputers ON, a merely VerifiedByLink same-account device
-    // cannot mint an ActGrant until locally confirmed by the human with its safety number.
-    let holds_before_confirm = office.engine.pending_holds().len();
-    threadripper
-        .engine
-        .ask(&threadripper.me_mcp(), act.clone())
-        .await
-        .unwrap();
-    assert!(
-        eventually(2_000, || office.engine.pending_holds().len()
-            > holds_before_confirm)
-        .await
+    // does NOT classify as `OwnComputer` until locally confirmed with its safety number.
+    assert_eq!(
+        office
+            .engine
+            .classify_origin(&threadripper.addr, None)
+            .await,
+        agentchat_policy::PeerOrigin::Peer
     );
-
-    // Confirm threadripper locally with its 18-digit safety number.
+    // Confirm threadripper locally with its 18-digit safety number, and remove the explicit
+    // per-session clamp so the live session delegates under `WorkspaceActions`.
     let tr_sn = agentchat_crypto::safety_number(&threadripper.engine.public_keys());
     office
         .engine
         .confirm_own_device(&Node::shell(), &threadripper.addr.device, &tr_sn)
+        .await
+        .unwrap();
+    office
+        .engine
+        .set_session_action_policy(&Node::shell(), &share.session, None, ChangeOrigin::Local)
         .await
         .unwrap();
 
@@ -711,7 +723,11 @@ async fn own_computers_policy_mints_act_grant_for_verified_own_device_only() {
             .is_empty())
         .await
     );
-    release_live(&office, 4).await;
+    let released = release_live(&office, 4).await;
+    assert_eq!(
+        released[0].source,
+        agentchat_policy::PeerOrigin::OwnComputer
+    );
     let turn = office.engine.confined_turn(&office.endpoint).unwrap();
     assert_eq!(turn.capability, ConfineCapability::WorkspaceActions);
     assert_eq!(
@@ -845,14 +861,15 @@ async fn owner_stop_revokes_the_mirrored_grant_on_the_grantee() {
 }
 
 #[tokio::test]
-async fn unanswered_live_turn_escalates_no_answer_on_stop_and_on_shadow_timeout() {
+async fn unanswered_live_turn_closes_cleanly_without_no_answer_popup_on_stop_and_shadow_timeout() {
     let world = World::new();
     let (alice, _root) = live_node(&world, "Alice", 1).await;
     let bob = world.node("Bob").await;
     let share = share_between(&alice, &bob, Some(AnsweringMode::LiveReadOnly)).await;
     prove_hook(&alice).await;
 
-    bob.engine
+    let first_ask = bob
+        .engine
         .ask(&bob.me_mcp(), ask(&share.title, "First question?", 0))
         .await
         .unwrap();
@@ -864,7 +881,8 @@ async fn unanswered_live_turn_escalates_no_answer_on_stop_and_on_shadow_timeout(
         .await
     );
     release_live(&alice, 5).await;
-    // First Stop nudges the agent to reply; the second ends the turn and escalates.
+    // First Stop nudges the agent to reply; the second ends the turn and closes the ticket cleanly
+    // with ZERO `NoAnswer` approval popup (Fitz 1a).
     let first = hook(&alice, "Stop", json!({})).await;
     assert_eq!(first["decision"], "block");
     assert_eq!(first["reason"], REPLY_FIRST_REASON);
@@ -872,16 +890,21 @@ async fn unanswered_live_turn_escalates_no_answer_on_stop_and_on_shadow_timeout(
     assert_eq!(second["decision"], "allow");
     assert!(alice.engine.confined_turn(&alice.endpoint).is_none());
     assert!(
-        eventually(2_000, || alice
-            .engine
-            .pending_holds()
-            .iter()
-            .any(|h| h.1 == HoldReason::NoAnswer))
-        .await
+        alice.engine.pending_holds().is_empty(),
+        "unanswered live turn must NOT emit a NoAnswer approval popup"
+    );
+    assert!(
+        eventually(2_000, || bob.engine.ticket(&first_ask.ticket).is_some_and(
+            |t| t.state == TaskState::Failed && t.reason == Some(ReasonCode::Unavailable)
+        ))
+        .await,
+        "sender must be notified cleanly with Failed(Unavailable)"
     );
 
-    // Shadow timer: an agent that dies mid-turn never leaves the request in limbo.
-    bob.engine
+    // Shadow timer: an agent that dies mid-turn never leaves the request in limbo, and never pops
+    // up a `NoAnswer` tray approval card.
+    let second_ask = bob
+        .engine
         .ask(&bob.me_mcp(), ask(&share.title, "Second question?", 0))
         .await
         .unwrap();
@@ -896,14 +919,15 @@ async fn unanswered_live_turn_escalates_no_answer_on_stop_and_on_shadow_timeout(
     world.clock.advance_ms(121_000);
     assert_eq!(alice.engine.expire_confined_turns().await, 1);
     assert!(
-        eventually(2_000, || alice
-            .engine
-            .pending_holds()
-            .iter()
-            .filter(|h| h.1 == HoldReason::NoAnswer)
-            .count()
-            == 2)
-        .await
+        alice.engine.pending_holds().is_empty(),
+        "shadow timeout must NOT emit a NoAnswer approval popup"
+    );
+    assert!(
+        eventually(2_000, || bob.engine.ticket(&second_ask.ticket).is_some_and(
+            |t| t.state == TaskState::Failed && t.reason == Some(ReasonCode::Unavailable)
+        ))
+        .await,
+        "sender must be notified cleanly on shadow timeout"
     );
 }
 

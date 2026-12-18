@@ -1894,7 +1894,17 @@ impl Engine {
                 agentchat_policy::HoldReason::LiveConfinementUnavailable,
             );
         }
-        if ticket.intent == agentchat_protocol::Intent::RequestAction {
+        let current_cap = self.live_ask_capability(&session);
+        let effective_cap = if orig_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
+            || current_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
+        {
+            agentchat_policy::confine::ConfineCapability::ReadOnly
+        } else {
+            agentchat_policy::confine::ConfineCapability::WorkspaceActions
+        };
+        if ticket.intent == agentchat_protocol::Intent::RequestAction
+            && current_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
+        {
             let origin = self
                 .classify_origin(&ticket.peer, ticket.origin_evidence.as_ref())
                 .await;
@@ -1911,19 +1921,6 @@ impl Engine {
             }
             return RevalidateOutcome::Keep(Some(orig_cap));
         }
-        if entry.room_session.is_some() || ticket.room.room_session.is_some() {
-            return RevalidateOutcome::Keep(Some(
-                agentchat_policy::confine::ConfineCapability::ReadOnly,
-            ));
-        }
-        let current_cap = self.live_ask_capability(&session);
-        let effective_cap = if orig_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
-            || current_cap == agentchat_policy::confine::ConfineCapability::ReadOnly
-        {
-            agentchat_policy::confine::ConfineCapability::ReadOnly
-        } else {
-            agentchat_policy::confine::ConfineCapability::WorkspaceActions
-        };
         RevalidateOutcome::Keep(Some(effective_cap))
     }
 

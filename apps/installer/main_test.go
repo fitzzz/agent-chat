@@ -165,7 +165,7 @@ func TestVersionMatchesVersionTxt(t *testing.T) {
 		t.Fatalf("versionTag = %q, want %q", versionTag, "v"+want)
 	}
 	binPath := filepath.Join(t.TempDir(), brandSelf)
-	build := exec.Command("go", "build", "-o", binPath, ".")
+	build := exec.Command("go", "build", "-buildvcs=false", "-o", binPath, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build failed: %v\n%s", err, string(out))
 	}

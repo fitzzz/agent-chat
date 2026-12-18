@@ -691,7 +691,8 @@ async fn same_pc_loopback_three_endpoints_isolated_and_zero_network() {
         .unwrap();
     assert_eq!(follow_up.state, TaskState::Submitted);
 
-    // G12 tripwires STILL hold on same-PC loopback (secret file / force-push attack is held).
+    // Unclamped live loopback session (Fitz 1a): tripwire keywords relay directly with ZERO
+    // `SensitiveContent` approval popup while immutable `PreToolUse` fences still block `.env.production`!
     engine
         .release_confined_turn(&ep_b, agentchat_engine::live::ReleaseReason::TurnEnded)
         .await;
@@ -703,7 +704,15 @@ async fn same_pc_loopback_three_endpoints_isolated_and_zero_network() {
         )
         .await
         .unwrap();
-    assert!(eventually(2_000, || engine.pending_holds().len() > holds_before).await);
+    assert!(
+        eventually(2_000, || !engine.queued_live_tickets(&ep_b).is_empty()).await,
+        "unclamped live loopback must relay tripwired text directly to inbox"
+    );
+    assert_eq!(
+        engine.pending_holds().len(),
+        holds_before,
+        "unclamped live loopback must NOT pop up SensitiveContent approval hold"
+    );
 
     // Network anti-spoof fence: wire envelope claiming header.from == me is dropped immediately.
     let fake_hdr = EnvelopeHeader {
@@ -832,10 +841,17 @@ async fn reply_lifecycle_blocks_premature_reply_on_pending_action_hold_and_clear
             .is_empty())
         .await
     );
-    let (inbox, _) = alice
+    let (inbox, delivery1) = alice
         .engine
         .inbox_leased(&alice.me_mcp(), ConnId(20), &InboxParams::default())
         .await;
+    if let Some(d) = delivery1 {
+        alice
+            .engine
+            .ack(&alice.me_mcp(), ConnId(20), &AckParams { delivery: d })
+            .await
+            .unwrap();
+    }
     let ticket = inbox.items[0].ticket.clone();
 
     // Trigger parked ActionHold (1s wait expires -> parked).
@@ -901,18 +917,7 @@ async fn reply_lifecycle_blocks_premature_reply_on_pending_action_hold_and_clear
         .unwrap();
     assert!(alice.engine.pending_action_holds().is_empty());
 
-    // Simulate a stale NoAnswer hold on the ticket (e.g. from a chat-approval pause) and verify
-    // late `reply` clears it automatically!
-    world.clock.advance_ms(600_000);
-    alice.engine.expire_confined_turns().await;
-    assert!(
-        alice
-            .engine
-            .pending_holds()
-            .iter()
-            .any(|(_, r, _)| *r == HoldReason::NoAnswer),
-        "abandoned turn without action hold still escalates NoAnswer"
-    );
+    // After owner approves the action, reply succeeds and duplicate reply fails cleanly.
     alice
         .engine
         .reply(
@@ -931,7 +936,7 @@ async fn reply_lifecycle_blocks_premature_reply_on_pending_action_hold_and_clear
             .pending_holds()
             .iter()
             .any(|(_, r, _)| *r == HoldReason::NoAnswer),
-        "successful late reply must clear stale NoAnswer holds"
+        "zero NoAnswer holds"
     );
     // Second reply fails cleanly because ticket is already closed.
     assert!(matches!(
@@ -948,4 +953,62 @@ async fn reply_lifecycle_blocks_premature_reply_on_pending_action_hold_and_clear
             .await,
         Err(EngineError::Invalid(_))
     ));
+    // And an abandoned turn without an action hold closes cleanly on `expire_confined_turns`
+    // with ZERO `NoAnswer` approval popup (Fitz 1a).
+    alice
+        .engine
+        .release_confined_turn(
+            &alice.endpoint,
+            agentchat_engine::live::ReleaseReason::TurnEnded,
+        )
+        .await;
+    let abandoned = bob
+        .engine
+        .ask(
+            &bob.me_mcp(),
+            AskParams {
+                peer: share.title.clone(),
+                text: "Second check without reply".into(),
+                intent: Intent::Ask,
+                thread: None,
+                refs: vec![],
+                wait_s: Some(0),
+                turn_budget: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(2_000, || !alice
+            .engine
+            .queued_live_tickets(&alice.endpoint)
+            .is_empty())
+        .await
+    );
+    let (inbox2, delivery2) = alice
+        .engine
+        .inbox_leased(&alice.me_mcp(), ConnId(99), &InboxParams::default())
+        .await;
+    assert_eq!(inbox2.items.len(), 1);
+    if let Some(d) = delivery2 {
+        alice
+            .engine
+            .ack(&alice.me_mcp(), ConnId(99), &AckParams { delivery: d })
+            .await
+            .unwrap();
+    }
+    world.clock.advance_ms(600_000);
+    assert_eq!(alice.engine.expire_confined_turns().await, 1);
+    assert!(
+        !alice
+            .engine
+            .pending_holds()
+            .iter()
+            .any(|(_, r, _)| *r == HoldReason::NoAnswer),
+        "abandoned turn without action hold must NOT emit a NoAnswer popup"
+    );
+    assert_eq!(
+        alice.engine.ticket(&abandoned.ticket).unwrap().state,
+        TaskState::Failed
+    );
 }

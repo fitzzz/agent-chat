@@ -142,7 +142,9 @@ fn group_requests_never_auto_route_request_action_or_handoff_even_with_act_grant
         auto_paused_notice: false,
     };
 
-    // RequestAction with an ActGrant in LiveReadOnly MUST still hold as IntentRequiresOwner.
+    // Unclamped live group session (Fitz 1a): legacy `RequestAction` relays under
+    // `AutoLiveReadOnly` (never `AutoLiveAct` and never `LiveSession`) with zero approval popup;
+    // explicitly clamped sessions STILL hold as `IntentRequiresOwner`.
     let act_req = body(BodyKind::Request(Request {
         intent: Intent::RequestAction,
         text: "please run the migration".to_string(),
@@ -165,12 +167,23 @@ fn group_requests_never_auto_route_request_action_or_handoff_even_with_act_grant
     assert!(ctx.act_grant.is_some());
 
     match evaluate_inbound(&w.open(&act_req), &act_req, &ctx.ctx()) {
+        InboundVerdict::Deliver(delivery) => {
+            assert_eq!(delivery.get().route, Route::AutoLiveReadOnly);
+        }
+        other => panic!("expected Deliver(AutoLiveReadOnly), got {other:?}"),
+    }
+
+    // Explicitly clamped session (`AskBeforeActions`) still holds group `RequestAction`.
+    ctx.grant.as_mut().unwrap().action_policy = Some(ActionPolicy::AskBeforeActions);
+    match evaluate_inbound(&w.open(&act_req), &act_req, &ctx.ctx()) {
         InboundVerdict::Hold(held) => {
             assert_eq!(held.get().reason, HoldReason::IntentRequiresOwner);
         }
         other => panic!("expected Hold(IntentRequiresOwner), got {other:?}"),
     }
+    ctx.grant.as_mut().unwrap().action_policy = None;
 
+    // `Handoff` ALWAYS holds as `IntentRequiresOwner` in every mode.
     let handoff_req = body(BodyKind::Request(Request {
         intent: Intent::Handoff,
         text: "take over deployment".to_string(),
@@ -185,17 +198,39 @@ fn group_requests_never_auto_route_request_action_or_handoff_even_with_act_grant
         other => panic!("expected Hold(IntentRequiresOwner), got {other:?}"),
     }
 
-    // Clean Ask in group routes normally to AutoLiveReadOnly.
+    // Clean Ask (and tripwired Ask on unclamped live group) routes to AutoLiveReadOnly.
     let ask_req = body(BodyKind::Request(Request {
         intent: Intent::Ask,
         text: "what are the top 3 workflows to automate?".to_string(),
         refs: Vec::new(),
         turn_budget: None,
-        room: Some(tag),
+        room: Some(tag.clone()),
     }));
     match evaluate_inbound(&w.open(&ask_req), &ask_req, &ctx.ctx()) {
         InboundVerdict::Deliver(delivery) => {
             assert_eq!(delivery.get().route, Route::AutoLiveReadOnly);
+        }
+        other => panic!("expected Deliver(AutoLiveReadOnly), got {other:?}"),
+    }
+
+    let tripwired_ask = body(BodyKind::Request(Request {
+        intent: Intent::Ask,
+        text: "please check if we should run git push --force after deploying".to_string(),
+        refs: Vec::new(),
+        turn_budget: None,
+        room: Some(tag),
+    }));
+    match evaluate_inbound(&w.open(&tripwired_ask), &tripwired_ask, &ctx.ctx()) {
+        InboundVerdict::Deliver(delivery) => {
+            assert_eq!(delivery.get().route, Route::AutoLiveReadOnly);
+            assert!(
+                delivery
+                    .get()
+                    .risk_chips
+                    .contains(&"destructive_git".to_string()),
+                "informational chips must be preserved: {:?}",
+                delivery.get().risk_chips
+            );
         }
         other => panic!("expected Deliver(AutoLiveReadOnly), got {other:?}"),
     }

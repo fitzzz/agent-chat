@@ -33,8 +33,8 @@ use agentchat_ipc_contract::{
     HookEventParams, InboxParams, ShareSessionParams, WakePath,
 };
 use agentchat_platform_api::SecretStore as _;
+use agentchat_policy::LEGACY_MAX_TTL_S;
 use agentchat_policy::confine::ConfinePhase;
-use agentchat_policy::{HoldReason, LEGACY_MAX_TTL_S};
 use agentchat_ports::{AnswerError, Clock as _, GrepMatch, RepoFile, RepoReader, Store as _};
 use agentchat_protocol::{
     AnsweringMode, B64, BodyKind, CipherSuite, Control, EnvelopeBody, EnvelopeHeader, EnvelopeId,
@@ -965,20 +965,29 @@ async fn five_day_old_queued_ask_starts_no_answer_timer_at_delivery_time() {
     assert_eq!(turn.phase, ConfinePhase::Answering);
     assert_eq!(turn.started_at, world.clock.now());
 
-    // Running expire_confined_turns immediately MUST NOT trip NoAnswer (timer started at delivery now!).
+    // Running expire_confined_turns immediately MUST NOT expire the turn (timer started at delivery now!).
     assert_eq!(lum.engine.expire_confined_turns().await, 0);
     assert!(lum.engine.confined_turn(&lum.endpoint).is_some());
     assert!(lum.engine.pending_holds().is_empty());
 
-    // Advancing past wake_grace_s (120 s) AFTER delivery now trips NoAnswer cleanly.
+    // Advancing past wake_grace_s (120 s) AFTER delivery now closes the unanswered turn cleanly
+    // with ZERO `NoAnswer` approval popup (Fitz 1a)!
     world.clock.advance_ms(125_000);
     assert_eq!(lum.engine.expire_confined_turns().await, 1);
+    assert!(lum.engine.confined_turn(&lum.endpoint).is_none());
     assert!(
-        lum.engine
-            .pending_holds()
-            .iter()
-            .any(|(_, reason, _)| *reason == HoldReason::NoAnswer),
-        "NoAnswer must trigger only after wake_grace_s elapses post-delivery"
+        lum.engine.pending_holds().is_empty(),
+        "shadow timeout must NOT pop up a NoAnswer approval modal"
+    );
+    assert!(
+        eventually(2_000, || fitz
+            .engine
+            .ticket(&ask_res.ticket)
+            .is_some_and(|t| t.state == TaskState::Failed
+                && t.reason
+                    == Some(agentchat_protocol::ReasonCode::Unavailable)))
+        .await,
+        "sender must be notified cleanly after wake_grace_s elapses post-delivery"
     );
 }
 
@@ -1362,8 +1371,12 @@ async fn f01_replay_enforces_paused_repo_policy_tripwire_downgrade_and_confine_f
         "reply_optional digest must be preserved as human_only on confine failure, NEVER deleted"
     );
 
-    // 5. G12 tripwire payload in room history prevents live delivery & wake for new joiner.
-    //    (Room currently has 7 members; TripJ joins as member #8 within room_max_members = 8.)
+    // 5. G12 tripwire payload in room history:
+    //    - On an unclamped live harness session (Lum, Fitz 1a), the post relays directly to the
+    //      live inbox with zero `SensitiveContent` popup while immutable PreToolUse fences still
+    //      block reading `~/.ssh/id_ed25519`.
+    //    - On an explicitly `AskBeforeActions`-clamped joiner (`TripJ`), the tripwire catch-up
+    //      digest stays `human_only` with zero `LiveQuestion` wake rings!
     fitz.engine
         .ask(
             &room_mcp(&fitz),
@@ -1375,22 +1388,26 @@ async fn f01_replay_enforces_paused_repo_policy_tripwire_downgrade_and_confine_f
         )
         .await
         .unwrap();
-    // Fitz already recorded the post synchronously in room history; Lum's own G12 tripwire holds
-    // live delivery to Lum's agent inbox, so verify Lum got the hold/human item before TripJ joins.
+    let lum_trip = eventually_inbox_items(&lum, 206, |items| {
+        items.iter().any(|i| i.framed_text.contains("id_ed25519"))
+    })
+    .await;
+    assert!(!lum_trip.items.is_empty());
     assert!(
-        eventually(3_000, || {
-            !lum.engine.pending_holds().is_empty()
-                || lum
-                    .engine
-                    .inbox(&human_tty_caller(), &InboxParams::default())
-                    .items
-                    .iter()
-                    .any(|i| i.framed_text.contains("id_ed25519"))
-        })
-        .await,
-        "Lum should receive the tripwire post as held/human-only"
+        lum.engine.pending_holds().is_empty(),
+        "unclamped live room must not pop up a SensitiveContent approval modal"
     );
-    let (trip_joiner, _) = live_node(&world, "tripj", "TripJ").await;
+    let mut clamped_cfg = live_cfg();
+    clamped_cfg.repo_opener = Some(Arc::new(|_session| {
+        Ok(RepoAccess {
+            reader: Arc::new(SrcOnlyRepo),
+            policy: Some(agentchat_protocol::RepoPolicy {
+                max_action_policy: Some(agentchat_protocol::ActionPolicy::AskBeforeActions),
+                ..Default::default()
+            }),
+        })
+    }));
+    let (trip_joiner, _) = live_node_with_cfg(&world, "tripj", "TripJ", clamped_cfg, true).await;
     let rings_before = trip_joiner.endpoints.ring_count();
     trip_joiner
         .engine
@@ -1407,7 +1424,7 @@ async fn f01_replay_enforces_paused_repo_policy_tripwire_downgrade_and_confine_f
                 .any(|i| i.framed_text.contains("id_ed25519"))
         })
         .await,
-        "tripwire catch-up digest should stay human_only"
+        "explicitly clamped joiner must keep tripwire catch-up digest human_only"
     );
     assert!(
         release_inbox(&trip_joiner, 207)
@@ -1415,7 +1432,7 @@ async fn f01_replay_enforces_paused_repo_policy_tripwire_downgrade_and_confine_f
             .items
             .iter()
             .all(|i| !i.framed_text.contains("id_ed25519")),
-        "G12 tripwire payload in catch-up digest must NEVER release to live agent"
+        "G12 tripwire payload in catch-up digest must NEVER release to explicitly clamped agent"
     );
     assert!(
         !trip_joiner
@@ -1426,7 +1443,7 @@ async fn f01_replay_enforces_paused_repo_policy_tripwire_downgrade_and_confine_f
             .iter()
             .skip(rings_before)
             .any(|(_, b)| b.kind == agentchat_policy::DoorbellKind::LiveQuestion),
-        "tripwire catch-up digest must trigger zero LiveQuestion wake rings"
+        "explicitly clamped tripwire catch-up digest must trigger zero LiveQuestion wake rings"
     );
 }
 

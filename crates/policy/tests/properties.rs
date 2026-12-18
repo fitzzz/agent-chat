@@ -427,22 +427,48 @@ fn auto_live_read_only_requires_confinement_clean_ask_and_never_otherwise() {
             panic!("case {case}: non-request routed live");
         };
         assert!(
-            matches!(req.intent, Intent::Ask | Intent::Inform),
+            matches!(
+                req.intent,
+                Intent::Ask | Intent::Inform | Intent::RequestAction
+            ),
             "case {case}: intent {:?}",
             req.intent
         );
+        let expected_intent = if req.intent == Intent::Inform {
+            Intent::Ask
+        } else {
+            req.intent
+        };
         assert!(
             matches!(
                 &d.get().body.kind,
-                BodyKind::Request(clean_req) if clean_req.intent == Intent::Ask
+                BodyKind::Request(clean_req) if clean_req.intent == expected_intent
             ),
-            "case {case}: delivered live request must canonicalize intent to Ask"
+            "case {case}: delivered live request must canonicalize legacy Inform to Ask"
         );
-        assert!(
-            chips_of(b).is_empty(),
-            "case {case}: tripwire chip routed live"
-        );
-        assert!(d.get().risk_chips.is_empty(), "case {case}");
+        let clamped = ctx.repo_policy.as_ref().is_some_and(|r| {
+            r.disable_auto_answer || r.max_action_policy == Some(ActionPolicy::AskBeforeActions)
+        }) || ctx
+            .grant
+            .as_ref()
+            .is_some_and(|g| g.action_policy == Some(ActionPolicy::AskBeforeActions));
+        let expected_chips = chips_of(b);
+        if clamped {
+            assert!(
+                expected_chips.is_empty(),
+                "case {case}: tripwire chip routed live while explicitly clamped"
+            );
+            assert!(
+                req.intent != Intent::RequestAction,
+                "case {case}: RequestAction routed live while explicitly clamped"
+            );
+        } else {
+            assert_eq!(
+                d.get().risk_chips,
+                expected_chips,
+                "case {case}: informational risk_chips must match tripwires"
+            );
+        }
         assert_eq!(b.hops, 0, "case {case}");
         let g = ctx.grant.as_ref().unwrap();
         assert_eq!(g.mode, AnsweringMode::LiveReadOnly, "case {case}");
@@ -476,6 +502,13 @@ fn auto_live_act_requires_act_grant_and_never_handoff_or_tripwire() {
                 (Intent::Handoff, Route::AutoLiveAct),
                 "case {case}"
             );
+            // Non-live automated routes must NEVER deliver tripwired requests.
+            if matches!(d.get().route, Route::AutoAnswer(_)) {
+                assert!(
+                    chips_of(b).is_empty(),
+                    "case {case}: tripwire routed to non-live AutoAnswer"
+                );
+            }
         }
         let InboundVerdict::Deliver(d) = &v else {
             // Handoff never auto-routes; it always holds for the owner when authorized.
@@ -509,10 +542,24 @@ fn auto_live_act_requires_act_grant_and_never_handoff_or_tripwire() {
             panic!("case {case}");
         };
         assert_eq!(req.intent, Intent::RequestAction, "case {case}");
-        assert!(
-            chips_of(b).is_empty(),
-            "case {case}: tripwire chip routed live"
-        );
+        let clamped = ctx.repo_policy.as_ref().is_some_and(|r| {
+            r.disable_auto_answer || r.max_action_policy == Some(ActionPolicy::AskBeforeActions)
+        }) || ctx
+            .grant
+            .as_ref()
+            .is_some_and(|g| g.action_policy == Some(ActionPolicy::AskBeforeActions));
+        if clamped {
+            assert!(
+                chips_of(b).is_empty(),
+                "case {case}: tripwire chip routed live while explicitly clamped"
+            );
+        } else {
+            assert_eq!(
+                d.get().risk_chips,
+                chips_of(b),
+                "case {case}: informational risk_chips must match tripwires"
+            );
+        }
         assert_eq!(
             ctx.grant.as_ref().unwrap().mode,
             AnsweringMode::LiveReadOnly

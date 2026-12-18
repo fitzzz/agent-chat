@@ -1071,7 +1071,7 @@ impl Engine {
             let ticket_snap = ticket.clone();
             let live_cap_for_room = room_session_opt
                 .is_some()
-                .then_some(agentchat_policy::confine::ConfineCapability::ReadOnly);
+                .then(|| self.live_ask_capability(&record));
             st.inbox.push(InboxEntry {
                 endpoint: Some(record.endpoint.clone()),
                 item: InboxItem {
