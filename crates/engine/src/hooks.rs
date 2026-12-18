@@ -178,8 +178,16 @@ impl Engine {
         let event = params.event.to_ascii_lowercase();
         if matches!(event.as_str(), "sessionend" | "session_end") {
             if let Some(endpoint) = caller.endpoint.as_ref() {
-                self.auto_close_dead_endpoint(endpoint, "session_end_hook")
-                    .await;
+                if crate::live::is_host_managed_endpoint(endpoint) {
+                    // Persistent host-managed endpoints (Paseo, Herdr, T3 Code) keep their
+                    // shares and group room memberships across child harness recycles (`server
+                    // restart`); only release active confinement and clear the exiting child PID
+                    // anchor while `reap_dead_sessions` enforces the host-absence grace window.
+                    self.on_host_child_recycle(endpoint).await;
+                } else {
+                    self.auto_close_dead_endpoint(endpoint, "session_end_hook")
+                        .await;
+                }
             }
             return Ok(json!({ "decision": "allow" }));
         }

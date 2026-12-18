@@ -85,6 +85,14 @@ pub const GROUP_HOST_COULD_NOT_ANSWER_NOTICE: &str =
 /// Static guidance returned when a non-TTY CLI caller runs `inbox` without a bound session.
 pub const UNBOUND_INBOX_GUIDANCE: &str = "No session is bound to this CLI call. Run `agentchat inbox` in an interactive terminal or pass `--endpoint <id>` to inspect a specific session's inbox.";
 
+/// Static warning returned on an empty `inbox` call after this session was closed or disconnected
+/// from its previous share or group room.
+pub const INBOX_DISCONNECTED_GUIDANCE: &str = "Warning: this session is no longer connected to its previous Agent Chat share or group room (it was closed or disconnected). Call `connect` with the original share link (or `share_session`) to rejoin and catch up on missed messages.";
+
+/// Static notice returned on an empty `inbox` call when this session has no active share,
+/// group room, or pending ticket.
+pub const INBOX_NOT_CONNECTED_GUIDANCE: &str = "This session is not currently connected to any Agent Chat share or group room. Call `connect` with a share link or `share_session` to connect, or `find_peer` to check available peers.";
+
 pub const TOOL_DESC_ASK: &str = "Send a message to another connected agent session (your user's own session or a teammate's) or to a group chat: a question, a work request, or a status update. Either direction of a connected link works. Target `peer` by handle, display name, computer name (e.g. `office-pc`), `handle/device`, `Name/handle` (e.g. `Kris/kb`), comma-separated group members (e.g. `Kris, Lum`), `everyone` for a group broadcast, or shared session title. In a group chat, every message is visible to everyone connected; directed 1-member messages expect one `reply`, while broadcasts post immediately. Pass `turn_budget` when your user sets a limit (\"up to 15 turns between you\"); `turns_remaining` reports what is left. Automatically waits briefly for a fast reply and upgrades to an MCP Task when supported; set `wait_s: 0` to return a ticket immediately.";
 
 /// LEGACY-INFORM-COMPAT (L-011): Served via `mcp.guidance` ONLY to older shims lacking
@@ -244,6 +252,8 @@ pub fn guidance_rev() -> String {
         GROUP_TURN_BUDGET_DIRECTED_ONLY,
         GROUP_HOST_COULD_NOT_ANSWER_NOTICE,
         UNBOUND_INBOX_GUIDANCE,
+        INBOX_DISCONNECTED_GUIDANCE,
+        INBOX_NOT_CONNECTED_GUIDANCE,
     ] {
         h.update((s.len() as u64).to_le_bytes());
         h.update(s.as_bytes());
@@ -304,6 +314,8 @@ mod tests {
                 GROUP_HOST_COULD_NOT_ANSWER_NOTICE,
             ),
             ("UNBOUND_INBOX_GUIDANCE", UNBOUND_INBOX_GUIDANCE),
+            ("INBOX_DISCONNECTED_GUIDANCE", INBOX_DISCONNECTED_GUIDANCE),
+            ("INBOX_NOT_CONNECTED_GUIDANCE", INBOX_NOT_CONNECTED_GUIDANCE),
         ];
         for (name, desc) in TOOL_DESCRIPTIONS {
             out.push((name, desc));

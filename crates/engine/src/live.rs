@@ -600,6 +600,18 @@ pub(crate) fn parse_mcp_endpoint_process_ref(endpoint: &EndpointId) -> Option<Pr
     })
 }
 
+/// `true` when `endpoint` is owned by a persistent host multiplexer (`paseo`, `herdr`, `t3code`)
+/// whose session ID survives child harness (`agy`/`claude`/`codex`) recycles and brief host
+/// daemon restarts (`server restart`).
+#[must_use]
+pub(crate) fn is_host_managed_endpoint(endpoint: &EndpointId) -> bool {
+    endpoint.0.starts_with("ep_paseo_")
+        || endpoint.0.starts_with("ep_herdr_")
+        || endpoint.0.starts_with("ep_t3code_")
+}
+
+/// Persists an explicit live harness process anchor `(pid, started_at_ms)` for `endpoint`
+/// so dead/exited sessions can be detected and symmetrically closed across restarts.
 impl Engine {
     // -----------------------------------------------------------------------------------------
     // Proof of hook
@@ -912,6 +924,7 @@ impl Engine {
     pub async fn record_session_anchor(&self, endpoint: &EndpointId, process: ProcessRef) {
         let changed = {
             let mut st = self.state();
+            st.host_endpoint_missing_since.remove(endpoint);
             let prev = st.session_anchors.insert(endpoint.clone(), process);
             prev != Some(process)
         };
@@ -1007,8 +1020,9 @@ impl Engine {
 
     /// Registers a live local MCP IPC connection for `endpoint`.
     pub(crate) fn register_endpoint_conn(&self, endpoint: &EndpointId, conn: ConnId) {
-        self.state()
-            .active_endpoint_conns
+        let mut st = self.state();
+        st.host_endpoint_missing_since.remove(endpoint);
+        st.active_endpoint_conns
             .entry(endpoint.clone())
             .or_default()
             .insert(conn);
@@ -1077,6 +1091,33 @@ impl Engine {
         parse_mcp_endpoint_process_ref(endpoint)
     }
 
+    /// Handles a child harness recycle (`SessionEnd`) inside a persistent host-managed endpoint
+    /// (`ep_paseo_`, `ep_herdr_`, `ep_t3code_`): releases any active confined turn and prunes the
+    /// exiting child PID anchor / hook proof while preserving all shares, grants, received shares,
+    /// and group room memberships across the local runtime restart.
+    pub(crate) async fn on_host_child_recycle(&self, endpoint: &EndpointId) {
+        let (removed_hook, removed_anchor, removed_lease) = {
+            let mut st = self.state();
+            let h = st.hooks.remove(endpoint).is_some();
+            let a = st.session_anchors.remove(endpoint).is_some();
+            let l = st.leases.remove(endpoint).is_some();
+            (h, a, l)
+        };
+        if self.confined_turn(endpoint).is_some() {
+            self.release_confined_turn(endpoint, ReleaseReason::OwnerStopped)
+                .await;
+        }
+        if removed_hook {
+            self.persist_hook_proofs().await;
+        }
+        if removed_anchor {
+            self.persist_session_anchors().await;
+        }
+        if removed_lease {
+            self.persist_leases().await;
+        }
+    }
+
     /// Symmetrically closes all local shares, paired grantee sessions, received shares, pending
     /// pairs, and confinement state for an endpoint whose harness exited or fired `SessionEnd`.
     pub(crate) async fn auto_close_dead_endpoint(
@@ -1089,6 +1130,7 @@ impl Engine {
             let h = st.hooks.remove(endpoint).is_some();
             let a = st.session_anchors.remove(endpoint).is_some();
             let l = st.leases.remove(endpoint).is_some();
+            st.host_endpoint_missing_since.remove(endpoint);
             (h, a, l)
         };
         if self.confined_turn(endpoint).is_some() {
@@ -1119,6 +1161,7 @@ impl Engine {
             }
         };
         if !closed.is_empty() {
+            self.state().disconnected_endpoints.insert(endpoint.clone());
             let titles: Vec<&str> = closed.iter().map(|s| s.title.as_str()).collect();
             tracing::info!(
                 target: "agentchat::live",
@@ -1147,7 +1190,15 @@ impl Engine {
 
     /// Checks a single endpoint right after its last MCP IPC connection disconnects and
     /// immediately auto-closes it if its anchored harness process has already exited.
+    ///
+    /// Persistent host-managed endpoints (`ep_paseo_`, `ep_herdr_`, `ep_t3code_`) are NEVER
+    /// immediately reaped on IPC drop so child harness recycles (`server restart`) preserve
+    /// active shares and group room memberships; `reap_dead_sessions` checks host liveness with
+    /// the canonical `wake_grace_s` restart window instead.
     pub(crate) async fn reap_endpoint_if_dead(&self, endpoint: &EndpointId) -> usize {
+        if is_host_managed_endpoint(endpoint) {
+            return 0;
+        }
         let Some(proc_ref) = self.effective_anchor_for_endpoint(endpoint) else {
             return 0;
         };
@@ -1180,6 +1231,10 @@ impl Engine {
     /// Safety:
     /// - Sessions with a live anchored process are never closed.
     /// - Sessions with an open MCP IPC connection or active `mcp.wait` listener are never closed.
+    /// - Persistent host-managed endpoints (`ep_paseo_`, `ep_herdr_`, `ep_t3code_`) stay alive
+    ///   while reported by `Endpoints::list()` (pruning only a dead child PID anchor/hook proof on
+    ///   child runtime recycle) and wait `Limits::wake_grace_s` of continuous absence before
+    ///   auto-closing so brief host daemon restarts (`server restart`) never drop group rooms.
     /// - Legacy/unanchored sessions with a built-in `ep_mcp_<pid>-<started_at_ms>_<16hex>` id
     ///   fall back to their embedded `(pid, started_at_ms)` anchor; other unanchored sessions
     ///   remain untouched until stopped manually or re-anchored.
@@ -1222,6 +1277,24 @@ impl Engine {
         for ep in anchor_eps {
             candidates.insert(ep);
         }
+        self.state()
+            .host_endpoint_missing_since
+            .retain(|ep, _| candidates.contains(ep));
+
+        let live_host_endpoints: BTreeSet<EndpointId> =
+            if candidates.iter().any(is_host_managed_endpoint) {
+                self.inner
+                    .endpoints
+                    .list()
+                    .await
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+        let now = self.now();
+        let host_grace_s = u64::from(self.limits().wake_grace_s);
 
         let mut closed_total = 0usize;
         let mut anchors_pruned = false;
@@ -1229,6 +1302,56 @@ impl Engine {
 
         for ep in candidates {
             if creating_endpoints.contains(&ep) {
+                continue;
+            }
+            if is_host_managed_endpoint(&ep) {
+                let proc_ref = self.effective_anchor_for_endpoint(&ep);
+                let proc_live = proc_ref.is_some_and(|p| self.process_is_live(p));
+                let conn_live = self.endpoint_has_live_connection(&ep).await;
+                let host_live = live_host_endpoints.contains(&ep);
+                if host_live || proc_live || conn_live {
+                    let mut st = self.state();
+                    st.host_endpoint_missing_since.remove(&ep);
+                    // Child harness recycled while the persistent host session is still alive:
+                    // drop only the dead child PID anchor/hook proof so the next child turn
+                    // re-anchors cleanly without closing shares or group rooms.
+                    if proc_ref.is_some() && !proc_live && !conn_live {
+                        if st.session_anchors.remove(&ep).is_some() {
+                            anchors_pruned = true;
+                        }
+                        if st
+                            .hooks
+                            .get(&ep)
+                            .and_then(|h| h.process)
+                            .is_some_and(|p| !self.process_is_live(p))
+                        {
+                            st.hooks.remove(&ep);
+                            hooks_pruned = true;
+                        }
+                    }
+                    continue;
+                }
+                let missing_since = {
+                    let mut st = self.state();
+                    *st.host_endpoint_missing_since
+                        .entry(ep.clone())
+                        .or_insert(now)
+                };
+                if now < missing_since.saturating_add_secs(host_grace_s) {
+                    continue;
+                }
+                if active_endpoints.contains(&ep) {
+                    closed_total += self.auto_close_dead_endpoint(&ep, "process_exit").await;
+                } else {
+                    let mut st = self.state();
+                    st.host_endpoint_missing_since.remove(&ep);
+                    if st.session_anchors.remove(&ep).is_some() {
+                        anchors_pruned = true;
+                    }
+                    if st.hooks.remove(&ep).is_some() {
+                        hooks_pruned = true;
+                    }
+                }
                 continue;
             }
             let Some(proc_ref) = self.effective_anchor_for_endpoint(&ep) else {
@@ -5245,5 +5368,199 @@ mod tests {
             .unwrap();
         assert_eq!(allowed["decision"], "allow");
         assert!(engine.confined_turn(&ep).is_none());
+    }
+
+    #[tokio::test]
+    async fn paseo_host_endpoint_survives_child_recycle_ipc_drop_and_brief_server_restart() {
+        use agentchat_ports::Store as _;
+        use std::sync::Arc;
+
+        let ep = EndpointId("ep_paseo_lum-agent_0123456789abcdef".into());
+        let ep_summary = agentchat_ports::EndpointSummary {
+            id: ep.clone(),
+            title: "OpsBot".into(),
+            runs_in: "Paseo".into(),
+            connector_id: "paseo".into(),
+            wakes_by_itself: true,
+            cwd: None,
+            repo_root: None,
+        };
+        let endpoints = Arc::new(agentchat_testkit::FakeEndpoints::new(vec![
+            ep_summary.clone(),
+        ]));
+        let store = Arc::new(agentchat_testkit::InMemoryStore::new());
+        let net = agentchat_testkit::SimNet::new();
+        let clock = Arc::new(agentchat_testkit::FakeClock::new(20_000));
+        let entropy: Arc<dyn agentchat_ports::Entropy> =
+            Arc::new(agentchat_testkit::SeededEntropy::new(88));
+        let ids = crate::rng::IdGen::new(
+            Arc::clone(&clock) as Arc<dyn agentchat_ports::Clock>,
+            Arc::clone(&entropy),
+        );
+        let root =
+            std::env::temp_dir().join(format!("agentchat-paseo-recycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let platform = agentchat_testkit::fake_daemon_platform(root);
+        let processes = Arc::new(agentchat_testkit::FakeProcessInspector::default());
+        let child_proc = ProcessRef {
+            pid: Pid(9_001),
+            started_at_ms: 50_000,
+        };
+        processes.insert(
+            proc_info(9_001, Some(1), 50_000, "agy", &["agy"]),
+            BTreeMap::new(),
+        );
+        let platform = agentchat_platform_api::DaemonPlatform {
+            processes: Arc::clone(&processes) as Arc<dyn ProcessInspector>,
+            ..platform
+        };
+        let identity =
+            crate::identity::LocalIdentity::load_or_create(platform.secrets.as_ref(), &ids, "Lum")
+                .await
+                .unwrap();
+        let link = Arc::new(net.attach(identity.me(), agentchat_ports::LinkKind::Relay));
+        let engine = Engine::new(
+            crate::DaemonParts {
+                store: Arc::clone(&store) as Arc<dyn agentchat_ports::Store>,
+                link,
+                directory: Arc::new(agentchat_testkit::FakeDirectory::default()),
+                endpoints: Arc::clone(&endpoints) as Arc<dyn agentchat_ports::Endpoints>,
+                answerers: vec![],
+                platform,
+                clock: Arc::clone(&clock) as Arc<dyn agentchat_ports::Clock>,
+                entropy,
+            },
+            crate::DaemonConfig::default(),
+            identity,
+        );
+
+        let sid = SharedSessionId::from_timestamp_and_random(41, [41u8; 10]);
+        store
+            .put_shared_session(&agentchat_ports::SharedSessionRecord {
+                id: sid.clone(),
+                title: "Ops Team Bot Room".into(),
+                runs_in: "Paseo".into(),
+                endpoint: ep.clone(),
+                repo_root: None,
+                shared_paths: vec![".".into()],
+                mode: agentchat_protocol::AnsweringMode::LiveReadOnly,
+                binding_generation: 0,
+                stopped: false,
+                action_policy: None,
+                is_grantee: true,
+            })
+            .await
+            .unwrap();
+        engine.record_session_anchor(&ep, child_proc).await;
+
+        // 1. Child `agy` exits during Paseo runtime recycle and MCP socket drops -> MUST NOT reap.
+        processes.remove(Pid(9_001));
+        assert_eq!(engine.reap_endpoint_if_dead(&ep).await, 0);
+        assert!(
+            !store
+                .get_shared_session(&sid)
+                .await
+                .unwrap()
+                .unwrap()
+                .stopped
+        );
+
+        // 2. Child `SessionEnd` hook fires on `ep_paseo_...` -> recycles anchor only, keeps room!
+        let caller = Caller::mcp(ep.clone());
+        let resp = engine
+            .hook_event_async(
+                &caller,
+                &agentchat_ipc_contract::HookEventParams {
+                    harness: "agy".into(),
+                    event: "SessionEnd".into(),
+                    payload: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp["decision"], "allow");
+        assert!(
+            !store
+                .get_shared_session(&sid)
+                .await
+                .unwrap()
+                .unwrap()
+                .stopped
+        );
+        assert!(
+            !engine.session_anchors().contains_key(&ep),
+            "stale child PID anchor should be pruned on recycle"
+        );
+
+        // 3. Periodic sweep while Paseo still lists `ep_paseo_...` keeps the session alive.
+        assert_eq!(engine.reap_dead_sessions().await, 0);
+        assert!(
+            !store
+                .get_shared_session(&sid)
+                .await
+                .unwrap()
+                .unwrap()
+                .stopped
+        );
+
+        // 4. Paseo itself briefly restarts (`endpoints.list()` empty) -> survives within `wake_grace_s`.
+        endpoints.set_endpoints(Vec::new());
+        assert_eq!(engine.reap_dead_sessions().await, 0);
+        clock.advance_ms(60_000);
+        assert_eq!(engine.reap_dead_sessions().await, 0);
+        assert!(
+            !store
+                .get_shared_session(&sid)
+                .await
+                .unwrap()
+                .unwrap()
+                .stopped
+        );
+
+        // 5. Paseo finishes restarting within grace window -> absence timer clears cleanly!
+        endpoints.set_endpoints(vec![ep_summary]);
+        assert_eq!(engine.reap_dead_sessions().await, 0);
+        assert!(!engine.state().host_endpoint_missing_since.contains_key(&ep));
+
+        // 6. User genuinely deletes the Paseo agent -> after continuous `wake_grace_s`, cleanly closes
+        //    AND empty `inbox_leased` surfaces explicit disconnected warning instead of bare `No messages.`.
+        endpoints.set_endpoints(Vec::new());
+        assert_eq!(engine.reap_dead_sessions().await, 0);
+        clock.advance_ms(u64::from(engine.limits().wake_grace_s) * 1_000);
+        assert_eq!(engine.reap_dead_sessions().await, 1);
+        assert!(
+            store
+                .get_shared_session(&sid)
+                .await
+                .unwrap()
+                .unwrap()
+                .stopped
+        );
+
+        let (first_empty, _) = engine
+            .inbox_leased(
+                &caller,
+                ConnId(90),
+                &agentchat_ipc_contract::InboxParams::default(),
+            )
+            .await;
+        assert!(first_empty.items.is_empty());
+        assert!(!first_empty.has_active_interest);
+        assert_eq!(
+            first_empty.guidance.as_deref(),
+            Some(agentchat_policy::guidance::INBOX_DISCONNECTED_GUIDANCE)
+        );
+
+        let (second_empty, _) = engine
+            .inbox_leased(
+                &caller,
+                ConnId(91),
+                &agentchat_ipc_contract::InboxParams::default(),
+            )
+            .await;
+        assert_eq!(
+            second_empty.guidance.as_deref(),
+            Some(agentchat_policy::guidance::INBOX_NOT_CONNECTED_GUIDANCE)
+        );
     }
 }

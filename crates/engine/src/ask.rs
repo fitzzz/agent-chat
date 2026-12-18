@@ -2529,12 +2529,28 @@ impl Engine {
         let delivery_opt = (!items.is_empty()).then_some(delivery);
         let (preamble_own, preamble_peer) = preambles_for_items(caller, &items);
         crate::room::gate_inbox_items_for_caller(caller, &mut items);
+        let guidance = if items.is_empty() && !has_active_interest {
+            let was_disconnected = self.state().disconnected_endpoints.remove(ep);
+            Some(
+                if was_disconnected {
+                    guidance::INBOX_DISCONNECTED_GUIDANCE
+                } else {
+                    guidance::INBOX_NOT_CONNECTED_GUIDANCE
+                }
+                .to_string(),
+            )
+        } else {
+            if has_active_interest {
+                self.state().disconnected_endpoints.remove(ep);
+            }
+            None
+        };
         (
             InboxResult {
                 items,
                 wake,
                 has_active_interest,
-                guidance: None,
+                guidance,
                 preamble_own,
                 preamble_peer,
             },

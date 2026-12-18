@@ -850,6 +850,7 @@ impl Engine {
         {
             let mut st = self.state();
             for ep in endpoints {
+                st.disconnected_endpoints.insert(ep.clone());
                 st.inbox.push(InboxEntry {
                     endpoint: Some(ep.clone()),
                     item: InboxItem {

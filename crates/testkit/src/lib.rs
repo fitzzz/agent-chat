@@ -1229,6 +1229,12 @@ impl FakeEndpoints {
         }
     }
 
+    /// Replaces the advertised endpoint list (simulating host restarts or session deletion).
+    pub fn set_endpoints(&self, endpoints: Vec<EndpointSummary>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.endpoints = endpoints;
+    }
+
     /// Explicitly binds a peer PID to an endpoint (enabling strict PID-to-endpoint matching).
     pub fn bind_peer(&self, peer: Pid, endpoint: EndpointId) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

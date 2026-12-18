@@ -689,6 +689,13 @@ pub struct State {
     /// Persisted process anchors (`EndpointId -> ProcessRef`) for auto-closing shares when the
     /// owning local agent harness process exits.
     pub session_anchors: BTreeMap<EndpointId, agentchat_connector_api::ProcessRef>,
+    /// First-observed absence timestamp for persistent host-managed endpoints (`ep_paseo_`,
+    /// `ep_herdr_`, `ep_t3code_`) so brief host daemon restarts (`server restart`) survive within
+    /// `Limits::wake_grace_s` instead of prematurely closing shares or dropping group rooms.
+    pub host_endpoint_missing_since: BTreeMap<EndpointId, Timestamp>,
+    /// Endpoints whose share/group room was recently closed or disconnected locally/remotely, so
+    /// an empty `mcp.inbox` call surfaces an explicit reconnect warning instead of bare `No messages.`.
+    pub disconnected_endpoints: BTreeSet<EndpointId>,
     /// Live local MCP IPC connections currently attached per bound endpoint (prevents reaping a
     /// session while a live MCP client connection is open).
     pub active_endpoint_conns: BTreeMap<EndpointId, BTreeSet<ConnId>>,
