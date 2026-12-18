@@ -3618,4 +3618,29 @@ mod tests {
             ConfineVerdict::Allow
         );
     }
+
+    #[test]
+    fn allows_harmless_agent_chat_slug_in_shell_command_and_still_blocks_protected_paths() {
+        let slug_cmd = "aos ask still-open p-2-ub500-bluetooth-autosuspend-fix p-3-acme-os-v2-agent-chat-reentry-bar > /dev/null 2>&1 || true";
+        assert!(
+            !is_self_protected_command(slug_cmd),
+            "harmless slug containing 'agent-chat' must not trigger SELF_PROTECTED_COMMAND"
+        );
+        assert_eq!(
+            act(
+                HarnessKind::Agy,
+                "run_command",
+                &json!({"CommandLine": slug_cmd}),
+                true
+            ),
+            ConfineVerdict::Allow
+        );
+        assert!(is_self_protected_command(
+            "cat ~/.config/agent-chat/config.toml"
+        ));
+        assert!(is_self_protected_command(
+            "cat /home/user/.gemini/antigravity-cli-cliproxy/mcp_config.json"
+        ));
+        assert!(is_self_protected_command("agentchat approve hd_123"));
+    }
 }

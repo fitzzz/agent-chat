@@ -696,6 +696,10 @@ pub struct State {
     pub active_endpoint_waiters: BTreeMap<EndpointId, usize>,
     /// AUTO-LIVE-001: active confined live turns per endpoint.
     pub turns: BTreeMap<EndpointId, crate::live::ConfinedTurn>,
+    /// Most recent harness `lastUserInput` SHA-256 digest observed per endpoint via hook events
+    /// (ephemeral; used to detect queued human turns in harnesses like Antigravity that omit
+    /// `UserPromptSubmit` and keep incrementing `invocationNum` without firing `Stop`).
+    pub last_user_input_hashes: BTreeMap<EndpointId, [u8; 32]>,
     /// AUTO-LIVE-001: pending action escalations (Wait-or-Park decision cards).
     pub action_holds: BTreeMap<HoldId, crate::live::ActionHold>,
     /// AUTO-LIVE-001: per-thread human turn budgets and turns used (both directions).

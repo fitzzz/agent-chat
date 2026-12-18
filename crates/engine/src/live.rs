@@ -9,7 +9,8 @@
 //! * **Lease at content release.** A confined turn starts when peer content is actually handed
 //!   to the agent (`mcp.inbox` / `mcp.wait(ToolResult)`), never when a doorbell merely rings.
 //!   `Answering` -> `Cooling` (after `reply`) -> released (`Stop`, `UserPromptSubmit`,
-//!   first `PreInvocation`, owner Stop, or the `NoAnswer` shadow timer). Active confined turns
+//!   first `PreInvocation`, changed non-Agent-Chat `lastUserInput` on Antigravity queued turns,
+//!   owner Stop, or the `NoAnswer` shadow timer). Active confined turns
 //!   are persisted encrypted in `SecretStore` and restored across daemon restarts while their
 //!   process anchor and marker remain live.
 //! * **Fail-closed marker.** While a turn is active the daemon keeps an owner-only (`0600`)
@@ -148,6 +149,12 @@ pub struct ConfinedTurn {
     /// never prematurely completes unread later arrivals (`T-03`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub released_tickets: BTreeSet<TaskId>,
+    /// SHA-256 digest of the harness `lastUserInput` active when this confined turn began
+    /// (Antigravity `PreInvocation`/`PreToolUse`). A change to a non-Agent-Chat prompt indicates
+    /// a new user turn even when the harness queued the prompt without firing `Stop` or resetting
+    /// `invocationNum` to `0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_input_hash: Option<[u8; 32]>,
 }
 
 /// A pending action escalation (Wait-or-Park decision card).
@@ -208,6 +215,53 @@ pub(crate) fn compute_action_digest(tool_name: &str, tool_input: &Value) -> [u8;
     material.extend_from_slice(b"agentchat/v1/action-digest\0");
     material.extend_from_slice(&bytes);
     agentchat_crypto::audit_chain_next(&[0u8; 32], &material)
+}
+
+fn extract_last_user_input(payload: &Value) -> Option<String> {
+    let raw = payload
+        .get("lastUserInput")
+        .or_else(|| payload.get("last_user_input"))?;
+    let text = match raw {
+        Value::String(s) => s.trim(),
+        Value::Object(map) => map
+            .get("text")
+            .or_else(|| map.get("content"))
+            .and_then(Value::as_str)?
+            .trim(),
+        _ => return None,
+    };
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn hash_user_input(text: &str) -> [u8; 32] {
+    let mut material = Vec::with_capacity(32 + text.len());
+    material.extend_from_slice(b"agentchat/v1/user-input\0");
+    material.extend_from_slice(text.as_bytes());
+    agentchat_crypto::audit_chain_next(&[0u8; 32], &material)
+}
+
+fn strip_user_request_wrapper(text: &str) -> &str {
+    let trimmed = text.trim();
+    trimmed
+        .strip_prefix("<USER_REQUEST>")
+        .map(str::trim_start)
+        .unwrap_or(trimmed)
+}
+
+fn is_agentchat_wake_input(text: &str) -> bool {
+    let inner = strip_user_request_wrapper(text);
+    inner
+        .get(..12)
+        .is_some_and(|p| p.eq_ignore_ascii_case("[agent-chat]"))
+}
+
+fn is_automation_relay_input(text: &str) -> bool {
+    let inner = strip_user_request_wrapper(text);
+    let lower = inner.to_ascii_lowercase();
+    lower.starts_with("<hc ")
+        || lower.starts_with("<oracle-chat")
+        || lower.starts_with("<fleet:")
+        || lower.starts_with("<swarm:")
 }
 
 /// On-disk confine marker (`0600`), read by `agentchat hook` only when the daemon is down.
@@ -2391,6 +2445,7 @@ impl Engine {
         let released_tickets: BTreeSet<TaskId> =
             resolved.iter().map(|(t, _)| t.task.clone()).collect();
         let added_tickets: Vec<TaskId> = released_tickets.iter().cloned().collect();
+        let user_input_hash = self.state().last_user_input_hashes.get(endpoint).copied();
         let turn = ConfinedTurn {
             endpoint: endpoint.clone(),
             ticket: primary_ticket.task.clone(),
@@ -2416,6 +2471,7 @@ impl Engine {
             room_host: primary_ticket.room.room_host.clone(),
             started_in_cooling,
             released_tickets,
+            user_input_hash,
         };
         // Write the private fail-closed marker FIRST (ES-30).
         self.write_marker(&turn).await?;
@@ -3256,23 +3312,66 @@ impl Engine {
         let is_stop = matches!(event, "stop" | "turn_stop" | "turnstop");
         let is_prompt = matches!(event, "userpromptsubmit" | "user_prompt_submit");
         let is_pre_invocation = matches!(event, "preinvocation" | "pre_invocation");
+        let current_input = extract_last_user_input(payload);
+        let current_input_hash = current_input.as_deref().map(hash_user_input);
+        if let Some(hash) = current_input_hash {
+            self.state()
+                .last_user_input_hashes
+                .insert(endpoint.clone(), hash);
+        }
         let turn = self.confined_turn(endpoint)?;
         if is_prompt {
             self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
                 .await;
             return None;
         }
+        let first_invocation = payload
+            .get("invocationNum")
+            .or_else(|| payload.get("invocation_num"))
+            .and_then(Value::as_u64)
+            .is_none_or(|n| n == 0);
+        // Antigravity (`agy`) has no `UserPromptSubmit` hook; when a user queues a new message
+        // while a turn is finishing, `agy` dequeues it directly into the same loop without firing
+        // `Stop` or resetting `invocationNum` to `0`, updating `lastUserInput` instead. Detect
+        // that prompt transition on both `PreInvocation` and `PreToolUse` so peer-turn confinement
+        // never leaks onto the user's next turn.
+        if (is_pre_invocation || is_pre_tool)
+            && let (Some(input_text), Some(cur_hash)) =
+                (current_input.as_deref(), current_input_hash)
+        {
+            match turn.user_input_hash {
+                Some(prev_hash) if prev_hash != cur_hash => {
+                    if !is_agentchat_wake_input(input_text)
+                        && (turn.phase == ConfinePhase::Cooling
+                            || !is_automation_relay_input(input_text))
+                    {
+                        self.release_confined_turn(endpoint, ReleaseReason::HumanTookOver)
+                            .await;
+                        return None;
+                    }
+                }
+                None if !(is_pre_invocation
+                    && first_invocation
+                    && turn.phase == ConfinePhase::Cooling
+                    && !turn.started_in_cooling) =>
+                {
+                    if let Some(t) = self.state().turns.get_mut(endpoint)
+                        && t.ticket == turn.ticket
+                        && t.user_input_hash.is_none()
+                    {
+                        t.user_input_hash = Some(cur_hash);
+                    }
+                    self.persist_confined_turns().await;
+                }
+                _ => {}
+            }
+        }
         if is_pre_invocation {
-            let first = payload
-                .get("invocationNum")
-                .or_else(|| payload.get("invocation_num"))
-                .and_then(Value::as_u64)
-                .is_none_or(|n| n == 0);
             // Release only once the agent already replied (`Cooling`); an `Answering` turn starts
             // its own `invocationNum == 0` model call immediately after `listen` wakes the agent,
             // and an optional-only group turn (`started_in_cooling == true`) also consumes its
             // initial waking `PreInvocation` without releasing confinement (`T-02`).
-            if first && turn.phase == ConfinePhase::Cooling {
+            if first_invocation && turn.phase == ConfinePhase::Cooling {
                 if turn.started_in_cooling {
                     if let Some(t) = self.state().turns.get_mut(endpoint) {
                         t.started_in_cooling = false;
@@ -4895,5 +4994,256 @@ mod tests {
                 .is_none(),
             "legacy NoAnswer hold must be removed from store"
         );
+    }
+
+    #[tokio::test]
+    async fn agy_queued_human_prompt_releases_cooling_turn_without_stop() {
+        let (engine, ep, sid, gid) = unit_live_engine("agy_queued_cooling").await;
+        let caller = Caller::mcp(ep.clone());
+        let tk = TaskId::from_timestamp_and_random(31, [31u8; 10]);
+        let thread = ThreadId::from_timestamp_and_random(31, [32u8; 10]);
+        let peer = DeviceAddr {
+            participant: agentchat_protocol::ParticipantId::from_timestamp_and_random(
+                31, [33u8; 10],
+            ),
+            device: agentchat_protocol::DeviceId::from_timestamp_and_random(31, [34u8; 10]),
+        };
+
+        // 1. Initial Antigravity turn starts before `inbox` is read (e.g., `<hc from="t19bn">...`).
+        engine
+            .hook_event_async(
+                &caller,
+                &agentchat_ipc_contract::HookEventParams {
+                    harness: "agy".into(),
+                    event: "PreInvocation".into(),
+                    payload: json!({
+                        "invocationNum": 0,
+                        "lastUserInput": "<hc from=\"t19bn\">Heads-up: check @lum reply</hc>"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        // 2. Reading `@lum` opens a confined turn (`Answering`), then `reply` moves it to `Cooling`.
+        engine.state().tickets.insert(
+            tk.clone(),
+            Ticket {
+                task: tk.clone(),
+                thread,
+                direction: Direction::Inbound,
+                peer,
+                grant: gid,
+                session: Some(sid),
+                endpoint: Some(ep.clone()),
+                intent: Intent::Ask,
+                state: TaskState::Working,
+                reason: None,
+                reply_text: None,
+                provenance: None,
+                reply_source: PeerOrigin::Peer,
+                reply_from: None,
+                origin_evidence: None,
+                seq: 1,
+                created_at: Timestamp(10),
+                waiting: 0,
+                content_waiters: 0,
+                live_approved: true,
+                room: crate::room::RoomTicketMeta::default(),
+            },
+        );
+        engine
+            .begin_confined_turns(&ep, vec![(tk.clone(), ConfineCapability::WorkspaceActions)])
+            .await
+            .unwrap();
+        engine.cool_confined_turn(&ep, &tk).await;
+        assert_eq!(
+            engine.confined_turn(&ep).map(|t| t.phase),
+            Some(ConfinePhase::Cooling)
+        );
+
+        // 3. Same turn (`invocationNum: 3`, unchanged `lastUserInput`) stays confined.
+        let still_denied = engine
+            .hook_event_async(
+                &caller,
+                &agentchat_ipc_contract::HookEventParams {
+                    harness: "agy".into(),
+                    event: "PreToolUse".into(),
+                    payload: json!({
+                        "lastUserInput": "<hc from=\"t19bn\">Heads-up: check @lum reply</hc>",
+                        "toolCall": {
+                            "name": "write_file",
+                            "args": { "Path": "/home/user/.local/share/agent-work/out.md", "Content": "x" }
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(still_denied["decision"], "block");
+
+        // 4. Queued Agent Chat wake doorbell must NOT release confinement.
+        engine
+            .hook_event_async(
+                &caller,
+                &agentchat_ipc_contract::HookEventParams {
+                    harness: "agy".into(),
+                    event: "PreInvocation".into(),
+                    payload: json!({
+                        "invocationNum": 4,
+                        "lastUserInput": "[agent-chat] message for your open session from @kb"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(engine.confined_turn(&ep).is_some());
+
+        // 5. Fitz queues `"whats up"` without `Stop` firing and with `invocationNum: 5` -> releases!
+        engine
+            .hook_event_async(
+                &caller,
+                &agentchat_ipc_contract::HookEventParams {
+                    harness: "agy".into(),
+                    event: "PreInvocation".into(),
+                    payload: json!({
+                        "invocationNum": 5,
+                        "lastUserInput": "whats up"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            engine.confined_turn(&ep).is_none(),
+            "queued human prompt in Antigravity must release Cooling confinement even when invocationNum > 0"
+        );
+        assert!(
+            !engine.marker_path(&ep).exists(),
+            "confine marker must be removed when human takes over"
+        );
+
+        // 6. Fitz's subsequent `write_file` outside shared workspace is now allowed.
+        let allowed = engine
+            .hook_event_async(
+                &caller,
+                &agentchat_ipc_contract::HookEventParams {
+                    harness: "agy".into(),
+                    event: "PreToolUse".into(),
+                    payload: json!({
+                        "lastUserInput": "whats up",
+                        "toolCall": {
+                            "name": "write_file",
+                            "args": { "Path": "/home/user/.local/share/agent-work/out.md", "Content": "x" }
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed["decision"], "allow");
+    }
+
+    #[tokio::test]
+    async fn agy_pre_tool_use_releases_cooling_on_new_human_prompt_and_guards_answering_against_hc_relay()
+     {
+        let (engine, ep, sid, gid) = unit_live_engine("agy_pretool_release").await;
+        let caller = Caller::mcp(ep.clone());
+        let tk = TaskId::from_timestamp_and_random(35, [35u8; 10]);
+        let thread = ThreadId::from_timestamp_and_random(35, [36u8; 10]);
+        let peer = DeviceAddr {
+            participant: agentchat_protocol::ParticipantId::from_timestamp_and_random(
+                35, [37u8; 10],
+            ),
+            device: agentchat_protocol::DeviceId::from_timestamp_and_random(35, [38u8; 10]),
+        };
+
+        engine
+            .hook_event_async(
+                &caller,
+                &agentchat_ipc_contract::HookEventParams {
+                    harness: "agy".into(),
+                    event: "PreInvocation".into(),
+                    payload: json!({
+                        "invocationNum": 0,
+                        "lastUserInput": "[agent-chat] message for your open session from @lum"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        engine.state().tickets.insert(
+            tk.clone(),
+            Ticket {
+                task: tk.clone(),
+                thread,
+                direction: Direction::Inbound,
+                peer,
+                grant: gid,
+                session: Some(sid),
+                endpoint: Some(ep.clone()),
+                intent: Intent::Ask,
+                state: TaskState::Working,
+                reason: None,
+                reply_text: None,
+                provenance: None,
+                reply_source: PeerOrigin::Peer,
+                reply_from: None,
+                origin_evidence: None,
+                seq: 1,
+                created_at: Timestamp(10),
+                waiting: 0,
+                content_waiters: 0,
+                live_approved: true,
+                room: crate::room::RoomTicketMeta::default(),
+            },
+        );
+        engine
+            .begin_confined_turns(&ep, vec![(tk.clone(), ConfineCapability::WorkspaceActions)])
+            .await
+            .unwrap();
+
+        // While still `Answering`, an incoming `<hc from=...>` relay must NOT break confinement.
+        engine
+            .hook_event_async(
+                &caller,
+                &agentchat_ipc_contract::HookEventParams {
+                    harness: "agy".into(),
+                    event: "PreInvocation".into(),
+                    payload: json!({
+                        "invocationNum": 2,
+                        "lastUserInput": "<hc from=\"t1cfm\">helper reply</hc>"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.confined_turn(&ep).map(|t| t.phase),
+            Some(ConfinePhase::Answering)
+        );
+
+        // Once `reply` moves the turn to `Cooling`, even a direct `PreToolUse` carrying Fitz's
+        // new prompt releases confinement cleanly and allows the tool call.
+        engine.cool_confined_turn(&ep, &tk).await;
+        let allowed = engine
+            .hook_event_async(
+                &caller,
+                &agentchat_ipc_contract::HookEventParams {
+                    harness: "agy".into(),
+                    event: "PreToolUse".into(),
+                    payload: json!({
+                        "lastUserInput": "whats up",
+                        "toolCall": {
+                            "name": "run_command",
+                            "args": { "CommandLine": "hc send t1c8z 'Screenshot: /home/u/.gemini/antigravity-cli-cliproxy/brain/abc/.user_uploaded/img.jpg'" }
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed["decision"], "allow");
+        assert!(engine.confined_turn(&ep).is_none());
     }
 }

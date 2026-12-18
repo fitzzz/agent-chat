@@ -132,9 +132,9 @@ Records retry with jittered exponential backoff (5 s initial base doubling per r
   - An `Uncertain` or timeout result marks the task `DeliveryUncertain` while **preserving** any stored `reply_text` (SQLite `COALESCE` + in-memory preservation) and alerts the owner.
   - `reconcile_on_start` turns any `dispatching` row into `DeliveryUncertain`.
   - A wake is never retried on another rung.
-- **Harness lifecycle hooks (`hooks.rs`):**
-  - `PreToolUse` enforces the tainted-turn tripwire block during an active `TaintedTurnLease`.
-  - `SessionStart` / `UserPromptSubmit` / `PreInvocation` surface unread `Doorbell::render()` context (or one `NextTurn` listening hint when active interest exists and no listener is attached).
+- **Harness lifecycle hooks (`hooks.rs`, `live.rs`):**
+  - `PreToolUse` enforces confined-turn fences during an active `ConfinedTurn` (and the tainted-turn tripwire block during a legacy `TaintedTurnLease`).
+  - `SessionStart` / `UserPromptSubmit` / `PreInvocation` surface unread `Doorbell::render()` context (or one `NextTurn` listening hint when active interest exists and no listener is attached). On Antigravity (`agy`), where queued user prompts dequeue without firing `Stop` or resetting `invocationNum` to `0`, `ConfinedTurn.user_input_hash` tracks the SHA-256 digest of `lastUserInput` and releases confinement (`HumanTookOver`) on `PreInvocation`/`PreToolUse` as soon as a new non-Agent-Chat user turn begins (ignoring `[agent-chat]` wake doorbells, and holding `<hc ...>`/`<oracle-chat>`/`<fleet:>`/`<swarm:>` relays until `Cooling`).
   - `Stop` decrements `turns_left` when a lease is active, or emits a one-shot (`nudged = true`) `{"decision": "block", "reason": <Doorbell::render()>}` nudge once per undelivered pull-floor ticket when no lease is active.
 
 ## Tighten-only settings (Law L8, `settings.rs`)
