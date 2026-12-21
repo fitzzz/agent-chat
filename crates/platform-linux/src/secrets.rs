@@ -1,72 +1,95 @@
-//! OS keychain via `keyring-core` + `zbus-secret-service-keyring-store` (Secret Service on
-//! `zbus 5`; verified with gnome-keyring). A locked keyring is reported as
-//! `SecretStoreStatus::Locked`, never silently replaced by a weaker store.
+//! OS keychain via native async `secret-service` (Secret Service on `zbus 5`; verified with
+//! gnome-keyring and KDE Wallet).
+//!
+//! Using async `secret-service` directly on the daemon's capped Tokio runtime avoids
+//! `zbus::blocking` / `zbus::utils::block_on`, which otherwise spawns a second uncapped
+//! `Builder::new_multi_thread()` Tokio runtime (128 extra idle `tokio-rt-worker` threads on a
+//! 128-thread CPU). Stored items use the exact same attributes (`service`, `username`), label
+//! (`keyring:{key}@{service}`), content type (`application/octet-stream`), and DH transport
+//! encryption as `zbus-secret-service-keyring-store`, preserving 100% compatibility with existing
+//! keyring entries.
+//!
+//! A locked keyring is reported as `SecretStoreStatus::Locked`, never silently replaced by a
+//! weaker store.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use agentchat_platform_api::{PlatformError, SecretStore, SecretStoreStatus};
 use async_trait::async_trait;
-use keyring_core::{CredentialStore, Entry, Error as KeyringError};
+use secret_service::{EncryptionType, Error as SsError, SecretService};
+use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-/// Maps keyring errors onto the platform contract.
+const CONTENT_TYPE: &str = "application/octet-stream";
+
+#[derive(Debug)]
+enum StoreOpError {
+    Locked,
+    Unavailable(String),
+}
+
+fn classify_ss_error(err: SsError) -> StoreOpError {
+    match err {
+        SsError::Locked | SsError::Prompt | SsError::PromptDisconnected | SsError::NoResult => {
+            StoreOpError::Locked
+        }
+        other => StoreOpError::Unavailable(other.to_string()),
+    }
+}
+
+/// Maps Secret Service errors onto the platform contract.
 #[must_use]
-pub fn map_error(e: &KeyringError) -> PlatformError {
+pub fn map_error(e: &SsError) -> PlatformError {
     match e {
-        KeyringError::NoStorageAccess(_) => PlatformError::SecretStoreLocked,
-        KeyringError::NoEntry => PlatformError::NotFound("secret".to_string()),
+        SsError::Locked | SsError::Prompt | SsError::PromptDisconnected | SsError::NoResult => {
+            PlatformError::SecretStoreLocked
+        }
         other => PlatformError::Io(format!("secret service: {other}")),
     }
 }
 
 /// Maps the result of a status probe onto `SecretStoreStatus`.
 #[must_use]
-pub fn status_from_probe(result: &Result<(), KeyringError>) -> SecretStoreStatus {
+pub fn status_from_probe(result: &Result<(), SsError>) -> SecretStoreStatus {
     match result {
-        Ok(()) | Err(KeyringError::NoEntry) => SecretStoreStatus::Ready,
-        Err(KeyringError::NoStorageAccess(_)) => SecretStoreStatus::Locked,
+        Ok(()) => SecretStoreStatus::Ready,
+        Err(
+            SsError::Locked | SsError::Prompt | SsError::PromptDisconnected | SsError::NoResult,
+        ) => SecretStoreStatus::Locked,
         Err(other) => SecretStoreStatus::Unavailable {
             reason: other.to_string(),
         },
     }
 }
 
-/// Drops a cached blocking value on a plain OS thread when dropped on a Tokio runtime thread.
-///
-/// `zbus::blocking` proxies (used inside `zbus-secret-service-keyring-store`) call
-/// `zbus::utils::block_on` in their `Drop` impl, which panics with
-/// `Cannot start a runtime from within a runtime` if dropped during Tokio runtime shutdown.
-fn drop_off_tokio<T: Send + 'static>(value: T) {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let _ = std::thread::Builder::new()
-            .name("agentchat-keyring-drop".to_string())
-            .spawn(move || drop(value))
-            .and_then(|handle| {
-                handle
-                    .join()
-                    .map_err(|_| std::io::Error::other("keyring drop thread panicked"))
-            });
-    } else {
-        drop(value);
+fn op_error_to_platform(err: StoreOpError) -> PlatformError {
+    match err {
+        StoreOpError::Locked => PlatformError::SecretStoreLocked,
+        StoreOpError::Unavailable(reason) => PlatformError::Io(format!("secret service: {reason}")),
     }
 }
 
-struct CachedKeyringStore {
-    inner: Mutex<Option<Arc<CredentialStore>>>,
+fn op_result_to_status(
+    result: &Result<Option<Zeroizing<Vec<u8>>>, StoreOpError>,
+) -> SecretStoreStatus {
+    match result {
+        Ok(_) => SecretStoreStatus::Ready,
+        Err(StoreOpError::Locked) => SecretStoreStatus::Locked,
+        Err(StoreOpError::Unavailable(reason)) => SecretStoreStatus::Unavailable {
+            reason: reason.clone(),
+        },
+    }
 }
 
-impl Drop for CachedKeyringStore {
-    fn drop(&mut self) {
-        if let Some(store) = self.inner.get_mut().ok().and_then(Option::take) {
-            drop_off_tokio(store);
-        }
-    }
+fn is_bus_transport_error(err: &SsError) -> bool {
+    matches!(err, SsError::Zbus(_) | SsError::Unavailable)
 }
 
 #[derive(Clone)]
 pub struct KeyringSecretStore {
     service: String,
-    store: Arc<CachedKeyringStore>,
+    conn: Arc<Mutex<Option<SecretService<'static>>>>,
 }
 
 impl std::fmt::Debug for KeyringSecretStore {
@@ -83,78 +106,211 @@ impl KeyringSecretStore {
     pub fn new(service: String) -> Self {
         Self {
             service,
-            store: Arc::new(CachedKeyringStore {
-                inner: Mutex::new(None),
-            }),
+            conn: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Runs a blocking keyring operation off the async runtime, connecting lazily.
-    async fn with_entry<R, F>(&self, key: &str, op: F) -> Result<R, KeyringError>
-    where
-        R: Send + 'static,
-        F: FnOnce(&Entry) -> Result<R, KeyringError> + Send + 'static,
-    {
-        let service = self.service.clone();
-        let key = key.to_string();
-        let slot = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || {
-            let res = {
-                let store = {
-                    let mut guard = slot.inner.lock().map_err(|_| {
-                        KeyringError::NoStorageAccess("keyring mutex poisoned".into())
-                    })?;
-                    if let Some(store) = guard.as_ref() {
-                        Arc::clone(store)
-                    } else {
-                        let store: Arc<CredentialStore> =
-                            zbus_secret_service_keyring_store::Store::new()?;
-                        *guard = Some(Arc::clone(&store));
-                        store
+    fn search_attrs<'a>(&'a self, key: &'a str) -> HashMap<&'a str, &'a str> {
+        let mut attrs = HashMap::with_capacity(2);
+        attrs.insert("service", self.service.as_str());
+        attrs.insert("username", key);
+        attrs
+    }
+
+    fn item_label(&self, key: &str) -> String {
+        format!("keyring:{key}@{}", self.service)
+    }
+
+    async fn get_inner(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, StoreOpError> {
+        let mut guard = self.conn.lock().await;
+        if guard.is_none() {
+            let ss = SecretService::connect(EncryptionType::Dh)
+                .await
+                .map_err(classify_ss_error)?;
+            *guard = Some(ss);
+        }
+        let Some(ss) = guard.as_ref() else {
+            return Err(StoreOpError::Unavailable(
+                "secret service connection missing".to_string(),
+            ));
+        };
+        let attrs = self.search_attrs(key);
+        let search = match ss.search_items(attrs).await {
+            Ok(s) => s,
+            Err(err) => {
+                if is_bus_transport_error(&err) {
+                    *guard = None;
+                }
+                return Err(classify_ss_error(err));
+            }
+        };
+        if !search.locked.is_empty() {
+            let refs: Vec<&secret_service::Item<'_>> = search.locked.iter().collect();
+            if let Err(err) = ss.unlock_all(&refs).await {
+                if is_bus_transport_error(&err) {
+                    *guard = None;
+                }
+                return Err(classify_ss_error(err));
+            }
+        }
+        let Some(item) = search.unlocked.into_iter().chain(search.locked).next() else {
+            return Ok(None);
+        };
+        let secret = match item.get_secret().await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if is_bus_transport_error(&err) {
+                    *guard = None;
+                }
+                return Err(classify_ss_error(err));
+            }
+        };
+        Ok(Some(Zeroizing::new(secret)))
+    }
+
+    async fn put_inner(&self, key: &str, value: &[u8]) -> Result<(), StoreOpError> {
+        let mut guard = self.conn.lock().await;
+        if guard.is_none() {
+            let ss = SecretService::connect(EncryptionType::Dh)
+                .await
+                .map_err(classify_ss_error)?;
+            *guard = Some(ss);
+        }
+        let Some(ss) = guard.as_ref() else {
+            return Err(StoreOpError::Unavailable(
+                "secret service connection missing".to_string(),
+            ));
+        };
+        let attrs = self.search_attrs(key);
+        let search = match ss.search_items(attrs.clone()).await {
+            Ok(s) => s,
+            Err(err) => {
+                if is_bus_transport_error(&err) {
+                    *guard = None;
+                }
+                return Err(classify_ss_error(err));
+            }
+        };
+        if !search.locked.is_empty() {
+            let refs: Vec<&secret_service::Item<'_>> = search.locked.iter().collect();
+            if let Err(err) = ss.unlock_all(&refs).await {
+                if is_bus_transport_error(&err) {
+                    *guard = None;
+                }
+                return Err(classify_ss_error(err));
+            }
+        }
+        if let Some(item) = search.unlocked.into_iter().chain(search.locked).next() {
+            if let Err(err) = item.set_secret(value, CONTENT_TYPE).await {
+                if is_bus_transport_error(&err) {
+                    *guard = None;
+                }
+                return Err(classify_ss_error(err));
+            }
+            return Ok(());
+        }
+        let collection = match ss.get_default_collection().await {
+            Ok(c) => c,
+            Err(err) => {
+                if is_bus_transport_error(&err) {
+                    *guard = None;
+                }
+                return Err(classify_ss_error(err));
+            }
+        };
+        match collection.is_locked().await {
+            Ok(true) => {
+                if let Err(err) = collection.unlock().await {
+                    if is_bus_transport_error(&err) {
+                        *guard = None;
                     }
-                };
-                let entry = Entry::new_in_store(&store, &service, &key)?;
-                op(&entry)
-            };
-            // Drop `slot` AFTER `entry` and `store` so `CachedKeyringStore::drop` owns the final
-            // reference and always moves the `zbus::blocking` teardown off Tokio threads.
-            drop(slot);
-            res
-        })
-        .await
-        .map_err(|e| KeyringError::NoStorageAccess(format!("keyring task: {e}").into()))?
+                    return Err(classify_ss_error(err));
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if is_bus_transport_error(&err) {
+                    *guard = None;
+                }
+                return Err(classify_ss_error(err));
+            }
+        }
+        let label = self.item_label(key);
+        if let Err(err) = collection
+            .create_item(&label, attrs, value, true, CONTENT_TYPE)
+            .await
+        {
+            if is_bus_transport_error(&err) {
+                *guard = None;
+            }
+            return Err(classify_ss_error(err));
+        }
+        Ok(())
+    }
+
+    async fn delete_inner(&self, key: &str) -> Result<(), StoreOpError> {
+        let mut guard = self.conn.lock().await;
+        if guard.is_none() {
+            let ss = SecretService::connect(EncryptionType::Dh)
+                .await
+                .map_err(classify_ss_error)?;
+            *guard = Some(ss);
+        }
+        let Some(ss) = guard.as_ref() else {
+            return Err(StoreOpError::Unavailable(
+                "secret service connection missing".to_string(),
+            ));
+        };
+        let attrs = self.search_attrs(key);
+        let search = match ss.search_items(attrs).await {
+            Ok(s) => s,
+            Err(err) => {
+                if is_bus_transport_error(&err) {
+                    *guard = None;
+                }
+                return Err(classify_ss_error(err));
+            }
+        };
+        if !search.locked.is_empty() {
+            let refs: Vec<&secret_service::Item<'_>> = search.locked.iter().collect();
+            if let Err(err) = ss.unlock_all(&refs).await {
+                if is_bus_transport_error(&err) {
+                    *guard = None;
+                }
+                return Err(classify_ss_error(err));
+            }
+        }
+        for item in search.unlocked.into_iter().chain(search.locked) {
+            if let Err(err) = item.delete().await {
+                if is_bus_transport_error(&err) {
+                    *guard = None;
+                }
+                return Err(classify_ss_error(err));
+            }
+        }
+        Ok(())
     }
 }
 
 #[async_trait]
 impl SecretStore for KeyringSecretStore {
     async fn status(&self) -> SecretStoreStatus {
-        let probe = self
-            .with_entry("status-probe", |e| e.get_secret().map(drop))
-            .await;
-        status_from_probe(&probe)
+        let probe = self.get_inner("status-probe").await;
+        op_result_to_status(&probe)
     }
 
     async fn get(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError> {
-        match self.with_entry(key, Entry::get_secret).await {
-            Ok(v) => Ok(Some(Zeroizing::new(v))),
-            Err(KeyringError::NoEntry) => Ok(None),
-            Err(e) => Err(map_error(&e)),
-        }
+        self.get_inner(key).await.map_err(op_error_to_platform)
     }
 
     async fn put(&self, key: &str, value: &[u8]) -> Result<(), PlatformError> {
-        let value = Zeroizing::new(value.to_vec());
-        self.with_entry(key, move |e| e.set_secret(&value))
+        self.put_inner(key, value)
             .await
-            .map_err(|e| map_error(&e))
+            .map_err(op_error_to_platform)
     }
 
     async fn delete(&self, key: &str) -> Result<(), PlatformError> {
-        match self.with_entry(key, Entry::delete_credential).await {
-            Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-            Err(e) => Err(map_error(&e)),
-        }
+        self.delete_inner(key).await.map_err(op_error_to_platform)
     }
 }
 
@@ -164,49 +320,39 @@ mod tests {
 
     #[test]
     fn locked_keyring_is_reported_honestly() {
-        let locked = KeyringError::NoStorageAccess("locked".into());
-        assert_eq!(status_from_probe(&Err(locked)), SecretStoreStatus::Locked);
         assert_eq!(
-            status_from_probe(&Err(KeyringError::NoEntry)),
-            SecretStoreStatus::Ready
+            status_from_probe(&Err(SsError::Locked)),
+            SecretStoreStatus::Locked
         );
+        assert_eq!(
+            status_from_probe(&Err(SsError::Prompt)),
+            SecretStoreStatus::Locked
+        );
+        assert_eq!(status_from_probe(&Ok(())), SecretStoreStatus::Ready);
         assert!(matches!(
-            status_from_probe(&Err(KeyringError::PlatformFailure("dbus down".into()))),
+            status_from_probe(&Err(SsError::Unavailable)),
             SecretStoreStatus::Unavailable { .. }
         ));
         assert_eq!(
-            map_error(&KeyringError::NoStorageAccess("x".into())),
+            map_error(&SsError::Locked),
             PlatformError::SecretStoreLocked
+        );
+        assert_eq!(op_result_to_status(&Ok(None)), SecretStoreStatus::Ready);
+        assert_eq!(
+            op_result_to_status(&Err(StoreOpError::Locked)),
+            SecretStoreStatus::Locked
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn drop_off_tokio_runs_blocking_destructor_outside_tokio_runtime() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct Probe {
-            ran_outside_tokio: Arc<AtomicBool>,
-        }
-        impl Drop for Probe {
-            fn drop(&mut self) {
-                if tokio::runtime::Handle::try_current().is_err() {
-                    // Prove starting a nested runtime (like `zbus::utils::block_on`) succeeds.
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .build()
-                        .unwrap();
-                    rt.block_on(async {});
-                    self.ran_outside_tokio.store(true, Ordering::SeqCst);
-                }
-            }
-        }
-
-        let flag = Arc::new(AtomicBool::new(false));
-        drop_off_tokio(Probe {
-            ran_outside_tokio: Arc::clone(&flag),
-        });
-        assert!(
-            flag.load(Ordering::SeqCst),
-            "destructor must execute on a plain OS thread outside any Tokio runtime"
+    #[test]
+    fn item_attributes_and_label_match_keyring_convention() {
+        let store = KeyringSecretStore::new("dev.agentchat".into());
+        let attrs = store.search_attrs("agentchat/identity");
+        assert_eq!(attrs.get("service"), Some(&"dev.agentchat"));
+        assert_eq!(attrs.get("username"), Some(&"agentchat/identity"));
+        assert_eq!(
+            store.item_label("agentchat/identity"),
+            "keyring:agentchat/identity@dev.agentchat"
         );
     }
 }

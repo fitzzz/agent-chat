@@ -143,7 +143,16 @@ impl ProcInspector {
         let mut all: Vec<ProcessInfo> = entries
             .filter_map(Result::ok)
             .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-            .filter_map(|pid| self.read_proc(Pid(pid)))
+            .filter_map(|pid| {
+                // `list_processes()` only discovers the current user's own agent processes;
+                // pre-filtering on `/proc/<pid>` UID avoids opening/parsing `/proc/<pid>/stat`
+                // for ~1,800 root/kernel worker threads on many-core hosts. Single-PID `info()`
+                // and `ancestry()` still read other-UID `stat` for full process-tree walks.
+                if self.own_uid.is_some() && !self.same_uid(&self.dir(Pid(pid))) {
+                    return None;
+                }
+                self.read_proc(Pid(pid))
+            })
             .collect();
         all.sort_by_key(|p| p.pid);
         all
@@ -324,6 +333,10 @@ mod tests {
         assert!(info.cmdline.is_empty());
         assert!(info.exe.is_none());
         assert!(inspector.env_vars(Pid(5), &["TOKEN"]).is_empty());
+        assert!(
+            inspector.list_processes().is_empty(),
+            "list_processes must pre-filter other-UID entries while info() stays available for ancestry"
+        );
     }
 
     #[test]

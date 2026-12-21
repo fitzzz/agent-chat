@@ -7,7 +7,7 @@
 //! presence, the surface launcher (web via `xdg-open`; never a terminal for approvals),
 //! private-file helpers, tray icon assets, and the pure panel render model (`panel::model`).
 //!
-//! Feature `daemon`: Secret Service keychain (`keyring-core` + `zbus-secret-service-keyring-store`).
+//! Feature `daemon`: Secret Service keychain (native async `secret-service` on `zbus 5`).
 //! Feature `desktop`: `ksni` StatusNotifierItem tray, the `zbus 5` notification client, and the
 //! GTK4 + `gtk4-layer-shell` desktop panel (`panel::GtkPanelHost`).
 //! `agentchatd` enables only `daemon` (zero tray or GTK crates); `agentchat-tray` enables `desktop`.

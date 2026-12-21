@@ -639,14 +639,14 @@ impl Engine {
                     if !self.state().pending_loopback_ids.is_empty() {
                         let _ = self.resume_pending_loopback().await;
                     }
-                    // Adaptive local discovery: 6 s when a UI view is subscribed or a ring/hold
-                    // is pending; 30 s when idle. Fetch ONE snapshot for both reap and view rebuild.
-                    let discovery_every =
-                        if self.inner.views.receiver_count() > 0 || self.has_pending_ring() {
-                            DISCOVERY_EVERY_TICKS
-                        } else {
-                            DISCOVERY_IDLE_EVERY_TICKS
-                        };
+                    // Adaptive local discovery: 6 s only while a ring or hold is actively pending;
+                    // 30 s when idle (an always-on desktop tray view subscription receives push
+                    // updates via DomainEvents and on-demand calls without forcing 6 s scans).
+                    let discovery_every = if self.has_pending_ring() {
+                        DISCOVERY_EVERY_TICKS
+                    } else {
+                        DISCOVERY_IDLE_EVERY_TICKS
+                    };
                     if ticks_since_discovery >= discovery_every {
                         ticks_since_discovery = 0;
                         self.prune_stale_hook_proofs().await;

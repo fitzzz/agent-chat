@@ -187,6 +187,13 @@ impl PaseoStateFingerprint {
     }
 }
 
+#[derive(Clone, Debug)]
+enum CachedDiscoverOutcome {
+    Sessions(Vec<DetectedSession>),
+    Unavailable(String),
+    Timeout,
+}
+
 #[allow(
     clippy::disallowed_types,
     reason = "Paseo connector uses monotonic Instant for discover() safety refresh TTL"
@@ -195,7 +202,7 @@ impl PaseoStateFingerprint {
 struct CachedDiscover {
     fingerprint: Option<PaseoStateFingerprint>,
     fetched_at: std::time::Instant,
-    sessions: Vec<DetectedSession>,
+    outcome: CachedDiscoverOutcome,
 }
 
 /// Reads the live Paseo daemon PID from `$PASEO_HOME/paseo.pid` (or `$HOME/.paseo/paseo.pid` /
@@ -511,12 +518,46 @@ impl Connector for PaseoConnector {
                 && cached.fingerprint == *fp
                 && now.saturating_duration_since(cached.fetched_at) < *ttl
             {
-                return Ok(cached.sessions.clone());
+                return match &cached.outcome {
+                    CachedDiscoverOutcome::Sessions(sessions) => Ok(sessions.clone()),
+                    CachedDiscoverOutcome::Unavailable(msg) => {
+                        Err(ConnectorError::Unavailable(msg.clone()))
+                    }
+                    CachedDiscoverOutcome::Timeout => Err(ConnectorError::Timeout),
+                };
             }
         }
         let mut out = Vec::new();
         let fallback_daemon_pid = read_paseo_daemon_pid();
-        for agent in self.agents().await? {
+        let agents = match self.agents().await {
+            Ok(a) => a,
+            Err(err) => {
+                // Negative-cache Unavailable / Timeout outcomes (e.g., Paseo CLI installed on disk
+                // while Paseo daemon is stopped) under the current state fingerprint so periodic
+                // discovery does not fork Node.js on every tick. Any `~/.paseo` change invalidates
+                // the cache immediately.
+                let cached_err = match &err {
+                    ConnectorError::Unavailable(msg) => {
+                        Some(CachedDiscoverOutcome::Unavailable(msg.clone()))
+                    }
+                    ConnectorError::Timeout => Some(CachedDiscoverOutcome::Timeout),
+                    _ => None,
+                };
+                if let (Some(fp), Some(outcome)) = (fingerprint, cached_err) {
+                    let mut guard = self
+                        .discover_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(CachedDiscover {
+                        fingerprint: fp,
+                        fetched_at: now,
+                        outcome,
+                    });
+                }
+                return Err(err);
+            }
+        };
+        for agent in agents {
             let id = agent
                 .get("id")
                 .and_then(Value::as_str)
@@ -570,7 +611,7 @@ impl Connector for PaseoConnector {
             *guard = Some(CachedDiscover {
                 fingerprint: fp,
                 fetched_at: now,
-                sessions: out.clone(),
+                outcome: CachedDiscoverOutcome::Sessions(out.clone()),
             });
         }
         Ok(out)
@@ -1043,5 +1084,77 @@ mod tests {
         let third = conn.discover().await.unwrap();
         assert_eq!(third[0].state, SessionState::Busy);
         assert_eq!(door.ls_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn discover_negative_caches_unavailable_paseo_until_state_changes() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FlakyDoor {
+            ls_calls: AtomicUsize,
+            running: Mutex<bool>,
+        }
+
+        #[async_trait]
+        impl Door for FlakyDoor {
+            async fn call(&self, _method: &str, _params: Value) -> Result<Value, DoorError> {
+                self.ls_calls.fetch_add(1, Ordering::SeqCst);
+                if *self.running.lock().unwrap() {
+                    Ok(json!([{"id": "ag-1", "name": "demo", "status": "idle"}]))
+                } else {
+                    Err(DoorError::Rejected {
+                        code: 1,
+                        message: "paseo daemon not running".into(),
+                    })
+                }
+            }
+        }
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_path = std::env::temp_dir().join(format!(
+            "agentchat-paseo-neg-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_path);
+        std::fs::create_dir_all(&tmp_path).unwrap();
+        let tmp = TempDirGuard(tmp_path);
+        let door = Arc::new(FlakyDoor {
+            ls_calls: AtomicUsize::new(0),
+            running: Mutex::new(false),
+        });
+        let (env, _) = crate::harness::env(&json!({}), Arc::new(FakeSpawner::default()));
+        let conn = PaseoConnector::with_discover_cache(
+            bundled_manifest().unwrap(),
+            env,
+            door.clone(),
+            Some(tmp.0.clone()),
+            Duration::from_secs(60),
+        );
+
+        assert!(matches!(
+            conn.discover().await,
+            Err(ConnectorError::Unavailable(_))
+        ));
+        assert_eq!(door.ls_calls.load(Ordering::SeqCst), 1);
+
+        // Repeated discover while ~/.paseo is unchanged must NOT re-fork Node.js.
+        assert!(matches!(
+            conn.discover().await,
+            Err(ConnectorError::Unavailable(_))
+        ));
+        assert_eq!(door.ls_calls.load(Ordering::SeqCst), 1);
+
+        // Once Paseo starts and writes paseo.pid, cache invalidates immediately.
+        *door.running.lock().unwrap() = true;
+        std::fs::write(tmp.0.join("paseo.pid"), br#"{"pid":12345}"#).unwrap();
+        let sessions = conn.discover().await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(door.ls_calls.load(Ordering::SeqCst), 2);
     }
 }
